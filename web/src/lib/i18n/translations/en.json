@@ -792,8 +792,10 @@
       }
     },
     "commits": {
-      "history_for": "History for {path}"
-    }
+      "history_for": "History for {path}",
+      "copy_sha": "Copy full commit hash"
+    },
+    "copy_name": "Copy repository name"
   },
   "issues": {
     "title": "Issues",

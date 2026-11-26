@@ -23,9 +23,9 @@
 | Reachable from the browser | 322 (70%) |
 | Layout modules | 3 |
 | Pages | 75 |
-| Interactive controls | 1078 |
+| Interactive controls | 1079 |
 | Controls calling an API | 383 |
-| Controls from shared components | 431 |
+| Controls from shared components | 432 |
 | Browser sweep: scenarios / inventory entries / routes | 52 / 197 / 187 |
 | **UI routes without a web/smoke/browser test** | **22** |
 | UI routes without corpus or browser coverage | 0 |
@@ -82,11 +82,11 @@
 | `/dashboard` | 18 | 4 | 0 |
 | `/[owner]/[repo]/releases/edit/[id]` | 17 | 5 | 10 |
 | `/[owner]/[repo]/tags` | 17 | 5 | 11 |
+| `/[owner]/[repo]/commits` | 16 | 6 | 12 |
 | `/[owner]/[repo]/packages/[format]/[...name]` | 16 | 6 | 10 |
 | `/[owner]/[repo]/packages/upload` | 16 | 5 | 10 |
 | `/[owner]/[repo]/wiki` | 16 | 5 | 10 |
 | `/imports` | 16 | 3 | 2 |
-| `/[owner]/[repo]/commits` | 15 | 6 | 11 |
 | `/[owner]/[repo]/settings/branches` | 15 | 2 | 2 |
 | `/settings/profile` | 15 | 8 | 2 |
 | `/[owner]/[repo]/commits/[sha]` | 14 | 7 | 10 |
@@ -259,8 +259,8 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:common.retry | :184 | `GET /api/v1/repos/{owner}/{name}/log` | `RepoRead` | rust+web |
-| i18n:common.loading | :223 | `GET /api/v1/repos/{owner}/{name}/log` | `RepoRead` | rust+web |
+| i18n:common.retry | :185 | `GET /api/v1/repos/{owner}/{name}/log` | `RepoRead` | rust+web |
+| i18n:common.loading | :227 | `GET /api/v1/repos/{owner}/{name}/log` | `RepoRead` | rust+web |
 | toggleStar | `RepoHeader` | `PUT /api/v1/repos/{owner}/{name}/star` | `RepoAuthRead` | rust+web+smoke |
 | toggleStar | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/starred` | `RepoAuthRead` | rust+web |
 | 👁 | `RepoHeader` | `DELETE /api/v1/repos/{owner}/{name}/watch` | `RepoAuthRead` | rust+web |

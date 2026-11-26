@@ -792,8 +792,10 @@
       }
     },
     "commits": {
-      "history_for": "{path} 的历史"
-    }
+      "history_for": "{path} 的历史",
+      "copy_sha": "复制完整提交哈希"
+    },
+    "copy_name": "复制仓库名称"
   },
   "issues": {
     "title": "问题",

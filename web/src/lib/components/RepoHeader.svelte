@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CopyButton from '$lib/components/CopyButton.svelte';
   import { copyToClipboard } from '$lib/clipboard';
   import { createT } from '$lib/i18n';
   import { getUser, isLoggedIn } from '$lib/stores/auth.svelte';
@@ -427,6 +428,7 @@
       <a href={`/${owner}`}>{owner}</a>
       <span class="separator">/</span>
       <a href={`/${owner}/${repo}`}>{repo}</a>
+      <CopyButton value={`${owner}/${repo}`} label={t('repo.copy_name')} />
       {#if accessBadge}
         <span class="access-badge" title={t('repo.access.title')}>
           {accessBadge === 'admin' ? t('repo.access.admin') : accessBadge === 'write' ? t('repo.access.write') : t('repo.access.read')}
@@ -613,6 +615,9 @@
   .repo-name a {
     color: var(--accent);
     font-weight: 600;
+  }
+  .repo-name :global(.copy-button-wrap) {
+    margin-left: 4px;
   }
   .access-badge {
     font-size: 12px;
