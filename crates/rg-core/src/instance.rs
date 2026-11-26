@@ -317,4 +317,112 @@ mod instance_settings_cache_tests {
         assert!(row.maintenance_mode, "the durable row lost the peer's flip");
         assert_eq!(row.banner_message.as_deref(), Some("upgrading"));
     }
+    /// p1690 on c1b1b3d0: the banner's text and type come from one submission
+    /// and every effective change is announced once, also when two replicas
+    /// save at the same moment. The update locks the row it read and writes
+    /// the whole submission in one UPDATE, inside one transaction with the
+    /// notice; `SettingsChange` is what the HTTP handler audits, once per
+    /// change whose `previous` differs from its `current`.
+    ///
+    /// SQLite may refuse a racing writer outright; a refused update must
+    /// leave neither a row change nor a notice behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_replica_updates_keep_one_submission_whole_and_announce_each_change_once() {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        let path = std::env::temp_dir().join(format!(
+            "plombir-git-settings-race-{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+            .await
+            .expect("connect to throwaway database");
+        rg_db::run_migrations(&db).await.expect("run migrations");
+        let admin =
+            rg_db::ops::user_ops::create_user(&db, "root", "root@example.invalid", "x", "R")
+                .await
+                .expect("create the administrator");
+        let mut active: rg_db::entities::user::ActiveModel = admin.clone().into();
+        active.is_admin = Set(true);
+        active.update(&db).await.expect("make it an administrator");
+
+        let replicas = [
+            InstanceSettingsCache::default(),
+            InstanceSettingsCache::default(),
+        ];
+        // Fewer than `QUEUED_PER_KIND`, so no notice is coalesced away.
+        let submissions = [
+            ("alpha", "info"),
+            ("beta", "warning"),
+            ("gamma", "error"),
+            ("delta", "info"),
+        ];
+        let results =
+            futures::future::join_all(submissions.iter().enumerate().map(|(i, (text, kind))| {
+                let replica = replicas[i % 2].clone();
+                let db = db.clone();
+                async move {
+                    replica
+                        .update(&db, |s| {
+                            s.banner_message = Some((*text).to_owned());
+                            s.banner_type = (*kind).to_owned();
+                        })
+                        .await
+                }
+            }))
+            .await;
+
+        let changes: Vec<_> = results.into_iter().filter_map(Result::ok).collect();
+        assert!(!changes.is_empty(), "every racing update was refused");
+        let row = rg_db::ops::instance_settings_ops::find(&db)
+            .await
+            .expect("read the settings row")
+            .expect("the row exists");
+        assert!(
+            submissions
+                .iter()
+                .any(|(text, kind)| row.banner_message.as_deref() == Some(*text)
+                    && row.banner_type == *kind),
+            "the row mixes submissions: {:?} / {}",
+            row.banner_message,
+            row.banner_type
+        );
+        // Each accepted update built on a different state: none was lost.
+        let bases: std::collections::HashSet<_> = changes
+            .iter()
+            .map(|change| change.previous.banner_message.clone())
+            .collect();
+        assert_eq!(
+            bases.len(),
+            changes.len(),
+            "two updates built on the same state"
+        );
+        assert!(changes
+            .iter()
+            .all(|change| change.previous != change.current));
+
+        let notices: std::collections::HashSet<_> =
+            rg_db::entities::notification_delivery::Entity::find()
+                .filter(rg_db::entities::notification_delivery::Column::UserId.eq(admin.id))
+                .filter(
+                    rg_db::entities::notification_delivery::Column::EventKey
+                        .eq("admin_security_changed"),
+                )
+                .all(&db)
+                .await
+                .expect("read the notices")
+                .into_iter()
+                .map(|row| row.event_id)
+                .collect();
+        assert_eq!(
+            notices.len(),
+            changes.len(),
+            "one notice per accepted change"
+        );
+
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+        }
+    }
 }
