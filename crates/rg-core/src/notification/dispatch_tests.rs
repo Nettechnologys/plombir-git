@@ -1231,6 +1231,112 @@ async fn queued_of(
         .unwrap()
 }
 
+/// `QueueEvent::security` inside the request scope of `actor`.
+async fn caused_by(actor: i64, user_id: i64, event: Event) -> queue::QueueEvent {
+    rg_db::notification::scope(Some(actor), Metadata::default(), async move {
+        queue::QueueEvent::security(user_id, event, None)
+    })
+    .await
+}
+
+/// S10 residual: an owner of one organization adding and removing the
+/// recipient in a loop fills only that owner's budget. A genuine notice an
+/// owner of another organization causes afterwards is queued, not dropped.
+#[tokio::test]
+async fn a_flood_from_one_source_does_not_drop_a_notice_from_another() {
+    let (db, user) = fixture().await;
+    for _ in 0..8 {
+        let flood = caused_by(7001, user.id, Event::OrganizationAccessChanged).await;
+        assert_eq!(flood.source_actor_id, Some(7001));
+        queue::enqueue(&db, &flood).await.unwrap();
+    }
+    let genuine = caused_by(7002, user.id, Event::OrganizationAccessChanged).await;
+    queue::enqueue(&db, &genuine).await.unwrap();
+
+    let rows = queue::event_rows(&db, user.id, &genuine.id).await.unwrap();
+    assert_eq!(rows.len(), 2, "one row per channel");
+    for row in rows {
+        assert_eq!(row.status, "queued");
+        assert_eq!(row.source_actor_id, Some(7002));
+        assert_ne!(row.metadata, "{}");
+    }
+    let flood_waiting = kind_rows(&db, user.id, "organization_access_changed")
+        .await
+        .into_iter()
+        .filter(|r| r.source_actor_id == Some(7001) && r.status == "queued")
+        .count();
+    assert_eq!(flood_waiting, queue::QUEUED_PER_KIND as usize);
+}
+
+/// Each source has its own budget of an event; all sources together meet one
+/// ceiling per recipient, so a flood spread over many accounts stays bounded.
+#[tokio::test]
+async fn a_flood_spread_over_sources_meets_the_recipient_ceiling() {
+    let (db, user) = fixture().await;
+    // Two rows per event (email and Telegram), each in a repository of its
+    // own so the per-kind bound never applies.
+    let per_source = queue::QUEUED_PER_EVENT / 2 + 3;
+    let sources = queue::QUEUED_PER_RECIPIENT_EVENT / queue::QUEUED_PER_EVENT + 1;
+    for source in 0..sources as i64 {
+        for i in 0..per_source as i64 {
+            let mut event = caused_by(8000 + source, user.id, Event::RepositoryAccessChanged).await;
+            event.repo_id = Some(source * 1_000 + i);
+            queue::enqueue(&db, &event).await.unwrap();
+        }
+    }
+    let queued = queued_of(&db, user.id, "repository_access_changed").await;
+    assert_eq!(queued.len(), queue::QUEUED_PER_RECIPIENT_EVENT as usize);
+    let mut per_source = std::collections::HashMap::<Option<i64>, u64>::new();
+    for row in &queued {
+        *per_source.entry(row.source_actor_id).or_default() += 1;
+    }
+    assert!(per_source.values().all(|n| *n <= queue::QUEUED_PER_EVENT));
+    // The first sources fill the ceiling; the last one finds it full.
+    assert_eq!(per_source.len() as u64, sources - 1);
+}
+
+/// A dropped row is not lost silently: the first security notice sent to the
+/// recipient afterwards says how many were dropped, and only that one does.
+#[tokio::test]
+async fn the_next_notice_reports_the_dropped_rows_once() {
+    let (db, user) = fixture().await;
+    // The sixth of a kind is dropped on both channels.
+    for _ in 0..6 {
+        enqueue(&db, user.id, Event::NewDevice).await;
+    }
+    let dropped = |code: &'static str| {
+        let db = db.clone();
+        async move {
+            sea_orm::PaginatorTrait::count(
+                notification_delivery::Entity::find()
+                    .filter(notification_delivery::Column::UserId.eq(user.id))
+                    .filter(notification_delivery::Column::LastError.eq(code)),
+                &db,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(dropped(queue::COALESCED).await, 2);
+
+    let out = Recorder::default();
+    for _ in 0..4 {
+        pass(&db, &config(true), &out).await.unwrap();
+    }
+    let sent = out.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 10, "five waiting rows on each channel");
+    let reports: Vec<_> = sent
+        .iter()
+        .filter(|(_, text)| text.contains("Не отправлено других уведомлений о безопасности"))
+        .collect();
+    assert_eq!(reports.len(), 1, "{sent:?}");
+    assert!(reports[0]
+        .1
+        .contains("Не отправлено других уведомлений о безопасности: 2"));
+    assert_eq!(dropped(queue::COALESCED).await, 0);
+    assert_eq!(dropped(queue::COALESCED_REPORTED).await, 2);
+}
+
 /// Kinds are unbounded in number (each repository, each destination is one),
 /// so one event also has a per-recipient budget: past it a new row is
 /// coalesced whatever its kind, and the oldest rows keep their payload.

@@ -586,6 +586,8 @@ async fn deliver_page(
                 repo_id: note.repo_id,
                 admin_only: false,
                 is_test: false,
+                // Activity rows are not bounded at enqueue.
+                source_actor_id: None,
             })
         })
         .collect();
