@@ -482,7 +482,7 @@
 
       <div class="clone-area" style="position:relative">
         <button
-          class="btn-code btn btn-primary"
+          class="btn-code btn btn-primary btn-sm"
           onclick={handleCloneClick}
           aria-haspopup="true"
           aria-expanded={showClone}
@@ -719,19 +719,15 @@
     position: relative;
   }
 
+  /* Same `btn-sm` box as Star, Watch and Fork beside it; only the colour and
+     weight set it apart. */
   .btn-code {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 14px;
     background: var(--green-dim);
     color: #fff;
-    border: 1px solid rgba(27,31,36,0.15);
-    border-radius: var(--radius);
-    font-size: 14px;
+    border-color: rgba(27,31,36,0.15);
     font-weight: 600;
+    line-height: 1.2;
     cursor: pointer;
-    line-height: 20px;
   }
   .btn-code:hover {
     background: #1a7f37;

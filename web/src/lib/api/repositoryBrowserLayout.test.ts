@@ -73,6 +73,11 @@ it('draws New file as an ordinary button and the Code button with a single caret
 	const code = element(rendered.container, '.btn-code');
 	expect(code.textContent).not.toContain('⌄');
 	expect(code.querySelectorAll('.caret')).toHaveLength(1);
+	// The same size class as the Fork button beside it: the Code button used
+	// to set its own larger padding and font.
+	const fork = element(rendered.container, '.fork-btn');
+	expect(fork.classList.contains('btn-sm')).toBe(true);
+	expect(code.classList.contains('btn-sm')).toBe(true);
 });
 
 const commit = (sha: string, message: string, date = '2026-11-20T00:00:00Z') => ({
