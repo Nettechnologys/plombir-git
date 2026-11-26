@@ -24658,7 +24658,7 @@
         {
           "tag": "a",
           "label": "←",
-          "line": 161,
+          "line": 166,
           "via": null,
           "href": "/admin",
           "handler": null,
@@ -24668,7 +24668,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 209,
+          "line": 226,
           "via": null,
           "href": null,
           "handler": "() => removeRunnerLabel(index)",
@@ -24678,7 +24678,7 @@
         {
           "tag": "button",
           "label": "i18n:admin.runners.add_label",
-          "line": 221,
+          "line": 238,
           "via": null,
           "href": null,
           "handler": "addRunnerLabel",
@@ -24688,7 +24688,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 231,
+          "line": 248,
           "via": null,
           "href": null,
           "handler": "handleRegister",
@@ -24736,7 +24736,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 277,
+          "line": 296,
           "via": null,
           "href": null,
           "handler": "() => confirmDelete(runner)",
@@ -24746,7 +24746,7 @@
         {
           "tag": "button",
           "label": "i18n:common.previous",
-          "line": 287,
+          "line": 306,
           "via": null,
           "href": null,
           "handler": "prevPage",
@@ -24771,7 +24771,7 @@
         {
           "tag": "button",
           "label": "i18n:common.next",
-          "line": 289,
+          "line": 308,
           "via": null,
           "href": null,
           "handler": "nextPage",
@@ -24796,7 +24796,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 301,
+          "line": 320,
           "via": null,
           "href": null,
           "handler": "handleDelete",
@@ -24844,7 +24844,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 304,
+          "line": 323,
           "via": null,
           "href": null,
           "handler": "() => deleteTarget = null",
@@ -24856,6 +24856,26 @@
           "label": "",
           "line": 40,
           "via": "CopyableValue",
+          "href": null,
+          "handler": "copy",
+          "calls": [],
+          "unresolved": true
+        },
+        {
+          "tag": "button",
+          "label": "",
+          "line": 40,
+          "via": "CopyableValue",
+          "href": null,
+          "handler": "copy",
+          "calls": [],
+          "unresolved": true
+        },
+        {
+          "tag": "button",
+          "label": "",
+          "line": 58,
+          "via": "CopyButton",
           "href": null,
           "handler": "copy",
           "calls": [],

@@ -1857,13 +1857,18 @@
       "last_seen": "Last Seen",
       "empty": "No runners registered yet.",
       "token_title": "Runner token for {name}",
-      "token_help": "Copy this token now. It is needed to connect the runner agent.",
+      "token_help": "Copy the ID and token now: the token is shown only once. Both are needed to connect the runner agent.",
       "repo_handoff": "Administrators register each runner for one repository; its token cannot claim jobs from another.",
       "open_admin": "Open runner management",
       "delete_confirm": "Delete Runner",
       "delete_warning": "Are you sure you want to delete runner \"{name}\"?",
       "repository_placeholder": "owner/repository",
-      "page_info": "Page {page} of {total}"
+      "page_info": "Page {page} of {total}",
+      "id": "ID",
+      "id_label": "Runner ID",
+      "copy_id": "Copy runner ID",
+      "config_help": "Or put both into the runner's runner.toml:",
+      "copy_config": "Copy runner.toml lines"
     },
     "settings": {
       "title": "Instance Settings",

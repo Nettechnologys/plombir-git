@@ -1,5 +1,6 @@
 <script lang="ts">
   import CopyableValue from '$lib/components/CopyableValue.svelte';
+  import CopyButton from '$lib/components/CopyButton.svelte';
   import { goto } from '$app/navigation';
   import { LatestRequestFence } from '$lib/asyncStateOwnership';
   import { createT, formatDateTime } from '$lib/i18n';
@@ -25,6 +26,10 @@
   let newRunnerLabels = $state<string[]>([]);
   let saving = $state(false);
   let registeredRunner = $state<{ id: number; token: string; name: string } | null>(null);
+  // The two keys that let `plombir-git-runner` start without registering again.
+  const runnerConfig = $derived(
+    registeredRunner ? `runner_id = ${registeredRunner.id}\ntoken = "${registeredRunner.token}"\n` : '',
+  );
   const listRequests = new LatestRequestFence<string>();
 
   $effect(() => {
@@ -173,7 +178,19 @@
         <strong>{t('admin.runners.token_title', { name: registeredRunner.name })}</strong>
         <p>{t('admin.runners.token_help')}</p>
       </div>
-      <CopyableValue value={registeredRunner.token} label={t('common.token_value')} copyLabel={t('common.copy_token')} />
+      <div class="runner-id">
+        <span class="field-label">{t('admin.runners.id_label')}</span>
+        <CopyableValue value={String(registeredRunner.id)} label={t('admin.runners.id_label')} copyLabel={t('admin.runners.copy_id')} />
+      </div>
+      <div class="runner-token">
+        <span class="field-label">{t('common.token_value')}</span>
+        <CopyableValue value={registeredRunner.token} label={t('common.token_value')} copyLabel={t('common.copy_token')} />
+      </div>
+      <p>{t('admin.runners.config_help')}</p>
+      <div class="runner-config">
+        <pre><code>{runnerConfig}</code></pre>
+        <CopyButton value={runnerConfig} label={t('admin.runners.copy_config')} />
+      </div>
     </div>
   {/if}
 
@@ -247,6 +264,7 @@
       <table class="runners-table">
         <thead>
           <tr>
+            <th>{t('admin.runners.id')}</th>
             <th>{t('admin.runners.name')}</th>
             <th>{t('admin.runners.repository')}</th>
             <th>{t('admin.runners.status')}</th>
@@ -259,6 +277,7 @@
         <tbody>
           {#each runnerList as runner (runner.id)}
             <tr>
+              <td class="muted runner-id-cell">{runner.id}</td>
               <td class="name">{runner.name}</td>
               <td class="muted">{runner.repository || t('admin.runners.unscoped')}</td>
               <td>
@@ -319,6 +338,10 @@
   .panel, .token-banner { background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
   .token-banner { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .token-banner p { color: var(--text-secondary); margin: 0.25rem 0 0.75rem; }
+  .runner-id, .runner-token { display: flex; flex-direction: column; gap: 0.35rem; margin-bottom: 0.5rem; }
+  .runner-config { display: flex; align-items: flex-start; gap: 0.25rem; }
+  .runner-config pre { flex: 1; min-width: 0; margin: 0; padding: 0.5rem 0.65rem; overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-primary); font-size: 0.85rem; }
+  .runner-id-cell { font-variant-numeric: tabular-nums; }
   .form-grid { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(220px, 1.5fr); gap: 0.75rem; align-items: end; }
   label { display: flex; flex-direction: column; gap: 0.35rem; }
   label span { color: var(--text-secondary); font-size: 0.85rem; font-weight: 600; }
