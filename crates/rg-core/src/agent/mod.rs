@@ -7,6 +7,7 @@
 //! of its pull request starts the next round on that branch: an
 //! [`iteration`].
 
+pub mod egress;
 pub mod iteration;
 pub mod job;
 pub mod profile;

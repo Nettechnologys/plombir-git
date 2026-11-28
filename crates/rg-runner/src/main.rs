@@ -98,6 +98,12 @@ async fn main() -> Result<()> {
             })
             .await?;
         }
+
+        Commands::EgressProxy { listen, allow } => {
+            let allow = rg_process::egress::AllowList::parse(&allow).map_err(anyhow::Error::msg)?;
+            let listener = tokio::net::TcpListener::bind(&listen).await?;
+            rg_process::egress::serve(listener, allow).await?;
+        }
     }
 
     Ok(())

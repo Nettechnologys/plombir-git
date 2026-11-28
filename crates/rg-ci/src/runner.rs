@@ -214,6 +214,16 @@ pub struct PipelineRunner {
     job_limits: rg_process::docker_job::JobLimits,
 }
 
+/// What a job runs with: its variables, the values its log masks, the
+/// variables it set and does not get, and — for an agent run's job — whom it
+/// may reach (ADR-0001 D8).
+type JobEnvironment = (
+    Vec<(String, String)>,
+    Vec<String>,
+    Vec<String>,
+    Option<rg_process::egress::EgressPolicy>,
+);
+
 impl PipelineRunner {
     pub fn new(
         db: DatabaseConnection,
@@ -1254,7 +1264,7 @@ impl PipelineRunner {
         } else {
             None
         };
-        let (job_environment, secret_values, ignored_variables) = self
+        let (job_environment, secret_values, ignored_variables, egress) = self
             .job_environment(
                 ci_job_token.as_deref(),
                 variables,
@@ -1346,6 +1356,15 @@ impl PipelineRunner {
             return Err(anyhow::anyhow!("{}", msg));
         }
         let has_services = !job_context.services.is_empty();
+        // An agent run's job runs only where its network can be held to the
+        // allowlist: a script in a container (ADR-0001 D8). There is no other
+        // shape of it, and any other would run with an open network.
+        if egress.is_some() && (steps.is_some() || image.is_none() || has_services) {
+            let msg = "This agent run job is not a script in a container, so its network could \
+                       not be held to the run's allowlist; it was not started.";
+            tracing::warn!(job_id, "{}", msg);
+            return Err(anyhow::anyhow!("{}", msg));
+        }
         let exec_future = async {
             if let Some(steps) = &steps {
                 self.run_job_steps(
@@ -1358,8 +1377,15 @@ impl PipelineRunner {
                 )
                 .await
             } else if let Some(img) = image {
-                self.run_job_docker(job_id, script, img, &job_environment, &secret_values)
-                    .await
+                self.run_job_docker(
+                    job_id,
+                    script,
+                    img,
+                    &job_environment,
+                    &secret_values,
+                    egress.as_ref(),
+                )
+                .await
             } else {
                 self.run_job_local(job_id, script, &job_environment, &secret_values)
                     .await
@@ -1702,6 +1728,7 @@ impl PipelineRunner {
         image: &str,
         job_environment: &[(String, String)],
         secret_values: &[String],
+        egress: Option<&rg_process::egress::EgressPolicy>,
     ) -> Result<(i32, String)> {
         let workspace_path = self.workspace_path();
 
@@ -1731,6 +1758,29 @@ impl PipelineRunner {
         let (user, user_notice) =
             rg_process::docker_job::job_user(self.docker_program.as_os_str()).await;
 
+        // An agent run's job sits alone on an internal network with its egress
+        // proxy, which connects only to the run's allowlist (ADR-0001 D8). The
+        // proxy not starting fails the job; it never runs on an open network.
+        let egress = match egress {
+            Some(policy) => {
+                match rg_process::egress::start(
+                    self.docker_program.as_os_str(),
+                    &container_name,
+                    policy,
+                )
+                .await
+                {
+                    Ok(started) => Some(started),
+                    Err(failed) => return Ok((1, failed.log)),
+                }
+            }
+            None => None,
+        };
+        let network = egress
+            .as_ref()
+            .map(rg_process::egress::StartedEgress::network);
+        let proxy = egress.as_ref().map(|_| rg_process::egress::proxy_url());
+
         // The image is found or pulled with the operator's credentials, then
         // `docker run` starts its ID with the job's variables. The hardening,
         // the mount and the environment rules are shared with the external
@@ -1746,25 +1796,39 @@ impl PipelineRunner {
                 variables: job_environment,
                 limits: &self.job_limits,
                 temp: None,
-                network: None,
+                network: network.as_deref(),
                 tool_cache: None,
+                proxy: proxy.as_deref(),
             },
         )
         .await
         {
             Ok(prepared) => prepared,
             Err(rg_process::docker_job::PrepareFailed::Refused(refused)) => {
-                return Err(refused.into())
+                if let Some(started) = egress {
+                    started.stop().await;
+                }
+                return Err(refused.into());
             }
             Err(rg_process::docker_job::PrepareFailed::ImageUnavailable(unavailable)) => {
+                if let Some(started) = egress {
+                    started.stop().await;
+                }
                 return Ok((unavailable.exit_code, unavailable.log));
             }
         };
         let mut command = prepared.command;
         let output = self
             .output_with_live_log(job_id, &mut command, secret_values)
-            .await
-            .context("failed to spawn docker run")?;
+            .await;
+        let proxy_stopped = match &egress {
+            Some(started) => started.stopped().await,
+            None => None,
+        };
+        if let Some(started) = egress {
+            started.stop().await;
+        }
+        let output = output.context("failed to spawn docker run")?;
 
         let exit_code = output.status.code().unwrap_or(-1);
         let mut log = output.log();
@@ -1782,6 +1846,10 @@ impl PipelineRunner {
         if let Some(notice) = user_notice {
             log = format!("[plombir-git-runner] {notice}\n{log}");
         }
+        if let Some(stopped) = proxy_stopped {
+            log = format!("{log}\n{stopped}");
+            return Ok((if exit_code == 0 { 1 } else { exit_code }, log));
+        }
 
         Ok((exit_code, log))
     }
@@ -1793,7 +1861,7 @@ impl PipelineRunner {
         environment_id: Option<i64>,
         secret_scope: Option<&std::collections::BTreeSet<String>>,
         token_scopes: &str,
-    ) -> Result<(Vec<(String, String)>, Vec<String>, Vec<String>)> {
+    ) -> Result<JobEnvironment> {
         let pipeline = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
             .await?
             .context("pipeline not found while preparing job environment")?;
@@ -1887,11 +1955,13 @@ impl PipelineRunner {
         }
         // An agent run's model key and its attempt's token (ADR-0001 D5): in
         // the environment and the mask, nowhere else.
+        let mut egress = None;
         if let Some(credentials) = agent_credentials {
             for (name, value) in credentials.variables {
                 env.insert(name, value);
             }
             secret_values.extend(credentials.masked);
+            egress = Some(credentials.egress);
         }
         if let Ok(path) = std::env::var("PATH") {
             env.insert("PATH".into(), path);
@@ -1907,6 +1977,7 @@ impl PipelineRunner {
             env.into_iter().collect(),
             secret_values,
             ignored.into_iter().collect(),
+            egress,
         ))
     }
 
@@ -3123,6 +3194,133 @@ mod tests {
         cache_runner_on(db, root, repository.id, "refs/heads/main").await
     }
 
+    /// The embedded runner's half of ADR-0001 D8 on a live daemon: an agent
+    /// run's job reaches the one host its allowlist names through the proxy,
+    /// nothing directly, and the proxy and its network go with the job. The
+    /// external runner's own test (`rg-runner/tests/agent_egress_live.rs`)
+    /// covers the rest of the bypasses on the same mechanism.
+    ///
+    /// The proxy image is built from a `plombir-git-runner` binary of this
+    /// tree: `PLOMBIR_GIT_RUNNER_BIN`, or `target/debug/plombir-git-runner`
+    /// once `cargo build -p rg-runner` (or that crate's tests) built it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a Docker daemon, the alpine:3 and ubuntu:24.04 images and a plombir-git-runner build"]
+    async fn the_embedded_runner_holds_an_agent_job_to_its_allowlist() {
+        fn docker(args: &[&str]) -> String {
+            let output = std::process::Command::new("docker")
+                .args(args)
+                .output()
+                .expect("docker runs");
+            assert!(
+                output.status.success(),
+                "docker {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+        let binary = std::env::var_os("PLOMBIR_GIT_RUNNER_BIN")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/debug/plombir-git-runner")
+            });
+        assert!(
+            binary.is_file(),
+            "no runner binary at {}: run `cargo build -p rg-runner` first or set \
+             PLOMBIR_GIT_RUNNER_BIN",
+            binary.display()
+        );
+        let context = tempfile::tempdir().unwrap();
+        std::fs::copy(&binary, context.path().join("plombir-git-runner")).unwrap();
+        std::fs::write(
+            context.path().join("Dockerfile"),
+            "FROM ubuntu:24.04\nCOPY plombir-git-runner /usr/local/bin/plombir-git-runner\n",
+        )
+        .unwrap();
+        let image = format!("plombir-egress-embedded-test:{}", std::process::id());
+        docker(&[
+            "build",
+            "-q",
+            "-t",
+            &image,
+            context.path().to_str().unwrap(),
+        ]);
+
+        let target = format!("plombir-egress-embedded-target-{}", std::process::id());
+        docker(&[
+            "run",
+            "-d",
+            "--name",
+            &target,
+            "alpine:3",
+            "sh",
+            "-c",
+            "while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 7\\r\\n\
+             Connection: close\\r\\n\\r\\nreached' | nc -l -p 8080 >/dev/null; done",
+        ]);
+        let mut ip = String::new();
+        for _ in 0..100 {
+            ip = docker(&[
+                "inspect",
+                "--format",
+                "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+                &target,
+            ]);
+            if ip.parse::<std::net::IpAddr>().is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut runner = cache_runner(temp.path()).await;
+        runner.docker_enabled = true;
+        let policy = rg_process::egress::EgressPolicy {
+            allow: vec![format!("{ip}:8080")],
+            proxy_image: image.clone(),
+        };
+        let script = format!(
+            "set +e\n\
+             echo \"proxied: $(wget -q -T 10 -O- http://{ip}:8080/ 2>&1)\"\n\
+             echo \"direct: $(wget -q -T 5 -Y off -O- http://{ip}:8080/ 2>&1)\"\n\
+             echo \"refused: $(wget -q -T 10 -O- http://example.com/ 2>&1)\"\n"
+        );
+        let job_id = 9_000_001;
+        let outcome = runner
+            .run_job_docker(job_id, &script, "alpine:3", &[], &[], Some(&policy))
+            .await;
+        let _removed = std::process::Command::new("docker")
+            .args(["rm", "-f", &target])
+            .output();
+        let _untagged = std::process::Command::new("docker")
+            .args(["rmi", &image])
+            .output();
+        let (code, log) = outcome.unwrap();
+        eprintln!("job exited {code}:\n{log}");
+        assert_eq!(code, 0, "{log}");
+        let line = |key: &str| {
+            log.lines()
+                .find(|line| line.starts_with(&format!("{key}:")))
+                .unwrap_or_else(|| panic!("no {key} line: {log}"))
+                .to_string()
+        };
+        assert!(line("proxied").contains("reached"), "{log}");
+        assert!(!line("direct").contains("reached"), "{log}");
+        assert!(line("refused").contains("403"), "{log}");
+        let owner = runner.job_container_name(job_id);
+        assert_eq!(
+            docker(&[
+                "network",
+                "ls",
+                "-q",
+                "--filter",
+                &format!("name={owner}-net")
+            ]),
+            "",
+            "the job's network outlived it"
+        );
+    }
+
     /// ADR-0001 D2, D5 (card_47195d097b79): a job of an agent run's pipeline
     /// is handed none of the repository's secrets — not even masked into its
     /// log list, since it never reads them — and exactly the bot's model key
@@ -3163,7 +3361,7 @@ mod tests {
                 .job_environment(None, None, None, None, DEFAULT_CI_TOKEN_SCOPES)
                 .await
         };
-        let (variables, masked, _) = read().await.unwrap();
+        let (variables, masked, _, _) = read().await.unwrap();
         assert!(variables
             .iter()
             .any(|(name, value)| name == "REPO_KEY" && value == "repo-value"));
@@ -3197,6 +3395,7 @@ mod tests {
                 timeout_secs: Some(600),
                 max_runs_per_day: None,
                 max_iterations: None,
+                egress_allow: Vec::new(),
                 repository_ids: vec![runner.repo_id],
             },
         )
@@ -3238,7 +3437,21 @@ mod tests {
         .await
         .unwrap();
 
-        let (variables, masked, _) = read().await.unwrap();
+        let (variables, masked, _, egress) = read().await.unwrap();
+        // The job's network is the run's allowlist (ADR-0001 D8), and the
+        // proxy is the instance's own image.
+        let egress = egress.expect("an agent run's job carries its network policy");
+        let allow = rg_process::egress::AllowList::parse(&egress.allow).unwrap();
+        assert!(
+            allow.admits("registry.npmjs.org", 443),
+            "{:?}",
+            egress.allow
+        );
+        assert!(!allow.admits("example.com", 443), "{:?}", egress.allow);
+        assert_eq!(
+            egress.proxy_image,
+            rg_core::agent::egress::default_proxy_image()
+        );
         let env: std::collections::BTreeMap<_, _> = variables.into_iter().collect();
         assert_eq!(
             env.get("REPO_KEY"),
@@ -3287,7 +3500,7 @@ mod tests {
         assert_eq!(running.status, "running");
 
         // Handed out again: the earlier token is gone, the new one stands.
-        let (again, _, _) = read().await.unwrap();
+        let (again, _, _, _) = read().await.unwrap();
         let second = again
             .into_iter()
             .find(|(name, _)| name == "PLOMBIR_AGENT_TOKEN")
@@ -3395,7 +3608,7 @@ mod tests {
         let read = |environment: Option<i64>| {
             let runner = &runner;
             async move {
-                let (variables, _, _) = runner
+                let (variables, _, _, _) = runner
                     .job_environment(None, None, environment, None, DEFAULT_CI_TOKEN_SCOPES)
                     .await
                     .unwrap();
@@ -3437,7 +3650,7 @@ mod tests {
         // card_e42a6d0af271: an Actions job that names one secret gets that
         // one, and every value is still masked.
         let scope = std::collections::BTreeSet::from(["REPO_KEY".to_string()]);
-        let (variables, masked, _) = runner
+        let (variables, masked, _, _) = runner
             .job_environment(
                 None,
                 None,
@@ -3473,7 +3686,7 @@ mod tests {
             (rg_core::ci::DEFAULT_ACTIONS_JOB_TOKEN_SCOPES, false),
             ("repo:read id-token:write", true),
         ] {
-            let (environment, _, _) = runner
+            let (environment, _, _, _) = runner
                 .job_environment(None, None, None, None, scopes)
                 .await
                 .unwrap();
@@ -3493,7 +3706,7 @@ mod tests {
     async fn reserved_and_invalid_job_variables_are_ignored_by_name() {
         let temp = tempfile::tempdir().unwrap();
         let runner = cache_runner(temp.path()).await;
-        let (environment, _, ignored) = runner
+        let (environment, _, ignored, _) = runner
             .job_environment(
                 None,
                 Some(r#"{"CI":"false","CI_JOB_TOKEN":"forged","BAD-NAME":"x","DEPLOY":"prod"}"#),
@@ -3556,7 +3769,7 @@ mod tests {
                 .find(|(name, _)| name == "CI_EVENT_SCHEDULE")
                 .map(|(_, value)| value.clone())
         };
-        let (environment, _, _) = runner
+        let (environment, _, _, _) = runner
             .job_environment(None, None, None, None, DEFAULT_CI_TOKEN_SCOPES)
             .await
             .unwrap();
@@ -3568,7 +3781,7 @@ mod tests {
                 .map(|(_, value)| value.as_str()),
             Some("schedule")
         );
-        let (environment, _, _) = pushed
+        let (environment, _, _, _) = pushed
             .job_environment(None, None, None, None, DEFAULT_CI_TOKEN_SCOPES)
             .await
             .unwrap();
@@ -4289,7 +4502,31 @@ case "$1" in
     rm -f "$state/container.live"
     exit 0
     ;;
+  network)
+    # An agent run's internal network (`rg_process::egress`): created,
+    # joined by its proxy, listed as gone.
+    printf '%s\n' "$*" >> "$state/network.args"
+    exit 0
+    ;;
+  ps)
+    exit 0
+    ;;
+  logs)
+    echo "plombir-git egress proxy: listening on 0.0.0.0:3128"
+    exit 0
+    ;;
+  inspect)
+    echo "running 0"
+    exit 0
+    ;;
   run)
+    for arg in "$@"; do
+      if [ "$arg" = "egress-proxy" ]; then
+        printf '%s\n' "$@" > "$state/egress.args"
+        echo proxy-container-id
+        exit 0
+      fi
+    done
     printf '%s\n' "$$" > "$state/client.pid"
     printf '%s\n' "$@" > "$state/run.args"
     for arg in "$@"; do
@@ -4616,6 +4853,7 @@ esac
                 timeout_secs: Some(600),
                 max_runs_per_day: None,
                 max_iterations: None,
+                egress_allow: Vec::new(),
                 repository_ids: vec![runner.repo_id],
             },
         )
@@ -4680,6 +4918,38 @@ esac
         assert!(
             !run_args.contains("ifp_"),
             "the token's value is on docker's command line: {run_args}"
+        );
+        // Behind its egress proxy (ADR-0001 D8): the job joined the internal
+        // network the proxy is on, named the proxy in its proxy variables, and
+        // the proxy was held to the run's allowlist.
+        let network = run_args
+            .lines()
+            .skip_while(|arg| *arg != "--network")
+            .nth(1)
+            .unwrap_or_else(|| panic!("the agent's job joined no network: {run_args}"));
+        assert!(network.ends_with("-net"), "{network}");
+        assert!(
+            run_args
+                .lines()
+                .any(|arg| arg == "HTTPS_PROXY=http://plombir-egress:3128"),
+            "{run_args}"
+        );
+        let networks = std::fs::read_to_string(fixture.root.join("network.args")).unwrap();
+        assert!(
+            networks.lines().any(
+                |line| line.starts_with("network create --internal --ipv6=false")
+                    && line.ends_with(network)
+            ),
+            "{networks}"
+        );
+        let egress = std::fs::read_to_string(fixture.root.join("egress.args")).unwrap();
+        assert!(
+            egress.lines().any(|arg| arg == "--allow"),
+            "the proxy was started with no allowlist: {egress}"
+        );
+        assert!(
+            egress.lines().any(|arg| arg == "registry.npmjs.org"),
+            "{egress}"
         );
     }
 

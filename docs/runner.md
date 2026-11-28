@@ -86,6 +86,23 @@ do: after a restart or a reboot the runner starts again with the same
 `runner.toml` and the same token. Only an administrator removing the runner
 (`DELETE /api/v1/admin/runners/{id}`, or the admin page) revokes its token.
 
+### Agent runs
+
+An agent run's job (see [`docs/agents.md`](agents.md)) runs only in Docker,
+alone on an internal network, and its one way out is an egress proxy the runner
+starts beside it from the instance's image, `ghcr.io/nettechnologys/plombir-git`
+at the server's version (the server names the image with the job). The proxy is
+this binary:
+
+```bash
+plombir-git-runner egress-proxy --listen 0.0.0.0:3128 --allow api.anthropic.com --allow registry.npmjs.org
+```
+
+It connects only to the hosts it is given — the server sends the run's list —
+and nobody needs to run it by hand. The runner must reach `ghcr.io` (or the
+mirror `[agents] egress_proxy_image` names) to pull the image once. A runner
+older than this version is not handed agent runs; it keeps taking other jobs.
+
 ### `runner.toml`
 
 `register --save` writes this file and `run` reads it. It is also what to edit by

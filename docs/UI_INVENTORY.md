@@ -23,9 +23,9 @@
 | Reachable from the browser | 325 (70%) |
 | Layout modules | 3 |
 | Pages | 76 |
-| Interactive controls | 1089 |
+| Interactive controls | 1090 |
 | Controls calling an API | 386 |
-| Controls from shared components | 431 |
+| Controls from shared components | 432 |
 | Browser sweep: scenarios / inventory entries / routes | 54 / 201 / 190 |
 | **UI routes without a web/smoke/browser test** | **21** |
 | UI routes without corpus or browser coverage | 0 |
@@ -70,8 +70,8 @@
 | `/[owner]/[repo]/blob/[...path]` | 24 | 8 | 10 |
 | `/settings/security` | 24 | 11 | 6 |
 | `/[owner]/[repo]/wiki/[title]` | 23 | 9 | 12 |
+| `/settings/agents` | 23 | 7 | 12 |
 | `/[owner]/[repo]/packages` | 22 | 11 | 11 |
-| `/settings/agents` | 22 | 7 | 11 |
 | `/[owner]/[repo]/branches` | 21 | 6 | 11 |
 | `/[owner]/[repo]/milestones` | 21 | 8 | 12 |
 | `/[owner]/[repo]/releases/new` | 20 | 5 | 10 |

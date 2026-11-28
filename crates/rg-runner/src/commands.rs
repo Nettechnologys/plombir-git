@@ -64,6 +64,7 @@ mod shared_docker_daemon_tests {
                 &first_container,
                 &rg_process::docker_job::JobLimits::default(),
                 rg_process::live_log::LiveOutput::channel().0,
+                None,
             )
             .await
         });
@@ -78,6 +79,7 @@ mod shared_docker_daemon_tests {
                 &second_container,
                 &rg_process::docker_job::JobLimits::default(),
                 rg_process::live_log::LiveOutput::channel().0,
+                None,
             )
             .await
         });
@@ -132,6 +134,7 @@ mod shared_docker_daemon_tests {
             &name,
             &rg_process::docker_job::JobLimits::default(),
             rg_process::live_log::LiveOutput::channel().0,
+            None,
         )
         .await;
         remove_job_container(&name).await;
@@ -1003,8 +1006,22 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     // What a job of steps leaves for the jobs that need it,
                     // sent with its finish.
                     let mut job_outputs = std::collections::BTreeMap::new();
+                    // An agent run's job runs only where its network can be
+                    // held to the allowlist: a script in a container
+                    // (ADR-0001 D8). Any other shape would run it with an
+                    // open network, so it is not run at all.
+                    let unconfinable = job.egress.is_some()
+                        && (job.steps.is_some() || job.image.is_none() || !job.services.is_empty());
                     let execution = async {
-                        if let Some(steps) = &job.steps {
+                        if unconfinable {
+                            (
+                                -1,
+                                "[plombir-git-runner] this agent run job is not a script in a \
+                                 container, so its network could not be held to the run's \
+                                 allowlist; it was not started"
+                                    .to_string(),
+                            )
+                        } else if let Some(steps) = &job.steps {
                             let mask =
                                 |log: &str| mask_polled_job_token(log, job.variables.as_ref());
                             let mut reporter = HttpStepReporter {
@@ -1095,6 +1112,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                             .expect("docker job has a container name"),
                                         job_limits,
                                         live,
+                                        job.egress.as_ref(),
                                     )
                                     .await
                                 } else {

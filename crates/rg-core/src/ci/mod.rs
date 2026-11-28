@@ -289,8 +289,8 @@ pub const BUILTIN_CI_VARIABLES: [&str; 15] = rg_process::job_environment::RUNNER
 /// The runner protocol of the step model, for the HTTP layer that hands jobs
 /// out — see [`rg_process::ci_steps::STEPS_PROTOCOL`].
 pub use rg_process::ci_steps::{
-    COMPOSITE_FILES_PROTOCOL, JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER,
-    SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL, STEPS_PROTOCOL,
+    COMPOSITE_FILES_PROTOCOL, EGRESS_PROTOCOL, JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES,
+    RUNNER_PROTOCOL_HEADER, SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL, STEPS_PROTOCOL,
 };
 
 /// [`rg_process::ci_steps::ActionStep::using`] of a composite action's step

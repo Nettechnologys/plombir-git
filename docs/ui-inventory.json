@@ -28903,7 +28903,7 @@
         {
           "tag": "form",
           "label": "i18n:agents.profile.enabled",
-          "line": 185,
+          "line": 188,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": "save",
@@ -28929,7 +28929,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 187,
+          "line": 190,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28939,7 +28939,7 @@
         {
           "tag": "select",
           "label": "",
-          "line": 192,
+          "line": 195,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28949,7 +28949,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 205,
+          "line": 208,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28959,7 +28959,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 220,
+          "line": 223,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28969,7 +28969,17 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 226,
+          "line": 229,
+          "via": "AgentProfilePanel",
+          "href": null,
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "textarea",
+          "label": "",
+          "line": 234,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28979,7 +28989,7 @@
         {
           "tag": "button",
           "label": "i18n:agents.profile.saving",
-          "line": 246,
+          "line": 259,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28989,7 +28999,7 @@
         {
           "tag": "button",
           "label": "i18n:agents.deleting",
-          "line": 250,
+          "line": 263,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": "remove",

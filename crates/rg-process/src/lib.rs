@@ -16,6 +16,7 @@ pub mod ci_services;
 pub mod ci_steps;
 pub mod client_policy;
 pub mod docker_job;
+pub mod egress;
 pub mod image_reference;
 pub mod job_environment;
 pub mod live_log;

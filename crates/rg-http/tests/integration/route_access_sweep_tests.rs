@@ -1133,6 +1133,7 @@ async fn seed_owner_rows(fx: &Fixture, db: &rg_db::DatabaseConnection, owner_id:
             timeout_secs: None,
             max_runs_per_day: None,
             max_iterations: None,
+            egress_allow: Vec::new(),
             repository_ids: Vec::new(),
         },
     )

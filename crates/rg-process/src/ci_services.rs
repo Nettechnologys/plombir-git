@@ -499,6 +499,90 @@ async fn bounded(command: &mut tokio::process::Command) -> Option<String> {
     }
 }
 
+/// The name of the container of `owner`'s service keyed `key`.
+pub(crate) fn service_container_name(owner: &str, key: &str) -> String {
+    container_name(owner, key)
+}
+
+/// The labels everything started for `owner`'s job carries: what
+/// [`remove_services_of`] and [`sweep_orphans`] find it by.
+pub(crate) fn owner_labels(owner: &str) -> Vec<String> {
+    match Starter::this_process() {
+        Some(starter) => starter.labels(owner),
+        None => vec!["--label".to_string(), format!("{OWNER_LABEL}={owner}")],
+    }
+}
+
+/// `<owner>-net` as an `--internal` network without IPv6 — no route off it —
+/// for an agent run's job and its egress proxy (`crate::egress`). Owned like a
+/// job's services: stopping or dropping what this returns removes the network
+/// and every container labelled for `owner`.
+pub(crate) async fn start_internal_network(
+    program: &OsStr,
+    owner: &str,
+) -> Result<StartedServices, String> {
+    remove_services_of(program, owner).await;
+    let network = network_name(owner);
+    let mut args = vec![
+        "network".to_string(),
+        "create".to_string(),
+        "--internal".to_string(),
+        "--ipv6=false".to_string(),
+    ];
+    args.extend(owner_labels(owner));
+    args.push(network.clone());
+    run_docker(program, &args)
+        .await
+        .map_err(|log| format!("creating the job's internal network {network} failed:\n{log}"))?;
+    Ok(StartedServices {
+        program: program.to_os_string(),
+        owner: owner.to_string(),
+        log: String::new(),
+        armed: true,
+    })
+}
+
+/// Run one `docker` call in the operator's environment, bounded: its stdout
+/// when it succeeded, everything it printed when it did not.
+pub(crate) async fn run_docker<S: AsRef<OsStr>>(
+    program: &OsStr,
+    args: &[S],
+) -> Result<String, String> {
+    let mut command = cli(program);
+    command.args(args);
+    match tokio::time::timeout(CLEANUP_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        Ok(Ok(output)) => Err(format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )),
+        Ok(Err(error)) => Err(format!("`docker` could not be run: {error}")),
+        Err(_) => Err(format!(
+            "`docker` did not answer within {}s",
+            CLEANUP_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// Everything one bounded `docker` call printed, on both streams, whether it
+/// succeeded or not — for `docker logs`, which hands a container's stderr to
+/// its own.
+pub(crate) async fn docker_text(program: &OsStr, args: &[&str]) -> String {
+    let mut command = cli(program);
+    command.args(args);
+    match tokio::time::timeout(CLEANUP_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) => format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        _ => String::new(),
+    }
+}
+
 /// Who is starting services: this machine, this boot, this process.
 struct Starter {
     host: String,

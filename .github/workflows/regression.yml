@@ -240,6 +240,21 @@ jobs:
           | test(/^ci_steps::services_docker_tests::/)
           | test(ci_services::tests::the_sweep_removes_a_dead_runners_container_and_network_on_a_real_daemon)'
 
+      # An agent run's job behind its egress proxy on a real daemon (ADR-0001
+      # D8, card_497ae4d54439): the proxy image is built from this tree's
+      # runner binary, and the job reaches its allowlist through the proxy and
+      # nothing else — not directly, not over IPv6, not the internet, not a
+      # name it maps itself; a stopped or missing proxy fails the job. The
+      # external runner's path first, whose test build leaves the binary the
+      # embedded runner's test builds its image from.
+      - name: Run agent egress network test (external runner)
+        run: >-
+          cargo nextest run -p rg-runner --test agent_egress_live --run-ignored only
+      - name: Run agent egress network test (embedded runner)
+        run: >-
+          cargo nextest run -p rg-ci --run-ignored only
+          -E 'test(runner::tests::the_embedded_runner_holds_an_agent_job_to_its_allowlist)'
+
       # The real `actions/setup-node` and `actions/setup-go`, pinned by commit,
       # fetched from github.com, packed and run with Node by the step runner
       # (card_a1290adf28fd). `#[ignore]`d: it needs the network and Node.js,

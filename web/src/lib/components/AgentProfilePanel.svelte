@@ -50,6 +50,7 @@
   let maxRunsPerDay = $state(20);
   let maxIterations = $state(5);
   let repositories = $state('');
+  let egressAllow = $state('');
 
   function fill(next: AgentProfile | null) {
     profile = next;
@@ -64,6 +65,7 @@
     maxRunsPerDay = next?.max_runs_per_day ?? 20;
     maxIterations = next?.max_iterations ?? 5;
     repositories = (next?.repositories ?? []).join('\n');
+    egressAllow = (next?.egress_allow ?? []).join('\n');
     if (next) agentsEnabled = next.agents_enabled;
   }
 
@@ -117,6 +119,7 @@
         timeout_secs: Math.round(timeoutMinutes * 60),
         max_runs_per_day: maxRunsPerDay,
         max_iterations: maxIterations,
+        egress_allow: splitList(egressAllow),
         repositories: splitList(repositories),
       });
       if (!requests.owns(claim, username)) return;
@@ -225,6 +228,16 @@
           {t('agents.profile.repositories')}
           <textarea bind:value={repositories} rows="3" placeholder="alice/app" disabled={saving}></textarea>
           <span class="muted small">{t('agents.profile.repositories_hint')}</span>
+        </label>
+        <label class="wide">
+          {t('agents.profile.egress_allow')}
+          <textarea class="egress-allow" bind:value={egressAllow} rows="3" placeholder={t('agents.profile.egress_allow_placeholder')} disabled={saving}></textarea>
+          <span class="muted small">
+            {t('agents.profile.egress_allow_hint')}
+            {#if profile?.egress_allow_default?.length}
+              <span class="egress-default">{profile.egress_allow_default.join(', ')}</span>
+            {/if}
+          </span>
         </label>
         <label>
           {t('agents.profile.runner_tags')}

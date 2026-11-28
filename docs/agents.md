@@ -210,8 +210,11 @@ docker = true                              # or an external runner that runs Doc
 enabled = true
 ```
 
-A run only ever starts in a Docker container. An instance with neither Docker
-for CI nor an external runner refuses, and the bot says so on the issue.
+A run only ever starts in a Docker container, behind its egress proxy. An
+instance with neither Docker for CI nor an external runner refuses, and the bot
+says so on the issue. The runner pulls the proxy image,
+`ghcr.io/nettechnologys/plombir-git` at the server's version, the first time;
+an external runner must be of this version or newer to be handed a run.
 
 ### Give the bot a profile
 
@@ -327,9 +330,28 @@ that it is hidden. The comments, reviews and line comments it lists are only
 those of people with write access. Global search is not among its tools; it
 searches this repository's code instead.
 
-What this version does not stop: **the agent's container can reach the
-internet.** An instruction that gets through can send out what the agent sees —
-the repository's code and the model key. Assign issues whose text you have
-read, keep the model key's spending limit low, and do not turn agent runs on
-for repositories whose code must not leave the building. Network isolation of
-the run is planned separately.
+**The agent's container reaches only an allowlist.** It runs alone on an
+internal Docker network with no route out and no IPv6; external names do not
+resolve in it. Its one way out is an egress proxy in a sidecar container, which
+connects only to:
+
+- this instance, at its `external_url`;
+- the model API of the preset (`api.anthropic.com` for Claude Code,
+  `api.openai.com` for Codex);
+- the package registries: npm, PyPI, crates.io and the Go module proxy;
+- the hosts you add to the profile under *Network*, one per line: `host`,
+  `host:port` or `*.domain`. A custom profile adds its model API here.
+
+The proxy resolves names itself and refuses an address unless that address is
+itself on the list, so an entry in the container's `/etc/hosts`, a direct
+connection without the proxy variables, or an IPv6 address gets nowhere. The
+isolation holds for everything in the container — the agent, its MCP client,
+git, a hook. If the proxy cannot start, the run fails before the agent starts;
+if it stops mid-run, the run fails and says so. It never runs on an open
+network instead. The proxy runs from this instance's own image at the server's
+version (`[agents] egress_proxy_image` names a mirror), and an external runner
+older than this version is not handed agent runs.
+
+What the list does not stop: the allowed hosts are still channels. The model
+API takes whatever the agent sends it and a registry takes a package. Assign
+issues whose text you have read and keep the model key's spending limit low.

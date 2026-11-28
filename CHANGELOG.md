@@ -8,6 +8,23 @@ This project records user-facing changes here. The format follows
 
 ### Added
 
+- An agent run's container reaches only an allowlist: it runs alone on an
+  internal Docker network without IPv6 or outside DNS, and its one way out is
+  an egress proxy beside it that connects to the instance, the model API of
+  the preset, the package registries (npm, PyPI, crates.io, the Go proxy) and
+  the hosts the profile adds (`egress_allow`, *Network* on the profile). The
+  proxy resolves names itself and refuses unlisted addresses; a proxy that
+  does not start fails the run before the agent starts, one that stops fails
+  it with the reason. Both runners do this; the proxy runs from the
+  instance's own image at the server's version (`[agents]
+  egress_proxy_image` names a mirror, `plombir-git-runner egress-proxy` is
+  the program). Runner protocol 7: an older external runner is not handed
+  agent runs.
+- MCP tool `list_issue_comments` pages an issue's comments, oldest first;
+  `GET …/issues/{number}/comments` takes an optional `page` / `per_page`. An
+  agent run's token sees only the comments of people with write access, and a
+  short page is the last one.
+
 - Mentioning the bot in a review or a line comment on its own open pull
   request starts its next round on that branch: the run's token writes that
   one branch, its task holds the review comments the bot has not worked on yet
@@ -28,8 +45,7 @@ This project records user-facing changes here. The format follows
   pull request.
 - `docs/agents.md` has *Assign an issue to your agent*: what the instance
   needs, the presets and the CLI versions their flags were checked against,
-  the limits, and what the agent can and cannot do — including that its
-  container reaches the internet in this version.
+  the limits, and what the agent can and cannot do.
 
 - With `[agents] enabled = true`, assigning an issue to a bot whose agent
   profile lists the repository queues an `agent_run` pipeline built from the
@@ -104,6 +120,14 @@ This project records user-facing changes here. The format follows
 
 ### Security
 
+- A person's push onto a branch under an agent run's write prefix starts no
+  `push` pipeline: the branch carries the agent's workflow files, and its CI
+  runs through the pull request and a person's approval of the head.
+- An agent run's token reads the title and body of an issue or pull request
+  only when it is the run's own or a person with write access wrote it
+  (`get_issue`, `get_pr`, `ai_list_issues`, `ai_list_prs`); anybody else's
+  comes back as a marker, and every comment, review and line comment it reads
+  is sanitised like its task. Global `search` is no longer among a run's tools.
 - Move the web UI to SvelteKit 3.4.1 and adapter-static 4.0.1 for
   GHSA-pfhg-q3qv-9q6r, GHSA-27mw-82g8-phjj, GHSA-mw6w-2fmv-pvw3,
   GHSA-3r8g-jcqq-3p5j, GHSA-6cf5-gc4q-fm3x, GHSA-rqp5-r3wg-vg35 and

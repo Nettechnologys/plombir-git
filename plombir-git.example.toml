@@ -207,9 +207,10 @@ attestation_enabled = false
 # Let a person hand an issue to a bot: assigning the issue to a bot whose owner
 # set up an agent profile starts the agent on a runner, under the bot's name,
 # and a person still approves what it opens. Opt-in, because the agent reads
-# text other people wrote and, in this version, has open network access from
-# its container. Profiles can be edited either way; this decides whether they
-# ever run.
+# text other people wrote. Its container reaches only this instance, the model
+# API of its preset, the package registries and what the bot's profile adds,
+# through an egress proxy beside it. Profiles can be edited either way; this
+# decides whether they ever run.
 enabled = false
 # Ceilings over every bot's profile: a profile may ask for less, never more.
 # Runs one bot may start in a UTC day (a profile allows 20 by default).
@@ -217,6 +218,12 @@ max_runs_per_day = 500
 # The longest one run may take, in seconds (a profile allows 30 minutes by
 # default).
 max_timeout_secs = 14400
+# The image the egress proxy of every run starts from. The default is this
+# instance's own image at this server's version,
+# ghcr.io/nettechnologys/plombir-git:<version>; name a mirror of it for a
+# runner that cannot pull from ghcr.io. It must carry
+# /usr/local/bin/plombir-git-runner.
+# egress_proxy_image = "registry.example.com/mirror/plombir-git:<version>"
 
 [rate_limit]
 max = 0          # 0 = disabled (global per-IP limit for every request)

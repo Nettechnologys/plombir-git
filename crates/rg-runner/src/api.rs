@@ -115,6 +115,10 @@ pub struct PollJobResponse {
     /// gets only its own; `None` for a job that does not scope them.
     #[serde(default)]
     pub(crate) secrets: Option<std::collections::BTreeSet<String>>,
+    /// For an agent run's job: whom it may reach, through the egress proxy
+    /// this runner starts beside it (ADR-0001 D8).
+    #[serde(default)]
+    pub(crate) egress: Option<rg_process::egress::EgressPolicy>,
 }
 
 /// Per-request timeout for the heartbeat call.

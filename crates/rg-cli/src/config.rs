@@ -333,6 +333,11 @@ pub(crate) struct AgentsConfig {
     /// timeout. Default [`DEFAULT_AGENTS_MAX_TIMEOUT_SECS`].
     #[serde(default)]
     pub(crate) max_timeout_secs: Option<i64>,
+    /// The image every run's egress proxy starts from (ADR-0001 D8). Default
+    /// the instance's own image at this server's version,
+    /// `rg_core::agent::egress::default_proxy_image`.
+    #[serde(default)]
+    pub(crate) egress_proxy_image: Option<String>,
 }
 
 /// `[agents]` ceilings, each checked against the range a profile itself may
@@ -2596,7 +2601,14 @@ mod tests {
     /// rows that happen to be right today — a new `key = 42` line is either
     /// paired with the code that produces the 42, or declared here with a
     /// reason.
-    const TEMPLATE_VALUES_NOT_DEFAULTS: [(&str, &str, &str, &str); 33] = [
+    const TEMPLATE_VALUES_NOT_DEFAULTS: [(&str, &str, &str, &str); 34] = [
+        (
+            "plombir-git.example.toml",
+            "agents",
+            "egress_proxy_image",
+            "an example mirror; the default is this server's own image at its version, which \
+             changes with every release and so cannot be a line in the template",
+        ),
         (
             "plombir-git.example.toml",
             "observability",

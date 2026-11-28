@@ -37,6 +37,11 @@ export interface AgentProfile {
   timeout_secs: number;
   max_runs_per_day: number;
   max_iterations: number;
+  /** Hosts the profile adds to its runs' network allowlist. */
+  egress_allow: string[];
+  /** What every run of this preset may reach before the profile adds any:
+   * the instance, the model API, the package registries. */
+  egress_allow_default: string[];
   /** `owner/name`, as each repository is called now. */
   repositories: string[];
   /** Whether this instance starts agent runs at all (`[agents].enabled`). */
@@ -60,6 +65,8 @@ export interface AgentProfileInput {
   timeout_secs?: number;
   max_runs_per_day?: number;
   max_iterations?: number;
+  /** `host`, `host:port` or `*.domain`; the whole list is the new value. */
+  egress_allow?: string[];
   repositories: string[];
 }
 

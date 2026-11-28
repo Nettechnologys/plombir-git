@@ -126,6 +126,14 @@ pub struct PollJobResponse {
     /// any. Absent for a job that does not scope its secrets.
     #[serde(skip_serializing_if = "Option::is_none")]
     secrets: Option<std::collections::BTreeSet<String>>,
+    /// For an agent run's job: the hosts it may reach and the image of the
+    /// egress proxy the runner starts beside it (ADR-0001 D8). Only a runner
+    /// that speaks [`rg_core::ci::EGRESS_PROTOCOL`] is ever handed one; it
+    /// runs the job on an internal network with that proxy as its only way
+    /// out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    egress: Option<rg_core::agent::egress::EgressPolicy>,
 }
 
 /// The job context as `pipeline_jobs.job_context` stores it.
@@ -525,6 +533,7 @@ pub async fn poll_job(
     let scopes_secrets = protocol >= rg_core::ci::SCOPED_SECRETS_PROTOCOL;
     let runs_javascript = protocol >= rg_core::ci::JS_ACTIONS_PROTOCOL;
     let fetches_composite_files = protocol >= rg_core::ci::COMPOSITE_FILES_PROTOCOL;
+    let confines_egress = protocol >= rg_core::ci::EGRESS_PROTOCOL;
 
     // Use tokio::time::timeout to wrap a polling loop
     let poll_future = async {
@@ -566,6 +575,11 @@ pub async fn poll_job(
                     }
                     if !fetches_composite_files && runs_composite_with_files(&resp) {
                         return Err(composite_files_protocol_refusal(runner_id, &job));
+                    }
+                    // A runner that cannot hold an agent run's job to its
+                    // allowlist would run it with an open network.
+                    if resp.egress.is_some() && !confines_egress {
+                        return Err(egress_protocol_refusal(runner_id, &job));
                     }
                     // Everything the response needs is prepared before the
                     // irreversible claim. The long-poll future can be dropped
@@ -796,6 +810,29 @@ fn composite_files_protocol_refusal(
                 "job #{} ({}) runs a composite action that reads its own directory \
                  (github.action_path), and this runner does not fetch an action's files for \
                  it. Upgrade plombir-git-runner; the job waits for a runner that can run it.",
+                job.id, job.name
+            ),
+        })),
+    )
+        .into_response()
+}
+
+/// [`steps_protocol_refusal`] for a runner that cannot hold an agent run's
+/// job to its network allowlist (ADR-0001 D8): it would run the agent on the
+/// daemon's open network.
+fn egress_protocol_refusal(runner_id: i64, job: &rg_db::entities::pipeline_job::Model) -> Response {
+    tracing::warn!(
+        runner_id,
+        job_id = job.id,
+        "poll_job: refused an agent run's job to a runner that cannot confine its network"
+    );
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        Json(serde_json::json!({
+            "error": format!(
+                "job #{} ({}) is an agent run, which runs only behind its egress proxy, and this \
+                 runner cannot start one. Upgrade plombir-git-runner; the job waits for a \
+                 runner that can run it.",
                 job.id, job.name
             ),
         })),
@@ -1077,7 +1114,7 @@ async fn add_server_variables(
     secret_scope: Option<&std::collections::BTreeSet<String>>,
     token_scopes: &str,
     variables: &mut serde_json::Map<String, serde_json::Value>,
-) -> Result<(Vec<String>, Option<rg_core::agent::job::PreparedToken>), Response> {
+) -> Result<(Vec<String>, Option<AgentHandOut>), Response> {
     let pipeline_id = pipeline.id;
     for reserved in rg_core::ci::BUILTIN_CI_VARIABLES {
         variables.remove(reserved);
@@ -1192,6 +1229,13 @@ async fn add_server_variables(
     Ok((mask_secrets, run_token))
 }
 
+/// What an agent run's job takes with it beyond its variables: the attempt
+/// token the winning claim stores, and its network policy.
+struct AgentHandOut {
+    token: rg_core::agent::job::PreparedToken,
+    egress: rg_core::agent::egress::EgressPolicy,
+}
+
 /// An agent run's model key and attempt token, laid into `variables` and
 /// `mask` (ADR-0001 D5, card_47195d097b79). A job whose attempt the run has
 /// moved past, or whose run is over, is settled failed with the reason and
@@ -1201,7 +1245,7 @@ async fn agent_run_variables(
     pipeline: &rg_db::entities::pipeline::Model,
     mask: &mut Vec<String>,
     variables: &mut serde_json::Map<String, serde_json::Value>,
-) -> Result<Option<rg_core::agent::job::PreparedToken>, Response> {
+) -> Result<Option<AgentHandOut>, Response> {
     let credentials = rg_core::agent::job::job_credentials(
         &state.db,
         &state.encryption_key,
@@ -1224,7 +1268,10 @@ async fn agent_run_variables(
                 variables.insert(name, serde_json::json!(value));
             }
             mask.extend(credentials.masked);
-            Ok(Some(credentials.token))
+            Ok(Some(AgentHandOut {
+                token: credentials.token,
+                egress: credentials.egress,
+            }))
         }
         Some(Err(rg_core::agent::job::NotHandedOut(why))) => {
             let log = format!("This agent run job was not started: {why}.");
@@ -1276,7 +1323,7 @@ async fn prepare_dispatch(
             return Err(AppError::internal("invalid stored job context").into_response());
         }
     };
-    let (mask_secrets, run_token) = add_server_variables(
+    let (mask_secrets, agent) = add_server_variables(
         state,
         &job,
         &pipeline,
@@ -1359,8 +1406,9 @@ async fn prepare_dispatch(
         artifact_name,
         artifact_paths,
         timeout: rg_core::ci::dispatched_job_timeout_secs(timeout_secs),
+        egress: agent.as_ref().map(|agent| agent.egress.clone()),
     };
-    Ok((resp, encrypted_mask, run_token))
+    Ok((resp, encrypted_mask, agent.map(|agent| agent.token)))
 }
 
 /// Claim a prepared job for `runner_id`: `Ok(false)` when another poller or a

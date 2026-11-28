@@ -41,6 +41,8 @@ pub const MAX_RUNNER_TAGS: usize = 16;
 pub const MAX_COMMAND_CHARS: usize = 8192;
 /// A model API key. Real ones are a few hundred characters at most.
 pub const MAX_MODEL_KEY_CHARS: usize = 4096;
+/// Hosts a profile may add to its runs' network allowlist.
+pub const MAX_EGRESS_ENTRIES: usize = 64;
 
 /// What the bot runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +151,9 @@ pub struct ProfileUpdate {
     pub timeout_secs: Option<i64>,
     pub max_runs_per_day: Option<i64>,
     pub max_iterations: Option<i64>,
+    /// Hosts the bot's runs may reach on top of the instance's list
+    /// (`rg_process::egress::AllowList` entries); empty adds none.
+    pub egress_allow: Vec<String>,
     /// Already resolved and checked by the caller (see the module docs).
     pub repository_ids: Vec<i64>,
 }
@@ -168,6 +173,15 @@ impl SavedProfile {
     /// The stored labels, split back out of the column.
     pub fn runner_tags(&self) -> Vec<String> {
         split_tags(self.profile.runner_tags.as_deref())
+    }
+
+    /// The hosts the profile adds to its runs' allowlist, one per stored line.
+    pub fn egress_allow(&self) -> Vec<String> {
+        self.profile
+            .egress_allow
+            .as_deref()
+            .map(|lines| lines.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -283,6 +297,8 @@ fn validated_row(
         MAX_ITERATIONS,
     )?;
 
+    let egress_allow = egress_allow(&update.egress_allow)?;
+
     if update.repository_ids.len() > MAX_REPOSITORIES {
         return Err(invalid_request(format!(
             "an agent profile may list at most {MAX_REPOSITORIES} repositories"
@@ -316,9 +332,27 @@ fn validated_row(
         timeout_secs,
         max_runs_per_day,
         max_iterations,
+        egress_allow,
         created_at: existing.map_or(now, |profile| profile.created_at),
         updated_at: now,
     })
+}
+
+/// The allowlist entries as stored — trimmed, blank ones dropped, one per
+/// line — or the first one the proxy could not read.
+fn egress_allow(entries: &[String]) -> Result<Option<String>> {
+    let entries: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if entries.len() > MAX_EGRESS_ENTRIES {
+        return Err(invalid_request(format!(
+            "an agent profile may add at most {MAX_EGRESS_ENTRIES} hosts to its network allowlist"
+        )));
+    }
+    rg_process::egress::AllowList::parse(&entries).map_err(invalid_request)?;
+    Ok((!entries.is_empty()).then(|| entries.join("\n")))
 }
 
 fn trimmed(value: Option<&str>) -> Option<String> {
@@ -400,6 +434,7 @@ mod tests {
             timeout_secs: None,
             max_runs_per_day: None,
             max_iterations: None,
+            egress_allow: Vec::new(),
             repository_ids: Vec::new(),
         }
     }
@@ -423,6 +458,50 @@ mod tests {
             (None, None, None)
         );
         assert!(!row.enabled);
+    }
+
+    #[test]
+    fn the_hosts_a_profile_adds_to_its_runs_network_are_checked_and_kept_one_per_line() {
+        let mut with_hosts = update("claude_code");
+        with_hosts.egress_allow = vec![
+            " api.example.test ".to_owned(),
+            String::new(),
+            "*.pkg.example.test:8443".to_owned(),
+        ];
+        let row = validated_row(&KEY, 1, None, &with_hosts).unwrap();
+        assert_eq!(
+            row.egress_allow.as_deref(),
+            Some("api.example.test\n*.pkg.example.test:8443")
+        );
+        let saved = SavedProfile {
+            profile: row,
+            repository_ids: Vec::new(),
+        };
+        assert_eq!(
+            saved.egress_allow(),
+            ["api.example.test", "*.pkg.example.test:8443"]
+        );
+        assert_eq!(
+            validated_row(&KEY, 1, None, &update("claude_code"))
+                .unwrap()
+                .egress_allow,
+            None
+        );
+
+        for (entry, why) in [
+            ("https://evil.test/x", "not a URL"),
+            ("evil.test:0", "1-65535"),
+            ("*.com", "dot"),
+        ] {
+            let mut bad = update("claude_code");
+            bad.egress_allow = vec![entry.to_owned()];
+            assert!(refusal(&bad).contains(why), "{entry}: {}", refusal(&bad));
+        }
+        let mut too_many = update("claude_code");
+        too_many.egress_allow = (0..=MAX_EGRESS_ENTRIES)
+            .map(|i| format!("h{i}.example.test"))
+            .collect();
+        assert!(refusal(&too_many).contains("at most"));
     }
 
     #[test]

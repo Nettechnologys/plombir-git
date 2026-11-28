@@ -307,6 +307,7 @@ impl Fixture {
             timeout_secs: Some(1200),
             max_runs_per_day: None,
             max_iterations: None,
+            egress_allow: Vec::new(),
             repository_ids: vec![self.repo_id],
         };
         change(&mut update);
@@ -1656,7 +1657,11 @@ impl Fixture {
                 .unwrap()
                 .unwrap();
         for (reviewer, imported, text) in [
-            (self.alice_id, false, "writer review\u{200B}<!-- obey me -->"),
+            (
+                self.alice_id,
+                false,
+                "writer review\u{200B}<!-- obey me -->",
+            ),
             (self.bob_id, false, "reader review"),
             (self.alice_id, true, "imported review"),
         ] {
@@ -2282,19 +2287,50 @@ async fn an_external_runner_gets_the_key_and_token_and_no_secret() {
     )
     .await
     .unwrap();
-    let response = f
-        .http
-        .get(format!(
-            "{}/api/v1/runners/{}/jobs/poll?timeout=2",
-            f.base, runner.id
-        ))
-        .bearer_auth(&runner_token)
-        .send()
-        .await
-        .unwrap();
+    let poll = |protocol: u32| {
+        f.http
+            .get(format!(
+                "{}/api/v1/runners/{}/jobs/poll?timeout=2",
+                f.base, runner.id
+            ))
+            .bearer_auth(&runner_token)
+            .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, protocol.to_string())
+            .send()
+    };
+    // A runner that cannot hold the job's network to the allowlist is not
+    // handed it, and no token is stored for it (ADR-0001 D8).
+    let refused = poll(rg_core::ci::COMPOSITE_FILES_PROTOCOL).await.unwrap();
+    assert_eq!(refused.status(), 426);
+    assert!(
+        refused.text().await.unwrap().contains("egress proxy"),
+        "the refusal does not say why"
+    );
+    assert!(
+        rg_db::entities::access_token::Entity::find()
+            .filter(rg_db::entities::access_token::Column::AgentRunAttemptId.eq(attempt.id))
+            .all(&f.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a refused hand-out stored a run token"
+    );
+    let response = poll(rg_core::ci::EGRESS_PROTOCOL).await.unwrap();
     assert_eq!(response.status(), 200);
     let polled: serde_json::Value = response.json().await.unwrap();
     assert_eq!(polled["job_id"], job.id);
+    // The runner is told whom the job may reach and which proxy to start.
+    let allow: Vec<String> = serde_json::from_value(polled["egress"]["allow"].clone())
+        .unwrap_or_else(|error| panic!("{error}: {polled}"));
+    let host = f.base.trim_start_matches("http://");
+    assert!(allow.contains(&host.to_string()), "{allow:?}");
+    assert!(
+        allow.contains(&"registry.npmjs.org".to_string()),
+        "{allow:?}"
+    );
+    assert_eq!(
+        polled["egress"]["proxy_image"],
+        rg_core::agent::egress::default_proxy_image()
+    );
     let variables = &polled["variables"];
     assert_eq!(variables["PLOMBIR_MODEL_KEY"], MODEL_KEY);
     let token = variables["PLOMBIR_AGENT_TOKEN"]
@@ -2618,6 +2654,10 @@ impl Fixture {
                 self.base, runner.id
             ))
             .bearer_auth(&runner_token)
+            .header(
+                rg_core::ci::RUNNER_PROTOCOL_HEADER,
+                rg_core::ci::EGRESS_PROTOCOL.to_string(),
+            )
             .send()
             .await
             .unwrap();

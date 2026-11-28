@@ -89,7 +89,8 @@ async fn upsert_once(
         model_key_encrypted,
         timeout_secs,
         max_runs_per_day,
-        max_iterations
+        max_iterations,
+        egress_allow
     );
     if before_repos != new_repos {
         changed.push("repositories".into());

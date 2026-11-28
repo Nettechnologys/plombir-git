@@ -2636,6 +2636,7 @@ async fn agent_profile_round_trip_is_portable() {
             timeout_secs: Some(rg_core::agent::profile::MAX_TIMEOUT_SECS),
             max_runs_per_day: None,
             max_iterations: None,
+            egress_allow: Vec::new(),
             repository_ids,
         }
     };

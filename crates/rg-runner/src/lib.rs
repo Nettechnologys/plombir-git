@@ -34,6 +34,14 @@ pub use commands::{cmd_register, cmd_run, RegisterCommand, RunCommand};
 /// runner, so the signal is a parameter — `cmd_run` supplies the real one.
 pub use commands::{run_jobs_until_shutdown, run_jobs_until_shutdown_checking_every};
 
+/// One job container as the poll loop runs it — behind the egress proxy of
+/// [`rg_process::egress`] when the job is an agent run's.
+///
+/// Public for the reason [`run_jobs_until_shutdown`] is: the proof lives in a
+/// test of its own, `tests/agent_egress_live.rs`, which drives this path on a
+/// live Docker daemon with a proxy image built from this crate's binary.
+pub use executor::run_job_docker;
+
 /// The job container ceiling [`run_jobs_until_shutdown`] takes, re-exported so
 /// a caller of the loop does not need `rg-process` for its one argument.
 pub use rg_process::docker_job::JobLimits;

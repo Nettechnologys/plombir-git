@@ -125,6 +125,19 @@ pub(crate) enum Commands {
         #[arg(long, default_value = "~/.plombir-git/runner.toml")]
         config: String,
     },
+
+    /// Run the egress proxy of an agent run's job (ADR-0001 D8). A runner
+    /// starts it in a sidecar container; it is not meant to be run by hand.
+    EgressProxy {
+        /// Address to listen on, `host:port`
+        #[arg(long)]
+        listen: String,
+
+        /// A host the job may reach: `host`, `host:port` or `*.domain`;
+        /// repeatable
+        #[arg(long = "allow")]
+        allow: Vec<String>,
+    },
 }
 
 #[cfg(test)]
@@ -173,6 +186,7 @@ mod tests {
 
             let label = match cli.command {
                 Commands::Register { label, .. } | Commands::Run { label, .. } => label,
+                Commands::EgressProxy { .. } => unreachable!("parsed {subcommand}"),
             };
             assert_eq!(label, ["gpu,a100", " linux "]);
         }

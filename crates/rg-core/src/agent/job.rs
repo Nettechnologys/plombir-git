@@ -119,6 +119,10 @@ pub struct JobCredentials {
     pub masked: Vec<String>,
     /// The token's row, for the hand-out to store.
     pub token: PreparedToken,
+    /// Whom the job may reach, through the egress proxy the runner starts
+    /// beside it (ADR-0001 D8, [`super::egress`]). A runner that cannot hold
+    /// the job to it does not run the job.
+    pub egress: rg_process::egress::EgressPolicy,
 }
 
 /// Why an agent run's job gets nothing.
@@ -253,9 +257,11 @@ pub async fn job_credentials(
         }
         masked.push(model_key);
     }
+    let egress = super::egress::policy(preset, &server_url, &saved);
     Ok(Some(Ok(JobCredentials {
         variables,
         masked,
+        egress,
         token: PreparedToken {
             raw,
             attempt_id: attempt.id,
