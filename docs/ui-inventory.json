@@ -693,7 +693,8 @@
       "handler": "api::agent_profiles::put_agent_profile",
       "testedIn": [
         "rust",
-        "web"
+        "web",
+        "smoke"
       ],
       "reachedFromUi": true
     },
@@ -1500,9 +1501,13 @@
       "handler": "api::agent_runs::cancel_agent_run",
       "testedIn": [
         "rust",
-        "web"
+        "web",
+        "browser"
       ],
-      "reachedFromUi": true
+      "reachedFromUi": true,
+      "browserScenarios": [
+        "agent-run-cancel"
+      ]
     },
     {
       "method": "POST",
@@ -10196,7 +10201,11 @@
               "matched": true,
               "testedIn": [
                 "rust",
-                "web"
+                "web",
+                "browser"
+              ],
+              "browserScenarios": [
+                "agent-run-cancel"
               ]
             },
             {
@@ -28910,7 +28919,8 @@
               "matched": true,
               "testedIn": [
                 "rust",
-                "web"
+                "web",
+                "smoke"
               ]
             }
           ],
@@ -29127,7 +29137,11 @@
               "matched": true,
               "testedIn": [
                 "rust",
-                "web"
+                "web",
+                "browser"
+              ],
+              "browserScenarios": [
+                "agent-run-cancel"
               ]
             }
           ],
@@ -30720,10 +30734,10 @@
       "owner",
       "outsider"
     ],
-    "scenarios": 53,
+    "scenarios": 54,
     "inventoryEntries": 873,
-    "coveredEntries": 199,
-    "coveredRoutes": 189,
+    "coveredEntries": 201,
+    "coveredRoutes": 190,
     "maxUiRoutesWithoutFrontendTest": 21
   }
 }

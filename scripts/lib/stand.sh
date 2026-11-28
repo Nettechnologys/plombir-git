@@ -336,7 +336,16 @@ stand_start_frontend() {
   fi
 
   STAND_FRONTEND_LOG="${STAND_WORK_DIR}/frontend.log"
-  export PLOMBIR_GIT_BACKEND_ORIGIN="${STAND_BACKEND_URL}"
+  # Where the preview proxies `/api/v1`: the backend, unless the consumer put
+  # something in front of it that the backend knows as its own address
+  # (`[server] external_url`) — the proxy then presents its pages under that
+  # origin, which the backend's same-origin guard accepts. Loopback only.
+  local backend_origin="${STAND_FRONTEND_BACKEND_ORIGIN:-${STAND_BACKEND_URL}}"
+  if [[ ! "${backend_origin}" =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; then
+    echo "stand: STAND_FRONTEND_BACKEND_ORIGIN must be http://127.0.0.1:<port>, got ${backend_origin}" >&2
+    return 1
+  fi
+  export PLOMBIR_GIT_BACKEND_ORIGIN="${backend_origin}"
   stand_spawn "${STAND_FRONTEND_LOG}" "${web_dir}" \
     env NO_COLOR=1 node "${vite_bin}" preview --host 127.0.0.1 --port "${STAND_FRONTEND_PORT:-0}"
   STAND_FRONTEND_PID="${STAND_LAST_PID}"

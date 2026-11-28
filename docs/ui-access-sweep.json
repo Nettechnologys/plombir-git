@@ -308,6 +308,31 @@
       ]
     },
     {
+      "id": "agent-run-cancel",
+      "covers": [
+        {
+          "page": "/[owner]/[repo]/issues/[number]",
+          "kind": "control",
+          "control": "() => cancelRun(run)",
+          "line": 563,
+          "symbol": "agentRuns.cancel",
+          "method": "POST",
+          "routeUrl": "/api/v1/repos/{owner}/{name}/agent-runs/{id}/cancel",
+          "access": "RepoAuthRead"
+        },
+        {
+          "page": "/settings/agents/[bot]/runs",
+          "kind": "control",
+          "control": "() => cancelRun(run)",
+          "line": 148,
+          "symbol": "agentRuns.cancel",
+          "method": "POST",
+          "routeUrl": "/api/v1/repos/{owner}/{name}/agent-runs/{id}/cancel",
+          "access": "RepoAuthRead"
+        }
+      ]
+    },
+    {
       "id": "repo-issue-moderation",
       "personaOrder": [
         "outsider",

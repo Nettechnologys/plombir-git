@@ -6,7 +6,8 @@
 
 import { dirname, resolve } from 'node:path';
 import { createHash, createHmac } from 'node:crypto';
-import { createServer } from 'node:net';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { connect, createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 
 import { openChromeTab, launchChromeCdp } from './lib/chrome-cdp.mjs';
@@ -190,13 +191,81 @@ async function startLdapFixture(port = 0) {
   };
 }
 
+/**
+ * The stand's public address (card_c0dbf246d601). An agent run starts only on
+ * an instance with `[server] external_url`, and the config has to name it
+ * before the server picks its port. So this listener takes a port of its own
+ * — and keeps it: nothing is bound, released and bound again — and the config
+ * names it. Each connection is relayed to the server whose address the sweep
+ * writes into `targetFile` once the stand is up; one that arrives earlier is
+ * closed. The address has to answer, because LFS builds its action URLs from
+ * it.
+ */
+async function startPublicAddressFixture(targetFile) {
+  const sockets = new Set();
+  const track = (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  };
+  const server = createServer((client) => {
+    track(client);
+    let port = null;
+    try {
+      const target = readFileSync(targetFile, 'utf8').trim();
+      const match = /^127\.0\.0\.1:(\d+)$/.exec(target);
+      if (match) port = Number(match[1]);
+    } catch {}
+    if (port === null) {
+      client.destroy();
+      return;
+    }
+    const upstream = connect(port, '127.0.0.1');
+    track(upstream);
+    client.on('error', () => upstream.destroy());
+    upstream.on('error', () => client.destroy());
+    client.pipe(upstream);
+    upstream.pipe(client);
+  });
+  await new Promise((accept, reject) => {
+    const failed = (error) => reject(error);
+    server.once('error', failed);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', failed);
+      accept();
+    });
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('public address fixture has no TCP address');
+  return {
+    port: address.port,
+    close: async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((accept, reject) => server.close((error) => (error ? reject(error) : accept())));
+    },
+  };
+}
+
+/** Tell the public address fixture where the stand's server listens. */
+function publishPublicTarget(backendUrl) {
+  const targetFile = process.env.UI_ACCESS_SWEEP_PUBLIC_TARGET;
+  if (!targetFile) throw new Error('UI_ACCESS_SWEEP_PUBLIC_TARGET must name the public address fixture\'s target file');
+  const staged = `${targetFile}.staged`;
+  writeFileSync(staged, `${new URL(backendUrl).host}\n`, { mode: 0o600 });
+  renameSync(staged, targetFile);
+}
+
 async function runLdapFixtureProcess() {
+  const targetFile = process.env.UI_ACCESS_SWEEP_PUBLIC_TARGET;
+  if (!targetFile) throw new Error('UI_ACCESS_SWEEP_PUBLIC_TARGET must name the target file');
   const directory = await startLdapFixture();
-  process.stdout.write(`${directory.port}\n`);
+  const publicAddress = await startPublicAddressFixture(targetFile);
+  // Line 1 the LDAP port, line 2 the public address's.
+  process.stdout.write(`${directory.port}\n${publicAddress.port}\n`);
   await new Promise((accept) => {
     process.once('SIGINT', accept);
     process.once('SIGTERM', accept);
   });
+  await publicAddress.close();
   await directory.close();
 }
 
@@ -998,6 +1067,7 @@ export async function main() {
       'UI_ACCESS_SWEEP_LDAP_PORT must name the fixture endpoint approved before the stand starts',
     );
   }
+  publishPublicTarget(backendUrl);
   const tokens = await registerPersonas(backendUrl);
   const fixture = { ...await seedFixtures(backendUrl, tokens), ldapPort };
   const browser = await launchChromeCdp({
