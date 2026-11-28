@@ -67,15 +67,21 @@ use crate::db::DbPools;
 /// commenting. Deliberately absent: merging, approving a review, editing or
 /// labelling issues, filing new ones, requesting reviewers, and retrying or
 /// cancelling pipelines.
+///
+/// Global `search` is absent too: it answers from every repository the account
+/// can see, so a token confined to one repository is refused its route anyway
+/// (`rg_http::agent_scope`), and listing it only handed the agent a tool that
+/// always fails (card_f913f12a2bce). `ai_search_code` searches this
+/// repository's code.
 pub const RUN_MCP_TOOLS: &[&str] = &[
     "read_file",
     "read_dir",
     "get_issue",
+    "list_issue_comments",
     "get_pr",
     "get_pr_diff",
     "list_reviews",
     "list_review_comments",
-    "search",
     "ai_repo_summary",
     "ai_list_issues",
     "ai_list_prs",

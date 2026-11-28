@@ -144,6 +144,125 @@ pub async fn visible_to_run<T>(
         .collect())
 }
 
+/// [`visible_to_run`], and every item it keeps passed through `clean` when the
+/// request is a run's — the place to [`sanitize`] its text, so what the agent
+/// reads through a tool is what the task file would have held.
+pub async fn visible_to_run_cleaned<T>(
+    db: &DatabaseConnection,
+    repository: &repository::Model,
+    items: Vec<T>,
+    author: impl Fn(&T) -> (i64, bool),
+    clean: impl Fn(&mut T),
+) -> Result<Vec<T>> {
+    let mut items = visible_to_run(db, repository, items, author).await?;
+    if reading_for_a_run() {
+        items.iter_mut().for_each(clean);
+    }
+    Ok(items)
+}
+
+/// What a run reads in place of an issue's or pull request's title or body it
+/// may not read (card_f913f12a2bce).
+pub const HIDDEN_FROM_RUN: &str = "[Hidden from agent runs: written by someone without write \
+     access to this repository, by a bot, or imported from another platform. A person can read \
+     it on the page.]";
+
+/// What an agent run reading with its token may see of issue and pull request
+/// text in one repository, under the rule of the module docs: titles and
+/// bodies by people with write access, sanitised; the issue the run was
+/// assigned (and, for a round on a pull request, the issue the first run was
+/// assigned) and the run's own pull request whoever wrote them; nothing else.
+///
+/// Answered once per request, so a listing asks the database once for all of
+/// its authors rather than once per row.
+pub struct RunReader {
+    trusted: BTreeSet<i64>,
+    issues: BTreeSet<i64>,
+    pull_requests: BTreeSet<i64>,
+}
+
+impl RunReader {
+    /// `None` when the request is not a run's: every reader but a run sees the
+    /// text as it was written. `author_ids` are the accounts whose text the
+    /// answer will carry.
+    pub async fn for_request(
+        db: &DatabaseConnection,
+        repository: &repository::Model,
+        author_ids: impl IntoIterator<Item = i64>,
+    ) -> Result<Option<Self>> {
+        let Some(attempt_id) = crate::auth::credential_context::current()
+            .and_then(|credential| credential.agent_run_attempt_id)
+        else {
+            return Ok(None);
+        };
+        let mut issues = BTreeSet::new();
+        let mut pull_requests = BTreeSet::new();
+        // An attempt that is gone vouches for nothing; the text of people who
+        // can write still reaches it.
+        if let Some(run) = rg_db::ops::agent_run_ops::run_of_attempt(db, attempt_id).await? {
+            issues.extend(run.issue_id);
+            pull_requests.extend(run.result_pull_request_id);
+            if let Some(pr_id) = run.pull_request_id {
+                pull_requests.insert(pr_id);
+                for earlier in rg_db::ops::agent_run_ops::runs_on_pull_request(db, pr_id).await? {
+                    issues.extend(earlier.issue_id);
+                }
+            }
+        }
+        let trusted = trusted_authors(db, repository, author_ids).await?;
+        Ok(Some(Self {
+            trusted,
+            issues,
+            pull_requests,
+        }))
+    }
+
+    fn by_trusted(&self, author_id: i64, imported: bool) -> bool {
+        !imported && self.trusted.contains(&author_id)
+    }
+
+    /// Whether the run may read `issue`'s title and body.
+    pub fn reads_issue(&self, issue: &issue::Model) -> bool {
+        self.issues.contains(&issue.id)
+            || self.by_trusted(issue.author_id, issue.original_author.is_some())
+    }
+
+    /// Whether the run may read `pr`'s title and body.
+    pub fn reads_pull_request(&self, pr: &rg_db::entities::pull_request::Model) -> bool {
+        self.pull_requests.contains(&pr.id)
+            || self.by_trusted(pr.author_id, pr.original_author.is_some())
+    }
+
+    /// `text` as the run reads it: sanitised when it `reads` it, the
+    /// [`HIDDEN_FROM_RUN`] marker otherwise.
+    pub fn text(reads: bool, text: &str) -> String {
+        if reads {
+            sanitize(text)
+        } else {
+            HIDDEN_FROM_RUN.to_string()
+        }
+    }
+
+    /// `issue` with its title and body as the run reads them.
+    pub fn issue(&self, mut issue: issue::Model) -> issue::Model {
+        let reads = self.reads_issue(&issue);
+        issue.title = Self::text(reads, &issue.title).replace('\n', " ");
+        issue.body = issue.body.map(|body| Self::text(reads, &body));
+        issue
+    }
+
+    /// `pr` with its title and body as the run reads them.
+    pub fn pull_request(
+        &self,
+        mut pr: rg_db::entities::pull_request::Model,
+    ) -> rg_db::entities::pull_request::Model {
+        let reads = self.reads_pull_request(&pr);
+        pr.title = Self::text(reads, &pr.title).replace('\n', " ");
+        pr.body = pr.body.map(|body| Self::text(reads, &body));
+        pr
+    }
+}
+
 /// What the task file of a run is written from.
 pub struct TaskSource<'a> {
     pub repository: &'a repository::Model,

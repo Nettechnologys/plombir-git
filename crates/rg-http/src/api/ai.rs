@@ -169,7 +169,7 @@ pub async fn ai_repo_summary(
 )]
 pub async fn ai_list_issues(
     State(state): State<AppState>,
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo }: RepoRead,
     Path((owner, name)): Path<(String, String)>,
     Query(params): Query<IssueListQuery>,
 ) -> Result<(StatusCode, Json<Vec<IssueSummary>>), AppError> {
@@ -198,6 +198,22 @@ pub async fn ai_list_issues(
     )
     .await
     .map_err(AppError::from)?;
+    // An agent run reads the titles of issues by people who can write, and
+    // its own issue's; the rest list with a marker (card_f913f12a2bce).
+    let issues = match rg_core::agent::trust::RunReader::for_request(
+        &state.db,
+        &repo,
+        issues.iter().map(|issue| issue.author_id),
+    )
+    .await
+    .map_err(AppError::from)?
+    {
+        Some(reader) => issues
+            .into_iter()
+            .map(|issue| reader.issue(issue))
+            .collect(),
+        None => issues,
+    };
 
     let summaries = issues
         .into_iter()
@@ -231,7 +247,7 @@ pub async fn ai_list_issues(
 )]
 pub async fn ai_list_prs(
     State(state): State<AppState>,
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo }: RepoRead,
     Path((owner, name)): Path<(String, String)>,
     Query(params): Query<PrListQuery>,
 ) -> Result<(StatusCode, Json<Vec<PrSummary>>), AppError> {
@@ -258,6 +274,18 @@ pub async fn ai_list_prs(
     )
     .await
     .map_err(AppError::from)?;
+    // The same rule for pull requests: a fork author's title is a stranger's.
+    let prs = match rg_core::agent::trust::RunReader::for_request(
+        &state.db,
+        &repo,
+        prs.iter().map(|pr| pr.author_id),
+    )
+    .await
+    .map_err(AppError::from)?
+    {
+        Some(reader) => prs.into_iter().map(|pr| reader.pull_request(pr)).collect(),
+        None => prs,
+    };
 
     let summaries = prs
         .into_iter()

@@ -240,10 +240,24 @@ pub async fn list_prs(
 pub async fn get_pr(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
     match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
         Ok(pr) => {
+            // An agent run reads the pull request's text only when it is the
+            // run's own or its author can write — a fork author's description
+            // is a stranger's (card_f913f12a2bce).
+            let pr = match rg_core::agent::trust::RunReader::for_request(
+                &state.db,
+                &repository,
+                [pr.author_id],
+            )
+            .await
+            {
+                Ok(Some(reader)) => reader.pull_request(pr),
+                Ok(None) => pr,
+                Err(error) => return AppError::from(error).into_response(),
+            };
             let pr_id = pr.id;
             let mut pr = match pr_with_author(
                 &state.db,

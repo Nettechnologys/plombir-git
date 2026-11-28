@@ -920,30 +920,40 @@ pub async fn add_comment(
     Ok(comment)
 }
 
-/// List comments for an issue.
+/// List comments for an issue — all of them, or the page `page` names as
+/// `(offset, limit)`, cut by the database.
 ///
 /// An agent run reading with its token sees only the comments of people with
-/// write access, and none imported from another platform
-/// ([`crate::agent::trust::visible_to_run`]) — the rule its task file was
-/// written by. Every other reader sees all of them.
+/// write access, none imported from another platform, each
+/// [`crate::agent::trust::sanitize`]d — the rule its task file was written by
+/// (card_dcf93bf54722, card_1e2bac67d891). The page is cut after that filter,
+/// so a run that asks for the next page until one comes back short reads every
+/// comment it may read, and only those. Every other reader sees all of them.
 pub async fn list_comments(
     db: &DatabaseConnection,
     owner: &str,
     repo_name: &str,
     issue_number: i64,
+    page: Option<(u64, u64)>,
 ) -> Result<Vec<Comment>> {
     let issue = get_issue(db, owner, repo_name, issue_number).await?;
-    let comments = issue_comment_ops::list_by_issue(db, issue.id).await?;
     if !crate::agent::trust::reading_for_a_run() {
-        return Ok(comments);
+        return issue_comment_ops::list_page_by_issue(db, issue.id, None, page).await;
     }
     let repository = rg_db::ops::repo_ops::find_by_id(db, issue.repo_id)
         .await?
         .ok_or_else(|| crate::error::not_found("repository"))?;
-    crate::agent::trust::visible_to_run(db, &repository, comments, |comment| {
-        (comment.author_id, comment.original_author.is_some())
-    })
-    .await
+    let authors = issue_comment_ops::authors_of_issue(db, issue.id).await?;
+    let trusted: Vec<i64> = crate::agent::trust::trusted_authors(db, &repository, authors)
+        .await?
+        .into_iter()
+        .collect();
+    let mut comments =
+        issue_comment_ops::list_page_by_issue(db, issue.id, Some(&trusted), page).await?;
+    for comment in &mut comments {
+        comment.body = crate::agent::trust::sanitize(&comment.body);
+    }
+    Ok(comments)
 }
 
 // Editing and deleting a comment live in `super::moderation`, scoped by the

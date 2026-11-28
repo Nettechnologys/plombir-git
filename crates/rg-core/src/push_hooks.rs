@@ -827,12 +827,21 @@ async fn run_ref_move_hooks(
 
         // 1. Trigger CI pipeline if .plombir-git-ci.yml exists — unless an
         // agent run wrote it (ADR-0001 D4): its workflow files are the agent's.
+        // The same holds for a person's move of a ref under a run's write
+        // prefix (card_12f264c1f2d6): the commit carries what the agent pushed
+        // there, and CI for that branch goes through its pull request.
         if agent_move {
             tracing::info!(
                 repo_id = target.repo_id,
                 refname = %update.refname,
                 agent_run_attempt_id = params.origin.agent_run_attempt_id,
                 "Post-push: no push pipeline for a move an agent run made; CI waits for a person"
+            );
+        } else if agent_branch_move(params, &target, &update).await {
+            tracing::info!(
+                repo_id = target.repo_id,
+                refname = %update.refname,
+                "Post-push: no push pipeline for a branch an agent run writes; CI goes through its pull request"
             );
         } else {
             trigger_ci_for_push(params, &target, &update).await;
@@ -1277,6 +1286,37 @@ async fn post_push_branch_maintenance(
         _ => {}
     }
     merged_refs
+}
+
+/// Whether `update` moved a ref under the write prefix of one of the
+/// repository's agent runs.
+///
+/// Fails closed: when the prefixes cannot be read the push starts no pipeline,
+/// since starting one could hand an agent's workflow files the repository's
+/// secrets. The move itself has already committed and is not affected.
+async fn agent_branch_move(
+    params: &PostPushParams<'_>,
+    target: &HookTarget,
+    update: &RefUpdate,
+) -> bool {
+    match crate::pull_request::ci::ref_under_agent_write_prefix(
+        params.db,
+        target.repo_id,
+        &update.refname,
+    )
+    .await
+    {
+        Ok(under) => under,
+        Err(error) => {
+            tracing::warn!(
+                repo_id = target.repo_id,
+                refname = %update.refname,
+                error = %format!("{error:#}"),
+                "CI gate: cannot read the agent runs' write prefixes; starting no push pipeline"
+            );
+            true
+        }
+    }
 }
 
 /// Section 1 of the post-push hook: trigger a CI pipeline when a

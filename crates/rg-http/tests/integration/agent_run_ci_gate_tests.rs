@@ -284,15 +284,20 @@ impl Fixture {
 
     /// Push one new commit onto the bot's branch with `token`; its sha.
     fn push_commit(&self, token: &str, file: &str) -> String {
+        self.push_commit_as(BOT, token, BRANCH, file)
+    }
+
+    /// Push one new commit onto `branch` as `user` with `token`; its sha.
+    fn push_commit_as(&self, user: &str, token: &str, branch: &str, file: &str) -> String {
         let host = self.base.trim_start_matches("http://");
-        let remote = format!("http://{BOT}:{token}@{host}/alice/app.git");
+        let remote = format!("http://{user}:{token}@{host}/alice/app.git");
         let dir = tempfile::tempdir().unwrap();
         let checkout = dir.path().join("app");
         git(
             &[
                 "clone",
                 "--branch",
-                BRANCH,
+                branch,
                 &remote,
                 checkout.to_str().unwrap(),
             ],
@@ -307,7 +312,7 @@ impl Fixture {
         git(&["add", "."], Some(&checkout));
         git(&["commit", "-m", file], Some(&checkout));
         git(
-            &["push", &remote, &format!("HEAD:{BRANCH}")],
+            &["push", &remote, &format!("HEAD:{branch}")],
             Some(&checkout),
         );
         git(&["rev-parse", "HEAD"], Some(&checkout))
@@ -852,4 +857,61 @@ async fn a_pull_request_a_person_opens_from_an_agents_branch_waits_for_approval(
     f.approve(2).await;
     f.settle().await;
     assert_eq!(Fixture::events(&f.ci.take()), ["pull_request"]);
+}
+
+/// A person's push onto a branch an agent run writes starts no `push`
+/// pipeline (card_12f264c1f2d6). The person who adds one line on top of
+/// `agent/<bot>/…` vouches for that line, not for the workflow files the agent
+/// left under it; CI for that branch goes through its pull request, the way
+/// the pull request gate above holds it. The same person's push onto a branch
+/// no run writes is a `push` pipeline as before, so a hook that starts none for
+/// anybody cannot pass for the gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_push_onto_an_agents_branch_starts_no_push_pipeline() {
+    let f = fixture().await;
+    let (_, attempt) = f.run_attempt_under("human-push", Some(PREFIX)).await;
+    let (_, agent) = f.token(Some(attempt)).await;
+    f.push_commit(&agent, "agent.txt");
+    f.settle().await;
+    assert!(f.ci.take().is_empty());
+    // The run ends; what it pushed stays on the branch.
+    assert!(
+        rg_core::auth::access_token::revoke_for_agent_run_attempt(&f.db, attempt)
+            .await
+            .unwrap()
+    );
+
+    git(
+        &[
+            "--git-dir",
+            f.bare.to_str().unwrap(),
+            "branch",
+            "feature",
+            "main",
+        ],
+        None,
+    );
+    let control = f.push_commit_as("alice", &f.alice, "feature", "mine.txt");
+    f.settle().await;
+    assert!(
+        f.ci.take()
+            .iter()
+            .any(|(event, refname, sha)| event == "push"
+                && refname == "refs/heads/feature"
+                && *sha == control),
+        "a person's push onto their own branch started no push pipeline"
+    );
+
+    let sha = f.push_commit_as("alice", &f.alice, BRANCH, "on-top.txt");
+    f.settle().await;
+    let triggered = f.ci.take();
+    assert!(
+        triggered.is_empty(),
+        "a person's push onto the agent's branch ran CI: {triggered:?}"
+    );
+    assert_eq!(
+        f.head(&format!("refs/heads/{BRANCH}")),
+        sha,
+        "the person's push did not land"
+    );
 }

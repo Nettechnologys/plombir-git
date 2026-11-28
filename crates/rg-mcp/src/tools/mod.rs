@@ -74,6 +74,21 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
             }
         },
         {
+            "name": "list_issue_comments",
+            "description": "List the comments of an issue, oldest first, one page at a time. A page shorter than per_page is the last one. An agent run's token sees only comments by people with write access to the repository.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner":   { "type": "string", "description": "Repository owner" },
+                    "repo":    { "type": "string", "description": "Repository name" },
+                    "number":  { "type": "number", "description": "Issue number" },
+                    "page":    { "type": "number", "description": "Page number, from 1 (default 1)" },
+                    "per_page":{ "type": "number", "description": "Comments per page, 1-100 (default 20)" }
+                },
+                "required": ["owner", "repo", "number"]
+            }
+        },
+        {
             "name": "get_pr",
             "description": "Get a single pull request by number (includes diff when available).",
             "inputSchema": {
@@ -610,6 +625,15 @@ const TOOL_DISPATCH: &[(&str, ToolHandler, &[ApiRoute], ToolEffect)] = &[
         ToolEffect::Read,
     ),
     (
+        "list_issue_comments",
+        tool_list_issue_comments,
+        &[route(
+            "GET",
+            "/api/v1/repos/{owner}/{name}/issues/{number}/comments",
+        )],
+        ToolEffect::Read,
+    ),
+    (
         "get_pr",
         tool_get_pr,
         &[route("GET", "/api/v1/repos/{owner}/{name}/pulls/{number}")],
@@ -1106,6 +1130,28 @@ fn tool_get_issue(state: &AppState, args: &Value) -> String {
         Err(e) => return e,
     };
     get(state, repo.api(&format!("/issues/{number}")))
+}
+
+/// The API path `list_issue_comments` reads: one page of the issue's
+/// comments, always paged so a long thread is never read whole.
+fn issue_comments_path(repo: &RepoPath, number: i64, args: &Value) -> String {
+    let page = args.get("page").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let per_page = args
+        .get("per_page")
+        .and_then(Value::as_i64)
+        .unwrap_or(20)
+        .clamp(1, 100);
+    repo.api(&format!(
+        "/issues/{number}/comments?page={page}&per_page={per_page}"
+    ))
+}
+
+fn tool_list_issue_comments(state: &AppState, args: &Value) -> String {
+    let (repo, number) = match owner_repo_i64(args, "number") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    get(state, issue_comments_path(&repo, number, args))
 }
 
 fn tool_get_pr(state: &AppState, args: &Value) -> String {
@@ -1932,6 +1978,7 @@ mod tests {
             "get_commit_status" => serde_json::json!({ "sha": "abc" }),
             "search" | "ai_search_code" => serde_json::json!({ "q": "probe" }),
             "get_issue"
+            | "list_issue_comments"
             | "get_pr"
             | "get_pr_diff"
             | "list_reviews"

@@ -29,6 +29,52 @@ pub async fn list_by_issue(db: &DatabaseConnection, issue_id: i64) -> Result<Vec
         .context("db: list issue comments")
 }
 
+/// Every account that wrote a comment on `issue_id`, once each.
+pub async fn authors_of_issue(db: &DatabaseConnection, issue_id: i64) -> Result<Vec<i64>> {
+    CommentEntity::find()
+        .select_only()
+        .column(issue_comment::Column::AuthorId)
+        .distinct()
+        .filter(issue_comment::Column::IssueId.eq(issue_id))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list the authors of an issue's comments")
+}
+
+/// `issue_id`'s comments in the order [`list_by_issue`] gives — all of them,
+/// or the page `page` names as `(offset, limit)`, cut by the database.
+///
+/// With `local_authors`, only comments written here by one of those accounts
+/// — none imported from another platform — and the page is cut after that
+/// filter, so a short page means the end even for a reader who sees fewer.
+///
+/// The two halves of a page travel together: an `OFFSET` without a `LIMIT`
+/// is a syntax error on SQLite.
+pub async fn list_page_by_issue(
+    db: &DatabaseConnection,
+    issue_id: i64,
+    local_authors: Option<&[i64]>,
+    page: Option<(u64, u64)>,
+) -> Result<Vec<Comment>> {
+    let mut query = CommentEntity::find().filter(issue_comment::Column::IssueId.eq(issue_id));
+    if let Some(authors) = local_authors {
+        query = query
+            .filter(issue_comment::Column::AuthorId.is_in(authors.iter().copied()))
+            .filter(issue_comment::Column::OriginalAuthor.is_null());
+    }
+    query = query
+        .order_by_asc(issue_comment::Column::CreatedAt)
+        .order_by_asc(issue_comment::Column::Id);
+    if let Some((offset, limit)) = page {
+        query = query.offset(offset).limit(limit);
+    }
+    query
+        .all(db)
+        .await
+        .context("db: list a page of issue comments")
+}
+
 /// Create a new comment.
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<Comment> {
     model.insert(db).await.context("db: create issue comment")

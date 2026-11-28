@@ -463,6 +463,19 @@ pub async fn get_issue(
 ) -> impl IntoResponse {
     match rg_core::issue::get_issue(&state.db, &owner, &repo, number).await {
         Ok(issue) => {
+            // An agent run reads the issue's text only when the issue is its
+            // own or its author can write (card_f913f12a2bce).
+            let issue = match rg_core::agent::trust::RunReader::for_request(
+                &state.db,
+                &repository,
+                [issue.author_id],
+            )
+            .await
+            {
+                Ok(Some(reader)) => reader.issue(issue),
+                Ok(None) => issue,
+                Err(error) => return AppError::from(error).into_response(),
+            };
             let issue_id = issue.id;
             let author_can_write = if issue.original_author.is_some() {
                 false
@@ -767,6 +780,34 @@ pub async fn update_issue(
 
 // ── Comment handlers ────────────────────────────────────────────────────
 
+/// The page of an issue's comments to answer with. Neither given lists all of
+/// them, as the issue page reads them; either given answers that one page,
+/// `per_page` defaulting to 20 and capped at 100 (card_1e2bac67d891). A page
+/// shorter than `per_page` is the last one.
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct CommentPageQuery {
+    /// Page number, from 1.
+    pub page: Option<u64>,
+    /// Comments per page (1-100, default 20).
+    pub per_page: Option<u64>,
+}
+
+impl CommentPageQuery {
+    /// `(offset, limit)` of the page asked for, when one was.
+    fn page(&self) -> Option<(u64, u64)> {
+        if self.page.is_none() && self.per_page.is_none() {
+            return None;
+        }
+        let pagination = PaginationParams::new(
+            self.page.unwrap_or_else(crate::pagination::default_page),
+            self.per_page
+                .unwrap_or_else(crate::pagination::default_per_page),
+        );
+        Some((pagination.offset(), pagination.limit()))
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/repos/{owner}/{name}/issues/{number}/comments",
@@ -775,6 +816,7 @@ pub async fn update_issue(
         ("owner" = String, Path, description = "owner"),
         ("name" = String, Path, description = "name"),
         ("number" = i64, Path, description = "number"),
+        CommentPageQuery,
     ),
     responses(
         (status = 200, description = "Success", body = serde_json::Value),
@@ -785,8 +827,9 @@ pub async fn list_comments(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
     RepoRead { .. }: RepoRead,
+    Query(query): Query<CommentPageQuery>,
 ) -> impl IntoResponse {
-    match rg_core::issue::list_comments(&state.db, &owner, &repo, number).await {
+    match rg_core::issue::list_comments(&state.db, &owner, &repo, number, query.page()).await {
         Ok(comments) => {
             let links = crate::html_url::Links::new(&state, &owner, &repo);
             let comments = match comments_with_authors(&state.db, comments).await {

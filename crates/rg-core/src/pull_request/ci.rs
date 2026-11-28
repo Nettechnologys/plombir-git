@@ -161,13 +161,30 @@ pub async fn holds_agent_writes(db: &DatabaseConnection, pr: &pull_request::Mode
     if pr.head_repo_id.is_some() {
         return Ok(false);
     }
-    let head_ref = format!("refs/heads/{}", pr.head_branch);
+    ref_under_agent_write_prefix(db, pr.repo_id, &format!("refs/heads/{}", pr.head_branch)).await
+}
+
+/// Whether `refname` in `repository_id` lies under the write prefix of any of
+/// its agent runs, finished ones included: what sits there may be what an
+/// agent pushed, workflow files and all.
+///
+/// The pull request gate above asks it for a head branch; the post-push hook
+/// asks it for a ref a person moved (card_12f264c1f2d6). A person who adds one
+/// line on top of `agent/<bot>/…` vouches for that line, not for the workflow
+/// files under it, so that push starts no `push` pipeline either: CI for an
+/// agent's branch goes through its pull request and a person's approval of
+/// the head.
+pub async fn ref_under_agent_write_prefix(
+    db: &DatabaseConnection,
+    repository_id: i64,
+    refname: &str,
+) -> Result<bool> {
     Ok(
-        rg_db::ops::agent_run_ops::write_ref_prefixes(db, pr.repo_id)
+        rg_db::ops::agent_run_ops::write_ref_prefixes(db, repository_id)
             .await?
             .iter()
             .any(|prefix| {
-                rg_git::protocol::receive_pack::ref_write_admitted(prefix, &head_ref, false)
+                rg_git::protocol::receive_pack::ref_write_admitted(prefix, refname, false)
             }),
     )
 }

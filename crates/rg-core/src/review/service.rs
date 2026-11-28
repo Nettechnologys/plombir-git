@@ -279,9 +279,13 @@ pub async fn list_reviews(
         .ok_or_else(|| crate::error::not_found("pull request"))?;
 
     let reviews = pr_review_ops::list_by_pr(db, pr.id).await?;
-    crate::agent::trust::visible_to_run(db, &repo, reviews, |review| {
-        (review.reviewer_id, review.original_author.is_some())
-    })
+    crate::agent::trust::visible_to_run_cleaned(
+        db,
+        &repo,
+        reviews,
+        |review| (review.reviewer_id, review.original_author.is_some()),
+        |review| review.body = review.body.as_deref().map(crate::agent::trust::sanitize),
+    )
     .await
 }
 
@@ -1111,9 +1115,19 @@ pub async fn list_review_comments(
         .filter(|review| review.original_author.is_some())
         .map(|review| review.id)
         .collect();
-    crate::agent::trust::visible_to_run(db, &repo, comments, |comment| {
-        (comment.author_id, imported.contains(&comment.review_id))
-    })
+    crate::agent::trust::visible_to_run_cleaned(
+        db,
+        &repo,
+        comments,
+        |comment| (comment.author_id, imported.contains(&comment.review_id)),
+        |comment| {
+            comment.body = crate::agent::trust::sanitize(&comment.body);
+            comment.suggestion = comment
+                .suggestion
+                .as_deref()
+                .map(crate::agent::trust::sanitize);
+        },
+    )
     .await
 }
 

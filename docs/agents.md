@@ -265,6 +265,11 @@ does not run until a person with write access approves its current head
 (*Approve and run* on the pull request), and every new push asks again. A
 person merges it; the bot's approval never counts.
 
+A push to a branch under `agent/you-agent/` starts no `push` pipeline, also
+when a person pushes it: a one-line fix on top of the agent's commits vouches
+for that line, not for the workflow files the agent left on the branch. CI for
+the branch runs through its pull request and the approval above.
+
 ### Review rounds
 
 Mention the bot in a review or a line comment on its pull request —
@@ -314,7 +319,13 @@ in an issue cannot merge into `main` or rewrite a workflow to reach the
 repository's secrets: the run gets none of them, and CI on what it pushed waits
 for a person. The task holds only the issue and text by people with write
 access, with invisible characters and HTML comments taken out; the issue page
-warns you when the issue's author cannot write.
+warns you when the issue's author cannot write. The MCP tools hold the agent to
+the same rule: it reads the title and body of its own issue and pull request,
+and of issues and pull requests written by people with write access; anybody
+else's — a reader's, a fork author's, an imported one — comes back as a note
+that it is hidden. The comments, reviews and line comments it lists are only
+those of people with write access. Global search is not among its tools; it
+searches this repository's code instead.
 
 What this version does not stop: **the agent's container can reach the
 internet.** An instruction that gets through can send out what the agent sees —
