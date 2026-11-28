@@ -6,7 +6,7 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
-## [0.4.5] - 2026-11-26
+## [0.4.5] - 2026-11-28
 
 Security notices from one source can no longer crowd out another's, the web
 app moves to SvelteKit 3, and runners are easier to connect. One migration runs
