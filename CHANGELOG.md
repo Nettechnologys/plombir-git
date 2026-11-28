@@ -8,6 +8,29 @@ This project records user-facing changes here. The format follows
 
 ### Added
 
+- Mentioning the bot in a review or a line comment on its own open pull
+  request starts its next round on that branch: the run's token writes that
+  one branch, its task holds the review comments the bot has not worked on yet
+  (with file, line and comment id, by people with write access), and it opens
+  no new pull request. A mention by someone without write access, by a bot, in
+  a closed pull request or in one the bot did not open starts nothing; a
+  mention while the bot already works on the pull request is read in its next
+  round, and the bot says so. Only a round that succeeded moves the cursor of
+  what it has read (`agent_runs.review_cursor`), and the profile's limit of
+  rounds per pull request is said on the pull request when it is reached.
+- The bot says on the issue when it starts, with a link to its live log; the
+  issue page lists the issue's agent runs — status, log, the pull request it
+  opened or why it failed — with *Cancel run* for the person who asked for it,
+  the bot's owner and repository admins (`GET …/issues/{number}/agent-runs`,
+  `POST …/agent-runs/{id}/cancel`). **Settings → Agents → Runs** lists every
+  run of a bot to its owner, with its duration (`GET
+  /users/bots/{bot}/agent-runs`). A round on a pull request answers on the
+  pull request.
+- `docs/agents.md` has *Assign an issue to your agent*: what the instance
+  needs, the presets and the CLI versions their flags were checked against,
+  the limits, and what the agent can and cannot do — including that its
+  container reaches the internet in this version.
+
 - With `[agents] enabled = true`, assigning an issue to a bot whose agent
   profile lists the repository queues an `agent_run` pipeline built from the
   profile. Only a person with write access starts one, the bot must be a
@@ -55,6 +78,11 @@ This project records user-facing changes here. The format follows
   bot's comment. Recovery ends a run whose pipeline was cancelled elsewhere.
 
 ### Fixed
+
+- A pull request whose head an agent run wrote waited for a person to approve
+  CI on its head, but the page offered *Approve CI for this commit* only on a
+  fork's pull request. `GET …/pulls/{number}` now says `agent_written`, and the
+  page offers the approval for it.
 
 - Saving a bot's agent profile no longer fails with a server error when
   another write lands at the same moment on SQLite.

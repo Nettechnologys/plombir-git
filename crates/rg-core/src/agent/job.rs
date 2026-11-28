@@ -20,7 +20,8 @@
 //!
 //! The rest of the environment tells the job where it is:
 //! `PLOMBIR_SERVER_URL`, `PLOMBIR_MCP_URL`, `PLOMBIR_REPO_URL`, the commit and
-//! the task the server wrote (`super::trust`).
+//! the task the server wrote (`super::trust`); for an iteration, also the pull
+//! request it works on (`PLOMBIR_PR_NUMBER`, `PLOMBIR_PR_BRANCH`).
 
 use anyhow::{Context, Result};
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter};
@@ -179,7 +180,18 @@ pub async fn job_credentials(
         .write_ref_prefix
         .clone()
         .unwrap_or_else(|| super::run::branch_prefix(&bot.username));
-    let timeout_secs = saved.profile.timeout_secs;
+    // The token lives as long as the job may run: the timeout the job was
+    // queued with, which is the profile's under the instance's ceiling
+    // (`[agents] max_timeout_secs`). The profile as it reads now may ask for
+    // more than the instance allows, or have been edited since; a token sized
+    // by it outlived its job by the difference.
+    let timeout_secs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(db, pipeline.id)
+        .await?
+        .into_iter()
+        .filter_map(|job| job.timeout_seconds)
+        .filter(|secs| *secs > 0)
+        .max()
+        .unwrap_or(saved.profile.timeout_secs);
 
     let grant = crate::auth::access_token::AgentRunGrant {
         bot: &bot,
@@ -224,6 +236,14 @@ pub async fn job_credentials(
     ];
     if let Some(issue_number) = issue_number(db, &run).await? {
         variables.push(("PLOMBIR_ISSUE_NUMBER".to_string(), issue_number.to_string()));
+    }
+    // An iteration works on one pull request's branch (card_5123a85574c3):
+    // which one, and that it is not to open another.
+    if let Some(pr_id) = run.pull_request_id {
+        if let Some(pr) = rg_db::ops::pull_request_ops::find_by_id(db, pr_id).await? {
+            variables.push(("PLOMBIR_PR_NUMBER".to_string(), pr.number.to_string()));
+            variables.push(("PLOMBIR_PR_BRANCH".to_string(), pr.head_branch));
+        }
     }
     let mut masked = vec![raw.clone()];
     if let Some(model_key) = model_key {

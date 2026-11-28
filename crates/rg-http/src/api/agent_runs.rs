@@ -1,17 +1,294 @@
-//! Agent runs of a repository (ADR-0001 D10, card_231f9eb28ee3).
+//! Agent runs as people see them (ADR-0001 D10; card_231f9eb28ee3,
+//! card_f07e83bd6bf4).
 //!
-//! A run is cancelled through the CI cancel of its pipeline, the door the
-//! pipeline page already calls; a route of its own comes with the run list
-//! that hands a page the run's id (card_f07e83bd6bf4).
+//! - `GET …/issues/{number}/agent-runs` — the runs of one issue, for its page:
+//!   what each is doing, where its live log is, which pull request it opened
+//!   or why it failed, and whether the reader may cancel it.
+//! - `POST …/agent-runs/{id}/cancel` — cancel a run. The same transition the
+//!   CI cancel of the run's pipeline takes ([`cancel_response`]), so every
+//!   door refuses the same people.
+//! - `GET /users/bots/{bot}/agent-runs` — the bot's owner's page of its runs,
+//!   in every repository.
+//!
+//! Who may cancel is the core's answer (`rg_core::agent::run::may_cancel`):
+//! the person who asked for the run, the bot's owner, or an admin of the
+//! repository. `can_cancel` is that answer for the reader, so the page shows
+//! the button to exactly the people the route lets through.
 
-use axum::response::IntoResponse;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Serialize;
+use utoipa::ToSchema;
 
+use super::auth::AuthUser;
+use super::bots::{owned_bot, repository_full_names};
+use super::repo_access::{RepoAuthRead, RepoRead};
 use crate::error::AppError;
 use crate::AppState;
 
+use rg_db::entities::agent_run;
+use sea_orm::EntityTrait;
+
+/// One agent run, as an issue page or the bot's owner reads it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AgentRunResponse {
+    pub id: i64,
+    /// The bot's username.
+    pub bot: Option<String>,
+    /// `owner/name` of the run's repository.
+    pub repository: Option<String>,
+    /// `queued`, `running`, `succeeded`, `failed`, `timed_out` or
+    /// `cancelled`.
+    pub status: String,
+    /// Whether the run is still under way.
+    pub active: bool,
+    /// 1 for the run of an issue, then one more per review iteration.
+    pub iteration: i64,
+    /// The issue the run works on, if it still exists.
+    pub issue_number: Option<i64>,
+    /// The pull request the run opened, or the one an iteration works on.
+    pub pull_request_number: Option<i64>,
+    /// The pipeline of the run's latest attempt, whose page streams its log.
+    pub pipeline_id: Option<i64>,
+    pub failure_reason: Option<String>,
+    /// Who asked for the run.
+    pub triggered_by: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Seconds from the run's start to its end, or to now while it runs.
+    pub duration_secs: i64,
+    /// Whether the reader may cancel it now.
+    pub can_cancel: bool,
+}
+
+/// The rows of `runs` as the reader `viewer` sees them; `repo_admin` says
+/// whether the reader administers the repository (for a list spanning
+/// several, the caller asks per run through `admin_of`).
+async fn describe(
+    state: &AppState,
+    runs: Vec<agent_run::Model>,
+    viewer: Option<i64>,
+    mut admin_of: impl FnMut(i64) -> Option<bool>,
+) -> Result<Vec<AgentRunResponse>, AppError> {
+    let db = &state.db;
+    let repository_ids: Vec<i64> = runs.iter().map(|run| run.repository_id).collect();
+    let repositories = repository_full_names(state, &repository_ids)
+        .await
+        .map_err(AppError::from)?;
+    let mut account_ids: Vec<i64> = runs
+        .iter()
+        .flat_map(|run| [run.bot_id, run.triggered_by])
+        .collect();
+    account_ids.sort_unstable();
+    account_ids.dedup();
+    let accounts: std::collections::HashMap<i64, String> =
+        rg_db::ops::user_ops::find_by_ids(db, &account_ids)
+            .await
+            .map_err(AppError::from)?
+            .into_iter()
+            .map(|user| (user.id, user.username))
+            .collect();
+    let now = chrono::Utc::now();
+    let mut described = Vec::with_capacity(runs.len());
+    for run in runs {
+        let issue_number = match run.issue_id {
+            Some(id) => rg_db::ops::issue_ops::find_by_id(db, id)
+                .await
+                .map_err(AppError::from)?
+                .map(|issue| issue.number),
+            None => None,
+        };
+        let pull_request_number = match run.pull_request_id.or(run.result_pull_request_id) {
+            Some(id) => rg_db::ops::pull_request_ops::find_by_id(db, id)
+                .await
+                .map_err(AppError::from)?
+                .map(|pr| pr.number),
+            None => None,
+        };
+        let pipeline_id = rg_db::ops::agent_run_ops::attempts_of_run(db, run.id)
+            .await
+            .map_err(AppError::from)?
+            .into_iter()
+            .last()
+            .and_then(|attempt| attempt.pipeline_id);
+        let active = run.active == Some(true);
+        let can_cancel = match (viewer, active, admin_of(run.repository_id)) {
+            (Some(viewer), true, Some(repo_admin)) => {
+                rg_core::agent::run::may_cancel(db, &run, viewer, repo_admin)
+                    .await
+                    .map_err(AppError::from)?
+            }
+            _ => false,
+        };
+        let duration_secs = (run.finished_at.unwrap_or(now) - run.created_at)
+            .num_seconds()
+            .max(0);
+        described.push(AgentRunResponse {
+            id: run.id,
+            bot: accounts.get(&run.bot_id).cloned(),
+            repository: repositories.get(&run.repository_id).cloned(),
+            status: run.status,
+            active,
+            iteration: run.iteration,
+            issue_number,
+            pull_request_number,
+            pipeline_id,
+            failure_reason: run.failure_reason,
+            triggered_by: accounts.get(&run.triggered_by).cloned(),
+            created_at: run.created_at,
+            finished_at: run.finished_at,
+            duration_secs,
+            can_cancel,
+        });
+    }
+    Ok(described)
+}
+
+/// GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs
+#[utoipa::path(
+    get,
+    path = "/repos/{owner}/{name}/issues/{number}/agent-runs",
+    tag = "Issues",
+    params(
+        ("owner" = String, Path, description = "owner"),
+        ("name" = String, Path, description = "name"),
+        ("number" = i64, Path, description = "The issue's number"),
+    ),
+    responses(
+        (status = 200, description = "The issue's agent runs, newest first", body = Vec<AgentRunResponse>),
+        (status = 404, description = "No such issue", body = serde_json::Value),
+    ),
+)]
+pub async fn list_issue_agent_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, name, number)): Path<(String, String, i64)>,
+    RepoRead { repo }: RepoRead,
+) -> Response {
+    let issue = match rg_core::issue::get_issue(&state.db, &owner, &name, number).await {
+        Ok(issue) => issue,
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    let runs = match rg_db::ops::agent_run_ops::runs_of_issue(&state.db, issue.id).await {
+        Ok(runs) => runs,
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    let viewer = super::auth::extract_user_id(&headers, &state.jwt_secret);
+    let repo_admin = match viewer {
+        Some(viewer) if runs.iter().any(|run| run.active == Some(true)) => {
+            match super::repo_access::administers(&state, &repo, viewer).await {
+                Ok(admin) => admin,
+                Err(error) => return error.into_response(),
+            }
+        }
+        _ => false,
+    };
+    let repo_id = repo.id;
+    match describe(&state, runs, viewer, |id| {
+        (id == repo_id).then_some(repo_admin)
+    })
+    .await
+    {
+        Ok(runs) => (StatusCode::OK, Json(runs)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// POST /api/v1/repos/{owner}/{name}/agent-runs/{id}/cancel
+#[utoipa::path(
+    post,
+    path = "/repos/{owner}/{name}/agent-runs/{id}/cancel",
+    tag = "Issues",
+    params(
+        ("owner" = String, Path, description = "owner"),
+        ("name" = String, Path, description = "name"),
+        ("id" = i64, Path, description = "The agent run's id"),
+    ),
+    responses(
+        (status = 200, description = "This request cancelled the run", body = serde_json::Value),
+        (status = 403, description = "The caller may not cancel this run", body = serde_json::Value),
+        (status = 404, description = "No such run in this repository", body = serde_json::Value),
+        (status = 409, description = "The run has already ended", body = serde_json::Value),
+    ),
+)]
+pub async fn cancel_agent_run(
+    State(state): State<AppState>,
+    Path((_owner, _name, id)): Path<(String, String, i64)>,
+    RepoAuthRead { repo, actor_id }: RepoAuthRead,
+) -> Response {
+    let run = match run_in_repo(&state, &repo, id).await {
+        Ok(run) => run,
+        Err(error) => return error.into_response(),
+    };
+    cancel_response(&state, &repo, run.id, actor_id, || {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "cancelled": true })),
+        )
+            .into_response()
+    })
+    .await
+}
+
+/// Agent run `id`, if it is a run of `repo`. A run of another repository is
+/// the same `404` as no run: its id says nothing about whether it exists.
+async fn run_in_repo(
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+    id: i64,
+) -> Result<agent_run::Model, AppError> {
+    agent_run::Entity::find_by_id(id)
+        .one(&state.db)
+        .await
+        .map_err(|error| AppError::from(anyhow::Error::from(error)))?
+        .filter(|run| run.repository_id == repo.id)
+        .ok_or_else(|| AppError::not_found("agent run not found"))
+}
+
+/// How many of a bot's runs its owner's page lists.
+const BOT_RUNS_LISTED: u64 = 100;
+
+/// GET /api/v1/users/bots/{bot}/agent-runs
+#[utoipa::path(
+    get,
+    path = "/users/bots/{bot}/agent-runs",
+    tag = "Users",
+    params(("bot" = String, Path, description = "The bot's username")),
+    responses(
+        (status = 200, description = "The bot's latest agent runs, newest first", body = Vec<AgentRunResponse>),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 404, description = "No such bot of the caller's", body = serde_json::Value),
+    ),
+)]
+pub async fn list_bot_agent_runs(
+    State(state): State<AppState>,
+    AuthUser(user_id): AuthUser,
+    Path(bot): Path<String>,
+) -> Response {
+    let bot = match owned_bot(&state, user_id, &bot).await {
+        Ok(bot) => bot,
+        Err(error) => return error.into_response(),
+    };
+    let runs =
+        match rg_db::ops::agent_run_ops::recent_runs_of_bot(&state.db, bot.id, BOT_RUNS_LISTED)
+            .await
+        {
+            Ok(runs) => runs,
+            Err(error) => return AppError::from(error).into_response(),
+        };
+    // The owner may cancel every run of their bot (`may_cancel`); whether they
+    // also administer a repository does not change that.
+    match describe(&state, runs, Some(user_id), |_| Some(false)).await {
+        Ok(runs) => (StatusCode::OK, Json(runs)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 /// Cancel run `run_id` for `actor_id`, answering `ok` when this request
-/// cancelled it; every door to a cancel (this route, the CI cancel of the
-/// run's pipeline) refuses the same way.
+/// cancelled it; every door to a cancel (this module's route, the CI cancel
+/// of the run's pipeline) refuses the same way.
 pub(crate) async fn cancel_response(
     state: &AppState,
     repo: &rg_db::entities::repository::Model,

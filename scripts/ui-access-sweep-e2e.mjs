@@ -544,6 +544,17 @@ async function seedFixtures(backendUrl, tokens) {
     json: { username: ADMIN_FIXTURE.resourceUsername, role: 'member' },
   });
 
+  // Each persona's own bot, whose page of runs `settings-agent-runs` opens
+  // (card_f07e83bd6bf4): a bot's runs are its owner's to read, so each persona
+  // reads its own.
+  for (const persona of ['owner', 'outsider']) {
+    await jsonRequest(`${backendUrl}/api/v1/users/bots`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tokens[persona]}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ username: `${USER[persona].username}-agent` }),
+    });
+  }
+
   const audit = await jsonRequest(`${backendUrl}/api/v1/admin/audit/logs?page=1&per_page=20`, {
     headers: { authorization: `Bearer ${tokens.owner}` },
   });

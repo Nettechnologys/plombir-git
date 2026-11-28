@@ -183,3 +183,140 @@ What you will see:
 | `403` on a repository | The token's repository list leaves it out, or the bot is not a collaborator there. |
 | The agent's merge is refused | The branch is protected and the token is kept off protected branches. That is the point: a person merges. |
 | `http://` refused by the client | Some clients want HTTPS for a remote host. Put the instance behind TLS ([deploy guide](../deploy/README.md)); `localhost` is fine without. |
+
+## Assign an issue to your agent
+
+Everything above runs the agent on your machine. You can also hand it an
+issue and walk away: the server starts the agent in a container on a runner
+of this instance, under the bot's name, and a few minutes later there is a
+pull request for you to review. The agent reads its task from the server,
+works through the same MCP endpoint, and pushes only to its own branch.
+
+### What the instance needs
+
+An administrator switches this on, because the agent reads text other people
+wrote (see [what it can and cannot do](#what-the-agent-can-and-cannot-do)):
+
+```toml
+[server]
+external_url = "https://git.example.com"   # the address the container reaches the server at
+
+[ci]
+docker = true                              # or an external runner that runs Docker jobs
+
+[agents]
+enabled = true
+```
+
+A run only ever starts in a Docker container. An instance with neither Docker
+for CI nor an external runner refuses, and the bot says so on the issue.
+
+### Give the bot a profile
+
+**Settings → Agents**, then *Automatic agent runs* under the bot. Or with the
+API, from a fresh login session (setting a model key needs one):
+
+```bash
+curl -X PUT http://localhost:8080/api/v1/users/bots/you-agent/agent \
+  -H "Authorization: Bearer $YOUR_SESSION_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"enabled": true, "preset": "claude_code", "model_key": "'"$ANTHROPIC_API_KEY"'",
+       "repositories": ["you/app"]}'
+```
+
+| Preset | What runs | Checked against |
+|--------|-----------|-----------------|
+| `claude_code` | `claude -p --bare --dangerously-skip-permissions --mcp-config … --strict-mcp-config` in `node:22-bookworm`; the key goes in as `ANTHROPIC_API_KEY` | Claude Code 2.1.332 |
+| `codex` | `codex exec --dangerously-bypass-approvals-and-sandbox -C <clone>` with the MCP endpoint and `PLOMBIR_AGENT_TOKEN`; the key goes in as `CODEX_API_KEY` and `OPENAI_API_KEY` | codex-cli 0.172.0 |
+| `custom` | your `image` and `command` | — |
+
+`--bare` and `--strict-mcp-config` matter: without them Claude Code would run
+the hooks and MCP servers a repository's `.claude/` and `.mcp.json` name. The
+Codex preset leaves repository hooks untrusted. The model key is the bot
+owner's: it is stored sealed, never shown again, and masked in the run's log.
+
+`repositories` is your consent. A repository admin can add anybody's bot as a
+collaborator; a run starts only in a repository you listed, so nobody else
+spends your key. The bot also has to be a collaborator with write access
+there ([step 2](#2-access-to-the-repository)).
+
+### Assign the issue
+
+On the issue page pick the bot under *Assignee* and press *Save*, or:
+
+```bash
+curl -X PATCH http://localhost:8080/api/v1/repos/you/app/issues/1 \
+  -H "Authorization: Bearer $YOUR_SESSION_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"assignee": "you-agent"}'
+```
+
+Only a person with write access starts a run, never a bot. On the issue you
+then see:
+
+- the bot's comment *"I'm on it"* with a link to its live log;
+- the *Agent runs* panel: queued, running, then done with *Pull request #N*,
+  or failed with the reason;
+- the bot's comment *"I opened #N for this"*, or *"I could not finish this"*
+  with the end of its log.
+
+The pull request is the bot's, on a branch under `agent/you-agent/`. Its CI
+does not run until a person with write access approves its current head
+(*Approve and run* on the pull request), and every new push asks again. A
+person merges it; the bot's approval never counts.
+
+### Review rounds
+
+Mention the bot in a review or a line comment on its pull request —
+*"@you-agent the test is missing"* — and it starts the next round on the same
+branch. Its task holds the review comments it has not worked on yet, with file
+and line, by people with write access. It pushes to that branch and opens no
+new pull request.
+
+Nothing starts when the mention is by someone without write access, by a bot
+(no bot → bot loops), in a closed or merged pull request, or in a pull request
+the bot did not open. A mention while it is already working on the pull
+request waits for the next round, and the bot says so.
+
+### Cancel a run
+
+*Cancel run* on the issue's panel, on **Settings → Agents → Runs**, or:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/repos/you/app/agent-runs/7/cancel \
+  -H "Authorization: Bearer $YOUR_SESSION_TOKEN"
+```
+
+The person who started the run, the bot's owner and a repository admin may
+cancel it; a writer who is none of those may not. Cancelling the run's pipeline
+on the CI page does the same.
+
+### Limits
+
+| | Default | Where |
+|--|---------|-------|
+| Longest run | 30 minutes, up to 4 hours | profile; `[agents] max_timeout_secs` caps every profile |
+| Runs per bot a day (UTC) | 20 | profile; `[agents] max_runs_per_day` |
+| Runs of one bot at a time in a repository | 1 | — |
+| Review rounds on one pull request | 5 | profile |
+| Waiting for a runner to take the job | 30 minutes | — |
+
+Going over a limit is a comment from the bot that says which one, not
+silence.
+
+### What the agent can and cannot do
+
+The run's token belongs to the bot, works only through MCP and git, is limited
+to this one repository and to the branch the run may write, and is deleted
+when the run ends. It cannot merge, approve, edit or label issues, retry or
+cancel pipelines, or push anywhere but its own branch, so an instruction hidden
+in an issue cannot merge into `main` or rewrite a workflow to reach the
+repository's secrets: the run gets none of them, and CI on what it pushed waits
+for a person. The task holds only the issue and text by people with write
+access, with invisible characters and HTML comments taken out; the issue page
+warns you when the issue's author cannot write.
+
+What this version does not stop: **the agent's container can reach the
+internet.** An instruction that gets through can send out what the agent sees —
+the repository's code and the model key. Assign issues whose text you have
+read, keep the model key's spending limit low, and do not turn agent runs on
+for repositories whose code must not leave the building. Network isolation of
+the run is planned separately.

@@ -121,9 +121,13 @@
   // makes the approval expire on the next push to the fork — an approval that
   // outlived the diff it was given for would be worth nothing
   // (card_3c0751fbf09d).
+  // CI waits for a person's approval of the head on two kinds of pull request:
+  // one from a fork, and one whose head an agent run wrote (`agent_written`,
+  // ADR-0001 D4). Both get the button; the server decides which heads it holds.
+  let headIsFork = $derived(pr?.head_repo_id !== null && pr?.head_repo_id !== undefined);
   let hasApprovableForkHead = $derived(
     pr?.state === 'open' &&
-    pr?.head_repo_id !== null && pr?.head_repo_id !== undefined &&
+    (headIsFork || pr?.agent_written === true) &&
     !!pr?.head_sha
   );
   let ciHeldForFork = $derived(hasApprovableForkHead && pr?.ci_approved_sha !== pr?.head_sha);
@@ -766,8 +770,8 @@
           {#if ciHeldForFork}
             <div class="ci-held">
               <div>
-                <strong>{t('pulls.fork_ci.held')}</strong>
-                <span>{t('pulls.fork_ci.explanation')}</span>
+                <strong>{headIsFork ? t('pulls.fork_ci.held') : t('pulls.fork_ci.agent_held')}</strong>
+                <span>{headIsFork ? t('pulls.fork_ci.explanation') : t('pulls.fork_ci.agent_explanation')}</span>
               </div>
               {#if permission.canWrite}
                 <button class="btn-secondary ci-approve" onclick={approveForkCi} disabled={mutationBusy || approvingCi}>

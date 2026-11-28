@@ -265,6 +265,7 @@ struct Ids {
     time_entry: i64,
     release: i64,
     asset: i64,
+    agent_run: i64,
 }
 
 /// An id no row on the instance has ever carried.
@@ -309,6 +310,7 @@ impl Ids {
             time_entry: ABSENT_ID,
             release: ABSENT_ID,
             asset: ABSENT_ID,
+            agent_run: ABSENT_ID,
         }
     }
 }
@@ -900,6 +902,34 @@ async fn seed_vault(
         "fixture: signing the victim's release asset failed"
     );
 
+    // ── An agent run (card_f07e83bd6bf4) ───────────────────────────────────
+    // Written as the launch writes it: active, asked for by the victim, who
+    // administers the repository and so may cancel it — the baseline's
+    // `200`. The bot is an id only; `agent_runs.bot_id` carries no key.
+    {
+        use sea_orm::ActiveModelTrait as _;
+        ids.agent_run = rg_db::entities::agent_run::ActiveModel {
+            bot_id: Set(victim_id),
+            repository_id: Set(repo),
+            issue_id: Set(None),
+            pull_request_id: Set(None),
+            iteration: Set(1),
+            triggered_by: Set(victim_id),
+            trigger_key: Set("scope-sweep".to_string()),
+            status: Set("queued".to_string()),
+            active: Set(Some(true)),
+            result_pull_request_id: Set(None),
+            failure_reason: Set(None),
+            created_at: Set(Utc::now()),
+            finished_at: Set(None),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("fixture: the victim's agent run")
+        .id;
+    }
+
     ids
 }
 
@@ -1016,6 +1046,7 @@ fn coverage(tail: &str, ids: &Ids) -> Coverage {
         }
 
         "/releases/{id}" => probe(&[("id", ids.release)]),
+        "/agent-runs/{id}/cancel" => probe(&[("id", ids.agent_run)]),
         "/releases/{release_id}/assets" => probe(&[("release_id", ids.release)]),
         tail if tail.starts_with("/releases/assets/{asset_id}") => {
             probe(&[("asset_id", ids.asset)])

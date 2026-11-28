@@ -11,12 +11,15 @@
   import ThreadSubscription from '$lib/components/ThreadSubscription.svelte';
   import {
     agentReadsUntrustedAuthor,
+    agentRunLogHref,
+    agentRuns,
     buildIssueLinksPayload,
     collaborators,
     issues,
     labels,
     milestones,
     repos,
+    type AgentRun,
     type Issue,
     type IssueComment,
     type IssueLinksFormState,
@@ -74,6 +77,23 @@
   let issueDeleteOpen = $state(false);
   let issueDeleteBusy = $state(false);
   let issueDeleteError = $state('');
+  // The agent runs of this issue (ADR-0001 D10, card_f07e83bd6bf4): what each
+  // is doing, its live log, its pull request or why it failed. Whether the
+  // reader may cancel one is the server's `can_cancel`, so the button shows to
+  // exactly the people the cancel route lets through.
+  let runList = $state<AgentRun[]>([]);
+  let cancellingRunId = $state<number | null>(null);
+  let runError = $state('');
+  let anyRunActive = $derived(runList.some((run) => run.active));
+
+  // A run moves on its own — queued, running, then its end — so the panel
+  // asks again while one is under way.
+  $effect(() => {
+    if (!anyRunActive) return;
+    const route = currentRoute();
+    const timer = setInterval(() => void loadAgentRuns(route), AGENT_RUN_REFRESH_MS);
+    return () => clearInterval(timer);
+  });
 
   $effect(() => {
     const expectedOwner = owner;
@@ -100,6 +120,9 @@
     issueDeleteOpen = false;
     issueDeleteBusy = false;
     issueDeleteError = '';
+    runList = [];
+    cancellingRunId = null;
+    runError = '';
     error = '';
     loading = true;
     void loadIssue(expectedOwner, expectedRepo, expectedNumber, routeGeneration);
@@ -149,6 +172,37 @@
     }
   }
 
+  const AGENT_RUN_REFRESH_MS = 10_000;
+
+  // A failure here costs the panel, not the page.
+  async function loadAgentRuns(route: IssueRoute) {
+    try {
+      const list = await agentRuns.forIssue(route.owner, route.repo, route.number);
+      if (isCurrentRoute(route)) runList = Array.isArray(list) ? list : [];
+    } catch {
+      if (isCurrentRoute(route)) runList = [];
+    }
+  }
+
+  async function cancelRun(run: AgentRun) {
+    if (cancellingRunId !== null) return;
+    const route = currentRoute();
+    cancellingRunId = run.id;
+    runError = '';
+    try {
+      await agentRuns.cancel(route.owner, route.repo, run.id);
+      if (!isCurrentRoute(route)) return;
+      await Promise.all([
+        loadAgentRuns(route),
+        loadIssue(route.owner, route.repo, route.number, route.generation),
+      ]);
+    } catch (e: any) {
+      if (isCurrentRoute(route)) runError = e?.message || t('agent_runs.cancel_failed');
+    } finally {
+      if (isCurrentRoute(route)) cancellingRunId = null;
+    }
+  }
+
   async function loadIssue(
     expectedOwner = owner,
     expectedRepo = repo,
@@ -163,6 +217,7 @@
     };
     if (!isCurrentRoute(route)) return;
     void loadLabelColors(route);
+    void loadAgentRuns(route);
     const claim = issueRequests.begin(expectedOwner, expectedRepo, expectedNumber);
     try {
       loading = true;
@@ -441,6 +496,58 @@
         <ImportedPeople people={issue.original_assignees} role="assignees" />
       </section>
 
+      {#if runList.length > 0}
+        <section class="agent-runs" aria-label={t('agent_runs.title')}>
+          <h2>{t('agent_runs.title')}</h2>
+          {#if runError}
+            <div class="error-banner agent-run-error" role="alert">{runError}</div>
+          {/if}
+          <ul>
+            {#each runList as run (run.id)}
+              <li class="agent-run" data-run={run.id} data-status={run.status}>
+                <span class="agent-run-status status-{run.status}">
+                  {t(`agent_runs.status.${run.status}`, undefined, formatTranslationFallback(run.status))}
+                </span>
+                <span class="agent-run-who">
+                  {#if run.iteration > 1}
+                    {t('agent_runs.iteration_by', {
+                      bot: run.bot ?? t('common.unknown'),
+                      iteration: run.iteration,
+                      date: formatDate(run.created_at),
+                    })}
+                  {:else}
+                    {t('agent_runs.run_by', { bot: run.bot ?? t('common.unknown'), date: formatDate(run.created_at) })}
+                  {/if}
+                </span>
+                {#if run.pipeline_id !== null}
+                  <a class="agent-run-log" href={agentRunLogHref(`${owner}/${repo}`, run.pipeline_id)}>
+                    {run.active ? t('agent_runs.live_log') : t('agent_runs.log')}
+                  </a>
+                {/if}
+                {#if run.status === 'succeeded' && run.pull_request_number !== null}
+                  <a class="agent-run-pr" href={`/${owner}/${repo}/pulls/${run.pull_request_number}`}>
+                    {t('agent_runs.pull_request', { number: run.pull_request_number })}
+                  </a>
+                {/if}
+                {#if run.failure_reason && run.status !== 'succeeded'}
+                  <span class="agent-run-reason">{run.failure_reason}</span>
+                {/if}
+                {#if run.can_cancel && run.active}
+                  <button
+                    type="button"
+                    class="btn-secondary cancel-run"
+                    onclick={() => cancelRun(run)}
+                    disabled={cancellingRunId !== null}
+                  >
+                    {cancellingRunId === run.id ? t('agent_runs.cancelling') : t('agent_runs.cancel')}
+                  </button>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
+
       {#if issue.body}
         <div class="issue-body">
           <div class="comment-header">
@@ -588,6 +695,28 @@
     margin-bottom: 16px;
   }
   .issue-links h2 { margin: 0 0 10px; font-size: 15px; }
+  .agent-runs {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    margin-bottom: 16px;
+  }
+  .agent-runs h2 { margin: 0 0 10px; font-size: 15px; }
+  .agent-runs ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .agent-run { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 13px; }
+  .agent-run-status {
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--bg-secondary);
+  }
+  .agent-run-status.status-succeeded { color: var(--success-text); }
+  .agent-run-status.status-failed,
+  .agent-run-status.status-timed_out { color: var(--danger-text); }
+  .agent-run-who { color: var(--text-secondary); }
+  .agent-run-reason { color: var(--danger-text); flex-basis: 100%; }
+  .agent-run .cancel-run { margin-left: auto; }
   .issue-links-grid { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; align-items: end; }
   .issue-links label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text-secondary); }
   .issue-links select {

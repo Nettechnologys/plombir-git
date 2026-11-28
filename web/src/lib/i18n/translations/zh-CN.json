@@ -957,6 +957,8 @@
       "reapprove": "重新批准此提交的 CI",
       "reapprove_explanation": "如果此前批准者已停用或失去写入权限，请重新批准此提交。CI 可以使用本仓库的密钥。",
       "held": "此复刻分支的 CI 已暂停",
+      "agent_held": "CI 正在等待批准代理的提交",
+      "agent_explanation": "此提交由代理运行写入，依据的是他人撰写的文本，而流水线会获得此仓库的 CI 机密。批准前请先查看更改（包括工作流文件）。批准仅针对此提交——代理的下一次推送会再次暂停 CI。",
       "explanation": "流水线在本仓库下运行并会拿到本仓库的 CI 密钥，因此复刻分支的提交在具备写权限的人查看之前不会构建。批准仅对当前提交生效——复刻分支再次推送后 CI 会重新暂停。",
       "approve": "批准此提交的 CI",
       "approving": "批准中…"
@@ -2637,5 +2639,35 @@
     "title": "试用模式——请勿用于生产环境。",
     "body": "此实例由 plombir-git trial 启动：其数据存放在一个临时目录中，并会随之消失。",
     "deploy": "正式部署请运行 plombir-git serve（见 deploy/README.md）。"
+  },
+  "agent_runs": {
+    "title": "代理运行",
+    "run_by": "@{bot}，开始于 {date}",
+    "iteration_by": "@{bot}，第 {iteration} 轮，开始于 {date}",
+    "live_log": "实时日志",
+    "log": "日志",
+    "pull_request": "拉取请求 #{number}",
+    "cancel": "取消运行",
+    "cancelling": "正在取消…",
+    "cancel_failed": "无法取消此次运行。",
+    "status": {
+      "queued": "排队中",
+      "running": "运行中",
+      "succeeded": "已完成",
+      "failed": "失败",
+      "timed_out": "超时",
+      "cancelled": "已取消"
+    },
+    "page_title": "@{bot} 的运行",
+    "page_intro": "此代理的全部运行，最新的在前：在哪里工作、打开了什么、用了多久以及失败原因。",
+    "empty": "此代理尚未运行。在其配置列出的仓库中给它指派一个议题。",
+    "col_status": "状态",
+    "col_where": "位置",
+    "col_result": "结果",
+    "col_duration": "时长",
+    "col_started": "开始",
+    "issue": "议题 #{number}",
+    "back": "返回代理",
+    "view_runs": "运行"
   }
 }

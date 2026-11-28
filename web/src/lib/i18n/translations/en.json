@@ -957,6 +957,8 @@
       "reapprove": "Reapprove CI for this commit",
       "reapprove_explanation": "If the previous approver is inactive or no longer has write access, approve this commit again. CI can use this repository's secrets.",
       "held": "CI is held for this fork's head",
+      "agent_held": "CI is held for the agent's head",
+      "agent_explanation": "An agent run wrote this commit, working from text other people wrote, and a pipeline is handed this repository's CI secrets. Look at the change — workflow files included — before approving. Approving covers this commit only — the agent's next push holds CI again.",
       "explanation": "A pipeline runs under this repository and is handed its CI secrets, so a fork's commits do not build until someone with write access has looked at them. Approving covers this commit only — a new push to the fork holds CI again.",
       "approve": "Approve CI for this commit",
       "approving": "Approving…"
@@ -2637,5 +2639,35 @@
     "title": "Trial mode — not for production.",
     "body": "This instance was started with plombir-git trial: its data lives in one throwaway directory and goes with it.",
     "deploy": "For a real deployment run plombir-git serve (deploy/README.md)."
+  },
+  "agent_runs": {
+    "title": "Agent runs",
+    "run_by": "@{bot}, started {date}",
+    "iteration_by": "@{bot}, round {iteration}, started {date}",
+    "live_log": "Live log",
+    "log": "Log",
+    "pull_request": "Pull request #{number}",
+    "cancel": "Cancel run",
+    "cancelling": "Cancelling…",
+    "cancel_failed": "The run could not be cancelled.",
+    "status": {
+      "queued": "Queued",
+      "running": "Running",
+      "succeeded": "Done",
+      "failed": "Failed",
+      "timed_out": "Timed out",
+      "cancelled": "Cancelled"
+    },
+    "page_title": "Runs of @{bot}",
+    "page_intro": "Every run of this agent, newest first: where it worked, what it opened, how long it took and why it failed.",
+    "empty": "This agent has not run yet. Assign it an issue in a repository its profile lists.",
+    "col_status": "Status",
+    "col_where": "Where",
+    "col_result": "Result",
+    "col_duration": "Duration",
+    "col_started": "Started",
+    "issue": "Issue #{number}",
+    "back": "Back to agents",
+    "view_runs": "Runs"
   }
 }

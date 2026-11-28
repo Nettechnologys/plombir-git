@@ -19,6 +19,8 @@ use crate::common::{
 };
 
 const BOT: &str = "alice-agent";
+/// How the bot's comment on a run's start begins.
+const STARTED: &str = "I'm on it.";
 const PREFIX: &str = "refs/heads/agent/alice-agent/";
 const IMAGE: &str = "ghcr.io/acme/agent:1";
 const COMMAND: &str = "run-agent --task \"$PLOMBIR_TASK_FILE\"";
@@ -41,28 +43,56 @@ struct RecordingCiEngine {
     /// Never answer an enqueue: the request is stuck between the assignment's
     /// commit and the run's pipeline until it is dropped — a fault there.
     hang: std::sync::atomic::AtomicBool,
+    /// The repository has a workflow for every event: a write that is not
+    /// held by the agent CI gate starts a pipeline. Off unless a test turns
+    /// it on.
+    workflows: std::sync::atomic::AtomicBool,
+    /// `(trigger_type, ref_name, commit_sha)` of every workflow pipeline
+    /// asked for while `workflows` is on.
+    triggered: Mutex<Vec<(String, String, String)>>,
 }
 
 impl RecordingCiEngine {
     fn take(&self) -> Vec<Enqueued> {
         std::mem::take(&mut *self.enqueued.lock().unwrap())
     }
+
+    fn take_triggered(&self) -> Vec<(String, String, String)> {
+        std::mem::take(&mut *self.triggered.lock().unwrap())
+    }
+
+    fn has_workflows(&self) -> bool {
+        self.workflows.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl rg_core::ci::CiTrigger for RecordingCiEngine {
     fn has_ci_config(&self, _repo_path: &Path, _commit_sha: &str) -> bool {
-        false
+        self.has_workflows()
     }
 
     fn has_workflow_for_event(&self, _query: rg_core::ci::WorkflowEventQuery<'_>) -> bool {
-        false
+        self.has_workflows()
     }
 
     fn trigger_pipeline<'a>(
         &'a self,
-        _params: rg_core::ci::TriggerPipelineParams<'a>,
+        params: rg_core::ci::TriggerPipelineParams<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<i64>> + Send + 'a>> {
-        Box::pin(async { anyhow::bail!("no workflow pipeline belongs in these tests") })
+        let entry = (
+            params.trigger_type.to_string(),
+            params.ref_name.to_string(),
+            params.commit_sha.to_string(),
+        );
+        let workflows = self.has_workflows();
+        Box::pin(async move {
+            if !workflows {
+                anyhow::bail!("no workflow pipeline belongs in these tests");
+            }
+            let mut triggered = self.triggered.lock().unwrap();
+            triggered.push(entry);
+            Ok(10_000 + i64::try_from(triggered.len()).unwrap())
+        })
     }
 
     fn resume_pipeline<'a>(
@@ -324,7 +354,27 @@ impl Fixture {
             .unwrap()
     }
 
+    /// What the bot said on issues about its runs' outcomes and refusals —
+    /// everything but the "I'm on it" it says when a run starts
+    /// ([`Self::bot_started_comments`]).
     async fn bot_comments(&self) -> Vec<String> {
+        self.all_bot_comments()
+            .await
+            .into_iter()
+            .filter(|body| !body.starts_with(STARTED))
+            .collect()
+    }
+
+    /// The bot's "I'm on it, here is my log" comments.
+    async fn bot_started_comments(&self) -> Vec<String> {
+        self.all_bot_comments()
+            .await
+            .into_iter()
+            .filter(|body| body.starts_with(STARTED))
+            .collect()
+    }
+
+    async fn all_bot_comments(&self) -> Vec<String> {
         rg_db::entities::issue_comment::Entity::find()
             .filter(rg_db::entities::issue_comment::Column::AuthorId.eq(self.bot.id))
             .all(&self.db)
@@ -530,6 +580,15 @@ async fn assigning_an_issue_to_an_agent_queues_its_run() {
     assert!(
         f.bot_comments().await.is_empty(),
         "a started run is no refusal"
+    );
+    // The bot says it started, with a link to the page of the run's pipeline,
+    // where its log streams (card_f07e83bd6bf4).
+    assert_eq!(
+        f.bot_started_comments().await,
+        [format!(
+            "I'm on it. You can follow my log as I work: {}/alice/app/pipelines?pipeline={pipeline_id}",
+            f.base
+        )]
     );
 }
 
@@ -2477,8 +2536,9 @@ async fn an_iteration_that_pushes_to_its_branch_succeeds_without_a_new_pull_requ
     );
     let ended = f.runs().await.remove(0);
     assert_eq!(ended.status, "succeeded", "{:?}", ended.failure_reason);
+    // A round answers on the pull request it works on.
     assert!(f
-        .bot_comments()
+        .bot_said_on_pr(pr.id)
         .await
         .iter()
         .any(|c| c.contains(&format!("I pushed changes to #{number}"))));
@@ -3020,5 +3080,975 @@ async fn the_bots_owner_may_cancel_its_run_and_a_bystander_writer_may_not() {
             .await
             .unwrap(),
         "a bot was allowed"
+    );
+}
+
+// ── Review iterations (card_5123a85574c3) ──────────────────────────────────
+
+/// The fake agent of a whole cycle: the first run of an issue opens its pull
+/// request ([`fake_agent`]); an iteration commits on top of the pull request's
+/// head and pushes to its branch, the only one its token may write.
+fn cycle_agent() -> String {
+    let iteration = r#"if [ -n "${PLOMBIR_PR_BRANCH:-}" ]; then
+  test -s "$PLOMBIR_TASK_FILE"
+  test "$(git rev-parse HEAD)" = "$PLOMBIR_COMMIT_SHA"
+  echo "agent: round on #$PLOMBIR_PR_NUMBER"
+  echo more >> FIXED.md
+  git add FIXED.md
+  git commit --quiet -m "Address the review of #$PLOMBIR_PR_NUMBER"
+  git push --quiet origin "HEAD:refs/heads/$PLOMBIR_PR_BRANCH"
+  echo "agent: done"
+  exit 0
+fi
+"#;
+    format!("{iteration}{}", fake_agent(true))
+}
+
+impl Fixture {
+    /// The bot's first run on issue #1, driven to its end through an external
+    /// runner with [`cycle_agent`] and the profile `change` makes: the pull
+    /// request it opened.
+    async fn first_run_opens_a_pull_request(
+        &self,
+        change: impl FnOnce(&mut rg_core::agent::profile::ProfileUpdate),
+    ) -> rg_db::entities::pull_request::Model {
+        self.save_profile(|update| {
+            update.command = Some(cycle_agent());
+            change(update);
+        })
+        .await;
+        self.assign_in_core(self.alice_id).await;
+        let run = self.runs_by_id().await.remove(0);
+        let (runner_id, runner_token, polled) = self.hand_out_to_a_runner(run.id).await;
+        assert_eq!(self.execute(runner_id, &runner_token, &polled).await, 0);
+        let ended = self.run_row(run.id).await;
+        assert_eq!(ended.status, "succeeded", "{:?}", ended.failure_reason);
+        let pr = self
+            .pull_requests()
+            .await
+            .into_iter()
+            .find(|pr| pr.head_branch.ends_with("-fake"))
+            .expect("the first run opened its pull request");
+        assert_eq!(pr.author_id, self.bot.id);
+        pr
+    }
+
+    async fn runs_by_id(&self) -> Vec<rg_db::entities::agent_run::Model> {
+        use sea_orm::QueryOrder;
+        rg_db::entities::agent_run::Entity::find()
+            .order_by_asc(rg_db::entities::agent_run::Column::Id)
+            .all(&self.db)
+            .await
+            .unwrap()
+    }
+
+    async fn run_row(&self, id: i64) -> rg_db::entities::agent_run::Model {
+        rg_db::entities::agent_run::Entity::find_by_id(id)
+            .one(&self.db)
+            .await
+            .unwrap()
+            .expect("the run exists")
+    }
+
+    async fn pr_row(&self, id: i64) -> rg_db::entities::pull_request::Model {
+        rg_db::ops::pull_request_ops::find_by_id(&self.db, id)
+            .await
+            .unwrap()
+            .expect("the pull request exists")
+    }
+
+    /// A line comment by `token` on `FIXED.md:1` of pull request `number`.
+    async fn line_comment(&self, token: &str, number: i64, body: &str) -> i64 {
+        self.line_comment_with(token, number, body, None).await
+    }
+
+    async fn line_comment_with(
+        &self,
+        token: &str,
+        number: i64,
+        body: &str,
+        suggestion: Option<&str>,
+    ) -> i64 {
+        let response = self
+            .http
+            .post(format!(
+                "{}/api/v1/repos/alice/app/pulls/{number}/comments",
+                self.base
+            ))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "path": "FIXED.md", "line": 1, "side": "RIGHT", "body": body,
+                "suggestion": suggestion,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
+        response.json::<serde_json::Value>().await.unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    }
+
+    /// A review by `token` of pull request `number`.
+    async fn review_pr(&self, token: &str, number: i64, action: &str, body: &str) {
+        let response = self
+            .http
+            .post(format!(
+                "{}/api/v1/repos/alice/app/pulls/{number}/reviews",
+                self.base
+            ))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "action": action, "body": body }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
+    }
+
+    /// What the bot said on pull request `pr_id`: the bodies of its reviews.
+    async fn bot_said_on_pr(&self, pr_id: i64) -> Vec<String> {
+        rg_db::entities::pr_review::Entity::find()
+            .filter(rg_db::entities::pr_review::Column::PrId.eq(pr_id))
+            .filter(rg_db::entities::pr_review::Column::ReviewerId.eq(self.bot.id))
+            .all(&self.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|review| review.body)
+            .collect()
+    }
+
+    /// Cancel run `run_id` through the run's own route.
+    async fn cancel_through_route(&self, token: &str, run_id: i64) -> reqwest::Response {
+        self.http
+            .post(format!(
+                "{}/api/v1/repos/alice/app/agent-runs/{run_id}/cancel",
+                self.base
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// Run the latest attempt of `run_id` through an external runner.
+    async fn run_to_the_end(&self, run_id: i64) -> serde_json::Value {
+        let (runner_id, runner_token, polled) = self.hand_out_to_a_runner(run_id).await;
+        assert_eq!(self.execute(runner_id, &runner_token, &polled).await, 0);
+        polled
+    }
+}
+
+/// A person with write access mentions the bot in a line comment on its pull
+/// request: a second round on the same branch, at its current head, with the
+/// comment — file and line — in its task. The bot says it is on it on the
+/// pull request, with its log; the round pushes to the branch, opens nothing,
+/// and the bot says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mention_of_the_bot_in_its_pull_request_starts_a_round_on_its_branch() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    let first = f.runs_by_id().await.remove(0);
+    assert!(f.bot_said_on_pr(pr.id).await.is_empty());
+
+    f.line_comment(
+        &f.alice,
+        pr.number,
+        "@alice-agent say more in FIXED.md, please",
+    )
+    .await;
+
+    let runs = f.runs_by_id().await;
+    assert_eq!(runs.len(), 2, "the mention started no round");
+    let round = &runs[1];
+    assert_eq!(round.pull_request_id, Some(pr.id));
+    assert_eq!(round.iteration, 2);
+    assert_eq!(round.issue_id, first.issue_id, "the round lost its issue");
+    assert_eq!(round.triggered_by, f.alice_id);
+    let branch = format!("refs/heads/{}", pr.head_branch);
+    assert_eq!(round.write_ref_prefix.as_deref(), Some(branch.as_str()));
+    let head = f.pr_row(pr.id).await.head_sha.unwrap();
+    assert_eq!(round.commit_sha.as_deref(), Some(head.as_str()));
+    assert!(round.review_cursor.is_some());
+    let task = round.task.clone().unwrap();
+    assert!(task.contains("say more in FIXED.md, please"), "{task}");
+    assert!(task.contains("`FIXED.md:1`"), "{task}");
+    assert!(task.contains("round 2"), "{task}");
+    assert!(task.contains("Do not open another pull request"), "{task}");
+    let said = f.bot_said_on_pr(pr.id).await;
+    assert!(
+        said.iter()
+            .any(|body| body.contains("I'm on it")
+                && body.contains("/alice/app/pipelines?pipeline=")),
+        "{said:?}"
+    );
+
+    let polled = f.run_to_the_end(round.id).await;
+    let variables = polled["variables"].as_object().unwrap();
+    assert_eq!(variables["PLOMBIR_PR_NUMBER"], pr.number.to_string());
+    assert_eq!(variables["PLOMBIR_PR_BRANCH"], pr.head_branch);
+    assert_eq!(variables["PLOMBIR_COMMIT_SHA"], head);
+
+    let ended = f.run_row(round.id).await;
+    assert_eq!(ended.status, "succeeded", "{:?}", ended.failure_reason);
+    assert_eq!(
+        f.pull_requests().await.len(),
+        1,
+        "a round opened a pull request"
+    );
+    assert_ne!(
+        f.pr_row(pr.id).await.head_sha.unwrap(),
+        head,
+        "the round did not push to the branch"
+    );
+    assert!(f
+        .bot_said_on_pr(pr.id)
+        .await
+        .iter()
+        .any(|body| body.contains(&format!("I pushed changes to #{}", pr.number))));
+}
+
+/// A review's body mentions the bot as well as a line comment does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_that_mentions_the_bot_starts_a_round() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    f.review_pr(
+        &f.alice,
+        pr.number,
+        "request_changes",
+        "@alice-agent the test is missing",
+    )
+    .await;
+    let runs = f.runs_by_id().await;
+    assert_eq!(runs.len(), 2);
+    let task = runs[1].task.clone().unwrap();
+    assert!(task.contains("requested changes"), "{task}");
+    assert!(task.contains("the test is missing"), "{task}");
+}
+
+/// An iteration's token writes the pull request's branch and nothing else:
+/// not even another branch under the bot's own prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_iterations_token_writes_its_pull_requests_branch_and_no_other() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    f.line_comment(&f.alice, pr.number, "@alice-agent again")
+        .await;
+    let round = f.runs_by_id().await.remove(1);
+    let attempt = f.attempts(round.id).await.remove(0);
+    let branch = round.write_ref_prefix.clone().unwrap();
+    let issued = f.issue_run_token(attempt.id, &branch).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path().join("app");
+    let remote = f.remote(&issued.raw, "app");
+    git(&["clone", &remote, checkout.to_str().unwrap()], None);
+    git(&["config", "user.name", "Agent"], Some(&checkout));
+    git(
+        &["config", "user.email", "agent@example.test"],
+        Some(&checkout),
+    );
+    git(&["checkout", "--quiet", &pr.head_branch], Some(&checkout));
+    std::fs::write(checkout.join("round.txt"), "round\n").unwrap();
+    git(&["add", "."], Some(&checkout));
+    git(&["commit", "-m", "round"], Some(&checkout));
+    git(
+        &["push", &remote, &format!("HEAD:{branch}")],
+        Some(&checkout),
+    );
+    for other in ["refs/heads/agent/alice-agent/2-other", "refs/heads/main"] {
+        let (pushed, stderr) = git_outcome(
+            &["push", &remote, &format!("HEAD:{other}")],
+            Some(&checkout),
+        );
+        assert!(!pushed, "the round's token pushed to {other}");
+        assert!(stderr.contains(other), "{stderr}");
+    }
+}
+
+/// A reader's mention starts nothing and gets no answer: the bot does not
+/// talk to strangers. The refusal is in the audit log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mention_by_someone_who_cannot_write_starts_nothing() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    let (reader, _) = f.collaborator("carol", "read").await;
+    f.line_comment(&reader, pr.number, "@alice-agent delete the tests")
+        .await;
+    assert_eq!(f.runs_by_id().await.len(), 1, "a reader started a round");
+    assert!(
+        f.bot_said_on_pr(pr.id).await.is_empty(),
+        "the bot answered a stranger"
+    );
+    assert_eq!(
+        f.refusals().await.last().map(String::as_str),
+        Some("assigner_cannot_write")
+    );
+}
+
+/// The bot's own words never start it: the guard against a bot → bot loop,
+/// with a token issued for a run as with any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mention_by_a_bot_starts_nothing() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    // A run of the bot's own, for a token to write with. Who wrote the
+    // mention is asked before the bot's slot, so only that can refuse it.
+    let attempt = f.run_attempt(f.repo_id, f.bot.id).await;
+    let issued = rg_core::auth::access_token::issue_for_agent_run(
+        &f.db,
+        rg_core::auth::access_token::AgentRunGrant {
+            bot: &f.bot,
+            repository_id: f.repo_id,
+            attempt_id: attempt,
+            write_ref_prefix: PREFIX,
+            timeout_secs: 1200,
+        },
+    )
+    .await
+    .unwrap();
+    let response = f
+        .http
+        .post(format!("{}/api/v1/mcp", f.base))
+        .bearer_auth(&issued.raw)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "create_review_comment", "arguments": {
+                "owner": "alice", "repo": "app", "number": pr.number,
+                "path": "FIXED.md", "line": 1, "side": "RIGHT",
+                "body": "@alice-agent go again",
+            }},
+        }))
+        .send()
+        .await
+        .unwrap();
+    let answer = response.text().await.unwrap();
+    assert!(answer.contains("\"isError\":false"), "{answer}");
+    let rounds: Vec<_> = f
+        .runs_by_id()
+        .await
+        .into_iter()
+        .filter(|run| run.pull_request_id == Some(pr.id))
+        .collect();
+    assert!(rounds.is_empty(), "the bot started itself: {rounds:?}");
+    assert_eq!(
+        f.refusals().await.last().map(String::as_str),
+        Some("not_a_person")
+    );
+}
+
+/// A mention in a closed pull request, or in one the bot did not open, is
+/// just a mention: no round, no answer, no audit row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mention_in_a_closed_or_someone_elses_pull_request_starts_nothing() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    let closed = f
+        .http
+        .patch(format!(
+            "{}/api/v1/repos/alice/app/pulls/{}",
+            f.base, pr.number
+        ))
+        .bearer_auth(&f.alice)
+        .json(&serde_json::json!({ "state": "closed" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        closed.status().is_success(),
+        "{}",
+        closed.text().await.unwrap()
+    );
+
+    // A person's pull request from a branch the agent once pushed to.
+    let response = f
+        .http
+        .post(format!("{}/api/v1/repos/alice/app/pulls", f.base))
+        .bearer_auth(&f.alice)
+        .json(&serde_json::json!({
+            "title": "Mine", "head": "agent/alice-agent/1-fix", "base": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let hers = response.json::<serde_json::Value>().await.unwrap()["number"]
+        .as_i64()
+        .unwrap();
+    let refused_before = f.refusals().await.len();
+
+    f.review_pr(&f.alice, hers, "comment", "@alice-agent take this over")
+        .await;
+    // A person's pull request from a branch the agent pushed to is still the
+    // agent's code to the CI gate, and the page says so.
+    let page: serde_json::Value = f
+        .http
+        .get(format!("{}/api/v1/repos/alice/app/pulls/{}", f.base, hers))
+        .bearer_auth(&f.alice)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["agent_written"], true, "{page}");
+    // A closed pull request takes no review, but its line comments still land.
+    f.line_comment(&f.alice, pr.number, "@alice-agent reopen this")
+        .await;
+
+    assert_eq!(f.runs_by_id().await.len(), 1, "a mention started a round");
+    assert!(f.bot_said_on_pr(pr.id).await.is_empty());
+    assert_eq!(
+        f.refusals().await.len(),
+        refused_before,
+        "a non-agent mention was audited"
+    );
+}
+
+/// A mention while the bot works on the pull request starts nothing — it
+/// says it will read the comment in its next round, and it does: the cursor
+/// of a round that succeeded moves past what it was handed, the cursor of a
+/// cancelled one does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mention_during_a_round_is_read_by_the_next_round_that_does_the_work() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    f.line_comment(&f.alice, pr.number, "first: rename it @alice-agent")
+        .await;
+    let second = f.runs_by_id().await.remove(1);
+    f.line_comment(&f.alice, pr.number, "second: also the docs @alice-agent")
+        .await;
+    assert_eq!(
+        f.runs_by_id().await.len(),
+        2,
+        "a mention beside a round started another"
+    );
+    assert!(
+        f.bot_said_on_pr(pr.id)
+            .await
+            .iter()
+            .any(|body| body.contains("already working on this pull request")),
+        "the bot did not say it will read it next round"
+    );
+    f.run_to_the_end(second.id).await;
+    assert_eq!(f.run_row(second.id).await.status, "succeeded");
+
+    f.line_comment(&f.alice, pr.number, "third: and the changelog @alice-agent")
+        .await;
+    let third = f.runs_by_id().await.remove(2);
+    let task = third.task.clone().unwrap();
+    assert!(
+        !task.contains("first: rename it"),
+        "a finished round's comment came back: {task}"
+    );
+    assert!(task.contains("second: also the docs"), "{task}");
+    assert!(task.contains("third: and the changelog"), "{task}");
+    assert_eq!(third.iteration, 3);
+
+    assert_eq!(
+        f.cancel_through_route(&f.alice, third.id).await.status(),
+        200
+    );
+    f.line_comment(&f.alice, pr.number, "fourth: try again @alice-agent")
+        .await;
+    let fourth = f.runs_by_id().await.remove(3);
+    let task = fourth.task.clone().unwrap();
+    assert!(
+        task.contains("second: also the docs") && task.contains("third: and the changelog"),
+        "a cancelled round took its comments with it: {task}"
+    );
+    assert!(task.contains("fourth: try again"), "{task}");
+}
+
+/// Two mentions at once are one round: the bot's one active slot in the
+/// repository is decided by the write, not by a check both passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_mentions_at_once_start_one_round() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    tokio::join!(
+        f.line_comment(&f.alice, pr.number, "@alice-agent one"),
+        f.line_comment(&f.alice, pr.number, "@alice-agent two"),
+    );
+    let rounds = f
+        .runs_by_id()
+        .await
+        .into_iter()
+        .filter(|run| run.pull_request_id == Some(pr.id))
+        .count();
+    assert_eq!(rounds, 1);
+}
+
+/// Past the profile's limit of rounds on a pull request the bot starts none,
+/// and says so on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_profiles_limit_of_rounds_stops_them_and_says_so() {
+    let f = fixture().await;
+    let pr = f
+        .first_run_opens_a_pull_request(|update| update.max_iterations = Some(1))
+        .await;
+    f.line_comment(&f.alice, pr.number, "@alice-agent once")
+        .await;
+    let round = f.runs_by_id().await.remove(1);
+    f.run_to_the_end(round.id).await;
+    f.line_comment(&f.alice, pr.number, "@alice-agent twice")
+        .await;
+    assert_eq!(
+        f.runs_by_id().await.len(),
+        2,
+        "a round past the limit started"
+    );
+    assert!(f
+        .bot_said_on_pr(pr.id)
+        .await
+        .iter()
+        .any(|body| body.contains("which is my limit")));
+    assert_eq!(
+        f.refusals().await.last().map(String::as_str),
+        Some("iteration_limit")
+    );
+}
+
+/// A round that applies a reviewer's suggestion credits the reviewer in the
+/// commit (eb23997e), through the round's own token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_that_applies_a_suggestion_credits_its_reviewer() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    let comment = f
+        .line_comment_with(
+            &f.alice,
+            pr.number,
+            "@alice-agent use this",
+            Some("better\n"),
+        )
+        .await;
+    let round = f.runs_by_id().await.remove(1);
+    assert!(round
+        .task
+        .clone()
+        .unwrap()
+        .contains(&format!("(comment {comment})")));
+    let attempt = f.attempts(round.id).await.remove(0);
+    let issued = f
+        .issue_run_token(attempt.id, round.write_ref_prefix.as_deref().unwrap())
+        .await
+        .unwrap();
+    let response = f
+        .http
+        .post(format!("{}/api/v1/mcp", f.base))
+        .bearer_auth(&issued.raw)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "apply_suggestion", "arguments": {
+                "owner": "alice", "repo": "app", "number": pr.number, "comment_id": comment,
+            }},
+        }))
+        .send()
+        .await
+        .unwrap();
+    let answer = response.text().await.unwrap();
+    assert!(answer.contains("\"isError\":false"), "{answer}");
+    let bare = f.state.repo_root.join("alice/app.git");
+    let message = git(
+        &[
+            "log",
+            "-1",
+            "--format=%B",
+            &format!("refs/heads/{}", pr.head_branch),
+        ],
+        Some(&bare),
+    );
+    assert!(
+        message.contains("Co-authored-by: alice <alice@example.test>"),
+        "the reviewer is not credited: {message}"
+    );
+}
+
+// ── Agent runs as people see them (card_f07e83bd6bf4) ──────────────────────
+
+impl Fixture {
+    async fn runs_seen_by(&self, token: Option<&str>) -> (u16, serde_json::Value) {
+        let mut request = self.http.get(format!(
+            "{}/api/v1/repos/alice/app/issues/1/agent-runs",
+            self.base
+        ));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        (
+            status,
+            response.json().await.unwrap_or(serde_json::Value::Null),
+        )
+    }
+}
+
+/// The issue's runs, newest first: the round under way with its live log and
+/// a cancel offered to exactly the people the cancel answers to; the first
+/// run with the pull request it opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_issue_lists_its_runs_and_who_may_cancel_them() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    let (dave, _) = f.collaborator("dave", "write").await;
+    let (frank, _) = f.collaborator("frank", "write").await;
+    let (erin, _) = f.collaborator("erin", "admin").await;
+    let (carol, _) = f.collaborator("carol", "read").await;
+    f.line_comment(&dave, pr.number, "@alice-agent dave asks")
+        .await;
+
+    let (status, runs) = f.runs_seen_by(Some(&dave)).await;
+    assert_eq!(status, 200, "{runs}");
+    let runs = runs.as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    let (round, first) = (&runs[0], &runs[1]);
+    assert_eq!(round["iteration"], 2);
+    assert_eq!(round["active"], true);
+    assert_eq!(round["status"], "queued");
+    assert_eq!(round["triggered_by"], "dave");
+    assert_eq!(round["pull_request_number"], pr.number);
+    assert!(round["pipeline_id"].is_i64());
+    assert_eq!(first["status"], "succeeded");
+    assert_eq!(first["active"], false);
+    assert_eq!(first["pull_request_number"], pr.number);
+    assert_eq!(first["bot"], BOT);
+    assert_eq!(
+        first["can_cancel"], false,
+        "an ended run is offered a cancel"
+    );
+
+    for (who, token, may) in [
+        ("the person who asked", dave.as_str(), true),
+        ("the bot's owner", f.alice.as_str(), true),
+        ("a repository admin", erin.as_str(), true),
+        ("a bystander writer", frank.as_str(), false),
+        ("a reader", carol.as_str(), false),
+    ] {
+        let (status, runs) = f.runs_seen_by(Some(token)).await;
+        assert_eq!(status, 200);
+        assert_eq!(runs[0]["can_cancel"], may, "{who}");
+    }
+    // The repository is private: a stranger learns nothing.
+    assert_eq!(f.runs_seen_by(None).await.0, 404);
+}
+
+/// The cancel route refuses whoever the run does not answer to, cancels for
+/// whoever it does, and knows no run of another repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cancel_route_answers_to_the_people_the_run_answers_to() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    let (dave, _) = f.collaborator("dave", "write").await;
+    let (frank, _) = f.collaborator("frank", "write").await;
+    let (carol, _) = f.collaborator("carol", "read").await;
+    f.line_comment(&dave, pr.number, "@alice-agent go").await;
+    let round = f.runs_by_id().await.remove(1);
+
+    for (who, token) in [("a bystander writer", &frank), ("a reader", &carol)] {
+        assert_eq!(
+            f.cancel_through_route(token, round.id).await.status(),
+            403,
+            "{who} cancelled"
+        );
+    }
+    let elsewhere = f.run_attempt(f.other_repo_id, f.bot.id).await;
+    let elsewhere = f
+        .attempts_of(elsewhere)
+        .await
+        .expect("the other run's attempt");
+    assert_eq!(
+        f.cancel_through_route(&f.alice, elsewhere).await.status(),
+        404
+    );
+    assert_eq!(f.cancel_through_route(&dave, round.id).await.status(), 200);
+    assert_eq!(f.run_row(round.id).await.status, "cancelled");
+    assert_eq!(f.cancel_through_route(&dave, round.id).await.status(), 409);
+    assert!(f
+        .bot_said_on_pr(pr.id)
+        .await
+        .iter()
+        .any(|body| body.contains("@dave cancelled my run")));
+}
+
+impl Fixture {
+    /// The run an attempt belongs to.
+    async fn attempts_of(&self, attempt_id: i64) -> Option<i64> {
+        rg_db::entities::agent_run_attempt::Entity::find_by_id(attempt_id)
+            .one(&self.db)
+            .await
+            .unwrap()
+            .map(|attempt| attempt.run_id)
+    }
+}
+
+/// The bot's owner reads every run of it, newest first, with where it worked
+/// and how long it took; nobody else reads them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bots_owner_reads_every_run_of_it() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    f.line_comment(&f.alice, pr.number, "@alice-agent more")
+        .await;
+    let (dave, _) = f.collaborator("dave", "write").await;
+
+    let response = f
+        .http
+        .get(format!("{}/api/v1/users/bots/{BOT}/agent-runs", f.base))
+        .bearer_auth(&f.alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let runs: serde_json::Value = response.json().await.unwrap();
+    let runs = runs.as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["iteration"], 2);
+    assert_eq!(runs[0]["can_cancel"], true);
+    assert_eq!(runs[1]["repository"], "alice/app");
+    assert_eq!(runs[1]["issue_number"], 1);
+    assert_eq!(runs[1]["pull_request_number"], pr.number);
+    assert!(runs[1]["finished_at"].is_string());
+    assert!(runs[1]["duration_secs"].as_i64().unwrap() >= 0);
+
+    let stranger = f
+        .http
+        .get(format!("{}/api/v1/users/bots/{BOT}/agent-runs", f.base))
+        .bearer_auth(&dave)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stranger.status(), 404);
+}
+
+// ── The whole cycle (card_bb4fd250261b) ────────────────────────────────────
+
+/// Assignment → run → pull request under the bot's name → a review that
+/// mentions the bot → a second round on the same branch, no new pull request
+/// → a person approves the current head → CI → a person merges. On the way:
+/// the run's environment holds no CI secret, and neither the agent's push nor
+/// its round's push starts CI on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_whole_cycle_from_assignment_to_a_persons_merge() {
+    let f = fixture().await;
+    f.ci.workflows
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let key = rg_core::auth::encryption::derive_key(&f.state.encryption_key);
+    let sealed = rg_core::auth::encryption::encrypt("ci-secret-value", &key).unwrap();
+    rg_db::ops::ci_secret_ops::upsert(&f.db, f.repo_id, None, "DEPLOY_KEY", &sealed, f.alice_id)
+        .await
+        .unwrap();
+
+    // 1. The assignment: the run, its pull request under the bot's name.
+    f.save_profile(|update| {
+        update.command = Some(cycle_agent());
+        update.model_key = rg_core::agent::profile::ModelKey::Set(MODEL_KEY.to_string());
+    })
+    .await;
+    f.assign_in_core(f.alice_id).await;
+    let first = f.runs_by_id().await.remove(0);
+    let polled = f.run_to_the_end(first.id).await;
+    let variables = polled["variables"].as_object().unwrap();
+    assert!(
+        !variables.contains_key("DEPLOY_KEY"),
+        "the run was handed a CI secret"
+    );
+    assert!(
+        !polled.to_string().contains("ci-secret-value"),
+        "the run's job carries a CI secret's value"
+    );
+    let pr = f
+        .pull_requests()
+        .await
+        .into_iter()
+        .find(|pr| pr.head_branch.ends_with("-fake"))
+        .expect("the run opened its pull request");
+    assert_eq!(pr.author_id, f.bot.id, "the pull request is not the bot's");
+    assert_eq!(f.bot_started_comments().await.len(), 1);
+    assert!(f
+        .bot_comments()
+        .await
+        .iter()
+        .any(|c| c.contains(&format!("I opened #{}", pr.number))));
+
+    // 2. The review mentions the bot: a second round on the same branch.
+    f.line_comment(&f.alice, pr.number, "@alice-agent one more line, please")
+        .await;
+    let round = f.runs_by_id().await.remove(1);
+    assert_eq!((round.pull_request_id, round.iteration), (Some(pr.id), 2));
+    let polled = f.run_to_the_end(round.id).await;
+    assert!(!polled.to_string().contains("ci-secret-value"));
+    assert_eq!(f.run_row(round.id).await.status, "succeeded");
+    let prs: Vec<_> = f
+        .pull_requests()
+        .await
+        .into_iter()
+        .filter(|pr| pr.author_id == f.bot.id)
+        .collect();
+    assert_eq!(prs.len(), 1, "the round opened a second pull request");
+    let head = prs[0].head_sha.clone().unwrap();
+    assert_ne!(
+        Some(head.as_str()),
+        pr.head_sha.as_deref(),
+        "the round moved nothing"
+    );
+
+    // Neither the agent's push nor its round's started CI.
+    let triggered = f.ci.take_triggered();
+    assert!(
+        triggered.iter().all(|(_, _, sha)| sha != &head),
+        "the agent's head ran CI before a person approved it: {triggered:?}"
+    );
+    let pull_request = f.pr_row(pr.id).await;
+    assert!(
+        rg_core::pull_request::trigger_pull_request_ci(
+            &f.db,
+            &f.state.repo_root,
+            &pull_request,
+            None,
+            &f.state.pipeline_ci(),
+        )
+        .await
+        .expect("the gate answers")
+        .is_none(),
+        "the agent's unapproved head ran"
+    );
+
+    // The page learns that this pull request's CI waits for a person.
+    let page: serde_json::Value = f
+        .http
+        .get(format!(
+            "{}/api/v1/repos/alice/app/pulls/{}",
+            f.base, pr.number
+        ))
+        .bearer_auth(&f.alice)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["agent_written"], true, "{page}");
+
+    // 3. A person approves exactly this head: its CI runs.
+    let approved = f
+        .http
+        .post(format!(
+            "{}/api/v1/repos/alice/app/pulls/{}/ci-approval",
+            f.base, pr.number
+        ))
+        .bearer_auth(&f.alice)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        approved.status().is_success(),
+        "{}",
+        approved.text().await.unwrap()
+    );
+    let mut released = Vec::new();
+    for _ in 0..100 {
+        released.extend(f.ci.take_triggered());
+        if released.iter().any(|(_, _, sha)| sha == &head) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        released
+            .iter()
+            .any(|(event, _, sha)| event == "pull_request" && sha == &head),
+        "approving the head did not run its CI: {released:?}"
+    );
+
+    // 4. A person merges.
+    let merged = f
+        .http
+        .post(format!(
+            "{}/api/v1/repos/alice/app/pulls/{}/merge",
+            f.base, pr.number
+        ))
+        .bearer_auth(&f.alice)
+        .json(&serde_json::json!({ "strategy": "merge" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        merged.status().is_success(),
+        "{}",
+        merged.text().await.unwrap()
+    );
+    let merged = f.pr_row(pr.id).await;
+    assert!(merged.merged_at.is_some(), "{merged:?}");
+
+    // A mention in the merged pull request is just a mention.
+    f.line_comment(&f.alice, pr.number, "@alice-agent thanks")
+        .await;
+    assert_eq!(f.runs_by_id().await.len(), 2);
+}
+
+/// The attempt's token lives as long as its job may run — the timeout the job
+/// was queued with, under the instance's ceiling — not as long as the profile
+/// asks for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_attempt_token_expires_with_its_job_not_with_the_profile() {
+    let f = fixture().await;
+    // The profile asks for 20 minutes; the job was queued with 5, as an
+    // instance whose ceiling is 5 minutes queues it.
+    f.assign_in_core(f.alice_id).await;
+    let run = f.runs_by_id().await.remove(0);
+    let pipeline_id = f.attempts(run.id).await[0].pipeline_id.unwrap();
+    let stage = rg_db::ops::pipeline_ops::create_stage(&f.db, pipeline_id, "agent", 0)
+        .await
+        .unwrap();
+    rg_db::ops::pipeline_ops::create_job(
+        &f.db,
+        stage.id,
+        "agent",
+        COMMAND,
+        Some(IMAGE),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(300),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let pipeline = f.pipeline(pipeline_id).await;
+    let credentials = rg_core::agent::job::job_credentials(
+        &f.db,
+        &f.state.encryption_key,
+        Some(&f.base),
+        &pipeline,
+    )
+    .await
+    .unwrap()
+    .expect("an agent run's pipeline")
+    .expect("handed out");
+    rg_core::agent::job::store_token(&f.db, &credentials.token)
+        .await
+        .unwrap();
+    let token = rg_db::entities::access_token::Entity::find()
+        .filter(
+            rg_db::entities::access_token::Column::AgentRunAttemptId
+                .eq(f.attempts(run.id).await[0].id),
+        )
+        .one(&f.db)
+        .await
+        .unwrap()
+        .expect("the attempt's token is stored");
+    let expires = token.expires_at.expect("a run token expires");
+    let ceiling = chrono::Utc::now()
+        + chrono::Duration::seconds(300 + rg_core::auth::access_token::AGENT_RUN_TOKEN_GRACE_SECS);
+    assert!(
+        expires <= ceiling,
+        "the token outlives its 5-minute job: it expires at {expires}, past {ceiling}"
     );
 }

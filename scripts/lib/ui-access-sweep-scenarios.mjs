@@ -692,12 +692,22 @@ const repoIssues = privileged(
     [`${surfaceApi(context)}/issues`, { method: 'POST', json: { title: 'Denied issue' } }],
     [`${surfaceApi(context)}/issues/${context.fixture.surfaceIssueNumber}`],
     [`${surfaceApi(context)}/issues/${context.fixture.surfaceIssueNumber}/comments`],
+    [`${surfaceApi(context)}/issues/${context.fixture.surfaceIssueNumber}/agent-runs`],
     [`${surfaceApi(context)}/milestones`],
     [`${surfaceApi(context)}/collaborators`],
     [`${surfaceApi(context)}/issues/${context.fixture.surfaceIssueNumber}`, { method: 'PATCH', json: { state: 'closed' } }],
     [`${surfaceApi(context)}/issues/${context.fixture.surfaceIssueNumber}/comments`, { method: 'POST', json: { body: 'Denied comment' } }],
   ]),
 );
+
+// card_f07e83bd6bf4: a bot's owner reads every run of it on a page of its
+// own. A bot's runs are its owner's, so each persona opens its own bot's page;
+// the stand starts no agent run (no runner, no public address), so the page
+// says the bot has not run yet.
+async function settingsAgentRuns(context) {
+  await context.navigate(`/settings/agents/${context.username}-agent/runs`);
+  await context.waitForText('.agent-runs-page', 'has not run yet');
+}
 
 // card_60961272e1ba: a comment is edited and deleted by its author or a
 // repository administrator, and an issue is deleted by an administrator only.
@@ -1578,6 +1588,7 @@ export const UI_ACCESS_SWEEP_SCENARIOS = new Map([
   ['repo-fork', repoFork],
   ['repo-issues', repoIssues],
   ['repo-issue-moderation', repoIssueModeration],
+  ['settings-agent-runs', settingsAgentRuns],
   ['repo-milestones', repoMilestones],
   ['repo-boards', repoBoards],
   ['repo-time-tracking', repoTimeTracking],

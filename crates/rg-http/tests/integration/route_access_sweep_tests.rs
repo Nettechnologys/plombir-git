@@ -434,6 +434,19 @@ const VACUOUS_ALLOW: &[(&str, &str)] = &[
          behind the gate. The owner's cell is real",
     ),
     (
+        "outsider global GET /api/v1/users/bots/{bot}/agent-runs",
+        "the bot and its runs are the owner's: the outsider is 404 by the ownership check behind \
+         the gate. The owner's cell is real",
+    ),
+    (
+        "POST /api/v1/repos/{owner}/{name}/agent-runs/{id}/cancel",
+        "no agent run is seeded: one starts only with `[agents] enabled`, Docker or runners and an \
+         `external_url`, none of which this instance has. Past the gate the run is found inside \
+         the gated repository and `may_cancel` decides; agent_run_launch_tests \
+         (`the_cancel_route_answers_to_the_people_the_run_answers_to`) and \
+         cross_repo_id_scope_sweep_tests drive both with a real run",
+    ),
+    (
         "GET /api/v1/auth/sso/{slug}",
         "no SSO provider is configured on this instance",
     ),

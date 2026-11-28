@@ -18,6 +18,7 @@ export {
 } from '../api/branchProtectionForm';
 export { agentReadsUntrustedAuthor, buildIssueLinksPayload } from '../api/issueForm';
 export { splitList } from '../api/tokens';
+export { agentRunLogHref, formatRunDuration } from '../api/agentRuns';
 export { buildLabelPayload } from '../api/labelForm';
 export {
 	buildMilestoneCreatePayload,
@@ -51,6 +52,7 @@ function namespace(): MockNamespace {
 }
 
 export const admin = namespace();
+export const agentRuns = namespace();
 export const artifacts = namespace();
 export const attachments = namespace();
 export const auth = namespace();

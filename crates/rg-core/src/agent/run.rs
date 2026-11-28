@@ -57,7 +57,7 @@ use sea_orm::{
     Set, TransactionTrait,
 };
 
-use rg_db::entities::{agent_run, agent_run_attempt, issue, user};
+use rg_db::entities::{agent_run, agent_run_attempt, issue, pull_request, user};
 
 use super::profile::{self, Preset, SavedProfile};
 use crate::db::DbPools;
@@ -130,11 +130,11 @@ impl Default for AgentLimits {
 }
 
 impl AgentLimits {
-    fn runs_per_day(&self, saved: &SavedProfile) -> i64 {
+    pub(super) fn runs_per_day(&self, saved: &SavedProfile) -> i64 {
         saved.profile.max_runs_per_day.min(self.max_runs_per_day)
     }
 
-    fn timeout_secs(&self, saved: &SavedProfile) -> i64 {
+    pub(super) fn timeout_secs(&self, saved: &SavedProfile) -> i64 {
         saved.profile.timeout_secs.min(self.max_timeout_secs)
     }
 }
@@ -159,7 +159,7 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn new(reason: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(reason: &'static str, message: impl Into<String>) -> Self {
         Self {
             reason,
             message: message.into(),
@@ -185,24 +185,70 @@ pub enum AssignmentOutcome {
 /// Who the bot speaks as, and where.
 #[derive(Clone, Debug)]
 pub struct Speaker {
-    bot: user::Model,
-    owner: String,
-    name: String,
+    pub(super) bot: user::Model,
+    pub(super) owner: String,
+    pub(super) name: String,
 }
 
 /// An assignment every check of D6 let through, waiting for [`reserve`].
 #[derive(Clone, Debug)]
 pub struct PlannedRun {
-    speaker: Speaker,
-    repository_id: i64,
-    actor_id: i64,
-    job: RunJob,
-    commit_sha: String,
-    default_branch: String,
-    runs_per_day: i64,
+    pub(super) speaker: Speaker,
+    pub(super) repository_id: i64,
+    pub(super) actor_id: i64,
+    pub(super) job: RunJob,
+    pub(super) commit_sha: String,
+    /// The ref the run's pipeline names: the default branch for the first run
+    /// of an issue, the pull request's branch for an iteration.
+    pub(super) ref_name: String,
+    pub(super) runs_per_day: i64,
     /// The task file, written now: what the issue says at the assignment is
     /// what the run works from (`super::trust`).
-    task: String,
+    pub(super) task: String,
+    pub(super) target: RunTarget,
+}
+
+/// What a run works on.
+#[derive(Clone, Debug)]
+pub(super) enum RunTarget {
+    /// The first run of an issue: it opens a pull request under the bot's
+    /// branch prefix.
+    Issue,
+    /// An iteration on the bot's pull request (ADR-0001 D11): it pushes to
+    /// that one branch.
+    PullRequest(Box<IterationTarget>),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct IterationTarget {
+    pub(super) pull_request: pull_request::Model,
+    pub(super) iteration: i64,
+    pub(super) review_cursor: chrono::DateTime<Utc>,
+}
+
+/// Where the bot says what became of a run: the issue for the first run, the
+/// pull request for an iteration — where the person who asked for it reads.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Place<'a> {
+    Issue(&'a issue::Model),
+    PullRequest(&'a pull_request::Model),
+}
+
+impl Place<'_> {
+    fn number(&self) -> i64 {
+        match self {
+            Place::Issue(issue) => issue.number,
+            Place::PullRequest(pr) => pr.number,
+        }
+    }
+
+    /// The key the audit details name the place by.
+    fn audit_key(&self) -> &'static str {
+        match self {
+            Place::Issue(_) => "issue",
+            Place::PullRequest(_) => "pull_request",
+        }
+    }
 }
 
 /// What the checks read before the assignment is written made of it.
@@ -365,9 +411,10 @@ async fn try_plan_assignment(
         actor_id,
         job,
         commit_sha,
-        default_branch,
+        ref_name: format!("refs/heads/{default_branch}"),
         runs_per_day,
         task,
+        target: RunTarget::Issue,
     })))
 }
 
@@ -394,6 +441,17 @@ pub async fn reserve(
     txn: &sea_orm::DatabaseTransaction,
     planned: &PlannedRun,
     issue_id: i64,
+    trigger_key: &str,
+) -> Result<Reservation> {
+    reserve_in(txn, planned, Some(issue_id), trigger_key).await
+}
+
+/// [`reserve`] for a run whose issue is optional: an iteration carries the
+/// issue of the run that opened its pull request, which may be gone.
+pub(super) async fn reserve_in(
+    txn: &sea_orm::DatabaseTransaction,
+    planned: &PlannedRun,
+    issue_id: Option<i64>,
     trigger_key: &str,
 ) -> Result<Reservation> {
     let savepoint = txn
@@ -451,7 +509,7 @@ pub async fn reserve(
 async fn write_run(
     db: &impl ConnectionTrait,
     planned: &PlannedRun,
-    issue_id: i64,
+    issue_id: Option<i64>,
     trigger_key: &str,
 ) -> Result<std::result::Result<Reservation, Reservation>> {
     let bot = &planned.speaker.bot;
@@ -461,21 +519,31 @@ async fn write_run(
     {
         return Ok(Err(Reservation::Refused(day_spent(planned.runs_per_day))));
     }
+    let (pull_request_id, iteration, write_ref_prefix, review_cursor) = match &planned.target {
+        RunTarget::Issue => (None, 1, branch_prefix(&bot.username), None),
+        RunTarget::PullRequest(target) => (
+            Some(target.pull_request.id),
+            target.iteration,
+            format!("refs/heads/{}", target.pull_request.head_branch),
+            Some(target.review_cursor),
+        ),
+    };
     let inserted = agent_run::ActiveModel {
         bot_id: Set(bot.id),
         repository_id: Set(planned.repository_id),
-        issue_id: Set(Some(issue_id)),
-        pull_request_id: Set(None),
-        iteration: Set(1),
+        issue_id: Set(issue_id),
+        pull_request_id: Set(pull_request_id),
+        iteration: Set(iteration),
         triggered_by: Set(planned.actor_id),
         trigger_key: Set(trigger_key.to_string()),
         status: Set("queued".to_string()),
         active: Set(Some(true)),
         result_pull_request_id: Set(None),
         failure_reason: Set(None),
-        write_ref_prefix: Set(Some(branch_prefix(&bot.username))),
+        write_ref_prefix: Set(Some(write_ref_prefix)),
         commit_sha: Set(Some(planned.commit_sha.clone())),
         task: Set(Some(planned.task.clone())),
+        review_cursor: Set(review_cursor),
         created_at: Set(now),
         finished_at: Set(None),
         ..Default::default()
@@ -529,14 +597,14 @@ pub async fn launch(
             },
             _,
         ) => {
-            refuse(&pools, &speaker, issue, actor_id, &refusal).await;
+            refuse(&pools, &speaker, Place::Issue(issue), actor_id, &refusal).await;
             AssignmentOutcome::Refused(refusal)
         }
         (AssignmentPlan::Start(planned), Some(Reservation::Refused(refusal))) => {
             refuse(
                 &pools,
                 &planned.speaker,
-                issue,
+                Place::Issue(issue),
                 Some(planned.actor_id),
                 &refusal,
             )
@@ -544,7 +612,15 @@ pub async fn launch(
             AssignmentOutcome::Refused(refusal)
         }
         (AssignmentPlan::Start(planned), Some(Reservation::Run { run_id, attempt_id })) => {
-            enqueue(&pools, launcher, &planned, issue.number, run_id, attempt_id).await
+            enqueue(
+                &pools,
+                launcher,
+                &planned,
+                Place::Issue(issue),
+                run_id,
+                attempt_id,
+            )
+            .await
         }
         (AssignmentPlan::Start(_), None) => {
             tracing::error!(
@@ -556,18 +632,20 @@ pub async fn launch(
     }
 }
 
-fn repo_path(launcher: &AgentRunLauncher<'_>, speaker: &Speaker) -> std::path::PathBuf {
+pub(super) fn repo_path(launcher: &AgentRunLauncher<'_>, speaker: &Speaker) -> std::path::PathBuf {
     launcher
         .repo_root
         .join(format!("{}/{}.git", speaker.owner, speaker.name))
 }
 
-/// Queue the pipeline of `attempt_id`, and say how that went.
-async fn enqueue(
+/// Queue the pipeline of `attempt_id`, and say how that went: the bot
+/// answers where it was asked ([`Place`]) that it is on it, with a link to
+/// the run's live log, or why it could not start.
+pub(super) async fn enqueue(
     pools: &crate::db::Db,
     launcher: &AgentRunLauncher<'_>,
     planned: &PlannedRun,
-    issue_number: i64,
+    place: Place<'_>,
     run_id: i64,
     attempt_id: i64,
 ) -> AssignmentOutcome {
@@ -582,7 +660,7 @@ async fn enqueue(
             repo_path: &repo_path,
             repo_id: planned.repository_id,
             commit_sha: &planned.commit_sha,
-            ref_name: &format!("refs/heads/{}", planned.default_branch),
+            ref_name: &planned.ref_name,
             image: &planned.job.image,
             command: &planned.job.command,
             runner_tags: &planned.job.runner_tags,
@@ -608,10 +686,23 @@ async fn enqueue(
                 serde_json::json!({
                     "run_id": run_id,
                     "bot": bot.username,
-                    "issue": issue_number,
+                    place.audit_key(): place.number(),
                     "pipeline_id": pipeline_id,
                     "commit_sha": planned.commit_sha,
                 }),
+            )
+            .await;
+            let log = pipeline_link(
+                launcher.ci.external_url,
+                &planned.speaker.owner,
+                &planned.speaker.name,
+                pipeline_id,
+            );
+            say(
+                pools,
+                &planned.speaker,
+                place,
+                format!("I'm on it. You can follow my log as I work: {log}"),
             )
             .await;
             AssignmentOutcome::Started {
@@ -624,7 +715,7 @@ async fn enqueue(
                 .unwrap_or_else(|| "the run's pipeline could not be created".to_string());
             tracing::error!(
                 run_id,
-                issue_number,
+                number = place.number(),
                 error = %format!("{error:#}"),
                 "an agent run passed its checks, but its pipeline could not be created"
             );
@@ -649,23 +740,37 @@ async fn enqueue(
     }
 }
 
+/// The page of a run's pipeline, where its job's log streams while it runs:
+/// the same `…/pipelines?pipeline=<id>` the API's `html_url` names.
+pub fn pipeline_link(
+    external_url: Option<&str>,
+    owner: &str,
+    name: &str,
+    pipeline_id: i64,
+) -> String {
+    format!(
+        "{}/{owner}/{name}/pipelines?pipeline={pipeline_id}",
+        external_url.unwrap_or("").trim_end_matches('/')
+    )
+}
+
 /// What the run's single job executes, once every check has passed.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RunJob {
+pub(super) struct RunJob {
     image: String,
     command: String,
     runner_tags: Vec<String>,
     timeout_secs: i64,
 }
 
-fn already_running() -> Refusal {
+pub(super) fn already_running() -> Refusal {
     Refusal::new(
         "run_in_progress",
         "I am already working on something in this repository; assign me again when that run has finished.",
     )
 }
 
-fn day_spent(runs_per_day: i64) -> Refusal {
+pub(super) fn day_spent(runs_per_day: i64) -> Refusal {
     Refusal::new(
         "daily_limit",
         format!(
@@ -676,7 +781,7 @@ fn day_spent(runs_per_day: i64) -> Refusal {
 
 /// The job a saved profile runs, under the instance's ceilings, or why it
 /// cannot run here.
-fn runnable_job(
+pub(super) fn runnable_job(
     launcher: &AgentRunLauncher<'_>,
     saved: &SavedProfile,
 ) -> Result<std::result::Result<RunJob, Refusal>> {
@@ -725,7 +830,7 @@ fn runnable_job(
 ///
 /// `Ok(Err(..))` is a refusal; `Err(..)` is a check that could not run, which
 /// starts nothing and is logged by the caller.
-async fn check_launch(
+pub(super) async fn check_launch(
     db: &DatabaseConnection,
     launcher: &AgentRunLauncher<'_>,
     repository: &rg_db::entities::repository::Model,
@@ -924,6 +1029,13 @@ pub async fn after_end(db: &impl crate::db::DbPools, ended: EndedRun, message: S
             .flatten(),
         None => None,
     };
+    let pull_request = match ended.run.pull_request_id {
+        Some(pr_id) => rg_db::ops::pull_request_ops::find_by_id(pools.read(), pr_id)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
     record(
         write,
         ended.by,
@@ -933,17 +1045,26 @@ pub async fn after_end(db: &impl crate::db::DbPools, ended: EndedRun, message: S
             "run_id": ended.run.id,
             "bot": bot.as_ref().map(|bot| bot.username.clone()),
             "issue": issue.as_ref().map(|issue| issue.number),
+            "pull_request": pull_request.as_ref().map(|pr| pr.number),
             "outcome": ended.status,
             "reason": ended.reason,
         }),
     )
     .await;
-    let (Some(bot), Some(issue)) = (bot, issue) else {
+    let Some(bot) = bot else {
         return;
+    };
+    // An iteration answers on its pull request, where it was asked for —
+    // unless the pull request was closed meanwhile, which takes no review: the
+    // issue hears it then.
+    let place = match (&pull_request, &issue) {
+        (Some(pr), _) if pr.state == "open" => Place::PullRequest(pr),
+        (_, Some(issue)) => Place::Issue(issue),
+        _ => return,
     };
     match crate::repo::service::repository_identity(pools.read(), ended.run.repository_id).await {
         Ok((owner, name)) => {
-            comment(&pools, &Speaker { bot, owner, name }, &issue, message).await;
+            say(&pools, &Speaker { bot, owner, name }, place, message).await;
         }
         Err(error) => tracing::warn!(
             run_id = ended.run.id,
@@ -1526,11 +1647,23 @@ async fn recover_run(
     if run.status != "queued" {
         return give_up("the run's pipeline is gone").await;
     }
-    let (Some(commit_sha), Some(issue_id)) = (run.commit_sha.clone(), run.issue_id) else {
+    let Some(commit_sha) = run.commit_sha.clone() else {
         return give_up("the run's starting commit was not recorded").await;
     };
-    let Some(issue) = rg_db::ops::issue_ops::find_by_id(read, issue_id).await? else {
-        return give_up("its issue is gone").await;
+    let pull_request = match run.pull_request_id {
+        Some(pr_id) => match rg_db::ops::pull_request_ops::find_by_id(read, pr_id).await? {
+            Some(pr) => Some(pr),
+            None => return give_up("its pull request is gone").await,
+        },
+        None => None,
+    };
+    let issue = match (&pull_request, run.issue_id) {
+        (Some(_), _) => None,
+        (None, Some(issue_id)) => match rg_db::ops::issue_ops::find_by_id(read, issue_id).await? {
+            Some(issue) => Some(issue),
+            None => return give_up("its issue is gone").await,
+        },
+        (None, None) => return give_up("its issue is gone").await,
     };
     let repository = rg_db::ops::repo_ops::find_by_id(read, run.repository_id)
         .await?
@@ -1547,16 +1680,28 @@ async fn recover_run(
             return Ok(RunRecovery::Untouched);
         }
     };
+    // What the queue reads of the plan; the task and the target are already
+    // on the row.
+    let ref_name = match (&pull_request, run.write_ref_prefix.as_deref()) {
+        (Some(_), Some(branch)) => branch.to_string(),
+        (Some(pr), None) => format!("refs/heads/{}", pr.head_branch),
+        (None, _) => format!("refs/heads/{}", repository.default_branch),
+    };
     let planned = PlannedRun {
         speaker: Speaker { bot, owner, name },
         repository_id: repository.id,
         actor_id: run.triggered_by,
         job,
         commit_sha,
-        default_branch: repository.default_branch.clone(),
+        ref_name,
         runs_per_day: launcher.limits.runs_per_day(&saved),
-        // Already on the row; the queue does not read it.
         task: String::new(),
+        target: RunTarget::Issue,
+    };
+    let place = match (&pull_request, &issue) {
+        (Some(pr), _) => Place::PullRequest(pr),
+        (None, Some(issue)) => Place::Issue(issue),
+        (None, None) => return give_up("its issue is gone").await,
     };
     tracing::info!(
         run_id = run.id,
@@ -1564,7 +1709,7 @@ async fn recover_run(
         "queueing an agent run whose assignment committed but whose pipeline was never created"
     );
     Ok(
-        match enqueue(pools, launcher, &planned, issue.number, run.id, attempt.id).await {
+        match enqueue(pools, launcher, &planned, place, run.id, attempt.id).await {
             AssignmentOutcome::Started { .. } => RunRecovery::Queued,
             _ => RunRecovery::Ended,
         },
@@ -1573,50 +1718,83 @@ async fn recover_run(
 
 // ── Saying it ──────────────────────────────────────────────────────────────
 
-async fn refuse(
+pub(super) async fn refuse(
     pools: &crate::db::Db,
     speaker: &Speaker,
-    issue: &issue::Model,
+    place: Place<'_>,
     actor_id: Option<i64>,
     refusal: &Refusal,
 ) {
+    record_refusal(pools, speaker, place, actor_id, refusal).await;
+    say(pools, speaker, place, refusal.message.clone()).await;
+}
+
+/// The audit half of [`refuse`], for a refusal the bot does not say out loud
+/// (a mention by someone who cannot start it).
+pub(super) async fn record_refusal(
+    pools: &crate::db::Db,
+    speaker: &Speaker,
+    place: Place<'_>,
+    actor_id: Option<i64>,
+    refusal: &Refusal,
+) {
+    let repo_id = match place {
+        Place::Issue(issue) => issue.repo_id,
+        Place::PullRequest(pr) => pr.repo_id,
+    };
     tracing::info!(
-        issue_id = issue.id,
+        repo_id,
+        number = place.number(),
         bot = %speaker.bot.username,
         reason = refusal.reason,
-        "an assignment to a bot started no agent run"
+        "a request to a bot started no agent run"
     );
     record(
         pools.write(),
         actor_id,
         "agent.run_refused",
-        issue.repo_id,
+        repo_id,
         serde_json::json!({
             "reason": refusal.reason,
             "bot": speaker.bot.username,
-            "issue": issue.number,
+            place.audit_key(): place.number(),
         }),
     )
     .await;
-    comment(pools, speaker, issue, refusal.message.clone()).await;
 }
 
-async fn comment(pools: &crate::db::Db, speaker: &Speaker, issue: &issue::Model, body: String) {
-    if let Err(error) = crate::issue::service::add_comment(
-        pools,
-        &speaker.owner,
-        &speaker.name,
-        issue.number,
-        speaker.bot.id,
-        body,
-    )
-    .await
-    {
+/// The bot says `body` at `place`: a comment on the issue, or a comment
+/// review on the pull request — the conversation a pull request has.
+pub(super) async fn say(pools: &crate::db::Db, speaker: &Speaker, place: Place<'_>, body: String) {
+    let said = match place {
+        Place::Issue(issue) => crate::issue::service::add_comment(
+            pools,
+            &speaker.owner,
+            &speaker.name,
+            issue.number,
+            speaker.bot.id,
+            body,
+        )
+        .await
+        .map(|_| ()),
+        Place::PullRequest(pr) => crate::review::service::submit_review(
+            pools,
+            pr.repo_id,
+            pr.number,
+            speaker.bot.id,
+            crate::review::service::ReviewAction::Comment,
+            Some(body),
+            None,
+        )
+        .await
+        .map(|_| ()),
+    };
+    if let Err(error) = said {
         tracing::warn!(
-            issue_id = issue.id,
+            number = place.number(),
             bot = %speaker.bot.username,
             error = %format!("{error:#}"),
-            "the bot could not say on the issue what became of its agent run"
+            "the bot could not say what became of its agent run"
         );
     }
 }
@@ -1704,6 +1882,7 @@ mod tests {
             write_ref_prefix: Some("refs/heads/agent/bot/".into()),
             commit_sha: None,
             task: None,
+            review_cursor: None,
             created_at: now,
             finished_at: None,
         };

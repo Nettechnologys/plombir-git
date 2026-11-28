@@ -286,6 +286,9 @@
                 <div class="muted small">{t('common.created', { date: formatDate(bot.created_at) })}</div>
               </div>
               <div class="bot-actions">
+                <a class="btn view-runs" href={`/settings/agents/${encodeURIComponent(bot.username)}/runs`}>
+                  {t('agent_runs.view_runs')}
+                </a>
                 <button type="button" class="btn manage-tokens" onclick={() => openTokens(bot)}>
                   {selected === bot.username ? t('common.close') : t('agents.tokens')}
                 </button>

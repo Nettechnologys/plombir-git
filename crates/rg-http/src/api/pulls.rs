@@ -55,6 +55,12 @@ pub struct PullRequestResponse {
     /// The pull request's page in the web app, when `external_url` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub html_url: Option<String>,
+    /// Its head holds what an agent run wrote, so its CI waits for a person to
+    /// approve each head, as a fork's does (ADR-0001 D4,
+    /// `rg_core::pull_request::ci::holds_agent_writes`). Answered on the pull
+    /// request itself, left out of listings.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agent_written: bool,
 }
 
 async fn prs_with_authors(
@@ -76,6 +82,7 @@ async fn prs_with_authors(
             author_bot_owner,
             original_assignees: Vec::new(),
             original_reviewers: Vec::new(),
+            agent_written: false,
         });
     }
     Ok(responses)
@@ -259,6 +266,13 @@ pub async fn get_pr(
                     pr.original_reviewers = reviewers;
                 }
                 Err(error) => return error.into_response(),
+            }
+            // The page offers the CI approval an agent's head waits for; until
+            // it knew, only a fork's head had the button, and an agent's pull
+            // request waited for an approval nobody could give from the UI.
+            match rg_core::pull_request::ci::holds_agent_writes(&state.db, &pr.pr).await {
+                Ok(held) => pr.agent_written = held,
+                Err(error) => return AppError::from(error).into_response(),
             }
             (StatusCode::OK, Json(pr)).into_response()
         }

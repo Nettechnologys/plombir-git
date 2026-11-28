@@ -265,3 +265,45 @@ pub async fn attempt_of_pipeline(
         .context("db: find the agent run of an attempt")?;
     Ok(run.map(|run| (run, attempt)))
 }
+
+/// The runs of issue `issue_id` — its first run and the iterations on the
+/// pull request it led to — newest first.
+pub async fn runs_of_issue(db: &impl ConnectionTrait, issue_id: i64) -> Result<Vec<AgentRun>> {
+    RunEntity::find()
+        .filter(agent_run::Column::IssueId.eq(issue_id))
+        .order_by_desc(agent_run::Column::Id)
+        .all(db)
+        .await
+        .context("db: list the agent runs of an issue")
+}
+
+/// The newest `limit` runs of `bot_id`, in any repository, newest first.
+pub async fn recent_runs_of_bot(
+    db: &impl ConnectionTrait,
+    bot_id: i64,
+    limit: u64,
+) -> Result<Vec<AgentRun>> {
+    RunEntity::find()
+        .filter(agent_run::Column::BotId.eq(bot_id))
+        .order_by_desc(agent_run::Column::CreatedAt)
+        .order_by_desc(agent_run::Column::Id)
+        .limit(limit)
+        .all(db)
+        .await
+        .context("db: list the agent runs of a bot")
+}
+
+/// Every run that opened pull request `pr_id` or iterated on it, oldest
+/// first.
+pub async fn runs_on_pull_request(db: &impl ConnectionTrait, pr_id: i64) -> Result<Vec<AgentRun>> {
+    RunEntity::find()
+        .filter(
+            Condition::any()
+                .add(agent_run::Column::ResultPullRequestId.eq(pr_id))
+                .add(agent_run::Column::PullRequestId.eq(pr_id)),
+        )
+        .order_by_asc(agent_run::Column::Id)
+        .all(db)
+        .await
+        .context("db: list the agent runs of a pull request")
+}

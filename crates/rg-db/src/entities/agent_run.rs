@@ -49,6 +49,12 @@ pub struct Model {
     /// The task file written for the run when it was assigned
     /// (`rg_core::agent::trust`); `None` for a run recorded before it was kept.
     pub task: Option<String>,
+    /// For an iteration: the moment the server read the pull request's review
+    /// for this run's task. A review comment written after the newest cursor
+    /// of a round on the pull request that succeeded is one the bot has not
+    /// worked on yet (`m20261128_000003`). `None` for a run that read no
+    /// review.
+    pub review_cursor: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
     pub finished_at: Option<DateTimeUtc>,
 }

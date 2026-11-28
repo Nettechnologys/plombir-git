@@ -34,10 +34,23 @@ answers review, a person approves — is an integration test and a recording,
 (`asciinema play docs/demo/agent-review.cast`). Details are under
 [MCP over HTTP and agent accounts](mcp.md#mcp-over-http-and-agent-accounts).
 
+- **Assign an issue to your agent.** With `[agents] enabled`, assigning an
+  issue to a bot whose owner set up a profile starts Claude Code, Codex or your
+  own command in a container on this instance's runner, with the owner's model
+  key. A pull request appears under the bot's name; mentioning the bot in its
+  review starts the next round on the same branch. Only a person with write
+  access starts it, the run's token can push to one branch and nothing else,
+  and CI on what it pushed waits for a person to approve that exact commit.
+  [Assign an issue to your agent](agents.md#assign-an-issue-to-your-agent).
+
 Gitea 28 has bot accounts and an audit log too
 ([release notes](https://blog.gitea.com/release-of-28.0.0/)), so "has bots" is
 no longer the difference. The difference is who may create one, what its token
-can be narrowed to, and whose approval counts.
+can be narrowed to, and whose approval counts. Unlike Gitea and Forgejo, an
+issue can also be handed to the agent on the server itself. OneDev does that
+too (its AI user takes assigned issues); the difference there is the
+mechanics: a bot's approval never counts toward a merge, the run's token
+writes one branch, and the agent's CI waits for a person.
 
 ### 2. Release assets that can be verified outside the forge
 
