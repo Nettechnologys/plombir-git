@@ -24,6 +24,13 @@ as [Gitea](https://gitea.com/) and [Forgejo](https://forgejo.org/).
   <sub>An agent opens a pull request under its own bot account and applies a review suggestion over MCP; a second person approves and merges it.</sub>
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/agent-issue-demo.webp" width="880"
+       alt="An issue assigned to a bot in Plombir Git: the agent runs on the instance's own runner with a live log, opens a pull request under the bot's name, a reviewer's mention starts its next round on the same branch, and a person approves CI for the agent's commit and merges">
+  <br>
+  <sub>Assign an issue to your agent: it runs on this instance's runner, opens a pull request, takes the next round when a reviewer mentions it, and a person approves CI for its commit and merges. <a href="docs/agents.md#assign-an-issue-to-your-agent">How</a>.</sub>
+</p>
+
 ## Try it in one command
 
 ```bash

@@ -169,6 +169,35 @@ describe('agent runs on the issue page', () => {
 		expect(runRow(await openIssue(), 12).textContent).toContain('round 2');
 	});
 
+	it('shows the run and the bot’s word on it as soon as the bot is assigned', async () => {
+		agentRuns.forIssue.mockResolvedValueOnce([]).mockResolvedValue([run({ status: 'queued' })]);
+		issues.comments
+			.mockResolvedValueOnce([])
+			.mockResolvedValue([
+				{
+					id: 70,
+					issue_id: 50,
+					author_id: 9,
+					author: 'alice-agent',
+					author_bot_owner: 'alice',
+					body: "I'm on it. You can follow my log as I work: /alice/demo/pipelines?pipeline=41",
+					created_at: timestamp,
+					updated_at: timestamp,
+				},
+			]);
+		issues.update.mockResolvedValue({
+			id: 50, repo_id: 1, number: 5, title: 'Broken thing', body: 'It is broken.', state: 'open',
+			author_id: 2, author: 'alice', assignee_id: 9, assignee: 'alice-agent', milestone_id: null,
+			labels: [], created_at: timestamp, updated_at: timestamp, closed_at: null,
+		});
+		const container = await openIssue();
+		expect(container.querySelector('.agent-runs')).toBeNull();
+		await click(element(container, '.save-links'));
+		await settle();
+		expect(runRow(container, 11).textContent).toContain('Queued');
+		expect(container.textContent).toContain("I'm on it");
+	});
+
 	it('has no panel when the issue never had a run', async () => {
 		agentRuns.forIssue.mockResolvedValue([]);
 		const container = await openIssue();

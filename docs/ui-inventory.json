@@ -10087,7 +10087,7 @@
         {
           "tag": "select",
           "label": "i18n:issues.unassigned",
-          "line": 471,
+          "line": 498,
           "via": null,
           "href": null,
           "handler": null,
@@ -10097,7 +10097,7 @@
         {
           "tag": "select",
           "label": "· `, undefined, formatTranslationFallback(milestone.state))}",
-          "line": 480,
+          "line": 507,
           "via": null,
           "href": null,
           "handler": null,
@@ -10107,7 +10107,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 491,
+          "line": 518,
           "via": null,
           "href": null,
           "handler": "saveLinks",
@@ -10125,6 +10125,34 @@
                 "rust",
                 "web"
               ]
+            },
+            {
+              "symbol": "agentRuns.forIssue",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/{number}/agent-runs",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/agent-runs",
+              "access": "RepoRead",
+              "handler": "api::agent_runs::list_issue_agent_runs",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "issues.comments",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/{number}/comments",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/comments",
+              "access": "RepoRead",
+              "handler": "api::issues::list_comments",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
             }
           ],
           "unresolved": false
@@ -10132,7 +10160,7 @@
         {
           "tag": "a",
           "label": "i18n:agent_runs.live_log",
-          "line": 523,
+          "line": 550,
           "via": null,
           "href": "agentRunLogHref(`${owner}/${repo}`, run.pipeline_id)",
           "handler": null,
@@ -10142,7 +10170,7 @@
         {
           "tag": "a",
           "label": ")}",
-          "line": 528,
+          "line": 555,
           "via": null,
           "href": "`/${owner}/${repo}/pulls/${run.pull_request_number}`",
           "handler": null,
@@ -10152,7 +10180,7 @@
         {
           "tag": "button",
           "label": "i18n:agent_runs.cancelling",
-          "line": 536,
+          "line": 563,
           "via": null,
           "href": null,
           "handler": "() => cancelRun(run)",
@@ -10276,7 +10304,7 @@
         {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 574,
+          "line": 601,
           "via": null,
           "href": null,
           "handler": "() => startEdit(comment)",
@@ -10286,7 +10314,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 575,
+          "line": 602,
           "via": null,
           "href": null,
           "handler": "() => askDeleteComment(comment)",
@@ -10296,7 +10324,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 581,
+          "line": 608,
           "via": null,
           "href": null,
           "handler": null,
@@ -10306,7 +10334,7 @@
         {
           "tag": "button",
           "label": "i18n:common.saving",
-          "line": 586,
+          "line": 613,
           "via": null,
           "href": null,
           "handler": "() => saveEdit(comment)",
@@ -10334,7 +10362,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 589,
+          "line": 616,
           "via": null,
           "href": null,
           "handler": "cancelEdit",
@@ -10344,7 +10372,7 @@
         {
           "tag": "form",
           "label": "i18n:issues.comment_placeholder",
-          "line": 603,
+          "line": 630,
           "via": null,
           "href": null,
           "handler": "handleComment",
@@ -10491,7 +10519,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 604,
+          "line": 631,
           "via": null,
           "href": null,
           "handler": null,
@@ -10501,7 +10529,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.comment",
-          "line": 606,
+          "line": 633,
           "via": null,
           "href": null,
           "handler": null,
@@ -10511,7 +10539,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.close_issue",
-          "line": 608,
+          "line": 635,
           "via": null,
           "href": null,
           "handler": "toggleState",
@@ -10639,7 +10667,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.delete.button",
-          "line": 620,
+          "line": 647,
           "via": null,
           "href": null,
           "handler": "() => { issueDeleteOpen = true; issueDeleteError = ''; }",
@@ -10649,7 +10677,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 637,
+          "line": 664,
           "via": null,
           "href": null,
           "handler": "confirmDeleteComment",
@@ -10678,7 +10706,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 640,
+          "line": 667,
           "via": null,
           "href": null,
           "handler": "closeDeleteComment",
@@ -10688,7 +10716,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 653,
+          "line": 680,
           "via": null,
           "href": null,
           "handler": "confirmDeleteIssue",
@@ -10716,7 +10744,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 656,
+          "line": 683,
           "via": null,
           "href": null,
           "handler": "closeDeleteIssue",
@@ -30693,7 +30721,7 @@
       "outsider"
     ],
     "scenarios": 53,
-    "inventoryEntries": 871,
+    "inventoryEntries": 873,
     "coveredEntries": 199,
     "coveredRoutes": 189,
     "maxUiRoutesWithoutFrontendTest": 21

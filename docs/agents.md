@@ -186,6 +186,8 @@ What you will see:
 
 ## Assign an issue to your agent
 
+![An issue assigned to a bot: its run, live log, pull request, a review round and a person's merge](screenshots/agent-issue-demo.webp)
+
 Everything above runs the agent on your machine. You can also hand it an
 issue and walk away: the server starts the agent in a container on a runner
 of this instance, under the bot's name, and a few minutes later there is a

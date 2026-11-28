@@ -121,6 +121,7 @@
     issueDeleteBusy = false;
     issueDeleteError = '';
     runList = [];
+    runsWereActive = false;
     cancellingRunId = null;
     runError = '';
     error = '';
@@ -174,13 +175,35 @@
 
   const AGENT_RUN_REFRESH_MS = 10_000;
 
-  // A failure here costs the panel, not the page.
+  // A failure here costs the panel, not the page. A run that ended since the
+  // last read has had the bot say how it went, so the comments are read again
+  // too.
+  //
+  // `runsWereActive` is a plain variable, not a read of `runList`: this runs
+  // inside the page's loading `$effect`, and reading reactive state there
+  // would make every answer re-run the effect that asked for it.
+  let runsWereActive = false;
   async function loadAgentRuns(route: IssueRoute) {
     try {
       const list = await agentRuns.forIssue(route.owner, route.repo, route.number);
-      if (isCurrentRoute(route)) runList = Array.isArray(list) ? list : [];
+      if (!isCurrentRoute(route)) return;
+      const next = Array.isArray(list) ? list : [];
+      const nowActive = next.some((run) => run.active);
+      const ended = runsWereActive && !nowActive;
+      runsWereActive = nowActive;
+      runList = next;
+      if (ended) void reloadComments(route);
     } catch {
       if (isCurrentRoute(route)) runList = [];
+    }
+  }
+
+  async function reloadComments(route: IssueRoute) {
+    try {
+      const list = await issues.comments(route.owner, route.repo, route.number);
+      if (isCurrentRoute(route)) commentList = list || [];
+    } catch {
+      // The comments already shown stay; the next load reads them again.
     }
   }
 
@@ -325,6 +348,10 @@
         assigneeId: nextIssue.assignee_id === null ? '' : String(nextIssue.assignee_id),
         milestoneId: nextIssue.milestone_id === null ? '' : String(nextIssue.milestone_id),
       };
+      // Assigning a bot may have started its run, and the bot has said so (or
+      // why not) already: both show without a reload.
+      void loadAgentRuns(route);
+      void reloadComments(route);
     } catch (e: any) {
       if (isCurrentRoute(route)) error = e.message;
     } finally {
