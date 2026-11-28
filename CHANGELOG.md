@@ -79,6 +79,11 @@ This project records user-facing changes here. The format follows
 
 ### Fixed
 
+- A job's live log showed nothing until its output outgrew the longest masked
+  form of its secrets — about a kilobyte with a CI job token among them — so
+  an agent run that printed little showed an empty log until it ended. The
+  stream now holds back only a tail that could still become a secret, and
+  sends everything before it within a second.
 - A pull request whose head an agent run wrote waited for a person to approve
   CI on its head, but the page offered *Approve CI for this commit* only on a
   fork's pull request. `GET …/pulls/{number}` now says `agent_written`, and the

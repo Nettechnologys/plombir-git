@@ -257,6 +257,38 @@ mod tests {
         assert_eq!(text, "key=*** done\n");
     }
 
+    /// card_418559ac730d: a job that prints a line now and then, with a long
+    /// secret in its mask (a CI job token's base64 is about a kilobyte), is
+    /// shown while it runs — within a flush of each line, not when it ends.
+    #[tokio::test]
+    async fn a_quiet_job_is_shown_within_a_flush_while_it_runs() {
+        struct Shown(Arc<std::sync::Mutex<String>>);
+        impl LiveSink for Shown {
+            async fn send(&mut self, text: String) -> bool {
+                self.0.lock().unwrap().push_str(&text);
+                true
+            }
+        }
+        let mask = LogMask::new(&["k".repeat(900)]);
+        let (live, receiver) = LiveOutput::channel();
+        let shown = Arc::new(std::sync::Mutex::new(String::new()));
+        let forwarding = tokio::spawn({
+            let mut sink = Shown(shown.clone());
+            async move { forward(receiver, &mask, &mut sink).await }
+        });
+        live.offer(Stream::Stdout, b"step 1: reading the task\n");
+        tokio::time::sleep(FLUSH_INTERVAL * 2).await;
+        assert_eq!(*shown.lock().unwrap(), "step 1: reading the task\n");
+        live.offer(Stream::Stdout, b"step 2: pushing\n");
+        tokio::time::sleep(FLUSH_INTERVAL * 2).await;
+        assert_eq!(
+            *shown.lock().unwrap(),
+            "step 1: reading the task\nstep 2: pushing\n"
+        );
+        drop(live);
+        forwarding.await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_full_channel_switches_the_live_view_off_instead_of_waiting() {
         let (live, mut receiver) = LiveOutput::channel();

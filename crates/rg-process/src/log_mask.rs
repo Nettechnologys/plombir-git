@@ -14,13 +14,19 @@
 //!   no "which secret wins" question: two secrets that overlap in the output
 //!   leave nothing of either.
 //! - **When a byte is decided.** An occurrence covering a byte starts at most
-//!   `longest - 1` bytes before it and ends at most `longest - 1` bytes after
-//!   it, where `longest` is the longest form. A stream ([`MaskStream`]) emits
-//!   a byte only once `longest - 1` bytes have arrived after it, and keeps
-//!   `longest - 1` bytes before the first byte it has yet to emit, so every
-//!   occurrence that covers an emitted byte was seen whole. Whether the
-//!   previous emitted byte was masked carries over, so a run of covered bytes
-//!   cut by a border is still one [`MASK`].
+//!   `longest - 1` bytes before it, where `longest` is the longest form, so a
+//!   stream ([`MaskStream`]) keeps that much before the first byte it has yet
+//!   to emit. What it holds back is only what an occurrence still to come
+//!   could cover: the tail from the earliest position where the text so far
+//!   is the beginning of some form and could yet grow into it. Every byte
+//!   before that position is covered by occurrences already seen whole, or by
+//!   none, and goes out at once — a log with no secret in it is not held at
+//!   all. Whether the previous emitted byte was masked carries over, so a run
+//!   of covered bytes cut by a border is still one [`MASK`].
+//!
+//!   It used to hold `longest - 1` bytes always. With a CI job token's base64
+//!   among the forms that is about a kilobyte, and a job printing less than
+//!   that showed nothing live until it ended (card_418559ac730d).
 //!
 //! [`LogMask::mask`] is the stream fed the whole text at once, which is why
 //! the two give the same text for every way of cutting it — a property the
@@ -134,6 +140,8 @@ impl Matcher {
 #[derive(Clone)]
 pub struct LogMask {
     matcher: Option<Arc<Matcher>>,
+    /// Every form, sorted: what a held tail is checked against.
+    forms: Arc<[String]>,
     longest: usize,
 }
 
@@ -145,6 +153,7 @@ impl LogMask {
         if forms.is_empty() {
             return Self {
                 matcher: None,
+                forms: Arc::from(Vec::new()),
                 longest,
             };
         }
@@ -159,13 +168,41 @@ impl LogMask {
                     %error,
                     "the log mask automaton could not be built; masking form by form"
                 );
-                Matcher::Naive(forms)
+                Matcher::Naive(forms.clone())
             }
         };
         Self {
             matcher: Some(Arc::new(matcher)),
+            forms: Arc::from(forms),
             longest,
         }
+    }
+
+    /// Whether `text` is the beginning of some form that is longer than it:
+    /// an occurrence that may still be completed by what arrives next.
+    fn may_grow_into_a_form(&self, text: &str) -> bool {
+        // The forms that begin with `text` sort right after everything below
+        // it, together.
+        let first = self.forms.partition_point(|form| form.as_str() < text);
+        self.forms[first..]
+            .iter()
+            .take_while(|form| form.starts_with(text))
+            .any(|form| form.len() > text.len())
+    }
+
+    /// The first byte of `text` at or after `from` that an occurrence still
+    /// to come could cover: where the earliest tail that may grow into a form
+    /// begins, or the end of `text` when no tail may.
+    fn undecided_from(&self, text: &str, from: usize) -> usize {
+        if self.forms.is_empty() {
+            return text.len();
+        }
+        // A tail longer than the longest form is no form's beginning.
+        let earliest = floor_char_boundary(text, text.len().saturating_sub(self.longest)).max(from);
+        (earliest..text.len())
+            .filter(|start| text.is_char_boundary(*start))
+            .find(|start| self.may_grow_into_a_form(&text[*start..]))
+            .unwrap_or(text.len())
     }
 
     /// The length in bytes of the longest form masked: how far a stream has
@@ -214,9 +251,7 @@ impl MaskStream {
     /// emitted, masked. The rest waits for the next piece or [`Self::finish`].
     pub fn push(&mut self, piece: &str) -> String {
         self.buffer.push_str(piece);
-        let look_ahead = self.mask.longest.saturating_sub(1);
-        let cut = floor_char_boundary(&self.buffer, self.buffer.len().saturating_sub(look_ahead))
-            .max(self.unemitted);
+        let cut = self.mask.undecided_from(&self.buffer, self.unemitted);
         self.emit_until(cut)
     }
 
@@ -455,6 +490,37 @@ mod tests {
         }
         emitted += stream.finish().len();
         assert_eq!(emitted, 1000 * 1000);
+    }
+
+    /// card_418559ac730d: a CI job token's base64 is a form of about a
+    /// kilobyte, and the stream used to hold that much always — a quiet job
+    /// showed nothing until it ended.
+    #[test]
+    fn text_no_secret_can_begin_in_is_emitted_at_once_whatever_the_longest_form() {
+        let mask = LogMask::new(&["k".repeat(900), "supersecret-token".to_string()]);
+        assert!(mask.longest_form() > 900);
+        let mut stream = mask.stream();
+        assert_eq!(
+            stream.push("step 1: reading the task\n"),
+            "step 1: reading the task\n"
+        );
+        assert_eq!(stream.push("step 2: done\n"), "step 2: done\n");
+        // Only a tail that may still become a secret waits.
+        assert_eq!(stream.push("calling super"), "calling ");
+        assert_eq!(stream.push("man\n"), "superman\n");
+        assert_eq!(stream.push("key=supersecret-"), "key=");
+        let rest = format!("{}{}", stream.push("token ok\n"), stream.finish());
+        assert_eq!(rest, "*** ok\n");
+    }
+
+    #[test]
+    fn a_tail_that_is_a_whole_form_and_the_start_of_a_longer_one_waits() {
+        // `abcd` is complete, but `abcdefgh` may still follow.
+        let mask = LogMask::new(&["abcd".to_string(), "abcdefgh".to_string()]);
+        let mut stream = mask.stream();
+        assert_eq!(stream.push("x abcd"), "x ");
+        let out = format!("{}{}", stream.push("efgh y"), stream.finish());
+        assert_eq!(out, "*** y");
     }
 
     #[test]
