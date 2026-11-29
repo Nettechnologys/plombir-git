@@ -1,0 +1,392 @@
+//! card_103cc54294b1: a maintainer's merge consent on a fork pull request is
+//! for the head they saw.
+//!
+//! Alice turns auto-merge on for Mallory's fork pull request, or puts it in the
+//! merge queue. Mallory cannot write to `alice/app`, and pushes a new version
+//! to her fork. The CI gate holds that head until Alice approves its CI — but
+//! approving a head's CI is not approving its merge, and had the consent
+//! survived the push, the next merge evaluation would merge a version Alice
+//! never agreed to. GitHub: "auto-merge is disabled when someone without write
+//! access pushes new changes to the head branch".
+//!
+//! The pushes go over smart HTTP with Mallory's own token, into her fork: the
+//! door the post-push hooks see in production. Each test first makes the same
+//! push with Mallory holding write access to the base, which must keep the
+//! consent, so a hook that withdraws it on every push cannot pass.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+use crate::common::{
+    build_test_app_state_with, register_full, register_user, setup_test_db, wait_for_listener,
+    StateOverrides,
+};
+
+fn git(args: &[&str], cwd: Option<&Path>) -> String {
+    let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+    let output = gateway.run(args, cwd).unwrap();
+    assert!(output.success(), "git {args:?}: {}", output.stderr_str());
+    output.stdout_str().trim().to_string()
+}
+
+struct Fixture {
+    base: String,
+    db: rg_db::DatabaseConnection,
+    state: rg_http::AppState,
+    alice: String,
+    alice_id: i64,
+    mallory_id: i64,
+    /// Mallory's personal access token, for git over HTTP.
+    mallory_pat: String,
+    repo_id: i64,
+    bare: PathBuf,
+    http: reqwest::Client,
+    _dir: tempfile::TempDir,
+}
+
+/// `alice/app` with `main`; Mallory's fork `mallory/app` with `feature` one
+/// commit ahead, and the fork pull request `mallory:feature` → `main` as #1.
+async fn fixture() -> Fixture {
+    let (db, dir) = setup_test_db().await;
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let state = build_test_app_state_with(db.clone(), repo_root.clone(), StateOverrides::default());
+    let app = rg_http::create_router_for_test(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    wait_for_listener(&addr).await;
+    let base = format!("http://{addr}");
+
+    register_user(&base, "root", "root@example.test", "Qz7$wRtm").await;
+    let (alice, alice_id) = register_full(&base, "alice", "alice@example.test").await;
+    let (mallory, mallory_id) = register_full(&base, "mallory", "mallory@example.test").await;
+    let http = reqwest::Client::new();
+
+    let repo =
+        rg_core::repo::service::create_repo(&db, alice_id, "app", None, false, &repo_root, None)
+            .await
+            .unwrap();
+    let bare = repo_root.join("alice/app.git");
+    let worktree = tempfile::tempdir().unwrap();
+    let seed = |args: &[&str]| git(args, Some(worktree.path()));
+    seed(&["init", "--initial-branch=main"]);
+    seed(&["config", "user.name", "Seed"]);
+    seed(&["config", "user.email", "seed@example.test"]);
+    std::fs::write(worktree.path().join("README.md"), "seed\n").unwrap();
+    seed(&["add", "."]);
+    seed(&["commit", "-m", "seed"]);
+    seed(&["push", bare.to_str().unwrap(), "main"]);
+    rg_db::ops::repo_ops::set_default_branch(&db, repo.id, "main")
+        .await
+        .unwrap();
+
+    let forked = http
+        .post(format!("{base}/api/v1/repos/alice/app/fork"))
+        .bearer_auth(&mallory)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        forked.status().is_success(),
+        "fork: {}",
+        forked.text().await.unwrap()
+    );
+
+    let mallory_pat = rg_core::auth::access_token::issue(
+        &db,
+        rg_core::auth::access_token::NewAccessToken {
+            user_id: mallory_id,
+            name: "git".to_string(),
+            scopes: "repo".to_string(),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            repository_ids: None,
+            mcp_tools: None,
+            deny_protected_merge: false,
+            write_ref_prefix: None,
+            allow_git: true,
+            agent_run_attempt_id: None,
+        },
+    )
+    .await
+    .expect("issue Mallory's token")
+    .raw;
+
+    let f = Fixture {
+        base,
+        db,
+        state,
+        alice,
+        alice_id,
+        mallory_id,
+        mallory_pat,
+        repo_id: repo.id,
+        bare,
+        http,
+        _dir: dir,
+    };
+    f.push_to_fork("main", "feature.txt");
+    let opened = f
+        .http
+        .post(format!("{}/api/v1/repos/alice/app/pulls", f.base))
+        .bearer_auth(&mallory)
+        .json(&serde_json::json!({
+            "title": "feature", "head": "mallory:feature", "base": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opened.status(), 201, "{}", opened.text().await.unwrap());
+    assert!(f.pr().await.head_repo_id.is_some(), "#1 is a fork PR");
+    f.settle().await;
+    f
+}
+
+impl Fixture {
+    /// Wait until every detached post-push hook has finished.
+    async fn settle(&self) {
+        let tracker = &self.state.delivery_tracker;
+        tracker.close();
+        tokio::time::timeout(Duration::from_secs(120), tracker.wait())
+            .await
+            .expect("the post-push hooks drained");
+        tracker.reopen();
+    }
+
+    /// Mallory pushes one new commit onto `feature` of her fork, starting
+    /// from `from`, over smart HTTP; its sha.
+    fn push_to_fork(&self, from: &str, file: &str) -> String {
+        let host = self.base.trim_start_matches("http://");
+        let remote = format!("http://mallory:{}@{host}/mallory/app.git", self.mallory_pat);
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("app");
+        git(
+            &[
+                "clone",
+                "--branch",
+                from,
+                &remote,
+                checkout.to_str().unwrap(),
+            ],
+            None,
+        );
+        git(&["config", "user.name", "Mallory"], Some(&checkout));
+        git(
+            &["config", "user.email", "mallory@example.test"],
+            Some(&checkout),
+        );
+        std::fs::write(checkout.join(file), format!("{file}\n")).unwrap();
+        git(&["add", "."], Some(&checkout));
+        git(&["commit", "-m", file], Some(&checkout));
+        git(
+            &["push", &remote, "HEAD:refs/heads/feature"],
+            Some(&checkout),
+        );
+        git(&["rev-parse", "HEAD"], Some(&checkout))
+    }
+
+    async fn pr(&self) -> rg_db::entities::pull_request::Model {
+        rg_db::ops::pull_request_ops::find_by_repo_and_number(&self.db, self.repo_id, 1)
+            .await
+            .unwrap()
+            .expect("the pull request exists")
+    }
+
+    async fn set_auto_merge(&self) -> serde_json::Value {
+        let response = self
+            .http
+            .put(format!(
+                "{}/api/v1/repos/alice/app/pulls/1/auto-merge",
+                self.base
+            ))
+            .bearer_auth(&self.alice)
+            .json(&serde_json::json!({ "strategy": "merge" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+        response.json().await.unwrap()
+    }
+
+    async fn approve_ci(&self) {
+        let response = self
+            .http
+            .post(format!(
+                "{}/api/v1/repos/alice/app/pulls/1/ci-approval",
+                self.base
+            ))
+            .bearer_auth(&self.alice)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+    }
+
+    /// Give Mallory `permission` on `alice/app`, or take her off it.
+    async fn base_access(&self, permission: Option<&str>) {
+        let response = match permission {
+            Some(permission) => {
+                self.http
+                    .post(format!(
+                        "{}/api/v1/repos/alice/app/collaborators",
+                        self.base
+                    ))
+                    .bearer_auth(&self.alice)
+                    .json(&serde_json::json!({ "username": "mallory", "permission": permission }))
+                    .send()
+                    .await
+            }
+            None => {
+                self.http
+                    .delete(format!(
+                        "{}/api/v1/repos/alice/app/collaborators/{}",
+                        self.base, self.mallory_id
+                    ))
+                    .bearer_auth(&self.alice)
+                    .send()
+                    .await
+            }
+        }
+        .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{permission:?}: {}",
+            response.text().await.unwrap()
+        );
+    }
+
+    /// The timeline events of PR #1 named `event_type`, with their metadata.
+    async fn pr_events(&self, event_type: &str) -> Vec<serde_json::Value> {
+        let pr = self.pr().await;
+        rg_db::entities::pr_event::Entity::find()
+            .filter(rg_db::entities::pr_event::Column::PrId.eq(pr.id))
+            .filter(rg_db::entities::pr_event::Column::EventType.eq(event_type))
+            .all(&self.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| serde_json::from_str(&event.metadata).unwrap())
+            .collect()
+    }
+
+    fn base_head(&self) -> String {
+        git(
+            &[
+                "--git-dir",
+                self.bare.to_str().unwrap(),
+                "rev-parse",
+                "--verify",
+                "refs/heads/main",
+            ],
+            None,
+        )
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_authors_push_withdraws_the_auto_merge_a_maintainer_enabled() {
+    let f = fixture().await;
+    let enabled = f.set_auto_merge().await;
+    assert_eq!(enabled["status"], "pending", "{enabled}");
+
+    // Control: with write access to the base, Mallory's push is a
+    // maintainer's, and the consent stays.
+    f.base_access(Some("write")).await;
+    f.push_to_fork("feature", "maintainer.txt");
+    f.settle().await;
+    assert!(
+        f.pr().await.auto_merge_enabled,
+        "a push by someone who can write to the base withdrew the consent: {:?}",
+        f.pr_events("auto_merge_disabled").await
+    );
+    assert!(f.pr_events("auto_merge_disabled").await.is_empty());
+
+    f.base_access(None).await;
+    let head = f.push_to_fork("feature", "payload.txt");
+    f.settle().await;
+    let pr = f.pr().await;
+    assert_eq!(pr.head_sha.as_deref(), Some(head.as_str()));
+    assert!(
+        !pr.auto_merge_enabled,
+        "auto-merge outlived a push by someone without write access to the base"
+    );
+    let disabled = f.pr_events("auto_merge_disabled").await;
+    assert_eq!(disabled.len(), 1, "{disabled:?}");
+    assert_eq!(disabled[0]["reason"], "push_without_write_access");
+    assert_eq!(disabled[0]["pusher_id"], f.mallory_id);
+
+    // Alice releases the new head's CI to look at it; whatever evaluates
+    // merges next must not merge it.
+    let before = f.base_head();
+    f.approve_ci().await;
+    f.settle().await;
+    f.state
+        .evaluate_merges_and_spawn_hooks(f.repo_id, &head, None)
+        .await;
+    f.settle().await;
+    assert_eq!(f.pr().await.state, "open", "the fork's new head was merged");
+    assert_eq!(f.base_head(), before, "main moved to the fork's new head");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_authors_push_takes_the_pull_request_out_of_the_merge_queue() {
+    let f = fixture().await;
+    let repository = rg_db::ops::repo_ops::find_by_id(&f.db, f.repo_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let enqueue = || async {
+        rg_core::pull_request::merge_queue::enqueue(
+            &f.db,
+            &repository,
+            &f.pr().await,
+            f.alice_id,
+            rg_core::pull_request::MergeStrategy::Merge,
+        )
+        .await
+        .expect("enqueue the fork pull request")
+    };
+    // Control: with write access to the base, Mallory's push keeps the
+    // entry. The queue pass that push wakes still fails it — the new fork
+    // head has no CI approval — so the control reads the cancellation, not
+    // the final status.
+    f.base_access(Some("write")).await;
+    assert_eq!(enqueue().await.status, "queued");
+    f.push_to_fork("feature", "maintainer.txt");
+    f.settle().await;
+    let entry = rg_db::ops::merge_queue_ops::find_by_pr(&f.db, f.pr().await.id)
+        .await
+        .unwrap()
+        .expect("the entry exists");
+    assert_ne!(
+        entry.status, "canceled",
+        "a push by someone who can write to the base dequeued the pull request"
+    );
+    assert!(f.pr_events("merge_queue_canceled").await.is_empty());
+
+    assert_eq!(enqueue().await.status, "queued");
+    f.base_access(None).await;
+    f.push_to_fork("feature", "payload.txt");
+    f.settle().await;
+    let entry = rg_db::ops::merge_queue_ops::find_by_pr(&f.db, f.pr().await.id)
+        .await
+        .unwrap()
+        .expect("the entry is kept on record");
+    assert_eq!(
+        entry.status, "canceled",
+        "the queue kept a head nobody enqueued"
+    );
+    let canceled = f.pr_events("merge_queue_canceled").await;
+    assert_eq!(canceled.len(), 1, "{canceled:?}");
+    assert_eq!(canceled[0]["reason"], "push_without_write_access");
+    assert_eq!(canceled[0]["pusher_id"], f.mallory_id);
+}

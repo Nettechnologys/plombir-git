@@ -110,6 +110,7 @@ mod failure_semantics_sweep_tests;
 mod fault_injection_tests;
 mod foreign_gate_guard;
 mod foreign_id_scope_sweep_tests;
+mod fork_push_merge_consent_tests;
 mod fork_tests;
 mod free_text_ceiling_tests;
 mod git_auth_tests;

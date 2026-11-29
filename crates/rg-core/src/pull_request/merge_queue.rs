@@ -258,34 +258,25 @@ pub async fn cancel(
     .await
 }
 
-/// Take `pr` out of the queue because an agent run moved its head (ADR-0001
-/// D4, card_07ec0cf0c06a).
+/// Take `pr` out of the queue because its head was moved by someone the
+/// enqueue does not cover — an agent run (ADR-0001 D4, card_07ec0cf0c06a) or
+/// a pusher without write access to the base (card_103cc54294b1); see
+/// [`super::UnconsentedHeadMove`].
 ///
-/// Enqueuing was a person's consent to merge the head they saw; the agent's
-/// next push is a version nobody consented to. The CI gate already holds that
+/// Enqueuing was a person's consent to merge the head they saw; that next
+/// push is a version nobody consented to. The CI gate already holds that
 /// head until a person approves it, but approving its CI is not approving its
 /// merge, so the entry goes and the person enqueues again if they mean it. An
 /// entry a worker has already claimed merges the group it built from the
 /// earlier head and is left alone.
-pub async fn cancel_after_agent_move(
+pub async fn cancel_after_head_move(
     db: &DatabaseConnection,
     repo_root: &Path,
     repository: &repository::Model,
     pr: &pull_request::Model,
-    agent_run_attempt_id: i64,
+    cause: super::UnconsentedHeadMove,
 ) -> Result<CancelOutcome> {
-    cancel_as(
-        db,
-        repo_root,
-        repository,
-        pr,
-        None,
-        serde_json::json!({
-            "reason": "agent_push",
-            "agent_run_attempt_id": agent_run_attempt_id,
-        }),
-    )
-    .await
+    cancel_as(db, repo_root, repository, pr, None, cause.details()).await
 }
 
 async fn cancel_as(

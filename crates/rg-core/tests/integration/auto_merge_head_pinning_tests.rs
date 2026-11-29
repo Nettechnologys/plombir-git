@@ -561,7 +561,11 @@ mod fork_auto_merge_approval_tests {
         assert_eq!(rev_parse(&bare_path(&f), "refs/heads/main"), before);
         assert_eq!(pr(&f).await.state, "open");
 
-        // Explicit approval of H2 is sufficient; the old intent may now complete.
+        // Explicit approval of H2 is sufficient for the CI gate this test is
+        // about. The head moved through `refresh_open_heads` directly, not the
+        // post-push hooks: a real push by the fork author would also have
+        // withdrawn the auto-merge itself (card_103cc54294b1,
+        // `rg-http` `fork_push_merge_consent_tests`).
         approve(&f, &h2).await;
         let outcome = try_auto_merge(&f).await.unwrap();
         assert_eq!(outcome.status, "merged");

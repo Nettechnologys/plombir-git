@@ -4477,24 +4477,53 @@ pub async fn disable_auto_merge(
     Ok(updated)
 }
 
-/// Withdraw the merge consent a person gave `pr` once an agent run has moved
-/// its head (ADR-0001 D4, card_07ec0cf0c06a): auto-merge goes off and a queued
-/// entry is cancelled, each with its timeline event.
+/// Why a move of a pull request's head withdraws the merge consent people gave
+/// it: the consent was for the head they saw, and this move was not made by
+/// someone that consent can stand behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnconsentedHeadMove {
+    /// An agent run moved it (ADR-0001 D4, card_07ec0cf0c06a). A run's bot has
+    /// write access, so the rule is keyed on the run.
+    AgentRun { attempt_id: i64 },
+    /// Someone who cannot write to the pull request's base repository moved
+    /// it — a fork author pushing their own branch (card_103cc54294b1).
+    /// `None` is a move no account is attributed to.
+    WithoutBaseWriteAccess { pusher_id: Option<i64> },
+}
+
+impl UnconsentedHeadMove {
+    /// The `reason` the timeline events carry, and what identifies the mover.
+    pub fn details(self) -> serde_json::Value {
+        match self {
+            Self::AgentRun { attempt_id } => serde_json::json!({
+                "reason": "agent_push",
+                "agent_run_attempt_id": attempt_id,
+            }),
+            Self::WithoutBaseWriteAccess { pusher_id } => serde_json::json!({
+                "reason": "push_without_write_access",
+                "pusher_id": pusher_id,
+            }),
+        }
+    }
+}
+
+/// Withdraw the merge consent a person gave `pr` once its head was moved by
+/// someone that consent does not cover ([`UnconsentedHeadMove`]): auto-merge
+/// goes off and a queued entry is cancelled, each with its timeline event.
 ///
-/// The consent was for the head the person saw. The CI gate already refuses an
-/// agent's new head until a person approves it — but approving a head's CI is
-/// not approving its merge, and without this the old auto-merge would merge
-/// the new head the moment its CI is released. GitHub does the same for a push
-/// by someone without write access; a run's bot has write access, so the rule
-/// is keyed on the run instead.
+/// The CI gate already refuses such a head until a person approves it — but
+/// approving a head's CI is not approving its merge, and without this the old
+/// auto-merge would merge the new head the moment its CI is released. GitHub's
+/// rule is the same: "auto-merge is disabled when someone without write access
+/// pushes new changes to the head branch".
 ///
 /// Best-effort per half: the push is already accepted, and a half that could
 /// not be written is logged rather than stopping the other.
-pub async fn disarm_merges_after_agent_move(
+pub async fn disarm_merges_after_head_move(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
     pr: &PullRequest,
-    agent_run_attempt_id: i64,
+    cause: UnconsentedHeadMove,
 ) {
     match pull_request_ops::disarm_auto_merge(db, pr.id).await {
         Ok(true) => {
@@ -4505,30 +4534,28 @@ pub async fn disarm_merges_after_agent_move(
                 None,
                 "auto_merge_disabled",
                 None,
-                serde_json::json!({
-                    "reason": "agent_push",
-                    "agent_run_attempt_id": agent_run_attempt_id,
-                }),
+                cause.details(),
             )
             .await
             {
                 tracing::error!(
                     pr_id = pr.id,
                     error = %format!("{error:#}"),
-                    "auto-merge was disarmed after an agent's push, but its timeline event could not be recorded"
+                    "auto-merge was disarmed after a head move, but its timeline event could not be recorded"
                 );
             }
             tracing::info!(
                 pr_id = pr.id,
-                agent_run_attempt_id,
-                "auto-merge disarmed: an agent run moved the head it was enabled for"
+                ?cause,
+                "auto-merge disarmed: the head it was enabled for was moved without consent"
             );
         }
         Ok(false) => {}
         Err(error) => tracing::error!(
             pr_id = pr.id,
+            ?cause,
             error = %format!("{error:#}"),
-            "auto-merge could not be disarmed after an agent's push"
+            "auto-merge could not be disarmed after a head move"
         ),
     }
     let repository = match rg_db::ops::repo_ops::find_by_id(db, pr.repo_id).await {
@@ -4538,25 +4565,59 @@ pub async fn disarm_merges_after_agent_move(
             tracing::error!(
                 pr_id = pr.id,
                 error = %format!("{error:#}"),
-                "the merge queue entry of a pull request an agent moved could not be checked"
+                "the merge queue entry of a pull request whose head moved could not be checked"
             );
             return;
         }
     };
-    if let Err(error) = super::merge_queue::cancel_after_agent_move(
-        db,
-        repo_root,
-        &repository,
-        pr,
-        agent_run_attempt_id,
-    )
-    .await
+    if let Err(error) =
+        super::merge_queue::cancel_after_head_move(db, repo_root, &repository, pr, cause).await
     {
         tracing::error!(
             pr_id = pr.id,
+            ?cause,
             error = %format!("{error:#}"),
-            "the merge queue entry of a pull request an agent moved could not be cancelled"
+            "the merge queue entry of a pull request whose head moved could not be cancelled"
         );
+    }
+}
+
+/// Whether the account that moved fork pull request `pr`'s head keeps the
+/// merge consent given for the old head: only someone who could have pushed
+/// to the base repository does. A permission that cannot be read keeps
+/// nothing — withdrawn consent costs a click, kept consent may merge code
+/// nobody agreed to.
+pub async fn head_mover_keeps_merge_consent(
+    db: &DatabaseConnection,
+    pr: &PullRequest,
+    pusher_id: Option<i64>,
+) -> bool {
+    let Some(pusher_id) = pusher_id else {
+        return false;
+    };
+    let repository = match rg_db::ops::repo_ops::find_by_id(db, pr.repo_id).await {
+        Ok(Some(repository)) => repository,
+        Ok(None) => return false,
+        Err(error) => {
+            tracing::error!(
+                pr_id = pr.id,
+                error = %format!("{error:#}"),
+                "the base repository of a fork pull request whose head moved could not be read; withdrawing its merge consent"
+            );
+            return false;
+        }
+    };
+    match crate::repo::service::can_write_repo(db, &repository, Some(pusher_id)).await {
+        Ok(can_write) => can_write,
+        Err(error) => {
+            tracing::error!(
+                pr_id = pr.id,
+                pusher_id,
+                error = %format!("{error:#}"),
+                "the pusher's write access to a fork pull request's base could not be read; withdrawing its merge consent"
+            );
+            false
+        }
     }
 }
 

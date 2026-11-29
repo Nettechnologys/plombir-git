@@ -1165,10 +1165,10 @@ async fn synchronize_open_pr_heads(
 /// requests are still synchronised and evaluated, but the upstream's workflows
 /// are not run on this instance (see [`RefMoveOrigin::MirrorPass`]).
 ///
-/// `agent_move` is a move an agent run made itself: before anything evaluates
-/// a merge of the new head, the merge consent people gave the pull requests
-/// it moved is withdrawn
-/// ([`crate::pull_request::disarm_merges_after_agent_move`]).
+/// Before anything evaluates a merge of the new head, the merge consent people
+/// gave a pull request this move synchronised is withdrawn when the move is
+/// one that consent does not cover — see [`unconsented_head_move`] and
+/// [`crate::pull_request::disarm_merges_after_head_move`].
 async fn post_push_branch_maintenance(
     params: &PostPushParams<'_>,
     target: &HookTarget,
@@ -1240,14 +1240,16 @@ async fn post_push_branch_maintenance(
                         .await;
                     }
                 }
-                if let (true, Some(attempt_id)) = (agent_move, params.origin.agent_run_attempt_id) {
-                    if update.old_sha != update.new_sha {
-                        for pr in &synchronized.open_prs {
-                            crate::pull_request::disarm_merges_after_agent_move(
+                if update.old_sha != update.new_sha {
+                    for pr in &synchronized.open_prs {
+                        if let Some(cause) =
+                            unconsented_head_move(params, target, pr, agent_move).await
+                        {
+                            crate::pull_request::disarm_merges_after_head_move(
                                 params.write_pool.unwrap_or(params.db),
                                 params.repo_root,
                                 pr,
-                                attempt_id,
+                                cause,
                             )
                             .await;
                         }
@@ -1286,6 +1288,37 @@ async fn post_push_branch_maintenance(
         _ => {}
     }
     merged_refs
+}
+
+/// Why moving `pr`'s head withdraws the merge consent given for the old head,
+/// or `None` when it does not.
+///
+/// - `agent_move`: an agent run made the move (card_07ec0cf0c06a).
+/// - A fork pull request (the move landed in a repository other than its base)
+///   moved by an account that cannot write to the base — the fork author
+///   pushing their own branch (card_103cc54294b1). A maintainer who can write
+///   to the base keeps the consent, as on GitHub. A same-repository pull
+///   request is never asked: whoever moved its head wrote to the base itself.
+async fn unconsented_head_move(
+    params: &PostPushParams<'_>,
+    target: &HookTarget,
+    pr: &rg_db::entities::pull_request::Model,
+    agent_move: bool,
+) -> Option<crate::pull_request::UnconsentedHeadMove> {
+    if let (true, Some(attempt_id)) = (agent_move, params.origin.agent_run_attempt_id) {
+        return Some(crate::pull_request::UnconsentedHeadMove::AgentRun { attempt_id });
+    }
+    if pr.repo_id == target.repo_id {
+        return None;
+    }
+    if crate::pull_request::head_mover_keeps_merge_consent(params.db, pr, params.pusher_id).await {
+        return None;
+    }
+    Some(
+        crate::pull_request::UnconsentedHeadMove::WithoutBaseWriteAccess {
+            pusher_id: params.pusher_id,
+        },
+    )
 }
 
 /// Whether `update` moved a ref under the write prefix of one of the
