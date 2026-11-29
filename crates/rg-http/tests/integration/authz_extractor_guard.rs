@@ -418,6 +418,14 @@ const WORKSPACE_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
          the assignment is planned, with no request for an extractor to gate",
     ),
     (
+        "rg-core/src/pull_request/service.rs",
+        "head_mover_keeps_merge_consent",
+        "card_103cc54294b1: whether the account that moved a fork pull request's head could \
+         write to the base, so the merge consent given for the old head survives the move; the \
+         subject is the pusher, asked from the detached post-push hooks, which have no request \
+         for an extractor to gate",
+    ),
+    (
         "rg-core/src/pull_request/fork_source.rs",
         "may_publish",
         "checks the PR author's current authority to publish a private fork; \
