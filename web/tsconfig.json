@@ -10,7 +10,15 @@
 		"skipLibCheck": true,
 		"sourceMap": true,
 		"strict": true,
-		"moduleResolution": "bundler"
+		"moduleResolution": "bundler",
+		// `#lib/…` is the subpath import in `package.json`. Vite resolves its
+		// targets the way it resolves any path, extension-less ones included;
+		// TypeScript does not probe extensions on an `imports` target, so the
+		// same mapping is repeated here, where it does.
+		"paths": {
+			"#lib": ["./src/lib/index.ts"],
+			"#lib/*": ["./src/lib/*"]
+		}
 	},
 	"include": ["src", "test", "*"],
 	"exclude": ["src/service-worker"]

@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { ciVariables, type CiVariable, type CiVariableScope } from '$lib/api/client.svelte';
-  import { createT, formatDateTime } from '$lib/i18n';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  import { ciVariables, type CiVariable, type CiVariableScope } from '#lib/api/client.svelte';
+  import { createT, formatDateTime } from '#lib/i18n';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();

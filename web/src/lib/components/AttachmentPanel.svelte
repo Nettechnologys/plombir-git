@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { attachments, type Attachment, type AttachmentTarget } from '$lib/api/client.svelte';
-  import { createT } from '$lib/i18n';
+  import { attachments, type Attachment, type AttachmentTarget } from '#lib/api/client.svelte';
+  import { createT } from '#lib/i18n';
 
   // Uploading and deleting are `RepoWrite` on the server; a reader sees the
   // files and nothing to do with them (card_270a0a77fd79).

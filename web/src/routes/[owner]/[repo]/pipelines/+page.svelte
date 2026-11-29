@@ -1,24 +1,24 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { onDestroy } from 'svelte';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import PipelineBadge from '$lib/components/PipelineBadge.svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import { artifacts, connectJobLogWebSocket, pipelines, repos } from '$lib/api/client.svelte';
-  import type { CiArtifact } from '$lib/api/artifacts';
-  import type { PipelineSummary, WorkflowDispatchInput } from '$lib/api/pipelines';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import PipelineBadge from '#lib/components/PipelineBadge.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import { artifacts, connectJobLogWebSocket, pipelines, repos } from '#lib/api/client.svelte';
+  import type { CiArtifact } from '#lib/api/artifacts';
+  import type { PipelineSummary, WorkflowDispatchInput } from '#lib/api/pipelines';
   import {
     LatestRepositoryRequestFence,
     LatestRepositoryResourceRequestFence,
     type RepositoryResourceRequestClaim,
-  } from '$lib/asyncStateOwnership';
-  import { createT, formatDate } from '$lib/i18n';
-  import { linkedId } from '$lib/htmlUrlTargets';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
-  import { getUser } from '$lib/stores/auth.svelte';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
-  import { parseServerTime } from '$lib/serverTime';
+  } from '#lib/asyncStateOwnership';
+  import { createT, formatDate } from '#lib/i18n';
+  import { linkedId } from '#lib/htmlUrlTargets';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import { getUser } from '#lib/stores/auth.svelte';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
+  import { parseServerTime } from '#lib/serverTime';
 
   const t = createT();
   const confirmer = createConfirmer();

@@ -3,13 +3,13 @@
   // branches page: write controls for a `write`/`admin` viewer, the server's refusal
   // shown inline, and a tag a protection pattern covers disabled up front.
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import { repos, tagProtections } from '$lib/api/client.svelte';
-  import { LatestRepositoryRequestFence } from '$lib/asyncStateOwnership';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
-  import { protectedBy } from '$lib/refPattern';
-  import { createT } from '$lib/i18n';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import { repos, tagProtections } from '#lib/api/client.svelte';
+  import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import { protectedBy } from '#lib/refPattern';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

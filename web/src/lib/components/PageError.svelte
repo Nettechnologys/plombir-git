@@ -4,7 +4,7 @@
   sentence in English, no navigation, no way home.
 -->
 <script lang="ts">
-  import { createT } from '$lib/i18n';
+  import { createT } from '#lib/i18n';
 
   let { status }: { status: number } = $props();
   const t = createT();

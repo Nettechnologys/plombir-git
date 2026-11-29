@@ -1,6 +1,6 @@
 <script lang="ts">
-  import ScopedWebhooks from '$lib/components/ScopedWebhooks.svelte';
-  import { createT } from '$lib/i18n';
+  import ScopedWebhooks from '#lib/components/ScopedWebhooks.svelte';
+  import { createT } from '#lib/i18n';
   const t = createT();
 </script>
 

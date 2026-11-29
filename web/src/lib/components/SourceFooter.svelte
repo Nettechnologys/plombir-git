@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { t } from '$lib/i18n';
-  import { getSourceLink } from '$lib/stores/instance.svelte';
+  import { t } from '#lib/i18n';
+  import { getSourceLink } from '#lib/stores/instance.svelte';
 
   // The AGPL §13 offer on every page: the source of the build the visitor is
   // using, at the address the operator configured. Nothing is rendered until

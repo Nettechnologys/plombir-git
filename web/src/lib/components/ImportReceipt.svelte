@@ -5,8 +5,8 @@
   // (card_04b603522857), and what no import can bring (card_a8666ed4f317). The
   // API answered it all along; the import page did not show it, so a person
   // who migrated through the form never learned their CI would not start.
-  import type { ImportReceipt, RefKindReceipt } from '$lib/api/imports';
-  import { t } from '$lib/i18n';
+  import type { ImportReceipt, RefKindReceipt } from '#lib/api/imports';
+  import { t } from '#lib/i18n';
 
   let { receipt }: { receipt: ImportReceipt } = $props();
 

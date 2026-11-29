@@ -85,7 +85,7 @@ for (const [name, route, httpMethod] of [
 // The page imports MFA helpers alongside unrelated ones (passkeys, ...), so assert on the
 // individual specifiers of the client import instead of on one exact adjacent spelling.
 const clientImport = page.match(
-  /import\s*\{([^}]*)\}\s*from\s*['"]\$lib\/api\/(?:client\.svelte|mfa)['"]/,
+  /import\s*\{([^}]*)\}\s*from\s*['"]#lib\/api\/(?:client\.svelte|mfa)['"]/,
 );
 if (!clientImport) {
   failures.push('Security page must import MFA helpers from the API client');

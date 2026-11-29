@@ -1,13 +1,13 @@
 <script lang="ts">
   import { afterNavigate, goto } from '$app/navigation';
-  import { getUser, isLoggedIn, isAdmin, isAuthReady, logout } from '$lib/stores/auth.svelte';
-  import { locale, createT, type Locale } from '$lib/i18n';
+  import { getUser, isLoggedIn, isAdmin, isAuthReady, logout } from '#lib/stores/auth.svelte';
+  import { locale, createT, type Locale } from '#lib/i18n';
   import Dropdown from './Dropdown.svelte';
   import Logo from './Logo.svelte';
   import ThemeToggle from './ThemeToggle.svelte';
-  import { getRegistrationOpen } from '$lib/stores/instance.svelte';
-  import { getUnreadCount, watchUnreadNotifications } from '$lib/stores/unreadNotifications.svelte';
-  import { ApiError } from '$lib/api/error';
+  import { getRegistrationOpen } from '#lib/stores/instance.svelte';
+  import { getUnreadCount, watchUnreadNotifications } from '#lib/stores/unreadNotifications.svelte';
+  import { ApiError } from '#lib/api/error';
 
   // Below 900px the links, the search and the account menu fold behind one
   // button instead of stacking into three rows (card_c30077df5603).

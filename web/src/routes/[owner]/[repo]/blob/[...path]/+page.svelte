@@ -1,21 +1,21 @@
 <script lang="ts">
-  import { copyToClipboard } from '$lib/clipboard';
+  import { copyToClipboard } from '#lib/clipboard';
   import { goto, replaceState } from '$app/navigation';
   import { tick } from 'svelte';
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import GoToFile from '$lib/components/GoToFile.svelte';
-  import { repos } from '$lib/api/client.svelte';
-  import type { BlameLine } from '$lib/api/repos';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import GoToFile from '#lib/components/GoToFile.svelte';
+  import { repos } from '#lib/api/client.svelte';
+  import type { BlameLine } from '#lib/api/repos';
   import {
     LatestRepositoryResourceRequestFence,
     type RepositoryResourceRequestClaim,
-  } from '$lib/asyncStateOwnership';
-  import { createT } from '$lib/i18n';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
-  import { renderMarkdown } from '$lib/utils/markdown';
-  import type { RepositoryLinkTargets } from '$lib/repoReadme';
-  import { formatLineHash, parseLineHash, selectLine, type LineRange } from '$lib/lineAnchors';
+  } from '#lib/asyncStateOwnership';
+  import { createT } from '#lib/i18n';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import { renderMarkdown } from '#lib/utils/markdown';
+  import type { RepositoryLinkTargets } from '#lib/repoReadme';
+  import { formatLineHash, parseLineHash, selectLine, type LineRange } from '#lib/lineAnchors';
 
   const t = createT();
   const MAX_EDITABLE_SIZE = 1024 * 1024;
@@ -100,7 +100,7 @@
     const request = ++highlightRequest;
     highlightedLines = null;
     if (text === null || (isMarkdown && viewMode === 'rendered' && lfsView?.kind !== 'text')) return;
-    void import('$lib/highlight')
+    void import('#lib/highlight')
       .then(({ highlightLines, languageForPath }) => {
         if (request === highlightRequest) highlightedLines = highlightLines(text, languageForPath(path));
       })

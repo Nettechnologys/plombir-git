@@ -1,13 +1,13 @@
 <script lang="ts">
-  import CopyableValue from '$lib/components/CopyableValue.svelte';
+  import CopyableValue from '#lib/components/CopyableValue.svelte';
   import { goto } from '$app/navigation';
-  import { bots, splitList, type Bot, type BotToken } from '$lib/api/client.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { isAuthReady, isLoggedIn } from '$lib/stores/auth.svelte';
-  import { createT, formatDate as formatLocaleDate } from '$lib/i18n';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import AgentProfilePanel from '$lib/components/AgentProfilePanel.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  import { bots, splitList, type Bot, type BotToken } from '#lib/api/client.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { isAuthReady, isLoggedIn } from '#lib/stores/auth.svelte';
+  import { createT, formatDate as formatLocaleDate } from '#lib/i18n';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import AgentProfilePanel from '#lib/components/AgentProfilePanel.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();

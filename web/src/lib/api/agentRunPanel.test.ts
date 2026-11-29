@@ -8,8 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const viewer = vi.hoisted(() => ({ user: null as null | { id: number; username: string } }));
 
-vi.mock('$lib/stores/auth.svelte', async (importOriginal) => {
-	const actual = await importOriginal<typeof import('$lib/stores/auth.svelte')>();
+vi.mock('#lib/stores/auth.svelte', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('#lib/stores/auth.svelte')>();
 	return {
 		...actual,
 		isAuthReady: () => true,

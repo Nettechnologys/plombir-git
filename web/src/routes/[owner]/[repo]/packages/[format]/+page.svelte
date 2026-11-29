@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { copyToClipboard } from '$lib/clipboard';
+  import { copyToClipboard } from '#lib/clipboard';
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import { packages } from '$lib/api/client.svelte';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
-  import { createT, formatDate } from '$lib/i18n';
-  import { packageFormatLabel } from '$lib/packageFormats';
-  import { packageInstallSnippet, packageInstallText } from '$lib/packageInstall';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import { packages } from '#lib/api/client.svelte';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
+  import { createT, formatDate } from '#lib/i18n';
+  import { packageFormatLabel } from '#lib/packageFormats';
+  import { packageInstallSnippet, packageInstallText } from '#lib/packageInstall';
 
   const t = createT();
 

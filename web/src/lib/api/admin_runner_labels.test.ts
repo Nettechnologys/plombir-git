@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('$lib/stores/auth.svelte', () => ({
+vi.mock('#lib/stores/auth.svelte', () => ({
 	getUser: () => ({ id: 999, username: 'admin' }),
 	isAdmin: () => true,
 	isAuthReady: () => true,

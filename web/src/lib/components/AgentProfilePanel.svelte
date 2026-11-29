@@ -10,11 +10,11 @@
     splitList,
     type AgentPreset,
     type AgentProfile,
-  } from '$lib/api/client.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { createT } from '$lib/i18n';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  } from '#lib/api/client.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { createT } from '#lib/i18n';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   let { username }: { username: string } = $props();
 

@@ -200,7 +200,7 @@ if (watchLoadFences.length !== 2) {
   failures.push('RepoHeader watch load success and failure must both be fenced by state owner and repository identity');
 }
 
-if (!/import\s+\{[^}]*buildHttpCloneUrl[^}]*\}\s+from '\$lib\/api\/_base'/.test(header)) {
+if (!/import\s+\{[^}]*buildHttpCloneUrl[^}]*\}\s+from '#lib\/api\/_base'/.test(header)) {
   failures.push('RepoHeader must import buildHttpCloneUrl so clone URLs use the configured backend origin');
 }
 
@@ -225,7 +225,7 @@ if (httpCloneLine && /\.git/.test(httpCloneLine)) {
   failures.push('RepoHeader HTTP clone URL must not append .git to the backend /git/{owner}/{repo} path');
 }
 
-if (!/import\s+\{[^}]*buildSshCloneUrl[^}]*\}\s+from '\$lib\/api\/_base'/.test(header)) {
+if (!/import\s+\{[^}]*buildSshCloneUrl[^}]*\}\s+from '#lib\/api\/_base'/.test(header)) {
   failures.push('RepoHeader must use the shared SSH clone URL helper');
 }
 
@@ -244,7 +244,7 @@ if (sshCloneLine && /git@[^`]*:\$\{owner\}\/\$\{repo\}\.git/.test(sshCloneLine))
   failures.push('RepoHeader SSH clone URL must not use scp-like default-port syntax with .git suffix');
 }
 
-if (!/import\s+\{[^}]*buildHttpCloneUrl[^}]*\}\s+from '\$lib\/api\/_base'/.test(repoPage)) {
+if (!/import\s+\{[^}]*buildHttpCloneUrl[^}]*\}\s+from '#lib\/api\/_base'/.test(repoPage)) {
   failures.push('Repository page must import buildHttpCloneUrl for empty-repo HTTP clone instructions');
 }
 
@@ -299,7 +299,7 @@ if (buildHttpCloneUrlBody && /\.git/.test(buildHttpCloneUrlBody)) {
   failures.push('buildHttpCloneUrl must not append .git to the backend /git/{owner}/{repo} path');
 }
 
-if (!/import\s+\{[^}]*buildSshCloneUrl[^}]*\}\s+from '\$lib\/api\/_base'/.test(repoPage)) {
+if (!/import\s+\{[^}]*buildSshCloneUrl[^}]*\}\s+from '#lib\/api\/_base'/.test(repoPage)) {
   failures.push('Repository page must use the shared SSH clone URL helper');
 }
 

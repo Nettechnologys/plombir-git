@@ -1,8 +1,8 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { createT } from '$lib/i18n';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
+  import { createT } from '#lib/i18n';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
 
   const t = createT();
 

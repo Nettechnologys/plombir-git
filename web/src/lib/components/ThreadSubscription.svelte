@@ -5,9 +5,9 @@
   server — commenting again does not resubscribe.
 -->
 <script lang="ts">
-  import { notifications, type ThreadKind, type ThreadSubscription } from '$lib/api/client.svelte';
-  import { createT, formatTranslationFallback } from '$lib/i18n';
-  import { isLoggedIn } from '$lib/stores/auth.svelte';
+  import { notifications, type ThreadKind, type ThreadSubscription } from '#lib/api/client.svelte';
+  import { createT, formatTranslationFallback } from '#lib/i18n';
+  import { isLoggedIn } from '#lib/stores/auth.svelte';
 
   interface Props {
     owner: string;

@@ -1,21 +1,21 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
   import {
     ApiError,
     instance,
     releases,
     type AttestationReport,
     type ReleaseAsset,
-  } from '$lib/api/client.svelte';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
+  } from '#lib/api/client.svelte';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
   import {
     LatestRepositoryResourceRequestFence,
     type RepositoryResourceRequestClaim,
-  } from '$lib/asyncStateOwnership';
-  import { createT, formatDate } from '$lib/i18n';
-  import { linkedId } from '$lib/htmlUrlTargets';
-  import { parseServerTime } from '$lib/serverTime';
+  } from '#lib/asyncStateOwnership';
+  import { createT, formatDate } from '#lib/i18n';
+  import { linkedId } from '#lib/htmlUrlTargets';
+  import { parseServerTime } from '#lib/serverTime';
 
   const t = createT();
 

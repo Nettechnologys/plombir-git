@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import ImportReceipt from './ImportReceipt.svelte';
 import ImportsPage from '../../routes/imports/+page.svelte';
-import type { ImportReceipt as Receipt } from '$lib/api/imports';
+import type { ImportReceipt as Receipt } from '#lib/api/imports';
 import { fetchUser, logout } from '../stores/auth.svelte';
 import { setTestPage } from '../test/app';
 import { auth, imports, resetTestClient } from '../test/client';

@@ -1,9 +1,9 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import FileEditor from '$lib/components/FileEditor.svelte';
-  import { repos } from '$lib/api/client.svelte';
-  import { createT } from '$lib/i18n';
+  import FileEditor from '#lib/components/FileEditor.svelte';
+  import { repos } from '#lib/api/client.svelte';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

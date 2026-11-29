@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { createT } from '$lib/i18n';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

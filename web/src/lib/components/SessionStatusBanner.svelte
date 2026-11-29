@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { createT } from '$lib/i18n';
-  import { fetchUser, getSessionCheckError } from '$lib/stores/auth.svelte';
+  import { createT } from '#lib/i18n';
+  import { fetchUser, getSessionCheckError } from '#lib/stores/auth.svelte';
 
   const t = createT();
   let retrying = $state(false);

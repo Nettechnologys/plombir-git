@@ -1,8 +1,8 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { orgs, repos, type Organization } from '$lib/api/client.svelte';
-  import { getUser, isLoggedIn } from '$lib/stores/auth.svelte';
-  import { createT, formatDate } from '$lib/i18n';
+  import { orgs, repos, type Organization } from '#lib/api/client.svelte';
+  import { getUser, isLoggedIn } from '#lib/stores/auth.svelte';
+  import { createT, formatDate } from '#lib/i18n';
 
   const t = createT();
 

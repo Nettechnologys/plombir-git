@@ -1,18 +1,18 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { untrack } from 'svelte';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import BotBadge from '$lib/components/BotBadge.svelte';
-  import ImportedBadge from '$lib/components/ImportedBadge.svelte';
-  import { pulls, repos } from '$lib/api/client.svelte';
-  import type { RepositoryFork } from '$lib/api/repos';
-  import { getUser } from '$lib/stores/auth.svelte';
-  import { compareHref, parseHeadRef } from '$lib/pullHeadRef';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import BotBadge from '#lib/components/BotBadge.svelte';
+  import ImportedBadge from '#lib/components/ImportedBadge.svelte';
+  import { pulls, repos } from '#lib/api/client.svelte';
+  import type { RepositoryFork } from '#lib/api/repos';
+  import { getUser } from '#lib/stores/auth.svelte';
+  import { compareHref, parseHeadRef } from '#lib/pullHeadRef';
   import {
     LatestRepositoryRequestFence,
     LatestRepositoryResourceRequestFence,
-  } from '$lib/asyncStateOwnership';
-  import { createT, formatDate, formatTranslationFallback } from '$lib/i18n';
+  } from '#lib/asyncStateOwnership';
+  import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
 
   const t = createT();
 

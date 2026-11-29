@@ -2,17 +2,17 @@
   import { onDestroy } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import Modal from '$lib/components/Modal.svelte';
+  import Modal from '#lib/components/Modal.svelte';
   import {
     buildRepoSettingsPatch,
     repoSettingsFormState,
     repos,
     type RepoSettingsFormState,
     type RepositoryDetail,
-  } from '$lib/api/client.svelte';
-  import { LatestRepositoryRequestFence } from '$lib/asyncStateOwnership';
-  import { isRepoAdmin } from '$lib/repoPermission';
-  import { createT } from '$lib/i18n';
+  } from '#lib/api/client.svelte';
+  import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
+  import { isRepoAdmin } from '#lib/repoPermission';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

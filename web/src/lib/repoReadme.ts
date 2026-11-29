@@ -1,4 +1,4 @@
-import type { RepoTreeEntry } from '$lib/api/repos';
+import type { RepoTreeEntry } from '#lib/api/repos';
 
 /**
  * Where a repository's README is, looked for the way the forges a repository

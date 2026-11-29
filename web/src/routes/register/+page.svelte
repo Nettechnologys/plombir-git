@@ -1,9 +1,9 @@
 <script lang="ts">
-  import Logo from '$lib/components/Logo.svelte';
-  import { register, getAuthError, getAuthLoading } from '$lib/stores/auth.svelte';
-  import { createT } from '$lib/i18n';
-  import { getRegistrationOpen, getSetupRequired } from '$lib/stores/instance.svelte';
-  import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '$lib/passwordPolicy';
+  import Logo from '#lib/components/Logo.svelte';
+  import { register, getAuthError, getAuthLoading } from '#lib/stores/auth.svelte';
+  import { createT } from '#lib/i18n';
+  import { getRegistrationOpen, getSetupRequired } from '#lib/stores/instance.svelte';
+  import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '#lib/passwordPolicy';
 
   const t = createT();
 

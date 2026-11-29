@@ -1,10 +1,10 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { deployKeys, type DeployKey } from '$lib/api/client.svelte';
-  import { LatestRepositoryRequestFence } from '$lib/asyncStateOwnership';
-  import { createT } from '$lib/i18n';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  import { deployKeys, type DeployKey } from '#lib/api/client.svelte';
+  import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
+  import { createT } from '#lib/i18n';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();

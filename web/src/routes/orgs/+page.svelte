@@ -1,8 +1,8 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { orgs, type OrganizationVisibility } from '$lib/api/client.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { createT, formatDate, formatTranslationFallback } from '$lib/i18n';
+  import { orgs, type OrganizationVisibility } from '#lib/api/client.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
   import { onMount } from 'svelte';
 
   const t = createT();

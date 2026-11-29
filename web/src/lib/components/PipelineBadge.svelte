@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { createT, formatTranslationFallback } from '$lib/i18n';
+  import { createT, formatTranslationFallback } from '#lib/i18n';
 
   const t = createT();
 

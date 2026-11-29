@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { isLoggedIn, getUser } from '$lib/stores/auth.svelte';
-  import { orgs, repos, type Collaboration, type Organization } from '$lib/api/client.svelte';
+  import { isLoggedIn, getUser } from '#lib/stores/auth.svelte';
+  import { orgs, repos, type Collaboration, type Organization } from '#lib/api/client.svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { createT, formatDate } from '$lib/i18n';
-  import { isUnavailable, optionalSection } from '$lib/optionalSection';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { createT, formatDate } from '#lib/i18n';
+  import { isUnavailable, optionalSection } from '#lib/optionalSection';
 
   const t = createT();
 

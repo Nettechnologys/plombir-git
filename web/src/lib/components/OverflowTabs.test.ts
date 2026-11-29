@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import OverflowTabsHarness from '$lib/test/OverflowTabsHarness.svelte';
-import { button, click, element, renderComponent, settle, type RenderedComponent } from '$lib/test/render';
+import OverflowTabsHarness from '#lib/test/OverflowTabsHarness.svelte';
+import { button, click, element, renderComponent, settle, type RenderedComponent } from '#lib/test/render';
 
 let rendered: RenderedComponent | undefined;
 let available = 360;

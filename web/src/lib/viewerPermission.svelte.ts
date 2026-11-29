@@ -1,6 +1,6 @@
-import type { RepoPermission } from '$lib/api/client.svelte';
-import { LatestRepositoryRequestFence } from '$lib/asyncStateOwnership';
-import { canWriteRepo, isRepoAdmin, loadViewerPermission } from '$lib/repoPermission';
+import type { RepoPermission } from '#lib/api/client.svelte';
+import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
+import { canWriteRepo, isRepoAdmin, loadViewerPermission } from '#lib/repoPermission';
 
 /**
  * The viewer's level on the repository a page shows, kept current as the route

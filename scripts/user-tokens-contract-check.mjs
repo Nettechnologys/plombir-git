@@ -84,7 +84,7 @@ if (!/delete:\s*\([^)]*id[^)]*\)\s*=>\s*\n?\s*request<void>\(`\/users\/tokens\/\
   failures.push('API client tokens.delete must call DELETE /users/tokens/{id}');
 }
 
-if (!/from '\$lib\/api\/client\.svelte'/.test(page) || !/tokens\.list\(\)/.test(page)) {
+if (!/from '#lib\/api\/client\.svelte'/.test(page) || !/tokens\.list\(\)/.test(page)) {
   failures.push('Tokens settings page must load existing tokens through the API client');
 }
 

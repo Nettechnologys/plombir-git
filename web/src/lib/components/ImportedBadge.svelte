@@ -3,8 +3,8 @@
   // it came from. The local author shown beside it is the account that ran the
   // import, which is who it belongs to here (card_04088376105b). Renders
   // nothing for what was written on this instance.
-  import { t } from '$lib/i18n';
-  import { importedPlatform } from '$lib/importedPlatform';
+  import { t } from '#lib/i18n';
+  import { importedPlatform } from '#lib/importedPlatform';
 
   let { login = null, service = null }: { login?: string | null; service?: string | null } =
     $props();

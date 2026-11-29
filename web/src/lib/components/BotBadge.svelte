@@ -2,7 +2,7 @@
   // Marks an author that is a bot account — an AI agent's own identity — and
   // names the person it acts for, so an agent's issue, comment or pull request
   // never reads as its owner's own. Renders nothing for a human author.
-  import { t } from '$lib/i18n';
+  import { t } from '#lib/i18n';
 
   // `link = false` inside an element that is itself a link: anchors do not nest.
   let { owner = null, link = true }: { owner?: string | null; link?: boolean } = $props();

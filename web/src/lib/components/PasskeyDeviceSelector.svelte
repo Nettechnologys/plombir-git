@@ -1,6 +1,6 @@
 <script lang="ts">
-  import type { PasskeyDevice } from '$lib/api/passkeys';
-  import { createT } from '$lib/i18n';
+  import type { PasskeyDevice } from '#lib/api/passkeys';
+  import { createT } from '#lib/i18n';
 
   let { value = $bindable<PasskeyDevice>('auto'), disabled = false } = $props<{
     value?: PasskeyDevice;

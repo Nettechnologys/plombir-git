@@ -1,11 +1,11 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { labels, buildLabelPayload } from '$lib/api/client.svelte';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
-  import { LatestRepositoryRequestFence } from '$lib/asyncStateOwnership';
-  import { createT } from '$lib/i18n';
-  import Modal from '$lib/components/Modal.svelte';
-  import { safeHexColor } from '$lib/utils/color';
+  import { labels, buildLabelPayload } from '#lib/api/client.svelte';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
+  import { createT } from '#lib/i18n';
+  import Modal from '#lib/components/Modal.svelte';
+  import { safeHexColor } from '#lib/utils/color';
 
   interface Label {
     id: number;

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import Dropdown from './Dropdown.svelte';
-  import { visibleTabCount } from '$lib/overflowTabs';
+  import { visibleTabCount } from '#lib/overflowTabs';
 
   interface Tab {
     id: string;

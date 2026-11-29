@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getBanner, clearBanner } from '$lib/stores/instance.svelte';
+  import { getBanner, clearBanner } from '#lib/stores/instance.svelte';
 
   let banner = $derived(getBanner());
 </script>

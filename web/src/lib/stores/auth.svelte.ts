@@ -1,9 +1,9 @@
 // Auth state store using Svelte 5 runes
 
-import { setToken, getToken, auth, passkeys, setIdentityConflictHandler } from '$lib/api/client.svelte';
-import type { PasskeyDevice } from '$lib/api/passkeys';
-import { ApiError } from '$lib/api/error';
-import { t } from '$lib/i18n';
+import { setToken, getToken, auth, passkeys, setIdentityConflictHandler } from '#lib/api/client.svelte';
+import type { PasskeyDevice } from '#lib/api/passkeys';
+import { ApiError } from '#lib/api/error';
+import { t } from '#lib/i18n';
 import { tick } from 'svelte';
 
 interface User {

@@ -16,14 +16,11 @@ const config = {
 		fallback: 'index.html',
 		precompress: false,
 		strict: true
-	}),
-	// Kit 3 dropped the built-in `$lib` module in favour of the `#lib` subpath
-	// import. Six hundred imports and the contract checks under `scripts/` that
-	// pin them spell `$lib/…`, so the alias keeps them resolving until they move
-	// over in one change of their own. (`$api` and `$components` had no users.)
-	alias: {
-		'$lib': 'src/lib'
-	}
+	})
+	// `src/lib` is reached as `#lib/…`, the subpath import declared in
+	// `package.json` (Node's own `imports` field, which Vite and TypeScript
+	// resolve). Kit 3 dropped the built-in `$lib`, and the `config.alias` that
+	// kept it alive is deprecated, so nothing here names it any more.
 };
 
 export default config;

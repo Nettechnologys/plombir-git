@@ -1,13 +1,13 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { imports, type ImportTask, type StartImportPayload } from '$lib/api/client.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { isLoggedIn, getUser } from '$lib/stores/auth.svelte';
-  import { createT, formatDateTime } from '$lib/i18n';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import ImportReceipt from '$lib/components/ImportReceipt.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
-  import { isHttpUrl } from '$lib/utils/url';
+  import { imports, type ImportTask, type StartImportPayload } from '#lib/api/client.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { isLoggedIn, getUser } from '#lib/stores/auth.svelte';
+  import { createT, formatDateTime } from '#lib/i18n';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import ImportReceipt from '#lib/components/ImportReceipt.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
+  import { isHttpUrl } from '#lib/utils/url';
 
   const t = createT();
   const confirmer = createConfirmer();

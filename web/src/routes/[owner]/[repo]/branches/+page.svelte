@@ -7,14 +7,14 @@
   // The default branch and branches a protection rule covers are refused by the
   // server for every caller, so their Delete is disabled up front.
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import { branchProtections, repos } from '$lib/api/client.svelte';
-  import { LatestRepositoryRequestFence } from '$lib/asyncStateOwnership';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
-  import { protectedBy } from '$lib/refPattern';
-  import { compareHref } from '$lib/pullHeadRef';
-  import { createT } from '$lib/i18n';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import { branchProtections, repos } from '#lib/api/client.svelte';
+  import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import { protectedBy } from '#lib/refPattern';
+  import { compareHref } from '#lib/pullHeadRef';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

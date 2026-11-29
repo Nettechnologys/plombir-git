@@ -1,7 +1,7 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import ScopedVariables from '$lib/components/ScopedVariables.svelte';
-  import { createT } from '$lib/i18n';
+  import ScopedVariables from '#lib/components/ScopedVariables.svelte';
+  import { createT } from '#lib/i18n';
   const t = createT();
   const owner = $derived(page.params.owner!);
   const repo = $derived(page.params.repo!);

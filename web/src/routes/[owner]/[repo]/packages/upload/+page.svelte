@@ -1,15 +1,15 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import { packages } from '$lib/api/client.svelte';
-  import { createT } from '$lib/i18n';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import { packages } from '#lib/api/client.svelte';
+  import { createT } from '#lib/i18n';
   import {
     PACKAGE_FORMATS,
     packageFormatOptionLabel,
     packageFormatSupportLabel,
     packageFormatUsesGenericFallback,
-  } from '$lib/packageFormats';
+  } from '#lib/packageFormats';
 
   const t = createT();
 

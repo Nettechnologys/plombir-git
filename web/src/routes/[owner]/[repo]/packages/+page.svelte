@@ -1,19 +1,19 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import { packages } from '$lib/api/client.svelte';
-  import type { OciImageSummary } from '$lib/api/packages';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
-  import { createT, formatDate } from '$lib/i18n';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import { packages } from '#lib/api/client.svelte';
+  import type { OciImageSummary } from '#lib/api/packages';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
+  import { createT, formatDate } from '#lib/i18n';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
   import {
     PACKAGE_FORMATS,
     packageFormatLabel,
     packageFormatOptionLabel,
     packageFormatSupportLabel,
     packageFormatUsesGenericFallback,
-  } from '$lib/packageFormats';
+  } from '#lib/packageFormats';
 
   const t = createT();
 

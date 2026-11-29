@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { releases, repos } from '$lib/api/client.svelte';
-  import type { RepositoryDetail } from '$lib/api/repos';
-  import { createT, formatRelativeTime, pluralForm } from '$lib/i18n';
-  import { languageColor } from '$lib/languageColors';
+  import { releases, repos } from '#lib/api/client.svelte';
+  import type { RepositoryDetail } from '#lib/api/repos';
+  import { createT, formatRelativeTime, pluralForm } from '#lib/i18n';
+  import { languageColor } from '#lib/languageColors';
 
   /**
    * GitHub's right-hand column: what the repository is, its latest release

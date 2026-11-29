@@ -20,8 +20,8 @@ const repoPage = productionTsSource(readFileSync(repoPagePath, 'utf8'));
 
 const failures = [];
 
-if (!/import\s*\{[^}]*\brenderMarkdown\b[^}]*\}\s*from\s*['"]\$lib\/utils\/markdown['"]/.test(repoPage)) {
-  failures.push('Repository page must render the README with the shared renderMarkdown from $lib/utils/markdown');
+if (!/import\s*\{[^}]*\brenderMarkdown\b[^}]*\}\s*from\s*['"]#lib\/utils\/markdown['"]/.test(repoPage)) {
+  failures.push('Repository page must render the README with the shared renderMarkdown from #lib/utils/markdown');
 }
 
 if (!/renderMarkdown\(\s*readmeContent\s*[,)]/.test(repoPage)) {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import Modal from '$lib/components/Modal.svelte';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import Modal from '#lib/components/Modal.svelte';
   import {
     boards,
     buildBoardCardUpdatePayload,
@@ -15,16 +15,16 @@
     type BoardEditFormState,
     type BoardFullResponse,
     type Issue,
-  } from '$lib/api/client.svelte';
-  import { publishBoardCardOrder } from '$lib/api/boardOrder';
+  } from '#lib/api/client.svelte';
+  import { publishBoardCardOrder } from '#lib/api/boardOrder';
   import {
     LatestRepositoryRequestFence,
     LatestRepositoryResourceRequestFence,
-  } from '$lib/asyncStateOwnership';
-  import { createT } from '$lib/i18n';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  } from '#lib/asyncStateOwnership';
+  import { createT } from '#lib/i18n';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();

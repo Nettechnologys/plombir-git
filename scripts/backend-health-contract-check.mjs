@@ -22,7 +22,7 @@ if (!/API_BASE\.replace\(\s*\/\\\/api\\\/v1\$\/,\s*''\s*\)/.test(base)) {
   failures.push('withBackendBase must derive the backend origin from the configured API base');
 }
 
-if (!/import\s+\{\s*withBackendBase\s*\}\s+from '\$lib\/api\/_base'/.test(layout)) {
+if (!/import\s+\{\s*withBackendBase\s*\}\s+from '#lib\/api\/_base'/.test(layout)) {
   failures.push('Root layout must import withBackendBase for backend health checks');
 }
 

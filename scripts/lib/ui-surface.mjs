@@ -492,7 +492,7 @@ function ownerOf(decls, offset) {
 }
 
 /**
- * Namespaces the page imports out of `$lib/api/…`.
+ * Namespaces the page imports out of `#lib/api/…`.
  *
  * Read off the *text* view, not the code view: the module specifier is a string
  * literal, and the code view blanks string bodies — anchoring there matches no
@@ -500,7 +500,7 @@ function ownerOf(decls, offset) {
  */
 function importedApiSymbols(text) {
   const names = new Set();
-  const re = /import\s*\{([^}]*)\}\s*from\s*['"][^'"]*(?:\$lib\/api|lib\/api)[^'"]*['"]/g;
+  const re = /import\s*\{([^}]*)\}\s*from\s*['"][^'"]*(?:#lib\/api|lib\/api)[^'"]*['"]/g;
   let match;
   while ((match = re.exec(text)) !== null) {
     for (const raw of match[1].split(',')) {

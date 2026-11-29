@@ -1,5 +1,5 @@
 <script lang="ts">
-  import CopyableValue from '$lib/components/CopyableValue.svelte';
+  import CopyableValue from '#lib/components/CopyableValue.svelte';
   let value = $state('fixture-first');
   let submissions = $state(0);
 </script>

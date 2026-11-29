@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { getTrialMode } from '$lib/stores/instance.svelte';
-  import { t } from '$lib/i18n';
+  import { getTrialMode } from '#lib/stores/instance.svelte';
+  import { t } from '#lib/i18n';
 </script>
 
 <!-- No close button: unlike the operator's banner, this one states what the

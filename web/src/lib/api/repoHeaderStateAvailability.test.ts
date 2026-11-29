@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('$lib/api/_base', async () => {
-	const actual = await vi.importActual<typeof import('./_base.svelte')>('$lib/api/_base');
+vi.mock('#lib/api/_base', async () => {
+	const actual = await vi.importActual<typeof import('./_base.svelte')>('#lib/api/_base');
 	return { ...actual, downloadApiFile: vi.fn() };
 });
 

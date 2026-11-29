@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { createT } from '$lib/i18n';
-  import { buildLineDiff } from '$lib/utils/diff';
-  import { renderMarkdown } from '$lib/utils/markdown';
+  import { createT } from '#lib/i18n';
+  import { buildLineDiff } from '#lib/utils/diff';
+  import { renderMarkdown } from '#lib/utils/markdown';
 
   type EditorMode = 'create' | 'edit';
   type EditorTab = 'edit' | 'preview' | 'diff';
@@ -99,7 +99,7 @@
     const content = text || ' ';
 
     try {
-      const { highlightSource, languageForPath } = await import('$lib/highlight');
+      const { highlightSource, languageForPath } = await import('#lib/highlight');
       if (requestId !== highlightRequestId) return;
       highlightedContent = highlightSource(content, languageForPath(path));
     } catch {

@@ -1,4 +1,4 @@
-import { repos, type RepoPermission } from '$lib/api/client.svelte';
+import { repos, type RepoPermission } from '#lib/api/client.svelte';
 
 // Which actions a repository page offers (card_3625a7b89abb). The pages used
 // to offer write controls to anyone signed in — and some to anonymous readers —

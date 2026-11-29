@@ -6,10 +6,10 @@
     agentRuns,
     formatRunDuration,
     type AgentRun,
-  } from '$lib/api/client.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { isAuthReady, isLoggedIn } from '$lib/stores/auth.svelte';
-  import { createT, formatDate, formatTranslationFallback } from '$lib/i18n';
+  } from '#lib/api/client.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { isAuthReady, isLoggedIn } from '#lib/stores/auth.svelte';
+  import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
 
   // The bot's owner reads every run of it here (ADR-0001 D10,
   // card_f07e83bd6bf4): status, where it worked, its pull request, how long it

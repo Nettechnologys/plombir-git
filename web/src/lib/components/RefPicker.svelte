@@ -1,6 +1,6 @@
 <script lang="ts">
-  import Dropdown from '$lib/components/Dropdown.svelte';
-  import { createT } from '$lib/i18n';
+  import Dropdown from '#lib/components/Dropdown.svelte';
+  import { createT } from '#lib/i18n';
 
   /**
    * GitHub's branch selector: one menu for branches and tags, with a filter

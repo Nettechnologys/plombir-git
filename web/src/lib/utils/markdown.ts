@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import { resolveRepositoryLinks, type RepositoryLinkTargets } from '$lib/repoReadme';
+import { resolveRepositoryLinks, type RepositoryLinkTargets } from '#lib/repoReadme';
 
 const ALLOWED_TAGS = new Set([
   'a',

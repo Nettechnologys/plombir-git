@@ -1,14 +1,14 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import AttachmentPanel from '$lib/components/AttachmentPanel.svelte';
-  import BotBadge from '$lib/components/BotBadge.svelte';
-  import ImportedBadge from '$lib/components/ImportedBadge.svelte';
-  import ImportedPeople from '$lib/components/ImportedPeople.svelte';
-  import LabelChip from '$lib/components/LabelChip.svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import ThreadSubscription from '$lib/components/ThreadSubscription.svelte';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import AttachmentPanel from '#lib/components/AttachmentPanel.svelte';
+  import BotBadge from '#lib/components/BotBadge.svelte';
+  import ImportedBadge from '#lib/components/ImportedBadge.svelte';
+  import ImportedPeople from '#lib/components/ImportedPeople.svelte';
+  import LabelChip from '#lib/components/LabelChip.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import ThreadSubscription from '#lib/components/ThreadSubscription.svelte';
   import {
     agentReadsUntrustedAuthor,
     agentRunLogHref,
@@ -25,14 +25,14 @@
     type IssueLinksFormState,
     type Milestone,
     type RepoPermission,
-  } from '$lib/api/client.svelte';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
-  import { getUser } from '$lib/stores/auth.svelte';
-  import { canModifyComment, isEdited } from '$lib/commentState';
-  import { canWriteRepo, isRepoAdmin } from '$lib/repoPermission';
-  import { createT, formatDate, formatTranslationFallback } from '$lib/i18n';
-  import { renderMarkdown as renderMarkdownSafe } from '$lib/utils/markdown';
-  import { revealHash } from '$lib/htmlUrlTargets';
+  } from '#lib/api/client.svelte';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
+  import { getUser } from '#lib/stores/auth.svelte';
+  import { canModifyComment, isEdited } from '#lib/commentState';
+  import { canWriteRepo, isRepoAdmin } from '#lib/repoPermission';
+  import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
+  import { renderMarkdown as renderMarkdownSafe } from '#lib/utils/markdown';
+  import { revealHash } from '#lib/htmlUrlTargets';
 
   const t = createT();
 

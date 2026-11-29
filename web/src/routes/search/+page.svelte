@@ -1,10 +1,10 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import { createT, formatTranslationFallback } from '$lib/i18n';
-  import { search, type SearchResult } from '$lib/api/client.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { highlightText } from '$lib/utils/search';
+  import { createT, formatTranslationFallback } from '#lib/i18n';
+  import { search, type SearchResult } from '#lib/api/client.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { highlightText } from '#lib/utils/search';
   import { onMount, untrack } from 'svelte';
 
   const t = createT();

@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { buildHttpCloneUrl, buildSshCloneUrl } from '$lib/api/_base';
-  import { createT } from '$lib/i18n';
+  import { buildHttpCloneUrl, buildSshCloneUrl } from '#lib/api/_base';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

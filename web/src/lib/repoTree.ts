@@ -1,4 +1,4 @@
-import type { RepoTreeEntry } from '$lib/api/repos';
+import type { RepoTreeEntry } from '#lib/api/repos';
 
 /**
  * A directory listing in the order GitHub shows it: directories and

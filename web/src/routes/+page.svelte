@@ -1,10 +1,10 @@
 <script lang="ts">
-  import Logo from '$lib/components/Logo.svelte';
-  import { isLoggedIn, getUser } from '$lib/stores/auth.svelte';
-  import { repos } from '$lib/api/client.svelte';
+  import Logo from '#lib/components/Logo.svelte';
+  import { isLoggedIn, getUser } from '#lib/stores/auth.svelte';
+  import { repos } from '#lib/api/client.svelte';
   import { goto } from '$app/navigation';
-  import { createT, formatDate } from '$lib/i18n';
-  import { getRegistrationOpen, getSourceLink } from '$lib/stores/instance.svelte';
+  import { createT, formatDate } from '#lib/i18n';
+  import { getRegistrationOpen, getSourceLink } from '#lib/stores/instance.svelte';
 
   const t = createT();
   let sourceLink = $derived(getSourceLink());

@@ -1,7 +1,7 @@
 <script lang="ts">
-  import Logo from '$lib/components/Logo.svelte';
-  import { auth } from '$lib/api/client.svelte';
-  import { createT } from '$lib/i18n';
+  import Logo from '#lib/components/Logo.svelte';
+  import { auth } from '#lib/api/client.svelte';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

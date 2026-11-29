@@ -1,8 +1,8 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { repos } from '$lib/api/client.svelte';
-  import { findFiles, highlightRuns, type FileMatch } from '$lib/fileFinder';
-  import { createT } from '$lib/i18n';
+  import { repos } from '#lib/api/client.svelte';
+  import { findFiles, highlightRuns, type FileMatch } from '#lib/fileFinder';
+  import { createT } from '#lib/i18n';
 
   /**
    * GitHub's "Go to file": type part of a path, pick a file. The paths are

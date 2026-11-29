@@ -1,5 +1,5 @@
 <script lang="ts">
-  import OverflowTabs from '$lib/components/OverflowTabs.svelte';
+  import OverflowTabs from '#lib/components/OverflowTabs.svelte';
   let locale = $state('en');
   let settings = $state(true);
   let count = $state(1);

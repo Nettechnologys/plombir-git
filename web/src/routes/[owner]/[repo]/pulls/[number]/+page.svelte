@@ -1,23 +1,23 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import AttachmentPanel from '$lib/components/AttachmentPanel.svelte';
-  import BotBadge from '$lib/components/BotBadge.svelte';
-  import ImportedBadge from '$lib/components/ImportedBadge.svelte';
-  import ImportedPeople from '$lib/components/ImportedPeople.svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import ThreadSubscription from '$lib/components/ThreadSubscription.svelte';
-  import { pulls, reviews } from '$lib/api/client.svelte';
-  import { getUser } from '$lib/stores/auth.svelte';
-  import { canModifyComment, isEdited } from '$lib/commentState';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
-  import { optionalSection, sectionOr } from '$lib/optionalSection';
-  import type { DiffLine, MergeQueueEntry, PrDiff } from '$lib/api/pulls';
-  import { createT, formatDate, formatTranslationFallback } from '$lib/i18n';
-  import { revealHash } from '$lib/htmlUrlTargets';
-  import { renderMarkdown } from '$lib/utils/markdown';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import AttachmentPanel from '#lib/components/AttachmentPanel.svelte';
+  import BotBadge from '#lib/components/BotBadge.svelte';
+  import ImportedBadge from '#lib/components/ImportedBadge.svelte';
+  import ImportedPeople from '#lib/components/ImportedPeople.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import ThreadSubscription from '#lib/components/ThreadSubscription.svelte';
+  import { pulls, reviews } from '#lib/api/client.svelte';
+  import { getUser } from '#lib/stores/auth.svelte';
+  import { canModifyComment, isEdited } from '#lib/commentState';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
+  import { optionalSection, sectionOr } from '#lib/optionalSection';
+  import type { DiffLine, MergeQueueEntry, PrDiff } from '#lib/api/pulls';
+  import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
+  import { revealHash } from '#lib/htmlUrlTargets';
+  import { renderMarkdown } from '#lib/utils/markdown';
 
   const t = createT();
 

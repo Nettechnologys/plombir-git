@@ -19,10 +19,10 @@
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import { auth, setSudoPrompt, setToken, type Me } from '$lib/api/client.svelte';
-  import { isPasskeySupported, passkeys } from '$lib/api/passkeys';
-  import { createT } from '$lib/i18n';
+  import Modal from '#lib/components/Modal.svelte';
+  import { auth, setSudoPrompt, setToken, type Me } from '#lib/api/client.svelte';
+  import { isPasskeySupported, passkeys } from '#lib/api/passkeys';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 
