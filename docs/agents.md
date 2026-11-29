@@ -348,10 +348,10 @@ fork author's pull request is hidden the same way. Job logs are not among its
 tools. Code is read as code: the agent reads every branch of this repository,
 its own pull request's diff and those of same-repository pull requests, as a
 clone would. A fork's head lies in another repository, which its token does not
-reach, so a fork pull request's diff is refused to it. One gap is known and not
-closed yet: the commits of a fork, once copied into this repository to diff or
-merge them, can still be read by their SHA through the file tools, `read_file`
-among them.
+reach, so a fork pull request's diff is refused to it. The fork's commits
+copied into this repository to diff or merge them are refused by SHA too: the
+file tools, `read_file` among them, read a commit only when this repository's
+branches or tags reach it, as a clone does.
 
 **The agent's container reaches only an allowlist.** It runs alone on an
 internal Docker network with no route out and no IPv6; external names do not

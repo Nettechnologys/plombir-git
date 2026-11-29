@@ -816,3 +816,170 @@ async fn an_org_fork_creator_still_needs_the_organizations_write_grant() {
     assert_eq!(status, 201, "{pr}");
     assert_eq!(pr["head_repo_id"], fork["id"]);
 }
+
+/// card_7443e2b0ba2c: the Content API is a second door to the objects a fetch
+/// refuses. Diffing a fork pull request fetches the fork's head into the base
+/// repository under a scratch `refs/forks/` ref that is gone afterwards; the
+/// objects stay. Read by id — the head SHA `get_pr` hands out — they were the
+/// fork's code under the base repository's permission, and a token confined
+/// to the base read them. The server's private namespaces read the same way
+/// by full name.
+///
+/// Every door that takes a ref or a commit id from a client now asks what
+/// fetch asks — is it reachable from a ref the client is shown — and answers
+/// as for an absent ref. The baseline is a commit of `main`, read by SHA
+/// through the same doors.
+#[tokio::test]
+async fn a_fork_head_fetched_into_the_base_is_not_readable_by_its_id() {
+    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    let (base_token, _) = register_full(&base, "cr-base", "cr-base@example.test").await;
+    let base_id = create_repo_in(&base, &base_token, "shared", None).await;
+    let (fork_token, _) = register_full(&base, "cr-owner", "cr-owner@example.test").await;
+    create_org(&base, &fork_token, "cr-org").await;
+    let fork_id = create_repo_in(&base, &fork_token, "shared", Some("cr-org")).await;
+    mark_as_fork(&db, fork_id, base_id).await;
+    let base_path = repo_root.join("cr-base/shared.git");
+    seed_shared_history(&base_path, &repo_root.join("cr-org/shared.git"));
+
+    let client = reqwest::Client::new();
+    let repo_api = format!("{base}/api/v1/repos/cr-base/shared");
+    let created = client
+        .post(format!("{repo_api}/pulls"))
+        .bearer_auth(&fork_token)
+        .json(&serde_json::json!({
+            "title": "fork head", "head": "cr-org:feature", "base": "main"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = created.status();
+    let pr: serde_json::Value = created.json().await.unwrap();
+    assert_eq!(status, 201, "{pr}");
+    let fork_head = pr["head_sha"].as_str().unwrap().to_string();
+    let number = pr["number"].as_i64().unwrap();
+
+    // The diff is what fetches the fork's head into the base repository.
+    let diff = client
+        .get(format!("{repo_api}/pulls/{number}/diff"))
+        .bearer_auth(&base_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff.status(), 200, "{}", diff.text().await.unwrap());
+    assert!(
+        rg_git::repository::open(&base_path)
+            .unwrap()
+            .find_object(gix::ObjectId::from_hex(fork_head.as_bytes()).unwrap())
+            .is_ok(),
+        "the fork's head is in the base repository's object database"
+    );
+    let refs = git_stdout(&["for-each-ref", "--format=%(refname)"], &base_path);
+    assert!(!refs.contains("refs/forks/"), "{refs}");
+    // A server-private ref that does reach the fork's head.
+    git(
+        &["update-ref", "refs/merge-queue/7", &fork_head],
+        Some(&base_path),
+    );
+    let main_sha = git_stdout(&["rev-parse", "refs/heads/main"], &base_path);
+
+    let minted = client
+        .post(format!("{base}/api/v1/users/tokens"))
+        .bearer_auth(&base_token)
+        .json(&serde_json::json!({
+            "name": "base-only", "scopes": "repo", "repositories": ["cr-base/shared"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = minted.status();
+    let minted: serde_json::Value = minted.json().await.unwrap();
+    assert_eq!(status, 201, "{minted}");
+    let base_only = minted["token"].as_str().unwrap().to_string();
+
+    // `(path, readable at main, readable at the fork head)`: README.md is on
+    // both, feature.txt only on the fork. Each door is asked at `main`'s SHA
+    // first, so a door that refuses every SHA cannot pass.
+    let get = |url: String, token: String| {
+        let client = client.clone();
+        async move {
+            let response = client.get(&url).bearer_auth(token).send().await.unwrap();
+            let status = response.status().as_u16();
+            (status, response.text().await.unwrap())
+        }
+    };
+    for token in [&base_only, &base_token] {
+        let doors = |reference: &str| {
+            vec![
+                format!("{repo_api}/blob/README.md?ref={reference}"),
+                format!("{repo_api}/raw/README.md?ref={reference}"),
+                format!("{repo_api}/tree?ref={reference}"),
+                format!("{repo_api}/blame/README.md?ref={reference}"),
+                format!("{repo_api}/tree/commits?ref={reference}"),
+                format!("{repo_api}/commits/{reference}/diff"),
+                format!("{repo_api}/commits/{reference}/signature"),
+            ]
+        };
+        for url in doors(&main_sha) {
+            let (status, body) = get(url.clone(), token.clone()).await;
+            assert_eq!(status, 200, "baseline {url}: {body}");
+        }
+        for reference in [fork_head.as_str(), &fork_head[..12], "refs/merge-queue/7"] {
+            let mut urls = doors(reference);
+            urls.push(format!("{repo_api}/blob/feature.txt?ref={reference}"));
+            for url in urls {
+                if reference.starts_with("refs/") && url.contains("/commits/") {
+                    continue;
+                }
+                let (status, body) = get(url.clone(), token.clone()).await;
+                assert_eq!(status, 404, "{url}: {body}");
+                assert!(!body.contains("feature"), "{url} leaked: {body}");
+            }
+        }
+
+        // Comparing against the fork head by id, and an archive of it.
+        let (status, body) = get(
+            format!("{repo_api}/compare?base={fork_head}&head=main"),
+            token.clone(),
+        )
+        .await;
+        assert!(
+            (400..500).contains(&status) && !body.contains("feature.txt"),
+            "compare from the fork head: {status} {body}"
+        );
+        let (status, _) = get(format!("{repo_api}/archive/{main_sha}.zip"), token.clone()).await;
+        assert_eq!(status, 200, "baseline archive");
+        for reference in [fork_head.as_str(), "refs%2Fmerge-queue%2F7", ":%2Ffeature"] {
+            let url = format!("{repo_api}/archive/{reference}.zip");
+            let (status, body) = get(url.clone(), token.clone()).await;
+            assert_eq!(status, 400, "{url}: {body}");
+        }
+    }
+
+    // MCP `read_file`, which an agent run's token reads through.
+    let read_file = |reference: String| {
+        let state = rg_mcp::AppState::new(base.clone(), base_only.clone());
+        let request = rg_mcp::protocol::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: serde_json::Value::from(1),
+            method: "tools/call".into(),
+            params: Some(serde_json::json!({
+                "name": "read_file",
+                "arguments": {
+                    "owner": "cr-base", "repo": "shared", "path": "feature.txt", "ref": reference,
+                },
+            })),
+        };
+        async move {
+            let response =
+                tokio::task::spawn_blocking(move || rg_mcp::tools::call_tool(&state, &request))
+                    .await
+                    .unwrap();
+            serde_json::to_string(&response.result).unwrap()
+        }
+    };
+    let answer = read_file(fork_head.clone()).await;
+    assert!(
+        !answer.contains("feature\\n") && answer.contains("404"),
+        "{answer}"
+    );
+}

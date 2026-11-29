@@ -1659,7 +1659,22 @@ fn resolve_compared_rev(repo_path: &std::path::Path, name: &str) -> Result<Optio
     let object = repo
         .find_object(object_id)
         .with_context(|| format!("reading object {object_id}"))?;
-    Ok((object.kind == gix::object::Kind::Commit).then(|| object_id.to_string()))
+    if object.kind != gix::object::Kind::Commit {
+        return Ok(None);
+    }
+    // A commit named by id is compared only when the repository's refs reach
+    // it, as a fetch requires; the object database also holds fork heads
+    // fetched in to diff them (card_7443e2b0ba2c).
+    let commit = object_id.to_string();
+    drop(object);
+    drop(repo);
+    Ok(
+        rg_git::ref_advertisement::commit_visible_to_clients(repo_path, &commit)
+            .with_context(|| {
+                format!("checking that commit '{name}' is reachable in {repo_path:?}")
+            })?
+            .then_some(commit),
+    )
 }
 
 /// The comparison of `base_rev` with `head_rev`, both in `repo_path`: the
@@ -1789,6 +1804,16 @@ pub async fn commit_diff(
             .find_object(object_id)
             .with_context(|| format!("reading object {object_id}"))?;
         if object.kind != gix::object::Kind::Commit {
+            return Err(anyhow::Error::new(NotFound::new("commit")));
+        }
+        // Only a commit the repository's refs reach: the object database also
+        // holds fork pull request heads fetched in to diff them, which a
+        // reader of this repository is not a reader of (card_7443e2b0ba2c).
+        if !rg_git::ref_advertisement::commit_visible_to_clients(&repo_path, &object_id.to_string())
+            .with_context(|| {
+                format!("checking that commit '{sha}' is reachable in {repo_path:?}")
+            })?
+        {
             return Err(anyhow::Error::new(NotFound::new("commit")));
         }
         let commit = object.into_commit();

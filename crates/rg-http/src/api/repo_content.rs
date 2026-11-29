@@ -1633,6 +1633,16 @@ pub(super) fn resolve_content_ref<'repo>(
         return Err(rg_core::error::invalid_request("invalid ref name"));
     }
 
+    // The namespaces the server writes for itself — a fork pull request's
+    // scratch head, the merge queue's groups, an import's pull request heads —
+    // are no ref a client is shown, and fetch refuses them; read here by full
+    // name they were the same objects through a second door
+    // (card_7443e2b0ba2c). Answered as an absent ref, so the refusal does not
+    // say that one exists.
+    if rg_git::ref_advertisement::is_server_owned(git_ref) {
+        return Err(anyhow::Error::new(rg_core::error::NotFound::new("ref")));
+    }
+
     // The API documents branch, tag, and fully qualified ref names. The
     // `Option` from this lookup is the one honest "the client named no such
     // ref" outcome; malformed ref data and I/O errors remain server failures.
@@ -1682,16 +1692,62 @@ pub(super) fn resolve_content_ref<'repo>(
                 repo_path.display()
             )
         })?;
-        return match resolution {
-            None => Err(anyhow::Error::new(rg_core::error::NotFound::new("ref"))),
-            Some(Ok(id)) => Ok(id.attach(repo)),
+        let id = match resolution {
+            None => return Err(anyhow::Error::new(rg_core::error::NotFound::new("ref"))),
+            Some(Ok(id)) => id.attach(repo),
             // An ambiguous SHA prefix is a malformed request, not an absent ref
             // and not a storage failure.
-            Some(Err(())) => Err(rg_core::error::invalid_request("ref SHA is ambiguous")),
+            Some(Err(())) => return Err(rg_core::error::invalid_request("ref SHA is ambiguous")),
         };
+        return visible_commit_by_id(id, git_ref, repo_path);
     }
 
     Err(anyhow::Error::new(rg_core::error::NotFound::new("ref")))
+}
+
+/// `id`, a commit (or a tag of one) the client named by its id, when the
+/// client may read it: when it is reachable from a ref the repository shows
+/// clients, as a fetch requires (card_7443e2b0ba2c). The object database holds
+/// more than that — a fork pull request's head is fetched into the base
+/// repository to diff or merge it — and a token confined to this repository
+/// must not read another one's code through it.
+///
+/// A tree or blob is no documented ref form and is refused outright: what
+/// carries one is the commit a client should name instead. Every refusal is
+/// the absent ref's `404`, so it does not tell that the object exists.
+fn visible_commit_by_id<'repo>(
+    id: gix::Id<'repo>,
+    git_ref: &str,
+    repo_path: &std::path::Path,
+) -> anyhow::Result<gix::Id<'repo>> {
+    let not_found = || anyhow::Error::new(rg_core::error::NotFound::new("ref"));
+    let object = id.object().with_context(|| {
+        format!(
+            "reading content ref '{git_ref}' from the object database of {}",
+            repo_path.display()
+        )
+    })?;
+    let commit = match object.kind {
+        gix::object::Kind::Commit => id.detach(),
+        gix::object::Kind::Tag => match object.peel_to_kind(gix::object::Kind::Commit) {
+            Ok(commit) => commit.id,
+            Err(_) => return Err(not_found()),
+        },
+        gix::object::Kind::Tree | gix::object::Kind::Blob => return Err(not_found()),
+    };
+    let visible =
+        rg_git::ref_advertisement::commit_visible_to_clients(repo_path, &commit.to_string())
+            .with_context(|| {
+                format!(
+                    "checking that content ref '{git_ref}' is reachable in {}",
+                    repo_path.display()
+                )
+            })?;
+    if visible {
+        Ok(id)
+    } else {
+        Err(not_found())
+    }
 }
 
 /// The history of `git_ref`, newest first: `limit` commits after the first
@@ -2116,13 +2172,26 @@ fn resolve_signature_commit_id(
         .lookup_prefix(prefix, None)
         .with_context(|| format!("looking up commit '{sha}' in {}", repo_path.display()))?;
 
-    match resolution {
-        None => Err(anyhow::Error::new(rg_core::error::NotFound::new("commit"))),
-        Some(Ok(commit_id)) => Ok(commit_id),
+    let commit_id = match resolution {
+        None => return Err(anyhow::Error::new(rg_core::error::NotFound::new("commit"))),
+        Some(Ok(commit_id)) => commit_id,
         // An ambiguous SHA prefix is a malformed client request, not an absent
         // commit and not a storage failure.
-        Some(Err(())) => Err(rg_core::error::invalid_request("commit SHA is ambiguous")),
+        Some(Err(())) => return Err(rg_core::error::invalid_request("commit SHA is ambiguous")),
+    };
+    // Only a commit the repository's refs reach, as a fetch requires
+    // (card_7443e2b0ba2c) — and answered as an absent one otherwise.
+    if !rg_git::ref_advertisement::commit_visible_to_clients(repo_path, &commit_id.to_string())
+        .with_context(|| {
+            format!(
+                "checking that commit '{sha}' is reachable in {}",
+                repo_path.display()
+            )
+        })?
+    {
+        return Err(anyhow::Error::new(rg_core::error::NotFound::new("commit")));
     }
+    Ok(commit_id)
 }
 
 /// Interpret a *successful* `git log` signature report. A Git process failure
