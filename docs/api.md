@@ -22,8 +22,18 @@ answer `404` with `NOT_FOUND` / `repository not found`. This applies to
 anonymous requests, authenticated outsiders and repository-confined PATs.
 The response never supplies another private name or clone URL. Permission to
 read does not imply permission to write: a reader denied a write/admin action
-still receives `403`. Invalid/revoked credentials can receive `401` before any
-repository lookup; backend outages remain `5xx`.
+still receives `403`. Backend outages remain `5xx`.
+
+A credential of this server that names nothing live — a revoked, expired or
+unknown personal access token (`ifp_…`, an agent run's token after the run
+ended among them), or a session token past its expiry — is answered
+`401 UNAUTHORIZED` / `bad credentials` before any repository lookup, on the
+REST API, Git LFS and Git smart HTTP alike, in whichever form it was sent
+(`Bearer`, `token`, Basic). It is never served as anonymous, so a public
+repository does not answer `200` with anonymous rights and a private one does
+not look missing. A request with no credential is anonymous as before, and so
+is a stale session cookie: the browser sends it to every page, and the server
+drops it rather than lock the browser out.
 
 The browser uses the same full-page 404 for hidden and missing repositories,
 without mounting repository navigation or clone controls. The HTML document

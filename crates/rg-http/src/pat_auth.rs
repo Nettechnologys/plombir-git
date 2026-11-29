@@ -88,6 +88,36 @@ pub(crate) async fn resolve_pat(
     Ok(Some((tok, owner)))
 }
 
+/// A credential presented in `Authorization` that names nothing live
+/// (card_a4af86811bd9): an access token — its `ifp_` prefix says what it is —
+/// whose row is gone (revoked, its agent run ended), expired, or whose owner
+/// no longer stands; or a session token of this server past its expiry.
+///
+/// Served as anonymous, such a request read a public repository with
+/// anonymous rights and got `404` for a private one, so a client with a dead
+/// token was told the repository was gone. Every door that resolves these
+/// credentials answers it `401` instead, before any resource is looked at, so
+/// the answer says nothing about the resource. A request with no credential
+/// at all is untouched, and so is a token of another kind (a CI job's, a
+/// registry's), which its own door resolves.
+#[derive(Debug)]
+pub(crate) struct DeadCredential;
+
+impl std::fmt::Display for DeadCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("bad credentials")
+    }
+}
+
+impl std::error::Error for DeadCredential {}
+
+/// Whether `candidate`, which resolved to nothing live, is recognisably one of
+/// this server's own user credentials — see [`DeadCredential`].
+fn is_dead_own_credential(candidate: &str, jwt_secret: &str) -> bool {
+    candidate.starts_with(rg_core::auth::access_token::ACCESS_TOKEN_PREFIX)
+        || rg_core::auth::jwt::is_expired_session_token(candidate, jwt_secret)
+}
+
 /// Scope required when a PAT is used for a REST request.
 ///
 /// A scope only controls which API family the token may enter. Normal user,
@@ -264,6 +294,7 @@ async fn pat_to_bearer_jwt(
     }
     let candidates = crate::api::auth::authorization_credentials(auth);
 
+    let mut dead = false;
     for cand in candidates {
         // A Basic or scheme-less JWT already checked by the standing gate.
         if rg_core::auth::jwt::validate_token(&cand, &state.jwt_secret).is_some() {
@@ -316,6 +347,10 @@ async fn pat_to_bearer_jwt(
                 grant: Some(grant),
             }));
         }
+        dead |= is_dead_own_credential(&cand, &state.jwt_secret);
+    }
+    if dead {
+        return Err(error::AppError::unauthorized(DeadCredential.to_string()));
     }
     Ok(None)
 }
@@ -381,12 +416,16 @@ pub(crate) async fn extract_git_credential(
     git_credential_from(db, db_write, jwt_secret, candidates.into_iter()).await
 }
 
+/// The first candidate that resolves, `None` when none was presented, and
+/// [`DeadCredential`] when one of this server's own credentials was presented
+/// and resolved to nothing live.
 async fn git_credential_from<'a>(
     db: &DatabaseConnection,
     db_write: &DatabaseConnection,
     jwt_secret: &str,
     candidates: impl Iterator<Item = &'a str>,
 ) -> anyhow::Result<Option<GitCredential>> {
+    let mut dead = false;
     for candidate in candidates {
         // JWT session token first, then a PAT.
         if let Some(claims) = rg_core::auth::jwt::validate_token(candidate, jwt_secret) {
@@ -404,7 +443,12 @@ async fn git_credential_from<'a>(
                     grant: Some(grant),
                 }));
             }
+            continue;
         }
+        dead |= is_dead_own_credential(candidate, jwt_secret);
+    }
+    if dead {
+        return Err(anyhow::Error::new(DeadCredential));
     }
     Ok(None)
 }

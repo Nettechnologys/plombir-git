@@ -341,6 +341,28 @@ pub fn validate_token(token: &str, secret: &str) -> Option<Claims> {
     .map(|d| d.claims)
 }
 
+/// Whether `token` is a session token this server signed whose only fault is
+/// that it has expired — a credential the client clearly meant to present,
+/// as opposed to one shaped for another door (a CI job or registry token is
+/// signed with its own key or shape and does not decode here).
+///
+/// A request presenting one is refused `401`, not served as anonymous: a
+/// script whose token ran out must learn that, not see a private repository
+/// "disappear" (card_a4af86811bd9).
+pub fn is_expired_session_token(token: &str, secret: &str) -> bool {
+    if validate_token(token, secret).is_some() {
+        return false;
+    }
+    let mut ignoring_expiry = Validation::default();
+    ignoring_expiry.validate_exp = false;
+    decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &ignoring_expiry,
+    )
+    .is_ok()
+}
+
 /// Generate a five-minute token proving that the primary login factor passed.
 /// A domain-separated signing key prevents this token from being accepted as a
 /// normal user session JWT.

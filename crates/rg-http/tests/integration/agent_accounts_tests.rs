@@ -917,7 +917,9 @@ async fn the_bot_stops_with_its_owner_and_holds_the_owner_back_from_deletion() {
     rg_db::ops::user_ops::update_by_id(&f.db, f.alice_id, None, None, None, Some(false))
         .await
         .unwrap();
-    assert_eq!(f.get(&token, "/repos/alice/app").await, 404);
+    // The bot's token is dead with its owner, and says so rather than read as
+    // an anonymous request (card_a4af86811bd9).
+    assert_eq!(f.get(&token, "/repos/alice/app").await, 401);
 }
 
 /// Every token of one bot spends one budget; people are not counted against it.
