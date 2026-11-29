@@ -216,6 +216,14 @@ says so on the issue. The runner pulls the proxy image,
 `ghcr.io/nettechnologys/plombir-git` at the server's version, the first time;
 an external runner must be of this version or newer to be handed a run.
 
+The Docker daemon has to be Engine 25.0.5 or newer (26.0.0 on its line, 23.0.11
+on the 23 line). An older one forwards the DNS queries of a container on an
+internal network to the host's resolver from the host's own network when that
+resolver is a loopback address, as on a stock Ubuntu host (CVE-2024-29018), so
+a name like `<data>.attacker.example` would leave the host past the proxy. A
+run on such a daemon fails before the agent starts, and its log names the
+version it found.
+
 ### Give the bot a profile
 
 **Settings → Agents**, then *Automatic agent runs* under the bot. Or with the
@@ -329,6 +337,21 @@ else's — a reader's, a fork author's, an imported one — comes back as a note
 that it is hidden. The comments, reviews and line comments it lists are only
 those of people with write access. Global search is not among its tools; it
 searches this repository's code instead.
+
+CI is read by the same rule. A pull request's pipeline runs the workflow files
+at its head, so the agent reads the run name, the stages, jobs, scripts and
+steps, and the commit it ran on only for its own pull request, one by a person
+with write access, and a pipeline that is no pull request's — a push, a manual
+or scheduled run, a merge group a person queued. A fork author's pipeline shows
+only its status, with a note that the rest is hidden, and the branch name of a
+fork author's pull request is hidden the same way. Job logs are not among its
+tools. Code is read as code: the agent reads every branch of this repository,
+its own pull request's diff and those of same-repository pull requests, as a
+clone would. A fork's head lies in another repository, which its token does not
+reach, so a fork pull request's diff is refused to it. One gap is known and not
+closed yet: the commits of a fork, once copied into this repository to diff or
+merge them, can still be read by their SHA through the file tools, `read_file`
+among them.
 
 **The agent's container reaches only an allowlist.** It runs alone on an
 internal Docker network with no route out and no IPv6; external names do not

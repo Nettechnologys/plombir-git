@@ -244,6 +244,13 @@ pub async fn get_pr(
 ) -> impl IntoResponse {
     match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
         Ok(pr) => {
+            // Asked of the row as stored: the masking below replaces a head
+            // branch the run may not read, and this answer reads that branch.
+            let agent_written =
+                match rg_core::pull_request::ci::holds_agent_writes(&state.db, &pr).await {
+                    Ok(held) => held,
+                    Err(error) => return AppError::from(error).into_response(),
+                };
             // An agent run reads the pull request's text only when it is the
             // run's own or its author can write — a fork author's description
             // is a stranger's (card_f913f12a2bce).
@@ -284,10 +291,7 @@ pub async fn get_pr(
             // The page offers the CI approval an agent's head waits for; until
             // it knew, only a fork's head had the button, and an agent's pull
             // request waited for an approval nobody could give from the UI.
-            match rg_core::pull_request::ci::holds_agent_writes(&state.db, &pr.pr).await {
-                Ok(held) => pr.agent_written = held,
-                Err(error) => return AppError::from(error).into_response(),
-            }
+            pr.agent_written = agent_written;
             (StatusCode::OK, Json(pr)).into_response()
         }
         // `AppError::from`, not `not_found`: only a `rg_core::error::NotFound`

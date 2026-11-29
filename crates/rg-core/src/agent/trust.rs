@@ -29,7 +29,7 @@ use std::collections::{BTreeSet, HashMap};
 use anyhow::Result;
 use sea_orm::DatabaseConnection;
 
-use rg_db::entities::{issue, repository, user};
+use rg_db::entities::{issue, pipeline, repository, user};
 
 /// The longest task file the server writes, in characters. What does not fit
 /// is cut, and the file says so.
@@ -259,8 +259,74 @@ impl RunReader {
         let reads = self.reads_pull_request(&pr);
         pr.title = Self::text(reads, &pr.title).replace('\n', " ");
         pr.body = pr.body.map(|body| Self::text(reads, &body));
+        // The branch name is the author's text too, and a fork's is chosen by
+        // a stranger (card_2a579d124e29).
+        if !reads {
+            pr.head_branch = HIDDEN_FROM_RUN.to_string();
+        }
         pr
     }
+}
+
+/// The ids of the pipelines among `pipelines` whose text an agent run reading
+/// with its token may not read (card_2a579d124e29); empty for every other
+/// reader.
+///
+/// A pipeline of a pull request runs the workflow files at the request's head.
+/// So when the run does not read that pull request ([`RunReader::reads_pull_request`]:
+/// a fork author's without write access, another bot's, an imported one), its
+/// `run-name:`, its stages', jobs' and steps' names, its scripts and its
+/// conditions were all written by that author, and so was the commit subject
+/// it is listed under. A CI approval of a fork's head lets that code *run*; it
+/// does not make its text something an agent should take instructions from.
+///
+/// Every other pipeline — a push, a manual or scheduled run, a merge group a
+/// person queued, an agent run's own — runs what somebody with write access
+/// put in the repository, and the run reads it. A `pull_request` pipeline
+/// whose request cannot be found any more is hidden: nobody can say who wrote it.
+pub async fn pipelines_hidden_from_run<'a>(
+    db: &DatabaseConnection,
+    repository: &repository::Model,
+    pipelines: impl IntoIterator<Item = &'a pipeline::Model>,
+) -> Result<BTreeSet<i64>> {
+    if !reading_for_a_run() {
+        return Ok(BTreeSet::new());
+    }
+    let mut by_number: Vec<(i64, Option<i64>)> = Vec::new();
+    for pipeline in pipelines {
+        let number = crate::pull_request::ci::pull_request_number_of_ref(&pipeline.ref_name);
+        if number.is_some() || pipeline.trigger_type == crate::pull_request::ci::PULL_REQUEST_EVENT
+        {
+            by_number.push((pipeline.id, number));
+        }
+    }
+    let numbers: BTreeSet<i64> = by_number.iter().filter_map(|(_, number)| *number).collect();
+    let mut pull_requests = HashMap::new();
+    for number in numbers {
+        if let Some(pr) =
+            rg_db::ops::pull_request_ops::find_by_repo_and_number(db, repository.id, number).await?
+        {
+            pull_requests.insert(number, pr);
+        }
+    }
+    let Some(reader) = RunReader::for_request(
+        db,
+        repository,
+        pull_requests.values().map(|pr| pr.author_id),
+    )
+    .await?
+    else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(by_number
+        .into_iter()
+        .filter(|(_, number)| {
+            number
+                .and_then(|number| pull_requests.get(&number))
+                .is_none_or(|pr| !reader.reads_pull_request(pr))
+        })
+        .map(|(id, _)| id)
+        .collect())
 }
 
 /// What the task file of a run is written from.

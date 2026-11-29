@@ -179,6 +179,67 @@ impl From<rg_db::ops::pipeline_ops::PipelineJobSummary> for JobSummaryResponse {
     }
 }
 
+/// What an agent run reads in place of the text of a pipeline it may not read
+/// ([`rg_core::agent::trust::pipelines_hidden_from_run`], card_2a579d124e29).
+fn hidden_from_run() -> String {
+    rg_core::agent::trust::HIDDEN_FROM_RUN.to_string()
+}
+
+/// `text`, or the marker when it is there and the run may not read it.
+fn hide(text: &mut Option<String>) {
+    if text.is_some() {
+        *text = Some(hidden_from_run());
+    }
+}
+
+impl PipelineResponse {
+    /// Every field of the pipeline a fork's workflow or commit chose, as a run
+    /// that may not read them sees it; what the server decided stays.
+    fn hide_from_run(&mut self) {
+        hide(&mut self.run_name);
+        hide(&mut self.commit_message);
+    }
+}
+
+impl StageResponse {
+    fn hide_from_run(&mut self) {
+        self.name = hidden_from_run();
+    }
+}
+
+impl JobSummaryResponse {
+    /// The job and its steps as a run that may not read the pipeline sees
+    /// them: names, script, image and conditions all come from the workflow
+    /// file at the pull request's head.
+    fn hide_from_run(&mut self) {
+        self.name = hidden_from_run();
+        hide(&mut self.display_name);
+        hide(&mut self.image);
+        self.script = hidden_from_run();
+        self.when_condition = hidden_from_run();
+        hide(&mut self.if_condition);
+        hide(&mut self.environment_name);
+        for step in &mut self.steps {
+            step.name = hidden_from_run();
+        }
+    }
+}
+
+/// Whether the request is an agent run's and `pipeline` is one whose text it
+/// may not read.
+async fn hidden_from_this_run(
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+    pipeline: &rg_db::entities::pipeline::Model,
+) -> Result<bool, AppError> {
+    Ok(
+        !rg_core::agent::trust::pipelines_hidden_from_run(&state.db, repo, [pipeline])
+            .await
+            .map_err(AppError::from)?
+            .is_empty(),
+    )
+}
+
 #[derive(Serialize, utoipa::ToSchema)]
 struct PipelineDetailResponse {
     pipeline: PipelineResponse,
@@ -323,6 +384,14 @@ pub async fn list_pipelines(
     .await
     {
         Ok((pipelines, total)) => {
+            let hidden = match rg_core::agent::trust::pipelines_hidden_from_run(
+                &state.db, &repo, &pipelines,
+            )
+            .await
+            {
+                Ok(hidden) => hidden,
+                Err(error) => return AppError::from(error).into_response(),
+            };
             let shas = pipelines.iter().map(|p| p.commit_sha.clone()).collect();
             let subjects = match commit_subjects(&state, &repo, &owner, &name, shas).await {
                 Ok(subjects) => subjects,
@@ -331,20 +400,27 @@ pub async fn list_pipelines(
             let links = crate::html_url::Links::new(&state, &owner, &name);
             let resp: Vec<PipelineResponse> = pipelines
                 .into_iter()
-                .map(|p| PipelineResponse {
-                    html_url: links.pipeline(p.id),
-                    commit_message: subjects.get(&p.commit_sha).cloned(),
-                    id: p.id,
-                    repo_id: p.repo_id,
-                    commit_sha: p.commit_sha,
-                    ref_name: p.ref_name,
-                    status: p.status,
-                    trigger_type: p.trigger_type,
-                    triggered_by: p.triggered_by,
-                    run_name: p.run_name,
-                    started_at: p.started_at.map(|t| t.to_string()),
-                    finished_at: p.finished_at.map(|t| t.to_string()),
-                    created_at: p.created_at.to_string(),
+                .map(|p| {
+                    let hide = hidden.contains(&p.id);
+                    let mut pipeline = PipelineResponse {
+                        html_url: links.pipeline(p.id),
+                        commit_message: subjects.get(&p.commit_sha).cloned(),
+                        id: p.id,
+                        repo_id: p.repo_id,
+                        commit_sha: p.commit_sha,
+                        ref_name: p.ref_name,
+                        status: p.status,
+                        trigger_type: p.trigger_type,
+                        triggered_by: p.triggered_by,
+                        run_name: p.run_name,
+                        started_at: p.started_at.map(|t| t.to_string()),
+                        finished_at: p.finished_at.map(|t| t.to_string()),
+                        created_at: p.created_at.to_string(),
+                    };
+                    if hide {
+                        pipeline.hide_from_run();
+                    }
+                    pipeline
                 })
                 .collect();
             Json(PaginatedResponse::new(resp, &pagination, total as u64)).into_response()
@@ -467,6 +543,11 @@ pub async fn get_pipeline(
         Err(error) => return error.into_response(),
     };
 
+    let hide = match hidden_from_this_run(&state, &repo, &pipeline).await {
+        Ok(hide) => hide,
+        Err(error) => return error.into_response(),
+    };
+
     let stages = match rg_db::ops::pipeline_ops::list_stages_by_pipeline(&state.db, id).await {
         Ok(s) => s,
         Err(e) => return AppError::from(e).into_response(),
@@ -490,24 +571,28 @@ pub async fn get_pipeline(
     }
     let mut jobs_by_stage: std::collections::HashMap<i64, Vec<JobSummaryResponse>> =
         std::collections::HashMap::new();
-    for job in jobs {
+    for mut job in jobs {
+        if hide {
+            job.hide_from_run();
+        }
         jobs_by_stage.entry(job.stage_id).or_default().push(job);
     }
     let mut stages_with_jobs: Vec<StageWithJobsResponse> = Vec::with_capacity(stages.len());
     for stage in stages {
         let jobs = jobs_by_stage.remove(&stage.id).unwrap_or_default();
-        stages_with_jobs.push(StageWithJobsResponse {
-            stage: StageResponse {
-                id: stage.id,
-                pipeline_id: stage.pipeline_id,
-                name: stage.name,
-                stage_order: stage.stage_order,
-                status: stage.status,
-                started_at: stage.started_at.map(|t| t.to_string()),
-                finished_at: stage.finished_at.map(|t| t.to_string()),
-            },
-            jobs,
-        });
+        let mut stage = StageResponse {
+            id: stage.id,
+            pipeline_id: stage.pipeline_id,
+            name: stage.name,
+            stage_order: stage.stage_order,
+            status: stage.status,
+            started_at: stage.started_at.map(|t| t.to_string()),
+            finished_at: stage.finished_at.map(|t| t.to_string()),
+        };
+        if hide {
+            stage.hide_from_run();
+        }
+        stages_with_jobs.push(StageWithJobsResponse { stage, jobs });
     }
 
     let commit_message = match commit_subjects(
@@ -523,7 +608,7 @@ pub async fn get_pipeline(
         Err(error) => return error.into_response(),
     };
 
-    let resp = PipelineDetailResponse {
+    let mut resp = PipelineDetailResponse {
         pipeline: PipelineResponse {
             html_url: crate::html_url::Links::new(&state, &owner, &name).pipeline(pipeline.id),
             commit_message,
@@ -541,6 +626,9 @@ pub async fn get_pipeline(
         },
         stages: stages_with_jobs,
     };
+    if hide {
+        resp.pipeline.hide_from_run();
+    }
 
     Json(resp).into_response()
 }
@@ -585,7 +673,12 @@ pub async fn get_job(
             if let Err(error) = attach_steps(&state.db, &mut job).await {
                 return error.into_response();
             }
-            let [job] = job;
+            let [mut job] = job;
+            match hidden_from_this_run(&state, &repo, &pipeline).await {
+                Ok(true) => job.hide_from_run(),
+                Ok(false) => {}
+                Err(error) => return error.into_response(),
+            }
             Json(job).into_response()
         }
         Ok(None) => AppError::not_found("job not found").into_response(),
@@ -1556,6 +1649,119 @@ fn canonical_pipeline_ref(requested: Option<&str>, default_branch: &str) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// card_2a579d124e29: what a run reads of a pipeline it may not read. Every
+    /// text field is filled with the fork author's text; after `hide_from_run`
+    /// only the fields the server decides itself may still carry it. A field
+    /// added to one of these responses breaks the literals below, and then
+    /// this test, until it is either hidden or named here as the server's.
+    #[test]
+    fn a_hidden_pipeline_keeps_no_text_its_workflow_chose() {
+        const SERVER_FIELDS: &[&str] = &[
+            "commit_sha",
+            "ref_name",
+            "status",
+            "trigger_type",
+            "conclusion",
+            "started_at",
+            "finished_at",
+            "created_at",
+            "html_url",
+        ];
+        let text = || "fork text".to_string();
+        let step = JobStepResponse {
+            number: 1,
+            name: text(),
+            status: text(),
+            conclusion: Some(text()),
+            exit_code: Some(1),
+            has_log: true,
+            started_at: Some(text()),
+            finished_at: Some(text()),
+        };
+        let mut job = JobSummaryResponse {
+            id: 3,
+            stage_id: 2,
+            name: text(),
+            display_name: Some(text()),
+            image: Some(text()),
+            script: text(),
+            when_condition: text(),
+            if_condition: Some(text()),
+            allow_failure: false,
+            timeout_seconds: None,
+            environment_id: Some(4),
+            environment_name: Some(text()),
+            status: text(),
+            exit_code: Some(1),
+            has_log: true,
+            started_at: Some(text()),
+            finished_at: Some(text()),
+            steps: vec![step],
+        };
+        let mut stage = StageResponse {
+            id: 2,
+            pipeline_id: 1,
+            name: text(),
+            stage_order: 0,
+            status: text(),
+            started_at: Some(text()),
+            finished_at: Some(text()),
+        };
+        let mut pipeline = PipelineResponse {
+            id: 1,
+            repo_id: 1,
+            commit_sha: text(),
+            ref_name: text(),
+            status: text(),
+            trigger_type: text(),
+            triggered_by: Some(5),
+            run_name: Some(text()),
+            commit_message: Some(text()),
+            started_at: Some(text()),
+            finished_at: Some(text()),
+            created_at: text(),
+            html_url: Some(text()),
+        };
+        job.hide_from_run();
+        stage.hide_from_run();
+        pipeline.hide_from_run();
+        let detail = serde_json::to_value(PipelineDetailResponse {
+            pipeline,
+            stages: vec![StageWithJobsResponse {
+                stage,
+                jobs: vec![job],
+            }],
+        })
+        .unwrap();
+
+        fn walk(value: &serde_json::Value, key: &str, leaks: &mut Vec<String>) {
+            match value {
+                serde_json::Value::String(text) => {
+                    if !SERVER_FIELDS.contains(&key)
+                        && text != rg_core::agent::trust::HIDDEN_FROM_RUN
+                    {
+                        leaks.push(format!("{key} = {text:?}"));
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|item| walk(item, key, leaks));
+                }
+                serde_json::Value::Object(fields) => {
+                    for (field, value) in fields {
+                        walk(value, field, leaks);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut leaks = Vec::new();
+        walk(&detail, "", &mut leaks);
+        assert!(
+            leaks.is_empty(),
+            "a hidden pipeline still carries: {leaks:?}"
+        );
+    }
 
     fn commit_repo() -> (tempfile::TempDir, String, String) {
         let temp = tempfile::tempdir().expect("create repository tempdir");

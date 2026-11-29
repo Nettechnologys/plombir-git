@@ -4487,6 +4487,11 @@ case "$1" in
   info)
     exit 0
     ;;
+  version)
+    # A daemon an agent run's network may sit on (`rg_process::egress`).
+    echo 29.10.1
+    exit 0
+    ;;
   image)
     # `image inspect --format {{.Id}} -- <image>`: the ID names the image, so
     # `run` below can tell which one it was handed.

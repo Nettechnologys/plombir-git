@@ -24,6 +24,16 @@
 //! > agent sends it, and a registry takes a package. The allowlist takes away
 //! > every *other* address.
 //!
+//! The DNS half of that rests on the daemon: a container that sits only on an
+//! internal network asks Docker's embedded resolver, and an Engine older than
+//! 25.0.5 (26.0.0 on its line, 23.0.11 on the 23 line) forwards a name it does
+//! not know to the host's resolver *from the host's own namespace* when that
+//! resolver is a loopback address — `127.0.0.53` of systemd-resolved, as on a
+//! stock Ubuntu host (CVE-2024-29018). The query then leaves the host, and a
+//! name like `<data>.attacker.test` is a channel out that no proxy sees. So
+//! [`start`] refuses such a daemon with the reason ([`engine_isolates_dns`];
+//! card_2ab4842f7662).
+//!
 //! Everything [`start`] creates carries the labels of the job's services
 //! (`crate::ci_services`), so `remove_services_of` and the orphan sweep remove
 //! the proxy and the network with the rest of what the job left.
@@ -536,6 +546,9 @@ pub async fn start(
     };
     AllowList::parse(&policy.allow).map_err(failed)?;
     crate::image_reference::validate_image_reference(&policy.proxy_image).map_err(failed)?;
+    refuse_a_daemon_that_forwards_dns(program)
+        .await
+        .map_err(failed)?;
     let services = crate::ci_services::start_internal_network(program, owner)
         .await
         .map_err(failed)?;
@@ -552,6 +565,76 @@ pub async fn start(
             Err(failed(log))
         }
     }
+}
+
+/// Whether a Docker Engine of `version` (`docker version`'s server version)
+/// keeps a container that is only on an internal network from resolving
+/// external names through the host: 25.0.5, 26.0.0-rc3 or newer, or 23.0.11
+/// and newer on the 23 line — the releases that fixed CVE-2024-29018. The 24
+/// line never got the fix.
+///
+/// Measured on rootful daemons with a loopback resolver on the host (the
+/// shape the fix is about): 24.0.0, 24.0.9 and 25.0.0 to 25.0.4 sent the job's
+/// query out of the host; 25.0.5, 26.0.0, 26.1.4, 27.5.1, 28.5.2 and 29.10.1
+/// answered `SERVFAIL` without a packet leaving it. A version this cannot
+/// read — another engine behind the `docker` command, a build with no number —
+/// is refused: nobody has shown that it holds.
+pub fn engine_isolates_dns(version: &str) -> bool {
+    let version = version.trim().trim_start_matches('v');
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let mut numbers = core.split('.').map(str::parse::<u64>);
+    let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) = (
+        numbers.next(),
+        numbers.next(),
+        numbers.next(),
+        numbers.next(),
+    ) else {
+        return false;
+    };
+    let fixed_in = match major {
+        23 => (0, 11),
+        25 => (0, 5),
+        26 if (minor, patch) == (0, 0) => {
+            // Fixed during the 26.0.0 release candidates, in rc3.
+            return match pre {
+                None => true,
+                Some(pre) => pre
+                    .strip_prefix("rc")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n >= 3),
+            };
+        }
+        26.. => return true,
+        _ => return false,
+    };
+    (minor, patch) > fixed_in || ((minor, patch) == fixed_in && pre.is_none())
+}
+
+/// Refuse to put an agent run's job behind a daemon whose embedded DNS can
+/// carry a query out of its internal network ([`engine_isolates_dns`]).
+async fn refuse_a_daemon_that_forwards_dns(program: &OsStr) -> Result<(), String> {
+    let version = crate::ci_services::run_docker(
+        program,
+        &["version", "--format", "{{.Server.Version}}"],
+    )
+    .await
+    .map_err(|log| {
+        format!("the Docker daemon's version could not be read, so the job did not start:\n{log}")
+    })?;
+    let version = version.trim();
+    if engine_isolates_dns(version) {
+        return Ok(());
+    }
+    Err(format!(
+        "the Docker daemon is version {version:?}, and the job did not start. An agent run's job \
+         needs Docker Engine 25.0.5 or newer (26.0.0 on its line, 23.0.11 on the 23 line): an \
+         older daemon forwards the job's DNS queries to the host's resolver from the host's own \
+         network (CVE-2024-29018), which is a way out that the egress proxy never sees. Upgrade \
+         the daemon this runner uses."
+    ))
 }
 
 /// The `docker run` arguments of the proxy container, after the image is
@@ -644,6 +727,91 @@ async fn start_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// card_2ab4842f7662: the daemons measured to send a job's DNS query out
+    /// of the host are refused, the ones measured not to are accepted, and so
+    /// is every later release of a fixed line.
+    #[test]
+    fn only_a_daemon_with_the_internal_dns_fix_is_accepted() {
+        for version in [
+            "25.0.5",
+            "25.0.6",
+            "25.1.0",
+            "26.0.0",
+            "26.0.0-rc3",
+            "26.1.4",
+            "27.5.1",
+            "28.3.3",
+            "28.5.2",
+            "29.10.1",
+            "v29.10.1",
+            "23.0.11",
+            "23.0.15",
+            "30.0.0",
+            " 29.10.1\n",
+        ] {
+            assert!(engine_isolates_dns(version), "{version} has the fix");
+        }
+        for version in [
+            "24.0.0",
+            "24.0.9",
+            "25.0.0",
+            "25.0.4",
+            "25.0.5-rc1",
+            "26.0.0-rc2",
+            "26.0.0-beta.1",
+            "23.0.10",
+            "20.10.24",
+            "5.0.2",
+            "",
+            "29",
+            "29.10",
+            "29.x.1",
+            "dev",
+            "29.10.1.1",
+        ] {
+            assert!(!engine_isolates_dns(version), "{version} is refused");
+        }
+    }
+
+    /// A daemon without the fix stops [`start`] before anything is created,
+    /// and the job's log says which version and why.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_old_daemon_starts_no_network_and_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("docker");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {calls}\n\
+                 [ \"$1\" = version ] && echo 24.0.9 && exit 0\nexit 0\n",
+                calls = dir.path().join("calls").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let policy = EgressPolicy {
+            allow: vec!["api.anthropic.com".to_string()],
+            proxy_image: "ghcr.io/nettechnologys/plombir-git:0.4.4".to_string(),
+        };
+        let failed = match start(program.as_os_str(), "job-7", &policy).await {
+            Ok(_) => panic!("a 24.0.9 daemon was accepted"),
+            Err(failed) => failed,
+        };
+        assert!(
+            failed.log.contains("\"24.0.9\"") && failed.log.contains("CVE-2024-29018"),
+            "{}",
+            failed.log
+        );
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(
+            calls.trim(),
+            "version --format {{.Server.Version}}",
+            "{calls}"
+        );
+    }
 
     #[test]
     fn an_allowlist_admits_names_ports_and_subdomains_it_names() {

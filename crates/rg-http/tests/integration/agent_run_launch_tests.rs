@@ -2061,6 +2061,242 @@ async fn a_run_token_reads_the_issues_and_pull_requests_of_writers_and_its_own()
     assert_eq!(status, 403, "{body}");
 }
 
+impl Fixture {
+    /// A `pull_request` pipeline of `alice/app` on `ref_name`, every text in
+    /// it — its `run-name:`, stage, job, script, condition and step — spelled
+    /// from `label`; the ids of the pipeline and of its job.
+    async fn pipeline_labelled(&self, ref_name: &str, trigger: &str, label: &str) -> (i64, i64) {
+        let run_name = format!("{label} run name");
+        let pipeline = rg_db::ops::pipeline_ops::create_pipeline_row(
+            &self.db,
+            rg_db::ops::pipeline_ops::NewPipeline {
+                repo_id: self.repo_id,
+                commit_sha: &self.main_sha,
+                ref_name,
+                trigger_type: trigger,
+                triggered_by: Some(self.alice_id),
+                concurrency_group: None,
+                dispatch_inputs: None,
+                base_branch: None,
+                head_branch: None,
+                previous_sha: None,
+                schedule: None,
+                run_name: Some(&run_name),
+            },
+        )
+        .await
+        .unwrap();
+        let stage = rg_db::ops::pipeline_ops::create_stage(
+            &self.db,
+            pipeline.id,
+            &format!("{label} stage"),
+            0,
+        )
+        .await
+        .unwrap();
+        let job = rg_db::ops::pipeline_ops::create_job(
+            &self.db,
+            stage.id,
+            &format!("{label} job"),
+            &format!("echo {label} script"),
+            Some("alpine:3"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            Some(&format!("{label} condition")),
+        )
+        .await
+        .unwrap();
+        rg_db::ops::pipeline_step_ops::create_job_steps(
+            &self.db,
+            job.id,
+            "[]",
+            &[format!("{label} step")],
+        )
+        .await
+        .unwrap();
+        (pipeline.id, job.id)
+    }
+}
+
+/// card_2a579d124e29: a pipeline of a pull request runs the workflow files
+/// at its head, so its `run-name:`, its jobs, scripts and steps, and the commit
+/// subject it is listed under are the head author's text. The run's token
+/// reads them through `list_pipelines`, `get_pipeline` and `get_ci_job` only
+/// for a pull request it reads (a writer's, or its own) and for a pipeline
+/// that is no pull request's; a stranger's comes back as the marker, with
+/// its status. A pull request pipeline whose request is gone is hidden too.
+/// A person's token reads all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_token_reads_the_ci_of_writers_and_its_own_pull_requests_only() {
+    let f = fixture().await;
+    let (stranger_pr, _) = f
+        .open_pr_as("stranger-ci", "Stranger PR", "Stranger PR body", f.bob_id)
+        .await;
+    let (own_pr, own_pr_id) = f
+        .open_pr_as("agent/alice-agent/9-own", "Own PR", "Own PR body", f.bot.id)
+        .await;
+    let (writer_pr, _) = f
+        .open_pr_as("writer-ci", "Writer PR", "Writer PR body", f.alice_id)
+        .await;
+    let pr_ref = |number: i64| format!("refs/pull/{number}/head");
+    let (stranger, stranger_job) = f
+        .pipeline_labelled(&pr_ref(stranger_pr), "pull_request", "Stranger")
+        .await;
+    let (gone, _) = f
+        .pipeline_labelled(&pr_ref(999), "pull_request", "Gone")
+        .await;
+    let (own, own_job) = f
+        .pipeline_labelled(&pr_ref(own_pr), "pull_request", "Own")
+        .await;
+    let (writer, _) = f
+        .pipeline_labelled(&pr_ref(writer_pr), "pull_request", "Writer")
+        .await;
+    let (push, _) = f.pipeline_labelled("refs/heads/main", "push", "Push").await;
+
+    let attempt = f.run_attempt(f.repo_id, f.bot.id).await;
+    let run = rg_db::ops::agent_run_ops::run_of_attempt(&f.db, attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut row: rg_db::entities::agent_run::ActiveModel = run.into();
+    row.result_pull_request_id = Set(Some(own_pr_id));
+    row.update(&f.db).await.unwrap();
+    let run_token = f.issue_run_token(attempt, PREFIX).await.unwrap().raw;
+    let marker = rg_core::agent::trust::HIDDEN_FROM_RUN;
+    let pipeline = |id: i64| serde_json::json!({ "owner": "alice", "repo": "app", "id": id });
+    let job = |id: i64, job_id: i64| serde_json::json!({ "owner": "alice", "repo": "app", "id": id, "job_id": job_id });
+    let subject = git(
+        &[
+            "--git-dir",
+            f.state.repo_root.join("alice/app.git").to_str().unwrap(),
+            "log",
+            "-1",
+            "--format=%s",
+            &f.main_sha,
+        ],
+        None,
+    );
+
+    let listing = f
+        .mcp_tool(
+            &run_token,
+            "list_pipelines",
+            serde_json::json!({ "owner": "alice", "repo": "app" }),
+        )
+        .await;
+    let listed: serde_json::Value = serde_json::from_str(&listing).unwrap();
+    let rows = listed["data"].as_array().expect("a page of pipelines");
+    assert_eq!(rows.len(), 5, "hiding drops no row: {listing}");
+    for row in rows {
+        let id = row["id"].as_i64().unwrap();
+        if [stranger, gone].contains(&id) {
+            assert_eq!(row["run_name"], marker, "{row}");
+            assert_eq!(row["commit_message"], marker, "{row}");
+            assert!(row["status"].is_string(), "the status stays: {row}");
+        } else {
+            assert_ne!(row["run_name"], marker, "{row}");
+            assert_eq!(row["commit_message"], subject.as_str(), "{row}");
+        }
+    }
+    for shown in ["Own run name", "Writer run name", "Push run name"] {
+        assert!(listing.contains(shown), "{shown}: {listing}");
+    }
+    assert!(
+        !listing.contains("Stranger") && !listing.contains("Gone"),
+        "list_pipelines handed the run a stranger's run-name: {listing}"
+    );
+
+    for id in [stranger, gone] {
+        let detail = f.mcp_tool(&run_token, "get_pipeline", pipeline(id)).await;
+        let quoted_subject = format!("\"{subject}\"");
+        for hidden in ["Stranger", "Gone", quoted_subject.as_str()] {
+            assert!(
+                !detail.contains(hidden),
+                "get_pipeline handed the run {hidden:?}: {detail}"
+            );
+        }
+        assert!(detail.contains(marker), "{detail}");
+    }
+    let detail = f.mcp_tool(&run_token, "get_pipeline", pipeline(own)).await;
+    for shown in [
+        "Own stage",
+        "Own job",
+        "echo Own script",
+        "Own condition",
+        "Own step",
+    ] {
+        assert!(detail.contains(shown), "{shown}: {detail}");
+    }
+    for (id, label) in [(writer, "Writer"), (push, "Push")] {
+        let detail = f.mcp_tool(&run_token, "get_pipeline", pipeline(id)).await;
+        assert!(detail.contains(&format!("{label} job")), "{detail}");
+    }
+
+    let read = f
+        .mcp_tool(&run_token, "get_ci_job", job(stranger, stranger_job))
+        .await;
+    assert!(
+        !read.contains("Stranger"),
+        "get_ci_job handed the run a stranger's job: {read}"
+    );
+    assert!(read.contains(marker), "{read}");
+    let read = f
+        .mcp_tool(&run_token, "get_ci_job", job(own, own_job))
+        .await;
+    assert!(
+        read.contains("echo Own script") && read.contains("Own step"),
+        "{read}"
+    );
+
+    // The branch a stranger named is theirs too.
+    let read = f
+        .mcp_tool(
+            &run_token,
+            "get_pr",
+            serde_json::json!({ "owner": "alice", "repo": "app", "number": stranger_pr }),
+        )
+        .await;
+    assert!(!read.contains("stranger-ci"), "{read}");
+    let prs = f
+        .mcp_tool(
+            &run_token,
+            "ai_list_prs",
+            serde_json::json!({ "owner": "alice", "repo": "app", "state": "all" }),
+        )
+        .await;
+    assert!(
+        !prs.contains("stranger-ci") && prs.contains("writer-ci"),
+        "{prs}"
+    );
+
+    // A person reads every pipeline as it ran.
+    let detail = f
+        .mcp_tool(&f.alice, "get_pipeline", pipeline(stranger))
+        .await;
+    for shown in [
+        "Stranger run name",
+        "Stranger job",
+        "echo Stranger script",
+        "Stranger step",
+    ] {
+        assert!(detail.contains(shown), "{shown}: {detail}");
+    }
+    let read = f
+        .mcp_tool(
+            &f.alice,
+            "get_pr",
+            serde_json::json!({ "owner": "alice", "repo": "app", "number": stranger_pr }),
+        )
+        .await;
+    assert!(read.contains("stranger-ci"), "{read}");
+}
+
 /// `list_issue_comments` pages an issue's comments, oldest first. The run's
 /// token reads only those of people with write access, sanitised, and its
 /// pages are cut after that filter, so a short page is the last one; a
