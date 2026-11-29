@@ -176,7 +176,6 @@ echo "direct-internet: $(wget -q -T 5 -Y off -S -O- http://1.1.1.1/ 2>&1 | head 
 echo "{b} spoofed.invalid" >> /etc/hosts 2>/dev/null
 echo "spoofed: $(wget -q -T 10 -O- http://spoofed.invalid:8080/ 2>&1)"
 echo "dns: $(nslookup example.com 2>&1 | tr '\n' ' ')"
-echo "proxy-name: $(nslookup plombir-egress 2>&1 | tr '\n' ' ')"
 echo "ipv6-addresses: $(grep -v ' lo$' /proc/net/if_inet6 2>/dev/null | tr '\n' ' ')"
 echo "done: yes"
 "#
@@ -186,6 +185,10 @@ echo "done: yes"
     assert_eq!(code, 0, "{log}");
     assert!(line(&log, "done").contains("yes"), "{log}");
 
+    // This one also proves the job finds its proxy by name: the proxy
+    // variables name `plombir-egress`. (`nslookup` of it is no proof either
+    // way — on a host whose resolv.conf carries a search domain, busybox asks
+    // for the expanded name.)
     assert!(
         line(&log, "proxied-allowed").contains("reached-allowed"),
         "the allowed target was not reachable through the proxy:\n{log}"
@@ -220,10 +223,6 @@ echo "done: yes"
     assert!(
         !dns.contains("Name:") || dns.contains("can't resolve"),
         "an outside name resolved inside the job: {dns}"
-    );
-    assert!(
-        line(&log, "proxy-name").contains("Name:"),
-        "the job cannot find its proxy by name:\n{log}"
     );
     assert_eq!(
         line(&log, "ipv6-addresses").trim(),
