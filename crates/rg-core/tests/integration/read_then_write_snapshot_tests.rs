@@ -356,3 +356,62 @@ async fn an_npm_dist_tag_move_survives_a_writer_committing_mid_transaction() {
         "{tags:?}"
     );
 }
+
+/// card_4c5f75e44245: saving a bot's agent profile reads the stored profile
+/// and its repositories inside the transaction before it writes, so on SQLite
+/// it was refused with 517 by any writer that committed in between — a
+/// notification delivery, the bot's own token use — and
+/// `PUT /users/bots/{bot}/agent-profile` answered 500. `agent_profile_ops::upsert`
+/// now runs the transaction under `retry_transaction`; this is the save the
+/// API makes, contended for the whole of [`HOLD`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_profile_save_survives_a_writer_committing_mid_transaction() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let db = fresh_db(directory.path()).await;
+    let owner = account(&db, "profileholder").await;
+    let bot = rg_core::user::bots::create_bot(
+        &db,
+        rg_core::user::service::LdapDirectories {
+            encryption_key: "test-encryption-key",
+            transport_policy: &Default::default(),
+        },
+        owner,
+        "profileholder-agent",
+        None,
+    )
+    .await
+    .expect("create the bot");
+    let key = rg_core::auth::encryption::derive_key("test-encryption-key");
+    let update = |max_iterations| rg_core::agent::profile::ProfileUpdate {
+        enabled: true,
+        preset: "claude_code".to_string(),
+        image: None,
+        command: None,
+        runner_tags: None,
+        model_key: rg_core::agent::profile::ModelKey::Set("sk-holder-test".to_string()),
+        timeout_secs: None,
+        max_runs_per_day: None,
+        max_iterations: Some(max_iterations),
+        egress_allow: Vec::new(),
+        repository_ids: Vec::new(),
+    };
+
+    // Once on the insert path (nothing stored yet), once on the update path.
+    for max_iterations in [3, 5] {
+        let holder = hold_the_write_lock(&db).await;
+        let started = std::time::Instant::now();
+        let saved = rg_core::agent::profile::save(&db, &key, &bot, update(max_iterations)).await;
+        holder.await.expect("the holding writer finished");
+
+        let saved = saved.unwrap_or_else(|error| {
+            panic!("an unrelated commit broke the agent profile save: {error:#}")
+        });
+        assert!(started.elapsed() >= HOLD, "nothing contended");
+        assert_eq!(saved.profile.max_iterations, max_iterations);
+        let stored = rg_db::ops::agent_profile_ops::find_by_bot(&db, bot.id)
+            .await
+            .expect("read the profile back")
+            .expect("the profile was stored");
+        assert_eq!(stored.max_iterations, max_iterations);
+    }
+}
