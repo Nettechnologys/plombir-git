@@ -45,6 +45,10 @@ on the first start, so a rollback is a restore from backup; see the
 - RUSTSEC-2026-0459 (bundled SQLite) and RUSTSEC-2026-0543 (chrono
   unmaintained) stay accepted: the fixed SQLite needs SQLx 0.9 and SeaORM 2,
   planned for 0.4.6.
+- Update curve25519-dalek 5 to 5.1.0 for RUSTSEC-2026-0620 (AVX-512 backend)
+  on the SSH side, and accept the advisory for the 4.1.3 that jsonwebtoken
+  still uses: version 4 selects that backend only on a nightly compiler, and
+  releases build on stable.
 
 ## [0.4.4] - 2026-11-24
 
