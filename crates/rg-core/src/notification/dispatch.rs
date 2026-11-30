@@ -286,6 +286,10 @@ async fn prepare(
             ..Default::default()
         };
     }
+    // Only to the account itself: a previous destination may no longer be its.
+    if !prior && event.priority() <= rg_db::notification::PRIORITY_SHARED {
+        metadata.suppressed = queue::take_suppressed(db, held).await?;
+    }
     let locale = Locale::parse(if prior {
         held.prior_locale.as_deref().unwrap_or("en")
     } else {
