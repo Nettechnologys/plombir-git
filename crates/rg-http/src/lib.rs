@@ -123,6 +123,10 @@ pub struct AppState {
     /// change, so a key rotated or revoked by the CLI stops signing here
     /// without a restart; see [`rg_core::auth::instance_key`].
     pub instance_keys: Arc<rg_core::auth::instance_key::InstanceKeys>,
+    /// The bounded pool of git sessions the Smart-HTTP handlers draw on.
+    /// Production passes [`rg_core::git_sessions::global`], which the SSH
+    /// transport shares; a test can give its server a pool of its own.
+    pub git_sessions: &'static rg_core::git_sessions::GitSessionLimiter,
     /// Optional shared secret for verifying HMAC-SHA256 signatures on *inbound*
     /// external webhooks (defense-in-depth on `/webhooks/external/*`). `None`
     /// (the default) disables signature checking; the endpoints then rely on
@@ -876,6 +880,7 @@ async fn run_with_listener(
         jwt_secret: Arc::new(config.jwt_secret),
         encryption_key: Arc::new(config.encryption_key),
         instance_keys: config.instance_keys,
+        git_sessions: rg_core::git_sessions::global(),
         external_webhook_secret: config.external_webhook_secret.map(Arc::new),
         docker_enabled: config.docker_enabled,
         external_runners: config.external_runners,

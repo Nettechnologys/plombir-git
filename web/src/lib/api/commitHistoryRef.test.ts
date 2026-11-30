@@ -80,6 +80,7 @@ describe('commit history ref and paging', () => {
 		expect(trigger.getAttribute('aria-expanded')).toBe('false');
 		expect(navigation.goto).toHaveBeenCalledWith(
 			'/alice/demo/commits?ref=dev',
+			// Kit 3 spells the old `replaceState` + `keepFocus`/`noScroll` this way.
 			expect.objectContaining({ replace: true, reset: false }),
 		);
 

@@ -6152,7 +6152,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -6162,7 +6162,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -6172,7 +6172,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -6216,7 +6216,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -6277,7 +6277,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -6306,7 +6306,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -6316,7 +6316,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -6326,7 +6326,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -6336,7 +6336,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -6346,7 +6346,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -6821,7 +6821,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -6831,7 +6831,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -6841,7 +6841,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -6881,7 +6881,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -6934,7 +6934,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -6959,7 +6959,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -6969,7 +6969,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -6979,7 +6979,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -6989,7 +6989,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -6999,7 +6999,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -7637,7 +7637,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -7647,7 +7647,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -7657,7 +7657,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -7697,7 +7697,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -7750,7 +7750,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -7775,7 +7775,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -7785,7 +7785,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -7795,7 +7795,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -7805,7 +7805,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -7815,7 +7815,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -8126,7 +8126,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -8136,7 +8136,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -8146,7 +8146,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -8186,7 +8186,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -8239,7 +8239,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -8264,7 +8264,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -8274,7 +8274,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -8284,7 +8284,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -8294,7 +8294,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -8304,7 +8304,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -8365,7 +8365,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.browser.default_branch",
-          "line": 168,
+          "line": 169,
           "via": null,
           "href": null,
           "handler": "() => selectBranch(b.name, close)",
@@ -8375,7 +8375,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 184,
+          "line": 185,
           "via": null,
           "href": null,
           "handler": "() => loadCommits(owner, repo, ref, path)",
@@ -8400,7 +8400,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 205,
+          "line": 206,
           "via": null,
           "href": "`/${owner}/${repo}/commits/${commit.sha}`",
           "handler": null,
@@ -8410,7 +8410,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 223,
+          "line": 227,
           "via": null,
           "href": null,
           "handler": "loadMore",
@@ -8435,7 +8435,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -8445,7 +8445,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -8455,7 +8455,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -8495,7 +8495,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -8548,7 +8548,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -8573,7 +8573,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -8583,7 +8583,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -8593,7 +8593,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -8603,7 +8603,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -8613,7 +8613,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -8644,6 +8644,16 @@
           "via": "Dropdown",
           "href": null,
           "handler": "toggle",
+          "calls": [],
+          "unresolved": true
+        },
+        {
+          "tag": "button",
+          "label": "",
+          "line": 58,
+          "via": "CopyButton",
+          "href": null,
+          "handler": "copy",
           "calls": [],
           "unresolved": true
         }
@@ -8956,7 +8966,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -8966,7 +8976,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -8976,7 +8986,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -9016,7 +9026,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -9069,7 +9079,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -9094,7 +9104,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -9104,7 +9114,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -9114,7 +9124,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -9124,7 +9134,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -9134,7 +9144,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -9205,7 +9215,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -9215,7 +9225,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -9225,7 +9235,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -9265,7 +9275,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -9318,7 +9328,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -9343,7 +9353,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -9353,7 +9363,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -9363,7 +9373,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -9373,7 +9383,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -9383,7 +9393,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -9839,7 +9849,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -9849,7 +9859,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -9859,7 +9869,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -9899,7 +9909,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -9952,7 +9962,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -9977,7 +9987,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -9987,7 +9997,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -9997,7 +10007,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -10007,7 +10017,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -10017,7 +10027,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -10763,7 +10773,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -10773,7 +10783,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -10783,7 +10793,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -10823,7 +10833,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -10876,7 +10886,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -10901,7 +10911,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -10911,7 +10921,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -10921,7 +10931,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -10931,7 +10941,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -10941,7 +10951,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -11542,7 +11552,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -11552,7 +11562,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -11562,7 +11572,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -11602,7 +11612,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -11655,7 +11665,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -11680,7 +11690,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -11690,7 +11700,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -11700,7 +11710,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -11710,7 +11720,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -11720,7 +11730,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -11909,7 +11919,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -11919,7 +11929,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -11929,7 +11939,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -11969,7 +11979,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -12022,7 +12032,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -12047,7 +12057,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -12057,7 +12067,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -12067,7 +12077,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -12077,7 +12087,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -12087,7 +12097,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -12559,7 +12569,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -12569,7 +12579,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -12579,7 +12589,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -12619,7 +12629,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -12672,7 +12682,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -12697,7 +12707,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -12707,7 +12717,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -12717,7 +12727,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -12727,7 +12737,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -12737,7 +12747,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -12818,7 +12828,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -12828,7 +12838,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -12838,7 +12848,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -12878,7 +12888,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -12931,7 +12941,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -12956,7 +12966,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -12966,7 +12976,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -12976,7 +12986,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -12986,7 +12996,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -12996,7 +13006,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -13205,7 +13215,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -13215,7 +13225,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -13225,7 +13235,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -13265,7 +13275,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -13318,7 +13328,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -13343,7 +13353,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -13353,7 +13363,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -13363,7 +13373,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -13373,7 +13383,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -13383,7 +13393,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -13523,7 +13533,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -13533,7 +13543,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -13543,7 +13553,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -13583,7 +13593,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -13636,7 +13646,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -13661,7 +13671,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -13671,7 +13681,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -13681,7 +13691,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -13691,7 +13701,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -13701,7 +13711,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -14171,7 +14181,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -14181,7 +14191,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -14191,7 +14201,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -14231,7 +14241,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -14284,7 +14294,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -14309,7 +14319,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -14319,7 +14329,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -14329,7 +14339,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -14339,7 +14349,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -14349,7 +14359,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -14812,7 +14822,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -14822,7 +14832,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -14832,7 +14842,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -14872,7 +14882,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -14925,7 +14935,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -14950,7 +14960,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -14960,7 +14970,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -14970,7 +14980,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -14980,7 +14990,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -14990,7 +15000,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -17241,7 +17251,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -17251,7 +17261,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -17261,7 +17271,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -17301,7 +17311,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -17354,7 +17364,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -17379,7 +17389,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -17389,7 +17399,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -17399,7 +17409,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -17409,7 +17419,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -17419,7 +17429,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -18382,7 +18392,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -18392,7 +18402,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -18402,7 +18412,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -18442,7 +18452,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -18495,7 +18505,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -18520,7 +18530,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -18530,7 +18540,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -18540,7 +18550,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -18550,7 +18560,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -18560,7 +18570,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -18696,7 +18706,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -18706,7 +18716,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -18716,7 +18726,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -18756,7 +18766,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -18809,7 +18819,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -18834,7 +18844,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -18844,7 +18854,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -18854,7 +18864,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -18864,7 +18874,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -18874,7 +18884,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -19054,7 +19064,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -19064,7 +19074,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -19074,7 +19084,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -19114,7 +19124,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -19167,7 +19177,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -19192,7 +19202,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -19202,7 +19212,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -19212,7 +19222,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -19222,7 +19232,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -19232,7 +19242,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -22202,7 +22212,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -22212,7 +22222,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -22222,7 +22232,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -22262,7 +22272,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -22315,7 +22325,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -22340,7 +22350,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -22350,7 +22360,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -22360,7 +22370,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -22370,7 +22380,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -22380,7 +22390,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -22687,7 +22697,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -22697,7 +22707,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -22707,7 +22717,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -22747,7 +22757,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -22800,7 +22810,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -22825,7 +22835,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -22835,7 +22845,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -22845,7 +22855,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -22855,7 +22865,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -22865,7 +22875,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -23029,7 +23039,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -23039,7 +23049,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -23049,7 +23059,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -23089,7 +23099,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -23142,7 +23152,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -23167,7 +23177,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -23177,7 +23187,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -23187,7 +23197,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -23197,7 +23207,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -23207,7 +23217,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -23534,7 +23544,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -23544,7 +23554,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -23554,7 +23564,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -23594,7 +23604,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -23647,7 +23657,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -23672,7 +23682,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -23682,7 +23692,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -23692,7 +23702,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -23702,7 +23712,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -23712,7 +23722,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -23838,7 +23848,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 427,
+          "line": 428,
           "via": "RepoHeader",
           "href": "`/${owner}`",
           "handler": null,
@@ -23848,7 +23858,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 429,
+          "line": 430,
           "via": "RepoHeader",
           "href": "`/${owner}/${repo}`",
           "handler": null,
@@ -23858,7 +23868,7 @@
         {
           "tag": "button",
           "label": "",
-          "line": 438,
+          "line": 440,
           "via": "RepoHeader",
           "href": null,
           "handler": "toggleStar",
@@ -23898,7 +23908,7 @@
         {
           "tag": "button",
           "label": "👁",
-          "line": 454,
+          "line": 456,
           "via": "RepoHeader",
           "href": null,
           "handler": "cycleWatch",
@@ -23951,7 +23961,7 @@
         {
           "tag": "button",
           "label": "⚡",
-          "line": 470,
+          "line": 472,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleFork",
@@ -23976,7 +23986,7 @@
         {
           "tag": "button",
           "label": "▾",
-          "line": 484,
+          "line": 486,
           "via": "RepoHeader",
           "href": null,
           "handler": "handleCloneClick",
@@ -23986,7 +23996,7 @@
         {
           "tag": "button",
           "label": "HTTPS",
-          "line": 513,
+          "line": 515,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'http'",
@@ -23996,7 +24006,7 @@
         {
           "tag": "button",
           "label": "SSH",
-          "line": 521,
+          "line": 523,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => cloneTab = 'ssh'",
@@ -24006,7 +24016,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 540,
+          "line": 542,
           "via": "RepoHeader",
           "href": null,
           "handler": "() => copyUrl(cloneTab === 'http' ? httpCloneUrl : sshCloneUrl)",
@@ -24016,7 +24026,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.download_zip",
-          "line": 559,
+          "line": 561,
           "via": "RepoHeader",
           "href": null,
           "handler": "downloadArchive",
@@ -24938,7 +24948,7 @@
         {
           "tag": "a",
           "label": "←",
-          "line": 161,
+          "line": 166,
           "via": null,
           "href": "/admin",
           "handler": null,
@@ -24948,7 +24958,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 209,
+          "line": 226,
           "via": null,
           "href": null,
           "handler": "() => removeRunnerLabel(index)",
@@ -24958,7 +24968,7 @@
         {
           "tag": "button",
           "label": "i18n:admin.runners.add_label",
-          "line": 221,
+          "line": 238,
           "via": null,
           "href": null,
           "handler": "addRunnerLabel",
@@ -24968,7 +24978,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 231,
+          "line": 248,
           "via": null,
           "href": null,
           "handler": "handleRegister",
@@ -25016,7 +25026,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 277,
+          "line": 296,
           "via": null,
           "href": null,
           "handler": "() => confirmDelete(runner)",
@@ -25026,7 +25036,7 @@
         {
           "tag": "button",
           "label": "i18n:common.previous",
-          "line": 287,
+          "line": 306,
           "via": null,
           "href": null,
           "handler": "prevPage",
@@ -25051,7 +25061,7 @@
         {
           "tag": "button",
           "label": "i18n:common.next",
-          "line": 289,
+          "line": 308,
           "via": null,
           "href": null,
           "handler": "nextPage",
@@ -25076,7 +25086,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 301,
+          "line": 320,
           "via": null,
           "href": null,
           "handler": "handleDelete",
@@ -25124,7 +25134,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 304,
+          "line": 323,
           "via": null,
           "href": null,
           "handler": "() => deleteTarget = null",
@@ -25136,6 +25146,26 @@
           "label": "",
           "line": 40,
           "via": "CopyableValue",
+          "href": null,
+          "handler": "copy",
+          "calls": [],
+          "unresolved": true
+        },
+        {
+          "tag": "button",
+          "label": "",
+          "line": 40,
+          "via": "CopyableValue",
+          "href": null,
+          "handler": "copy",
+          "calls": [],
+          "unresolved": true
+        },
+        {
+          "tag": "button",
+          "label": "",
+          "line": 58,
+          "via": "CopyButton",
           "href": null,
           "handler": "copy",
           "calls": [],

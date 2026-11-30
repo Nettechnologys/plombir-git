@@ -128,11 +128,50 @@ This project records user-facing changes here. The format follows
   (`get_issue`, `get_pr`, `ai_list_issues`, `ai_list_prs`); anybody else's
   comes back as a marker, and every comment, review and line comment it reads
   is sanitised like its task. Global `search` is no longer among a run's tools.
-- Move the web UI to SvelteKit 3.4.1 and adapter-static 4.0.1 for
-  GHSA-pfhg-q3qv-9q6r, GHSA-27mw-82g8-phjj, GHSA-mw6w-2fmv-pvw3,
-  GHSA-3r8g-jcqq-3p5j, GHSA-6cf5-gc4q-fm3x, GHSA-rqp5-r3wg-vg35 and
-  GHSA-jf9x-2fg2-hx4w, and cookie 2.0.2 for GHSA-pxg6-pf52-xh8x. The first two
-  are fixed only in SvelteKit 3.
+
+## [0.4.5] - 2026-11-28
+
+Security notices from one source can no longer crowd out another's, the web
+app moves to SvelteKit 3, and runners are easier to connect. One migration runs
+on the first start, so a rollback is a restore from backup; see the
+[v0.4.5 notes](docs/releases/v0.4.5.md).
+
+### Added
+
+- Add a copy button beside the repository name and beside each commit hash in
+  the commit list. It confirms the copy in place with a tick and a short
+  "Copied" bubble.
+- Show a new runner's numeric id beside its token on `/admin/runners`, with
+  the two `runner.toml` lines (`runner_id`, `token`) ready to copy, and add an
+  ID column to the runner table. The id was only visible through
+  `GET /api/v1/admin/runners`.
+
+### Changed
+
+- Move the web app to SvelteKit 3 (`@sveltejs/kit` 3.4, adapter-static 4,
+  Svelte 5.59, Vite 8).
+- Give the Code button of the repository header the size of Star, Watch and
+  Fork beside it.
+
+### Security
+
+- Keep the enqueue bounds of security notices per source, the signed-in
+  account whose action caused the notice. An owner of any organization could
+  add and remove an account in a loop, fill that account's budget of
+  organization access notices and make a genuine notice from another
+  organization be dropped (S10 residual of 0.4.3). Each source now has its own
+  budgets of 5 rows per kind and 50 per event; all sources together meet a
+  ceiling of 200 rows of one event per recipient. A row dropped at a bound is
+  reported: the next security notice to the account says how many notices
+  were not sent. Migration `m20261126_000001_notification_delivery_source`
+  adds the column `notification_deliveries.source_actor_id`.
+- RUSTSEC-2026-0459 (bundled SQLite) and RUSTSEC-2026-0543 (chrono
+  unmaintained) stay accepted: the fixed SQLite needs SQLx 0.9 and SeaORM 2,
+  planned for 0.4.6.
+- Update curve25519-dalek 5 to 5.1.0 for RUSTSEC-2026-0620 (AVX-512 backend)
+  on the SSH side, and accept the advisory for the 4.1.3 that jsonwebtoken
+  still uses: version 4 selects that backend only on a nightly compiler, and
+  releases build on stable.
 
 ## [0.4.4] - 2026-11-24
 

@@ -1066,9 +1066,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -1411,7 +1411,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519 3.0.0",
  "rand_core 0.10.1",
  "serde",
@@ -5036,7 +5036,7 @@ dependencies = [
 
 [[package]]
 name = "rg-ci"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5059,7 +5059,7 @@ dependencies = [
 
 [[package]]
 name = "rg-cli"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5093,7 +5093,7 @@ dependencies = [
 
 [[package]]
 name = "rg-core"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -5149,7 +5149,7 @@ dependencies = [
 
 [[package]]
 name = "rg-db"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5169,7 +5169,7 @@ dependencies = [
 
 [[package]]
 name = "rg-db-migration"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5190,7 +5190,7 @@ dependencies = [
 
 [[package]]
 name = "rg-git"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "gix",
@@ -5205,7 +5205,7 @@ dependencies = [
 
 [[package]]
 name = "rg-http"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -5261,7 +5261,7 @@ dependencies = [
 
 [[package]]
 name = "rg-mcp"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
@@ -5277,7 +5277,7 @@ dependencies = [
 
 [[package]]
 name = "rg-process"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -5295,7 +5295,7 @@ dependencies = [
 
 [[package]]
 name = "rg-runner"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5318,7 +5318,7 @@ dependencies = [
 
 [[package]]
 name = "rg-ssh"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5406,7 +5406,7 @@ dependencies = [
  "cipher 0.5.2",
  "crypto-bigint 0.7.9",
  "ctr 0.10.1",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "data-encoding",
  "delegate",
  "der 0.8.1",

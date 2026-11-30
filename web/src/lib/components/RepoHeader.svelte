@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CopyButton from '#lib/components/CopyButton.svelte';
   import { copyToClipboard } from '#lib/clipboard';
   import { createT } from '#lib/i18n';
   import { getUser, isLoggedIn } from '#lib/stores/auth.svelte';
@@ -427,6 +428,7 @@
       <a href={`/${owner}`}>{owner}</a>
       <span class="separator">/</span>
       <a href={`/${owner}/${repo}`}>{repo}</a>
+      <CopyButton value={`${owner}/${repo}`} label={t('repo.copy_name')} />
       {#if accessBadge}
         <span class="access-badge" title={t('repo.access.title')}>
           {accessBadge === 'admin' ? t('repo.access.admin') : accessBadge === 'write' ? t('repo.access.write') : t('repo.access.read')}
@@ -482,7 +484,7 @@
 
       <div class="clone-area" style="position:relative">
         <button
-          class="btn-code btn btn-primary"
+          class="btn-code btn btn-primary btn-sm"
           onclick={handleCloneClick}
           aria-haspopup="true"
           aria-expanded={showClone}
@@ -614,6 +616,9 @@
     color: var(--accent);
     font-weight: 600;
   }
+  .repo-name :global(.copy-button-wrap) {
+    margin-left: 4px;
+  }
   .access-badge {
     font-size: 12px;
     font-weight: 500;
@@ -719,19 +724,15 @@
     position: relative;
   }
 
+  /* Same `btn-sm` box as Star, Watch and Fork beside it; only the colour and
+     weight set it apart. */
   .btn-code {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 14px;
     background: var(--green-dim);
     color: #fff;
-    border: 1px solid rgba(27,31,36,0.15);
-    border-radius: var(--radius);
-    font-size: 14px;
+    border-color: rgba(27,31,36,0.15);
     font-weight: 600;
+    line-height: 1.2;
     cursor: pointer;
-    line-height: 20px;
   }
   .btn-code:hover {
     background: #1a7f37;

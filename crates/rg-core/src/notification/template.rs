@@ -564,6 +564,23 @@ pub fn render(
         translated(locale, "Time", "Время", "时间"),
         at.format("%Y-%m-%d %H:%M:%S")
     );
+    // First, so the detail bound below never cuts it off.
+    if let Some(count) = metadata.suppressed.filter(|count| *count > 0) {
+        detail.push_str(&format!(
+            "{}\n",
+            match locale {
+                Locale::En => format!(
+                    "Other security notices not sent: {count}, because too many were waiting. Review recent changes to your account, organizations and repositories."
+                ),
+                Locale::Ru => format!(
+                    "Не отправлено других уведомлений о безопасности: {count} — их ожидало слишком много. Проверьте последние изменения своего аккаунта, организаций и репозиториев."
+                ),
+                Locale::ZhCn => format!(
+                    "由于等待发送的通知过多，另有 {count} 条安全通知未发送。请检查你的账户、组织和仓库的近期更改。"
+                ),
+            }
+        ));
+    }
     let method = metadata.method.as_deref().map(|value| {
         match value {
             "local" | "password" => translated(locale, "Password", "Пароль", "密码"),

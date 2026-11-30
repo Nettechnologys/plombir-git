@@ -5,6 +5,7 @@
   import { goto } from '$app/navigation';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import Dropdown from '#lib/components/Dropdown.svelte';
+  import CopyButton from '#lib/components/CopyButton.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
 
   type Commit = { sha: string; message: string; author: string; date: string };
@@ -207,7 +208,10 @@
             <div class="commit-meta">
               <span class="commit-author">{commit.author}</span>
               <span class="commit-date">{formatDate(commit.date)}</span>
-              <span class="commit-sha">{commit.sha.substring(0, 7)}</span>
+              <span class="commit-sha-group">
+                <span class="commit-sha">{commit.sha.substring(0, 7)}</span>
+                <CopyButton value={commit.sha} label={t('repo.commits.copy_sha')} />
+              </span>
             </div>
           </div>
         </div>
@@ -327,6 +331,12 @@
     gap: 12px;
     font-size: 13px;
     color: var(--text-secondary);
+  }
+
+  .commit-sha-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
   }
 
   .commit-sha {

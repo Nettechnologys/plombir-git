@@ -1542,7 +1542,7 @@ pub(crate) async fn handle_git_upload_pack(
         UploadPackProtocol::V1
     };
 
-    let session = match acquire_git_session(actor_id, &headers, "upload-pack") {
+    let session = match acquire_git_session(state.git_sessions, actor_id, &headers, "upload-pack") {
         Ok(permit) => permit,
         Err(saturated) => return git_busy_response(saturated),
     };
@@ -1560,22 +1560,23 @@ pub(crate) async fn handle_git_upload_pack(
     .await
 }
 
-/// A place for one git session in the process-wide limiter both transports
-/// share, charged to the account or — anonymous — to the client address the
-/// server resolved (card_444288887c81).
+/// A place for one git session in `limiter` — in production the process-wide
+/// one both transports share — charged to the account or, anonymous, to the
+/// client address the server resolved (card_444288887c81).
 ///
 /// Taken after the request is authorized and staged and before any `git` is
 /// spawned, so a refusal starts nothing. No place is a `503` with
 /// `Retry-After`: the server is busy, which is neither the client's fault nor
 /// a lasting state.
 fn acquire_git_session(
+    limiter: &rg_core::git_sessions::GitSessionLimiter,
     actor_id: Option<i64>,
     headers: &axum::http::HeaderMap,
     operation: &'static str,
 ) -> Result<rg_core::git_sessions::GitSessionPermit, rg_core::git_sessions::GitSessionsSaturated> {
     let source =
         rg_core::git_sessions::SessionSource::of(actor_id, crate::client_ip::from_headers(headers));
-    rg_core::git_sessions::global()
+    limiter
         .try_acquire(source)
         .inspect_err(|saturated| {
             tracing::warn!(?source, %operation, %saturated, "git session refused: no place in the limiter");
@@ -1757,7 +1758,8 @@ pub(crate) async fn handle_git_receive_pack(
         };
     // Held until this handler returns, which is when the `git` children of
     // the push are gone.
-    let _session = match acquire_git_session(actor_id, &headers, "receive-pack") {
+    let _session = match acquire_git_session(state.git_sessions, actor_id, &headers, "receive-pack")
+    {
         Ok(permit) => permit,
         Err(saturated) => return git_busy_response(saturated),
     };
