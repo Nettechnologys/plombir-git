@@ -231,14 +231,16 @@ jobs:
       # its containers no longer hold go, a live runner's stay
       # (card_1bc3247315ff). And the job's own write to its workspace, with the
       # container user chosen from the daemon — rootful or rootless
-      # (card_b6c6944d94cd).
+      # (card_b6c6944d94cd). And an agent run's internal network, whose bridge
+      # holds no address the host answers on.
       - name: Run step-model container test
         run: >-
           cargo nextest run -p rg-process --run-ignored only
           -E 'test(ci_steps::tests::steps_share_one_container_and_a_timeout_spares_it)
           | test(ci_steps::tests::a_container_job_writes_to_its_workspace_on_any_daemon)
           | test(/^ci_steps::services_docker_tests::/)
-          | test(ci_services::tests::the_sweep_removes_a_dead_runners_container_and_network_on_a_real_daemon)'
+          | test(ci_services::tests::the_sweep_removes_a_dead_runners_container_and_network_on_a_real_daemon)
+          | test(ci_services::tests::the_internal_network_does_not_reach_the_host_on_a_real_daemon)'
 
       # An agent run's job behind its egress proxy on a real daemon (ADR-0001
       # D8, card_497ae4d54439): the proxy image is built from this tree's

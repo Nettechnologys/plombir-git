@@ -354,9 +354,9 @@ file tools, `read_file` among them, read a commit only when this repository's
 branches or tags reach it, as a clone does.
 
 **The agent's container reaches only an allowlist.** It runs alone on an
-internal Docker network with no route out and no IPv6; external names do not
-resolve in it. Its one way out is an egress proxy in a sidecar container, which
-connects only to:
+internal Docker network with no route out, no IPv6 and no address of the host
+on it; external names do not resolve in it. Its one way out is an egress proxy
+in a sidecar container, which connects only to:
 
 - this instance, at its `external_url`;
 - the model API of the preset (`api.anthropic.com` for Claude Code,

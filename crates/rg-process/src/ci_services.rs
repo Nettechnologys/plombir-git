@@ -513,10 +513,19 @@ pub(crate) fn owner_labels(owner: &str) -> Vec<String> {
     }
 }
 
+/// The bridge driver option that leaves an internal network's bridge without
+/// an IPv4 address on the host ([`start_internal_network`]).
+const INTERNAL_BRIDGE_WITHOUT_ADDRESS: &str = "com.docker.network.bridge.inhibit_ipv4=true";
+
 /// `<owner>-net` as an `--internal` network without IPv6 — no route off it —
 /// for an agent run's job and its egress proxy (`crate::egress`). Owned like a
 /// job's services: stopping or dropping what this returns removes the network
 /// and every container labelled for `owner`.
+///
+/// `--internal` takes the route off the network, not the bridge's own address
+/// on the host: through it the job reached whatever listens on the host's
+/// wildcard address, past the proxy. The bridge gets no IPv4 address at all;
+/// the job and its proxy, both on the network, still reach each other.
 pub(crate) async fn start_internal_network(
     program: &OsStr,
     owner: &str,
@@ -528,6 +537,8 @@ pub(crate) async fn start_internal_network(
         "create".to_string(),
         "--internal".to_string(),
         "--ipv6=false".to_string(),
+        "--opt".to_string(),
+        INTERNAL_BRIDGE_WITHOUT_ADDRESS.to_string(),
     ];
     args.extend(owner_labels(owner));
     args.push(network.clone());
@@ -1475,5 +1486,92 @@ mod tests {
                 assert!(labels.contains(&format!("--label {label}=")), "{labels}");
             }
         }
+    }
+
+    /// On a real daemon: a listener on the host (a `--network host`
+    /// container) is not reachable from an agent run's internal network,
+    /// neither at its subnet's gateway address nor at the first address of the
+    /// subnet, where the bridge sits when it has one.
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon with host networking and the alpine:3.20 image"]
+    async fn the_internal_network_does_not_reach_the_host_on_a_real_daemon() {
+        let docker = OsStr::new("docker");
+        let owner = format!("plombir-git-gateway-test-{}", std::process::id());
+        let port = 47_000 + std::process::id() % 1_000;
+        let network = network_name(&owner);
+        let services = start_internal_network(docker, &owner)
+            .await
+            .expect("create the internal network");
+        let config = bounded(cli(docker).args([
+            "network",
+            "inspect",
+            "-f",
+            "{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}",
+            &network,
+        ]))
+        .await
+        .expect("inspect the internal network");
+        let mut fields = config.split_whitespace();
+        let subnet = fields.next().expect("an IPv4 subnet").to_string();
+        let mut addresses: Vec<String> = fields.map(str::to_string).collect();
+        let base: std::net::Ipv4Addr = subnet
+            .split('/')
+            .next()
+            .and_then(|address| address.parse().ok())
+            .expect("the subnet's address");
+        addresses.push(std::net::Ipv4Addr::from(u32::from(base) + 1).to_string());
+
+        let listener = format!("{owner}-host");
+        let served = bounded(
+            cli(docker)
+                .args([
+                    "run",
+                    "-d",
+                    "--rm",
+                    "--name",
+                    &listener,
+                    "--network",
+                    "host",
+                ])
+                .args(owner_labels(&owner))
+                .args([
+                    "alpine:3.20",
+                    "sh",
+                    "-c",
+                    &format!(
+                        "while true; do printf 'HTTP/1.0 200 OK\\r\\n\\r\\nreached-the-host\\n' | \
+                         nc -l -p {port}; done"
+                    ),
+                ]),
+        )
+        .await;
+        assert!(served.is_some(), "could not start the host listener");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let mut answers = Vec::new();
+        for address in &addresses {
+            let answer = bounded(
+                cli(docker)
+                    .args(["run", "--rm", "--network", &network])
+                    .args(owner_labels(&owner))
+                    .args([
+                        "alpine:3.20",
+                        "sh",
+                        "-c",
+                        &format!("wget -q -T 3 -O- http://{address}:{port}/ 2>&1; true"),
+                    ]),
+            )
+            .await
+            .unwrap_or_default();
+            answers.push(format!("{address}: {}", answer.trim()));
+        }
+        let _ = bounded(cli(docker).args(["rm", "-f", &listener])).await;
+        services.stop().await;
+        assert!(
+            answers
+                .iter()
+                .all(|answer| !answer.contains("reached-the-host")),
+            "the internal network reached the host: {answers:?}"
+        );
     }
 }
