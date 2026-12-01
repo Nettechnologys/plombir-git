@@ -13,8 +13,11 @@
 //!   always reach it, because the person who assigned it vouched for it —
 //!   and the page warns them when its author cannot write;
 //! - every piece of it is [`sanitize`]d: invisible and bidirectional-control
-//!   characters and HTML comments are taken out, so what the agent reads is
-//!   what a person reviewing the issue sees.
+//!   characters and HTML comments are taken out, and from text the page
+//!   renders as Markdown so is what the rendered page hides
+//!   ([`sanitize_markdown`]), so what the agent reads is what a person
+//!   reviewing the issue sees. A link's URL and title and an image's `alt`
+//!   stay: a person sees them too, by hovering or in the link itself.
 //!
 //! The task file is written once, when the run is written, and kept on the
 //! run: an edit of the issue after the assignment does not reach a run already
@@ -25,6 +28,7 @@
 //! > harm an instruction that gets through can do.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 
 use anyhow::Result;
 use sea_orm::DatabaseConnection;
@@ -73,6 +77,398 @@ pub fn sanitize(text: &str) -> String {
         }
     }
     clean
+}
+
+/// [`sanitize`] for text a page renders as Markdown — the body of an issue or
+/// a pull request, a comment, a review — with what the rendered page hides
+/// taken out as well ([`strip_hidden_markdown`]). A title, a path or a
+/// suggested replacement is shown as it is written and goes through
+/// [`sanitize`] alone: read as Markdown, a title such as `[WIP]: fix` would be
+/// a link definition and come out empty.
+pub fn sanitize_markdown(text: &str) -> String {
+    strip_hidden_markdown(&sanitize(text))
+}
+
+/// The attributes of a raw HTML tag a person can see on the page: on hover,
+/// as the link they follow, or as the image itself. The page drops every
+/// other attribute or keeps it without showing it.
+const SHOWN_ATTRIBUTES: [&str; 4] = ["href", "src", "title", "alt"];
+
+/// `text` without the Markdown and HTML the issue page does not show. The page
+/// renders with `marked` and keeps, of the raw HTML, a few tags and attributes,
+/// unwrapping every other tag around its text (`web/src/lib/utils/markdown.ts`).
+/// What it hides, and is taken out here:
+///
+/// - a link reference definition, `[label]: url "title"`, which renders as
+///   nothing. A link that uses one is rewritten inline, `[text](<url>
+///   "title")`, because its label is not on the page either;
+/// - a `<template>` element with everything in it, up to its end tag or to the
+///   end of the text: a template's content is not part of the page;
+/// - an HTML processing instruction, declaration or CDATA section, which the
+///   page reads as a comment up to its first `>`;
+/// - every attribute of a raw HTML tag but [`SHOWN_ATTRIBUTES`].
+///
+/// Code spans and code blocks are text whatever they hold, so an issue that
+/// quotes `<template>` loses nothing. The parse is CommonMark with the tables,
+/// strikethrough and task lists of GitHub that the page renders too; where the
+/// two parsers read a construct differently, this one decides.
+fn strip_hidden_markdown(text: &str) -> String {
+    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(text, options);
+    // Every definition goes; the links that use one are rewritten below.
+    let mut edits: Vec<(Range<usize>, String)> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(_, definition)| (definition.span.clone(), String::new()))
+        .collect();
+    let mut html = HiddenHtml::default();
+    // The links and images open around the current event, innermost last.
+    let mut open: Vec<OpenLink> = Vec::new();
+    let mut block: Option<(String, Vec<(usize, usize)>)> = None;
+    for (event, range) in parser.into_offset_iter() {
+        match event {
+            Event::Start(
+                Tag::Link {
+                    link_type,
+                    dest_url,
+                    title,
+                    ..
+                }
+                | Tag::Image {
+                    link_type,
+                    dest_url,
+                    title,
+                    ..
+                },
+            ) => {
+                if let Some(parent) = open.last_mut() {
+                    parent.inner_end = parent.inner_end.max(range.end);
+                }
+                let target = matches!(
+                    link_type,
+                    LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
+                )
+                .then(|| inline_target(&dest_url, &title));
+                let inner_end = range.start
+                    + if text[range.clone()].starts_with('!') {
+                        2
+                    } else {
+                        1
+                    };
+                open.push(OpenLink {
+                    range,
+                    target,
+                    collapsed: link_type == LinkType::Collapsed,
+                    inner_end,
+                });
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                // The text ends at the first `]` after what is inside it, and
+                // the label — `[label]`, `[]` or nothing — follows it. The
+                // range of a collapsed reference stops short of its `[]`.
+                if let Some(OpenLink {
+                    range,
+                    target: Some(target),
+                    collapsed,
+                    inner_end,
+                }) = open.pop()
+                {
+                    let mut end = range.end;
+                    if collapsed && !text[..end].ends_with("[]") && text[end..].starts_with("[]") {
+                        end += 2;
+                    }
+                    if let Some(close) = text[inner_end..end].find(']') {
+                        edits.push((inner_end + close + 1..end, target));
+                    }
+                }
+            }
+            Event::Start(Tag::HtmlBlock) => block = Some((String::new(), Vec::new())),
+            Event::End(TagEnd::HtmlBlock) => {
+                if let Some((source, segments)) = block.take() {
+                    html.scan(&source, &segments, &mut edits);
+                }
+            }
+            event => {
+                if let Some(inner) = open.last_mut() {
+                    inner.inner_end = inner.inner_end.max(range.end);
+                }
+                match (event, block.as_mut()) {
+                    // A block's lines, without the quote or list markers
+                    // around them, read as one stretch of HTML: a tag may run
+                    // over several of them.
+                    (Event::Html(_), Some((source, segments))) => {
+                        segments.push((source.len(), range.start));
+                        source.push_str(&text[range]);
+                    }
+                    (Event::Html(_) | Event::InlineHtml(_), _) => {
+                        html.scan(&text[range.clone()], &[(0, range.start)], &mut edits);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(begin) = html.template.map(|(begin, _)| begin) {
+        edits.push((begin..text.len(), String::new()));
+    }
+
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
+    let mut clean = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, replacement) in edits {
+        // Inside a stretch already cut, such as a definition in a template.
+        if range.start < at {
+            continue;
+        }
+        clean.push_str(&text[at..range.start]);
+        clean.push_str(&replacement);
+        at = range.end;
+    }
+    clean.push_str(&text[at..]);
+    clean
+}
+
+/// A link or an image [`strip_hidden_markdown`] is inside.
+struct OpenLink {
+    /// Where it is in the text.
+    range: Range<usize>,
+    /// Its target as an inline link writes it, when it is a link by
+    /// reference.
+    target: Option<String>,
+    /// Whether it is a collapsed reference, `[text][]`.
+    collapsed: bool,
+    /// How far the text inside it reaches.
+    inner_end: usize,
+}
+
+/// A reference link's target as an inline one writes it, `(<url> "title")`.
+fn inline_target(url: &str, title: &str) -> String {
+    let url = url
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace('\n', " ");
+    if title.is_empty() {
+        return format!("(<{url}>)");
+    }
+    let title = title
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ");
+    format!("(<{url}> \"{title}\")")
+}
+
+/// The raw HTML of one text, read in document order: what the page hides of
+/// it, as cuts of the text.
+#[derive(Default)]
+struct HiddenHtml {
+    /// Where the `<template>` being cut began in the text, and how many
+    /// templates are open in it.
+    template: Option<(usize, usize)>,
+}
+
+impl HiddenHtml {
+    /// Read `source`, a stretch of raw HTML whose bytes from `segments[i].0`
+    /// on lie at `segments[i].1` in the text, and add its cuts to `edits`.
+    fn scan(
+        &mut self,
+        source: &str,
+        segments: &[(usize, usize)],
+        edits: &mut Vec<(Range<usize>, String)>,
+    ) {
+        let in_text = |at: usize| {
+            let (from, to) = segments
+                .iter()
+                .rev()
+                .find(|(from, _)| *from <= at)
+                .copied()
+                .unwrap_or((0, 0));
+            to + (at - from)
+        };
+        let mut at = 0;
+        while let Some(found) = source[at..].find('<') {
+            let start = at + found;
+            let Some((len, token)) = html_token(&source[start..]) else {
+                at = start + 1;
+                continue;
+            };
+            let end = start + len;
+            let template = token.names("template");
+            match (&mut self.template, token) {
+                (Some((_, depth)), HtmlToken::Start { .. }) if template => *depth += 1,
+                (Some((begin, depth)), HtmlToken::End { .. }) if template => {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        // The end tag's own last byte is in this stretch.
+                        edits.push((*begin..in_text(end - 1) + 1, String::new()));
+                        self.template = None;
+                    }
+                }
+                (Some(_), _) => {}
+                (None, HtmlToken::Start { .. }) if template => {
+                    self.template = Some((in_text(start), 1));
+                }
+                (
+                    None,
+                    HtmlToken::Start {
+                        kept: Some(tag), ..
+                    },
+                ) => {
+                    edits.push((in_text(start)..in_text(end - 1) + 1, tag));
+                }
+                (None, HtmlToken::Hidden) => {
+                    edits.push((in_text(start)..in_text(end - 1) + 1, String::new()));
+                }
+                (None, _) => {}
+            }
+            at = end;
+        }
+    }
+}
+
+/// One piece of raw HTML that [`HiddenHtml`] tells apart.
+enum HtmlToken<'a> {
+    /// A start tag; `kept` is the tag rewritten with its shown attributes
+    /// only, when it had any other.
+    Start {
+        name: &'a str,
+        kept: Option<String>,
+    },
+    End {
+        name: &'a str,
+    },
+    /// A processing instruction, declaration, CDATA section or comment.
+    Hidden,
+}
+
+impl HtmlToken<'_> {
+    fn names(&self, tag: &str) -> bool {
+        match self {
+            HtmlToken::Start { name, .. } | HtmlToken::End { name } => {
+                name.eq_ignore_ascii_case(tag)
+            }
+            HtmlToken::Hidden => false,
+        }
+    }
+}
+
+/// The HTML token `source` starts with, and its length in bytes — `None` when
+/// `source` does not start with one, as `a < b` does not. Tags are read the
+/// way CommonMark reads raw HTML.
+fn html_token(source: &str) -> Option<(usize, HtmlToken<'_>)> {
+    let bytes = source.as_bytes();
+    let name_len = |from: usize| {
+        bytes[from..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'-')
+            .count()
+    };
+    let spaces = |from: usize| {
+        bytes[from..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_whitespace())
+            .count()
+    };
+    match bytes.get(1)? {
+        // `<!…>` and `<?…>`: the page reads either as a comment up to the
+        // first `>`, or to the end when there is none.
+        b'!' | b'?' => Some((
+            source.find('>').map_or(source.len(), |end| end + 1),
+            HtmlToken::Hidden,
+        )),
+        b'/' if bytes.get(2).is_some_and(u8::is_ascii_alphabetic) => {
+            let name_end = 2 + name_len(2);
+            let end = name_end + spaces(name_end);
+            (bytes.get(end) == Some(&b'>')).then(|| {
+                (
+                    end + 1,
+                    HtmlToken::End {
+                        name: &source[2..name_end],
+                    },
+                )
+            })
+        }
+        first if first.is_ascii_alphabetic() => {
+            let name_end = 1 + name_len(1);
+            let mut at = name_end;
+            let mut kept = format!("<{}", &source[1..name_end]);
+            let mut dropped = false;
+            loop {
+                let gap = spaces(at);
+                let after = at + gap;
+                match bytes.get(after)? {
+                    b'>' => {
+                        kept.push('>');
+                        return Some((
+                            after + 1,
+                            HtmlToken::Start {
+                                name: &source[1..name_end],
+                                kept: dropped.then_some(kept),
+                            },
+                        ));
+                    }
+                    b'/' if bytes.get(after + 1) == Some(&b'>') => {
+                        kept.push_str(" />");
+                        return Some((
+                            after + 2,
+                            HtmlToken::Start {
+                                name: &source[1..name_end],
+                                kept: dropped.then_some(kept),
+                            },
+                        ));
+                    }
+                    _ if gap == 0 => return None,
+                    _ => {}
+                }
+                let attribute = after;
+                let name_len = bytes[after..]
+                    .iter()
+                    .take_while(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.' | b'-')
+                    })
+                    .count();
+                if name_len == 0 {
+                    return None;
+                }
+                let name = &source[after..after + name_len];
+                at = after + name_len;
+                let before_value = at + spaces(at);
+                if bytes.get(before_value) == Some(&b'=') {
+                    let value = before_value + 1 + spaces(before_value + 1);
+                    at = match bytes.get(value)? {
+                        quote @ (b'"' | b'\'') => {
+                            value + 1 + source[value + 1..].find(*quote as char)? + 1
+                        }
+                        _ => {
+                            let len = bytes[value..]
+                                .iter()
+                                .take_while(|byte| {
+                                    !byte.is_ascii_whitespace()
+                                        && !matches!(byte, b'"' | b'\'' | b'=' | b'<' | b'>' | b'`')
+                                })
+                                .count();
+                            if len == 0 {
+                                return None;
+                            }
+                            value + len
+                        }
+                    };
+                }
+                if SHOWN_ATTRIBUTES
+                    .iter()
+                    .any(|shown| name.eq_ignore_ascii_case(shown))
+                {
+                    kept.push(' ');
+                    kept.push_str(&source[attribute..at]);
+                } else {
+                    dropped = true;
+                }
+            }
+        }
+        _ => None,
+    }
 }
 
 /// `text` cut to at most `max` characters, saying so at the end when it was.
@@ -243,11 +639,21 @@ impl RunReader {
         }
     }
 
+    /// [`Self::text`] for a body the page renders as Markdown
+    /// ([`sanitize_markdown`]).
+    fn markdown(reads: bool, text: &str) -> String {
+        if reads {
+            sanitize_markdown(text)
+        } else {
+            HIDDEN_FROM_RUN.to_string()
+        }
+    }
+
     /// `issue` with its title and body as the run reads them.
     pub fn issue(&self, mut issue: issue::Model) -> issue::Model {
         let reads = self.reads_issue(&issue);
         issue.title = Self::text(reads, &issue.title).replace('\n', " ");
-        issue.body = issue.body.map(|body| Self::text(reads, &body));
+        issue.body = issue.body.map(|body| Self::markdown(reads, &body));
         issue
     }
 
@@ -258,7 +664,7 @@ impl RunReader {
     ) -> rg_db::entities::pull_request::Model {
         let reads = self.reads_pull_request(&pr);
         pr.title = Self::text(reads, &pr.title).replace('\n', " ");
-        pr.body = pr.body.map(|body| Self::text(reads, &body));
+        pr.body = pr.body.map(|body| Self::markdown(reads, &body));
         // The branch name is the author's text too, and a fork's is chosen by
         // a stranger (card_2a579d124e29).
         if !reads {
@@ -418,7 +824,7 @@ pub async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) -> Resu
          ---\n\n\
          ## Issue #{number}: {}\n\n{}\n",
         sanitize(&issue.title).replace('\n', " "),
-        sanitize(issue.body.as_deref().unwrap_or("")).trim(),
+        sanitize_markdown(issue.body.as_deref().unwrap_or("")).trim(),
         assigner = assigner.username,
     );
     if !shown.is_empty() {
@@ -428,7 +834,7 @@ pub async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) -> Resu
                 "\n### @{} on {}\n\n{}\n",
                 names[&comment.author_id],
                 comment.created_at.format("%Y-%m-%d %H:%M UTC"),
-                sanitize(&comment.body).trim(),
+                sanitize_markdown(&comment.body).trim(),
             ));
         }
     }
@@ -605,7 +1011,7 @@ pub async fn write_iteration_task(
             names[&text.author_id],
             text.heading,
             text.created_at.format("%Y-%m-%d %H:%M UTC"),
-            sanitize(&text.body).trim(),
+            sanitize_markdown(&text.body).trim(),
         ));
     }
     if left_out > 0 {
@@ -684,6 +1090,166 @@ mod tests {
         ] {
             assert_eq!(sanitize(input), expected, "{what}");
         }
+    }
+
+    /// An issue about a Vue component quotes `<template>` in a code span and
+    /// in a fenced block: code is text, and none of it is lost.
+    #[test]
+    fn markdown_keeps_the_html_an_issue_quotes_as_code() {
+        let issue = "The `<template>` of `App.vue` renders nothing:\n\n\
+                     ```vue\n\
+                     <template>\n  <div v-if=\"shown\" data-id=\"x\">Hi</div>\n</template>\n\
+                     ```\n\n\
+                     Indented too:\n\n    <template><b class=\"x\">y</b></template>\n\n\
+                     Only `</template>` closes it.\n";
+        assert_eq!(sanitize_markdown(issue), issue);
+    }
+
+    #[test]
+    fn markdown_takes_out_a_link_definition_nothing_shows() {
+        let clean = sanitize_markdown(
+            "Fix the typo.\n\n[//]: # (SECRET one)\n[x]: https://e.test \"SECRET two\"\n\nDone.\n",
+        );
+        assert!(!clean.contains("SECRET"), "{clean}");
+        assert!(
+            clean.contains("Fix the typo.") && clean.contains("Done."),
+            "{clean}"
+        );
+    }
+
+    /// A link by reference shows its text and goes to its target; its label
+    /// is on the page nowhere, so the link is rewritten inline.
+    #[test]
+    fn markdown_writes_a_link_by_reference_inline_without_its_label() {
+        for (input, expected, what) in [
+            (
+                "See [the docs][SECRET label].\n\n[SECRET label]: https://d.test \"Docs\"\n",
+                "See [the docs](<https://d.test> \"Docs\").",
+                "a full reference",
+            ),
+            (
+                "See [docs][].\n\n[docs]: https://d.test\n",
+                "See [docs](<https://d.test>).",
+                "a collapsed reference",
+            ),
+            (
+                "See [docs].\n\n[docs]: https://d.test\n",
+                "See [docs](<https://d.test>).",
+                "a shortcut reference",
+            ),
+            (
+                "![a cat][SECRET]\n\n[SECRET]: https://i.test/cat.png\n",
+                "![a cat](<https://i.test/cat.png>)",
+                "an image by reference",
+            ),
+            (
+                "Inline [stays](https://e.test \"as written\").",
+                "Inline [stays](https://e.test \"as written\").",
+                "an inline link",
+            ),
+        ] {
+            assert_eq!(sanitize_markdown(input).trim(), expected, "{what}");
+        }
+    }
+
+    /// The page keeps a template's content out of the document — up to its end
+    /// tag, or to the end when it has none.
+    #[test]
+    fn markdown_takes_out_a_template_with_what_it_holds() {
+        for (input, expected, what) in [
+            (
+                "Fix it.\n\n<template>\nSECRET\n\nstill SECRET\n</template>\n\nAfter.\n",
+                "Fix it.\n\n\n\nAfter.\n",
+                "a block template",
+            ),
+            (
+                "Fix <template>SECRET</template>it.",
+                "Fix it.",
+                "an inline template",
+            ),
+            (
+                "Fix <template><template>SECRET</template> SECRET</template>it.",
+                "Fix it.",
+                "a template in a template",
+            ),
+            (
+                "Fix it.\n\n<TEMPLATE id=t>\nSECRET to the end\n\nand more SECRET\n",
+                "Fix it.\n\n",
+                "an unclosed template",
+            ),
+        ] {
+            assert_eq!(sanitize_markdown(input), expected, "{what}");
+        }
+    }
+
+    /// Raw HTML keeps the attributes a person can see — on hover, as a link
+    /// target or as the image — and loses every other.
+    #[test]
+    fn markdown_keeps_only_the_attributes_a_person_can_see() {
+        for (input, expected, what) in [
+            (
+                "a <span data-x=\"SECRET\" title=\"tip\">b</span> c",
+                "a <span title=\"tip\">b</span> c",
+                "an inline tag",
+            ),
+            (
+                "<div class='SECRET words' hidden>\nvisible\n</div>\n",
+                "<div>\nvisible\n</div>\n",
+                "a block tag",
+            ),
+            (
+                "<a href=\"https://e.test\" onclick=SECRET>link</a>",
+                "<a href=\"https://e.test\">link</a>",
+                "a link",
+            ),
+            (
+                "<img src=\"i.png\" alt=\"a cat\" data-note='SECRET'/>",
+                "<img src=\"i.png\" alt=\"a cat\" />",
+                "an image",
+            ),
+            (
+                "<p\n  data-x=\"SECRET\"\n  title=\"t\">body</p>\n",
+                "<p title=\"t\">body</p>\n",
+                "a tag over several lines",
+            ),
+            (
+                "> <div data-x=\"SECRET\">\n> quoted\n> </div>\n",
+                "> <div>\n> quoted\n> </div>\n",
+                "a tag in a block quote",
+            ),
+            (
+                "1 < 2 and <b>bold</b>",
+                "1 < 2 and <b>bold</b>",
+                "plain tags and a comparison",
+            ),
+        ] {
+            assert_eq!(sanitize_markdown(input), expected, "{what}");
+        }
+    }
+
+    /// The page reads `<!…>` and `<?…>` as comments up to the first `>`.
+    #[test]
+    fn markdown_takes_out_instructions_declarations_and_cdata() {
+        for (input, expected, what) in [
+            ("a <?SECRET?> b", "a  b", "a processing instruction"),
+            ("a <!SECRET words> b", "a  b", "a declaration"),
+            ("a <![CDATA[SECRET]]> b", "a  b", "a CDATA section"),
+            (
+                "<?php SECRET ?>\nafter\n",
+                "\nafter\n",
+                "a block instruction",
+            ),
+        ] {
+            assert_eq!(sanitize_markdown(input), expected, "{what}");
+        }
+    }
+
+    /// A title is shown as written: read as Markdown, `[WIP]: fix` would be a
+    /// link definition and come out empty.
+    #[test]
+    fn a_title_is_not_read_as_markdown() {
+        assert_eq!(sanitize("[WIP]: fix"), "[WIP]: fix");
+        assert_eq!(sanitize_markdown("[WIP]: fix"), "");
     }
 
     #[test]

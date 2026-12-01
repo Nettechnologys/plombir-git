@@ -284,7 +284,12 @@ pub async fn list_reviews(
         &repo,
         reviews,
         |review| (review.reviewer_id, review.original_author.is_some()),
-        |review| review.body = review.body.as_deref().map(crate::agent::trust::sanitize),
+        |review| {
+            review.body = review
+                .body
+                .as_deref()
+                .map(crate::agent::trust::sanitize_markdown)
+        },
     )
     .await
 }
@@ -1121,7 +1126,7 @@ pub async fn list_review_comments(
         comments,
         |comment| (comment.author_id, imported.contains(&comment.review_id)),
         |comment| {
-            comment.body = crate::agent::trust::sanitize(&comment.body);
+            comment.body = crate::agent::trust::sanitize_markdown(&comment.body);
             comment.suggestion = comment
                 .suggestion
                 .as_deref()

@@ -138,6 +138,13 @@ This project records user-facing changes here. The format follows
   approved. The web page sends the head it showed, so a push that lands while
   a person reads the diff is not approved in its place. A request without a
   body approves the current head as before.
+- An agent run reads issue, pull request, comment and review text without the
+  Markdown the page does not show: a link definition (a link that uses one is
+  written inline), a `<template>` with its content, an HTML processing
+  instruction, declaration or CDATA section, and the attributes of raw HTML
+  other than `href`, `src`, `title` and `alt`. Code spans and code blocks are
+  kept as written. The text is parsed with `pulldown-cmark` (new dependency,
+  parser only).
 - A person's push onto a branch under an agent run's write prefix starts no
   `push` pipeline: the branch carries the agent's workflow files, and its CI
   runs through the pull request and a person's approval of the head.

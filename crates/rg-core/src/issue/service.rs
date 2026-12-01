@@ -925,7 +925,7 @@ pub async fn add_comment(
 ///
 /// An agent run reading with its token sees only the comments of people with
 /// write access, none imported from another platform, each
-/// [`crate::agent::trust::sanitize`]d — the rule its task file was written by
+/// [`crate::agent::trust::sanitize_markdown`]d — the rule its task file was written by
 /// (card_dcf93bf54722, card_1e2bac67d891). The page is cut after that filter,
 /// so a run that asks for the next page until one comes back short reads every
 /// comment it may read, and only those. Every other reader sees all of them.
@@ -951,7 +951,7 @@ pub async fn list_comments(
     let mut comments =
         issue_comment_ops::list_page_by_issue(db, issue.id, Some(&trusted), page).await?;
     for comment in &mut comments {
-        comment.body = crate::agent::trust::sanitize(&comment.body);
+        comment.body = crate::agent::trust::sanitize_markdown(&comment.body);
     }
     Ok(comments)
 }
