@@ -132,6 +132,12 @@ This project records user-facing changes here. The format follows
   run could rewrite or delete the branch of a pull request an earlier one
   opened. The refusal is journalled as `agent.scope_denied` with the reason
   `pull_request_head`.
+- `POST …/pulls/{number}/ci-approval` takes an optional body
+  `{"head_sha": "<sha>"}`, the head the approver reviewed: when the pull
+  request's head is no longer that commit the answer is `409` and nothing is
+  approved. The web page sends the head it showed, so a push that lands while
+  a person reads the diff is not approved in its place. A request without a
+  body approves the current head as before.
 - A person's push onto a branch under an agent run's write prefix starts no
   `push` pipeline: the branch carries the agent's workflow files, and its CI
   runs through the pull request and a person's approval of the head.

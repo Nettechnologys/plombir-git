@@ -300,7 +300,10 @@ function baseParamType(type) {
 }
 
 /**
- * The transport extractor a local carrier wraps.
+ * The transport extractor a local carrier or an `Option` wraps.
+ *
+ * `Option<E>` is axum's optional extractor: it consumes what `E` consumes when
+ * the request carries it — an optional body for `Option<Json<_>>`.
  *
  * `PullHead<E>` resolves and gates a pull-request head the request names, and
  * hands `E` back whole — so it consumes exactly what `E` consumes: a body for
@@ -309,6 +312,8 @@ function baseParamType(type) {
  */
 function unwrapCarrier(type) {
   let inner = type.trim();
+  const optional = /^Option\s*<([\s\S]+)>$/.exec(inner);
+  if (optional) inner = optional[1].trim();
   const carried = /^(?:[\w:]*::)?PullHead\s*<([\s\S]+)>$/.exec(inner);
   if (carried) inner = carried[1].trim();
   return inner.replace(/^(?:[\w:]*::)?InQuery\s*</, 'Query<');

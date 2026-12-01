@@ -385,9 +385,13 @@
   }
 
   async function approveForkCi() {
+    // The head the banner was rendered for: a push since is the server's 409,
+    // not an approval of a commit the person has not seen.
+    const reviewedHead = pr?.head_sha;
+    if (!reviewedHead) return;
     await runMutation(
       async (route) => {
-        await pulls.approveCi(route.owner, route.repo, route.number);
+        await pulls.approveCi(route.owner, route.repo, route.number, reviewedHead);
         if (!isCurrentRoute(route)) return;
         // The server starts the run this unblocks, so re-read the PR: the banner
         // has to disappear on the same interaction that made it stale.

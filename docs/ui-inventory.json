@@ -15077,7 +15077,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 681,
+          "line": 685,
           "via": null,
           "href": null,
           "handler": "reloadPR",
@@ -15186,7 +15186,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.mark_ready",
-          "line": 702,
+          "line": 706,
           "via": null,
           "href": null,
           "handler": "toggleDraft",
@@ -15215,7 +15215,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.conversation",
-          "line": 722,
+          "line": 726,
           "via": null,
           "href": null,
           "handler": "() => activeTab = 'conversation'",
@@ -15225,7 +15225,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.changes",
-          "line": 725,
+          "line": 729,
           "via": null,
           "href": null,
           "handler": "() => activeTab = 'diff'",
@@ -15235,7 +15235,7 @@
         {
           "tag": "button",
           "label": "( )",
-          "line": 728,
+          "line": 732,
           "via": null,
           "href": null,
           "handler": "() => activeTab = 'review'",
@@ -15245,7 +15245,7 @@
         {
           "tag": "button",
           "label": "×",
-          "line": 747,
+          "line": 751,
           "via": null,
           "href": null,
           "handler": "() => removeReviewer(reviewer.username)",
@@ -15273,7 +15273,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.reviewers.request",
-          "line": 762,
+          "line": 766,
           "via": null,
           "href": null,
           "handler": "requestReviewer",
@@ -15315,7 +15315,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.fork_ci.approving",
-          "line": 777,
+          "line": 781,
           "via": null,
           "href": null,
           "handler": "approveForkCi",
@@ -15438,7 +15438,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.fork_ci.approving",
-          "line": 785,
+          "line": 789,
           "via": null,
           "href": null,
           "handler": "approveForkCi",
@@ -15561,7 +15561,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.leave_queue",
-          "line": 816,
+          "line": 820,
           "via": null,
           "href": null,
           "handler": "cancelQueuedMerge",
@@ -15686,7 +15686,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.disable_auto",
-          "line": 829,
+          "line": 833,
           "via": null,
           "href": null,
           "handler": "disableAutoMerge",
@@ -15713,7 +15713,7 @@
         {
           "tag": "select",
           "label": "i18n:pulls.merge.strategy.merge",
-          "line": 836,
+          "line": 840,
           "via": null,
           "href": null,
           "handler": null,
@@ -15723,7 +15723,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.merging",
-          "line": 841,
+          "line": 845,
           "via": null,
           "href": null,
           "handler": "handleMerge",
@@ -15846,7 +15846,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.enabling_auto",
-          "line": 844,
+          "line": 848,
           "via": null,
           "href": null,
           "handler": "enableAutoMerge",
@@ -15972,7 +15972,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.joining_queue",
-          "line": 847,
+          "line": 851,
           "via": null,
           "href": null,
           "handler": "enqueueMerge",
@@ -16098,7 +16098,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 852,
+          "line": 856,
           "via": null,
           "href": null,
           "handler": null,
@@ -16108,7 +16108,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.review.dismissing",
-          "line": 899,
+          "line": 903,
           "via": null,
           "href": null,
           "handler": "() => dismissReview(verdict.id)",
@@ -16231,7 +16231,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.review.dismiss_cancel",
-          "line": 906,
+          "line": 910,
           "via": null,
           "href": null,
           "handler": "cancelDismissal",
@@ -16241,7 +16241,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.review.dismiss",
-          "line": 909,
+          "line": 913,
           "via": null,
           "href": null,
           "handler": "() => startDismissal(verdict.id)",
@@ -16251,7 +16251,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.suggestion.applying_selected",
-          "line": 923,
+          "line": 927,
           "via": null,
           "href": null,
           "handler": "applySelectedSuggestions",
@@ -16373,7 +16373,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 948,
+          "line": 952,
           "via": null,
           "href": null,
           "handler": "() => toggleSuggestionSelection(comment.id)",
@@ -16383,7 +16383,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.suggestion.apply",
-          "line": 965,
+          "line": 969,
           "via": null,
           "href": null,
           "handler": "() => applySuggestion(comment)",
@@ -16505,7 +16505,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.threads.reopen",
-          "line": 977,
+          "line": 981,
           "via": null,
           "href": null,
           "handler": "() => setThreadResolved(comment, !comment.resolved_at)",
@@ -16541,7 +16541,7 @@
         {
           "tag": "button",
           "label": "+",
-          "line": 1018,
+          "line": 1022,
           "via": null,
           "href": null,
           "handler": "() => startInlineComment(target, line.content)",
@@ -16551,7 +16551,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.suggestion.apply",
-          "line": 1039,
+          "line": 1043,
           "via": null,
           "href": null,
           "handler": "() => applySuggestion(comment)",
@@ -16673,7 +16673,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.threads.reopen",
-          "line": 1049,
+          "line": 1053,
           "via": null,
           "href": null,
           "handler": "() => setThreadResolved(comment, !comment.resolved_at)",
@@ -16714,7 +16714,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 1057,
+          "line": 1061,
           "via": null,
           "href": null,
           "handler": null,
@@ -16724,7 +16724,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 1059,
+          "line": 1063,
           "via": null,
           "href": null,
           "handler": null,
@@ -16734,7 +16734,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 1065,
+          "line": 1069,
           "via": null,
           "href": null,
           "handler": null,
@@ -16744,7 +16744,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.diff.submit_comment",
-          "line": 1069,
+          "line": 1073,
           "via": null,
           "href": null,
           "handler": "submitInlineComment",
@@ -16786,7 +16786,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1070,
+          "line": 1074,
           "via": null,
           "href": null,
           "handler": "() => commentTarget = null",
@@ -16796,7 +16796,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 1081,
+          "line": 1085,
           "via": null,
           "href": null,
           "handler": "reloadPR",
@@ -16905,16 +16905,6 @@
         {
           "tag": "input",
           "label": "",
-          "line": 1095,
-          "via": null,
-          "href": null,
-          "handler": null,
-          "calls": [],
-          "unresolved": false
-        },
-        {
-          "tag": "input",
-          "label": "",
           "line": 1099,
           "via": null,
           "href": null,
@@ -16933,7 +16923,7 @@
           "unresolved": false
         },
         {
-          "tag": "textarea",
+          "tag": "input",
           "label": "",
           "line": 1107,
           "via": null,
@@ -16943,9 +16933,19 @@
           "unresolved": false
         },
         {
+          "tag": "textarea",
+          "label": "",
+          "line": 1111,
+          "via": null,
+          "href": null,
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
           "tag": "button",
           "label": "i18n:pulls.review.submit",
-          "line": 1108,
+          "line": 1112,
           "via": null,
           "href": null,
           "handler": "handleSubmitReview",
@@ -17099,7 +17099,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.delete.button",
-          "line": 1118,
+          "line": 1122,
           "via": null,
           "href": null,
           "handler": "() => { prDeleteOpen = true; prDeleteError = ''; }",
@@ -17109,7 +17109,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 1136,
+          "line": 1140,
           "via": null,
           "href": null,
           "handler": null,
@@ -17119,7 +17119,7 @@
         {
           "tag": "button",
           "label": "i18n:common.saving",
-          "line": 1141,
+          "line": 1145,
           "via": null,
           "href": null,
           "handler": "() => saveEdit(comment)",
@@ -17147,7 +17147,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1144,
+          "line": 1148,
           "via": null,
           "href": null,
           "handler": "cancelEdit",
@@ -17157,7 +17157,7 @@
         {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 1154,
+          "line": 1158,
           "via": null,
           "href": null,
           "handler": "() => startEdit(comment)",
@@ -17167,7 +17167,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 1155,
+          "line": 1159,
           "via": null,
           "href": null,
           "handler": "() => askDeleteComment(comment)",
@@ -17177,7 +17177,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 1170,
+          "line": 1174,
           "via": null,
           "href": null,
           "handler": "confirmDeleteComment",
@@ -17205,7 +17205,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1173,
+          "line": 1177,
           "via": null,
           "href": null,
           "handler": "closeDeleteComment",
@@ -17215,7 +17215,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 1186,
+          "line": 1190,
           "via": null,
           "href": null,
           "handler": "confirmDeletePr",
@@ -17243,7 +17243,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1189,
+          "line": 1193,
           "via": null,
           "href": null,
           "handler": "closeDeletePr",

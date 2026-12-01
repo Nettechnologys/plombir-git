@@ -121,6 +121,15 @@ pub struct UpdatePrRequest {
     pub draft: Option<bool>,
 }
 
+/// The optional body of `POST …/pulls/{number}/ci-approval`.
+#[derive(Deserialize)]
+pub struct ApproveCiRequest {
+    /// The full SHA of the head the approver reviewed. When it is not the pull
+    /// request's head any more the answer is `409` and nothing is approved.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct MergePrRequest {
     /// merge / squash / rebase
@@ -1040,11 +1049,13 @@ pub async fn disable_auto_merge(
         ("name" = String, Path),
         ("number" = i64, Path),
     ),
+    request_body(content = Option<serde_json::Value>,
+        description = "Optional `{\"head_sha\": \"<full sha>\"}`: the head the approver reviewed. Without it the current head is approved"),
     responses(
         (status = 200, description = "CI approved for the PR's current head", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Write access or a human approver is required", body = serde_json::Value),
-        (status = 409, description = "The pull request is not open, or its head moved while the approval was being recorded", body = serde_json::Value),
+        (status = 409, description = "The pull request is not open, its head is not the `head_sha` given, or it moved while the approval was being recorded", body = serde_json::Value),
     ),
 )]
 /// POST /api/v1/repos/:owner/:name/pulls/:number/ci-approval
@@ -1056,7 +1067,9 @@ pub async fn disable_auto_merge(
 ///
 /// A human with `RepoWrite`, not the PR author: the whole point is that somebody
 /// already trusted to write here has looked at the diff. The approval is recorded
-/// against the head commit, so it does not survive the next push.
+/// against the head commit, so it does not survive the next push — and against
+/// the `head_sha` the body names, when it names one, so a push that lands while
+/// the person reads is not approved in place of what they read.
 pub async fn approve_pr_ci(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
@@ -1066,6 +1079,7 @@ pub async fn approve_pr_ci(
     }: RepoWrite,
     headers: HeaderMap,
     grant: Option<Extension<TokenGrant>>,
+    body: Option<Json<ApproveCiRequest>>,
 ) -> impl IntoResponse {
     if let Some(Extension(grant)) = grant
         .as_ref()
@@ -1101,7 +1115,11 @@ pub async fn approve_pr_ci(
     {
         return error.into_response();
     }
-    match rg_core::pull_request::approve_pull_request_ci(&state.db, &pr, actor_id).await {
+    let seen_head = body
+        .as_ref()
+        .and_then(|Json(body)| body.head_sha.as_deref());
+    match rg_core::pull_request::approve_pull_request_ci(&state.db, &pr, actor_id, seen_head).await
+    {
         Ok(approved) => {
             // Same shape as reopening a PR: the approval is what makes this head
             // eligible, so the run it unblocks starts from here rather than
@@ -1109,8 +1127,8 @@ pub async fn approve_pr_ci(
             state.spawn_pull_request_ci(approved.clone(), Some(actor_id));
             (StatusCode::OK, Json(approved)).into_response()
         }
-        // A PR that is not open and a head that moved under the approver are
-        // both `Conflict` → 409 — state the caller can wait out; a PR with no
+        // A PR that is not open and a head that moved under the approver, or
+        // is not the one they reviewed, are all `Conflict` → 409 — state the caller can wait out; a PR with no
         // head commit to approve is `InvalidRequest` → 400; the reload behind
         // them is ours and stays a 5xx.
         Err(error) => AppError::from(error).into_response(),

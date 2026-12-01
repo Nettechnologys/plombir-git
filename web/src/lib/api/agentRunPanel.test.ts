@@ -393,7 +393,7 @@ describe('CI approval of an agent’s head', () => {
 		const container = await openPull({ agent_written: true });
 		expect(element(container, '.ci-held').textContent).toContain("CI is held for the agent's head");
 		await click(element(container, '.ci-approve'));
-		expect(pulls.approveCi).toHaveBeenCalledWith('alice', 'demo', 8);
+		expect(pulls.approveCi).toHaveBeenCalledWith('alice', 'demo', 8, 'agenthead');
 	});
 
 	it('offers nothing on a pull request no agent wrote', async () => {

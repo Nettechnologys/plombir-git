@@ -467,7 +467,9 @@ pub async fn trigger_pull_request_ci_best_effort(
 /// reloaded pull request, whose `ci_approved_sha` now names the head that was
 /// approved — the caller triggers the pipeline from it.
 ///
-/// Three refusals, and each is a different thing having gone wrong:
+/// `seen_head` is the head the approver read, when the caller says it — the
+/// web page always does. Four refusals, and each is a different thing having
+/// gone wrong:
 ///
 /// - a PR that is not `open` has nothing left to check. That is a **conflict**
 ///   rather than a bad request: the call is well-formed and the identical one
@@ -476,6 +478,8 @@ pub async fn trigger_pull_request_ci_best_effort(
 ///   the merge queue's `enqueue`, `submit_review`);
 /// - a PR with no `head_sha` has no commit to approve, which is a repository
 ///   that has not been walked yet rather than a caller error;
+/// - the head is not `seen_head`: a push landed after the approver read the
+///   diff, a **conflict** for the same reason as the next one;
 /// - the head moved between the approver reading the PR and this write — also a
 ///   **conflict**: the maintainer approved a diff that is no longer there, and
 ///   silently stamping the new commit instead is precisely the bypass this gate
@@ -484,6 +488,7 @@ pub async fn approve_pull_request_ci(
     db: &DatabaseConnection,
     pr: &pull_request::Model,
     actor_id: i64,
+    seen_head: Option<&str>,
 ) -> Result<pull_request::Model> {
     if pr.state != "open" {
         return Err(crate::error::conflict(format!(
@@ -496,6 +501,13 @@ pub async fn approve_pull_request_ci(
             "this pull request has no head commit to approve",
         ));
     };
+    // `approve_ci_for_head` below stamps `head_sha` only while it is still the
+    // head, so the commit approved is the one the approver saw.
+    if seen_head.is_some_and(|seen| seen != head_sha) {
+        return Err(crate::error::conflict(
+            "the pull request head is no longer the commit you reviewed; re-read it and approve the new head",
+        ));
+    }
     if !rg_db::ops::pull_request_ops::approve_ci_for_head(db, pr.id, head_sha, actor_id).await? {
         return Err(crate::error::conflict(
             "the pull request head moved while the approval was being recorded; re-read it and approve the new head",

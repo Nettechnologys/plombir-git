@@ -273,8 +273,10 @@ then see:
 
 The pull request is the bot's, on a branch under `agent/you-agent/`. Its CI
 does not run until a person with write access approves its current head
-(*Approve and run* on the pull request), and every new push asks again. A
-person merges it; the bot's approval never counts.
+(*Approve and run* on the pull request), and every new push asks again. The
+page approves the head it showed you: when the bot pushed after you loaded it,
+the approval is refused and the page asks you to look again. A person merges
+it; the bot's approval never counts.
 
 A push to a branch under `agent/you-agent/` starts no `push` pipeline, also
 when a person pushes it: a one-line fix on top of the agent's commits vouches

@@ -71,10 +71,11 @@ afterEach(async () => {
 
 describe('fork CI approval transport', () => {
 	it('posts to the maintainer endpoint, with owner and repo escaped', () => {
-		pulls.approveCi('alice/bob', 'de mo', 7);
+		pulls.approveCi('alice/bob', 'de mo', 7, 'abc123');
 
 		expect(base.request).toHaveBeenCalledWith('/repos/alice%2Fbob/de%20mo/pulls/7/ci-approval', {
 			method: 'POST',
+			body: JSON.stringify({ head_sha: 'abc123' }),
 		});
 	});
 });
@@ -92,7 +93,7 @@ describe('fork CI approval production wiring', () => {
 		expect(en.pulls.fork_ci.explanation).toMatch(/secret/i);
 		await click(element(banner, '.ci-approve'));
 
-		expect(routePulls.approveCi).toHaveBeenCalledWith('alice', 'demo', 7);
+		expect(routePulls.approveCi).toHaveBeenCalledWith('alice', 'demo', 7, 'new-head');
 		expect(routePulls.get).toHaveBeenCalledTimes(2);
 		expect(rendered.container.querySelector('.ci-held')).toBeNull();
 	});
@@ -132,7 +133,7 @@ describe('fork CI approval production wiring', () => {
 		await click(action);
 		expect(action.disabled).toBe(true);
 		await click(action);
-		expect(routePulls.approveCi).toHaveBeenCalledExactlyOnceWith('alice', 'demo', 7);
+		expect(routePulls.approveCi).toHaveBeenCalledExactlyOnceWith('alice', 'demo', 7, 'new-head');
 		resolve({}); await settle();
 		expect(routePulls.get).toHaveBeenCalledTimes(2);
 		expect(element<HTMLButtonElement>(rendered.container, '.ci-reapprove').disabled).toBe(false);

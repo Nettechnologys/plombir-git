@@ -1027,3 +1027,44 @@ async fn a_later_run_may_not_move_the_branch_of_an_earlier_runs_pull_request() {
     assert!(own_branch.success(), "{}", own_branch.stderr_str());
     f.settle().await;
 }
+
+/// A CI approval names the head the person reviewed: a push that lands while
+/// they read the diff is answered `409` and nothing is approved, and the head
+/// they did read is approved as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ci_approval_of_a_head_that_moved_approves_nothing() {
+    let f = fixture().await;
+    let (_, attempt) = f.run_attempt_under("approve", Some(PREFIX)).await;
+    let (_, token) = f.token(Some(attempt)).await;
+    let reviewed = f.push_commit(&token, "reviewed.txt");
+    assert_eq!(f.open_pr(&token, "agent").await.status(), 201);
+    f.settle().await;
+    let moved = f.push_commit(&token, "moved.txt");
+    f.settle().await;
+    assert_eq!(f.pr(1).await.head_sha.as_deref(), Some(moved.as_str()));
+
+    let approve = |head: String| {
+        f.http
+            .post(format!(
+                "{}/api/v1/repos/alice/app/pulls/1/ci-approval",
+                f.base
+            ))
+            .bearer_auth(&f.alice)
+            .json(&serde_json::json!({ "head_sha": head }))
+            .send()
+    };
+    let stale = approve(reviewed).await.unwrap();
+    assert_eq!(stale.status(), 409, "{}", stale.text().await.unwrap());
+    assert_eq!(
+        f.pr(1).await.ci_approved_sha,
+        None,
+        "a head the person did not review was approved"
+    );
+    let current = approve(moved.clone()).await.unwrap();
+    assert_eq!(current.status(), 200, "{}", current.text().await.unwrap());
+    assert_eq!(
+        f.pr(1).await.ci_approved_sha.as_deref(),
+        Some(moved.as_str())
+    );
+    f.settle().await;
+}
