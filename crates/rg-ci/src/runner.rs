@@ -1866,6 +1866,7 @@ impl PipelineRunner {
             .await?
             .context("pipeline not found while preparing job environment")?;
         let agent_credentials = self.agent_run_credentials(&pipeline).await?;
+        let ci_credentials = rg_core::ci::receives_ci_secrets(&pipeline.trigger_type);
         let mut env = std::collections::BTreeMap::new();
         let mut secret_values = Vec::new();
         let mut ignored = std::collections::BTreeSet::new();
@@ -1880,7 +1881,7 @@ impl PipelineRunner {
                 }
             }
         }
-        if self.repo_id > 0 && rg_core::ci::receives_ci_secrets(&pipeline.trigger_type) {
+        if self.repo_id > 0 && ci_credentials {
             if let Some(encryption_key) = &self.encryption_key {
                 let key = rg_core::auth::encryption::derive_key(encryption_key);
                 // The repository-wide scope, plus this job's environment's
@@ -1939,13 +1940,15 @@ impl PipelineRunner {
             format!("{repository_owner}/{repository_name}"),
         );
         env.insert("CI_REPOSITORY_OWNER".into(), repository_owner);
-        if let Some(token) = ci_job_token {
+        // An agent run's job holds its attempt's token and no job token: one
+        // would speak for the pipeline's ref (`receives_ci_secrets`).
+        if let Some(token) = ci_job_token.filter(|_| ci_credentials) {
             secret_values.push(token.to_string());
             env.insert("CI_JOB_TOKEN".into(), token.to_string());
         }
         // Only a token that may be exchanged there is told where: a job whose
         // `permissions:` withheld `id-token: write` has nothing to ask it.
-        if let Some(url) = &self.oidc_token_url {
+        if let Some(url) = self.oidc_token_url.as_ref().filter(|_| ci_credentials) {
             if token_scopes
                 .split_whitespace()
                 .any(|scope| scope == rg_core::ci::ID_TOKEN_SCOPE)
@@ -3358,7 +3361,13 @@ mod tests {
 
         let read = || async {
             runner
-                .job_environment(None, None, None, None, DEFAULT_CI_TOKEN_SCOPES)
+                .job_environment(
+                    Some("minted-ci-job-token"),
+                    None,
+                    None,
+                    None,
+                    DEFAULT_CI_TOKEN_SCOPES,
+                )
                 .await
         };
         let (variables, masked, _, _) = read().await.unwrap();
@@ -3366,6 +3375,10 @@ mod tests {
             .iter()
             .any(|(name, value)| name == "REPO_KEY" && value == "repo-value"));
         assert!(masked.contains(&"repo-value".to_string()));
+        // Any other pipeline's job holds a job token and where to exchange it.
+        for name in ["CI_JOB_TOKEN", "CI_OIDC_TOKEN_URL"] {
+            assert!(variables.iter().any(|(key, _)| key == name), "{name}");
+        }
 
         // Turn the pipeline into an agent run's: a bot with a key, its run and
         // the attempt this pipeline carries.
@@ -3462,6 +3475,11 @@ mod tests {
             !masked.contains(&"repo-value".to_string()),
             "it read the secret to mask it"
         );
+        // Its attempt's token is its only credential: a job token would speak
+        // for the pipeline's ref (`rg_core::ci::receives_ci_secrets`).
+        for name in ["CI_JOB_TOKEN", "CI_OIDC_TOKEN_URL"] {
+            assert_eq!(env.get(name), None, "an agent run's job was handed {name}");
+        }
         assert_eq!(
             env.get("PLOMBIR_MODEL_KEY").map(String::as_str),
             Some("sk-model-0123456789")

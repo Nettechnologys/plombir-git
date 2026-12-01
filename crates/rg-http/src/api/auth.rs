@@ -768,6 +768,14 @@ pub(crate) async fn ci_job_binding(
         Ok(_) => return Err(AppError::unauthorized("CI token resource binding mismatch")),
         Err(error) => return Err(AppError::from(error)),
     };
+    // No runner hands an agent run's job a job token; one that names such a
+    // job anyway — minted before this rule, or by a runner that forgot it —
+    // speaks for nothing (`rg_core::ci::receives_ci_secrets`).
+    if !rg_core::ci::receives_ci_secrets(&pipeline.trigger_type) {
+        return Err(AppError::forbidden(
+            "an agent run's job holds no CI job token",
+        ));
+    }
     let job = match rg_db::ops::pipeline_ops::finalize_ci_job_token_job(&state.db, job.id).await {
         Ok(Some(job)) => job,
         Ok(None) => return Err(AppError::forbidden("CI job is no longer running")),

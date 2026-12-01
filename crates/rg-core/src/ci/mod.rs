@@ -190,12 +190,17 @@ pub const AGENT_RUN_EVENT: &str = rg_db::ops::pipeline_ops::AGENT_RUN_TRIGGER;
 pub use rg_process::{job_timed_out_message, JOB_TIMED_OUT_PREFIX};
 
 /// Whether a job of a pipeline created under `trigger_type` is handed the
-/// repository's CI secrets.
+/// repository's CI credentials: its CI secrets and a `CI_JOB_TOKEN`, with the
+/// `CI_OIDC_TOKEN_URL` that token is exchanged at for a workload identity.
 ///
 /// Every pipeline is, except an agent run's (ADR-0001 D5): it runs a command
 /// steered by text anybody may have written into an issue, so it gets its
-/// model key and its own token and nothing of the repository's. Both runners
-/// ask this before they read a secret, so neither can forget it alone.
+/// model key and its own token and nothing of the repository's. A job token
+/// would speak for the pipeline's ref — a workload identity for `main` that a
+/// cloud role trusts, or a read of the repository's packages — so it is
+/// withheld like a secret. Both runners ask this before they read a secret or
+/// mint a token, and the server asks it again before it honours one
+/// (`ci_job_binding`), so none of them can forget it alone.
 pub fn receives_ci_secrets(trigger_type: &str) -> bool {
     trigger_type != AGENT_RUN_EVENT
 }

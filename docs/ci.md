@@ -255,8 +255,10 @@ The runner supplies these on its own: `CI_PIPELINE_ID`, `CI_COMMIT_SHA`,
 `CI_EVENT`, `CI_REPOSITORY`, `CI_REPOSITORY_OWNER`,
 `CI_HEAD_REF` and `CI_BASE_REF` — the branch a pull request comes from and the
 one it targets, empty for every other event — and, where a job token is issued,
-`CI_JOB_TOKEN`. A run of an Actions workflow's `on: schedule` also gets
-`CI_EVENT_SCHEDULE`, the cron entry that fired.
+`CI_JOB_TOKEN`. An agent run's job is issued none (see
+[Agents](agents.md#what-the-agent-can-and-cannot-do)). A run of an Actions
+workflow's `on: schedule` also gets `CI_EVENT_SCHEDULE`, the cron entry that
+fired.
 
 ### `when`
 
@@ -396,7 +398,8 @@ deletion lists their names.
 
 ### OIDC tokens
 
-A job also receives `CI_OIDC_TOKEN_URL` beside `CI_JOB_TOKEN`.
+A job also receives `CI_OIDC_TOKEN_URL` beside `CI_JOB_TOKEN`; an agent run's
+job gets neither, and a job token that names one is refused.
 `GET <CI_OIDC_TOKEN_URL>?audience=<audience>` with
 `Authorization: Bearer $CI_JOB_TOKEN` answers a short-lived, Ed25519-signed JWT
 that a cloud provider's OIDC federation verifies against the instance's public

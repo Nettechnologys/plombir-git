@@ -4685,3 +4685,55 @@ async fn a_run_cancelled_during_its_hand_out_leaves_no_live_token() {
     );
     f.assert_token_dead(&raw).await;
 }
+
+/// An agent run's job holds its attempt's token and no CI job token: one would
+/// speak for the pipeline's ref, which a workload identity names to a cloud
+/// role. The polled job carries neither the token nor where to exchange it,
+/// and a job token minted for the job anyway is refused there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_runs_job_holds_no_ci_job_token_and_one_naming_it_is_refused() {
+    let f = fixture().await;
+    f.assign_in_core(f.alice_id).await;
+    let run = f.runs().await.remove(0);
+    let pipeline_id = f.attempts(run.id).await[0]
+        .pipeline_id
+        .expect("a queued attempt");
+    let (_, _, polled) = f.hand_out_to_a_runner(run.id).await;
+    let variables = polled["variables"].as_object().unwrap();
+    assert!(
+        variables.contains_key(rg_core::agent::job::TOKEN_VARIABLE),
+        "{variables:?}"
+    );
+    for name in ["CI_JOB_TOKEN", "CI_OIDC_TOKEN_URL"] {
+        assert!(
+            !variables.contains_key(name),
+            "an agent run's job was handed {name}"
+        );
+    }
+
+    let job_id = polled["job_id"].as_i64().unwrap();
+    let minted = rg_core::auth::ci_token::generate_ci_job_token_with_ttl(
+        f.repo_id,
+        pipeline_id,
+        job_id,
+        "repo:read packages:read id-token:write",
+        &f.state.jwt_secret,
+        600,
+    )
+    .unwrap();
+    let exchanged = f
+        .http
+        .get(format!(
+            "{}/api/v1/ci/oidc/token?audience=sts.example",
+            f.base
+        ))
+        .bearer_auth(&minted)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        exchanged.status(),
+        403,
+        "a job token for an agent run's job was exchanged for a workload identity"
+    );
+}

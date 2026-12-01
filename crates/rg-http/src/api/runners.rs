@@ -1191,31 +1191,37 @@ async fn add_server_variables(
         "CI_REPOSITORY_OWNER".into(),
         serde_json::json!(repository_owner),
     );
-    match rg_core::auth::ci_token::generate_ci_job_token_with_ttl(
-        pipeline.repo_id,
-        pipeline.id,
-        job.id,
-        token_scopes,
-        &state.jwt_secret,
-        rg_core::ci::ci_job_token_ttl_secs(timeout_secs),
-    ) {
-        Ok(token) => {
-            variables.insert("CI_JOB_TOKEN".into(), serde_json::json!(token));
-        }
-        Err(error) => {
-            tracing::error!(
-                job_id = job.id,
-                pipeline_id,
-                error = %format!("{error:#}"),
-                "failed to generate CI job token for external runner"
-            );
-            return Err(AppError::internal("failed to prepare job environment").into_response());
+    // An agent run's job holds its attempt's token and no job token: one
+    // would speak for the pipeline's ref (`receives_ci_secrets`).
+    let ci_credentials = rg_core::ci::receives_ci_secrets(&pipeline.trigger_type);
+    if ci_credentials {
+        match rg_core::auth::ci_token::generate_ci_job_token_with_ttl(
+            pipeline.repo_id,
+            pipeline.id,
+            job.id,
+            token_scopes,
+            &state.jwt_secret,
+            rg_core::ci::ci_job_token_ttl_secs(timeout_secs),
+        ) {
+            Ok(token) => {
+                variables.insert("CI_JOB_TOKEN".into(), serde_json::json!(token));
+            }
+            Err(error) => {
+                tracing::error!(
+                    job_id = job.id,
+                    pipeline_id,
+                    error = %format!("{error:#}"),
+                    "failed to generate CI job token for external runner"
+                );
+                return Err(AppError::internal("failed to prepare job environment").into_response());
+            }
         }
     }
     // Only a token that may be exchanged there is told where.
-    let may_exchange = token_scopes
-        .split_whitespace()
-        .any(|scope| scope == rg_core::ci::ID_TOKEN_SCOPE);
+    let may_exchange = ci_credentials
+        && token_scopes
+            .split_whitespace()
+            .any(|scope| scope == rg_core::ci::ID_TOKEN_SCOPE);
     if let Some(url) = state.external_url.as_deref().filter(|_| may_exchange) {
         variables.insert(
             "CI_OIDC_TOKEN_URL".into(),
