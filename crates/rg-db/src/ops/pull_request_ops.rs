@@ -155,8 +155,13 @@ pub async fn update_in_transaction(
 
 /// Switch auto-merge off for `pr_id` when it is on; `true` when this call did.
 ///
-/// Conditional on the flag, so two writers that both decide to disarm the same
-/// pull request record one `auto_merge_disabled` between them.
+/// "On" includes an attempt [`claim_auto_merge`] holds: the flag is down while
+/// it runs, but its authority stays on the row, and [`restore_auto_merge`]
+/// raises the flag again by exactly that authority when the attempt fails.
+/// Clearing the authority is what keeps a withdrawn consent withdrawn.
+///
+/// Conditional on that state, so two writers that both decide to disarm the
+/// same pull request record one `auto_merge_disabled` between them.
 pub async fn disarm_auto_merge(db: &DatabaseConnection, pr_id: i64) -> Result<bool> {
     let result = PrEntity::update_many()
         .col_expr(pull_request::Column::AutoMergeEnabled, Expr::value(false))
@@ -177,7 +182,11 @@ pub async fn disarm_auto_merge(db: &DatabaseConnection, pr_id: i64) -> Result<bo
             Expr::value(chrono::Utc::now()),
         )
         .filter(pull_request::Column::Id.eq(pr_id))
-        .filter(pull_request::Column::AutoMergeEnabled.eq(true))
+        .filter(
+            Condition::any()
+                .add(pull_request::Column::AutoMergeEnabled.eq(true))
+                .add(pull_request::Column::AutoMergeEnabledById.is_not_null()),
+        )
         .exec(db)
         .await
         .context("db: disarm auto-merge")?;
