@@ -24,9 +24,11 @@
 //! request it works on (`PLOMBIR_PR_NUMBER`, `PLOMBIR_PR_BRANCH`).
 
 use anyhow::{Context, Result};
-use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect,
+};
 
-use rg_db::entities::{agent_run, pipeline};
+use rg_db::entities::{agent_run, agent_run_attempt, pipeline};
 
 use super::profile::Preset;
 
@@ -282,7 +284,31 @@ async fn issue_number(db: &DatabaseConnection, run: &agent_run::Model) -> Result
 
 /// Store `token` in `db` — the hand-out's own transaction — replacing any
 /// earlier token of its attempt, and mark the run `running`.
+///
+/// Refused when the run or its attempt has ended by now. [`job_credentials`]
+/// checked that too, but outside this transaction: a run cancelled in between
+/// revoked its tokens before this one existed, and a token stored after that
+/// would outlive the run. The run's row is read under a lock — the row
+/// [`super::run::end_run_in`] writes before it revokes — so an end that comes
+/// later waits for this transaction and then revokes what it stored.
 pub async fn store_token_in(db: &impl ConnectionTrait, token: &PreparedToken) -> Result<()> {
+    let run = agent_run::Entity::find_by_id(token.run_id)
+        .lock_exclusive()
+        .one(db)
+        .await
+        .context("db: lock the agent run whose token is handed out")?;
+    let attempt = agent_run_attempt::Entity::find_by_id(token.attempt_id)
+        .one(db)
+        .await
+        .context("db: read the attempt whose token is handed out")?;
+    if !run.is_some_and(|run| run.active == Some(true))
+        || !attempt.is_some_and(|attempt| attempt.finished_at.is_none())
+    {
+        anyhow::bail!(
+            "agent run {} ended before its attempt's token was handed out",
+            token.run_id
+        );
+    }
     crate::auth::access_token::revoke_for_agent_run_attempt(db, token.attempt_id).await?;
     crate::auth::access_token::store_prepared(db, &token.raw, token.row.clone()).await?;
     agent_run::Entity::update_many()

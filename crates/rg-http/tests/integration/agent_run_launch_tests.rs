@@ -4644,3 +4644,44 @@ async fn the_attempt_token_expires_with_its_job_not_with_the_profile() {
         "the token outlives its 5-minute job: it expires at {expires}, past {ceiling}"
     );
 }
+
+/// A cancel that lands between the hand-out's read of the run and its write of
+/// the token: the run has revoked its tokens already, so the one written after
+/// it must not be written at all — it would outlive the run it was for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_cancelled_during_its_hand_out_leaves_no_live_token() {
+    let f = fixture().await;
+    f.assign_in_core(f.alice_id).await;
+    let run = f.runs().await.remove(0);
+    let attempt = f.attempts(run.id).await.remove(0);
+    let pipeline = f
+        .pipeline(attempt.pipeline_id.expect("a queued attempt"))
+        .await;
+    let credentials = rg_core::agent::job::job_credentials(
+        &f.db,
+        &f.state.encryption_key,
+        Some(&f.base),
+        &pipeline,
+    )
+    .await
+    .unwrap()
+    .expect("an agent run's pipeline")
+    .expect("handed out");
+    let raw = credentials
+        .variables
+        .iter()
+        .find(|(name, _)| name == rg_core::agent::job::TOKEN_VARIABLE)
+        .map(|(_, value)| value.clone())
+        .expect("the job is given its token");
+
+    let cancelled = f.cancel_through_route(&f.alice, run.id).await;
+    assert_eq!(cancelled.status(), 200);
+
+    assert!(
+        rg_core::agent::job::store_token(&f.db, &credentials.token)
+            .await
+            .is_err(),
+        "the hand-out stored a token for a run that has ended"
+    );
+    f.assert_token_dead(&raw).await;
+}
