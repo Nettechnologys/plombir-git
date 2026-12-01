@@ -2538,7 +2538,7 @@ async fn load_receive_pack_context(
     // No SSH credential carries a token's narrowing, hence `false` and no
     // write scope.
     let policy = rg_core::branch_protection::push_rules::load_receive_pack_policy(
-        db, repo.id, actor_id, false, None,
+        db, repo.id, actor_id, false, None, None,
     )
     .await
     .map_err(GitServiceError::ServerUnavailable)?;

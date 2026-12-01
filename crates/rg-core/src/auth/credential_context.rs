@@ -124,14 +124,17 @@ pub async fn refuse_protected_write(
 }
 
 /// Refuse a write of `refname` in `repo_id` when the current credential is
-/// confined to some refs and this is not one of them.
+/// confined to some refs and this is not one of them — or, for an agent run's
+/// token, when it is the head of an open pull request that is not the run's
+/// own ([`crate::branch_protection::push_rules::refs_held_from_agent_run`]).
 ///
 /// Asked where the server moves a ref on the caller's behalf: every ref change
 /// of [`crate::repo::refs`] (branch and tag creation and deletion) and every
 /// server-side commit ([`crate::branch_protection::server_side::
 /// ServerSideCommitPolicy::load`]). A push meets the same rule inside
 /// receive-pack. The refusal is a typed `Forbidden` (403), journalled as
-/// `agent.scope_denied` with the reason `write_ref_prefix`.
+/// `agent.scope_denied` with the reason `write_ref_prefix` or
+/// `pull_request_head`.
 pub async fn refuse_ref_outside_write_scope(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -145,7 +148,31 @@ pub async fn refuse_ref_outside_write_scope(
         return Ok(());
     };
     if rg_git::protocol::receive_pack::ref_write_admitted(scope, refname, deletes) {
-        return Ok(());
+        let Some(attempt_id) = context.agent_run_attempt_id else {
+            return Ok(());
+        };
+        let held = crate::branch_protection::push_rules::refs_held_from_agent_run(
+            db, repo_id, scope, attempt_id,
+        )
+        .await?;
+        if !held.iter().any(|held| held == refname) {
+            return Ok(());
+        }
+        record_write_scope_denial(
+            db,
+            &context,
+            repo_id,
+            serde_json::json!({
+                "reason": "pull_request_head",
+                "ref": refname,
+                "deletes": deletes,
+                "write_ref_prefix": scope,
+            }),
+        )
+        .await;
+        return Err(crate::error::forbidden(
+            crate::branch_protection::push_rules::held_head_refusal(refname),
+        ));
     }
     record_write_scope_denial(
         db,

@@ -3383,6 +3383,7 @@
       "access": "RepoWrite",
       "handler": "api::repo_content::delete_branch",
       "testedIn": [
+        "rust",
         "web",
         "smoke"
       ],
@@ -8079,6 +8080,7 @@
               "handler": "api::repo_content::delete_branch",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "smoke"
               ]

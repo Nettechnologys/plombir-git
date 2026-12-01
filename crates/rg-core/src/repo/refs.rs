@@ -107,6 +107,7 @@ pub async fn change_ref(
         actor_id,
         token_kept_off_protected,
         None,
+        None,
     )
     .await
     .context("load push policy")?;

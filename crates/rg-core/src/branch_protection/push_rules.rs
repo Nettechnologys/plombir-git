@@ -15,8 +15,10 @@
 //! other people hold, so a new rule reaches HTTP and SSH in the same change.
 
 use anyhow::{Context, Result};
-use rg_db::ops::{protected_branch_ops, protected_tag_ops};
-use rg_git::protocol::receive_pack::{validate_tag_protection_pattern, PushPolicy, RefUpdate};
+use rg_db::ops::{agent_run_ops, protected_branch_ops, protected_tag_ops, pull_request_ops};
+use rg_git::protocol::receive_pack::{
+    ref_write_admitted, validate_tag_protection_pattern, PushPolicy, RefUpdate,
+};
 use rg_git::signatures::{RegisteredSigningKey, SigningKeyKind};
 use sea_orm::DatabaseConnection;
 
@@ -46,6 +48,75 @@ pub fn token_narrowing_refusal(update: &RefUpdate) -> Option<&str> {
         .strip_suffix('\'')
 }
 
+const HELD_HEAD_REFUSAL: &str =
+    "this agent run may not move the head of another open pull request: '";
+
+/// The refusal an agent run's token reads for `refname`, the head of an open
+/// pull request that is not its run's own — in a push's `ng` line and in a
+/// server-side write's 403 alike.
+pub fn held_head_refusal(refname: &str) -> String {
+    format!("{HELD_HEAD_REFUSAL}{refname}'")
+}
+
+/// The ref [`held_head_refusal`] refused `update` for, when that is why it was
+/// refused — for the transport that journals it, as
+/// [`token_narrowing_refusal`] is.
+pub fn held_head_refused(update: &RefUpdate) -> Option<&str> {
+    if update.status != "error" {
+        return None;
+    }
+    update
+        .message
+        .strip_prefix(HELD_HEAD_REFUSAL)?
+        .strip_suffix('\'')
+}
+
+/// The refs `write_ref_prefix` admits that a token of agent-run attempt
+/// `attempt_id` still may not move or delete: the head branch of every open
+/// pull request of `repo_id` under it, unless a pull request on that branch is
+/// the run's own — the one it opened or the one it iterates on.
+///
+/// All first runs of a bot share one prefix (`refs/heads/agent/<bot>/`), so
+/// without this a later run — or an instruction in its issue — could rewrite
+/// or delete the branch of a pull request an earlier run opened and a person
+/// has reviewed. A branch no open pull request takes stays the run's to write.
+pub async fn refs_held_from_agent_run(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    write_ref_prefix: &str,
+    attempt_id: i64,
+) -> Result<Vec<String>> {
+    let Some(branches) = write_ref_prefix.strip_prefix("refs/heads/") else {
+        return Ok(Vec::new());
+    };
+    let open = if write_ref_prefix.ends_with('/') {
+        pull_request_ops::list_open_with_head_under(db, repo_id, branches).await?
+    } else {
+        pull_request_ops::list_open_with_head(db, repo_id, branches).await?
+    };
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    let own = agent_run_ops::run_of_attempt(db, attempt_id)
+        .await?
+        .map(|run| [run.pull_request_id, run.result_pull_request_id])
+        .unwrap_or_default();
+    let owned: std::collections::BTreeSet<&str> = open
+        .iter()
+        .filter(|pr| own.contains(&Some(pr.id)))
+        .map(|pr| pr.head_branch.as_str())
+        .collect();
+    let mut held: Vec<String> = open
+        .iter()
+        .filter(|pr| !owned.contains(pr.head_branch.as_str()))
+        .map(|pr| format!("refs/heads/{}", pr.head_branch))
+        .filter(|refname| ref_write_admitted(write_ref_prefix, refname, false))
+        .collect();
+    held.sort();
+    held.dedup();
+    Ok(held)
+}
+
 /// Everything `receive-pack` must hold one push to in `repo_id`, for the
 /// account `actor_id` (`None` for a deploy key).
 ///
@@ -54,10 +125,13 @@ pub fn token_narrowing_refusal(update: &RefUpdate) -> Option<&str> {
 /// first, whatever the rules would let its account do (card_60a80311d512).
 /// `write_ref_prefix` is the other one a token can carry: the refs it may
 /// write at all (ADR-0001 D3), enforced by receive-pack over the whole push.
+/// A token of agent-run attempt `agent_run_attempt_id` is also held from the
+/// heads of open pull requests under that prefix that are not its run's
+/// ([`refs_held_from_agent_run`]).
 ///
 /// In order, first match wins:
 /// 1. an enabled pull mirror refuses every ref (card_97a2c0209056);
-/// 2. the token narrowing;
+/// 2. the token narrowing, then the heads held from an agent run;
 /// 3. branch protection, then tag protection.
 ///
 /// A rule whose stored allow-list does not decode fails the whole load — the
@@ -69,6 +143,7 @@ pub async fn load_receive_pack_policy(
     actor_id: Option<i64>,
     token_kept_off_protected: bool,
     write_ref_prefix: Option<&str>,
+    agent_run_attempt_id: Option<i64>,
 ) -> Result<PushPolicy> {
     let mut rejected_refs = Vec::new();
     if let Some(reason) = crate::mirror::write_guard::read_only_reason(db, repo_id).await? {
@@ -85,6 +160,18 @@ pub async fn load_receive_pack_policy(
                 token_protected_refusal(&rule.protection.branch_name),
             )
         }));
+    }
+    if let (Some(scope), Some(attempt_id)) = (write_ref_prefix, agent_run_attempt_id) {
+        rejected_refs.extend(
+            refs_held_from_agent_run(db, repo_id, scope, attempt_id)
+                .await
+                .context("load the pull request heads held from an agent run")?
+                .into_iter()
+                .map(|refname| {
+                    let refusal = held_head_refusal(&refname);
+                    (refname, refusal)
+                }),
+        );
     }
     let require_signed_refs = signed_commit_required_refs(&protection_rules);
     let signing_keys = if require_signed_refs.is_empty() {

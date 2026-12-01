@@ -323,20 +323,22 @@ silence.
 ### What the agent can and cannot do
 
 The run's token belongs to the bot, works only through MCP and git, is limited
-to this one repository and to the branch the run may write, and is deleted
-when the run ends. It cannot merge, approve, edit or label issues, retry or
-cancel pipelines, or push anywhere but its own branch, so an instruction hidden
-in an issue cannot merge into `main` or rewrite a workflow to reach the
-repository's secrets: the run gets none of them, no `CI_JOB_TOKEN` and no
-`CI_OIDC_TOKEN_URL`, and CI on what it pushed waits for a person. The task holds only the issue and text by people with write
-access, with invisible characters and HTML comments taken out; the issue page
-warns you when the issue's author cannot write. The MCP tools hold the agent to
-the same rule: it reads the title and body of its own issue and pull request,
-and of issues and pull requests written by people with write access; anybody
-else's — a reader's, a fork author's, an imported one — comes back as a note
-that it is hidden. The comments, reviews and line comments it lists are only
-those of people with write access. Global search is not among its tools; it
-searches this repository's code instead.
+to this one repository and to the branch the run may write, and is deleted when
+the run ends. It cannot merge, approve, edit or label issues, retry or cancel
+pipelines, or push anywhere but its own branch, so an instruction hidden in an
+issue cannot merge into `main` or rewrite a workflow to reach the repository's
+secrets: the run gets none of them, no `CI_JOB_TOKEN` and no
+`CI_OIDC_TOKEN_URL`, and CI on what it pushed waits for a person. Nor can it
+move or delete the branch of an open pull request that is not its run's own, so
+a later run cannot rewrite one an earlier run opened. The task holds only the
+issue and text by people with write access, with invisible characters and HTML
+comments taken out; the issue page warns you when the issue's author cannot
+write. The MCP tools hold the agent to the same rule: it reads the title and
+body of its own issue and pull request, and of issues and pull requests written
+by people with write access; anybody else's — a reader's, a fork author's, an
+imported one — comes back as a note that it is hidden. The comments, reviews
+and line comments it lists are only those of people with write access. Global
+search is not among its tools; it searches this repository's code instead.
 
 CI is read by the same rule. A pull request's pipeline runs the workflow files
 at its head, so the agent reads the run name, the stages, jobs, scripts and

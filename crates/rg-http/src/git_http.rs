@@ -521,6 +521,7 @@ async fn current_git_push_policy(
         actor_id,
         token_kept_off_protected,
         grant.and_then(|grant| grant.write_ref_prefix()),
+        grant.and_then(|grant| grant.agent_run_attempt_id()),
     )
     .await
     .map_err(|error| {
@@ -1907,6 +1908,23 @@ async fn record_token_push_denials(
                     headers,
                     serde_json::json!({
                         "reason": "write_ref_prefix",
+                        "transport": "git",
+                        "repository": format!("{owner}/{repo}"),
+                        "repo_id": repo_id,
+                        "ref": refname,
+                        "deletes": update.new_sha.bytes().all(|byte| byte == b'0'),
+                        "write_ref_prefix": grant.write_ref_prefix(),
+                    }),
+                )
+                .await;
+            continue;
+        }
+        if let Some(refname) = rg_core::branch_protection::push_rules::held_head_refused(update) {
+            grant
+                .record_denial(
+                    headers,
+                    serde_json::json!({
+                        "reason": "pull_request_head",
                         "transport": "git",
                         "repository": format!("{owner}/{repo}"),
                         "repo_id": repo_id,

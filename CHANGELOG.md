@@ -126,6 +126,12 @@ This project records user-facing changes here. The format follows
   and a job token that names such a job is refused: it would speak for the
   pipeline's ref, a workload identity for `main` among it. The run's own
   token is its only credential.
+- An agent run's token cannot move or delete the branch of an open pull
+  request that is not its run's own, by `git push` or through the API: every
+  first run of a bot writes under the same `agent/<bot>/` prefix, and a later
+  run could rewrite or delete the branch of a pull request an earlier one
+  opened. The refusal is journalled as `agent.scope_denied` with the reason
+  `pull_request_head`.
 - A person's push onto a branch under an agent run's write prefix starts no
   `push` pipeline: the branch carries the agent's workflow files, and its CI
   runs through the pull request and a person's approval of the head.

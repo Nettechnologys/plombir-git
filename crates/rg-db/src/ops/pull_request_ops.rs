@@ -259,6 +259,28 @@ pub async fn list_open_with_head(
         .context("db: find PRs for source branch")
 }
 
+/// Open PRs whose head is a branch of this source repository whose name starts
+/// with `branch_prefix`.
+pub async fn list_open_with_head_under(
+    db: &DatabaseConnection,
+    source_repo_id: i64,
+    branch_prefix: &str,
+) -> Result<Vec<PullRequest>> {
+    let open = PrEntity::find()
+        .filter(head_repository_condition(source_repo_id))
+        .filter(pull_request::Column::HeadBranch.starts_with(branch_prefix))
+        .filter(pull_request::Column::State.eq("open"))
+        .all(db)
+        .await
+        .context("db: find PRs for source branches under a prefix")?;
+    // `LIKE` reads a `_` or `%` of the prefix as a wildcard; the rows it
+    // matched that way are not under the prefix.
+    Ok(open
+        .into_iter()
+        .filter(|pr| pr.head_branch.starts_with(branch_prefix))
+        .collect())
+}
+
 /// Result of reconciling the open PRs for one source branch.
 #[derive(Debug)]
 pub struct OpenHeadShaRefresh {

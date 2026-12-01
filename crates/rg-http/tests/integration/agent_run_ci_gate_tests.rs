@@ -915,3 +915,115 @@ async fn a_persons_push_onto_an_agents_branch_starts_no_push_pipeline() {
         "the person's push did not land"
     );
 }
+
+/// All first runs of a bot write under one prefix, so a later run's token
+/// reached the branch of a pull request an earlier run opened. The head of an
+/// open pull request that is not the run's own is held from it — by `git push`
+/// and by the server's own doors alike — while the run that opened it keeps
+/// pushing to it, and the later run keeps every other branch under the prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_run_may_not_move_the_branch_of_an_earlier_runs_pull_request() {
+    let f = fixture().await;
+    let (first_run, first) = f.run_attempt_under("first", Some(PREFIX)).await;
+    let (_, first_token) = f.token(Some(first)).await;
+    f.push_commit(&first_token, "first.txt");
+    assert_eq!(f.open_pr(&first_token, "first run").await.status(), 201);
+    f.push_commit(&first_token, "again.txt");
+    f.settle().await;
+    assert!(rg_db::ops::agent_run_ops::finish_run(
+        &f.db,
+        first_run,
+        "succeeded",
+        None,
+        chrono::Utc::now()
+    )
+    .await
+    .unwrap());
+    let head = format!("refs/heads/{BRANCH}");
+    let reviewed = f.head(&head);
+
+    let (_, second) = f.run_attempt_under("second", Some(PREFIX)).await;
+    let (_, second_token) = f.token(Some(second)).await;
+    let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+    let host = f.base.trim_start_matches("http://");
+    let remote = format!("http://{BOT}:{second_token}@{host}/alice/app.git");
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path().join("app");
+    git(
+        &[
+            "clone",
+            "--branch",
+            "main",
+            &remote,
+            checkout.to_str().unwrap(),
+        ],
+        None,
+    );
+    git(&["config", "user.name", "Second"], Some(&checkout));
+    git(
+        &["config", "user.email", "second@example.test"],
+        Some(&checkout),
+    );
+    std::fs::write(checkout.join("replaced.txt"), "replaced\n").unwrap();
+    git(&["add", "."], Some(&checkout));
+    git(&["commit", "-m", "replace"], Some(&checkout));
+    let forced = gateway
+        .run(
+            &["push", "--force", &remote, &format!("HEAD:{head}")],
+            Some(&checkout),
+        )
+        .unwrap();
+    assert!(
+        !forced.success(),
+        "a later run force-pushed an earlier run's pull request branch"
+    );
+    let deleted = gateway
+        .run(&["push", &remote, &format!(":{head}")], Some(&checkout))
+        .unwrap();
+    assert!(
+        !deleted.success(),
+        "a later run deleted an earlier run's pull request branch"
+    );
+    let encoded = BRANCH.replace('/', "%2F");
+    let removed = f
+        .http
+        .delete(format!(
+            "{}/api/v1/repos/alice/app/branches/{encoded}",
+            f.base
+        ))
+        .bearer_auth(&second_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 403, "{}", removed.text().await.unwrap());
+    let committed = f
+        .http
+        .post(format!(
+            "{}/api/v1/repos/alice/app/contents/injected.txt",
+            f.base
+        ))
+        .bearer_auth(&second_token)
+        .json(&serde_json::json!({
+            "branch": BRANCH, "content": "injected\n", "message": "injected",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        committed.status(),
+        403,
+        "{}",
+        committed.text().await.unwrap()
+    );
+    f.settle().await;
+    assert_eq!(f.head(&head), reviewed, "the reviewed head moved");
+
+    let own_branch = gateway
+        .run(
+            &["push", &remote, "HEAD:refs/heads/agent/alice-agent/2-fix"],
+            Some(&checkout),
+        )
+        .unwrap();
+    assert!(own_branch.success(), "{}", own_branch.stderr_str());
+    f.settle().await;
+}
