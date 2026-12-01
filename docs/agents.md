@@ -367,7 +367,12 @@ in a sidecar container, which connects only to:
 
 The proxy resolves names itself and refuses an address unless that address is
 itself on the list, so an entry in the container's `/etc/hosts`, a direct
-connection without the proxy variables, or an IPv6 address gets nowhere. The
+connection without the proxy variables, or an IPv6 address gets nowhere. A
+request also carries the name it was let through for, since one address of a
+CDN serves many sites: the proxy sets the `Host` of a plain `http://` request,
+and a tunnel's TLS handshake must ask for that name in the clear (SNI, without
+Encrypted Client Hello). A tunnel to port 443 or 80 carries TLS only; an entry
+that names its own port, `host:port`, also carries other protocols. The
 isolation holds for everything in the container — the agent, its MCP client,
 git, a hook. If the proxy cannot start, the run fails before the agent starts;
 if it stops mid-run, the run fails and says so. It never runs on an open

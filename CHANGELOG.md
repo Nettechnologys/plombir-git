@@ -14,13 +14,14 @@ This project records user-facing changes here. The format follows
   way out is an egress proxy beside it that connects to the instance, the
   model API of the preset, the package registries (npm, PyPI, crates.io, the
   Go proxy) and the hosts the profile adds (`egress_allow`, *Network* on the
-  profile). The proxy resolves names itself and refuses unlisted addresses; a
-  proxy that does not start fails the run before the agent starts, one that
-  stops fails it with the reason. Both runners do this; the proxy runs from
-  the instance's own image at the server's version (`[agents]
-  egress_proxy_image` names a mirror, `plombir-git-runner egress-proxy` is the
-  program). Runner protocol 7: an older external runner is not handed agent
-  runs.
+  profile). The proxy resolves names itself, refuses unlisted addresses and
+  holds a request to the name it was admitted for (the `Host` it forwards, the
+  SNI of a tunnel's TLS handshake, which may not be encrypted); a proxy that
+  does not start fails the run before the agent starts, one that stops fails
+  it with the reason. Both runners do this; the proxy runs from the instance's
+  own image at the server's version (`[agents] egress_proxy_image` names a
+  mirror, `plombir-git-runner egress-proxy` is the program). Runner protocol
+  7: an older external runner is not handed agent runs.
 - MCP tool `list_issue_comments` pages an issue's comments, oldest first;
   `GET …/issues/{number}/comments` takes an optional `page` / `per_page`. An
   agent run's token sees only the comments of people with write access, and a

@@ -20,6 +20,12 @@
 //! that bypasses it — no proxy variables, a raw socket to an address — has no
 //! route to take.
 //!
+//! An address is not a site, though: a CDN serves every name it hosts from the
+//! same addresses and picks one by the name the request carries. So the name a
+//! request was admitted for is also the one it carries — a forwarded request's
+//! `Host` is set here, and a tunnel's TLS handshake has to ask for that name
+//! (its SNI) in the clear ([`read_tunnel_opening`]).
+//!
 //! > Honestly: the allowed hosts stay channels. A model API takes whatever the
 //! > agent sends it, and a registry takes a package. The allowlist takes away
 //! > every *other* address.
@@ -62,6 +68,10 @@ pub const IMAGE_REPOSITORY: &str = "ghcr.io/nettechnologys/plombir-git";
 
 /// The longest request head the proxy reads before it decides.
 const MAX_HEAD: usize = 16 * 1024;
+/// The longest TLS ClientHello a tunnel may open with.
+const MAX_CLIENT_HELLO: usize = 64 * 1024;
+/// The TLS record type a handshake travels in.
+const TLS_HANDSHAKE: u8 = 0x16;
 /// How long a client has to send its request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long connecting to an allowed host may take.
@@ -121,15 +131,30 @@ impl AllowList {
                 Some(allowed) => allowed == port,
                 None => port == 443 || port == 80,
             };
-            let host_ok = if rule.subdomains {
-                host.len() > rule.host.len() + 1
-                    && host.ends_with(&rule.host)
-                    && host.as_bytes()[host.len() - rule.host.len() - 1] == b'.'
-            } else {
-                host == rule.host
-            };
-            port_ok && host_ok
+            port_ok && rule.admits_host(&host)
         })
+    }
+
+    /// Whether an entry that admits `host` names `port` itself (`host:port`),
+    /// rather than letting it in as one of the web ports.
+    fn names_port(&self, host: &str, port: u16) -> bool {
+        let host = normalize_host(host);
+        self.rules
+            .iter()
+            .any(|rule| rule.port == Some(port) && rule.admits_host(&host))
+    }
+}
+
+impl Rule {
+    /// Whether this entry admits `host`, already [`normalize_host`]d.
+    fn admits_host(&self, host: &str) -> bool {
+        if self.subdomains {
+            host.len() > self.host.len() + 1
+                && host.ends_with(&self.host)
+                && host.as_bytes()[host.len() - self.host.len() - 1] == b'.'
+        } else {
+            host == self.host
+        }
     }
 }
 
@@ -289,12 +314,257 @@ async fn handle(mut client: TcpStream, allow: &AllowList) -> std::io::Result<()>
             client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;
+            tunnel(client, upstream, rest, &host, allow.names_port(&host, port)).await
         }
-        Request::Forward { head, .. } => upstream.write_all(&head).await?,
+        Request::Forward { head, .. } => {
+            upstream.write_all(&head).await?;
+            upstream.write_all(&rest).await?;
+            tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+            Ok(())
+        }
     }
-    upstream.write_all(&rest).await?;
-    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
-    Ok(())
+}
+
+/// Carry an admitted tunnel to `host`: what the upstream says goes to the
+/// client at once, and what the client says goes upstream once its opening
+/// has passed [`read_tunnel_opening`]. A refused opening closes both sides
+/// without a byte of it sent on.
+async fn tunnel(
+    client: TcpStream,
+    upstream: TcpStream,
+    opening: Vec<u8>,
+    host: &str,
+    port_named: bool,
+) -> std::io::Result<()> {
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut upstream_read, mut upstream_write) = upstream.into_split();
+    let down = async {
+        tokio::io::copy(&mut upstream_read, &mut client_write).await?;
+        client_write.shutdown().await
+    };
+    let up = async {
+        let opening = read_tunnel_opening(&mut client_read, opening, host, port_named)
+            .await?
+            .map_err(|why| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refused a tunnel to {host}: {why}"),
+                )
+            })?;
+        upstream_write.write_all(&opening).await?;
+        tokio::io::copy(&mut client_read, &mut upstream_write).await?;
+        upstream_write.shutdown().await
+    };
+    tokio::try_join!(down, up).map(|_| ())
+}
+
+/// The first bytes of a tunnel to `host`, read before any of them goes
+/// upstream, starting from `opening` (what came after the `CONNECT` head), or
+/// why the tunnel is closed instead.
+///
+/// - A tunnel that opens with TLS must ask for `host` by name (SNI), in the
+///   clear: a handshake for another name would reach another site on the same
+///   addresses, and one that encrypts the name (ECH, or the older ESNI) does
+///   not say which. A `host` that is an IP literal is on the list as that
+///   address, whatever name the handshake asks it for.
+/// - On a web port, admitted by an entry without a port, a tunnel carries TLS
+///   only: plain HTTP picks its site by a `Host` header this proxy does not
+///   read inside a tunnel. Plain HTTP goes as a forwarded request, whose
+///   `Host` the proxy sets ([`parse_request`]).
+/// - On a port its entry names (`host:port`), another protocol passes as it
+///   is, and the client may wait for the server to speak first.
+async fn read_tunnel_opening<R: tokio::io::AsyncRead + Unpin>(
+    client: &mut R,
+    mut opening: Vec<u8>,
+    host: &str,
+    port_named: bool,
+) -> std::io::Result<Result<Vec<u8>, String>> {
+    let mut chunk = [0u8; 4096];
+    if opening.is_empty() && port_named {
+        let n = client.read(&mut chunk).await?;
+        opening.extend_from_slice(&chunk[..n]);
+        if n == 0 {
+            return Ok(Ok(opening));
+        }
+    }
+    let read = async {
+        loop {
+            if let Some(&first) = opening.first() {
+                if first != TLS_HANDSHAKE {
+                    return Ok(if port_named {
+                        Ok(opening)
+                    } else {
+                        Err("a tunnel to a web port carries TLS only; \
+                             send plain HTTP as a proxied http:// request"
+                            .to_string())
+                    });
+                }
+                match client_hello(&opening) {
+                    Ok(Some(hello)) => return Ok(hello.asks_for(host).map(|()| opening)),
+                    Ok(None) => {}
+                    Err(why) => return Ok(Err(why)),
+                }
+            }
+            if opening.len() > MAX_CLIENT_HELLO {
+                return Ok(Err("the TLS ClientHello is too long".to_string()));
+            }
+            let n = client.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(Err(
+                    "the client closed the tunnel before its TLS handshake".to_string()
+                ));
+            }
+            opening.extend_from_slice(&chunk[..n]);
+        }
+    };
+    match tokio::time::timeout(HEAD_TIMEOUT, read).await {
+        Ok(result) => result,
+        Err(_) => Ok(Err("no TLS handshake in time".to_string())),
+    }
+}
+
+/// What the proxy reads off a TLS ClientHello.
+#[derive(Debug, PartialEq, Eq)]
+struct ClientHello {
+    /// The `host_name` of its `server_name` extension (SNI).
+    server_name: Option<String>,
+    /// It carries `encrypted_client_hello` or the older `encrypted_server_name`.
+    hides_name: bool,
+}
+
+impl ClientHello {
+    fn asks_for(&self, host: &str) -> Result<(), String> {
+        if self.hides_name {
+            return Err(
+                "a TLS handshake that encrypts the name it asks for is refused".to_string(),
+            );
+        }
+        let host = normalize_host(host);
+        if host.parse::<IpAddr>().is_ok() {
+            return Ok(());
+        }
+        match &self.server_name {
+            Some(name) if normalize_host(name) == host => Ok(()),
+            Some(name) => Err(format!(
+                "the TLS handshake asks for '{}', not {host}",
+                name.escape_debug()
+            )),
+            None => Err(format!(
+                "the TLS handshake names no host; it must ask for {host}"
+            )),
+        }
+    }
+}
+
+/// The ClientHello a tunnel's first bytes carry, reassembled from as many TLS
+/// records as it spans; `Ok(None)` while more bytes are needed.
+fn client_hello(bytes: &[u8]) -> Result<Option<ClientHello>, String> {
+    let mut handshake = Vec::new();
+    let mut at = 0;
+    loop {
+        if let Some(header) = handshake.get(..4) {
+            if header[0] != 1 {
+                return Err("the tunnel's TLS handshake does not open with a ClientHello".into());
+            }
+            let length =
+                usize::from(header[1]) << 16 | usize::from(header[2]) << 8 | usize::from(header[3]);
+            if length > MAX_CLIENT_HELLO {
+                return Err("the TLS ClientHello is too long".into());
+            }
+            if let Some(body) = handshake.get(4..4 + length) {
+                return parse_client_hello(body).map(Some);
+            }
+        }
+        let Some(header) = bytes.get(at..at + 5) else {
+            return Ok(None);
+        };
+        if header[0] != TLS_HANDSHAKE || header[1] != 3 {
+            return Err("the tunnel does not open with a TLS handshake".into());
+        }
+        let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        if length == 0 || length > 16 * 1024 {
+            return Err("a malformed TLS record".into());
+        }
+        let Some(fragment) = bytes.get(at + 5..at + 5 + length) else {
+            return Ok(None);
+        };
+        handshake.extend_from_slice(fragment);
+        at += 5 + length;
+    }
+}
+
+fn parse_client_hello(body: &[u8]) -> Result<ClientHello, String> {
+    let malformed = || "a malformed TLS ClientHello".to_string();
+    let mut hello = Cursor(body);
+    hello.take(2 + 32).ok_or_else(malformed)?; // legacy_version, random
+    hello.vector8().ok_or_else(malformed)?; // legacy_session_id
+    hello.vector16().ok_or_else(malformed)?; // cipher_suites
+    hello.vector8().ok_or_else(malformed)?; // legacy_compression_methods
+    let mut found = ClientHello {
+        server_name: None,
+        hides_name: false,
+    };
+    if hello.0.is_empty() {
+        return Ok(found);
+    }
+    let mut extensions = Cursor(hello.vector16().ok_or_else(malformed)?);
+    let mut named = false;
+    while !extensions.0.is_empty() {
+        let kind = extensions.u16().ok_or_else(malformed)?;
+        let data = extensions.vector16().ok_or_else(malformed)?;
+        match kind {
+            // server_name: one list, of one host_name. A second extension or
+            // a second name is what a server reads differently from this.
+            0x0000 => {
+                if named {
+                    return Err("a TLS ClientHello with two server_name extensions".into());
+                }
+                named = true;
+                let mut list = Cursor(Cursor(data).vector16().ok_or_else(malformed)?);
+                while !list.0.is_empty() {
+                    let name_type = list.take(1).ok_or_else(malformed)?[0];
+                    let name = list.vector16().ok_or_else(malformed)?;
+                    if name_type != 0 || found.server_name.is_some() {
+                        return Err("a TLS ClientHello asking for more than one name".into());
+                    }
+                    let name = std::str::from_utf8(name).map_err(|_| malformed())?;
+                    found.server_name = Some(name.to_string());
+                }
+            }
+            0xfe0d | 0xffce => found.hides_name = true,
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+/// A reader over the length-prefixed fields of a TLS message.
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Some(head)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        self.take(2)
+            .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn vector8(&mut self) -> Option<&'a [u8]> {
+        let n = usize::from(self.take(1)?[0]);
+        self.take(n)
+    }
+
+    fn vector16(&mut self) -> Option<&'a [u8]> {
+        let n = usize::from(self.u16()?);
+        self.take(n)
+    }
 }
 
 /// Connect to `host:port`, resolving the name here, never trusting what the
@@ -386,6 +656,13 @@ fn parse_request(head: &[u8]) -> Result<Request, String> {
     }
     let (host, port) = split_authority(authority, Some(80))?;
     let mut upstream = format!("{method} {path} {version}\r\n");
+    // The site an address serves is the one `Host` names: the one this request
+    // was admitted for, not whatever the client wrote there.
+    if port == 80 {
+        upstream.push_str(&format!("Host: {host}\r\n"));
+    } else {
+        upstream.push_str(&format!("Host: {host}:{port}\r\n"));
+    }
     for line in lines {
         if line.is_empty() {
             break;
@@ -394,7 +671,8 @@ fn parse_request(head: &[u8]) -> Result<Request, String> {
         // Hop-by-hop headers meant for this proxy stay here; the connection
         // closes after one request, so a second one cannot reach another
         // host through a tunnel this check never saw.
-        if name.eq_ignore_ascii_case("proxy-connection")
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("proxy-connection")
             || name.eq_ignore_ascii_case("proxy-authorization")
             || name.eq_ignore_ascii_case("connection")
             || name.eq_ignore_ascii_case("keep-alive")
@@ -1039,6 +1317,206 @@ mod tests {
                 "{refused:?} was not refused: {answer}"
             );
             assert!(answer.contains("allowlist"), "{answer}");
+        }
+    }
+
+    /// A TLS ClientHello asking for `server_name`, with `extra` extensions,
+    /// in one record — or in two when `split`, the handshake cut between them.
+    fn client_hello_record(
+        server_name: Option<&str>,
+        extra: &[(u16, &[u8])],
+        split: bool,
+    ) -> Vec<u8> {
+        let u16_of = |n: usize| u16::try_from(n).unwrap().to_be_bytes();
+        let mut extensions = Vec::new();
+        if let Some(name) = server_name {
+            let mut list = vec![0u8];
+            list.extend(u16_of(name.len()));
+            list.extend(name.as_bytes());
+            let mut data = u16_of(list.len()).to_vec();
+            data.extend(list);
+            extensions.extend(0u16.to_be_bytes());
+            extensions.extend(u16_of(data.len()));
+            extensions.extend(data);
+        }
+        for (kind, data) in extra {
+            extensions.extend(kind.to_be_bytes());
+            extensions.extend(u16_of(data.len()));
+            extensions.extend(*data);
+        }
+        let mut body = vec![3, 3];
+        body.extend([7u8; 32]);
+        body.push(0);
+        body.extend(u16_of(2));
+        body.extend([0x13, 0x01]);
+        body.extend([1, 0]);
+        body.extend(u16_of(extensions.len()));
+        body.extend(extensions);
+        let mut handshake = vec![1];
+        handshake.extend(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
+        handshake.extend(body);
+        let cut = if split {
+            handshake.len() / 2
+        } else {
+            handshake.len()
+        };
+        let mut records = Vec::new();
+        for fragment in [&handshake[..cut], &handshake[cut..]] {
+            if fragment.is_empty() {
+                continue;
+            }
+            records.extend([TLS_HANDSHAKE, 3, 1]);
+            records.extend(u16_of(fragment.len()));
+            records.extend(fragment);
+        }
+        records
+    }
+
+    #[test]
+    fn a_forwarded_request_carries_the_host_it_was_admitted_for() {
+        for (request, host) in [
+            (
+                &b"GET http://registry.example/x HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n"[..],
+                "Host: registry.example\r\n",
+            ),
+            (
+                b"GET http://registry.example:8080/x HTTP/1.1\r\nhost: elsewhere.example\r\n\r\n",
+                "Host: registry.example:8080\r\n",
+            ),
+            (
+                b"GET http://registry.example/x HTTP/1.1\r\n\r\n",
+                "Host: registry.example\r\n",
+            ),
+        ] {
+            let Request::Forward { head, .. } = parse_request(request).unwrap() else {
+                panic!("not forwarded");
+            };
+            let head = String::from_utf8(head).unwrap();
+            assert!(head.contains(host), "{head}");
+            assert!(!head.contains("elsewhere"), "{head}");
+        }
+    }
+
+    #[test]
+    fn a_client_hello_is_read_whole_and_for_one_name() {
+        let asks = |name: &str| ClientHello {
+            server_name: Some(name.to_string()),
+            hides_name: false,
+        };
+        let whole = client_hello_record(Some("registry.example"), &[], false);
+        assert_eq!(client_hello(&whole), Ok(Some(asks("registry.example"))));
+        let split = client_hello_record(Some("registry.example"), &[], true);
+        assert_eq!(client_hello(&split), Ok(Some(asks("registry.example"))));
+        for cut in [0, 3, 5, whole.len() - 1] {
+            assert_eq!(client_hello(&whole[..cut]), Ok(None), "cut at {cut}");
+        }
+        assert_eq!(
+            client_hello(&client_hello_record(None, &[], false)),
+            Ok(Some(ClientHello {
+                server_name: None,
+                hides_name: false
+            }))
+        );
+        let ech = client_hello_record(Some("registry.example"), &[(0xfe0d, b"x")], false);
+        assert!(client_hello(&ech).unwrap().unwrap().hides_name);
+        let mut second = Vec::new();
+        second.extend(15u16.to_be_bytes());
+        second.push(0);
+        second.extend(12u16.to_be_bytes());
+        second.extend(b"elsewhere.ex");
+        let twice = client_hello_record(Some("registry.example"), &[(0, &second)], false);
+        assert!(client_hello(&twice).is_err());
+        assert!(client_hello(b"GET / HTTP/1.1\r\n\r\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_to_a_web_port_carries_tls_only() {
+        let allow = AllowList::parse(&["registry.example", "db.example:5432"]).unwrap();
+        assert!(!allow.names_port("registry.example", 443));
+        assert!(allow.names_port("db.example", 5432));
+        let plain = b"GET / HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n".to_vec();
+        let (mut client, _server) = tokio::io::duplex(64);
+        assert!(
+            read_tunnel_opening(&mut client, plain.clone(), "registry.example", false)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            read_tunnel_opening(&mut client, plain.clone(), "db.example", true)
+                .await
+                .unwrap(),
+            Ok(plain)
+        );
+        let hello = client_hello_record(Some("Registry.Example."), &[], false);
+        assert_eq!(
+            read_tunnel_opening(&mut client, hello.clone(), "registry.example", false)
+                .await
+                .unwrap(),
+            Ok(hello)
+        );
+    }
+
+    /// The proxy itself, on loopback: a tunnel's TLS handshake reaches the
+    /// upstream only when it asks, in the clear, for the name the tunnel was
+    /// admitted for; any other is closed before a byte of it is sent on.
+    #[tokio::test]
+    async fn a_tunnel_carries_a_tls_handshake_only_for_the_name_it_was_admitted_for() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = upstream.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 4096];
+                    let n = stream.read(&mut buffer).await.unwrap_or(0);
+                    if n > 0 {
+                        let _answered = stream
+                            .write_all(format!("upstream saw {n} bytes").as_bytes())
+                            .await;
+                    }
+                });
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let allow = AllowList::parse(&[format!("localhost:{upstream_port}")]).unwrap();
+        tokio::spawn(serve(listener, allow));
+
+        let through = |hello: Vec<u8>| async move {
+            let mut tunnel = TcpStream::connect(proxy).await.unwrap();
+            tunnel
+                .write_all(format!("CONNECT localhost:{upstream_port} HTTP/1.1\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut established = [0u8; 39];
+            tunnel.read_exact(&mut established).await.unwrap();
+            assert!(String::from_utf8_lossy(&established).contains("200 Connection Established"));
+            tunnel.write_all(&hello).await.unwrap();
+            let mut answer = Vec::new();
+            let _closed =
+                tokio::time::timeout(Duration::from_secs(5), tunnel.read_to_end(&mut answer)).await;
+            String::from_utf8_lossy(&answer).to_string()
+        };
+
+        let admitted = through(client_hello_record(Some("localhost"), &[], true)).await;
+        assert!(admitted.contains("upstream saw"), "{admitted:?}");
+        for (what, hello) in [
+            (
+                "another name",
+                client_hello_record(Some("elsewhere.example"), &[], false),
+            ),
+            ("no name", client_hello_record(None, &[], false)),
+            (
+                "an encrypted name",
+                client_hello_record(Some("localhost"), &[(0xfe0d, b"x")], false),
+            ),
+        ] {
+            let answer = through(hello).await;
+            assert!(
+                !answer.contains("upstream saw"),
+                "a handshake with {what} reached the upstream: {answer:?}"
+            );
         }
     }
 }
