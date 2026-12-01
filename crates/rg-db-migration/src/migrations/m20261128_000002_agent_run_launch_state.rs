@@ -11,7 +11,8 @@
 //!   it was assigned (ADR-0001 D7, card_dcf93bf54722). Kept, not rebuilt: an
 //!   edit of the issue after the assignment does not reach a run already under
 //!   way, and every attempt reads the same task. `NULL` is a run recorded
-//!   before this column.
+//!   before this column. `MEDIUMTEXT` on MySQL, like the issue body it is
+//!   written from.
 //! - **`agent_run_quotas`** — how many runs each bot started on one UTC day.
 //!   The daily limit is reserved by a conditional `UPDATE ... WHERE used <
 //!   limit` in the transaction that records the run, so two assignments racing
@@ -24,6 +25,7 @@
 //!     is a short `VARCHAR` rather than `TEXT` (MySQL indexes no `TEXT` without
 //!     a prefix length).
 
+use sea_orm::DatabaseBackend;
 use sea_orm_migration::prelude::*;
 
 pub struct Migration;
@@ -40,16 +42,26 @@ pub const QUOTA_DAY_CHARS: u32 = 10;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let mysql = manager.get_database_backend() == DatabaseBackend::MySql;
         for (name, column) in [
             ("commit_sha", AgentRuns::CommitSha),
             ("task", AgentRuns::Task),
         ] {
             if !manager.has_column("agent_runs", name).await? {
+                let mut definition = ColumnDef::new(column);
+                // A task is up to `MAX_TASK_CHARS` (32 Ki) characters of
+                // anybody's text, up to four bytes each: past a MySQL `TEXT`'s
+                // 64 KiB, which strict mode turns into a failed assignment.
+                if mysql && name == "task" {
+                    definition.custom(Alias::new("MEDIUMTEXT"));
+                } else {
+                    definition.text();
+                }
                 manager
                     .alter_table(
                         Table::alter()
                             .table(AgentRuns::Table)
-                            .add_column(ColumnDef::new(column).text().null())
+                            .add_column(definition.null())
                             .to_owned(),
                     )
                     .await?;

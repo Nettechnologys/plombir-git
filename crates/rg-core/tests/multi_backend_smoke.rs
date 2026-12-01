@@ -2977,6 +2977,77 @@ async fn agent_run_keys_and_cascades_are_portable() {
     assert!(runs_of(repo.id).await.unwrap().is_empty());
 }
 
+/// The task a run keeps is at most `MAX_TASK_CHARS` characters of anybody's
+/// text — four bytes each in UTF-8 at worst — and reads back whole. A `TEXT`
+/// column on MySQL holds 64 KiB, and strict mode refused such a task with the
+/// whole assignment it was written in.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn an_agent_run_task_at_its_ceiling_fits_its_row() {
+    use rg_db::entities::agent_run;
+
+    let database_url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    let db = rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 2)
+        .await
+        .expect("connect to test database");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = &suffix[..10];
+    let username = format!("taskowner{suffix}");
+    let owner = rg_db::ops::user_ops::create_user(
+        &db,
+        &username,
+        &format!("{username}@example.invalid"),
+        "unused",
+        "Agent Task Smoke",
+    )
+    .await
+    .expect("create run owner");
+    let repo = rg_db::ops::repo_ops::create(
+        &db,
+        namespace_repo(owner.id, None, &format!("taskrepo{suffix}")),
+    )
+    .await
+    .expect("create repository");
+    let bot = rg_core::user::bots::create_bot(
+        &db,
+        rg_core::user::service::LdapDirectories {
+            encryption_key: "test-encryption-key",
+            transport_policy: &Default::default(),
+        },
+        owner.id,
+        &format!("taskbot{suffix}"),
+        None,
+    )
+    .await
+    .expect("create bot");
+
+    let task = "\u{1F600}".repeat(rg_core::agent::trust::MAX_TASK_CHARS);
+    let run = agent_run::ActiveModel {
+        bot_id: Set(bot.id),
+        repository_id: Set(repo.id),
+        iteration: Set(1),
+        triggered_by: Set(owner.id),
+        trigger_key: Set(format!("assigned:{suffix}:1")),
+        status: Set("queued".to_string()),
+        active: Set(Some(true)),
+        task: Set(Some(task.clone())),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .expect("a task at its ceiling fits its run");
+    let stored = agent_run::Entity::find_by_id(run.id)
+        .one(&db)
+        .await
+        .expect("read the run back")
+        .expect("the run exists");
+    assert_eq!(stored.task.as_deref(), Some(task.as_str()));
+}
+
 #[tokio::test]
 #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
 async fn commit_status_parent_delete_is_portable() {
@@ -4330,6 +4401,8 @@ async fn assert_free_text_columns_are_wide(db: &DatabaseConnection) {
         ("packages", "description", "text"),
         ("packages", "homepage", "text"),
         ("packages", "repository_url", "text"),
+        // m20261128_000002_agent_run_launch_state
+        ("agent_runs", "task", "mediumtext"),
         ("pipeline_jobs", "script", "mediumtext"),
         ("pipeline_jobs", "log", "mediumtext"),
         ("pipeline_jobs", "tags", "text"),
