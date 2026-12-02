@@ -220,6 +220,7 @@ async fn retire_sources(db: &sea_orm::DatabaseConnection, notes: &[Notification]
                     is_test: Set(false),
                     status: Set("cancelled".into()),
                     priority: Set(rg_db::notification::PRIORITY_ACTIVITY),
+                    source_actor_id: Set(None),
                     attempts: Set(0),
                     next_attempt_at: Set(now),
                     lease_token: Set(None),

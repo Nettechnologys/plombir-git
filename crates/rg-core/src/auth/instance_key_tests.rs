@@ -517,3 +517,101 @@ async fn server_instance_key_lifecycle_holds_on_a_server_database() {
         .await
         .unwrap();
 }
+
+/// Replicas starting together on PostgreSQL or MySQL, from an empty table and
+/// from a table carried over with the key derived from `jwt_secret` (p2085):
+/// one active row, one identity on every replica, the derived key retired for
+/// good and still verifying what it signed. Leaves the table empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn server_concurrent_establish_converges_on_a_server_database() {
+    use sea_orm::ConnectionTrait;
+    const REPLICAS: usize = 4;
+
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    assert!(!url.starts_with("sqlite"), "SQLite is covered above");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 8)
+        .await
+        .expect("connect to the disposable server database");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+    db.execute_unprepared("DELETE FROM instance_signing_keys")
+        .await
+        .unwrap();
+    let jwt = format!(
+        "server-concurrent-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    );
+    let start_all = || {
+        futures::future::join_all((0..REPLICAS).map(|_| {
+            let db = db.clone();
+            let jwt = jwt.clone();
+            async move { establish(&db, &jwt, ENC).await }
+        }))
+    };
+    let one_identity = |rings: Vec<anyhow::Result<KeyRing>>| {
+        let rings: Vec<KeyRing> = rings
+            .into_iter()
+            .map(|ring| ring.expect("every replica starts"))
+            .collect();
+        let kid = rings[0].active().kid().to_owned();
+        assert!(
+            rings.iter().all(|ring| ring.active().kid() == kid),
+            "replicas disagree on the active key"
+        );
+        rings
+    };
+
+    // An empty table: one generated key, whoever wins.
+    let rings = one_identity(start_all().await);
+    let rows = stored(&db).await;
+    assert_eq!(rows.len(), 1, "one key, not one per replica");
+    assert_eq!(rows[0].status, STATUS_ACTIVE);
+    assert_eq!(rows[0].origin, ORIGIN_GENERATED);
+    assert_eq!(rows[0].kid.as_deref(), Some(rings[0].active().kid()));
+
+    // Carried over: the derived key is active and has no kid yet.
+    db.execute_unprepared("DELETE FROM instance_signing_keys")
+        .await
+        .unwrap();
+    let derived = InstanceKey::derived_from_secret(&jwt);
+    carried_over(&db, &derived, ORIGIN_LEGACY_DERIVED).await;
+    let statement = crate::attestation::Statement::new(
+        "app.tar.gz",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        crate::attestation::PLOMBIR_GIT_PROVENANCE_TYPE.to_string(),
+        serde_json::json!({ "builder": { "id": "https://forge.example" } }),
+    );
+    let envelope = crate::attestation::sign_statement(&derived, &statement).unwrap();
+
+    let rings = one_identity(start_all().await);
+    for ring in &rings {
+        assert_ne!(ring.active().kid(), derived.kid());
+        assert_eq!(
+            verify(ring, &envelope),
+            crate::attestation::VerificationStatus::Verified
+        );
+    }
+    let rows = stored(&db).await;
+    assert_eq!(
+        rows.len(),
+        2,
+        "the derived key was rotated once, not per replica"
+    );
+    assert_eq!(rows.iter().filter(|r| r.status == STATUS_ACTIVE).count(), 1);
+    let old = rows
+        .iter()
+        .find(|r| r.kid.as_deref() == Some(derived.kid()))
+        .expect("the derived key keeps its row");
+    assert_eq!(old.status, STATUS_RETIRED);
+    assert!(old.seed_encrypted.is_none() && old.active_slot.is_none());
+
+    // A later start, all replicas again: the derived key stays retired.
+    let later = one_identity(start_all().await);
+    assert_eq!(later[0].active().kid(), rings[0].active().kid());
+    assert_eq!(stored(&db).await.len(), 2);
+
+    db.execute_unprepared("DELETE FROM instance_signing_keys")
+        .await
+        .unwrap();
+}

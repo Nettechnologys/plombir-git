@@ -352,6 +352,10 @@ pub struct StateOverrides {
     /// `rg_core::auth::instance_key::establish` and inject database-backed
     /// `InstanceKeys` here, which is the production path.
     pub instance_keys: Option<Arc<rg_core::auth::instance_key::InstanceKeys>>,
+    /// Replaces the process-wide git session pool. A test that fills the pool
+    /// on purpose needs one of its own: the process-wide one is shared with
+    /// every other test of this binary that runs git over HTTP.
+    pub git_sessions: Option<&'static rg_core::git_sessions::GitSessionLimiter>,
     /// `[server].external_url` for this state. The default leaves it unset,
     /// so client-facing URLs come from the request `Host`.
     pub external_url: Option<String>,
@@ -450,6 +454,9 @@ pub fn build_test_app_state_with(
         // whole defect. Any test that stores ciphertext must key it with
         // `TEST_ENCRYPTION_KEY`.
         encryption_key: Arc::new(TEST_ENCRYPTION_KEY.to_string()),
+        git_sessions: overrides
+            .git_sessions
+            .unwrap_or_else(rg_core::git_sessions::global),
         instance_keys: overrides.instance_keys.unwrap_or_else(|| {
             Arc::new(rg_core::auth::instance_key::InstanceKeys::fixed(
                 rg_core::auth::instance_key::KeyRing::single(

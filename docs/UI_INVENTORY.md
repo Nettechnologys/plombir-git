@@ -23,9 +23,9 @@
 | Reachable from the browser | 322 (70%) |
 | Layout modules | 3 |
 | Pages | 75 |
-| Interactive controls | 1078 |
+| Interactive controls | 1081 |
 | Controls calling an API | 383 |
-| Controls from shared components | 431 |
+| Controls from shared components | 434 |
 | Browser sweep: scenarios / inventory entries / routes | 52 / 197 / 187 |
 | **UI routes without a web/smoke/browser test** | **22** |
 | UI routes without corpus or browser coverage | 0 |
@@ -82,22 +82,22 @@
 | `/dashboard` | 18 | 4 | 0 |
 | `/[owner]/[repo]/releases/edit/[id]` | 17 | 5 | 10 |
 | `/[owner]/[repo]/tags` | 17 | 5 | 11 |
+| `/[owner]/[repo]/commits` | 16 | 6 | 12 |
 | `/[owner]/[repo]/packages/[format]/[...name]` | 16 | 6 | 10 |
 | `/[owner]/[repo]/packages/upload` | 16 | 5 | 10 |
 | `/[owner]/[repo]/wiki` | 16 | 5 | 10 |
 | `/imports` | 16 | 3 | 2 |
-| `/[owner]/[repo]/commits` | 15 | 6 | 11 |
 | `/[owner]/[repo]/settings/branches` | 15 | 2 | 2 |
 | `/settings/profile` | 15 | 8 | 2 |
 | `/[owner]/[repo]/commits/[sha]` | 14 | 7 | 10 |
 | `/[owner]/[repo]/wiki/[title]/history` | 14 | 5 | 10 |
 | `/login` | 14 | 1 | 1 |
 | `/[owner]/[repo]/settings/webhooks` | 13 | 6 | 2 |
+| `/admin/runners` 🔒 | 13 | 4 | 4 |
 | `/[owner]/[repo]/compare/[...spec]` | 12 | 4 | 10 |
 | `/[owner]/[repo]/packages/[format]` | 12 | 4 | 10 |
 | `/admin/hooks` 🔒 | 12 | 6 | 12 |
 | `/orgs/[name]/hooks` | 12 | 6 | 12 |
-| `/admin/runners` 🔒 | 11 | 4 | 2 |
 | `/search` | 11 | 0 | 0 |
 | `/[owner]/[repo]/settings/labels` | 10 | 2 | 2 |
 | `/[owner]/[repo]/settings/push-mirrors` | 9 | 4 | 2 |
@@ -259,8 +259,8 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:common.retry | :184 | `GET /api/v1/repos/{owner}/{name}/log` | `RepoRead` | rust+web |
-| i18n:common.loading | :223 | `GET /api/v1/repos/{owner}/{name}/log` | `RepoRead` | rust+web |
+| i18n:common.retry | :185 | `GET /api/v1/repos/{owner}/{name}/log` | `RepoRead` | rust+web |
+| i18n:common.loading | :227 | `GET /api/v1/repos/{owner}/{name}/log` | `RepoRead` | rust+web |
 | toggleStar | `RepoHeader` | `PUT /api/v1/repos/{owner}/{name}/star` | `RepoAuthRead` | rust+web+smoke |
 | toggleStar | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/starred` | `RepoAuthRead` | rust+web |
 | 👁 | `RepoHeader` | `DELETE /api/v1/repos/{owner}/{name}/watch` | `RepoAuthRead` | rust+web |
@@ -1069,12 +1069,12 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:common.loading | :231 | `POST /api/v1/runners/register` | `InstanceAdmin` | rust+web+smoke+browser |
-| i18n:common.loading | :231 | `GET /api/v1/admin/runners` | `InstanceAdmin` | web+smoke+browser |
-| i18n:common.previous | :287 | `GET /api/v1/admin/runners` | `InstanceAdmin` | web+smoke |
-| i18n:common.next | :289 | `GET /api/v1/admin/runners` | `InstanceAdmin` | web+smoke |
-| i18n:common.loading | :301 | `DELETE /api/v1/admin/runners/{id}` | `InstanceAdmin` | rust+web+smoke+browser |
-| i18n:common.loading | :301 | `GET /api/v1/admin/runners` | `InstanceAdmin` | web+smoke+browser |
+| i18n:common.loading | :248 | `POST /api/v1/runners/register` | `InstanceAdmin` | rust+web+smoke+browser |
+| i18n:common.loading | :248 | `GET /api/v1/admin/runners` | `InstanceAdmin` | web+smoke+browser |
+| i18n:common.previous | :306 | `GET /api/v1/admin/runners` | `InstanceAdmin` | web+smoke |
+| i18n:common.next | :308 | `GET /api/v1/admin/runners` | `InstanceAdmin` | web+smoke |
+| i18n:common.loading | :320 | `DELETE /api/v1/admin/runners/{id}` | `InstanceAdmin` | rust+web+smoke+browser |
+| i18n:common.loading | :320 | `GET /api/v1/admin/runners` | `InstanceAdmin` | web+smoke+browser |
 
 ### `/admin/settings` 🔒
 

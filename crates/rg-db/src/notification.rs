@@ -209,6 +209,11 @@ pub struct Metadata {
     pub subject: Option<String>,
     pub link: Option<String>,
     pub changed: Vec<String>,
+    /// Security rows to the same recipient that the enqueue bounds dropped
+    /// before this one was sent. Set only by the dispatcher, see
+    /// `notification_delivery_ops::take_suppressed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed: Option<u32>,
 }
 
 impl Metadata {
