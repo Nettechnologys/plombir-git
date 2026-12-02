@@ -403,6 +403,9 @@ fn after_suggestions_applied(
         source_namespace.to_string(),
         source_repo.name.clone(),
         Some(actor_id),
+        // Inside the request that applied the suggestion: an agent run's
+        // suggestion commit starts no pipeline by itself (ADR-0001 D4).
+        rg_core::push_hooks::PushOrigin::of_current_credential(),
         vec![rg_git::protocol::receive_pack::RefUpdate {
             old_sha: old_sha.to_string(),
             new_sha: commit_sha.to_string(),
@@ -547,10 +550,44 @@ pub async fn submit_review(
                 }
                 state.spawn_merge_push_hooks(Some(user_id), merged);
             }
+            if let Some(body) = review.body.as_deref() {
+                start_iteration_on_mention(
+                    &state,
+                    pr.id,
+                    user_id,
+                    body,
+                    &format!("review:{}", review.id),
+                )
+                .await;
+            }
             (StatusCode::CREATED, Json(review)).into_response()
         }
         Err(e) => AppError::from(e).into_response(),
     }
+}
+
+/// A review or a line comment that mentions the bot of the pull request may
+/// start the bot's next round on its branch (ADR-0001 D11,
+/// card_5123a85574c3). Every check is the core's; nothing here changes the
+/// answer to the request, which has already committed.
+async fn start_iteration_on_mention(
+    state: &AppState,
+    pull_request_id: i64,
+    author_id: i64,
+    text: &str,
+    source: &str,
+) {
+    rg_core::agent::iteration::after_review_mention(
+        &state.db_pools(),
+        &state.agent_run_launcher(),
+        rg_core::agent::iteration::ReviewMention {
+            pull_request_id,
+            author_id,
+            text,
+            source,
+        },
+    )
+    .await;
 }
 
 /// Get a single review.
@@ -1166,6 +1203,14 @@ pub async fn create_review_comment(
     .await
     {
         Ok(comment) => {
+            start_iteration_on_mention(
+                &state,
+                comment.pr_id,
+                user_id,
+                &comment.body,
+                &format!("review_comment:{}", comment.id),
+            )
+            .await;
             let mut response =
                 review_comment_with_author(&state, &owner, &repo, number, comment).await;
             if response.status() == StatusCode::OK {

@@ -63,6 +63,11 @@ pub struct AgentProfileRequest {
     /// Review iterations on one pull request: 1 to 50, default 5.
     #[serde(default)]
     pub max_iterations: Option<i64>,
+    /// Hosts the bot's runs may reach on top of the instance's network
+    /// allowlist — the instance, the preset's model API and the package
+    /// registries: `host`, `host:port` or `*.domain`, at most 64.
+    #[serde(default)]
+    pub egress_allow: Vec<String>,
     /// The repositories the bot may work in, as `owner/name`, each one you can
     /// read. Being a collaborator is not enough on its own: a run starts only
     /// in a repository listed here.
@@ -83,6 +88,11 @@ pub struct AgentProfileResponse {
     pub timeout_secs: i64,
     pub max_runs_per_day: i64,
     pub max_iterations: i64,
+    /// Hosts the profile adds to its runs' network allowlist.
+    pub egress_allow: Vec<String>,
+    /// The instance's own part of the allowlist for this preset, which every
+    /// run of the bot may reach.
+    pub egress_allow_default: Vec<String>,
     /// `owner/name` of each repository the bot may work in, as it is called
     /// now.
     pub repositories: Vec<String>,
@@ -104,6 +114,12 @@ async fn response(state: &AppState, saved: SavedProfile) -> Result<AgentProfileR
     repositories.sort();
     let has_model_key = saved.has_model_key();
     let runner_tags = saved.runner_tags();
+    let egress_allow = saved.egress_allow();
+    let egress_allow_default = rg_core::agent::profile::Preset::parse(&saved.profile.preset)
+        .map(|preset| {
+            rg_core::agent::egress::instance_allowlist(preset, state.external_url.as_deref())
+        })
+        .unwrap_or_default();
     let row = saved.profile;
     Ok(AgentProfileResponse {
         enabled: row.enabled,
@@ -115,6 +131,8 @@ async fn response(state: &AppState, saved: SavedProfile) -> Result<AgentProfileR
         timeout_secs: row.timeout_secs,
         max_runs_per_day: row.max_runs_per_day,
         max_iterations: row.max_iterations,
+        egress_allow,
+        egress_allow_default,
         repositories,
         agents_enabled: state.agents_enabled,
         created_at: row.created_at,
@@ -227,6 +245,7 @@ pub async fn put_agent_profile(
             timeout_secs: body.timeout_secs,
             max_runs_per_day: body.max_runs_per_day,
             max_iterations: body.max_iterations,
+            egress_allow: body.egress_allow,
             repository_ids,
         },
     )
@@ -255,9 +274,13 @@ pub async fn put_agent_profile(
             "timeout_secs": saved.profile.timeout_secs,
             "max_runs_per_day": saved.profile.max_runs_per_day,
             "max_iterations": saved.profile.max_iterations,
+            "egress_allow": saved.egress_allow(),
         })),
     )
     .await;
+    // A run the profile no longer allows — switched off, or its repository
+    // taken off the list — stops now (card_b391e92474a0).
+    stop_withdrawn_runs(&state, &bot).await;
     match response(&state, saved).await {
         Ok(body) => (StatusCode::OK, Json(body)).into_response(),
         Err(error) => error.into_response(),
@@ -310,5 +333,21 @@ pub async fn delete_agent_profile(
         None,
     )
     .await;
+    stop_withdrawn_runs(&state, &bot).await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Stop the active runs of `bot` its profile, as just written, no longer
+/// allows. The profile write already happened, so a failure here does not undo
+/// it: it is logged, and the recovery loop asks the same question every minute.
+async fn stop_withdrawn_runs(state: &AppState, bot: &rg_db::entities::user::Model) {
+    if let Err(error) =
+        rg_core::agent::run::end_runs_withdrawn_by_profile(&state.db_pools(), bot).await
+    {
+        tracing::error!(
+            bot = %bot.username,
+            error = %format!("{error:#}"),
+            "the runs an agent profile no longer allows could not be stopped; recovery will retry"
+        );
+    }
 }

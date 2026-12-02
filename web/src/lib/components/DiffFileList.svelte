@@ -3,8 +3,8 @@
   // `GET /pulls/{number}/diff` answers with and the compare endpoint reuses.
   // The pull-request page keeps its own copy because it threads inline review
   // comments through every line; this one is for diffs nobody can comment on yet.
-  import type { FileDiff, PrDiff } from '$lib/api/pulls';
-  import { createT } from '$lib/i18n';
+  import type { FileDiff, PrDiff } from '#lib/api/pulls';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

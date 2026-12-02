@@ -162,6 +162,7 @@ async fn credential_mutations_emit_once_and_bot_events_reach_only_the_human_owne
             timeout_secs: 300,
             max_runs_per_day: 5,
             max_iterations: 2,
+            egress_allow: None,
             created_at: now,
             updated_at: now,
         },

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('$lib/stores/auth.svelte', () => ({
+vi.mock('#lib/stores/auth.svelte', () => ({
 	getUser: () => ({ id: 7, username: 'alice' }),
 	isAdmin: () => false,
 	isAuthReady: () => true,
@@ -71,6 +71,8 @@ const storedProfile = (overrides: Record<string, unknown> = {}) => ({
 	timeout_secs: 1800,
 	max_runs_per_day: 20,
 	max_iterations: 5,
+	egress_allow: [],
+	egress_allow_default: ['git.example.test', 'api.anthropic.com', 'registry.npmjs.org'],
 	repositories: ['alice/app'],
 	agents_enabled: true,
 	created_at: timestamp,
@@ -218,6 +220,7 @@ describe('agent profile', () => {
 		await input(field('Model API key'), '  sk-ant-test  ');
 		await input(field('Repositories it may work in'), 'alice/app\nalice/docs');
 		await input(field('Runner labels'), 'docker, gpu');
+		await input(field('Network: hosts the agent may also reach'), 'api.example.test\n*.pkg.example.test:8443');
 		await submit(profileForm());
 
 		expect(bots.saveAgentProfile).toHaveBeenCalledWith('alice-agent', {
@@ -231,9 +234,12 @@ describe('agent profile', () => {
 			timeout_secs: 1800,
 			max_runs_per_day: 20,
 			max_iterations: 5,
+			egress_allow: ['api.example.test', '*.pkg.example.test:8443'],
 			repositories: ['alice/app', 'alice/docs'],
 		});
 		expect(rendered!.container.textContent).toContain('Agent profile saved');
+		// What every run reaches anyway is shown beside the field.
+		expect(element(rendered!.container, '.egress-default').textContent).toContain('registry.npmjs.org');
 		expect(field('Model API key').getAttribute('placeholder')).toContain('A key is stored');
 	});
 

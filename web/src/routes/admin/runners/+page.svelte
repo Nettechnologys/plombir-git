@@ -1,13 +1,13 @@
 <script lang="ts">
-  import CopyableValue from '$lib/components/CopyableValue.svelte';
-  import CopyButton from '$lib/components/CopyButton.svelte';
+  import CopyableValue from '#lib/components/CopyableValue.svelte';
+  import CopyButton from '#lib/components/CopyButton.svelte';
   import { goto } from '$app/navigation';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { createT, formatDateTime } from '$lib/i18n';
-  import { runners } from '$lib/api/client.svelte';
-  import { isAdmin, isAuthReady, isLoggedIn } from '$lib/stores/auth.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { createT, formatDateTime } from '#lib/i18n';
+  import { runners } from '#lib/api/client.svelte';
+  import { isAdmin, isAuthReady, isLoggedIn } from '#lib/stores/auth.svelte';
   import { untrack } from 'svelte';
-  import Modal from '$lib/components/Modal.svelte';
+  import Modal from '#lib/components/Modal.svelte';
 
   const t = createT();
 

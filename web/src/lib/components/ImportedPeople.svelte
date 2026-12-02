@@ -3,9 +3,9 @@
   // or asked there for a review (card_a923b9785660). Logins on another
   // platform, not accounts here — nothing links, and the local assignee beside
   // it stays a separate thing. Renders nothing when the source named nobody.
-  import type { ImportedPerson } from '$lib/api/issues';
-  import { t } from '$lib/i18n';
-  import { importedPlatform } from '$lib/importedPlatform';
+  import type { ImportedPerson } from '#lib/api/issues';
+  import { t } from '#lib/i18n';
+  import { importedPlatform } from '#lib/importedPlatform';
 
   let { people = [], role }: { people?: ImportedPerson[] | null; role: 'assignees' | 'reviewers' } =
     $props();

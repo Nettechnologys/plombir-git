@@ -1,13 +1,13 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { repos, type CommitDiff, type CommitSignature } from '$lib/api/client.svelte';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import DiffFileList from '$lib/components/DiffFileList.svelte';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
-  import { isUnavailable, optionalSection } from '$lib/optionalSection';
-  import { createT, formatDate as formatCalendarDate } from '$lib/i18n';
-  import { isHttpUrl } from '$lib/utils/url';
-  import { parseServerTime } from '$lib/serverTime';
+  import { repos, type CommitDiff, type CommitSignature } from '#lib/api/client.svelte';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import DiffFileList from '#lib/components/DiffFileList.svelte';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
+  import { isUnavailable, optionalSection } from '#lib/optionalSection';
+  import { createT, formatDate as formatCalendarDate } from '#lib/i18n';
+  import { isHttpUrl } from '#lib/utils/url';
+  import { parseServerTime } from '#lib/serverTime';
 
   const t = createT();
 

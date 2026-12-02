@@ -1,12 +1,12 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
   import {
     repos,
     type RepositoryFork,
     type Stargazer,
-  } from '$lib/api/client.svelte';
-  import { createT, formatDate } from '$lib/i18n';
+  } from '#lib/api/client.svelte';
+  import { createT, formatDate } from '#lib/i18n';
 
   const t = createT();
   const PER_PAGE = 20;

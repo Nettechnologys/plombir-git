@@ -1,5 +1,5 @@
 import { request } from './_base.svelte';
-import { t } from '$lib/i18n';
+import { t } from '#lib/i18n';
 
 export type PasskeyDevice = 'auto' | 'phone';
 

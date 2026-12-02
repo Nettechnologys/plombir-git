@@ -1,34 +1,38 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import AttachmentPanel from '$lib/components/AttachmentPanel.svelte';
-  import BotBadge from '$lib/components/BotBadge.svelte';
-  import ImportedBadge from '$lib/components/ImportedBadge.svelte';
-  import ImportedPeople from '$lib/components/ImportedPeople.svelte';
-  import LabelChip from '$lib/components/LabelChip.svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import ThreadSubscription from '$lib/components/ThreadSubscription.svelte';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import AttachmentPanel from '#lib/components/AttachmentPanel.svelte';
+  import BotBadge from '#lib/components/BotBadge.svelte';
+  import ImportedBadge from '#lib/components/ImportedBadge.svelte';
+  import ImportedPeople from '#lib/components/ImportedPeople.svelte';
+  import LabelChip from '#lib/components/LabelChip.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import ThreadSubscription from '#lib/components/ThreadSubscription.svelte';
   import {
+    agentReadsUntrustedAuthor,
+    agentRunLogHref,
+    agentRuns,
     buildIssueLinksPayload,
     collaborators,
     issues,
     labels,
     milestones,
     repos,
+    type AgentRun,
     type Issue,
     type IssueComment,
     type IssueLinksFormState,
     type Milestone,
     type RepoPermission,
-  } from '$lib/api/client.svelte';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
-  import { getUser } from '$lib/stores/auth.svelte';
-  import { canModifyComment, isEdited } from '$lib/commentState';
-  import { canWriteRepo, isRepoAdmin } from '$lib/repoPermission';
-  import { createT, formatDate, formatTranslationFallback } from '$lib/i18n';
-  import { renderMarkdown as renderMarkdownSafe } from '$lib/utils/markdown';
-  import { revealHash } from '$lib/htmlUrlTargets';
+  } from '#lib/api/client.svelte';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
+  import { getUser } from '#lib/stores/auth.svelte';
+  import { canModifyComment, isEdited } from '#lib/commentState';
+  import { canWriteRepo, isRepoAdmin } from '#lib/repoPermission';
+  import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
+  import { renderMarkdown as renderMarkdownSafe } from '#lib/utils/markdown';
+  import { revealHash } from '#lib/htmlUrlTargets';
 
   const t = createT();
 
@@ -39,11 +43,17 @@
   let commentList = $state<IssueComment[]>([]);
   let milestoneList = $state<Milestone[]>([]);
   let assigneeOptions = $state<Array<{ id: number; label: string }>>([]);
+  /** The collaborators that are bots, which may be agents (ADR-0001 D7). */
+  let botIds = $state<Set<number>>(new Set());
   let loading = $state(true);
   let mutationBusy = $state(false);
   let error = $state('');
   let newComment = $state('');
   let linkForm = $state<IssueLinksFormState>({ assigneeId: '', milestoneId: '' });
+  let warnUntrustedAuthor = $derived(
+    issue !== null &&
+      agentReadsUntrustedAuthor(linkForm, issue.assignee_id, botIds, issue.author_can_write),
+  );
   const issueRequests = new LatestRepositoryResourceRequestFence<number>();
   let routeGeneration = 0;
 
@@ -67,6 +77,23 @@
   let issueDeleteOpen = $state(false);
   let issueDeleteBusy = $state(false);
   let issueDeleteError = $state('');
+  // The agent runs of this issue (ADR-0001 D10, card_f07e83bd6bf4): what each
+  // is doing, its live log, its pull request or why it failed. Whether the
+  // reader may cancel one is the server's `can_cancel`, so the button shows to
+  // exactly the people the cancel route lets through.
+  let runList = $state<AgentRun[]>([]);
+  let cancellingRunId = $state<number | null>(null);
+  let runError = $state('');
+  let anyRunActive = $derived(runList.some((run) => run.active));
+
+  // A run moves on its own — queued, running, then its end — so the panel
+  // asks again while one is under way.
+  $effect(() => {
+    if (!anyRunActive) return;
+    const route = currentRoute();
+    const timer = setInterval(() => void loadAgentRuns(route), AGENT_RUN_REFRESH_MS);
+    return () => clearInterval(timer);
+  });
 
   $effect(() => {
     const expectedOwner = owner;
@@ -78,6 +105,7 @@
     milestoneList = [];
     labelColors = new Map();
     assigneeOptions = [];
+    botIds = new Set();
     newComment = '';
     linkForm = { assigneeId: '', milestoneId: '' };
     mutationBusy = false;
@@ -92,6 +120,10 @@
     issueDeleteOpen = false;
     issueDeleteBusy = false;
     issueDeleteError = '';
+    runList = [];
+    runsWereActive = false;
+    cancellingRunId = null;
+    runError = '';
     error = '';
     loading = true;
     void loadIssue(expectedOwner, expectedRepo, expectedNumber, routeGeneration);
@@ -141,6 +173,59 @@
     }
   }
 
+  const AGENT_RUN_REFRESH_MS = 10_000;
+
+  // A failure here costs the panel, not the page. A run that ended since the
+  // last read has had the bot say how it went, so the comments are read again
+  // too.
+  //
+  // `runsWereActive` is a plain variable, not a read of `runList`: this runs
+  // inside the page's loading `$effect`, and reading reactive state there
+  // would make every answer re-run the effect that asked for it.
+  let runsWereActive = false;
+  async function loadAgentRuns(route: IssueRoute) {
+    try {
+      const list = await agentRuns.forIssue(route.owner, route.repo, route.number);
+      if (!isCurrentRoute(route)) return;
+      const next = Array.isArray(list) ? list : [];
+      const nowActive = next.some((run) => run.active);
+      const ended = runsWereActive && !nowActive;
+      runsWereActive = nowActive;
+      runList = next;
+      if (ended) void reloadComments(route);
+    } catch {
+      if (isCurrentRoute(route)) runList = [];
+    }
+  }
+
+  async function reloadComments(route: IssueRoute) {
+    try {
+      const list = await issues.comments(route.owner, route.repo, route.number);
+      if (isCurrentRoute(route)) commentList = list || [];
+    } catch {
+      // The comments already shown stay; the next load reads them again.
+    }
+  }
+
+  async function cancelRun(run: AgentRun) {
+    if (cancellingRunId !== null) return;
+    const route = currentRoute();
+    cancellingRunId = run.id;
+    runError = '';
+    try {
+      await agentRuns.cancel(route.owner, route.repo, run.id);
+      if (!isCurrentRoute(route)) return;
+      await Promise.all([
+        loadAgentRuns(route),
+        loadIssue(route.owner, route.repo, route.number, route.generation),
+      ]);
+    } catch (e: any) {
+      if (isCurrentRoute(route)) runError = e?.message || t('agent_runs.cancel_failed');
+    } finally {
+      if (isCurrentRoute(route)) cancellingRunId = null;
+    }
+  }
+
   async function loadIssue(
     expectedOwner = owner,
     expectedRepo = repo,
@@ -155,6 +240,7 @@
     };
     if (!isCurrentRoute(route)) return;
     void loadLabelColors(route);
+    void loadAgentRuns(route);
     const claim = issueRequests.begin(expectedOwner, expectedRepo, expectedNumber);
     try {
       loading = true;
@@ -201,6 +287,9 @@
         candidates.set(issueData.assignee_id, issueData.assignee ?? unnamed(issueData.assignee_id));
       }
       assigneeOptions = Array.from(candidates, ([id, label]) => ({ id, label }));
+      botIds = new Set(
+        collaboratorData.filter((collaborator) => collaborator.is_bot).map((collaborator) => collaborator.user_id),
+      );
     } catch (e: any) {
       if (issueRequests.owns(claim, owner, repo, number) && isCurrentRoute(route)) {
         error = e.message;
@@ -259,6 +348,10 @@
         assigneeId: nextIssue.assignee_id === null ? '' : String(nextIssue.assignee_id),
         milestoneId: nextIssue.milestone_id === null ? '' : String(nextIssue.milestone_id),
       };
+      // Assigning a bot may have started its run, and the bot has said so (or
+      // why not) already: both show without a reload.
+      void loadAgentRuns(route);
+      void reloadComments(route);
     } catch (e: any) {
       if (isCurrentRoute(route)) error = e.message;
     } finally {
@@ -418,6 +511,9 @@
               {/each}
             </select>
           </label>
+          {#if warnUntrustedAuthor}
+            <p class="agent-untrusted-author" role="note">{t('issues.agent_untrusted_author')}</p>
+          {/if}
           {#if canWrite}
             <button class="btn-primary save-links" type="button" onclick={saveLinks} disabled={mutationBusy}>
               {mutationBusy ? t('common.loading') : t('issues.save_links')}
@@ -426,6 +522,58 @@
         </div>
         <ImportedPeople people={issue.original_assignees} role="assignees" />
       </section>
+
+      {#if runList.length > 0}
+        <section class="agent-runs" aria-label={t('agent_runs.title')}>
+          <h2>{t('agent_runs.title')}</h2>
+          {#if runError}
+            <div class="error-banner agent-run-error" role="alert">{runError}</div>
+          {/if}
+          <ul>
+            {#each runList as run (run.id)}
+              <li class="agent-run" data-run={run.id} data-status={run.status}>
+                <span class="agent-run-status status-{run.status}">
+                  {t(`agent_runs.status.${run.status}`, undefined, formatTranslationFallback(run.status))}
+                </span>
+                <span class="agent-run-who">
+                  {#if run.iteration > 1}
+                    {t('agent_runs.iteration_by', {
+                      bot: run.bot ?? t('common.unknown'),
+                      iteration: run.iteration,
+                      date: formatDate(run.created_at),
+                    })}
+                  {:else}
+                    {t('agent_runs.run_by', { bot: run.bot ?? t('common.unknown'), date: formatDate(run.created_at) })}
+                  {/if}
+                </span>
+                {#if run.pipeline_id !== null}
+                  <a class="agent-run-log" href={agentRunLogHref(`${owner}/${repo}`, run.pipeline_id)}>
+                    {run.active ? t('agent_runs.live_log') : t('agent_runs.log')}
+                  </a>
+                {/if}
+                {#if run.status === 'succeeded' && run.pull_request_number !== null}
+                  <a class="agent-run-pr" href={`/${owner}/${repo}/pulls/${run.pull_request_number}`}>
+                    {t('agent_runs.pull_request', { number: run.pull_request_number })}
+                  </a>
+                {/if}
+                {#if run.failure_reason && run.status !== 'succeeded'}
+                  <span class="agent-run-reason">{run.failure_reason}</span>
+                {/if}
+                {#if run.can_cancel && run.active}
+                  <button
+                    type="button"
+                    class="btn-secondary cancel-run"
+                    onclick={() => cancelRun(run)}
+                    disabled={cancellingRunId !== null}
+                  >
+                    {cancellingRunId === run.id ? t('agent_runs.cancelling') : t('agent_runs.cancel')}
+                  </button>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
 
       {#if issue.body}
         <div class="issue-body">
@@ -574,6 +722,28 @@
     margin-bottom: 16px;
   }
   .issue-links h2 { margin: 0 0 10px; font-size: 15px; }
+  .agent-runs {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    margin-bottom: 16px;
+  }
+  .agent-runs h2 { margin: 0 0 10px; font-size: 15px; }
+  .agent-runs ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .agent-run { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 13px; }
+  .agent-run-status {
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--bg-secondary);
+  }
+  .agent-run-status.status-succeeded { color: var(--success-text); }
+  .agent-run-status.status-failed,
+  .agent-run-status.status-timed_out { color: var(--danger-text); }
+  .agent-run-who { color: var(--text-secondary); }
+  .agent-run-reason { color: var(--danger-text); flex-basis: 100%; }
+  .agent-run .cancel-run { margin-left: auto; }
   .issue-links-grid { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; align-items: end; }
   .issue-links label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text-secondary); }
   .issue-links select {

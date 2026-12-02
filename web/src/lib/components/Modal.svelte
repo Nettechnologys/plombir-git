@@ -18,7 +18,7 @@
 -->
 <script lang="ts">
   import { onMount, type Snippet } from 'svelte';
-  import { createT } from '$lib/i18n';
+  import { createT } from '#lib/i18n';
 
   interface Props {
     /** Called on Escape and on a backdrop click. The page removes the modal. */

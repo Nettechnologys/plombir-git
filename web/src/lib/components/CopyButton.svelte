@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { copyToClipboard } from '$lib/clipboard';
-  import { createT } from '$lib/i18n';
+  import { copyToClipboard } from '#lib/clipboard';
+  import { createT } from '#lib/i18n';
 
   /**
    * A small icon button that copies `value` and confirms it in place: the icon

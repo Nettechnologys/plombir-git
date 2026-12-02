@@ -135,6 +135,10 @@ fn tool_probes() -> Vec<(&'static str, serde_json::Value)> {
         ),
         ("read_dir", with(serde_json::json!({}))),
         ("get_issue", with(serde_json::json!({ "number": 1 }))),
+        (
+            "list_issue_comments",
+            with(serde_json::json!({ "number": 1, "page": 2, "per_page": 5 })),
+        ),
         ("get_pr", with(serde_json::json!({ "number": 1 }))),
         ("get_pr_diff", with(serde_json::json!({ "number": 1 }))),
         ("list_reviews", with(serde_json::json!({ "number": 1 }))),

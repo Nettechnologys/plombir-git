@@ -1,13 +1,13 @@
 <script lang="ts">
-  import CopyableValue from '$lib/components/CopyableValue.svelte';
+  import CopyableValue from '#lib/components/CopyableValue.svelte';
   import { goto } from '$app/navigation';
-  import { bots, splitList, type Bot, type BotToken } from '$lib/api/client.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { isAuthReady, isLoggedIn } from '$lib/stores/auth.svelte';
-  import { createT, formatDate as formatLocaleDate } from '$lib/i18n';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import AgentProfilePanel from '$lib/components/AgentProfilePanel.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  import { bots, splitList, type Bot, type BotToken } from '#lib/api/client.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { isAuthReady, isLoggedIn } from '#lib/stores/auth.svelte';
+  import { createT, formatDate as formatLocaleDate } from '#lib/i18n';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import AgentProfilePanel from '#lib/components/AgentProfilePanel.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -286,6 +286,9 @@
                 <div class="muted small">{t('common.created', { date: formatDate(bot.created_at) })}</div>
               </div>
               <div class="bot-actions">
+                <a class="btn view-runs" href={`/settings/agents/${encodeURIComponent(bot.username)}/runs`}>
+                  {t('agent_runs.view_runs')}
+                </a>
                 <button type="button" class="btn manage-tokens" onclick={() => openTokens(bot)}>
                   {selected === bot.username ? t('common.close') : t('agents.tokens')}
                 </button>

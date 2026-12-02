@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { locale } from '$lib/i18n';
+import { locale } from '#lib/i18n';
 import { getToken, setToken } from './_base.svelte';
 import { passkeys, type PasskeyDevice } from './passkeys';
 

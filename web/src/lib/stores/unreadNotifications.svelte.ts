@@ -8,7 +8,7 @@
 /// in another tab, or an unread row that was folded into an older one, never
 /// leaves the badge wrong.
 
-import { connectNotificationWebSocket, notifications } from '$lib/api/client.svelte';
+import { connectNotificationWebSocket, notifications } from '#lib/api/client.svelte';
 
 /// Every notification row is pushed live (thread notifications too, since
 /// card_6abf2e3c4287), but the hub drops a push for a reader whose socket is

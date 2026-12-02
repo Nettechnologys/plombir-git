@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { auth } from '$lib/api/client.svelte';
-  import { adoptConfirmedSession } from '$lib/stores/auth.svelte';
-  import { createT } from '$lib/i18n';
+  import { auth } from '#lib/api/client.svelte';
+  import { adoptConfirmedSession } from '#lib/stores/auth.svelte';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

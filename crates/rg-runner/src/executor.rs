@@ -128,6 +128,7 @@ pub(crate) async fn run_job_local(
     script: &str,
     variables: &[(String, String)],
     workspace: &std::path::Path,
+    live: rg_process::live_log::LiveOutput,
 ) -> (i32, String) {
     #[cfg(unix)]
     let output = {
@@ -140,7 +141,7 @@ pub(crate) async fn run_job_local(
         for (key, value) in variables {
             command.env(key, value);
         }
-        rg_process::output_ci_job_in_process_tree(&mut command).await
+        rg_process::output_ci_job_in_process_tree_live(&mut command, live).await
     };
 
     #[cfg(windows)]
@@ -153,7 +154,7 @@ pub(crate) async fn run_job_local(
         for (key, value) in variables {
             command.env(key, value);
         }
-        rg_process::output_ci_job_in_process_tree(&mut command).await
+        rg_process::output_ci_job_in_process_tree_live(&mut command, live).await
     };
 
     match output {
@@ -175,14 +176,18 @@ pub(crate) fn job_container_name(job_id: i64) -> String {
     )
 }
 
-/// Execute a job script inside a Docker container.
-pub(crate) async fn run_job_docker(
+/// Execute a job script inside a Docker container — behind the egress proxy
+/// of [`rg_process::egress`] when the job is an agent run's (`egress`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_job_docker(
     image: &str,
     script: &str,
     variables: &[(String, String)],
     workspace: &std::path::Path,
     container_name: &str,
     limits: &rg_process::docker_job::JobLimits,
+    live: rg_process::live_log::LiveOutput,
+    egress: Option<&rg_process::egress::EgressPolicy>,
 ) -> (i32, String) {
     // Check if Docker daemon is running
     let docker_ok = rg_process::docker_job::client("docker")
@@ -202,6 +207,64 @@ pub(crate) async fn run_job_docker(
     // process's uid is not the workspace's owner inside the container.
     let (user, user_notice) = rg_process::docker_job::job_user("docker".as_ref()).await;
 
+    // An agent run's job sits alone on an internal network with its egress
+    // proxy, which connects only to the run's allowlist (ADR-0001 D8). The
+    // proxy not starting fails the job; it never runs on an open network.
+    let egress = match egress {
+        Some(policy) => {
+            match rg_process::egress::start("docker".as_ref(), container_name, policy).await {
+                Ok(started) => Some(started),
+                Err(failed) => return (1, failed.log),
+            }
+        }
+        None => None,
+    };
+    let network = egress
+        .as_ref()
+        .map(rg_process::egress::StartedEgress::network);
+    let proxy = egress.as_ref().map(|_| rg_process::egress::proxy_url());
+    let (code, log) = run_container(
+        image,
+        script,
+        variables,
+        workspace,
+        container_name,
+        limits,
+        live,
+        user,
+        user_notice,
+        network.as_deref(),
+        proxy.as_deref(),
+    )
+    .await;
+    let Some(started) = egress else {
+        return (code, log);
+    };
+    let stopped = started.stopped().await;
+    started.stop().await;
+    match stopped {
+        Some(stopped) => (
+            if code == 0 { 1 } else { code },
+            format!("{log}\n{stopped}"),
+        ),
+        None => (code, log),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_container(
+    image: &str,
+    script: &str,
+    variables: &[(String, String)],
+    workspace: &std::path::Path,
+    container_name: &str,
+    limits: &rg_process::docker_job::JobLimits,
+    live: rg_process::live_log::LiveOutput,
+    user: Option<String>,
+    user_notice: Option<String>,
+    network: Option<&str>,
+    proxy: Option<&str>,
+) -> (i32, String) {
     // The image is found or pulled with the operator's credentials, then
     // `docker run` starts its ID with the job's variables; see
     // `rg_process::docker_job`.
@@ -216,8 +279,9 @@ pub(crate) async fn run_job_docker(
             variables,
             limits,
             temp: None,
-            network: None,
+            network,
             tool_cache: None,
+            proxy,
         },
     )
     .await
@@ -232,7 +296,7 @@ pub(crate) async fn run_job_docker(
     };
 
     let mut command = prepared.command;
-    match rg_process::output_ci_job_in_process_tree(&mut command).await {
+    match rg_process::output_ci_job_in_process_tree_live(&mut command, live).await {
         Ok(o) => {
             let code = o.status.code().unwrap_or(-1);
             let mut log = o.log();
@@ -318,6 +382,7 @@ mod tests {
                 temp: None,
                 network: None,
                 tool_cache: None,
+                proxy: None,
             },
             "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
@@ -464,6 +529,7 @@ mod tests {
             "test \"$RUNNER_MESSAGE\" = hello && test -z \"$PLOMBIR_GIT_HOST_SECRET\" && echo ok",
             &variables,
             std::path::Path::new("."),
+            rg_process::live_log::LiveOutput::channel().0,
         )
         .await;
         assert_eq!(code, 0, "{log}");
@@ -543,7 +609,12 @@ mod tests {
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            run_job_local(&script, &job_variables(None), temp.path()),
+            run_job_local(
+                &script,
+                &job_variables(None),
+                temp.path(),
+                rg_process::live_log::LiveOutput::channel().0,
+            ),
         )
         .await;
         assert!(
@@ -704,6 +775,7 @@ mod tests {
             outputs: Default::default(),
             services: Vec::new(),
             secrets: None,
+            egress: None,
         };
         let cache = resolved_cache(&job, &[("CI_SHA".into(), "abc".into())])
             .unwrap()

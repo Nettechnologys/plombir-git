@@ -1,11 +1,11 @@
 <script lang="ts">
-  import PasskeyDeviceSelector from '$lib/components/PasskeyDeviceSelector.svelte';
-  import type { PasskeyDevice } from '$lib/api/passkeys';
-  import { copyToClipboard } from '$lib/clipboard';
+  import PasskeyDeviceSelector from '#lib/components/PasskeyDeviceSelector.svelte';
+  import type { PasskeyDevice } from '#lib/api/passkeys';
+  import { copyToClipboard } from '#lib/clipboard';
   import { goto } from '$app/navigation';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { isAuthReady, isLoggedIn } from '$lib/stores/auth.svelte';
-  import { isUnavailable, optionalSection } from '$lib/optionalSection';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { isAuthReady, isLoggedIn } from '#lib/stores/auth.svelte';
+  import { isUnavailable, optionalSection } from '#lib/optionalSection';
   import {
     auth,
     mfa,
@@ -16,13 +16,13 @@
     type PasskeyInfo,
     type PublicSsoProvider,
     type SsoLink,
-  } from '$lib/api/client.svelte';
-  import { createT, formatDate } from '$lib/i18n';
-  import { readSsoError, ssoErrorMessage, type SsoError } from '$lib/ssoError';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import ImportedAuthorshipSection from '$lib/components/ImportedAuthorshipSection.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  } from '#lib/api/client.svelte';
+  import { createT, formatDate } from '#lib/i18n';
+  import { readSsoError, ssoErrorMessage, type SsoError } from '#lib/ssoError';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import ImportedAuthorshipSection from '#lib/components/ImportedAuthorshipSection.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();

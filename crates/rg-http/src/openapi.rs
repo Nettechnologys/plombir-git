@@ -297,6 +297,9 @@ pub(crate) fn stamp_security(
         crate::api::agent_profiles::get_agent_profile,
         crate::api::agent_profiles::put_agent_profile,
         crate::api::agent_profiles::delete_agent_profile,
+        crate::api::agent_runs::list_issue_agent_runs,
+        crate::api::agent_runs::cancel_agent_run,
+        crate::api::agent_runs::list_bot_agent_runs,
         // MCP over HTTP
         crate::api::mcp::mcp_endpoint,
         crate::api::ssh_keys::list_ssh_keys,
@@ -734,6 +737,7 @@ pub(crate) fn stamp_security(
             crate::api::bots::BotResponse,
             crate::api::agent_profiles::AgentProfileRequest,
             crate::api::agent_profiles::AgentProfileResponse,
+            crate::api::agent_runs::AgentRunResponse,
             crate::api::bots::CreateBotRequest,
             crate::api::bots::CreateBotTokenRequest,
             crate::api::bots::BotTokenResponse,

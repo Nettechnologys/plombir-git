@@ -1,9 +1,9 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { notifications, connectNotificationWebSocket, type NotificationRow } from '$lib/api/client.svelte';
-  import { setUnreadCount } from '$lib/stores/unreadNotifications.svelte';
-  import { getUser, isLoggedIn } from '$lib/stores/auth.svelte';
-  import { createT, formatDateTime, formatTranslationFallback } from '$lib/i18n';
+  import { notifications, connectNotificationWebSocket, type NotificationRow } from '#lib/api/client.svelte';
+  import { setUnreadCount } from '#lib/stores/unreadNotifications.svelte';
+  import { getUser, isLoggedIn } from '#lib/stores/auth.svelte';
+  import { createT, formatDateTime, formatTranslationFallback } from '#lib/i18n';
 
   const t = createT();
 

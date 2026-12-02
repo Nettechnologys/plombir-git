@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('$lib/stores/auth.svelte', async () => {
-	const session = await import('$lib/test/authSession.svelte');
+vi.mock('#lib/stores/auth.svelte', async () => {
+	const session = await import('#lib/test/authSession.svelte');
 	return {
 		getUser: () => ({ id: 999, username: 'admin' }),
 		isAdmin: () => true,

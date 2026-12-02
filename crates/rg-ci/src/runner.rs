@@ -214,6 +214,16 @@ pub struct PipelineRunner {
     job_limits: rg_process::docker_job::JobLimits,
 }
 
+/// What a job runs with: its variables, the values its log masks, the
+/// variables it set and does not get, and — for an agent run's job — whom it
+/// may reach (ADR-0001 D8).
+type JobEnvironment = (
+    Vec<(String, String)>,
+    Vec<String>,
+    Vec<String>,
+    Option<rg_process::egress::EgressPolicy>,
+);
+
 impl PipelineRunner {
     pub fn new(
         db: DatabaseConnection,
@@ -557,6 +567,7 @@ impl PipelineRunner {
             match pipeline_ops::fail_pipeline_chain(&self.db_write, self.pipeline_id, &log).await {
                 Ok(true) => {
                     rg_core::metrics_hook::record_ci_pipeline_finished("failed");
+                    self.settle_agent_run().await;
                     if let Err(hook_error) = rg_core::webhook::service::trigger_ci_status(
                         &rg_core::db::Db::new(self.db.clone(), self.db_write.clone()),
                         self.repo_id,
@@ -690,6 +701,7 @@ impl PipelineRunner {
         // else settled (a cancel that raced the last stage) is their outcome,
         // not a second one.
         rg_core::metrics_hook::record_ci_pipeline_finished(pipeline_status);
+        self.settle_agent_run().await;
         if let Err(hook_error) = rg_core::webhook::service::trigger_ci_status(
             &rg_core::db::Db::new(self.db.clone(), self.db_write.clone()),
             self.repo_id,
@@ -1036,6 +1048,11 @@ impl PipelineRunner {
             // whole-graph), so this must not push the stage to `failed`.
             return Ok(Some(false));
         }
+        // The settled log replaced what was streamed live; a subscriber reads
+        // it from the start.
+        if let Some(notifier) = &self.notifications.notifier {
+            notifier.job_log(job.id, &log, true);
+        }
 
         // Post-commit, and only post-commit. The embedded runner is the only
         // executor on a default instance, and it settles its own jobs down here
@@ -1247,7 +1264,7 @@ impl PipelineRunner {
         } else {
             None
         };
-        let (job_environment, secret_values, ignored_variables) = self
+        let (job_environment, secret_values, ignored_variables, egress) = self
             .job_environment(
                 ci_job_token.as_deref(),
                 variables,
@@ -1339,6 +1356,15 @@ impl PipelineRunner {
             return Err(anyhow::anyhow!("{}", msg));
         }
         let has_services = !job_context.services.is_empty();
+        // An agent run's job runs only where its network can be held to the
+        // allowlist: a script in a container (ADR-0001 D8). There is no other
+        // shape of it, and any other would run with an open network.
+        if egress.is_some() && (steps.is_some() || image.is_none() || has_services) {
+            let msg = "This agent run job is not a script in a container, so its network could \
+                       not be held to the run's allowlist; it was not started.";
+            tracing::warn!(job_id, "{}", msg);
+            return Err(anyhow::anyhow!("{}", msg));
+        }
         let exec_future = async {
             if let Some(steps) = &steps {
                 self.run_job_steps(
@@ -1351,10 +1377,18 @@ impl PipelineRunner {
                 )
                 .await
             } else if let Some(img) = image {
-                self.run_job_docker(job_id, script, img, &job_environment)
-                    .await
+                self.run_job_docker(
+                    job_id,
+                    script,
+                    img,
+                    &job_environment,
+                    &secret_values,
+                    egress.as_ref(),
+                )
+                .await
             } else {
-                self.run_job_local(script, &job_environment).await
+                self.run_job_local(job_id, script, &job_environment, &secret_values)
+                    .await
             }
         };
 
@@ -1374,7 +1408,7 @@ impl PipelineRunner {
                         if image.is_some() || has_services {
                             self.remove_job_container(job_id).await;
                         }
-                        let msg = format!("Job timed out after {} seconds", timeout_secs);
+                        let msg = rg_process::job_timed_out_message(timeout_secs);
                         tracing::warn!(job_id, "{}", msg);
                         Ok((-1, msg))
                     }
@@ -1614,8 +1648,10 @@ impl PipelineRunner {
     /// plus CI_JOB_TOKEN for authenticated API access.
     async fn run_job_local(
         &self,
+        job_id: i64,
         script: &str,
         job_environment: &[(String, String)],
+        secret_values: &[String],
     ) -> Result<(i32, String)> {
         #[cfg(unix)]
         let mut cmd = {
@@ -1646,11 +1682,38 @@ impl PipelineRunner {
             c
         };
 
-        let output = rg_process::output_ci_job_in_process_tree(&mut cmd)
+        let output = self
+            .output_with_live_log(job_id, &mut cmd, secret_values)
             .await
             .context("failed to spawn job process")?;
 
         Ok((output.status.code().unwrap_or(-1), output.log()))
+    }
+
+    /// Run `command`, writing its output into the job's log while it runs
+    /// (card_e925c7cedd46): masked with the job's secrets before it reaches
+    /// the database, and announced to the job's WebSocket subscribers. The
+    /// live text is a preview — the log the job settles with replaces it —
+    /// and this returns only once the last of it was written, so none lands
+    /// after that log.
+    async fn output_with_live_log(
+        &self,
+        job_id: i64,
+        command: &mut tokio::process::Command,
+        secret_values: &[String],
+    ) -> std::io::Result<rg_process::CappedJobOutput> {
+        let (live, receiver) = rg_process::live_log::LiveOutput::channel();
+        let mask = rg_core::auth::log_mask::LogMask::new(secret_values);
+        let mut sink = EmbeddedLiveLog {
+            db: &self.db_write,
+            job_id,
+            notifier: self.notifications.notifier.as_deref(),
+        };
+        let (output, ()) = tokio::join!(
+            rg_process::output_ci_job_in_process_tree_live(command, live),
+            rg_process::live_log::forward(receiver, &mask, &mut sink),
+        );
+        output
     }
 
     /// Execute script inside a Docker container.
@@ -1664,6 +1727,8 @@ impl PipelineRunner {
         script: &str,
         image: &str,
         job_environment: &[(String, String)],
+        secret_values: &[String],
+        egress: Option<&rg_process::egress::EgressPolicy>,
     ) -> Result<(i32, String)> {
         let workspace_path = self.workspace_path();
 
@@ -1693,6 +1758,29 @@ impl PipelineRunner {
         let (user, user_notice) =
             rg_process::docker_job::job_user(self.docker_program.as_os_str()).await;
 
+        // An agent run's job sits alone on an internal network with its egress
+        // proxy, which connects only to the run's allowlist (ADR-0001 D8). The
+        // proxy not starting fails the job; it never runs on an open network.
+        let egress = match egress {
+            Some(policy) => {
+                match rg_process::egress::start(
+                    self.docker_program.as_os_str(),
+                    &container_name,
+                    policy,
+                )
+                .await
+                {
+                    Ok(started) => Some(started),
+                    Err(failed) => return Ok((1, failed.log)),
+                }
+            }
+            None => None,
+        };
+        let network = egress
+            .as_ref()
+            .map(rg_process::egress::StartedEgress::network);
+        let proxy = egress.as_ref().map(|_| rg_process::egress::proxy_url());
+
         // The image is found or pulled with the operator's credentials, then
         // `docker run` starts its ID with the job's variables. The hardening,
         // the mount and the environment rules are shared with the external
@@ -1708,24 +1796,39 @@ impl PipelineRunner {
                 variables: job_environment,
                 limits: &self.job_limits,
                 temp: None,
-                network: None,
+                network: network.as_deref(),
                 tool_cache: None,
+                proxy: proxy.as_deref(),
             },
         )
         .await
         {
             Ok(prepared) => prepared,
             Err(rg_process::docker_job::PrepareFailed::Refused(refused)) => {
-                return Err(refused.into())
+                if let Some(started) = egress {
+                    started.stop().await;
+                }
+                return Err(refused.into());
             }
             Err(rg_process::docker_job::PrepareFailed::ImageUnavailable(unavailable)) => {
+                if let Some(started) = egress {
+                    started.stop().await;
+                }
                 return Ok((unavailable.exit_code, unavailable.log));
             }
         };
         let mut command = prepared.command;
-        let output = rg_process::output_ci_job_in_process_tree(&mut command)
-            .await
-            .context("failed to spawn docker run")?;
+        let output = self
+            .output_with_live_log(job_id, &mut command, secret_values)
+            .await;
+        let proxy_stopped = match &egress {
+            Some(started) => started.stopped().await,
+            None => None,
+        };
+        if let Some(started) = egress {
+            started.stop().await;
+        }
+        let output = output.context("failed to spawn docker run")?;
 
         let exit_code = output.status.code().unwrap_or(-1);
         let mut log = output.log();
@@ -1743,6 +1846,10 @@ impl PipelineRunner {
         if let Some(notice) = user_notice {
             log = format!("[plombir-git-runner] {notice}\n{log}");
         }
+        if let Some(stopped) = proxy_stopped {
+            log = format!("{log}\n{stopped}");
+            return Ok((if exit_code == 0 { 1 } else { exit_code }, log));
+        }
 
         Ok((exit_code, log))
     }
@@ -1754,10 +1861,12 @@ impl PipelineRunner {
         environment_id: Option<i64>,
         secret_scope: Option<&std::collections::BTreeSet<String>>,
         token_scopes: &str,
-    ) -> Result<(Vec<(String, String)>, Vec<String>, Vec<String>)> {
+    ) -> Result<JobEnvironment> {
         let pipeline = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
             .await?
             .context("pipeline not found while preparing job environment")?;
+        let agent_credentials = self.agent_run_credentials(&pipeline).await?;
+        let ci_credentials = rg_core::ci::receives_ci_secrets(&pipeline.trigger_type);
         let mut env = std::collections::BTreeMap::new();
         let mut secret_values = Vec::new();
         let mut ignored = std::collections::BTreeSet::new();
@@ -1772,7 +1881,7 @@ impl PipelineRunner {
                 }
             }
         }
-        if self.repo_id > 0 {
+        if self.repo_id > 0 && ci_credentials {
             if let Some(encryption_key) = &self.encryption_key {
                 let key = rg_core::auth::encryption::derive_key(encryption_key);
                 // The repository-wide scope, plus this job's environment's
@@ -1831,19 +1940,31 @@ impl PipelineRunner {
             format!("{repository_owner}/{repository_name}"),
         );
         env.insert("CI_REPOSITORY_OWNER".into(), repository_owner);
-        if let Some(token) = ci_job_token {
+        // An agent run's job holds its attempt's token and no job token: one
+        // would speak for the pipeline's ref (`receives_ci_secrets`).
+        if let Some(token) = ci_job_token.filter(|_| ci_credentials) {
             secret_values.push(token.to_string());
             env.insert("CI_JOB_TOKEN".into(), token.to_string());
         }
         // Only a token that may be exchanged there is told where: a job whose
         // `permissions:` withheld `id-token: write` has nothing to ask it.
-        if let Some(url) = &self.oidc_token_url {
+        if let Some(url) = self.oidc_token_url.as_ref().filter(|_| ci_credentials) {
             if token_scopes
                 .split_whitespace()
                 .any(|scope| scope == rg_core::ci::ID_TOKEN_SCOPE)
             {
                 env.insert("CI_OIDC_TOKEN_URL".into(), url.clone());
             }
+        }
+        // An agent run's model key and its attempt's token (ADR-0001 D5): in
+        // the environment and the mask, nowhere else.
+        let mut egress = None;
+        if let Some(credentials) = agent_credentials {
+            for (name, value) in credentials.variables {
+                env.insert(name, value);
+            }
+            secret_values.extend(credentials.masked);
+            egress = Some(credentials.egress);
         }
         if let Ok(path) = std::env::var("PATH") {
             env.insert("PATH".into(), path);
@@ -1859,7 +1980,66 @@ impl PipelineRunner {
             env.into_iter().collect(),
             secret_values,
             ignored.into_iter().collect(),
+            egress,
         ))
+    }
+
+    /// Hand an agent run the result of the pipeline that carried it
+    /// (`rg_core::agent::run::pipeline_settled`). Logged, never fatal: the
+    /// recovery loop reads the same outcome later.
+    async fn settle_agent_run(&self) {
+        if let Err(error) = rg_core::agent::run::pipeline_settled(
+            &rg_core::db::Db::new(self.db.clone(), self.db_write.clone()),
+            self.pipeline_id,
+        )
+        .await
+        {
+            tracing::error!(
+                pipeline_id = self.pipeline_id,
+                error = %format!("{error:#}"),
+                "an agent run's outcome could not be recorded; recovery will retry"
+            );
+        }
+    }
+
+    /// The model key and attempt token an agent run's job is handed, with
+    /// the token stored — `None` for any other pipeline (ADR-0001 D2, D5;
+    /// card_47195d097b79). An agent job is refused here, with the reason, when
+    /// this runner has no Docker (the command would run on this host) or when
+    /// its attempt is not the run's current one.
+    async fn agent_run_credentials(
+        &self,
+        pipeline: &rg_db::entities::pipeline::Model,
+    ) -> Result<Option<rg_core::agent::job::JobCredentials>> {
+        if pipeline.trigger_type != rg_core::ci::AGENT_RUN_EVENT {
+            return Ok(None);
+        }
+        if !self.docker_enabled {
+            anyhow::bail!(
+                "an agent run runs only in a Docker container, and Docker is disabled on this \
+                 runner (ci.docker = false); it is never run on the host"
+            );
+        }
+        let encryption_key = self
+            .encryption_key
+            .as_deref()
+            .context("an agent run needs the server's encryption key to unseal its model key")?;
+        let server_url = self
+            .oidc_token_url
+            .as_deref()
+            .and_then(|url| url.strip_suffix("/api/v1/ci/oidc/token"));
+        match rg_core::agent::job::job_credentials(&self.db, encryption_key, server_url, pipeline)
+            .await?
+        {
+            None => Ok(None),
+            Some(Err(rg_core::agent::job::NotHandedOut(why))) => {
+                anyhow::bail!("this agent run job was not started: {why}")
+            }
+            Some(Ok(credentials)) => {
+                rg_core::agent::job::store_token(&self.db, &credentials.token).await?;
+                Ok(Some(credentials))
+            }
+        }
     }
 
     fn workspace_path(&self) -> std::path::PathBuf {
@@ -2253,6 +2433,31 @@ fn remove_cache_archive(archive: &std::path::Path, why: &str) {
 /// Prefix used for runner-generated lines so they are distinguishable from the
 /// job script's own output.
 const JOB_NOTICE_PREFIX: &str = "[plombir-git] ";
+
+/// The embedded runner's live log: straight into the job's log, as streamed
+/// pieces, and on to the hub.
+struct EmbeddedLiveLog<'a> {
+    db: &'a sea_orm::DatabaseConnection,
+    job_id: i64,
+    notifier: Option<&'a dyn rg_core::push_hooks::PushNotifier>,
+}
+
+impl rg_process::live_log::LiveSink for EmbeddedLiveLog<'_> {
+    async fn send(&mut self, text: String) -> bool {
+        if let Err(error) = pipeline_ops::stream_job_log(self.db, self.job_id, &text).await {
+            tracing::warn!(
+                job_id = self.job_id,
+                error = %format!("{error:#}"),
+                "a live log piece could not be written; the job's log shows when it ends"
+            );
+            return false;
+        }
+        if let Some(notifier) = self.notifier {
+            notifier.job_log(self.job_id, &text, false);
+        }
+        true
+    }
+}
 
 /// Append runner diagnostics to a job's captured output.
 ///
@@ -2992,6 +3197,377 @@ mod tests {
         cache_runner_on(db, root, repository.id, "refs/heads/main").await
     }
 
+    /// The embedded runner's half of ADR-0001 D8 on a live daemon: an agent
+    /// run's job reaches the one host its allowlist names through the proxy,
+    /// nothing directly, and the proxy and its network go with the job. The
+    /// external runner's own test (`rg-runner/tests/agent_egress_live.rs`)
+    /// covers the rest of the bypasses on the same mechanism.
+    ///
+    /// The proxy image is built from a `plombir-git-runner` binary of this
+    /// tree: `PLOMBIR_GIT_RUNNER_BIN`, or `target/debug/plombir-git-runner`
+    /// once `cargo build -p rg-runner` (or that crate's tests) built it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a Docker daemon, the alpine:3 and ubuntu:24.04 images and a plombir-git-runner build"]
+    async fn the_embedded_runner_holds_an_agent_job_to_its_allowlist() {
+        fn docker(args: &[&str]) -> String {
+            let output = std::process::Command::new("docker")
+                .args(args)
+                .output()
+                .expect("docker runs");
+            assert!(
+                output.status.success(),
+                "docker {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+        let binary = std::env::var_os("PLOMBIR_GIT_RUNNER_BIN")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/debug/plombir-git-runner")
+            });
+        assert!(
+            binary.is_file(),
+            "no runner binary at {}: run `cargo build -p rg-runner` first or set \
+             PLOMBIR_GIT_RUNNER_BIN",
+            binary.display()
+        );
+        let context = tempfile::tempdir().unwrap();
+        std::fs::copy(&binary, context.path().join("plombir-git-runner")).unwrap();
+        std::fs::write(
+            context.path().join("Dockerfile"),
+            "FROM ubuntu:24.04\nCOPY plombir-git-runner /usr/local/bin/plombir-git-runner\n",
+        )
+        .unwrap();
+        let image = format!("plombir-egress-embedded-test:{}", std::process::id());
+        docker(&[
+            "build",
+            "-q",
+            "-t",
+            &image,
+            context.path().to_str().unwrap(),
+        ]);
+
+        let target = format!("plombir-egress-embedded-target-{}", std::process::id());
+        docker(&[
+            "run",
+            "-d",
+            "--name",
+            &target,
+            "alpine:3",
+            "sh",
+            "-c",
+            "while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 7\\r\\n\
+             Connection: close\\r\\n\\r\\nreached' | nc -l -p 8080 >/dev/null; done",
+        ]);
+        let mut ip = String::new();
+        for _ in 0..100 {
+            ip = docker(&[
+                "inspect",
+                "--format",
+                "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+                &target,
+            ]);
+            if ip.parse::<std::net::IpAddr>().is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut runner = cache_runner(temp.path()).await;
+        runner.docker_enabled = true;
+        let policy = rg_process::egress::EgressPolicy {
+            allow: vec![format!("{ip}:8080")],
+            proxy_image: image.clone(),
+        };
+        let script = format!(
+            "set +e\n\
+             echo \"proxied: $(wget -q -T 10 -O- http://{ip}:8080/ 2>&1)\"\n\
+             echo \"direct: $(wget -q -T 5 -Y off -O- http://{ip}:8080/ 2>&1)\"\n\
+             echo \"refused: $(wget -q -T 10 -O- http://example.com/ 2>&1)\"\n"
+        );
+        let job_id = 9_000_001;
+        let outcome = runner
+            .run_job_docker(job_id, &script, "alpine:3", &[], &[], Some(&policy))
+            .await;
+        let _removed = std::process::Command::new("docker")
+            .args(["rm", "-f", &target])
+            .output();
+        let _untagged = std::process::Command::new("docker")
+            .args(["rmi", &image])
+            .output();
+        let (code, log) = outcome.unwrap();
+        eprintln!("job exited {code}:\n{log}");
+        assert_eq!(code, 0, "{log}");
+        let line = |key: &str| {
+            log.lines()
+                .find(|line| line.starts_with(&format!("{key}:")))
+                .unwrap_or_else(|| panic!("no {key} line: {log}"))
+                .to_string()
+        };
+        assert!(line("proxied").contains("reached"), "{log}");
+        assert!(!line("direct").contains("reached"), "{log}");
+        assert!(line("refused").contains("403"), "{log}");
+        let owner = runner.job_container_name(job_id);
+        assert_eq!(
+            docker(&[
+                "network",
+                "ls",
+                "-q",
+                "--filter",
+                &format!("name={owner}-net")
+            ]),
+            "",
+            "the job's network outlived it"
+        );
+    }
+
+    /// ADR-0001 D2, D5 (card_47195d097b79): a job of an agent run's pipeline
+    /// is handed none of the repository's secrets — not even masked into its
+    /// log list, since it never reads them — and exactly the bot's model key
+    /// and a token minted for its attempt, both masked. The same job under
+    /// `push` gets the secret, so the difference is the event's doing.
+    #[tokio::test]
+    async fn an_agent_run_job_is_handed_its_key_and_token_and_no_secret() {
+        use sea_orm::{
+            ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, QueryFilter as _,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut runner = cache_runner(temp.path()).await;
+        let encryption_key = "runner-at-rest-encryption-key";
+        runner.set_encryption_key(encryption_key.into());
+        runner.set_oidc_token_url("https://forge.example/api/v1/ci/oidc/token".into());
+        runner.docker_enabled = true;
+        let key = rg_core::auth::encryption::derive_key(encryption_key);
+        let owner = rg_db::ops::repo_ops::find_by_id(&runner.db, runner.repo_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_id;
+        let encrypted = rg_core::auth::encryption::encrypt("repo-value", &key).unwrap();
+        rg_db::ops::ci_secret_ops::upsert(
+            &runner.db,
+            runner.repo_id,
+            None,
+            "REPO_KEY",
+            &encrypted,
+            owner,
+        )
+        .await
+        .unwrap();
+
+        let read = || async {
+            runner
+                .job_environment(
+                    Some("minted-ci-job-token"),
+                    None,
+                    None,
+                    None,
+                    DEFAULT_CI_TOKEN_SCOPES,
+                )
+                .await
+        };
+        let (variables, masked, _, _) = read().await.unwrap();
+        assert!(variables
+            .iter()
+            .any(|(name, value)| name == "REPO_KEY" && value == "repo-value"));
+        assert!(masked.contains(&"repo-value".to_string()));
+        // Any other pipeline's job holds a job token and where to exchange it.
+        for name in ["CI_JOB_TOKEN", "CI_OIDC_TOKEN_URL"] {
+            assert!(variables.iter().any(|(key, _)| key == name), "{name}");
+        }
+
+        // Turn the pipeline into an agent run's: a bot with a key, its run and
+        // the attempt this pipeline carries.
+        let bot = rg_core::user::bots::create_bot(
+            &runner.db,
+            rg_core::user::service::LdapDirectories {
+                encryption_key: "test-encryption-key",
+                transport_policy: &Default::default(),
+            },
+            owner,
+            "cache-agent",
+            None,
+        )
+        .await
+        .unwrap();
+        rg_core::agent::profile::save(
+            &runner.db,
+            &key,
+            &bot,
+            rg_core::agent::profile::ProfileUpdate {
+                enabled: true,
+                preset: "claude_code".into(),
+                image: Some("ghcr.io/acme/agent:1".into()),
+                command: None,
+                runner_tags: None,
+                model_key: rg_core::agent::profile::ModelKey::Set("sk-model-0123456789".into()),
+                timeout_secs: Some(600),
+                max_runs_per_day: None,
+                max_iterations: None,
+                egress_allow: Vec::new(),
+                repository_ids: vec![runner.repo_id],
+            },
+        )
+        .await
+        .unwrap();
+        let pipeline = rg_db::entities::pipeline::Entity::find_by_id(runner.pipeline_id)
+            .one(&runner.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut agent_run: rg_db::entities::pipeline::ActiveModel = pipeline.into();
+        agent_run.trigger_type = Set(rg_core::ci::AGENT_RUN_EVENT.to_string());
+        agent_run.update(&runner.db).await.unwrap();
+        let run = rg_db::entities::agent_run::ActiveModel {
+            bot_id: Set(bot.id),
+            repository_id: Set(runner.repo_id),
+            iteration: Set(1),
+            triggered_by: Set(owner),
+            trigger_key: Set("test:cache-agent".into()),
+            status: Set("queued".into()),
+            active: Set(Some(true)),
+            write_ref_prefix: Set(Some("refs/heads/agent/cache-agent/".into())),
+            commit_sha: Set(Some("0".repeat(40))),
+            task: Set(Some("# Task".into())),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(&runner.db)
+        .await
+        .unwrap();
+        let attempt = rg_db::entities::agent_run_attempt::ActiveModel {
+            run_id: Set(run.id),
+            attempt: Set(1),
+            pipeline_id: Set(Some(runner.pipeline_id)),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(&runner.db)
+        .await
+        .unwrap();
+
+        let (variables, masked, _, egress) = read().await.unwrap();
+        // The job's network is the run's allowlist (ADR-0001 D8), and the
+        // proxy is the instance's own image.
+        let egress = egress.expect("an agent run's job carries its network policy");
+        let allow = rg_process::egress::AllowList::parse(&egress.allow).unwrap();
+        assert!(
+            allow.admits("registry.npmjs.org", 443),
+            "{:?}",
+            egress.allow
+        );
+        assert!(!allow.admits("example.com", 443), "{:?}", egress.allow);
+        assert_eq!(
+            egress.proxy_image,
+            rg_core::agent::egress::default_proxy_image()
+        );
+        let env: std::collections::BTreeMap<_, _> = variables.into_iter().collect();
+        assert_eq!(
+            env.get("REPO_KEY"),
+            None,
+            "an agent run's job was handed a CI secret"
+        );
+        assert!(
+            !masked.contains(&"repo-value".to_string()),
+            "it read the secret to mask it"
+        );
+        // Its attempt's token is its only credential: a job token would speak
+        // for the pipeline's ref (`rg_core::ci::receives_ci_secrets`).
+        for name in ["CI_JOB_TOKEN", "CI_OIDC_TOKEN_URL"] {
+            assert_eq!(env.get(name), None, "an agent run's job was handed {name}");
+        }
+        assert_eq!(
+            env.get("PLOMBIR_MODEL_KEY").map(String::as_str),
+            Some("sk-model-0123456789")
+        );
+        assert_eq!(
+            env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-model-0123456789"),
+            "the preset's CLI reads the key by its own name"
+        );
+        let token = env
+            .get("PLOMBIR_AGENT_TOKEN")
+            .expect("the run token")
+            .clone();
+        assert!(masked.contains(&token) && masked.contains(&"sk-model-0123456789".to_string()));
+        assert_eq!(
+            env.get("PLOMBIR_REPO_URL").map(String::as_str),
+            Some("https://forge.example/cache-owner/repo.git")
+        );
+        assert_eq!(
+            env.get("PLOMBIR_MCP_URL").map(String::as_str),
+            Some("https://forge.example/api/v1/mcp")
+        );
+        assert_eq!(env.get("PLOMBIR_TASK").map(String::as_str), Some("# Task"));
+        let stored = rg_db::entities::access_token::Entity::find()
+            .filter(rg_db::entities::access_token::Column::AgentRunAttemptId.eq(attempt.id))
+            .all(&runner.db)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1, "the attempt's token is stored once");
+        assert_eq!(stored[0].token_hash, rg_db::token_digest(&token));
+        let running = rg_db::entities::agent_run::Entity::find_by_id(run.id)
+            .one(&runner.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(running.status, "running");
+
+        // Handed out again: the earlier token is gone, the new one stands.
+        let (again, _, _, _) = read().await.unwrap();
+        let second = again
+            .into_iter()
+            .find(|(name, _)| name == "PLOMBIR_AGENT_TOKEN")
+            .unwrap()
+            .1;
+        assert_ne!(second, token);
+        let stored = rg_db::entities::access_token::Entity::find()
+            .filter(rg_db::entities::access_token::Column::AgentRunAttemptId.eq(attempt.id))
+            .all(&runner.db)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].token_hash, rg_db::token_digest(&second));
+
+        // A finished attempt gets nothing, with the reason.
+        let mut finished: rg_db::entities::agent_run_attempt::ActiveModel = attempt.into();
+        finished.finished_at = Set(Some(chrono::Utc::now()));
+        finished.update(&runner.db).await.unwrap();
+        let refused = read().await.expect_err("a finished attempt was handed out");
+        assert!(format!("{refused:#}").contains("has ended"), "{refused:#}");
+
+        // And never without Docker: the command would run on this host. Back
+        // on a fresh attempt, so Docker is the only thing it lacks.
+        let fresh = rg_db::entities::agent_run_attempt::ActiveModel {
+            run_id: Set(run.id),
+            attempt: Set(2),
+            pipeline_id: Set(Some(runner.pipeline_id)),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        };
+        rg_db::entities::agent_run_attempt::Entity::update_many()
+            .col_expr(
+                rg_db::entities::agent_run_attempt::Column::PipelineId,
+                sea_orm::sea_query::Expr::value(Option::<i64>::None),
+            )
+            .exec(&runner.db)
+            .await
+            .unwrap();
+        fresh.insert(&runner.db).await.unwrap();
+        assert!(read().await.is_ok(), "the fresh attempt is not handed out");
+        let mut runner = runner;
+        runner.docker_enabled = false;
+        let refused = runner
+            .job_environment(None, None, None, None, DEFAULT_CI_TOKEN_SCOPES)
+            .await
+            .expect_err("an agent job was prepared for the host");
+        assert!(format!("{refused:#}").contains("Docker"), "{refused:#}");
+    }
+
     /// PR #16: the embedded runner hands a job the repository-wide secrets,
     /// plus its own environment's when it declares one, and the environment's
     /// value of a name both scopes set.
@@ -3050,7 +3626,7 @@ mod tests {
         let read = |environment: Option<i64>| {
             let runner = &runner;
             async move {
-                let (variables, _, _) = runner
+                let (variables, _, _, _) = runner
                     .job_environment(None, None, environment, None, DEFAULT_CI_TOKEN_SCOPES)
                     .await
                     .unwrap();
@@ -3092,7 +3668,7 @@ mod tests {
         // card_e42a6d0af271: an Actions job that names one secret gets that
         // one, and every value is still masked.
         let scope = std::collections::BTreeSet::from(["REPO_KEY".to_string()]);
-        let (variables, masked, _) = runner
+        let (variables, masked, _, _) = runner
             .job_environment(
                 None,
                 None,
@@ -3128,7 +3704,7 @@ mod tests {
             (rg_core::ci::DEFAULT_ACTIONS_JOB_TOKEN_SCOPES, false),
             ("repo:read id-token:write", true),
         ] {
-            let (environment, _, _) = runner
+            let (environment, _, _, _) = runner
                 .job_environment(None, None, None, None, scopes)
                 .await
                 .unwrap();
@@ -3148,7 +3724,7 @@ mod tests {
     async fn reserved_and_invalid_job_variables_are_ignored_by_name() {
         let temp = tempfile::tempdir().unwrap();
         let runner = cache_runner(temp.path()).await;
-        let (environment, _, ignored) = runner
+        let (environment, _, ignored, _) = runner
             .job_environment(
                 None,
                 Some(r#"{"CI":"false","CI_JOB_TOKEN":"forged","BAD-NAME":"x","DEPLOY":"prod"}"#),
@@ -3211,7 +3787,7 @@ mod tests {
                 .find(|(name, _)| name == "CI_EVENT_SCHEDULE")
                 .map(|(_, value)| value.clone())
         };
-        let (environment, _, _) = runner
+        let (environment, _, _, _) = runner
             .job_environment(None, None, None, None, DEFAULT_CI_TOKEN_SCOPES)
             .await
             .unwrap();
@@ -3223,7 +3799,7 @@ mod tests {
                 .map(|(_, value)| value.as_str()),
             Some("schedule")
         );
-        let (environment, _, _) = pushed
+        let (environment, _, _, _) = pushed
             .job_environment(None, None, None, None, DEFAULT_CI_TOKEN_SCOPES)
             .await
             .unwrap();
@@ -3929,6 +4505,11 @@ case "$1" in
   info)
     exit 0
     ;;
+  version)
+    # A daemon an agent run's network may sit on (`rg_process::egress`).
+    echo 29.10.1
+    exit 0
+    ;;
   image)
     # `image inspect --format {{.Id}} -- <image>`: the ID names the image, so
     # `run` below can tell which one it was handed.
@@ -3944,7 +4525,31 @@ case "$1" in
     rm -f "$state/container.live"
     exit 0
     ;;
+  network)
+    # An agent run's internal network (`rg_process::egress`): created,
+    # joined by its proxy, listed as gone.
+    printf '%s\n' "$*" >> "$state/network.args"
+    exit 0
+    ;;
+  ps)
+    exit 0
+    ;;
+  logs)
+    echo "plombir-git egress proxy: listening on 0.0.0.0:3128"
+    exit 0
+    ;;
+  inspect)
+    echo "running 0"
+    exit 0
+    ;;
   run)
+    for arg in "$@"; do
+      if [ "$arg" = "egress-proxy" ]; then
+        printf '%s\n' "$@" > "$state/egress.args"
+        echo proxy-container-id
+        exit 0
+      fi
+    done
     printf '%s\n' "$$" > "$state/client.pid"
     printf '%s\n' "$@" > "$state/run.args"
     for arg in "$@"; do
@@ -4208,6 +4813,167 @@ esac
         assert_process_stops(fixture.pid("client.pid"), "docker client").await;
         assert_process_stops(fixture.pid("container.pid"), "docker container").await;
         assert!(!fixture.root.join("container.live").exists());
+    }
+
+    /// card_f42b96e48e66: the embedded runner hands an agent run the result
+    /// of the pipeline that carried it. A job that exited 0 without the run
+    /// opening a pull request ends the run `failed`, says why, and takes the
+    /// attempt's token with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_embedded_runner_hands_an_agent_run_its_outcome() {
+        use sea_orm::{
+            ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, QueryFilter as _,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = DockerFixture::new(&temp.path().join("fake-docker"));
+        let (mut runner, db, _job) = runner_with_one_job(
+            temp.path(),
+            "agent-outcome",
+            "true",
+            Some("fixture:success"),
+            60,
+        )
+        .await;
+        runner.set_docker_program(&fixture.program);
+        let encryption_key = "runner-at-rest-encryption-key";
+        runner.set_encryption_key(encryption_key.into());
+        runner.set_oidc_token_url("https://forge.example/api/v1/ci/oidc/token".into());
+        let pipeline = rg_db::entities::pipeline::Entity::find_by_id(runner.pipeline_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let owner = rg_db::ops::repo_ops::find_by_id(&db, runner.repo_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_id;
+        let bot = rg_core::user::bots::create_bot(
+            &db,
+            rg_core::user::service::LdapDirectories {
+                encryption_key: "test-encryption-key",
+                transport_policy: &Default::default(),
+            },
+            owner,
+            "outcome-agent",
+            None,
+        )
+        .await
+        .unwrap();
+        rg_core::agent::profile::save(
+            &db,
+            &rg_core::auth::encryption::derive_key(encryption_key),
+            &bot,
+            rg_core::agent::profile::ProfileUpdate {
+                enabled: true,
+                preset: "custom".into(),
+                image: Some("fixture:success".into()),
+                command: Some("true".into()),
+                runner_tags: None,
+                model_key: rg_core::agent::profile::ModelKey::Keep,
+                timeout_secs: Some(600),
+                max_runs_per_day: None,
+                max_iterations: None,
+                egress_allow: Vec::new(),
+                repository_ids: vec![runner.repo_id],
+            },
+        )
+        .await
+        .unwrap();
+        let mut agent_run: rg_db::entities::pipeline::ActiveModel = pipeline.clone().into();
+        agent_run.trigger_type = Set(rg_core::ci::AGENT_RUN_EVENT.to_string());
+        agent_run.update(&db).await.unwrap();
+        let run = rg_db::entities::agent_run::ActiveModel {
+            bot_id: Set(bot.id),
+            repository_id: Set(runner.repo_id),
+            iteration: Set(1),
+            triggered_by: Set(owner),
+            trigger_key: Set("test:outcome-agent".into()),
+            status: Set("queued".into()),
+            active: Set(Some(true)),
+            write_ref_prefix: Set(Some("refs/heads/agent/outcome-agent/".into())),
+            commit_sha: Set(Some(pipeline.commit_sha.clone())),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let attempt = rg_db::entities::agent_run_attempt::ActiveModel {
+            run_id: Set(run.id),
+            attempt: Set(1),
+            pipeline_id: Set(Some(runner.pipeline_id)),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        runner.run().await.unwrap();
+
+        let ended = rg_db::entities::agent_run::Entity::find_by_id(run.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((ended.status.as_str(), ended.active), ("failed", None));
+        assert_eq!(
+            ended.failure_reason.as_deref(),
+            Some("the agent finished without opening a pull request")
+        );
+        assert!(
+            rg_db::entities::access_token::Entity::find()
+                .filter(rg_db::entities::access_token::Column::AgentRunAttemptId.eq(attempt.id))
+                .one(&db)
+                .await
+                .unwrap()
+                .is_none(),
+            "the attempt's token outlived the run"
+        );
+        let run_args = std::fs::read_to_string(fixture.root.join("run.args")).unwrap();
+        assert!(
+            run_args.lines().any(|arg| arg == "PLOMBIR_AGENT_TOKEN"),
+            "{run_args}"
+        );
+        assert!(
+            !run_args.contains("ifp_"),
+            "the token's value is on docker's command line: {run_args}"
+        );
+        // Behind its egress proxy (ADR-0001 D8): the job joined the internal
+        // network the proxy is on, named the proxy in its proxy variables, and
+        // the proxy was held to the run's allowlist.
+        let network = run_args
+            .lines()
+            .skip_while(|arg| *arg != "--network")
+            .nth(1)
+            .unwrap_or_else(|| panic!("the agent's job joined no network: {run_args}"));
+        assert!(network.ends_with("-net"), "{network}");
+        assert!(
+            run_args
+                .lines()
+                .any(|arg| arg == "HTTPS_PROXY=http://plombir-egress:3128"),
+            "{run_args}"
+        );
+        let networks = std::fs::read_to_string(fixture.root.join("network.args")).unwrap();
+        assert!(
+            networks.lines().any(
+                |line| line.starts_with("network create --internal --ipv6=false")
+                    && line.ends_with(network)
+            ),
+            "{networks}"
+        );
+        let egress = std::fs::read_to_string(fixture.root.join("egress.args")).unwrap();
+        assert!(
+            egress.lines().any(|arg| arg == "--allow"),
+            "the proxy was started with no allowlist: {egress}"
+        );
+        assert!(
+            egress.lines().any(|arg| arg == "registry.npmjs.org"),
+            "{egress}"
+        );
     }
 
     /// card_a84b25c9efbe: everything the embedded runner writes about the job
@@ -4509,6 +5275,131 @@ esac
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    /// card_e925c7cedd46: the embedded runner writes a job's output into its
+    /// log while the job runs, tells the job's subscribers, and settles with
+    /// the whole log once — the live text is replaced, not doubled.
+    #[tokio::test]
+    async fn an_embedded_jobs_log_is_written_while_it_runs_and_replaced_once_at_the_end() {
+        #[derive(Default)]
+        struct Heard(std::sync::Mutex<Vec<(String, bool)>>);
+        impl rg_core::push_hooks::PushNotifier for Heard {
+            fn notify(&self, _user_id: i64, _event_type: &str, _data: serde_json::Value) {}
+            fn job_log(&self, _job_id: i64, log: &str, replaced: bool) {
+                self.0.lock().unwrap().push((log.to_string(), replaced));
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let (db, repo, repo_path, commit_sha, user_id) =
+            repo_with_one_commit(temp.path(), "livelog").await;
+        let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+            &db,
+            repo.id,
+            &commit_sha,
+            "refs/heads/main",
+            "manual",
+            Some(user_id),
+        )
+        .await
+        .unwrap();
+        let stage = rg_db::ops::pipeline_ops::create_stage(&db, pipeline.id, "test", 0)
+            .await
+            .unwrap();
+        let marker = temp.path().join("let-the-job-end");
+        let job = rg_db::ops::pipeline_ops::create_job(
+            &db,
+            stage.id,
+            "live",
+            &format!(
+                "echo first-line; while [ ! -e '{}' ]; do sleep 0.05; done; echo last-line",
+                marker.display()
+            ),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let heard = std::sync::Arc::new(Heard::default());
+        let mut runner = PipelineRunner::new_local_only(
+            db.clone(),
+            &temp.path().join("repos"),
+            &repo_path,
+            pipeline.id,
+        );
+        runner.set_repo_id(repo.id);
+        runner.set_allow_host_runner(true);
+        runner.set_notifications(crate::CiNotifications {
+            notifier: Some(heard.clone()),
+            smtp_config: None,
+        });
+        let execution = tokio::spawn(async move { runner.run().await });
+
+        let stored = |db: rg_db::DatabaseConnection| async move {
+            rg_db::ops::pipeline_ops::get_job_log_slice(&db, job.id, 0, 1 << 20)
+                .await
+                .unwrap()
+                .and_then(|slice| slice.content)
+                .unwrap_or_default()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !stored(db.clone()).await.contains("first-line") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the job's first line never reached its log while it ran"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let running = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            running.status, "running",
+            "the line arrived before the job ended"
+        );
+        assert!(
+            heard
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(log, replaced)| !replaced && log.contains("first-line")),
+            "the job's subscribers were told while it ran"
+        );
+
+        std::fs::write(&marker, b"").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), execution)
+            .await
+            .expect("the job ends once its marker exists")
+            .expect("runner task panicked")
+            .expect("the pipeline ran");
+        let settled = await_job_status(&db, job.id, "success").await;
+        assert_eq!(settled.log.as_deref(), Some("first-line\nlast-line\n"));
+        assert_eq!(
+            stored(db.clone()).await,
+            "first-line\nlast-line\n",
+            "the live text was replaced by the settled log, not kept beside it"
+        );
+        assert!(
+            heard
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(log, replaced)| *replaced && log == "first-line\nlast-line\n"),
+            "the subscribers were told the log was replaced"
+        );
     }
 
     /// card_34368880dc20: a planned restart must not cost the pipeline ten

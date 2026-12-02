@@ -627,7 +627,8 @@
       "handler": "api::bots::create_bot",
       "testedIn": [
         "rust",
-        "web"
+        "web",
+        "smoke"
       ],
       "reachedFromUi": true
     },
@@ -691,7 +692,9 @@
       "access": "User",
       "handler": "api::agent_profiles::put_agent_profile",
       "testedIn": [
-        "web"
+        "rust",
+        "web",
+        "smoke"
       ],
       "reachedFromUi": true
     },
@@ -704,6 +707,21 @@
         "web"
       ],
       "reachedFromUi": true
+    },
+    {
+      "method": "GET",
+      "url": "/api/v1/users/bots/{bot}/agent-runs",
+      "access": "User",
+      "handler": "api::agent_runs::list_bot_agent_runs",
+      "testedIn": [
+        "rust",
+        "web",
+        "browser"
+      ],
+      "reachedFromUi": true,
+      "browserScenarios": [
+        "settings-agent-runs"
+      ]
     },
     {
       "method": "GET",
@@ -1462,6 +1480,36 @@
       ]
     },
     {
+      "method": "GET",
+      "url": "/api/v1/repos/{owner}/{name}/issues/{number}/agent-runs",
+      "access": "RepoRead",
+      "handler": "api::agent_runs::list_issue_agent_runs",
+      "testedIn": [
+        "rust",
+        "web",
+        "browser"
+      ],
+      "reachedFromUi": true,
+      "browserScenarios": [
+        "repo-issues"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "/api/v1/repos/{owner}/{name}/agent-runs/{id}/cancel",
+      "access": "RepoAuthRead",
+      "handler": "api::agent_runs::cancel_agent_run",
+      "testedIn": [
+        "rust",
+        "web",
+        "browser"
+      ],
+      "reachedFromUi": true,
+      "browserScenarios": [
+        "agent-run-cancel"
+      ]
+    },
+    {
       "method": "POST",
       "url": "/api/v1/repos/{owner}/{name}/issues/{number}/comments",
       "access": "RepoAuthRead",
@@ -1799,6 +1847,7 @@
       "access": "RepoWrite",
       "handler": "api::pulls::approve_pr_ci",
       "testedIn": [
+        "rust",
         "web"
       ],
       "reachedFromUi": true
@@ -2231,7 +2280,9 @@
       "url": "/api/v1/repos/{owner}/{name}/lfs/locks/verify",
       "access": "Foreign:api/lfs_locks.rs",
       "handler": "api::lfs_locks::verify_locks",
-      "testedIn": [],
+      "testedIn": [
+        "rust"
+      ],
       "reachedFromUi": false
     },
     {
@@ -2696,7 +2747,8 @@
       "access": "RepoWrite",
       "handler": "api::ci::cancel_pipeline",
       "testedIn": [
-        "rust"
+        "rust",
+        "web"
       ],
       "reachedFromUi": true
     },
@@ -3320,6 +3372,7 @@
       "access": "RepoWrite",
       "handler": "api::repo_content::create_branch",
       "testedIn": [
+        "rust",
         "web"
       ],
       "reachedFromUi": true
@@ -3330,6 +3383,7 @@
       "access": "RepoWrite",
       "handler": "api::repo_content::delete_branch",
       "testedIn": [
+        "rust",
         "web",
         "smoke"
       ],
@@ -7924,6 +7978,7 @@
               "handler": "api::repo_content::create_branch",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             },
@@ -8025,6 +8080,7 @@
               "handler": "api::repo_content::delete_branch",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "smoke"
               ]
@@ -10048,7 +10104,7 @@
         {
           "tag": "select",
           "label": "i18n:issues.unassigned",
-          "line": 405,
+          "line": 498,
           "via": null,
           "href": null,
           "handler": null,
@@ -10058,7 +10114,7 @@
         {
           "tag": "select",
           "label": "· `, undefined, formatTranslationFallback(milestone.state))}",
-          "line": 414,
+          "line": 507,
           "via": null,
           "href": null,
           "handler": null,
@@ -10068,7 +10124,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 422,
+          "line": 518,
           "via": null,
           "href": null,
           "handler": "saveLinks",
@@ -10086,6 +10142,182 @@
                 "rust",
                 "web"
               ]
+            },
+            {
+              "symbol": "agentRuns.forIssue",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/{number}/agent-runs",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/agent-runs",
+              "access": "RepoRead",
+              "handler": "api::agent_runs::list_issue_agent_runs",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "issues.comments",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/{number}/comments",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/comments",
+              "access": "RepoRead",
+              "handler": "api::issues::list_comments",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            }
+          ],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
+          "label": "i18n:agent_runs.live_log",
+          "line": 550,
+          "via": null,
+          "href": "agentRunLogHref(`${owner}/${repo}`, run.pipeline_id)",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
+          "label": ")}",
+          "line": 555,
+          "via": null,
+          "href": "`/${owner}/${repo}/pulls/${run.pull_request_number}`",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "button",
+          "label": "i18n:agent_runs.cancelling",
+          "line": 563,
+          "via": null,
+          "href": null,
+          "handler": "() => cancelRun(run)",
+          "calls": [
+            {
+              "symbol": "agentRuns.cancel",
+              "method": "POST",
+              "url": "/api/v1/repos/{owner}/{repo}/agent-runs/{id}/cancel",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/agent-runs/{id}/cancel",
+              "access": "RepoAuthRead",
+              "handler": "api::agent_runs::cancel_agent_run",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web",
+                "browser"
+              ],
+              "browserScenarios": [
+                "agent-run-cancel"
+              ]
+            },
+            {
+              "symbol": "agentRuns.forIssue",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/{number}/agent-runs",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/agent-runs",
+              "access": "RepoRead",
+              "handler": "api::agent_runs::list_issue_agent_runs",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "issues.get",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/{number}",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}",
+              "access": "RepoRead",
+              "handler": "api::issues::get_issue",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "issues.comments",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/{number}/comments",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/comments",
+              "access": "RepoRead",
+              "handler": "api::issues::list_comments",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "milestones.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/milestones",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/milestones",
+              "access": "RepoRead",
+              "handler": "api::issues::list_milestones",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "collaborators.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/collaborators",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/collaborators",
+              "access": "RepoRead",
+              "handler": "api::collaborators::list_collaborators",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "repos.get",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{name}",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}",
+              "access": "RepoRead",
+              "handler": "api::repos::get_repo",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web",
+                "smoke"
+              ]
+            },
+            {
+              "symbol": "labels.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/labels",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/labels",
+              "access": "RepoRead",
+              "handler": "api::labels::list_labels",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
             }
           ],
           "unresolved": false
@@ -10093,7 +10325,7 @@
         {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 453,
+          "line": 601,
           "via": null,
           "href": null,
           "handler": "() => startEdit(comment)",
@@ -10103,7 +10335,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 454,
+          "line": 602,
           "via": null,
           "href": null,
           "handler": "() => askDeleteComment(comment)",
@@ -10113,7 +10345,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 460,
+          "line": 608,
           "via": null,
           "href": null,
           "handler": null,
@@ -10123,7 +10355,7 @@
         {
           "tag": "button",
           "label": "i18n:common.saving",
-          "line": 465,
+          "line": 613,
           "via": null,
           "href": null,
           "handler": "() => saveEdit(comment)",
@@ -10151,7 +10383,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 468,
+          "line": 616,
           "via": null,
           "href": null,
           "handler": "cancelEdit",
@@ -10161,7 +10393,7 @@
         {
           "tag": "form",
           "label": "i18n:issues.comment_placeholder",
-          "line": 482,
+          "line": 630,
           "via": null,
           "href": null,
           "handler": "handleComment",
@@ -10283,6 +10515,24 @@
                 "rust",
                 "web"
               ]
+            },
+            {
+              "symbol": "agentRuns.forIssue",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/{number}/agent-runs",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/agent-runs",
+              "access": "RepoRead",
+              "handler": "api::agent_runs::list_issue_agent_runs",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web",
+                "browser"
+              ],
+              "browserScenarios": [
+                "repo-issues"
+              ]
             }
           ],
           "unresolved": false
@@ -10290,7 +10540,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 483,
+          "line": 631,
           "via": null,
           "href": null,
           "handler": null,
@@ -10300,7 +10550,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.comment",
-          "line": 485,
+          "line": 633,
           "via": null,
           "href": null,
           "handler": null,
@@ -10310,7 +10560,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.close_issue",
-          "line": 487,
+          "line": 635,
           "via": null,
           "href": null,
           "handler": "toggleState",
@@ -10417,6 +10667,20 @@
                 "rust",
                 "web"
               ]
+            },
+            {
+              "symbol": "agentRuns.forIssue",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/{number}/agent-runs",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/agent-runs",
+              "access": "RepoRead",
+              "handler": "api::agent_runs::list_issue_agent_runs",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
             }
           ],
           "unresolved": false
@@ -10424,7 +10688,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.delete.button",
-          "line": 499,
+          "line": 647,
           "via": null,
           "href": null,
           "handler": "() => { issueDeleteOpen = true; issueDeleteError = ''; }",
@@ -10434,7 +10698,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 516,
+          "line": 664,
           "via": null,
           "href": null,
           "handler": "confirmDeleteComment",
@@ -10463,7 +10727,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 519,
+          "line": 667,
           "via": null,
           "href": null,
           "handler": "closeDeleteComment",
@@ -10473,7 +10737,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 532,
+          "line": 680,
           "via": null,
           "href": null,
           "handler": "confirmDeleteIssue",
@@ -10501,7 +10765,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 535,
+          "line": 683,
           "via": null,
           "href": null,
           "handler": "closeDeleteIssue",
@@ -13500,7 +13764,7 @@
         {
           "tag": "form",
           "label": "updateTriggerRef(event.currentTarget.value)} onchange= place",
-          "line": 827,
+          "line": 840,
           "via": null,
           "href": null,
           "handler": "handleTrigger",
@@ -13583,7 +13847,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 856,
+          "line": 869,
           "via": null,
           "href": null,
           "handler": "(event) => setTriggerInput(input.name, event.currentTarget.checked ? 'true' : 'f",
@@ -13593,7 +13857,7 @@
         {
           "tag": "select",
           "label": "",
-          "line": 865,
+          "line": 878,
           "via": null,
           "href": null,
           "handler": "(event) => setTriggerInput(input.name, event.currentTarget.value)",
@@ -13603,7 +13867,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.starting",
-          "line": 893,
+          "line": 906,
           "via": null,
           "href": null,
           "handler": null,
@@ -13613,7 +13877,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.retry",
-          "line": 956,
+          "line": 969,
           "via": null,
           "href": null,
           "handler": "() => handleRetry(selectedPipeline.id)",
@@ -13680,7 +13944,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.cancel",
-          "line": 959,
+          "line": 972,
           "via": null,
           "href": null,
           "handler": "() => handleCancel(selectedPipeline.id)",
@@ -13695,7 +13959,8 @@
               "handler": "api::ci::cancel_pipeline",
               "matched": true,
               "testedIn": [
-                "rust"
+                "rust",
+                "web"
               ]
             }
           ],
@@ -13704,7 +13969,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.play_manual",
-          "line": 1020,
+          "line": 1033,
           "via": null,
           "href": null,
           "handler": "(event) => { event.stopPropagation(); handlePlay(job.id); }",
@@ -13756,7 +14021,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.approval_recorded",
-          "line": 1023,
+          "line": 1036,
           "via": null,
           "href": null,
           "handler": "(event) => { event.stopPropagation(); handleApprove(job.id); }",
@@ -13808,7 +14073,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.artifact_downloading",
-          "line": 1059,
+          "line": 1072,
           "via": null,
           "href": null,
           "handler": "() => downloadArtifact(artifact)",
@@ -13833,7 +14098,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.artifact_deleting",
-          "line": 1065,
+          "line": 1078,
           "via": null,
           "href": null,
           "handler": "() => deleteArtifact(artifact)",
@@ -13858,7 +14123,7 @@
         {
           "tag": "button",
           "label": "✕",
-          "line": 1103,
+          "line": 1116,
           "via": null,
           "href": null,
           "handler": "closeLog",
@@ -13868,7 +14133,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.log.all_steps",
-          "line": 1113,
+          "line": 1126,
           "via": null,
           "href": null,
           "handler": "() => showStep(null)",
@@ -13893,7 +14158,7 @@
         {
           "tag": "button",
           "label": ".",
-          "line": 1121,
+          "line": 1134,
           "via": null,
           "href": null,
           "handler": "() => showStep(step.number)",
@@ -14812,7 +15077,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 677,
+          "line": 685,
           "via": null,
           "href": null,
           "handler": "reloadPR",
@@ -14921,7 +15186,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.mark_ready",
-          "line": 698,
+          "line": 706,
           "via": null,
           "href": null,
           "handler": "toggleDraft",
@@ -14950,7 +15215,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.conversation",
-          "line": 718,
+          "line": 726,
           "via": null,
           "href": null,
           "handler": "() => activeTab = 'conversation'",
@@ -14960,7 +15225,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.changes",
-          "line": 721,
+          "line": 729,
           "via": null,
           "href": null,
           "handler": "() => activeTab = 'diff'",
@@ -14970,7 +15235,7 @@
         {
           "tag": "button",
           "label": "( )",
-          "line": 724,
+          "line": 732,
           "via": null,
           "href": null,
           "handler": "() => activeTab = 'review'",
@@ -14980,7 +15245,7 @@
         {
           "tag": "button",
           "label": "×",
-          "line": 743,
+          "line": 751,
           "via": null,
           "href": null,
           "handler": "() => removeReviewer(reviewer.username)",
@@ -15008,7 +15273,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.reviewers.request",
-          "line": 758,
+          "line": 766,
           "via": null,
           "href": null,
           "handler": "requestReviewer",
@@ -15050,7 +15315,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.fork_ci.approving",
-          "line": 773,
+          "line": 781,
           "via": null,
           "href": null,
           "handler": "approveForkCi",
@@ -15065,6 +15330,7 @@
               "handler": "api::pulls::approve_pr_ci",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             },
@@ -15172,7 +15438,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.fork_ci.approving",
-          "line": 781,
+          "line": 789,
           "via": null,
           "href": null,
           "handler": "approveForkCi",
@@ -15187,6 +15453,7 @@
               "handler": "api::pulls::approve_pr_ci",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             },
@@ -15294,7 +15561,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.leave_queue",
-          "line": 812,
+          "line": 820,
           "via": null,
           "href": null,
           "handler": "cancelQueuedMerge",
@@ -15419,7 +15686,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.disable_auto",
-          "line": 825,
+          "line": 833,
           "via": null,
           "href": null,
           "handler": "disableAutoMerge",
@@ -15446,7 +15713,7 @@
         {
           "tag": "select",
           "label": "i18n:pulls.merge.strategy.merge",
-          "line": 832,
+          "line": 840,
           "via": null,
           "href": null,
           "handler": null,
@@ -15456,7 +15723,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.merging",
-          "line": 837,
+          "line": 845,
           "via": null,
           "href": null,
           "handler": "handleMerge",
@@ -15579,7 +15846,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.enabling_auto",
-          "line": 840,
+          "line": 848,
           "via": null,
           "href": null,
           "handler": "enableAutoMerge",
@@ -15705,7 +15972,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.joining_queue",
-          "line": 843,
+          "line": 851,
           "via": null,
           "href": null,
           "handler": "enqueueMerge",
@@ -15831,7 +16098,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 848,
+          "line": 856,
           "via": null,
           "href": null,
           "handler": null,
@@ -15841,7 +16108,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.review.dismissing",
-          "line": 895,
+          "line": 903,
           "via": null,
           "href": null,
           "handler": "() => dismissReview(verdict.id)",
@@ -15964,7 +16231,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.review.dismiss_cancel",
-          "line": 902,
+          "line": 910,
           "via": null,
           "href": null,
           "handler": "cancelDismissal",
@@ -15974,7 +16241,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.review.dismiss",
-          "line": 905,
+          "line": 913,
           "via": null,
           "href": null,
           "handler": "() => startDismissal(verdict.id)",
@@ -15984,7 +16251,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.suggestion.applying_selected",
-          "line": 919,
+          "line": 927,
           "via": null,
           "href": null,
           "handler": "applySelectedSuggestions",
@@ -16106,7 +16373,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 944,
+          "line": 952,
           "via": null,
           "href": null,
           "handler": "() => toggleSuggestionSelection(comment.id)",
@@ -16116,7 +16383,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.suggestion.apply",
-          "line": 961,
+          "line": 969,
           "via": null,
           "href": null,
           "handler": "() => applySuggestion(comment)",
@@ -16238,7 +16505,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.threads.reopen",
-          "line": 973,
+          "line": 981,
           "via": null,
           "href": null,
           "handler": "() => setThreadResolved(comment, !comment.resolved_at)",
@@ -16274,7 +16541,7 @@
         {
           "tag": "button",
           "label": "+",
-          "line": 1014,
+          "line": 1022,
           "via": null,
           "href": null,
           "handler": "() => startInlineComment(target, line.content)",
@@ -16284,7 +16551,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.suggestion.apply",
-          "line": 1035,
+          "line": 1043,
           "via": null,
           "href": null,
           "handler": "() => applySuggestion(comment)",
@@ -16406,7 +16673,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.threads.reopen",
-          "line": 1045,
+          "line": 1053,
           "via": null,
           "href": null,
           "handler": "() => setThreadResolved(comment, !comment.resolved_at)",
@@ -16447,7 +16714,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 1053,
+          "line": 1061,
           "via": null,
           "href": null,
           "handler": null,
@@ -16457,7 +16724,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 1055,
+          "line": 1063,
           "via": null,
           "href": null,
           "handler": null,
@@ -16467,7 +16734,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 1061,
+          "line": 1069,
           "via": null,
           "href": null,
           "handler": null,
@@ -16477,7 +16744,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.diff.submit_comment",
-          "line": 1065,
+          "line": 1073,
           "via": null,
           "href": null,
           "handler": "submitInlineComment",
@@ -16519,7 +16786,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1066,
+          "line": 1074,
           "via": null,
           "href": null,
           "handler": "() => commentTarget = null",
@@ -16529,7 +16796,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 1077,
+          "line": 1085,
           "via": null,
           "href": null,
           "handler": "reloadPR",
@@ -16638,26 +16905,6 @@
         {
           "tag": "input",
           "label": "",
-          "line": 1091,
-          "via": null,
-          "href": null,
-          "handler": null,
-          "calls": [],
-          "unresolved": false
-        },
-        {
-          "tag": "input",
-          "label": "",
-          "line": 1095,
-          "via": null,
-          "href": null,
-          "handler": null,
-          "calls": [],
-          "unresolved": false
-        },
-        {
-          "tag": "input",
-          "label": "",
           "line": 1099,
           "via": null,
           "href": null,
@@ -16666,7 +16913,7 @@
           "unresolved": false
         },
         {
-          "tag": "textarea",
+          "tag": "input",
           "label": "",
           "line": 1103,
           "via": null,
@@ -16676,9 +16923,29 @@
           "unresolved": false
         },
         {
+          "tag": "input",
+          "label": "",
+          "line": 1107,
+          "via": null,
+          "href": null,
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "textarea",
+          "label": "",
+          "line": 1111,
+          "via": null,
+          "href": null,
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
           "tag": "button",
           "label": "i18n:pulls.review.submit",
-          "line": 1104,
+          "line": 1112,
           "via": null,
           "href": null,
           "handler": "handleSubmitReview",
@@ -16832,7 +17099,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.delete.button",
-          "line": 1114,
+          "line": 1122,
           "via": null,
           "href": null,
           "handler": "() => { prDeleteOpen = true; prDeleteError = ''; }",
@@ -16842,7 +17109,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 1132,
+          "line": 1140,
           "via": null,
           "href": null,
           "handler": null,
@@ -16852,7 +17119,7 @@
         {
           "tag": "button",
           "label": "i18n:common.saving",
-          "line": 1137,
+          "line": 1145,
           "via": null,
           "href": null,
           "handler": "() => saveEdit(comment)",
@@ -16880,7 +17147,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1140,
+          "line": 1148,
           "via": null,
           "href": null,
           "handler": "cancelEdit",
@@ -16890,7 +17157,7 @@
         {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 1150,
+          "line": 1158,
           "via": null,
           "href": null,
           "handler": "() => startEdit(comment)",
@@ -16900,7 +17167,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 1151,
+          "line": 1159,
           "via": null,
           "href": null,
           "handler": "() => askDeleteComment(comment)",
@@ -16910,7 +17177,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 1166,
+          "line": 1174,
           "via": null,
           "href": null,
           "handler": "confirmDeleteComment",
@@ -16938,7 +17205,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1169,
+          "line": 1177,
           "via": null,
           "href": null,
           "handler": "closeDeleteComment",
@@ -16948,7 +17215,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 1182,
+          "line": 1190,
           "via": null,
           "href": null,
           "handler": "confirmDeletePr",
@@ -16976,7 +17243,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1185,
+          "line": 1193,
           "via": null,
           "href": null,
           "handler": "closeDeletePr",
@@ -17724,7 +17991,32 @@
         {
           "tag": "button",
           "label": "i18n:releases.attestation.signing",
-          "line": 630,
+          "line": 637,
+          "via": null,
+          "href": null,
+          "handler": "() => handleSignAsset(asset)",
+          "calls": [
+            {
+              "symbol": "releases.attestation.sign",
+              "method": "POST",
+              "url": "/api/v1/repos/{owner}/{repo}/releases/assets/{assetId}/attestation",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/releases/assets/{asset_id}/attestation",
+              "access": "RepoWrite",
+              "handler": "api::releases::sign_asset_attestation",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            }
+          ],
+          "unresolved": false
+        },
+        {
+          "tag": "button",
+          "label": "i18n:releases.attestation.signing",
+          "line": 649,
           "via": null,
           "href": null,
           "handler": "() => handleSignAsset(asset)",
@@ -17749,7 +18041,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 656,
+          "line": 675,
           "via": null,
           "href": null,
           "handler": "() => handleAssetDelete(release.id, asset.id)",
@@ -17778,7 +18070,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 664,
+          "line": 683,
           "via": null,
           "href": null,
           "handler": "() => (confirmDeleteAssetId = null)",
@@ -17788,7 +18080,7 @@
         {
           "tag": "button",
           "label": "i18n:releases.asset_delete",
-          "line": 669,
+          "line": 688,
           "via": null,
           "href": null,
           "handler": "() => (confirmDeleteAssetId = asset.id)",
@@ -17798,7 +18090,7 @@
         {
           "tag": "a",
           "label": "i18n:releases.browse_files",
-          "line": 685,
+          "line": 704,
           "via": null,
           "href": "buildBrowseLink(release.tag_name)",
           "handler": null,
@@ -17808,7 +18100,7 @@
         {
           "tag": "a",
           "label": "i18n:releases.edit",
-          "line": 687,
+          "line": 706,
           "via": null,
           "href": "buildEditReleaseLink(release.id)",
           "handler": null,
@@ -17818,7 +18110,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 693,
+          "line": 712,
           "via": null,
           "href": null,
           "handler": "() => handleDelete(release.id)",
@@ -17918,7 +18210,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 696,
+          "line": 715,
           "via": null,
           "href": null,
           "handler": "cancelDelete",
@@ -17928,7 +18220,7 @@
         {
           "tag": "button",
           "label": "i18n:releases.delete",
-          "line": 699,
+          "line": 718,
           "via": null,
           "href": null,
           "handler": "() => showConfirm(release.id)",
@@ -17938,7 +18230,7 @@
         {
           "tag": "button",
           "label": "i18n:common.previous",
-          "line": 708,
+          "line": 727,
           "via": null,
           "href": null,
           "handler": "() => changePage(currentPage - 1)",
@@ -18020,7 +18312,7 @@
         {
           "tag": "button",
           "label": "i18n:common.next",
-          "line": 716,
+          "line": 735,
           "via": null,
           "href": null,
           "handler": "() => changePage(currentPage + 1)",
@@ -28408,7 +28700,8 @@
               "matched": true,
               "testedIn": [
                 "rust",
-                "web"
+                "web",
+                "smoke"
               ]
             },
             {
@@ -28449,9 +28742,19 @@
           "unresolved": false
         },
         {
+          "tag": "a",
+          "label": "i18n:agent_runs.view_runs",
+          "line": 289,
+          "via": null,
+          "href": "`/settings/agents/${encodeURIComponent(bot.username)}/runs`",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
           "tag": "button",
           "label": "i18n:common.close",
-          "line": 289,
+          "line": 292,
           "via": null,
           "href": null,
           "handler": "() => openTokens(bot)",
@@ -28476,7 +28779,7 @@
         {
           "tag": "button",
           "label": "i18n:agents.deleting",
-          "line": 292,
+          "line": 295,
           "via": null,
           "href": null,
           "handler": "() => deleteBot(bot)",
@@ -28515,7 +28818,7 @@
         {
           "tag": "form",
           "label": "i18n:agents.token_name",
-          "line": 318,
+          "line": 321,
           "via": null,
           "href": null,
           "handler": "mintToken",
@@ -28554,7 +28857,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 329,
+          "line": 332,
           "via": null,
           "href": null,
           "handler": null,
@@ -28564,7 +28867,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 336,
+          "line": 339,
           "via": null,
           "href": null,
           "handler": null,
@@ -28574,7 +28877,7 @@
         {
           "tag": "button",
           "label": "i18n:agents.creating",
-          "line": 340,
+          "line": 343,
           "via": null,
           "href": null,
           "handler": null,
@@ -28584,7 +28887,7 @@
         {
           "tag": "button",
           "label": "i18n:agents.revoking",
-          "line": 374,
+          "line": 377,
           "via": null,
           "href": null,
           "handler": "() => revokeToken(token)",
@@ -28632,7 +28935,7 @@
         {
           "tag": "form",
           "label": "i18n:agents.profile.enabled",
-          "line": 185,
+          "line": 188,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": "save",
@@ -28647,7 +28950,9 @@
               "handler": "api::agent_profiles::put_agent_profile",
               "matched": true,
               "testedIn": [
-                "web"
+                "rust",
+                "web",
+                "smoke"
               ]
             }
           ],
@@ -28656,7 +28961,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 187,
+          "line": 190,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28666,7 +28971,7 @@
         {
           "tag": "select",
           "label": "",
-          "line": 192,
+          "line": 195,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28676,7 +28981,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 205,
+          "line": 208,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28686,7 +28991,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 220,
+          "line": 223,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28696,7 +29001,17 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 226,
+          "line": 229,
+          "via": "AgentProfilePanel",
+          "href": null,
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "textarea",
+          "label": "",
+          "line": 234,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28706,7 +29021,7 @@
         {
           "tag": "button",
           "label": "i18n:agents.profile.saving",
-          "line": 246,
+          "line": 259,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": null,
@@ -28716,7 +29031,7 @@
         {
           "tag": "button",
           "label": "i18n:agents.deleting",
-          "line": 250,
+          "line": 263,
           "via": "AgentProfilePanel",
           "href": null,
           "handler": "remove",
@@ -28786,6 +29101,112 @@
             "rust",
             "web",
             "smoke"
+          ]
+        }
+      ]
+    },
+    {
+      "route": "/settings/agents/[bot]/runs",
+      "file": "web/src/routes/settings/agents/[bot]/runs/+page.svelte",
+      "admin": false,
+      "controls": [
+        {
+          "tag": "a",
+          "label": "i18n:agent_runs.back",
+          "line": 83,
+          "via": null,
+          "href": "/settings/agents",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
+          "label": "",
+          "line": 119,
+          "via": null,
+          "href": "`/${run.repository}`",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
+          "label": ")}",
+          "line": 121,
+          "via": null,
+          "href": "`/${run.repository}/issues/${run.issue_number}`",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
+          "label": ")}",
+          "line": 129,
+          "via": null,
+          "href": "`/${run.repository}/pulls/${run.pull_request_number}`",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
+          "label": "i18n:agent_runs.live_log",
+          "line": 138,
+          "via": null,
+          "href": "agentRunLogHref(run.repository, run.pipeline_id)",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "button",
+          "label": "i18n:agent_runs.cancelling",
+          "line": 148,
+          "via": null,
+          "href": null,
+          "handler": "() => cancelRun(run)",
+          "calls": [
+            {
+              "symbol": "agentRuns.cancel",
+              "method": "POST",
+              "url": "/api/v1/repos/{owner}/{repo}/agent-runs/{id}/cancel",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/agent-runs/{id}/cancel",
+              "access": "RepoAuthRead",
+              "handler": "api::agent_runs::cancel_agent_run",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web",
+                "browser"
+              ],
+              "browserScenarios": [
+                "agent-run-cancel"
+              ]
+            }
+          ],
+          "unresolved": false
+        }
+      ],
+      "passive": [
+        {
+          "symbol": "agentRuns.forBot",
+          "method": "GET",
+          "url": "/api/v1/users/bots/{bot}/agent-runs",
+          "opaque": false,
+          "routeUrl": "/api/v1/users/bots/{bot}/agent-runs",
+          "access": "User",
+          "handler": "api::agent_runs::list_bot_agent_runs",
+          "matched": true,
+          "testedIn": [
+            "rust",
+            "web",
+            "browser"
+          ],
+          "browserScenarios": [
+            "settings-agent-runs"
           ]
         }
       ]
@@ -30355,10 +30776,10 @@
       "owner",
       "outsider"
     ],
-    "scenarios": 52,
-    "inventoryEntries": 858,
-    "coveredEntries": 197,
-    "coveredRoutes": 187,
-    "maxUiRoutesWithoutFrontendTest": 22
+    "scenarios": 54,
+    "inventoryEntries": 873,
+    "coveredEntries": 201,
+    "coveredRoutes": 190,
+    "maxUiRoutesWithoutFrontendTest": 21
   }
 }

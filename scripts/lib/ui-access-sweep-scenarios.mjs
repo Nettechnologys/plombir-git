@@ -692,10 +692,82 @@ const repoIssues = privileged(
     [`${surfaceApi(context)}/issues`, { method: 'POST', json: { title: 'Denied issue' } }],
     [`${surfaceApi(context)}/issues/${context.fixture.surfaceIssueNumber}`],
     [`${surfaceApi(context)}/issues/${context.fixture.surfaceIssueNumber}/comments`],
+    [`${surfaceApi(context)}/issues/${context.fixture.surfaceIssueNumber}/agent-runs`],
     [`${surfaceApi(context)}/milestones`],
     [`${surfaceApi(context)}/collaborators`],
     [`${surfaceApi(context)}/issues/${context.fixture.surfaceIssueNumber}`, { method: 'PATCH', json: { state: 'closed' } }],
     [`${surfaceApi(context)}/issues/${context.fixture.surfaceIssueNumber}/comments`, { method: 'POST', json: { body: 'Denied comment' } }],
+  ]),
+);
+
+// card_f07e83bd6bf4: a bot's owner reads every run of it on a page of its
+// own. A bot's runs are its owner's, so each persona opens its own bot's page;
+// the stand starts no agent run (no runner, no public address), so the page
+// says the bot has not run yet.
+async function settingsAgentRuns(context) {
+  await context.navigate(`/settings/agents/${context.username}-agent/runs`);
+  await context.waitForText('.agent-runs-page', 'has not run yet');
+}
+
+// card_c0dbf246d601: an agent run is cancelled from the issue it works on
+// and from its bot's page of runs. The stand cannot run an agent — no runner
+// takes the job — but it starts one: `ui-access-sweep-e2e.sh` turns agent runs
+// and external runners on and names a public address no container needs to
+// reach, so an assignment queues a run that waits. The owner sets the run's
+// preconditions up through the API (the bot writes here, its profile lists the
+// repository), assigns an issue, cancels that run on the issue page, assigns
+// another and cancels it on the bot's page. The outsider sends the same cancel
+// first, while the run is still live; the private repository conceals it.
+async function startAgentRun(context, bot, title) {
+  const issue = await context.fetchJson(surfaceApi(context, '/issues'), {
+    method: 'POST',
+    json: { title },
+  });
+  if (!issue?.number) throw new Error(`${title}: the issue was not created`);
+  await context.fetchJson(surfaceApi(context, `/issues/${issue.number}`), {
+    method: 'PATCH',
+    json: { assignee: bot },
+  });
+  const runs = await context.fetchJson(surfaceApi(context, `/issues/${issue.number}/agent-runs`));
+  const run = runs?.find((candidate) => candidate.active);
+  if (!run) {
+    const said = await context.fetchJson(surfaceApi(context, `/issues/${issue.number}/comments`));
+    throw new Error(`${title}: assigning the bot started no run: ${JSON.stringify(said?.map((c) => c.body))}`);
+  }
+  return { issue: issue.number, run: run.id };
+}
+
+const agentRunCancel = privileged(
+  async (context) => {
+    const bot = `${context.username}-agent`;
+    await context.fetchJson(surfaceApi(context, '/collaborators'), {
+      method: 'POST',
+      json: { username: bot, permission: 'write' },
+    });
+    await context.fetchJson(`/api/v1/users/bots/${bot}/agent`, {
+      method: 'PUT',
+      json: {
+        enabled: true,
+        preset: 'custom',
+        image: 'alpine:3',
+        command: 'true',
+        repositories: [`${context.ownerUsername}/${context.ownerRepository}`],
+      },
+    });
+
+    const onIssue = await startAgentRun(context, bot, 'Agent run cancelled on its issue');
+    context.fixture.agentRunId = onIssue.run;
+    await context.navigate(surfacePage(context, `/issues/${onIssue.issue}`));
+    await context.click('.agent-runs .cancel-run');
+    await context.waitForText('.agent-runs', 'Cancelled');
+
+    const onBotPage = await startAgentRun(context, bot, 'Agent run cancelled on its bot page');
+    await context.navigate(`/settings/agents/${bot}/runs`);
+    await context.click(`.run-table [data-run="${onBotPage.run}"] .cancel-run`);
+    await context.waitForText(`.run-table [data-run="${onBotPage.run}"]`, 'Cancelled');
+  },
+  (context) => requestSequence(context, [
+    [surfaceApi(context, `/agent-runs/${context.fixture.agentRunId ?? 1}/cancel`), { method: 'POST' }],
   ]),
 );
 
@@ -1578,6 +1650,8 @@ export const UI_ACCESS_SWEEP_SCENARIOS = new Map([
   ['repo-fork', repoFork],
   ['repo-issues', repoIssues],
   ['repo-issue-moderation', repoIssueModeration],
+  ['settings-agent-runs', settingsAgentRuns],
+  ['agent-run-cancel', agentRunCancel],
   ['repo-milestones', repoMilestones],
   ['repo-boards', repoBoards],
   ['repo-time-tracking', repoTimeTracking],

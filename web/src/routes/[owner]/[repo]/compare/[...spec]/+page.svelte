@@ -5,13 +5,13 @@
   // forks; a spec with no `...` names only the head and compares it against the
   // default branch.
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import DiffFileList from '$lib/components/DiffFileList.svelte';
-  import { pulls, repos } from '$lib/api/client.svelte';
-  import type { CompareResult } from '$lib/api/pulls';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
-  import { formatHeadRef, newPullHref, parseCompareSpec, type CompareSpec } from '$lib/pullHeadRef';
-  import { createT, formatDate } from '$lib/i18n';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import DiffFileList from '#lib/components/DiffFileList.svelte';
+  import { pulls, repos } from '#lib/api/client.svelte';
+  import type { CompareResult } from '#lib/api/pulls';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
+  import { formatHeadRef, newPullHref, parseCompareSpec, type CompareSpec } from '#lib/pullHeadRef';
+  import { createT, formatDate } from '#lib/i18n';
 
   const t = createT();
 

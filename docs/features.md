@@ -50,8 +50,13 @@ fails the entry and cancels its previous pipeline. After approving the current
 head, enqueue the pull request again.
 
 Auto-merge uses the same approval check and remains pending until the current
-fork head has been approved. A new push needs a new approval before that
-automatic merge can complete. If the request to enable auto-merge returns an
+fork head has been approved. Approving a head's CI is not agreeing to merge
+it: when someone without write access to the base repository — the fork's
+author, typically — pushes a new head, auto-merge is turned off and a
+merge-queue entry is cancelled, each with a timeline event whose reason is
+`push_without_write_access`. A push by a maintainer who can write to the base
+keeps both. Re-enable auto-merge or enqueue again once you have looked at the
+new head. If the request to enable auto-merge returns an
 error, its attempt is cleared. A failed background attempt can retry, but cannot
 restore an authorization the user has canceled.
 

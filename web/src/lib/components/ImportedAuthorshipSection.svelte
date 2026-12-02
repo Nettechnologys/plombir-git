@@ -4,9 +4,9 @@
   // account (card_2a006cf365f6). Nothing moves on sign-in by itself: the list
   // is a question, and each repository is taken back only after the person
   // confirms it. Renders nothing when there is nothing to take back.
-  import { auth, type ClaimableImportedRepository } from '$lib/api/client.svelte';
-  import { createT } from '$lib/i18n';
-  import type { Confirmer } from '$lib/confirm.svelte';
+  import { auth, type ClaimableImportedRepository } from '#lib/api/client.svelte';
+  import { createT } from '#lib/i18n';
+  import type { Confirmer } from '#lib/confirm.svelte';
 
   const t = createT();
 

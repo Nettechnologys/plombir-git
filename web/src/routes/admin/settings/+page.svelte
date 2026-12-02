@@ -1,19 +1,19 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { untrack } from 'svelte';
-  import { setBanner, clearBanner } from '$lib/stores/instance.svelte';
-  import { isAuthReady, isLoggedIn, isAdmin } from '$lib/stores/auth.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
+  import { setBanner, clearBanner } from '#lib/stores/instance.svelte';
+  import { isAuthReady, isLoggedIn, isAdmin } from '#lib/stores/auth.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import {
     admin,
     type AdminSettings,
     type AdminSsoProvider,
     type LoginAttemptEntry,
     type SsoProviderPayload,
-  } from '$lib/api/client.svelte';
-  import { createT, formatDateTime } from '$lib/i18n';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  } from '#lib/api/client.svelte';
+  import { createT, formatDateTime } from '#lib/i18n';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();

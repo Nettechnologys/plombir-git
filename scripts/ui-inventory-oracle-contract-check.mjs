@@ -105,7 +105,7 @@ expect(
 );
 
 const clientSymbolDriven = testSourceView('fixture.ts', `
-import { search } from '$lib/api/client.svelte';
+import { search } from '#lib/api/client.svelte';
 search.search.mockResolvedValueOnce(page);
 expect(search.search).toHaveBeenNthCalledWith(3, 'current', 'wiki', 3, 20);
 `);
@@ -120,7 +120,7 @@ expect(
 );
 
 const symbolInProse = testSourceView('fixture.ts', `
-import { search } from '$lib/api/client.svelte';
+import { search } from '#lib/api/client.svelte';
 const described = 'search.search(query) is the call behind this page';
 `);
 expect(
@@ -595,7 +595,7 @@ expect(
 
 const directTransportPage = parsePageInventory(`
 <script lang="ts">
-  import { withApiBase, withBackendBase } from '$lib/api/_base';
+  import { withApiBase, withBackendBase } from '#lib/api/_base';
   async function checkBackendReadiness() {
     await fetch(withBackendBase('/health'), { cache: 'no-store' });
     const navigationOnly = withApiBase('/not-fetched');
@@ -620,7 +620,7 @@ expect(
 // segment even though the archive endpoint appends a static `.zip` suffix.
 const archiveComponent = parsePageInventory(`
 <script lang="ts">
-  import { downloadApiFile } from '$lib/api/_base';
+  import { downloadApiFile } from '#lib/api/_base';
   let { owner, repo, archiveRef } = $props();
   async function downloadArchive() {
     await downloadApiFile(
@@ -644,7 +644,7 @@ expect(
 
 const opaqueArchiveComponent = parsePageInventory(`
 <script lang="ts">
-  import { downloadApiFile } from '$lib/api/_base';
+  import { downloadApiFile } from '#lib/api/_base';
   async function downloadArchive() {
     await downloadApiFile(
       \`/repos/\${encodeURIComponent(owner)}/\${encodeURIComponent(repo)}/archive/\${encodeURIComponent(resolveArchiveRef())}.zip\`,
@@ -662,7 +662,7 @@ expect(
 
 const page = parsePageInventory(`
 <script lang="ts">
-  import { a } from '$lib/api/client.svelte';
+  import { a } from '#lib/api/client.svelte';
   async function load() { await a.b.c(); }
   load();
 </script>
@@ -678,7 +678,7 @@ expect(
 // A call only a control's own helper makes stays a control call.
 const sharedPage = parsePageInventory(`
 <script lang="ts">
-  import { repos } from '$lib/api/client.svelte';
+  import { repos } from '#lib/api/client.svelte';
   async function load() { await repos.tree('o', 'r'); await retryHelper(); }
   async function retryHelper() { await repos.tree('o', 'r', 'main', 'docs'); await repos.blob('o', 'r', 'x'); }
   $effect(() => { load(); });

@@ -55,6 +55,12 @@ pub struct PullRequestResponse {
     /// The pull request's page in the web app, when `external_url` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub html_url: Option<String>,
+    /// Its head holds what an agent run wrote, so its CI waits for a person to
+    /// approve each head, as a fork's does (ADR-0001 D4,
+    /// `rg_core::pull_request::ci::holds_agent_writes`). Answered on the pull
+    /// request itself, left out of listings.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agent_written: bool,
 }
 
 async fn prs_with_authors(
@@ -76,6 +82,7 @@ async fn prs_with_authors(
             author_bot_owner,
             original_assignees: Vec::new(),
             original_reviewers: Vec::new(),
+            agent_written: false,
         });
     }
     Ok(responses)
@@ -112,6 +119,15 @@ pub struct UpdatePrRequest {
     pub state: Option<String>,
     #[serde(default)]
     pub draft: Option<bool>,
+}
+
+/// The optional body of `POST …/pulls/{number}/ci-approval`.
+#[derive(Deserialize)]
+pub struct ApproveCiRequest {
+    /// The full SHA of the head the approver reviewed. When it is not the pull
+    /// request's head any more the answer is `409` and nothing is approved.
+    #[serde(default)]
+    pub head_sha: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -233,10 +249,31 @@ pub async fn list_prs(
 pub async fn get_pr(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
     match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
         Ok(pr) => {
+            // Asked of the row as stored: the masking below replaces a head
+            // branch the run may not read, and this answer reads that branch.
+            let agent_written =
+                match rg_core::pull_request::ci::holds_agent_writes(&state.db, &pr).await {
+                    Ok(held) => held,
+                    Err(error) => return AppError::from(error).into_response(),
+                };
+            // An agent run reads the pull request's text only when it is the
+            // run's own or its author can write — a fork author's description
+            // is a stranger's (card_f913f12a2bce).
+            let pr = match rg_core::agent::trust::RunReader::for_request(
+                &state.db,
+                &repository,
+                [pr.author_id],
+            )
+            .await
+            {
+                Ok(Some(reader)) => reader.pull_request(pr),
+                Ok(None) => pr,
+                Err(error) => return AppError::from(error).into_response(),
+            };
             let pr_id = pr.id;
             let mut pr = match pr_with_author(
                 &state.db,
@@ -260,6 +297,10 @@ pub async fn get_pr(
                 }
                 Err(error) => return error.into_response(),
             }
+            // The page offers the CI approval an agent's head waits for; until
+            // it knew, only a fork's head had the button, and an agent's pull
+            // request waited for an approval nobody could give from the UI.
+            pr.agent_written = agent_written;
             (StatusCode::OK, Json(pr)).into_response()
         }
         // `AppError::from`, not `not_found`: only a `rg_core::error::NotFound`
@@ -734,6 +775,17 @@ pub async fn merge_pr(
     // that check also runs for merges the server performs on other people's
     // behalf — an auto-merge an approval completes, a queue pass — and a
     // narrowing meant for this caller must not fail those.
+    // A token confined to some refs (one issued for an agent run) merges
+    // nothing, into any branch (ADR-0001 D3).
+    if let Err(e) = rg_core::auth::credential_context::refuse_write_scoped_merge(
+        &state.db,
+        repo_model.id,
+        "merge_pr",
+    )
+    .await
+    {
+        return AppError::from(e).into_response();
+    }
     if let Err(e) = rg_core::auth::credential_context::refuse_protected_write(
         &state.db,
         repo_model.id,
@@ -806,6 +858,7 @@ pub async fn merge_pr(
                             head_owner,
                             head_repo,
                             Some(actor_id),
+                            rg_core::push_hooks::PushOrigin::of_current_credential(),
                             vec![update],
                         );
                         Ok(())
@@ -890,6 +943,15 @@ pub async fn enable_auto_merge(
     .await
     {
         return error.into_response();
+    }
+    if let Err(error) = rg_core::auth::credential_context::refuse_write_scoped_merge(
+        &state.db,
+        repo_model.id,
+        "enable_auto_merge",
+    )
+    .await
+    {
+        return AppError::from(error).into_response();
     }
     if let Err(error) = rg_core::auth::credential_context::refuse_protected_write(
         &state.db,
@@ -987,11 +1049,13 @@ pub async fn disable_auto_merge(
         ("name" = String, Path),
         ("number" = i64, Path),
     ),
+    request_body(content = Option<serde_json::Value>,
+        description = "Optional `{\"head_sha\": \"<full sha>\"}`: the head the approver reviewed. Without it the current head is approved"),
     responses(
         (status = 200, description = "CI approved for the PR's current head", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Write access or a human approver is required", body = serde_json::Value),
-        (status = 409, description = "The pull request is not open, or its head moved while the approval was being recorded", body = serde_json::Value),
+        (status = 409, description = "The pull request is not open, its head is not the `head_sha` given, or it moved while the approval was being recorded", body = serde_json::Value),
     ),
 )]
 /// POST /api/v1/repos/:owner/:name/pulls/:number/ci-approval
@@ -1003,7 +1067,9 @@ pub async fn disable_auto_merge(
 ///
 /// A human with `RepoWrite`, not the PR author: the whole point is that somebody
 /// already trusted to write here has looked at the diff. The approval is recorded
-/// against the head commit, so it does not survive the next push.
+/// against the head commit, so it does not survive the next push — and against
+/// the `head_sha` the body names, when it names one, so a push that lands while
+/// the person reads is not approved in place of what they read.
 pub async fn approve_pr_ci(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
@@ -1013,6 +1079,7 @@ pub async fn approve_pr_ci(
     }: RepoWrite,
     headers: HeaderMap,
     grant: Option<Extension<TokenGrant>>,
+    body: Option<Json<ApproveCiRequest>>,
 ) -> impl IntoResponse {
     if let Some(Extension(grant)) = grant
         .as_ref()
@@ -1048,7 +1115,11 @@ pub async fn approve_pr_ci(
     {
         return error.into_response();
     }
-    match rg_core::pull_request::approve_pull_request_ci(&state.db, &pr, actor_id).await {
+    let seen_head = body
+        .as_ref()
+        .and_then(|Json(body)| body.head_sha.as_deref());
+    match rg_core::pull_request::approve_pull_request_ci(&state.db, &pr, actor_id, seen_head).await
+    {
         Ok(approved) => {
             // Same shape as reopening a PR: the approval is what makes this head
             // eligible, so the run it unblocks starts from here rather than
@@ -1056,8 +1127,8 @@ pub async fn approve_pr_ci(
             state.spawn_pull_request_ci(approved.clone(), Some(actor_id));
             (StatusCode::OK, Json(approved)).into_response()
         }
-        // A PR that is not open and a head that moved under the approver are
-        // both `Conflict` → 409 — state the caller can wait out; a PR with no
+        // A PR that is not open and a head that moved under the approver, or
+        // is not the one they reviewed, are all `Conflict` → 409 — state the caller can wait out; a PR with no
         // head commit to approve is `InvalidRequest` → 400; the reload behind
         // them is ours and stays a 5xx.
         Err(error) => AppError::from(error).into_response(),
@@ -1150,6 +1221,15 @@ pub async fn enqueue_merge_queue(
     // The queue merges this entry on a later pass as readily as on this one, so
     // a token kept off protected branches is refused at the door
     // (card_60a80311d512).
+    if let Err(error) = rg_core::auth::credential_context::refuse_write_scoped_merge(
+        &state.db,
+        repository.id,
+        "enqueue_merge_queue",
+    )
+    .await
+    {
+        return AppError::from(error).into_response();
+    }
     if let Err(error) = rg_core::auth::credential_context::refuse_protected_write(
         &state.db,
         repository.id,

@@ -8,9 +8,9 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { beforeNavigate } from '$app/navigation';
-  import Modal from '$lib/components/Modal.svelte';
-  import type { Confirmer } from '$lib/confirm.svelte';
-  import { createT } from '$lib/i18n';
+  import Modal from '#lib/components/Modal.svelte';
+  import type { Confirmer } from '#lib/confirm.svelte';
+  import { createT } from '#lib/i18n';
 
   let { confirmer }: { confirmer: Confirmer } = $props();
 

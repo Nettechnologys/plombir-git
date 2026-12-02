@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { repos } from '$lib/api/client.svelte';
-  import { createT, formatDate } from '$lib/i18n';
+  import { repos } from '#lib/api/client.svelte';
+  import { createT, formatDate } from '#lib/i18n';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import Dropdown from '$lib/components/Dropdown.svelte';
-  import CopyButton from '$lib/components/CopyButton.svelte';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import Dropdown from '#lib/components/Dropdown.svelte';
+  import CopyButton from '#lib/components/CopyButton.svelte';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
 
   type Commit = { sha: string; message: string; author: string; date: string };
   type Branch = { name: string; is_default: boolean };

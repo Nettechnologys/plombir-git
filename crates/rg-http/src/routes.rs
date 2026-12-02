@@ -1264,6 +1264,11 @@ pub(crate) fn build_all_routes(
             "/users/bots/{bot}/agent",
             api::agent_profiles::delete_agent_profile,
         )
+        .get(
+            User,
+            "/users/bots/{bot}/agent-runs",
+            api::agent_runs::list_bot_agent_runs,
+        )
         // SSH keys
         .get(User, "/users/ssh-keys", api::ssh_keys::list_ssh_keys)
         .post(User, "/users/ssh-keys", api::ssh_keys::create_ssh_key)
@@ -1519,6 +1524,16 @@ pub(crate) fn build_all_routes(
             RepoRead,
             "/repos/{owner}/{name}/issues/{number}/comments",
             api::issues::list_comments,
+        )
+        .get(
+            RepoRead,
+            "/repos/{owner}/{name}/issues/{number}/agent-runs",
+            api::agent_runs::list_issue_agent_runs,
+        )
+        .post(
+            RepoAuthRead,
+            "/repos/{owner}/{name}/agent-runs/{id}/cancel",
+            api::agent_runs::cancel_agent_run,
         )
         .post(
             RepoAuthRead,

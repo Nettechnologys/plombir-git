@@ -1,15 +1,15 @@
 <script lang="ts">
-  import '$lib/app.css';
-  import Navbar from '$lib/components/Navbar.svelte';
-  import InstanceBanner from '$lib/components/InstanceBanner.svelte';
-  import TrialBanner from '$lib/components/TrialBanner.svelte';
-  import SessionStatusBanner from '$lib/components/SessionStatusBanner.svelte';
-  import SudoPrompt from '$lib/components/SudoPrompt.svelte';
-  import Layout from '$lib/components/Layout.svelte';
-  import SourceFooter from '$lib/components/SourceFooter.svelte';
-import { fetchUser, isAuthReady, refreshSessionAfterNavigation } from '$lib/stores/auth.svelte';
-import { registerKeyboardShortcuts } from '$lib/stores/instance.svelte';
-import { locale, t } from '$lib/i18n';
+  import '#lib/app.css';
+  import Navbar from '#lib/components/Navbar.svelte';
+  import InstanceBanner from '#lib/components/InstanceBanner.svelte';
+  import TrialBanner from '#lib/components/TrialBanner.svelte';
+  import SessionStatusBanner from '#lib/components/SessionStatusBanner.svelte';
+  import SudoPrompt from '#lib/components/SudoPrompt.svelte';
+  import Layout from '#lib/components/Layout.svelte';
+  import SourceFooter from '#lib/components/SourceFooter.svelte';
+import { fetchUser, isAuthReady, refreshSessionAfterNavigation } from '#lib/stores/auth.svelte';
+import { registerKeyboardShortcuts } from '#lib/stores/instance.svelte';
+import { locale, t } from '#lib/i18n';
 import { onMount } from 'svelte';
 import { afterNavigate } from '$app/navigation';
 import type { Snippet } from 'svelte';
@@ -20,9 +20,9 @@ import {
   setSourceLink,
   setSshClonePort,
   setTrialMode,
-} from '$lib/stores/instance.svelte';
-import { instance } from '$lib/api/client.svelte';
-import { withBackendBase } from '$lib/api/_base';
+} from '#lib/stores/instance.svelte';
+import { instance } from '#lib/api/client.svelte';
+import { withBackendBase } from '#lib/api/_base';
 
   interface Props {
     children: Snippet;

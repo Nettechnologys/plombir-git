@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { isAuthReady, isLoggedIn, isAdmin } from '$lib/stores/auth.svelte';
+  import { isAuthReady, isLoggedIn, isAdmin } from '#lib/stores/auth.svelte';
   import { goto } from '$app/navigation';
-  import { createT } from '$lib/i18n';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

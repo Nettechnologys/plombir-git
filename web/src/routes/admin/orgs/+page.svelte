@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { isAuthReady, isLoggedIn, isAdmin } from '$lib/stores/auth.svelte';
+  import { isAuthReady, isLoggedIn, isAdmin } from '#lib/stores/auth.svelte';
   import { goto } from '$app/navigation';
-  import { createT, formatDate } from '$lib/i18n';
-  import { admin, type AdminOrg } from '$lib/api/client.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
+  import { createT, formatDate } from '#lib/i18n';
+  import { admin, type AdminOrg } from '#lib/api/client.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import { untrack } from 'svelte';
-  import Modal from '$lib/components/Modal.svelte';
+  import Modal from '#lib/components/Modal.svelte';
 
   const t = createT();
 

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { createT } from '$lib/i18n';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
   let light = $state(false);

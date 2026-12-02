@@ -6,6 +6,154 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- An agent run's container reaches only an allowlist: it runs alone on an
+  internal Docker network without IPv6, outside DNS or an address of the host
+  (the bridge has none, `com.docker.network.bridge.inhibit_ipv4`), and its one
+  way out is an egress proxy beside it that connects to the instance, the
+  model API of the preset, the package registries (npm, PyPI, crates.io, the
+  Go proxy) and the hosts the profile adds (`egress_allow`, *Network* on the
+  profile). The proxy resolves names itself, refuses unlisted addresses and
+  holds a request to the name it was admitted for (the `Host` it forwards, the
+  SNI of a tunnel's TLS handshake, which may not be encrypted); a proxy that
+  does not start fails the run before the agent starts, one that stops fails
+  it with the reason. Both runners do this; the proxy runs from the instance's
+  own image at the server's version (`[agents] egress_proxy_image` names a
+  mirror, `plombir-git-runner egress-proxy` is the program). Runner protocol
+  7: an older external runner is not handed agent runs.
+- MCP tool `list_issue_comments` pages an issue's comments, oldest first;
+  `GET …/issues/{number}/comments` takes an optional `page` / `per_page`. An
+  agent run's token sees only the comments of people with write access, and a
+  short page is the last one.
+
+- Mentioning the bot in a review or a line comment on its own open pull
+  request starts its next round on that branch: the run's token writes that
+  one branch, its task holds the review comments the bot has not worked on yet
+  (with file, line and comment id, by people with write access), and it opens
+  no new pull request. A mention by someone without write access, by a bot, in
+  a closed pull request or in one the bot did not open starts nothing; a
+  mention while the bot already works on the pull request is read in its next
+  round, and the bot says so. Only a round that succeeded moves the cursor of
+  what it has read (`agent_runs.review_cursor`), and the profile's limit of
+  rounds per pull request is said on the pull request when it is reached.
+- The bot says on the issue when it starts, with a link to its live log; the
+  issue page lists the issue's agent runs — status, log, the pull request it
+  opened or why it failed — with *Cancel run* for the person who asked for it,
+  the bot's owner and repository admins (`GET …/issues/{number}/agent-runs`,
+  `POST …/agent-runs/{id}/cancel`). **Settings → Agents → Runs** lists every
+  run of a bot to its owner, with its duration (`GET
+  /users/bots/{bot}/agent-runs`). A round on a pull request answers on the
+  pull request.
+- `docs/agents.md` has *Assign an issue to your agent*: what the instance
+  needs, the presets and the CLI versions their flags were checked against,
+  the limits, and what the agent can and cannot do.
+
+- With `[agents] enabled = true`, assigning an issue to a bot whose agent
+  profile lists the repository queues an `agent_run` pipeline built from the
+  profile. Only a person with write access starts one, the bot must be a
+  writer and the instance must run CI in Docker or on external runners; any
+  refusal is a comment from the bot and an `agent.run_refused` audit row. The
+  run's job is handed none of the repository's CI secrets, and its pipeline
+  cannot be retried.
+- An agent run is written in the same transaction as the assignment that
+  starts it, together with the bot's run for the day: two assignments at once
+  start one run, the day's last run is taken once, and a server that stops
+  between the assignment and the queue queues the run when it comes back.
+  Unassigning the issue, switching the bot's profile off or taking the
+  repository off the profile cancels a live run and deletes its token.
+  `[agents] max_runs_per_day` and `max_timeout_secs` cap every profile.
+- The server writes an agent run's task when the issue is assigned and keeps
+  it on the run: a fixed instruction, the issue's title and body, and only
+  the comments of people with write access — none by bots, none imported.
+  Invisible and bidirectional-control characters and HTML comments are taken
+  out, and a task past 32 768 characters is cut with a note. A run's token
+  reading `list_reviews` or `list_review_comments` over MCP sees only the
+  reviews of people with write access; every other reader sees all of them.
+  The issue page warns before an issue whose author cannot write is assigned
+  to a bot.
+- An agent run's job is handed, in its environment only and masked in its
+  log, the bot's model key (as `PLOMBIR_MODEL_KEY`, and `ANTHROPIC_API_KEY`
+  or `CODEX_API_KEY` / `OPENAI_API_KEY` for a preset) and `PLOMBIR_AGENT_TOKEN`,
+  a token minted for its attempt when the job is handed out, together with
+  `PLOMBIR_SERVER_URL`, `PLOMBIR_MCP_URL`, `PLOMBIR_REPO_URL`,
+  `PLOMBIR_COMMIT_SHA` and `PLOMBIR_TASK`. An external runner's token is
+  written in the transaction of the claim that wins. A job of an ended or
+  replaced attempt is settled failed instead of handed out, the embedded
+  runner never runs one without Docker, and an instance without
+  `[server] external_url` refuses the assignment.
+- An agent run's job starts with a prologue the server writes: it clones the
+  repository with the run's token in an `http.extraHeader` (never in the URL
+  or a file), checks out the commit the run recorded, and writes the task and
+  an MCP configuration outside the runner's workspace. The `claude_code`
+  preset runs `claude -p --bare --dangerously-skip-permissions --mcp-config
+  … --strict-mcp-config` (checked on Claude Code 2.1.332), the `codex` preset
+  `codex exec --dangerously-bypass-approvals-and-sandbox` with the server's
+  MCP endpoint (codex-cli 0.172.0), both in `node:22-bookworm` unless the
+  profile names an image. When the pipeline settles the run ends once: a
+  first run succeeds only with the pull request it opened, an iteration with
+  a commit on its branch; anything else fails with the end of the log in the
+  bot's comment. Recovery ends a run whose pipeline was cancelled elsewhere.
+
+### Fixed
+
+- A job's live log showed nothing until its output outgrew the longest masked
+  form of its secrets — about a kilobyte with a CI job token among them — so
+  an agent run that printed little showed an empty log until it ended. The
+  stream now holds back only a tail that could still become a secret, and
+  sends everything before it within a second.
+- A pull request whose head an agent run wrote waited for a person to approve
+  CI on its head, but the page offered *Approve CI for this commit* only on a
+  fork's pull request. `GET …/pulls/{number}` now says `agent_written`, and the
+  page offers the approval for it.
+
+- Saving a bot's agent profile no longer fails with a server error when
+  another write lands at the same moment on SQLite.
+
+- Stop showing merge requests imported from GitLab before 0.4.4 as fork pull
+  requests from an unrelated or missing repository: a migration clears the
+  GitLab project id the importer stored as their head repository. A fork pull
+  request whose fork was deleted keeps its head; rows the migration cannot
+  attribute are counted in the server log and left alone.
+- Make the database refuse a review or a review comment on a pull request
+  that does not exist, and delete them with their pull request. The migration
+  removes the ones already pointing at nothing, says how many in the server
+  log, and detaches attachments uploaded into them instead of deleting them.
+
+### Security
+
+- An agent run's job is handed no `CI_JOB_TOKEN` and no `CI_OIDC_TOKEN_URL`,
+  and a job token that names such a job is refused: it would speak for the
+  pipeline's ref, a workload identity for `main` among it. The run's own
+  token is its only credential.
+- An agent run's token cannot move or delete the branch of an open pull
+  request that is not its run's own, by `git push` or through the API: every
+  first run of a bot writes under the same `agent/<bot>/` prefix, and a later
+  run could rewrite or delete the branch of a pull request an earlier one
+  opened. The refusal is journalled as `agent.scope_denied` with the reason
+  `pull_request_head`.
+- `POST …/pulls/{number}/ci-approval` takes an optional body
+  `{"head_sha": "<sha>"}`, the head the approver reviewed: when the pull
+  request's head is no longer that commit the answer is `409` and nothing is
+  approved. The web page sends the head it showed, so a push that lands while
+  a person reads the diff is not approved in its place. A request without a
+  body approves the current head as before.
+- An agent run reads issue, pull request, comment and review text without the
+  Markdown the page does not show: a link definition (a link that uses one is
+  written inline), a `<template>` with its content, an HTML processing
+  instruction, declaration or CDATA section, and the attributes of raw HTML
+  other than `href`, `src`, `title` and `alt`. Code spans and code blocks are
+  kept as written. The text is parsed with `pulldown-cmark` (new dependency,
+  parser only).
+- A person's push onto a branch under an agent run's write prefix starts no
+  `push` pipeline: the branch carries the agent's workflow files, and its CI
+  runs through the pull request and a person's approval of the head.
+- An agent run's token reads the title and body of an issue or pull request
+  only when it is the run's own or a person with write access wrote it
+  (`get_issue`, `get_pr`, `ai_list_issues`, `ai_list_prs`); anybody else's
+  comes back as a marker, and every comment, review and line comment it reads
+  is sanitised like its task. Global `search` is no longer among a run's tools.
+
 ## [0.4.5] - 2026-11-28
 
 Security notices from one source can no longer crowd out another's, the web

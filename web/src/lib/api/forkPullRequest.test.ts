@@ -22,8 +22,8 @@ vi.mock('./_base.svelte', () => base);
 
 const auth = vi.hoisted(() => ({ username: 'bob' as string | null }));
 
-vi.mock('$lib/stores/auth.svelte', async (importOriginal) => {
-	const actual = await importOriginal<typeof import('$lib/stores/auth.svelte')>();
+vi.mock('#lib/stores/auth.svelte', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('#lib/stores/auth.svelte')>();
 	return {
 		...actual,
 		getUser: () =>

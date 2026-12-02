@@ -1,10 +1,10 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { untrack, type Snippet } from 'svelte';
-  import { repos, ApiError } from '$lib/api/client.svelte';
-  import { getUser, isAuthReady } from '$lib/stores/auth.svelte';
-  import { createT } from '$lib/i18n';
-  import PageError from '$lib/components/PageError.svelte';
+  import { repos, ApiError } from '#lib/api/client.svelte';
+  import { getUser, isAuthReady } from '#lib/stores/auth.svelte';
+  import { createT } from '#lib/i18n';
+  import PageError from '#lib/components/PageError.svelte';
 
   let { children }: { children: Snippet } = $props();
   const t = createT();

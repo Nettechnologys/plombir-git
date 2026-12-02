@@ -1,11 +1,11 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import { releases, repos, type RepoPermission } from '$lib/api/client.svelte';
-  import { canWriteRepo, loadViewerPermission } from '$lib/repoPermission';
-  import { LatestRepositoryRequestFence } from '$lib/asyncStateOwnership';
-  import { createT } from '$lib/i18n';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import { releases, repos, type RepoPermission } from '#lib/api/client.svelte';
+  import { canWriteRepo, loadViewerPermission } from '#lib/repoPermission';
+  import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

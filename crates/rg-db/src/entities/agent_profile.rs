@@ -29,6 +29,9 @@ pub struct Model {
     pub timeout_secs: i64,
     pub max_runs_per_day: i64,
     pub max_iterations: i64,
+    /// Hosts the bot's runs may reach on top of the instance's list, one
+    /// entry per line (ADR-0001 D8); `None` adds nothing.
+    pub egress_allow: Option<String>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { organizationWebhooks, systemWebhooks, type RepositoryWebhook, type WebhookDelivery, type WebhookPayload } from '$lib/api/client.svelte';
-  import { createT } from '$lib/i18n';
-  import Modal from '$lib/components/Modal.svelte';
+  import { organizationWebhooks, systemWebhooks, type RepositoryWebhook, type WebhookDelivery, type WebhookPayload } from '#lib/api/client.svelte';
+  import { createT } from '#lib/i18n';
+  import Modal from '#lib/components/Modal.svelte';
 
   const t = createT();
 

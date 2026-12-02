@@ -268,6 +268,12 @@ pub struct JobContainer<'a> {
     /// [`crate::ci_steps::CONTAINER_TOOL_CACHE`] in a steps container so a
     /// toolchain `setup-node` downloads outlives the job.
     pub tool_cache: Option<&'a Path>,
+    /// The egress proxy of an agent run's job (`crate::egress`): the URL its
+    /// proxy variables name. Set on the argv, `-e NAME=VALUE`, because a
+    /// proxy variable in the `docker` client's own environment would be the
+    /// client's proxy; the URL is no secret. A job's own variable of such a
+    /// name never reaches a container ([`crate::job_environment`]).
+    pub proxy: Option<&'a str>,
 }
 
 /// What a steps container runs until the runner `docker exec`s the job's steps
@@ -397,6 +403,11 @@ fn container_args(
     for (key, _) in job.variables {
         if crate::job_environment::reaches_container(key) {
             args.extend(["-e".to_string(), key.clone()]);
+        }
+    }
+    if let Some(proxy) = job.proxy {
+        for (name, value) in crate::egress::proxy_variables(proxy) {
+            args.extend(["-e".to_string(), format!("{name}={value}")]);
         }
     }
     args.extend([
@@ -982,6 +993,7 @@ mod tests {
             temp: None,
             network: None,
             tool_cache: None,
+            proxy: None,
         }
     }
 

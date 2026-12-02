@@ -243,6 +243,11 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 semver = "1"
 regex = "1"
+# Every form of every secret found in one pass over a job log (`rg_core::auth::log_mask`).
+aho-corasick = "1"
+# The Markdown a rendered page hides, taken out of what an agent run reads
+# (`rg_core::agent::trust`): the parser alone, without its HTML writer or CLI.
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 home = "0.5"
 
 # DB migration

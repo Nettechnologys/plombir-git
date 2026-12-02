@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
   import {
     buildMilestoneCreatePayload,
     buildMilestoneUpdatePayload,
@@ -8,15 +8,15 @@
     milestones,
     type Milestone,
     type MilestoneFormState,
-  } from '$lib/api/client.svelte';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
+  } from '#lib/api/client.svelte';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
   import {
     LatestRepositoryRequestFence,
     LatestRepositoryResourceRequestFence,
-  } from '$lib/asyncStateOwnership';
-  import { createT, formatDate, formatTranslationFallback } from '$lib/i18n';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  } from '#lib/asyncStateOwnership';
+  import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();

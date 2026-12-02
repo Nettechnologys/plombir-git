@@ -1,13 +1,13 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import { wiki } from '$lib/api/client.svelte';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
-  import { createT, formatDate } from '$lib/i18n';
-  import { renderMarkdown } from '$lib/utils/markdown';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import { wiki } from '#lib/api/client.svelte';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
+  import { createT, formatDate } from '#lib/i18n';
+  import { renderMarkdown } from '#lib/utils/markdown';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();

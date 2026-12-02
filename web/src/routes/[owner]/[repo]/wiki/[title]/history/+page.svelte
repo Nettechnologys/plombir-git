@@ -1,9 +1,9 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import { wiki } from '$lib/api/client.svelte';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
-  import { createT, formatDate } from '$lib/i18n';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import { wiki } from '#lib/api/client.svelte';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
+  import { createT, formatDate } from '#lib/i18n';
 
   const t = createT();
 

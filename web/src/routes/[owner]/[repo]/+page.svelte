@@ -1,22 +1,22 @@
 <script lang="ts">
-  import { copyToClipboard } from '$lib/clipboard';
+  import { copyToClipboard } from '#lib/clipboard';
   import { page } from '$app/state';
   import { browser } from '$app/env';
   import { goto } from '$app/navigation';
   import { tick } from 'svelte';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import GoToFile from '$lib/components/GoToFile.svelte';
-  import RefPicker from '$lib/components/RefPicker.svelte';
-  import RepoAbout from '$lib/components/RepoAbout.svelte';
-  import { ApiError, buildHttpCloneUrl, buildSshCloneUrl } from '$lib/api/_base';
-  import { repos, type RepoTreeEntry } from '$lib/api/client.svelte';
-  import type { RepoCommitSummary } from '$lib/api/repos';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
-  import { createT, formatDate, formatRelativeTime, pluralForm } from '$lib/i18n';
-  import { canWriteRepo } from '$lib/repoPermission';
-  import { renderMarkdown } from '$lib/utils/markdown';
-  import { findReadme, readmeDirectories, type RepositoryLinkTargets } from '$lib/repoReadme';
-  import { sortTreeEntries } from '$lib/repoTree';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import GoToFile from '#lib/components/GoToFile.svelte';
+  import RefPicker from '#lib/components/RefPicker.svelte';
+  import RepoAbout from '#lib/components/RepoAbout.svelte';
+  import { ApiError, buildHttpCloneUrl, buildSshCloneUrl } from '#lib/api/_base';
+  import { repos, type RepoTreeEntry } from '#lib/api/client.svelte';
+  import type { RepoCommitSummary } from '#lib/api/repos';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
+  import { createT, formatDate, formatRelativeTime, pluralForm } from '#lib/i18n';
+  import { canWriteRepo } from '#lib/repoPermission';
+  import { renderMarkdown } from '#lib/utils/markdown';
+  import { findReadme, readmeDirectories, type RepositoryLinkTargets } from '#lib/repoReadme';
+  import { sortTreeEntries } from '#lib/repoTree';
 
   const t = createT();
   // Only the newest commit is drawn, in the bar above the file list.

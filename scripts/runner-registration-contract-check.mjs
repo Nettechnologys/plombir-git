@@ -48,7 +48,9 @@ if (!/register:\s*\([^)]*\)\s*=>\s*\n?\s*request<RegisterRunnerResponse>\('\/run
   failures.push('API client runners.register must return RegisterRunnerResponse');
 }
 
-if (/from\s+['"]\$lib\/api\/client\.svelte['"]/.test(page) || /\brunners\.(?:list|register|delete|get)\(/.test(page)) {
+// Either spelling of the `src/lib` import, and a relative path to it: a
+// refusal keyed on one spelling is passed by writing the other.
+if (/from\s+['"](?:[#$]lib|(?:\.\.\/)+lib)\/api\/client\.svelte['"]/.test(page) || /\brunners\.(?:list|register|delete|get)\(/.test(page)) {
   failures.push('Repo runner settings page must not call global/admin runner APIs');
 }
 

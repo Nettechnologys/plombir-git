@@ -4,7 +4,7 @@
   // each carries a colour (card_c899d7177f65). A label whose colour is unknown —
   // the repository's label list did not load, or the label was renamed since —
   // keeps the neutral outline.
-  import { readableTextOn, safeHexColor } from '$lib/utils/color';
+  import { readableTextOn, safeHexColor } from '#lib/utils/color';
 
   let { name, color = null }: { name: string; color?: string | null } = $props();
   let background = $derived(color ? safeHexColor(color, '') : '');

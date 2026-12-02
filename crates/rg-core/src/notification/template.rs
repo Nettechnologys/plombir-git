@@ -237,6 +237,12 @@ fn field_label(field: &str, locale: Locale) -> String {
             "每日运行上限",
         ),
         "max_iterations" => translated(locale, "Iteration limit", "Лимит итераций", "迭代上限"),
+        "egress_allow" => translated(
+            locale,
+            "Network allowlist",
+            "Сетевой allowlist",
+            "网络允许列表",
+        ),
         "repositories" => translated(
             locale,
             "Allowed repositories",

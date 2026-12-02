@@ -1,6 +1,6 @@
 import { vi } from 'vitest';
 
-import { pageState } from './page.svelte';
+import { pageState } from './page-state.svelte';
 
 export { pageState };
 

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import {
     buildOrganizationUpdatePayload,
     buildUserRef,
@@ -15,12 +15,12 @@
     type TeamMember,
     type TeamMemberRole,
     type TeamPermission,
-  } from '$lib/api/client.svelte';
-  import { createT, formatDate, formatTranslationFallback } from '$lib/i18n';
-  import { getUser } from '$lib/stores/auth.svelte';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
-  import { pathSegment } from '$lib/api/repoPath';
+  } from '#lib/api/client.svelte';
+  import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
+  import { getUser } from '#lib/stores/auth.svelte';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
+  import { pathSegment } from '#lib/api/repoPath';
 
   const t = createT();
   const confirmer = createConfirmer();

@@ -1,24 +1,24 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { onDestroy } from 'svelte';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import PipelineBadge from '$lib/components/PipelineBadge.svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import { artifacts, connectJobLogWebSocket, pipelines, repos } from '$lib/api/client.svelte';
-  import type { CiArtifact } from '$lib/api/artifacts';
-  import type { PipelineSummary, WorkflowDispatchInput } from '$lib/api/pipelines';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import PipelineBadge from '#lib/components/PipelineBadge.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import { artifacts, connectJobLogWebSocket, pipelines, repos } from '#lib/api/client.svelte';
+  import type { CiArtifact } from '#lib/api/artifacts';
+  import type { PipelineSummary, WorkflowDispatchInput } from '#lib/api/pipelines';
   import {
     LatestRepositoryRequestFence,
     LatestRepositoryResourceRequestFence,
     type RepositoryResourceRequestClaim,
-  } from '$lib/asyncStateOwnership';
-  import { createT, formatDate } from '$lib/i18n';
-  import { linkedId } from '$lib/htmlUrlTargets';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
-  import { getUser } from '$lib/stores/auth.svelte';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
-  import { parseServerTime } from '$lib/serverTime';
+  } from '#lib/asyncStateOwnership';
+  import { createT, formatDate } from '#lib/i18n';
+  import { linkedId } from '#lib/htmlUrlTargets';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import { getUser } from '#lib/stores/auth.svelte';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
+  import { parseServerTime } from '#lib/serverTime';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -54,6 +54,9 @@
   let logContentEl = $state<HTMLPreElement | null>(null);
   let logSocket: WebSocket | null = null;
   let logOffset = 0;
+  // The server wrote the job's log whole again (the final log after a live
+  // one): the next read starts over instead of appending at the old offset.
+  let logResetPending = false;
   let logSyncingClaim: RepositoryResourceRequestClaim<string> | null = null;
   let logSyncRequestedClaim: RepositoryResourceRequestClaim<string> | null = null;
   let activeLogClaim: RepositoryResourceRequestClaim<string> | null = null;
@@ -659,15 +662,18 @@
     logStreamError = '';
     logSocket = connectJobLogWebSocket(
       jobId,
-      () => void syncJobLog(
-        expectedOwner,
-        expectedRepo,
-        pipelineId,
-        jobId,
-        expectedRoute,
-        expectedSelection,
-        claim,
-      ),
+      (_chunk, replaced) => {
+        if (replaced) logResetPending = true;
+        void syncJobLog(
+          expectedOwner,
+          expectedRepo,
+          pipelineId,
+          jobId,
+          expectedRoute,
+          expectedSelection,
+          claim,
+        );
+      },
       (status) => {
         if (!ownsJobIntent(claim, expectedOwner, expectedRepo, pipelineId, jobId, expectedRoute, expectedSelection)) return;
         logStreamStatus = status;
@@ -721,9 +727,16 @@
         logSyncRequestedClaim = null;
         let more = true;
         while (more) {
+          if (logResetPending) {
+            logResetPending = false;
+            logOffset = 0;
+            logContent = '';
+          }
           const slice = await pipelines.jobLog(expectedOwner, expectedRepo, pipelineId, jobId, logOffset);
           if (!ownsJobIntent(claim, expectedOwner, expectedRepo, pipelineId, jobId,
             expectedRoute, expectedSelection)) return;
+          // Read before the log was replaced: start over.
+          if (logResetPending) continue;
           if (slice.total_length < logOffset) {
             logOffset = 0;
             logContent = '';

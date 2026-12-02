@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { repos } from '$lib/api/client.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { createT, formatDate } from '$lib/i18n';
+  import { repos } from '#lib/api/client.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { createT, formatDate } from '#lib/i18n';
 
   const t = createT();
 

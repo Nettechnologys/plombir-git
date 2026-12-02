@@ -17,8 +17,8 @@ vi.mock('./_base.svelte', () => base);
 
 const viewer = vi.hoisted(() => ({ user: null as null | { id: number; username: string } }));
 
-vi.mock('$lib/stores/auth.svelte', async (importOriginal) => {
-	const actual = await importOriginal<typeof import('$lib/stores/auth.svelte')>();
+vi.mock('#lib/stores/auth.svelte', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('#lib/stores/auth.svelte')>();
 	return {
 		...actual,
 		isLoggedIn: () => viewer.user !== null,

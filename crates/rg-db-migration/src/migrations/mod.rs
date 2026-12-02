@@ -180,6 +180,13 @@ pub mod m20261105_000001_notification_channels;
 pub mod m20261113_000001_instance_signing_keys;
 pub mod m20261113_000002_notification_delivery_priority;
 pub mod m20261126_000001_notification_delivery_source;
+pub mod m20261127_000001_agent_runs;
+pub mod m20261127_000002_gitlab_merge_requests_head_in_target;
+pub mod m20261127_000003_reviews_reference_their_pull_request;
+pub mod m20261128_000001_agent_run_write_ref_prefix;
+pub mod m20261128_000002_agent_run_launch_state;
+pub mod m20261128_000003_agent_run_review_cursor;
+pub mod m20261128_000004_agent_profile_egress_allow;
 
 use sea_orm_migration::prelude::*;
 
@@ -450,6 +457,13 @@ impl MigratorTrait for Migrator {
             Box::new(m20261113_000001_instance_signing_keys::Migration),
             Box::new(m20261113_000002_notification_delivery_priority::Migration),
             Box::new(m20261126_000001_notification_delivery_source::Migration),
+            Box::new(m20261127_000001_agent_runs::Migration),
+            Box::new(m20261127_000002_gitlab_merge_requests_head_in_target::Migration),
+            Box::new(m20261127_000003_reviews_reference_their_pull_request::Migration),
+            Box::new(m20261128_000001_agent_run_write_ref_prefix::Migration),
+            Box::new(m20261128_000002_agent_run_launch_state::Migration),
+            Box::new(m20261128_000003_agent_run_review_cursor::Migration),
+            Box::new(m20261128_000004_agent_profile_egress_allow::Migration),
         ]
     }
 }

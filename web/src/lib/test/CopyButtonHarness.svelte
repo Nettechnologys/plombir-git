@@ -1,5 +1,5 @@
 <script lang="ts">
-  import CopyButton from '$lib/components/CopyButton.svelte';
+  import CopyButton from '#lib/components/CopyButton.svelte';
   let value = $state('alice/demo');
   let rowClicks = $state(0);
 </script>

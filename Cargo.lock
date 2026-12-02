@@ -4692,6 +4692,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.11.1",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5113,6 +5124,7 @@ dependencies = [
  "libc",
  "md-5",
  "password-hash 0.5.0",
+ "pulldown-cmark",
  "qrcode",
  "quick-xml",
  "rand 0.8.6",
@@ -5279,6 +5291,7 @@ dependencies = [
 name = "rg-process"
 version = "0.4.5"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "base64 0.22.1",
  "libc",
@@ -5288,6 +5301,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "urlencoding",
  "windows-sys 0.61.2",
 ]
 

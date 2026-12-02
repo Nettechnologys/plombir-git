@@ -231,14 +231,31 @@ jobs:
       # its containers no longer hold go, a live runner's stay
       # (card_1bc3247315ff). And the job's own write to its workspace, with the
       # container user chosen from the daemon — rootful or rootless
-      # (card_b6c6944d94cd).
+      # (card_b6c6944d94cd). And an agent run's internal network, whose bridge
+      # holds no address the host answers on.
       - name: Run step-model container test
         run: >-
           cargo nextest run -p rg-process --run-ignored only
           -E 'test(ci_steps::tests::steps_share_one_container_and_a_timeout_spares_it)
           | test(ci_steps::tests::a_container_job_writes_to_its_workspace_on_any_daemon)
           | test(/^ci_steps::services_docker_tests::/)
-          | test(ci_services::tests::the_sweep_removes_a_dead_runners_container_and_network_on_a_real_daemon)'
+          | test(ci_services::tests::the_sweep_removes_a_dead_runners_container_and_network_on_a_real_daemon)
+          | test(ci_services::tests::the_internal_network_does_not_reach_the_host_on_a_real_daemon)'
+
+      # An agent run's job behind its egress proxy on a real daemon (ADR-0001
+      # D8, card_497ae4d54439): the proxy image is built from this tree's
+      # runner binary, and the job reaches its allowlist through the proxy and
+      # nothing else — not directly, not over IPv6, not the internet, not a
+      # name it maps itself; a stopped or missing proxy fails the job. The
+      # external runner's path first, whose test build leaves the binary the
+      # embedded runner's test builds its image from.
+      - name: Run agent egress network test (external runner)
+        run: >-
+          cargo nextest run -p rg-runner --test agent_egress_live --run-ignored only
+      - name: Run agent egress network test (embedded runner)
+        run: >-
+          cargo nextest run -p rg-ci --run-ignored only
+          -E 'test(runner::tests::the_embedded_runner_holds_an_agent_job_to_its_allowlist)'
 
       # The real `actions/setup-node` and `actions/setup-go`, pinned by commit,
       # fetched from github.com, packed and run with Node by the step runner
@@ -553,6 +570,24 @@ jobs:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_exclusive
         run: cargo test -p rg-db-migration -j 6 --lib the_reference_installs_over_orphans_on_a_server_database -- --ignored --nocapture
 
+      # After the step above, on the same database: it carries the exclusive
+      # database on from where that one left it to just before its own migration.
+      - name: Prove the agent-run schema arrives over live tokens on PostgreSQL
+        env:
+          PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_exclusive
+        run: cargo test -p rg-db-migration -j 6 --lib the_schema_arrives_over_live_tokens_and_profiles_on_a_server_database -- --ignored --nocapture
+
+      # The next two carry the same exclusive database on, in migration order.
+      - name: Prove imported GitLab merge requests lose their foreign head on PostgreSQL
+        env:
+          PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_exclusive
+        run: cargo test -p rg-db-migration -j 6 --lib only_imported_merge_requests_lose_their_head_repository_on_a_server_database -- --ignored --nocapture
+
+      - name: Prove reviews reference their pull request on PostgreSQL
+        env:
+          PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_exclusive
+        run: cargo test -p rg-db-migration -j 6 --lib the_references_install_over_orphans_on_a_server_database -- --ignored --nocapture
+
       - name: Run PostgreSQL runtime smoke
         run: cargo test -p rg-core --test multi_backend_smoke -j 6 -- --ignored --nocapture
 
@@ -701,6 +736,24 @@ jobs:
         env:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_exclusive
         run: cargo test -p rg-db-migration -j 6 --lib the_reference_installs_over_orphans_on_a_server_database -- --ignored --nocapture
+
+      # After the step above, on the same database: it carries the exclusive
+      # database on from where that one left it to just before its own migration.
+      - name: Prove the agent-run schema arrives over live tokens on MySQL
+        env:
+          PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_exclusive
+        run: cargo test -p rg-db-migration -j 6 --lib the_schema_arrives_over_live_tokens_and_profiles_on_a_server_database -- --ignored --nocapture
+
+      # The next two carry the same exclusive database on, in migration order.
+      - name: Prove imported GitLab merge requests lose their foreign head on MySQL
+        env:
+          PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_exclusive
+        run: cargo test -p rg-db-migration -j 6 --lib only_imported_merge_requests_lose_their_head_repository_on_a_server_database -- --ignored --nocapture
+
+      - name: Prove reviews reference their pull request on MySQL
+        env:
+          PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_exclusive
+        run: cargo test -p rg-db-migration -j 6 --lib the_references_install_over_orphans_on_a_server_database -- --ignored --nocapture
 
       - name: Run MySQL runtime smoke
         run: cargo test -p rg-core --test multi_backend_smoke -j 6 -- --ignored --nocapture

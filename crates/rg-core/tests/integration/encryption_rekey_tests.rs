@@ -137,6 +137,7 @@ async fn live_instance(db: &DatabaseConnection, secret: &str) -> i64 {
             timeout_secs: None,
             max_runs_per_day: None,
             max_iterations: None,
+            egress_allow: Vec::new(),
             repository_ids: vec![repo.id],
         },
     )

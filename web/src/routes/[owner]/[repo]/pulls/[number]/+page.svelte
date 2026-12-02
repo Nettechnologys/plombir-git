@@ -1,23 +1,23 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import AttachmentPanel from '$lib/components/AttachmentPanel.svelte';
-  import BotBadge from '$lib/components/BotBadge.svelte';
-  import ImportedBadge from '$lib/components/ImportedBadge.svelte';
-  import ImportedPeople from '$lib/components/ImportedPeople.svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import ThreadSubscription from '$lib/components/ThreadSubscription.svelte';
-  import { pulls, reviews } from '$lib/api/client.svelte';
-  import { getUser } from '$lib/stores/auth.svelte';
-  import { canModifyComment, isEdited } from '$lib/commentState';
-  import { viewerPermission } from '$lib/viewerPermission.svelte';
-  import { LatestRepositoryResourceRequestFence } from '$lib/asyncStateOwnership';
-  import { optionalSection, sectionOr } from '$lib/optionalSection';
-  import type { DiffLine, MergeQueueEntry, PrDiff } from '$lib/api/pulls';
-  import { createT, formatDate, formatTranslationFallback } from '$lib/i18n';
-  import { revealHash } from '$lib/htmlUrlTargets';
-  import { renderMarkdown } from '$lib/utils/markdown';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import AttachmentPanel from '#lib/components/AttachmentPanel.svelte';
+  import BotBadge from '#lib/components/BotBadge.svelte';
+  import ImportedBadge from '#lib/components/ImportedBadge.svelte';
+  import ImportedPeople from '#lib/components/ImportedPeople.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import ThreadSubscription from '#lib/components/ThreadSubscription.svelte';
+  import { pulls, reviews } from '#lib/api/client.svelte';
+  import { getUser } from '#lib/stores/auth.svelte';
+  import { canModifyComment, isEdited } from '#lib/commentState';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
+  import { optionalSection, sectionOr } from '#lib/optionalSection';
+  import type { DiffLine, MergeQueueEntry, PrDiff } from '#lib/api/pulls';
+  import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
+  import { revealHash } from '#lib/htmlUrlTargets';
+  import { renderMarkdown } from '#lib/utils/markdown';
 
   const t = createT();
 
@@ -121,9 +121,13 @@
   // makes the approval expire on the next push to the fork — an approval that
   // outlived the diff it was given for would be worth nothing
   // (card_3c0751fbf09d).
+  // CI waits for a person's approval of the head on two kinds of pull request:
+  // one from a fork, and one whose head an agent run wrote (`agent_written`,
+  // ADR-0001 D4). Both get the button; the server decides which heads it holds.
+  let headIsFork = $derived(pr?.head_repo_id !== null && pr?.head_repo_id !== undefined);
   let hasApprovableForkHead = $derived(
     pr?.state === 'open' &&
-    pr?.head_repo_id !== null && pr?.head_repo_id !== undefined &&
+    (headIsFork || pr?.agent_written === true) &&
     !!pr?.head_sha
   );
   let ciHeldForFork = $derived(hasApprovableForkHead && pr?.ci_approved_sha !== pr?.head_sha);
@@ -381,9 +385,13 @@
   }
 
   async function approveForkCi() {
+    // The head the banner was rendered for: a push since is the server's 409,
+    // not an approval of a commit the person has not seen.
+    const reviewedHead = pr?.head_sha;
+    if (!reviewedHead) return;
     await runMutation(
       async (route) => {
-        await pulls.approveCi(route.owner, route.repo, route.number);
+        await pulls.approveCi(route.owner, route.repo, route.number, reviewedHead);
         if (!isCurrentRoute(route)) return;
         // The server starts the run this unblocks, so re-read the PR: the banner
         // has to disappear on the same interaction that made it stale.
@@ -766,8 +774,8 @@
           {#if ciHeldForFork}
             <div class="ci-held">
               <div>
-                <strong>{t('pulls.fork_ci.held')}</strong>
-                <span>{t('pulls.fork_ci.explanation')}</span>
+                <strong>{headIsFork ? t('pulls.fork_ci.held') : t('pulls.fork_ci.agent_held')}</strong>
+                <span>{headIsFork ? t('pulls.fork_ci.explanation') : t('pulls.fork_ci.agent_explanation')}</span>
               </div>
               {#if permission.canWrite}
                 <button class="btn-secondary ci-approve" onclick={approveForkCi} disabled={mutationBusy || approvingCi}>

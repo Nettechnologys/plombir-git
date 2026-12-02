@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { copyToClipboard } from '$lib/clipboard';
-  import { createT } from '$lib/i18n';
+  import { copyToClipboard } from '#lib/clipboard';
+  import { createT } from '#lib/i18n';
 
   let { value, label, copyLabel }: { value: string; label: string; copyLabel: string } = $props();
   const t = createT();

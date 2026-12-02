@@ -156,12 +156,14 @@ export const pulls = {
    *
    * The server starts the run it unblocks, so the caller should reload the
    * pull request afterwards. The approval is recorded against the head commit
-   * and does not survive the next push to the fork.
+   * and does not survive the next push to the fork. `headSha` is the head the
+   * page showed the person: when a push has moved it since, the server answers
+   * `409` instead of approving a commit nobody reviewed.
    */
-  approveCi: (owner: string, repo: string, number: number) =>
+  approveCi: (owner: string, repo: string, number: number, headSha: string) =>
     request<any>(
       `${repoPath(owner, repo)}/pulls/${number}/ci-approval`,
-      { method: 'POST' },
+      { method: 'POST', body: JSON.stringify({ head_sha: headSha }) },
     ),
 };
 

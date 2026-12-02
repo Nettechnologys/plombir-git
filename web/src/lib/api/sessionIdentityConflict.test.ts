@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('$lib/api/client.svelte', async () => ({
+vi.mock('#lib/api/client.svelte', async () => ({
   ...await import('./_base.svelte'),
   ...await import('./auth'),
   ...await import('./passkeys'),

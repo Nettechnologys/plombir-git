@@ -172,6 +172,27 @@ pub fn unadvertised_want(repo_path: &Path, wants: &[String]) -> Result<Option<St
     Ok(None)
 }
 
+/// Whether a client may read commit `commit` (a full hex id) by its id: it is
+/// the tip of a ref [`collect_for_clients`] shows, or reachable from one.
+///
+/// The same rule [`unadvertised_want`] holds a fetch to, for every other door
+/// that takes an object id from a client — the Content API's `ref`, a commit's
+/// diff or signature, a comparison, an archive (card_7443e2b0ba2c). The object
+/// database holds more than the refs show: a fork pull request's head is
+/// fetched into the base repository to diff or merge it, under a scratch
+/// `refs/forks/` ref that is gone afterwards, and the merge queue's and the
+/// importer's commits sit under their own private namespaces. Reading those by
+/// id is reading another repository's code with this one's permission.
+pub fn commit_visible_to_clients(repo_path: &Path, commit: &str) -> Result<bool> {
+    let advertisement = collect_for_clients(repo_path)?;
+    if advertisement.head_oid.as_deref() == Some(commit)
+        || advertisement.refs.iter().any(|(oid, _)| oid == commit)
+    {
+        return Ok(true);
+    }
+    reachable_from_advertised_refs(repo_path, commit)
+}
+
 /// Every object reachable from a server-private ref and from nothing a client
 /// is shown: everything `--all` reaches, less everything the advertised refs
 /// reach. Bounded by how far the private refs (fork heads, merge-queue

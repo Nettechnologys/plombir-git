@@ -73,8 +73,14 @@ pub const JS_ACTIONS_PROTOCOL: u32 = 5;
 /// one.
 pub const COMPOSITE_FILES_PROTOCOL: u32 = 6;
 
+/// The protocol in which a runner holds an agent run's job to its network
+/// allowlist: an internal network with the egress proxy of
+/// [`crate::egress`] as its only way out (ADR-0001 D8). A runner below it would
+/// run the job on the daemon's open network, so it is never handed one.
+pub const EGRESS_PROTOCOL: u32 = 7;
+
 /// What this build's runner speaks, and sends with every poll.
-pub const RUNNER_PROTOCOL: u32 = COMPOSITE_FILES_PROTOCOL;
+pub const RUNNER_PROTOCOL: u32 = EGRESS_PROTOCOL;
 
 /// Where a containerised job's workspace is mounted.
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
@@ -1917,6 +1923,7 @@ pub async fn run_job_steps(
         temp: Some(&temp),
         network: network.as_deref(),
         tool_cache: support.tool_cache,
+        proxy: None,
     };
     let container = match crate::docker_job::start_steps_container(image.program, &job).await {
         Ok(container) => container,
@@ -2822,6 +2829,7 @@ mod tests {
             temp: Some(&temp),
             network: None,
             tool_cache: None,
+            proxy: None,
         };
         let started = match crate::docker_job::start_steps_container("docker", &job).await {
             Ok(started) => started,

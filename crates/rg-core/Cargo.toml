@@ -55,6 +55,7 @@ ed25519-dalek = { workspace = true }
 subtle = { workspace = true }
 rand = { workspace = true }
 urlencoding = { workspace = true }
+pulldown-cmark = { workspace = true }
 http = { workspace = true }
 # Package uploads are spooled to a request-private temporary file rather than
 # collected in heap; `PackageArtifact` owns that `TempPath`.

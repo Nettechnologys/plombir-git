@@ -142,6 +142,53 @@ async fn reconcile_published_pull_request_pipeline(
     false
 }
 
+/// Whether the head of `pr` is a branch an agent run wrote, or may have.
+///
+/// Two ways to be one (ADR-0001 D4). The pull request a run opened, or the one
+/// an iteration works on, is the run's for good. And a pull request anybody
+/// opens from a branch under a run's write prefix carries what the agent
+/// pushed there: a person who opens it from `agent/<bot>/…` vouches for the
+/// title, not for the workflow files the agent left on the branch
+/// (card_49c845088d31). The prefix is the run's, kept after its token is gone,
+/// so the answer does not change when the attempt ends.
+///
+/// A fork pull request is not asked: its head is another repository's, which
+/// no run of this one writes, and it is held as a fork already.
+pub async fn holds_agent_writes(db: &DatabaseConnection, pr: &pull_request::Model) -> Result<bool> {
+    if rg_db::ops::agent_run_ops::is_agent_pull_request(db, pr.id).await? {
+        return Ok(true);
+    }
+    if pr.head_repo_id.is_some() {
+        return Ok(false);
+    }
+    ref_under_agent_write_prefix(db, pr.repo_id, &format!("refs/heads/{}", pr.head_branch)).await
+}
+
+/// Whether `refname` in `repository_id` lies under the write prefix of any of
+/// its agent runs, finished ones included: what sits there may be what an
+/// agent pushed, workflow files and all.
+///
+/// The pull request gate above asks it for a head branch; the post-push hook
+/// asks it for a ref a person moved (card_12f264c1f2d6). A person who adds one
+/// line on top of `agent/<bot>/…` vouches for that line, not for the workflow
+/// files under it, so that push starts no `push` pipeline either: CI for an
+/// agent's branch goes through its pull request and a person's approval of
+/// the head.
+pub async fn ref_under_agent_write_prefix(
+    db: &DatabaseConnection,
+    repository_id: i64,
+    refname: &str,
+) -> Result<bool> {
+    Ok(
+        rg_db::ops::agent_run_ops::write_ref_prefixes(db, repository_id)
+            .await?
+            .iter()
+            .any(|prefix| {
+                rg_git::protocol::receive_pack::ref_write_admitted(prefix, refname, false)
+            }),
+    )
+}
+
 /// Whether this exact fork head may run with the base repository's CI authority.
 /// Both ordinary PR CI and merge-group CI must use this gate, including when
 /// reusing an existing pipeline. An enqueue is not a fork-CI approval.
@@ -173,14 +220,28 @@ pub(super) async fn fork_head_ci_is_approved(
     // Before that gate existed the refusal was unconditional, which meant the
     // one contribution shape that most needs a check — code from someone without
     // write access — was the only one that never got one.
-    if let Some(head_repo_id) = pr.head_repo_id {
+    //
+    // An agent's pull request waits the same way (ADR-0001 D4). Its head lives
+    // in the base repository, but the code on it — workflow files included —
+    // was written by a run whose instructions came from an issue anyone may
+    // have filed. The run row says so for good: it outlives the run's token
+    // and the bot, so the gate holds after both are gone.
+    let held_as = if pr.head_repo_id.is_some() {
+        Some("fork")
+    } else if holds_agent_writes(db, pr).await? {
+        Some("agent")
+    } else {
+        None
+    };
+    if let Some(held_as) = held_as {
         if pr.ci_approved_sha.as_deref() != Some(head_sha) {
             tracing::info!(
                 pr_id = pr.id,
-                head_repo_id,
+                held_as,
+                head_repo_id = ?pr.head_repo_id,
                 approved_sha = pr.ci_approved_sha.as_deref().unwrap_or("<none>"),
                 head_sha,
-                "pull_request CI held for a fork PR: this head is not approved to run with this repository's CI secrets"
+                "pull_request CI held: this head is not approved to run with this repository's CI secrets"
             );
             return Ok(false);
         }
@@ -196,26 +257,26 @@ pub(super) async fn fork_head_ci_is_approved(
         if !human_approver {
             tracing::info!(
                 pr_id = pr.id,
-                head_repo_id,
-                "pull_request CI held for a fork PR: approval has no active human approver"
+                held_as,
+                "pull_request CI held: approval has no active human approver"
             );
             return Ok(false);
         }
         if !crate::repo::service::can_write_repo(db, repository, pr.ci_approved_by).await? {
             tracing::info!(
                 pr_id = pr.id,
-                head_repo_id,
+                held_as,
                 approved_by = pr.ci_approved_by,
-                "pull_request CI held for a fork PR: approver no longer has write access to the base repository"
+                "pull_request CI held: approver no longer has write access to the base repository"
             );
             return Ok(false);
         }
         tracing::info!(
             pr_id = pr.id,
-            head_repo_id,
+            held_as,
             head_sha,
             approved_by = pr.ci_approved_by,
-            "pull_request CI released for a fork PR: a maintainer approved this head"
+            "pull_request CI released: a maintainer approved this head"
         );
     }
 
@@ -406,7 +467,9 @@ pub async fn trigger_pull_request_ci_best_effort(
 /// reloaded pull request, whose `ci_approved_sha` now names the head that was
 /// approved — the caller triggers the pipeline from it.
 ///
-/// Three refusals, and each is a different thing having gone wrong:
+/// `seen_head` is the head the approver read, when the caller says it — the
+/// web page always does. Four refusals, and each is a different thing having
+/// gone wrong:
 ///
 /// - a PR that is not `open` has nothing left to check. That is a **conflict**
 ///   rather than a bad request: the call is well-formed and the identical one
@@ -415,6 +478,8 @@ pub async fn trigger_pull_request_ci_best_effort(
 ///   the merge queue's `enqueue`, `submit_review`);
 /// - a PR with no `head_sha` has no commit to approve, which is a repository
 ///   that has not been walked yet rather than a caller error;
+/// - the head is not `seen_head`: a push landed after the approver read the
+///   diff, a **conflict** for the same reason as the next one;
 /// - the head moved between the approver reading the PR and this write — also a
 ///   **conflict**: the maintainer approved a diff that is no longer there, and
 ///   silently stamping the new commit instead is precisely the bypass this gate
@@ -423,6 +488,7 @@ pub async fn approve_pull_request_ci(
     db: &DatabaseConnection,
     pr: &pull_request::Model,
     actor_id: i64,
+    seen_head: Option<&str>,
 ) -> Result<pull_request::Model> {
     if pr.state != "open" {
         return Err(crate::error::conflict(format!(
@@ -435,6 +501,13 @@ pub async fn approve_pull_request_ci(
             "this pull request has no head commit to approve",
         ));
     };
+    // `approve_ci_for_head` below stamps `head_sha` only while it is still the
+    // head, so the commit approved is the one the approver saw.
+    if seen_head.is_some_and(|seen| seen != head_sha) {
+        return Err(crate::error::conflict(
+            "the pull request head is no longer the commit you reviewed; re-read it and approve the new head",
+        ));
+    }
     if !rg_db::ops::pull_request_ops::approve_ci_for_head(db, pr.id, head_sha, actor_id).await? {
         return Err(crate::error::conflict(
             "the pull request head moved while the approval was being recorded; re-read it and approve the new head",

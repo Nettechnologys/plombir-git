@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Exercise the store and real request layer together, including bearer removal.
-vi.mock('$lib/api/client.svelte', async () => ({
+vi.mock('#lib/api/client.svelte', async () => ({
   ...await import('./_base.svelte'),
   ...await import('./auth'),
   ...await import('./passkeys'),

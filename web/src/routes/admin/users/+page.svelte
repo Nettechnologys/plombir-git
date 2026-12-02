@@ -1,13 +1,13 @@
 <script lang="ts">
-  import { isAuthReady, isLoggedIn, isAdmin, getUser } from '$lib/stores/auth.svelte';
+  import { isAuthReady, isLoggedIn, isAdmin, getUser } from '#lib/stores/auth.svelte';
   import { goto } from '$app/navigation';
-  import { createT, formatDate } from '$lib/i18n';
-  import { admin, buildAdminUserPayload, type AdminUser } from '$lib/api/client.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
+  import { createT, formatDate } from '#lib/i18n';
+  import { admin, buildAdminUserPayload, type AdminUser } from '#lib/api/client.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import { untrack } from 'svelte';
-  import Modal from '$lib/components/Modal.svelte';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();

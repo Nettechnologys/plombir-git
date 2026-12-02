@@ -5,9 +5,9 @@
     EMAIL_NOTIFICATION_KEYS, NOTIFICATION_EVENTS, notifications,
     type EmailNotificationKey, type NotificationSettings, type NotificationEvent,
     type NotificationChannel, type DeliverySettingsPatch, type NotificationTestResult,
-  } from '$lib/api/client.svelte';
-  import { activeLocale, formatTranslationFallback, t } from '$lib/i18n';
-  import { getUser, isAuthReady, isLoggedIn } from '$lib/stores/auth.svelte';
+  } from '#lib/api/client.svelte';
+  import { activeLocale, formatTranslationFallback, t } from '#lib/i18n';
+  import { getUser, isAuthReady, isLoggedIn } from '#lib/stores/auth.svelte';
 
   let settings = $state<NotificationSettings | null>(null);
   let loading = $state(true);

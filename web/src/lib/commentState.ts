@@ -1,5 +1,5 @@
-import type { RepoPermission } from '$lib/api/client.svelte';
-import { isRepoAdmin } from '$lib/repoPermission';
+import type { RepoPermission } from '#lib/api/client.svelte';
+import { isRepoAdmin } from '#lib/repoPermission';
 
 // Issue and review comments can be edited and deleted by their author or by a
 // repository administrator (card_60961272e1ba); the server refuses everyone

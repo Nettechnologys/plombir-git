@@ -561,7 +561,11 @@ mod fork_auto_merge_approval_tests {
         assert_eq!(rev_parse(&bare_path(&f), "refs/heads/main"), before);
         assert_eq!(pr(&f).await.state, "open");
 
-        // Explicit approval of H2 is sufficient; the old intent may now complete.
+        // Explicit approval of H2 is sufficient for the CI gate this test is
+        // about. The head moved through `refresh_open_heads` directly, not the
+        // post-push hooks: a real push by the fork author would also have
+        // withdrawn the auto-merge itself (card_103cc54294b1,
+        // `rg-http` `fork_push_merge_consent_tests`).
         approve(&f, &h2).await;
         let outcome = try_auto_merge(&f).await.unwrap();
         assert_eq!(outcome.status, "merged");
@@ -645,6 +649,56 @@ mod fork_auto_merge_approval_tests {
             .await
             .unwrap();
         assert!(!pr(&f).await.auto_merge_enabled);
+    }
+    /// The fork author's push lands while an auto-merge attempt holds the
+    /// consent (flag down, authority kept). The withdrawal must reach that held
+    /// consent too: the attempt then fails on the moved head and restores
+    /// whatever authority is still on the row.
+    #[tokio::test]
+    async fn a_head_move_while_an_attempt_holds_auto_merge_withdraws_it_for_good() {
+        let f = fixture("autoheld").await;
+        fork(&f).await;
+        enable_auto_merge(&f).await;
+        let attempt = pr(&f).await;
+        assert!(pull_request_ops::claim_auto_merge(&f.db, &attempt)
+            .await
+            .unwrap());
+
+        rg_core::pull_request::disarm_merges_after_head_move(
+            &f.db,
+            &f.repo_root,
+            &attempt,
+            rg_core::pull_request::UnconsentedHeadMove::WithoutBaseWriteAccess {
+                pusher_id: Some(attempt.author_id),
+            },
+        )
+        .await;
+        pull_request_ops::restore_auto_merge(&f.db, &attempt)
+            .await
+            .unwrap();
+
+        let after = pr(&f).await;
+        assert!(
+            !after.auto_merge_enabled,
+            "the failed attempt re-armed the consent the push withdrew"
+        );
+        assert!(after.auto_merge_enabled_by_id.is_none());
+        assert!(after.auto_merge_strategy.is_none());
+        assert!(after.auto_merge_enabled_at.is_none());
+        let events: Vec<String> = rg_db::ops::pr_event_ops::list_by_pr(&f.db, after.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.event_type)
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| *event == "auto_merge_disabled")
+                .count(),
+            1,
+            "the withdrawal is on the timeline once: {events:?}"
+        );
     }
     #[tokio::test]
     async fn equivalent_timestamp_requests_can_only_restore_complete_authority_or_disarm() {

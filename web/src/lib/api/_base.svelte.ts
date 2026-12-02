@@ -1,7 +1,7 @@
 // Plombir Git API Client — shared internals
 
 import { ApiError } from './error';
-import { getSshClonePort } from '$lib/stores/instance.svelte';
+import { getSshClonePort } from '#lib/stores/instance.svelte';
 
 export { ApiError } from './error';
 

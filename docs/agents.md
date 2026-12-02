@@ -183,3 +183,211 @@ What you will see:
 | `403` on a repository | The token's repository list leaves it out, or the bot is not a collaborator there. |
 | The agent's merge is refused | The branch is protected and the token is kept off protected branches. That is the point: a person merges. |
 | `http://` refused by the client | Some clients want HTTPS for a remote host. Put the instance behind TLS ([deploy guide](../deploy/README.md)); `localhost` is fine without. |
+
+## Assign an issue to your agent
+
+![An issue assigned to a bot: its run, live log, pull request, a review round and a person's merge](screenshots/agent-issue-demo.webp)
+
+Everything above runs the agent on your machine. You can also hand it an
+issue and walk away: the server starts the agent in a container on a runner
+of this instance, under the bot's name, and a few minutes later there is a
+pull request for you to review. The agent reads its task from the server,
+works through the same MCP endpoint, and pushes only to its own branch.
+
+### What the instance needs
+
+An administrator switches this on, because the agent reads text other people
+wrote (see [what it can and cannot do](#what-the-agent-can-and-cannot-do)):
+
+```toml
+[server]
+external_url = "https://git.example.com"   # the address the container reaches the server at
+
+[ci]
+docker = true                              # or an external runner that runs Docker jobs
+
+[agents]
+enabled = true
+```
+
+A run only ever starts in a Docker container, behind its egress proxy. An
+instance with neither Docker for CI nor an external runner refuses, and the bot
+says so on the issue. The runner pulls the proxy image,
+`ghcr.io/nettechnologys/plombir-git` at the server's version, the first time;
+an external runner must be of this version or newer to be handed a run.
+
+The Docker daemon has to be Engine 25.0.5 or newer (26.0.0 on its line, 23.0.11
+on the 23 line). An older one forwards the DNS queries of a container on an
+internal network to the host's resolver from the host's own network when that
+resolver is a loopback address, as on a stock Ubuntu host (CVE-2024-29018), so
+a name like `<data>.attacker.example` would leave the host past the proxy. A
+run on such a daemon fails before the agent starts, and its log names the
+version it found.
+
+### Give the bot a profile
+
+**Settings → Agents**, then *Automatic agent runs* under the bot. Or with the
+API, from a fresh login session (setting a model key needs one):
+
+```bash
+curl -X PUT http://localhost:8080/api/v1/users/bots/you-agent/agent \
+  -H "Authorization: Bearer $YOUR_SESSION_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"enabled": true, "preset": "claude_code", "model_key": "'"$ANTHROPIC_API_KEY"'",
+       "repositories": ["you/app"]}'
+```
+
+| Preset | What runs | Checked against |
+|--------|-----------|-----------------|
+| `claude_code` | `claude -p --bare --dangerously-skip-permissions --mcp-config … --strict-mcp-config` in `node:22-bookworm`; the key goes in as `ANTHROPIC_API_KEY` | Claude Code 2.1.332 |
+| `codex` | `codex exec --dangerously-bypass-approvals-and-sandbox -C <clone>` with the MCP endpoint and `PLOMBIR_AGENT_TOKEN`; the key goes in as `CODEX_API_KEY` and `OPENAI_API_KEY` | codex-cli 0.172.0 |
+| `custom` | your `image` and `command` | — |
+
+`--bare` and `--strict-mcp-config` matter: without them Claude Code would run
+the hooks and MCP servers a repository's `.claude/` and `.mcp.json` name. The
+Codex preset leaves repository hooks untrusted. The model key is the bot
+owner's: it is stored sealed, never shown again, and masked in the run's log.
+
+`repositories` is your consent. A repository admin can add anybody's bot as a
+collaborator; a run starts only in a repository you listed, so nobody else
+spends your key. The bot also has to be a collaborator with write access
+there ([step 2](#2-access-to-the-repository)).
+
+### Assign the issue
+
+On the issue page pick the bot under *Assignee* and press *Save*, or:
+
+```bash
+curl -X PATCH http://localhost:8080/api/v1/repos/you/app/issues/1 \
+  -H "Authorization: Bearer $YOUR_SESSION_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"assignee": "you-agent"}'
+```
+
+Only a person with write access starts a run, never a bot. On the issue you
+then see:
+
+- the bot's comment *"I'm on it"* with a link to its live log;
+- the *Agent runs* panel: queued, running, then done with *Pull request #N*,
+  or failed with the reason;
+- the bot's comment *"I opened #N for this"*, or *"I could not finish this"*
+  with the end of its log.
+
+The pull request is the bot's, on a branch under `agent/you-agent/`. Its CI
+does not run until a person with write access approves its current head
+(*Approve and run* on the pull request), and every new push asks again. The
+page approves the head it showed you: when the bot pushed after you loaded it,
+the approval is refused and the page asks you to look again. A person merges
+it; the bot's approval never counts.
+
+A push to a branch under `agent/you-agent/` starts no `push` pipeline, also
+when a person pushes it: a one-line fix on top of the agent's commits vouches
+for that line, not for the workflow files the agent left on the branch. CI for
+the branch runs through its pull request and the approval above.
+
+### Review rounds
+
+Mention the bot in a review or a line comment on its pull request —
+*"@you-agent the test is missing"* — and it starts the next round on the same
+branch. Its task holds the review comments it has not worked on yet, with file
+and line, by people with write access. It pushes to that branch and opens no
+new pull request.
+
+Nothing starts when the mention is by someone without write access, by a bot
+(no bot → bot loops), in a closed or merged pull request, or in a pull request
+the bot did not open. A mention while it is already working on the pull
+request waits for the next round, and the bot says so.
+
+### Cancel a run
+
+*Cancel run* on the issue's panel, on **Settings → Agents → Runs**, or:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/repos/you/app/agent-runs/7/cancel \
+  -H "Authorization: Bearer $YOUR_SESSION_TOKEN"
+```
+
+The person who started the run, the bot's owner and a repository admin may
+cancel it; a writer who is none of those may not. Cancelling the run's pipeline
+on the CI page does the same.
+
+### Limits
+
+| | Default | Where |
+|--|---------|-------|
+| Longest run | 30 minutes, up to 4 hours | profile; `[agents] max_timeout_secs` caps every profile |
+| Runs per bot a day (UTC) | 20 | profile; `[agents] max_runs_per_day` |
+| Runs of one bot at a time in a repository | 1 | — |
+| Review rounds on one pull request | 5 | profile |
+| Waiting for a runner to take the job | 30 minutes | — |
+
+Going over a limit is a comment from the bot that says which one, not
+silence.
+
+### What the agent can and cannot do
+
+The run's token belongs to the bot, works only through MCP and git, is limited
+to this one repository and to the branch the run may write, and is deleted when
+the run ends. It cannot merge, approve, edit or label issues, retry or cancel
+pipelines, or push anywhere but its own branch, so an instruction hidden in an
+issue cannot merge into `main` or rewrite a workflow to reach the repository's
+secrets: the run gets none of them, no `CI_JOB_TOKEN` and no
+`CI_OIDC_TOKEN_URL`, and CI on what it pushed waits for a person. Nor can it
+move or delete the branch of an open pull request that is not its run's own, so
+a later run cannot rewrite one an earlier run opened. The task holds only the
+issue and text by people with write access, with invisible characters, HTML
+comments and what the rendered page hides taken out — a link definition (a link
+that uses one is written out inline), a `<template>`, the attributes of raw
+HTML other than a link's or an image's; a link's URL and title and an image's
+alt text stay, as you see them on hover; the issue page warns you when the
+issue's author cannot write. The MCP tools hold the agent to the same rule: it
+reads the title and body of its own issue and pull request, and of issues and
+pull requests written by people with write access; anybody else's — a reader's,
+a fork author's, an imported one — comes back as a note that it is hidden. The
+comments, reviews and line comments it lists are only those of people with
+write access. Global search is not among its tools; it searches this
+repository's code instead.
+
+CI is read by the same rule. A pull request's pipeline runs the workflow files
+at its head, so the agent reads the run name, the stages, jobs, scripts and
+steps, and the commit it ran on only for its own pull request, one by a person
+with write access, and a pipeline that is no pull request's — a push, a manual
+or scheduled run, a merge group a person queued. A fork author's pipeline shows
+only its status, with a note that the rest is hidden, and the branch name of a
+fork author's pull request is hidden the same way. Job logs are not among its
+tools. Code is read as code: the agent reads every branch of this repository,
+its own pull request's diff and those of same-repository pull requests, as a
+clone would. A fork's head lies in another repository, which its token does not
+reach, so a fork pull request's diff is refused to it. The fork's commits
+copied into this repository to diff or merge them are refused by SHA too: the
+file tools, `read_file` among them, read a commit only when this repository's
+branches or tags reach it, as a clone does.
+
+**The agent's container reaches only an allowlist.** It runs alone on an
+internal Docker network with no route out, no IPv6 and no address of the host
+on it; external names do not resolve in it. Its one way out is an egress proxy
+in a sidecar container, which connects only to:
+
+- this instance, at its `external_url`;
+- the model API of the preset (`api.anthropic.com` for Claude Code,
+  `api.openai.com` for Codex);
+- the package registries: npm, PyPI, crates.io and the Go module proxy;
+- the hosts you add to the profile under *Network*, one per line: `host`,
+  `host:port` or `*.domain`. A custom profile adds its model API here.
+
+The proxy resolves names itself and refuses an address unless that address is
+itself on the list, so an entry in the container's `/etc/hosts`, a direct
+connection without the proxy variables, or an IPv6 address gets nowhere. A
+request also carries the name it was let through for, since one address of a
+CDN serves many sites: the proxy sets the `Host` of a plain `http://` request,
+and a tunnel's TLS handshake must ask for that name in the clear (SNI, without
+Encrypted Client Hello). A tunnel to port 443 or 80 carries TLS only; an entry
+that names its own port, `host:port`, also carries other protocols. The
+isolation holds for everything in the container — the agent, its MCP client,
+git, a hook. If the proxy cannot start, the run fails before the agent starts;
+if it stops mid-run, the run fails and says so. It never runs on an open
+network instead. The proxy runs from this instance's own image at the server's
+version (`[agents] egress_proxy_image` names a mirror), and an external runner
+older than this version is not handed agent runs.
+
+What the list does not stop: the allowed hosts are still channels. The model
+API takes whatever the agent sends it and a registry takes a package. Assign
+issues whose text you have read and keep the model key's spending limit low.

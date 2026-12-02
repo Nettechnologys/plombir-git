@@ -1,7 +1,7 @@
 <script lang="ts">
-  import PasskeyDeviceSelector from '$lib/components/PasskeyDeviceSelector.svelte';
-  import type { PasskeyDevice } from '$lib/api/passkeys';
-  import Logo from '$lib/components/Logo.svelte';
+  import PasskeyDeviceSelector from '#lib/components/PasskeyDeviceSelector.svelte';
+  import type { PasskeyDevice } from '#lib/api/passkeys';
+  import Logo from '#lib/components/Logo.svelte';
   import {
     login,
     loginWithPasskey,
@@ -13,13 +13,13 @@
     isPasswordChangeRequired,
     completeInitialPassword,
     beginMfa,
-  } from '$lib/stores/auth.svelte';
-  import { createT } from '$lib/i18n';
-  import { auth, isPasskeySupported, type PublicSsoProvider } from '$lib/api/client.svelte';
-  import { isUnavailable, optionalSection } from '$lib/optionalSection';
-  import { readSsoError, ssoErrorMessage, type SsoError } from '$lib/ssoError';
-  import { getRegistrationOpen } from '$lib/stores/instance.svelte';
-  import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '$lib/passwordPolicy';
+  } from '#lib/stores/auth.svelte';
+  import { createT } from '#lib/i18n';
+  import { auth, isPasskeySupported, type PublicSsoProvider } from '#lib/api/client.svelte';
+  import { isUnavailable, optionalSection } from '#lib/optionalSection';
+  import { readSsoError, ssoErrorMessage, type SsoError } from '#lib/ssoError';
+  import { getRegistrationOpen } from '#lib/stores/instance.svelte';
+  import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '#lib/passwordPolicy';
   import { goto } from '$app/navigation';
 
   const t = createT();

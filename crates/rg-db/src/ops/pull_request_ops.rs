@@ -153,6 +153,46 @@ pub async fn update_in_transaction(
         .context("db: update PR in ownership handoff")
 }
 
+/// Switch auto-merge off for `pr_id` when it is on; `true` when this call did.
+///
+/// "On" includes an attempt [`claim_auto_merge`] holds: the flag is down while
+/// it runs, but its authority stays on the row, and [`restore_auto_merge`]
+/// raises the flag again by exactly that authority when the attempt fails.
+/// Clearing the authority is what keeps a withdrawn consent withdrawn.
+///
+/// Conditional on that state, so two writers that both decide to disarm the
+/// same pull request record one `auto_merge_disabled` between them.
+pub async fn disarm_auto_merge(db: &DatabaseConnection, pr_id: i64) -> Result<bool> {
+    let result = PrEntity::update_many()
+        .col_expr(pull_request::Column::AutoMergeEnabled, Expr::value(false))
+        .col_expr(
+            pull_request::Column::AutoMergeStrategy,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            pull_request::Column::AutoMergeEnabledById,
+            Expr::value(Option::<i64>::None),
+        )
+        .col_expr(
+            pull_request::Column::AutoMergeEnabledAt,
+            Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+        )
+        .col_expr(
+            pull_request::Column::UpdatedAt,
+            Expr::value(chrono::Utc::now()),
+        )
+        .filter(pull_request::Column::Id.eq(pr_id))
+        .filter(
+            Condition::any()
+                .add(pull_request::Column::AutoMergeEnabled.eq(true))
+                .add(pull_request::Column::AutoMergeEnabledById.is_not_null()),
+        )
+        .exec(db)
+        .await
+        .context("db: disarm auto-merge")?;
+    Ok(result.rows_affected > 0)
+}
+
 /// Relinquish auto-merge ownership inside a merge-queue handoff.
 ///
 /// The caller locks and validates the current row before this write. On SQLite
@@ -217,6 +257,28 @@ pub async fn list_open_with_head(
         .all(db)
         .await
         .context("db: find PRs for source branch")
+}
+
+/// Open PRs whose head is a branch of this source repository whose name starts
+/// with `branch_prefix`.
+pub async fn list_open_with_head_under(
+    db: &DatabaseConnection,
+    source_repo_id: i64,
+    branch_prefix: &str,
+) -> Result<Vec<PullRequest>> {
+    let open = PrEntity::find()
+        .filter(head_repository_condition(source_repo_id))
+        .filter(pull_request::Column::HeadBranch.starts_with(branch_prefix))
+        .filter(pull_request::Column::State.eq("open"))
+        .all(db)
+        .await
+        .context("db: find PRs for source branches under a prefix")?;
+    // `LIKE` reads a `_` or `%` of the prefix as a wildcard; the rows it
+    // matched that way are not under the prefix.
+    Ok(open
+        .into_iter()
+        .filter(|pr| pr.head_branch.starts_with(branch_prefix))
+        .collect())
 }
 
 /// Result of reconciling the open PRs for one source branch.

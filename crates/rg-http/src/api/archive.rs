@@ -115,6 +115,36 @@ pub async fn download_archive(
         return AppError::bad_request(BAD_TREE_ISH).into_response();
     }
 
+    // `git archive` resolves any revision expression against every ref the
+    // repository holds: `refs/merge-queue/7`, a fork pull request's head
+    // fetched into this repository by id, `:/<text>` searching the server's
+    // private refs. The archive is the Content API's read in another format,
+    // so the name goes through the same resolver — a branch, a tag, a full
+    // ref outside the server's namespaces, a commit the refs reach — and git
+    // is handed the commit it resolved to (card_7443e2b0ba2c). A name the
+    // resolver refuses keeps this endpoint's `400`.
+    let tree_ish = {
+        let repo_path = repo_path.clone();
+        let name = sha.clone();
+        let resolved = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+            let repo = rg_git::repository::open(&repo_path)
+                .map_err(|error| crate::error::repository_storage_open_error(&repo_path, error))?;
+            Ok(super::repo_content::resolve_content_ref(&repo, &name, &repo_path)?.to_string())
+        })
+        .await;
+        match resolved {
+            Ok(Ok(id)) => id,
+            Ok(Err(error)) if rg_core::error::client_facing_message(&error).is_some() => {
+                return AppError::bad_request(BAD_TREE_ISH).into_response()
+            }
+            Ok(Err(error)) => return AppError::from(error).into_response(),
+            Err(join) => {
+                return AppError::from(anyhow::Error::from(join).context("resolve archive ref"))
+                    .into_response()
+            }
+        }
+    };
+
     // A repository that stores LFS objects gets its archive with those objects
     // in place of their pointers (card_aeeb6fc892f2): git writes a tar, which
     // `archive_lfs` rewrites into the requested format on the way out. Every
@@ -135,7 +165,7 @@ pub async fn download_archive(
     // by any configured limit; both were chosen by whoever clicked the button.
     let child = match git
         .spawn_async(
-            &["archive", &format!("--format={git_format}"), &sha],
+            &["archive", &format!("--format={git_format}"), &tree_ish],
             Some(&repo_path),
         )
         .await

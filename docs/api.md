@@ -22,8 +22,18 @@ answer `404` with `NOT_FOUND` / `repository not found`. This applies to
 anonymous requests, authenticated outsiders and repository-confined PATs.
 The response never supplies another private name or clone URL. Permission to
 read does not imply permission to write: a reader denied a write/admin action
-still receives `403`. Invalid/revoked credentials can receive `401` before any
-repository lookup; backend outages remain `5xx`.
+still receives `403`. Backend outages remain `5xx`.
+
+A credential of this server that names nothing live — a revoked, expired or
+unknown personal access token (`ifp_…`, an agent run's token after the run
+ended among them), or a session token past its expiry — is answered
+`401 UNAUTHORIZED` / `bad credentials` before any repository lookup, on the
+REST API, Git LFS and Git smart HTTP alike, in whichever form it was sent
+(`Bearer`, `token`, Basic). It is never served as anonymous, so a public
+repository does not answer `200` with anonymous rights and a private one does
+not look missing. A request with no credential is anonymous as before, and so
+is a stale session cookie: the browser sends it to every page, and the server
+drops it rather than lock the browser out.
 
 The browser uses the same full-page 404 for hidden and missing repositories,
 without mounting repository navigation or clone controls. The HTML document
@@ -35,6 +45,25 @@ credential helper. An authenticated outsider gets `404`. SSH user/deploy keys
 receive the same non-zero failure and `repository not found` message for a
 hidden or missing target. These rules conceal existence through response
 status/body; they do not promise indistinguishable network timing.
+
+### Links to the web app (`html_url`)
+
+Repositories, issues, issue comments, pull requests, review comments, pipelines
+and releases carry `html_url`: the page a person opens to see that resource.
+It is part of the contract — build links from it, not from the web app's
+routes, which may change. The answers that create, read and list these
+resources carry it, and so do the edits of issues and of both kinds of
+comment.
+
+- The base is `[server].external_url`, and nothing else. Without it the field
+  is **absent** — never a relative path, and never a guess from the request's
+  `Host`.
+- A comment's link is its issue or pull request page with a fragment:
+  `…/issues/7#comment-42`, `…/pulls/3#review-comment-9`.
+- A pipeline and a release have no page of their own; the link is their list
+  with a query parameter: `…/pipelines?pipeline=12`, `…/releases?release=5`.
+- The owner and repository are spelled as the request named them,
+  percent-encoded.
 
 ```bash
 # Login → returns a JWT

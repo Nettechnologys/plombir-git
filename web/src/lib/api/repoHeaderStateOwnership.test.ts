@@ -1,8 +1,8 @@
 import { mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('$lib/api/_base', async () => {
-	const actual = await vi.importActual<typeof import('./_base.svelte')>('$lib/api/_base');
+vi.mock('#lib/api/_base', async () => {
+	const actual = await vi.importActual<typeof import('./_base.svelte')>('#lib/api/_base');
 	return { ...actual, downloadApiFile: vi.fn() };
 });
 
@@ -17,7 +17,7 @@ import {
 	settle,
 	type RenderedComponent,
 } from '../test/render';
-import { downloadApiFile } from '$lib/api/_base';
+import { downloadApiFile } from '#lib/api/_base';
 
 type Deferred<T> = {
 	promise: Promise<T>;

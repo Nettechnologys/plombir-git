@@ -1,16 +1,16 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import RepoHeader from '$lib/components/RepoHeader.svelte';
-  import BotBadge from '$lib/components/BotBadge.svelte';
-  import ImportedBadge from '$lib/components/ImportedBadge.svelte';
-  import LabelChip from '$lib/components/LabelChip.svelte';
-  import { issues, labels } from '$lib/api/client.svelte';
+  import RepoHeader from '#lib/components/RepoHeader.svelte';
+  import BotBadge from '#lib/components/BotBadge.svelte';
+  import ImportedBadge from '#lib/components/ImportedBadge.svelte';
+  import LabelChip from '#lib/components/LabelChip.svelte';
+  import { issues, labels } from '#lib/api/client.svelte';
   import {
     LatestRepositoryRequestFence,
     LatestRepositoryResourceRequestFence,
-  } from '$lib/asyncStateOwnership';
-  import { createT, formatDate, formatTranslationFallback } from '$lib/i18n';
-  import { safeHexColor } from '$lib/utils/color';
+  } from '#lib/asyncStateOwnership';
+  import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
+  import { safeHexColor } from '#lib/utils/color';
 
   const t = createT();
 

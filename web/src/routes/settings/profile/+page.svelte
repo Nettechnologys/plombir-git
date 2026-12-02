@@ -1,16 +1,16 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { auth, instance, type Me } from '$lib/api/client.svelte';
+  import { auth, instance, type Me } from '#lib/api/client.svelte';
   import {
     fetchUser,
     forgetDeletedAccount,
     isAuthReady,
     isLoggedIn,
-  } from '$lib/stores/auth.svelte';
-  import { createT } from '$lib/i18n';
-  import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '$lib/passwordPolicy';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  } from '#lib/stores/auth.svelte';
+  import { createT } from '#lib/i18n';
+  import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '#lib/passwordPolicy';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();

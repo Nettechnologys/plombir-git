@@ -1,8 +1,8 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { ciRetention, type CiRetentionPolicy } from '$lib/api/client.svelte';
-  import { LatestRepositoryRequestFence } from '$lib/asyncStateOwnership';
-  import { createT } from '$lib/i18n';
+  import { ciRetention, type CiRetentionPolicy } from '#lib/api/client.svelte';
+  import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
+  import { createT } from '#lib/i18n';
 
   const t = createT();
 

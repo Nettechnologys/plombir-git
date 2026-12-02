@@ -1,11 +1,11 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { sshKeys, type SshKey } from '$lib/api/client.svelte';
-  import { LatestRequestFence } from '$lib/asyncStateOwnership';
-  import { formatDate as formatLocaleDate, t } from '$lib/i18n';
-  import { isAuthReady, isLoggedIn } from '$lib/stores/auth.svelte';
-  import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '$lib/confirm.svelte';
+  import { sshKeys, type SshKey } from '#lib/api/client.svelte';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
+  import { formatDate as formatLocaleDate, t } from '#lib/i18n';
+  import { isAuthReady, isLoggedIn } from '#lib/stores/auth.svelte';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
   const confirmer = createConfirmer();
 
   let keys = $state<SshKey[]>([]);
