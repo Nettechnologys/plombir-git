@@ -24,6 +24,10 @@ pub struct Model {
     /// Delivery class from `Event::priority`: 0 = the account's own
     /// credentials, 1 = shared-resource security, 2 = activity.
     pub priority: i16,
+    /// The signed-in account whose action caused the row, `None` for system
+    /// actions. The enqueue bounds are kept per source, so one account's flood
+    /// cannot use up the budget a notice from somebody else needs.
+    pub source_actor_id: Option<i64>,
     pub attempts: i32,
     pub next_attempt_at: DateTimeUtc,
     pub lease_token: Option<String>,
