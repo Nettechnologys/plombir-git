@@ -6,6 +6,95 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-11-28
+
+Security notices from one source can no longer crowd out another's, the web
+app moves to SvelteKit 3, and runners are easier to connect. One migration runs
+on the first start, so a rollback is a restore from backup; see the
+[v0.4.5 notes](docs/releases/v0.4.5.md).
+
+### Added
+
+- Add a copy button beside the repository name and beside each commit hash in
+  the commit list. It confirms the copy in place with a tick and a short
+  "Copied" bubble.
+- Show a new runner's numeric id beside its token on `/admin/runners`, with
+  the two `runner.toml` lines (`runner_id`, `token`) ready to copy, and add an
+  ID column to the runner table. The id was only visible through
+  `GET /api/v1/admin/runners`.
+
+### Changed
+
+- Move the web app to SvelteKit 3 (`@sveltejs/kit` 3.4, adapter-static 4,
+  Svelte 5.59, Vite 8).
+- Give the Code button of the repository header the size of Star, Watch and
+  Fork beside it.
+
+### Security
+
+- Keep the enqueue bounds of security notices per source, the signed-in
+  account whose action caused the notice. An owner of any organization could
+  add and remove an account in a loop, fill that account's budget of
+  organization access notices and make a genuine notice from another
+  organization be dropped (S10 residual of 0.4.3). Each source now has its own
+  budgets of 5 rows per kind and 50 per event; all sources together meet a
+  ceiling of 200 rows of one event per recipient. A row dropped at a bound is
+  reported: the next security notice to the account says how many notices
+  were not sent. Migration `m20261126_000001_notification_delivery_source`
+  adds the column `notification_deliveries.source_actor_id`.
+- RUSTSEC-2026-0459 (bundled SQLite) and RUSTSEC-2026-0543 (chrono
+  unmaintained) stay accepted: the fixed SQLite needs SQLx 0.9 and SeaORM 2,
+  planned for 0.4.6.
+- Update curve25519-dalek 5 to 5.1.0 for RUSTSEC-2026-0620 (AVX-512 backend)
+  on the SSH side, and accept the advisory for the 4.1.3 that jsonwebtoken
+  still uses: version 4 selects that backend only on a nightly compiler, and
+  releases build on stable.
+
+## [0.4.4] - 2026-11-24
+
+The repository home page now works the way GitHub's does. See the
+[v0.4.4 notes](docs/releases/v0.4.4.md); nothing changes on upgrade.
+
+### Added
+
+- Show the last commit of every file and directory in the listing, with its
+  message and age, and the newest commit with the commit count above the list.
+  Inside a directory the history link opens the history of that directory:
+  the commits page takes `?path=`.
+- Add an About column at the repository root: the description, stars, forks,
+  the latest release and a language bar.
+- Add "Go to file" on the repository and file pages: it finds a file by any
+  part of its path, `t` focuses it, and its last choice searches the code. It
+  replaces the separate code search box.
+- Let the branch picker filter by name and list tags as well as branches; the
+  toolbar counts both.
+- Add an outline of the README headings.
+- Add `GET /repos/{owner}/{name}/tree/commits`, `.../commit-count`,
+  `.../languages` and `.../files` for the above; see
+  [the API notes](docs/api.md#repository-overview-044).
+
+### Changed
+
+- List directories and submodules before files, each alphabetically without
+  regard to case, instead of in Git's byte order.
+- Draw the Code button with GitHub's `<>` icon and a single caret, and New file
+  as an ordinary button whose plus is visible in the light theme; drop the
+  repository name link at the right of the toolbar. Inside a directory every
+  step of the path is a link, also on the file page.
+- Draw folder, file and submodule icons in the theme colours.
+
+### Fixed
+
+- Keep rendered Markdown within its column: a wide image or table gave the
+  README a horizontal scrollbar, and the README was a scroll box of its own.
+
+### Security
+
+- Update lettre to 0.11.24 for RUSTSEC-2026-0560 to RUSTSEC-2026-0565 (SMTP
+  command and STARTTLS reply injection, mail for a quoted local part sent to a
+  different address, unbounded reply buffering, two panics) and url to 2.5.9
+  for RUSTSEC-2026-0592 (stack overflow on nested `blob:` URLs).
+
 ## [0.4.3] - 2026-11-15
 
 Read the [v0.4.3 upgrade notes](docs/releases/v0.4.3.md) before deploying: the

@@ -708,7 +708,28 @@
       "recent_commits": "Recent commits",
       "no_diff": "No diff available.",
       "submodule": "Submodule",
-      "readme_unavailable": "The README could not be loaded."
+      "readme_unavailable": "The README could not be loaded.",
+      "path": "Path",
+      "branch_forms": {
+        "one": "branch",
+        "few": "branches",
+        "many": "branches",
+        "other": "branches"
+      },
+      "tag_forms": {
+        "one": "tag",
+        "few": "tags",
+        "many": "tags",
+        "other": "tags"
+      },
+      "commit_forms": {
+        "one": "commit",
+        "few": "commits",
+        "many": "commits",
+        "other": "commits"
+      },
+      "history": "History",
+      "outline": "Outline"
     },
     "lines_count": "{count} lines",
     "file_size": {
@@ -733,7 +754,48 @@
       "admin": "You: admin",
       "write": "You: write",
       "read": "You: read"
-    }
+    },
+    "refs": {
+      "switch": "Switch branches/tags",
+      "find": "Find a branch or tag...",
+      "default": "default",
+      "nothing": "Nothing to show",
+      "all_branches": "View all branches",
+      "all_tags": "View all tags"
+    },
+    "go_to_file": {
+      "placeholder": "Go to file",
+      "failed": "The file list could not be loaded.",
+      "none": "No matching files",
+      "search_code": "Search code for “{query}”",
+      "partial": "Only the first {count} files are searched."
+    },
+    "about": {
+      "title": "About",
+      "no_description": "No description provided.",
+      "releases": "Releases",
+      "latest": "Latest",
+      "no_releases": "No releases published",
+      "languages": "Languages",
+      "other": "Other",
+      "star_forms": {
+        "one": "star",
+        "few": "stars",
+        "many": "stars",
+        "other": "stars"
+      },
+      "fork_forms": {
+        "one": "fork",
+        "few": "forks",
+        "many": "forks",
+        "other": "forks"
+      }
+    },
+    "commits": {
+      "history_for": "History for {path}",
+      "copy_sha": "Copy full commit hash"
+    },
+    "copy_name": "Copy repository name"
   },
   "issues": {
     "title": "Issues",
@@ -1795,13 +1857,18 @@
       "last_seen": "Last Seen",
       "empty": "No runners registered yet.",
       "token_title": "Runner token for {name}",
-      "token_help": "Copy this token now. It is needed to connect the runner agent.",
+      "token_help": "Copy the ID and token now: the token is shown only once. Both are needed to connect the runner agent.",
       "repo_handoff": "Administrators register each runner for one repository; its token cannot claim jobs from another.",
       "open_admin": "Open runner management",
       "delete_confirm": "Delete Runner",
       "delete_warning": "Are you sure you want to delete runner \"{name}\"?",
       "repository_placeholder": "owner/repository",
-      "page_info": "Page {page} of {total}"
+      "page_info": "Page {page} of {total}",
+      "id": "ID",
+      "id_label": "Runner ID",
+      "copy_id": "Copy runner ID",
+      "config_help": "Or put both into the runner's runner.toml:",
+      "copy_config": "Copy runner.toml lines"
     },
     "settings": {
       "title": "Instance Settings",

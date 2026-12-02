@@ -112,6 +112,8 @@ pub struct QueueEvent {
     pub repo_id: Option<i64>,
     pub admin_only: bool,
     pub is_test: bool,
+    /// Whose action caused the event; the enqueue bounds are kept per source.
+    pub source_actor_id: Option<i64>,
 }
 
 impl QueueEvent {
@@ -133,6 +135,7 @@ impl QueueEvent {
             repo_id: None,
             admin_only: false,
             is_test: false,
+            source_actor_id: crate::notification::current_actor_id(),
         }
     }
 }
@@ -155,7 +158,11 @@ pub fn row(
         user_id: Set(user.id),
         event_key: Set(event.event.key().to_owned()),
         channel: Set(channel.to_owned()),
-        metadata: Set(serde_json::to_string(&event.metadata.clone().bounded())?),
+        metadata: Set(serde_json::to_string(&Metadata {
+            // Only the dispatcher counts dropped rows.
+            suppressed: None,
+            ..event.metadata.clone().bounded()
+        })?),
         repo_id: Set(event.repo_id),
         admin_only: Set(event.admin_only),
         generation: Set(profile.generation),
@@ -166,6 +173,7 @@ pub fn row(
         is_test: Set(event.is_test),
         status: Set("queued".into()),
         priority: Set(event.event.priority()),
+        source_actor_id: Set(event.source_actor_id),
         attempts: Set(0),
         next_attempt_at: Set(now),
         lease_token: Set(None),
@@ -177,25 +185,38 @@ pub fn row(
     })
 }
 
-/// Queued or in-flight security rows of one kind one recipient may hold.
-pub const QUEUED_PER_KIND: u64 = 5;
-/// Queued or in-flight security rows of one event one recipient may hold,
-/// whatever their destination, channel or repository. Kinds are not bounded
-/// in number — every change of destination makes a new one — so without this
-/// an account changing its own settings in a loop could queue without limit.
-pub const QUEUED_PER_EVENT: u64 = 50;
+/// Terminal code of a security row the enqueue bounds dropped.
+pub const COALESCED: &str = "coalesced";
+/// The same row once a message to its recipient has reported it.
+pub const COALESCED_REPORTED: &str = "coalesced_reported";
 
-/// What makes two security rows "the same warning to the same place": the
-/// recipient, the event, the channel, the destination (for a warning to a
-/// previous destination, that destination), the repository, and whether it
-/// is a test.
-type Kind = (i64, String, String, String, Option<i64>, bool);
-/// The coarser budget: recipient, event, test flag, and whether the rows are
-/// warnings to a previous destination. Those have a budget of their own: if
-/// they shared it with ordinary rows, whoever holds the account could fill it
-/// with ordinary settings changes and then change the destination, and the
-/// warning owed to the old destination would be the row that is dropped.
-type EventBudget = (i64, String, bool, bool);
+/// Queued or in-flight security rows of one kind one recipient may hold from
+/// one source.
+pub const QUEUED_PER_KIND: u64 = 5;
+/// Queued or in-flight security rows of one event one recipient may hold from
+/// one source, whatever their destination, channel or repository. Kinds are
+/// not bounded in number — every change of destination makes a new one — so
+/// without this an account changing its own settings in a loop could queue
+/// without limit.
+pub const QUEUED_PER_EVENT: u64 = 50;
+/// Queued or in-flight security rows of one event one recipient may hold from
+/// all sources together: the ceiling a flood spread over many accounts meets.
+pub const QUEUED_PER_RECIPIENT_EVENT: u64 = 200;
+
+/// What makes two security rows "the same warning to the same place from the
+/// same source": the recipient, the event, the channel, the destination (for a
+/// warning to a previous destination, that destination), the repository,
+/// whether it is a test, and the account whose action caused it.
+type Kind = (i64, String, String, String, Option<i64>, bool, Option<i64>);
+/// The coarser budget: recipient, event, test flag, whether the rows are
+/// warnings to a previous destination, and the source. Warnings to a previous
+/// destination have a budget of their own: if they shared it with ordinary
+/// rows, whoever holds the account could fill it with ordinary settings
+/// changes and then change the destination, and the warning owed to the old
+/// destination would be the row that is dropped.
+type EventBudget = (i64, String, bool, bool, Option<i64>);
+/// [`EventBudget`] without the source, for [`QUEUED_PER_RECIPIENT_EVENT`].
+type RecipientBudget = (i64, String, bool, bool);
 
 fn kind_of(row: &delivery::ActiveModel) -> Option<Kind> {
     use crate::notification::PRIORITY_SHARED;
@@ -209,21 +230,47 @@ fn kind_of(row: &delivery::ActiveModel) -> Option<Kind> {
         row.destination_hash.clone().unwrap(),
         row.repo_id.clone().unwrap(),
         row.is_test.clone().unwrap(),
+        row.source_actor_id.clone().unwrap(),
     ))
 }
 
-async fn held_of_event(db: &impl ConnectionTrait, budget: &EventBudget) -> Result<u64> {
+fn waiting_of_event(
+    user_id: i64,
+    event_key: &str,
+    is_test: bool,
+    prior: bool,
+) -> sea_orm::Select<delivery::Entity> {
     let query = delivery::Entity::find()
-        .filter(delivery::Column::UserId.eq(budget.0))
-        .filter(delivery::Column::EventKey.eq(budget.1.as_str()))
+        .filter(delivery::Column::UserId.eq(user_id))
+        .filter(delivery::Column::EventKey.eq(event_key))
         .filter(delivery::Column::Status.is_in(["queued", "inflight"]))
-        .filter(delivery::Column::IsTest.eq(budget.2));
-    let query = if budget.3 {
+        .filter(delivery::Column::IsTest.eq(is_test));
+    if prior {
         query.filter(delivery::Column::PreviousDestinationEncrypted.is_not_null())
     } else {
         query.filter(delivery::Column::PreviousDestinationEncrypted.is_null())
-    };
-    Ok(query.count(db).await?)
+    }
+}
+
+fn from_source(
+    query: sea_orm::Select<delivery::Entity>,
+    source: Option<i64>,
+) -> sea_orm::Select<delivery::Entity> {
+    match source {
+        Some(actor) => query.filter(delivery::Column::SourceActorId.eq(actor)),
+        None => query.filter(delivery::Column::SourceActorId.is_null()),
+    }
+}
+
+async fn held_of_recipient(db: &impl ConnectionTrait, budget: &RecipientBudget) -> Result<u64> {
+    Ok(waiting_of_event(budget.0, &budget.1, budget.2, budget.3)
+        .count(db)
+        .await?)
+}
+
+async fn held_of_event(db: &impl ConnectionTrait, budget: &EventBudget) -> Result<u64> {
+    let query = waiting_of_event(budget.0, &budget.1, budget.2, budget.3);
+    Ok(from_source(query, budget.4).count(db).await?)
 }
 
 async fn held_of_kind(db: &impl ConnectionTrait, kind: &Kind) -> Result<u64> {
@@ -238,22 +285,28 @@ async fn held_of_kind(db: &impl ConnectionTrait, kind: &Kind) -> Result<u64> {
         Some(repo_id) => query.filter(delivery::Column::RepoId.eq(repo_id)),
         None => query.filter(delivery::Column::RepoId.is_null()),
     };
-    Ok(query.count(db).await?)
+    Ok(from_source(query, kind.6).count(db).await?)
 }
 
 /// Keep the oldest: a security row arriving while [`QUEUED_PER_KIND`] rows of
-/// its kind already wait is recorded as `coalesced` instead of queued. Rows
-/// already queued are never displaced — evicting them would let whoever can
-/// cause the event erase a warning somebody else caused. Without the bound, a
-/// flood grows the due set the page query has to rank on every pass.
-/// Concurrent enqueues can overshoot by a few; the bound only has to hold.
+/// its kind, [`QUEUED_PER_EVENT`] rows of its event from its source, or
+/// [`QUEUED_PER_RECIPIENT_EVENT`] rows of its event already wait is recorded
+/// as `coalesced` instead of queued. Rows already queued are never displaced —
+/// evicting them would let whoever can cause the event erase a warning
+/// somebody else caused. The first two bounds are per source, so one account
+/// filling them does not drop a notice another account caused; the recipient
+/// learns how many rows were dropped from [`take_suppressed`]. Without the
+/// bounds, a flood grows the due set the page query has to rank on every
+/// pass. Concurrent enqueues can overshoot by a few; the bounds only have to
+/// hold.
 async fn admit(
     db: &impl ConnectionTrait,
     rows: Vec<delivery::ActiveModel>,
 ) -> Result<Vec<delivery::ActiveModel>> {
-    let mut held: std::collections::HashMap<Kind, u64> = std::collections::HashMap::new();
-    let mut per_event: std::collections::HashMap<EventBudget, u64> =
-        std::collections::HashMap::new();
+    use std::collections::HashMap;
+    let mut held: HashMap<Kind, u64> = HashMap::new();
+    let mut per_event: HashMap<EventBudget, u64> = HashMap::new();
+    let mut per_recipient: HashMap<RecipientBudget, u64> = HashMap::new();
     let mut admitted = Vec::with_capacity(rows.len());
     for mut row in rows {
         let Some(kind) = kind_of(&row) else {
@@ -265,7 +318,8 @@ async fn admit(
             .clone()
             .unwrap()
             .is_some();
-        let budget = (kind.0, kind.1.clone(), kind.5, prior);
+        let recipient = (kind.0, kind.1.clone(), kind.5, prior);
+        let budget = (kind.0, kind.1.clone(), kind.5, prior, kind.6);
         let count = match held.get(&kind) {
             Some(count) => *count,
             None => held_of_kind(db, &kind).await?,
@@ -274,9 +328,16 @@ async fn admit(
             Some(count) => *count,
             None => held_of_event(db, &budget).await?,
         };
-        if count >= QUEUED_PER_KIND || event_count >= QUEUED_PER_EVENT {
+        let recipient_count = match per_recipient.get(&recipient) {
+            Some(count) => *count,
+            None => held_of_recipient(db, &recipient).await?,
+        };
+        if count >= QUEUED_PER_KIND
+            || event_count >= QUEUED_PER_EVENT
+            || recipient_count >= QUEUED_PER_RECIPIENT_EVENT
+        {
             row.status = Set("cancelled".into());
-            row.last_error = Set(Some("coalesced".into()));
+            row.last_error = Set(Some(COALESCED.into()));
             row.metadata = Set("{}".into());
             row.destination_hash = Set(String::new());
             row.previous_destination_encrypted = Set(None);
@@ -285,13 +346,68 @@ async fn admit(
             row.completed_at = Set(Some(chrono::Utc::now()));
             held.insert(kind, count);
             per_event.insert(budget, event_count);
+            per_recipient.insert(recipient, recipient_count);
         } else {
             held.insert(kind, count + 1);
             per_event.insert(budget, event_count + 1);
+            per_recipient.insert(recipient, recipient_count + 1);
         }
         admitted.push(row);
     }
     Ok(admitted)
+}
+
+/// Mark the recipient's dropped security rows that no message has reported
+/// yet as reported, and add their number to `held`'s stored metadata, so a
+/// retry of `held` still carries it. Returns the total `held` now reports.
+///
+/// The bounds keep the oldest rows, so whenever a row is dropped at least
+/// one other security row to the same recipient is waiting; the first of
+/// them to be sent tells the recipient that notices were lost. Without this a
+/// flood spread over enough accounts to fill [`QUEUED_PER_RECIPIENT_EVENT`]
+/// would drop a genuine notice silently.
+///
+/// `held` must be leased by the caller; if the lease was lost meanwhile,
+/// nothing is taken and the next holder reports the rows.
+pub async fn take_suppressed(
+    db: &(impl ConnectionTrait + sea_orm::TransactionTrait),
+    held: &delivery::Model,
+) -> Result<Option<u32>> {
+    let mut metadata: Metadata = serde_json::from_str(&held.metadata)?;
+    let tx = db.begin().await?;
+    let taken = delivery::Entity::update_many()
+        .col_expr(delivery::Column::LastError, Expr::value(COALESCED_REPORTED))
+        .filter(delivery::Column::UserId.eq(held.user_id))
+        .filter(delivery::Column::Status.eq("cancelled"))
+        .filter(delivery::Column::LastError.eq(COALESCED))
+        .exec(&tx)
+        .await?
+        .rows_affected;
+    if taken == 0 {
+        return Ok(metadata.suppressed);
+    }
+    let total = metadata
+        .suppressed
+        .unwrap_or(0)
+        .saturating_add(u32::try_from(taken).unwrap_or(u32::MAX));
+    metadata.suppressed = Some(total);
+    let stored = delivery::Entity::update_many()
+        .col_expr(
+            delivery::Column::Metadata,
+            Expr::value(serde_json::to_string(&metadata)?),
+        )
+        .filter(delivery::Column::Id.eq(held.id))
+        .filter(delivery::Column::Status.eq("inflight"))
+        .filter(delivery::Column::LeaseToken.eq(held.lease_token.clone()))
+        .exec(&tx)
+        .await?
+        .rows_affected;
+    if stored != 1 {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(Some(total))
 }
 
 pub async fn insert(db: &impl ConnectionTrait, row: delivery::ActiveModel) -> Result<()> {

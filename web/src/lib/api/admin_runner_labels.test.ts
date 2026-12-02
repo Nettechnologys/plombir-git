@@ -61,11 +61,38 @@ describe('admin runner label registration', () => {
 		});
 		const writeText = vi.fn().mockResolvedValue(undefined);
 		vi.stubGlobal('navigator', { clipboard: { writeText } });
-		expect(element<HTMLInputElement>(rendered!.container, '.token-banner .value').value).toBe('runner-secret');
-		await click(element(rendered!.container, '.token-banner .copy-button'));
+		expect(element<HTMLInputElement>(rendered!.container, '.runner-token .value').value).toBe('runner-secret');
+		await click(element(rendered!.container, '.runner-token .copy-button'));
 		expect(writeText).toHaveBeenCalledWith('runner-secret');
-		expect(element(rendered!.container, '.token-banner [role="status"]').textContent?.trim()).toBe('Copied');
+		expect(element(rendered!.container, '.runner-token [role="status"]').textContent?.trim()).toBe('Copied');
 		expect(runners.register).toHaveBeenCalledOnce();
+	});
+
+	it('shows the new runner id beside its token and as runner.toml lines', async () => {
+		await renderRegistrationForm();
+		await click(element(rendered!.container, '.form-grid > .btn-primary'));
+		await settle();
+
+		expect(element<HTMLInputElement>(rendered!.container, '.runner-id .value').value).toBe('7');
+		const config = 'runner_id = 7\ntoken = "runner-secret"\n';
+		expect(element(rendered!.container, '.runner-config pre').textContent).toBe(config);
+		const writeText = vi.fn().mockResolvedValue(undefined);
+		vi.stubGlobal('navigator', { clipboard: { writeText } });
+		await click(element(rendered!.container, '.runner-config .copy-button'));
+		expect(writeText).toHaveBeenCalledWith(config);
+	});
+
+	it('lists each runner with its id', async () => {
+		runners.list.mockResolvedValue({
+			data: [{ id: 12, name: 'builder-2', repository: 'owner/project', status: 'online', labels: [], version: '', last_seen: null }],
+			pagination: { ...pagination, total: 1 },
+		});
+		rendered = await renderComponent(AdminRunnersPage);
+		await settle();
+
+		const headers = [...rendered.container.querySelectorAll('.runners-table th')].map((th) => th.textContent?.trim());
+		expect(headers.slice(0, 2)).toEqual(['ID', 'Name']);
+		expect(element(rendered.container, '.runners-table tbody td:first-child').textContent?.trim()).toBe('12');
 	});
 
 	it('omits labels when the structural editor is empty', async () => {

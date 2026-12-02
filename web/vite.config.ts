@@ -1,3 +1,4 @@
+import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig, type ProxyOptions } from 'vite';
 
@@ -72,8 +73,29 @@ const proxy: Record<string, ProxyOptions> = {
 	'/health': { target: backendOrigin, changeOrigin: true }
 };
 
+// SvelteKit 3 reads its configuration only from the plugin call; a
+// `svelte.config.js` next to this file is an error. `vitest.config.ts` passes
+// the same object, so tests compile and resolve exactly like the build.
+export const kitConfig = {
+	compilerOptions: {
+		runes: ({ filename }) => (filename.split(/[/\\]/).includes('node_modules') ? undefined : true)
+	},
+	adapter: adapter({
+		pages: 'build',
+		assets: 'build',
+		fallback: 'index.html',
+		precompress: false,
+		strict: true
+	}),
+	// Kit 3 dropped the built-in `$lib`. Its replacement, `#lib` package
+	// imports, makes TypeScript require written-out file extensions on
+	// every import, so the old alias is kept until that move is its own
+	// change. `alias` itself is deprecated in Kit 3.
+	alias: { $lib: 'src/lib' }
+} satisfies Parameters<typeof sveltekit>[0];
+
 export default defineConfig({
-	plugins: [sveltekit()],
+	plugins: [sveltekit(kitConfig)],
 	server: { proxy },
 	preview: { proxy }
 });
