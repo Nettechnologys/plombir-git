@@ -37,7 +37,7 @@
 
 services:
   plombir-git:
-    image: ghcr.io/nettechnologys/plombir-git:v0.4.4@sha256:1a887202662da2129e5977be46052abb8c1ca3e405cb8d74b9059f28b6d373a8
+    image: ghcr.io/nettechnologys/plombir-git:v0.4.5@sha256:e77357278fd26e7c9fa28ea5d862e5427af38e09e775a274a0193b6ecb4afe97
     # No default: a forgotten uid must fail `up` loudly, not quietly fall back
     # to the image's 1000 and write the data as whoever that is on this host.
     user: "${PLOMBIR_GIT_UID:?set PLOMBIR_GIT_UID in .env to the uid that owns ./data}:${PLOMBIR_GIT_GID:?set PLOMBIR_GIT_GID in .env to the gid that owns ./data}"
