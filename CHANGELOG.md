@@ -6,6 +6,14 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-25
+
+Security updates of dependencies, imports that are private by default, and
+commits that a closed pull request no longer loses. An issue can be assigned to
+a coding agent that runs on the instance's own runner; this is off by default.
+Seven migrations run on the first start, so a rollback is a restore from
+backup; see the [v0.4.6 notes](docs/releases/v0.4.6.md).
+
 ### Added
 
 - An agent run's container reaches only an allowlist: it runs alone on an
