@@ -103,7 +103,8 @@ windows-sys = { version = "0.61", features = [
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# 1.0.157 is a security floor (RUSTSEC-2026-0649, -0650, -0659).
+serde_json = "1.0.157"
 # The one YAML parser for untrusted input; only `rg_core::yaml` calls it (see
 # clippy.toml). Pure Rust, with budgets and alias limits; it replaced
 # `serde_yaml`, which sat on C-translated, unmaintained libyaml.
@@ -130,7 +131,8 @@ rand_core = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "charset", "http2", "rustls-tls-native-roots"] }
 
 # Email
-lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "builder", "hostname", "smtp-transport"] }
+# 0.11.26 is a security floor (RUSTSEC-2026-0665 to -0669).
+lettre = { version = "0.11.26", default-features = false, features = ["tokio1-rustls-tls", "builder", "hostname", "smtp-transport"] }
 
 # Crypto
 hmac = "0.12"
