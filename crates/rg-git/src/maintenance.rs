@@ -63,8 +63,11 @@ pub fn run_auto(repo_path: &Path) -> Result<()> {
     run_gc(repo_path, true)
 }
 
-/// Once per day, also retire unreachable objects past Git's standard grace
-/// period. Never use `--prune=now`: a concurrent writer may still need them.
+/// Once per day, repack in full and clear quarantines nobody owns any more.
+///
+/// Unreachable objects are kept. The head of a closed, squashed, rebased or
+/// force-pushed pull request is one of them, and its page still reads it; the
+/// gateway states that expiry for every git command it starts.
 pub fn run_full(repo_path: &Path) -> Result<()> {
     if let Err(error) = sweep_stale_quarantine(repo_path) {
         tracing::warn!(repo = %repo_path.display(), error = %format!("{error:#}"),
@@ -75,12 +78,7 @@ pub fn run_full(repo_path: &Path) -> Result<()> {
 
 fn run_gc(repo_path: &Path, automatic: bool) -> Result<()> {
     let gateway = crate::cli_gateway::GitCommandGateway::with_timeout(Duration::from_secs(3600))?;
-    let mut args = vec![
-        "-c",
-        "gc.autoDetach=false",
-        "-c",
-        "gc.pruneExpire=2.weeks.ago",
-    ];
+    let mut args = vec!["-c", "gc.autoDetach=false"];
     if automatic {
         args.extend(["-c", "gc.autoPackLimit=20"]);
     }
@@ -249,6 +247,100 @@ mod tests {
         std::fs::write(bare.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
         std::fs::create_dir_all(owner.join("lookalike.git")).unwrap();
         assert_eq!(repositories_under(temp.path()).unwrap(), vec![bare]);
+    }
+
+    /// A bare repository with one commit on `main` and one on no ref, every
+    /// object of both old enough for git's default expiry to delete it.
+    fn repository_with_an_old_unreachable_commit(root: &Path) -> (PathBuf, String) {
+        let git = crate::cli_gateway::global_gateway().as_ref().unwrap();
+        let bare = root.join("repo.git");
+        git.run_or_bail(&["init", "--bare", "-q", bare.to_str().unwrap()], None)
+            .unwrap();
+        let read = |args: &[&str]| {
+            let output = git.run(args, Some(&bare)).unwrap();
+            output.ensure_success().unwrap();
+            output.stdout_str().trim().to_string()
+        };
+        let tree = read(&["hash-object", "-w", "-t", "tree", "/dev/null"]);
+        let commit = |message: &str| {
+            read(&[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit-tree",
+                &tree,
+                "-m",
+                message,
+            ])
+        };
+        let main = commit("on main");
+        let pull_head = commit("head of a closed pull request");
+        read(&["update-ref", "refs/heads/main", &main]);
+
+        let old = SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+        for fanout in std::fs::read_dir(bare.join("objects")).unwrap() {
+            let fanout = fanout.unwrap().path();
+            if fanout.file_name().is_none_or(|name| name.len() != 2) {
+                continue;
+            }
+            for object in std::fs::read_dir(fanout).unwrap() {
+                // Objects are written read-only; their owner may still open
+                // one for reading, which is all `futimens` asks for.
+                std::fs::File::open(object.unwrap().path())
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(old))
+                    .unwrap();
+            }
+        }
+        (bare, pull_head)
+    }
+
+    fn holds(bare: &Path, object: &str) -> bool {
+        crate::cli_gateway::global_gateway()
+            .as_ref()
+            .unwrap()
+            .run(&["cat-file", "-e", object], Some(bare))
+            .unwrap()
+            .success()
+    }
+
+    /// The daily pass used to delete the head commit of every pull request
+    /// whose branch was gone, two weeks after it went.
+    #[test]
+    fn the_daily_pass_keeps_commits_no_ref_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, pull_head) = repository_with_an_old_unreachable_commit(temp.path());
+
+        run_full(&bare).unwrap();
+        run_full(&bare).unwrap();
+
+        assert!(holds(&bare, &pull_head), "git gc deleted a pull head");
+        let loose = std::fs::read_dir(bare.join("objects"))
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().file_name().len() == 2)
+            .count();
+        assert_eq!(loose, 0, "kept objects must be packed, not left loose");
+    }
+
+    /// `git fetch`, `commit` and `rebase` collect on their own when a
+    /// repository passes git's thresholds, so the expiry has to hold for a
+    /// command that says nothing about it — and against the repository's own
+    /// configuration.
+    #[test]
+    fn maintenance_a_git_command_starts_itself_keeps_them_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, pull_head) = repository_with_an_old_unreachable_commit(temp.path());
+        let git = crate::cli_gateway::global_gateway().as_ref().unwrap();
+        for (key, value) in [("gc.pruneExpire", "2.weeks.ago"), ("gc.auto", "1")] {
+            git.run_or_bail(&["config", key, value], Some(&bare))
+                .unwrap();
+        }
+
+        git.run_or_bail(&["-c", "gc.autoDetach=false", "gc"], Some(&bare))
+            .unwrap();
+
+        assert!(holds(&bare, &pull_head), "git gc deleted a pull head");
     }
 
     #[test]
