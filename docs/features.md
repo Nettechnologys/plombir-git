@@ -225,7 +225,7 @@ for the source owner; it grants no continuing access to new source changes.
 | Async runtime | tokio | 1.x |
 | HTTP | axum + axum-server | 0.8 / 0.8 |
 | SSH server | russh | 0.60 |
-| Git objects | gix (gitoxide) + `git` CLI gateway | 0.84 |
+| Git objects | gix (gitoxide) + `git` CLI gateway | 0.90 |
 | ORM | SeaORM (SQLite / PostgreSQL / MySQL) | 1.1 |
 | Auth | argon2 + JWT | — |
 | TLS | rustls + tokio-rustls | 0.23 / 0.26 |

@@ -150,6 +150,8 @@ This project records user-facing changes here. The format follows
   to 0.11.26 (RUSTSEC-2026-0665 to -0669) and `p521` to 0.14.1
   (RUSTSEC-2026-0662). Upgrading is recommended for every instance with
   accounts you do not control.
+- Update `gix` to 0.90 (GHSA-q54r-jf2p-rfr2). The server was not exposed: it
+  opens only repositories whose configuration it writes itself.
 - An agent run's job is handed no `CI_JOB_TOKEN` and no `CI_OIDC_TOKEN_URL`,
   and a job token that names such a job is refused: it would speak for the
   pipeline's ref, a workload identity for `main` among it. The run's own

@@ -1287,6 +1287,7 @@ fn plombir_git_diff_revs(
 
     let merge_base = repo
         .merge_base(base_id, head_id)
+        .with_context(|| format!("failed to compare {} with {}", base_ref, head_rev))?
         .with_context(|| format!("no merge base between {} and {}", base_ref, head_rev))?
         .detach();
 
@@ -2295,8 +2296,11 @@ fn plombir_git_committed_attribute_stack(repo: &gix::Repository) -> Result<gix::
 fn plombir_git_diff_resource_cache(repo: &gix::Repository) -> Result<gix::diff::blob::Platform> {
     let attribute_stack = plombir_git_committed_attribute_stack(repo)?;
 
-    let mut worktree_filter = gix::filter::plumbing::Pipeline::default();
-    worktree_filter.options_mut().object_hash = repo.object_hash();
+    let worktree_filter = gix::filter::plumbing::Pipeline::new(
+        Default::default(),
+        repo.object_hash(),
+        Default::default(),
+    );
     let filter = gix::diff::blob::Pipeline::new(
         gix::diff::blob::pipeline::WorktreeRoots::default(),
         worktree_filter,
@@ -2396,7 +2400,7 @@ fn gix_tree_numstat(
         platform
             .for_each_to_obtain_tree(
                 new_tree,
-                |change| -> Result<std::ops::ControlFlow<()>, anyhow::Error> {
+                |change| -> gix::Result<std::ops::ControlFlow<()>> {
                     // `Change::diff` handles blobs and symlinks only. Two other
                     // shapes reach this callback and gix rejects both with the
                     // same "Can only diff blobs and links" — but they need
@@ -2470,13 +2474,20 @@ fn gix_tree_numstat(
                         // means we could not read or diff the blob at all;
                         // swallowing it here would publish an unreadable file as
                         // an unchanged one.
-                        match change
+                        let counted = change
                             .diff(&mut resource_cache)
-                            .with_context(|| format!("failed to diff changed blob: {location}"))?
-                            .line_counts()
-                            .with_context(|| {
-                                format!("failed to count changed lines of blob: {location}")
-                            })? {
+                            .with_context(|| format!("failed to diff changed blob: {location}"))
+                            .and_then(|mut diff| {
+                                diff.line_counts().with_context(|| {
+                                    format!("failed to count changed lines of blob: {location}")
+                                })
+                            })
+                            // The callback answers in gix's error type. An
+                            // `io::Error` carries the whole context chain there.
+                            .map_err(|error| {
+                                gix::Error::from_error(std::io::Error::other(error))
+                            })?;
+                        match counted {
                             Some(counts) => (counts.insertions as i64, counts.removals as i64),
                             None => (0, 0),
                         }
@@ -2504,9 +2515,8 @@ fn gix_tree_numstat(
                     Ok(std::ops::ControlFlow::Continue(()))
                 },
             )
-            // `Error::ForEach` renders as a bare "the user-provided callback
-            // failed" — keep it as a `source` instead of interpolating it, so
-            // the per-file context raised above survives into `{err:#}`.
+            // Kept as a `source` instead of interpolated, so the per-file
+            // context raised above survives into `{err:#}`.
             .map_err(anyhow::Error::from)
             .context("tree-diff failed")?;
 
@@ -3807,7 +3817,7 @@ mod diff_configuration_ownership_tests {
             platform
                 .for_each_to_obtain_tree(
                     &new_tree,
-                    |change| -> Result<std::ops::ControlFlow<()>, anyhow::Error> {
+                    |change| -> gix::Result<std::ops::ControlFlow<()>> {
                         // The fixture keeps its one file at the repository root,
                         // so no directory entry ever reaches this closure.
                         if let Some(stats) = change.diff(&mut resource_cache)?.line_counts()? {
@@ -6554,8 +6564,11 @@ fn plombir_git_merge_options() -> gix::merge::commit::Options {
 /// below. Named attributes still select gix's built-in `text`, `binary` and
 /// `union` drivers; no command from `.git/config` is admitted.
 fn plombir_git_merge_resource_cache(repo: &gix::Repository) -> Result<gix::merge::blob::Platform> {
-    let mut worktree_filter = gix::filter::plumbing::Pipeline::default();
-    worktree_filter.options_mut().object_hash = repo.object_hash();
+    let worktree_filter = gix::filter::plumbing::Pipeline::new(
+        Default::default(),
+        repo.object_hash(),
+        Default::default(),
+    );
     let filter = gix::merge::blob::Pipeline::new(
         Default::default(),
         worktree_filter,

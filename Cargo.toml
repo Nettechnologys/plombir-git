@@ -204,7 +204,7 @@ tracing-opentelemetry = "0.33"
 # `blocking-network-client` without an HTTP transport: it is what switches on
 # gix-pack's `streaming-input`, which rg-git's native receive-pack indexer
 # (`Bundle::write_to_directory`) needs. No HTTP client, so no curl and no TLS.
-gix = { version = "0.84", features = [
+gix = { version = "0.90", features = [
     "blocking-network-client",
     "max-performance",
     "blob-diff",

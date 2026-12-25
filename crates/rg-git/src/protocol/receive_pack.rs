@@ -1232,6 +1232,7 @@ where
             &mut progress,
             &interrupt,
             Some(&repo), // thin-pack base lookup — the native equivalent of --fix-thin
+            repo.object_hash(),
             Default::default(),
         );
 
@@ -4022,6 +4023,7 @@ mod native_index_pack_tests {
                 &mut progress,
                 &interrupt,
                 Some(&repo),
+                repo.object_hash(),
                 Default::default(),
             );
             if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
