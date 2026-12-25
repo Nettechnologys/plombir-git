@@ -303,6 +303,20 @@ const DISARMED_ENV: &[(&str, &str)] = &[
     ("GIT_NO_REPLACE_OBJECTS", "1"),
 ];
 
+/// No `git` child of this server deletes an unreachable object.
+///
+/// The head of a pull request is on no ref of ours once its branch is deleted
+/// or force-pushed, and git's own answer to such a commit is to delete it two
+/// weeks later. Stated for every command rather than on the scheduled `gc`
+/// alone, because that is not the only one that collects: `fetch`, `commit`,
+/// `merge` and `rebase` each end in `git maintenance run --auto`, which prunes
+/// with the same expiry. A command line outranks the repository's own
+/// configuration, and git hands it on to the processes it starts.
+///
+/// The objects go to a cruft pack, not to loose files: git before 2.41 would
+/// otherwise unpack every one of them on each pass.
+const RETENTION_SETTINGS: &[&str] = &["gc.pruneExpire=never", "gc.cruftPacks=true"];
+
 /// Whether an inherited variable can steer git's configuration or redirect the
 /// operation.
 ///
@@ -766,6 +780,10 @@ impl GitCommandGateway {
     /// Build the full argument list (including optional `-C <repo_path>`).
     fn build_command_line(&self, args: &[&str], repo_path: Option<&Path>) -> Vec<String> {
         let mut full = Vec::new();
+        for setting in RETENTION_SETTINGS {
+            full.push("-c".to_string());
+            full.push((*setting).to_string());
+        }
         if let Some(path) = repo_path {
             full.push("-C".to_string());
             full.push(path.to_string_lossy().to_string());
@@ -954,7 +972,20 @@ mod tests {
     fn test_build_command_line() {
         let gateway = GitCommandGateway::new().unwrap();
         let args = gateway.build_command_line(&["clone", "--bare", "url"], Some(Path::new("/tmp")));
-        assert_eq!(args, vec!["-C", "/tmp", "clone", "--bare", "url"]);
+        assert_eq!(
+            args,
+            vec![
+                "-c",
+                "gc.pruneExpire=never",
+                "-c",
+                "gc.cruftPacks=true",
+                "-C",
+                "/tmp",
+                "clone",
+                "--bare",
+                "url"
+            ]
+        );
     }
 
     #[test]

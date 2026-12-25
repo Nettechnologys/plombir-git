@@ -2194,6 +2194,11 @@
     "target_name_placeholder": "根据源 URL 自动生成",
     "auth_token": "源访问令牌",
     "auth_token_placeholder": "私有仓库时可选填写",
+    "visibility": {
+      "title": "可见性",
+      "private": "私有仓库",
+      "hint": "适用于本次导入新建的仓库。已有仓库的可见性保持不变。"
+    },
     "content": {
       "title": "内容",
       "repository": "仓库",

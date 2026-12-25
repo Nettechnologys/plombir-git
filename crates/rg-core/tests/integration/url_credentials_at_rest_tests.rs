@@ -349,6 +349,7 @@ async fn an_import_source_url_is_stored_without_its_token() {
         "alice".to_string(),
         "imported".to_string(),
         None,
+        Default::default(),
         true,
         false,
         false,

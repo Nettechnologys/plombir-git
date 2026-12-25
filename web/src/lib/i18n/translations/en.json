@@ -2194,6 +2194,11 @@
     "target_name_placeholder": "Derived from source URL",
     "auth_token": "Source access token",
     "auth_token_placeholder": "Optional for private repositories",
+    "visibility": {
+      "title": "Visibility",
+      "private": "Private repository",
+      "hint": "Applies to a repository this import creates. An existing target keeps its visibility."
+    },
     "content": {
       "title": "Content",
       "repository": "Repository",

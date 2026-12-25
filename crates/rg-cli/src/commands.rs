@@ -802,6 +802,7 @@ pub(crate) async fn cmd_import(
     target_owner: String,
     target_name: Option<String>,
     token: Option<String>,
+    public: bool,
     repo_root: Option<String>,
     db_url: Option<String>,
     cfg: Option<&config::ConfigFile>,
@@ -853,6 +854,10 @@ pub(crate) async fn cmd_import(
     println!("╠══════════════════════════════════════════════════╣");
     println!("║  Source:     {}", source_url);
     println!("║  Target:     {}/{}", target_owner, target_repo_name);
+    println!(
+        "║  If created: {}",
+        if public { "public" } else { "private" }
+    );
     println!(
         "║  Token:      {}",
         if token.is_some() {
@@ -936,6 +941,11 @@ pub(crate) async fn cmd_import(
         target_owner.clone(),
         target_repo_name,
         token,
+        if public {
+            rg_core::import::service::NewTargetVisibility::Public
+        } else {
+            rg_core::import::service::NewTargetVisibility::Private
+        },
         !skip_repo,
         !skip_issues,
         !skip_prs,

@@ -136,9 +136,9 @@ fn tree_of(repo: &gix::Repository, commit: &str) -> gix::ObjectId {
         .detach()
 }
 
-/// gix decides whether to load replacements from `core.useReplaceRefs`, and
-/// gix 0.84 reads that key with the opposite sense git gives it. Both values
-/// are planted, so the test holds whichever way a gix upgrade turns.
+/// gix decides whether to load replacements from `core.useReplaceRefs`. Up to
+/// 0.84 it read that key with the opposite sense git gives it; 0.90 reads it as
+/// git does. Both values are planted, so the test holds either way.
 #[test]
 fn repository_open_reads_the_object_not_its_replacement() {
     let mut armed = 0;
@@ -160,7 +160,7 @@ fn repository_open_reads_the_object_not_its_replacement() {
         // decoy whenever gix loaded the replacement for this config.
         let mut control = rg_git::repository::open(&repo.bare).expect("open");
         control.objects.ignore_replacements = false;
-        if tree_of(&control, &repo.original).to_string() == repo.decoy_tree {
+        if tree_of(&control, &repo.original) == repo.decoy_tree {
             armed += 1;
         }
     }

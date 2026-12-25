@@ -265,7 +265,7 @@ fn commit_tips_of(
         .with_context(|| format!("failed to list references in {repo_path:?}"))?
     {
         let mut reference = reference
-            .map_err(anyhow::Error::from_boxed)
+            .map_err(anyhow::Error::from)
             .with_context(|| format!("failed to read a reference in {repo_path:?}"))?;
         if !wanted(&reference.name().as_bstr().to_string()) {
             continue;

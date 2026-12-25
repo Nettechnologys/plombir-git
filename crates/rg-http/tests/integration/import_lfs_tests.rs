@@ -156,6 +156,8 @@ async fn import_and_wait(base: &str, token: &str) -> serde_json::Value {
             "source_url": format!("{base}/git/{SOURCE_OWNER}/{SOURCE_REPO}.git"),
             "target_owner": IMPORTER,
             "target_name": TARGET_REPO,
+            // The test pulls from the result without a credential.
+            "is_private": false,
             "import_repo": true,
             "import_issues": false,
             "import_pull_requests": false,

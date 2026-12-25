@@ -29,6 +29,7 @@
   let targetOwner = $state('');
   let targetName = $state('');
   let authToken = $state('');
+  let isPrivate = $state(true);
   let importRepo = $state(true);
   let importIssues = $state(true);
   let importPullRequests = $state(true);
@@ -135,6 +136,7 @@
       platform,
       source_url: sourceUrl.trim(),
       target_owner: targetOwner.trim(),
+      is_private: isPrivate,
       import_repo: importRepo,
       import_issues: importIssues,
       import_pull_requests: importPullRequests,
@@ -155,6 +157,7 @@
       sourceUrl = '';
       targetName = '';
       authToken = '';
+      isPrivate = true;
       success = t('imports.queued');
       await loadImports(expectedIdentity);
     } catch (e: any) {
@@ -259,6 +262,12 @@
         {t('imports.auth_token')}
         <input type="password" bind:value={authToken} autocomplete="off" placeholder={t('imports.auth_token_placeholder')} />
       </label>
+
+      <fieldset class="wide options">
+        <legend>{t('imports.visibility.title')}</legend>
+        <label><input type="checkbox" bind:checked={isPrivate} aria-describedby="import-visibility-hint" /> {t('imports.visibility.private')}</label>
+        <p id="import-visibility-hint" class="muted small">{t('imports.visibility.hint')}</p>
+      </fieldset>
 
       <fieldset class="wide options">
         <legend>{t('imports.content.title')}</legend>

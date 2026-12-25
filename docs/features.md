@@ -18,7 +18,7 @@
 | Notifications | In-app, per-event email (SMTP) and Telegram, security alerts, and real-time WebSocket delivery | [Notification delivery](../crates/rg-core/src/notification/thread.rs) |
 | Registries | Package registry and OCI container registry | [Package API](../crates/rg-http/src/api/packages/mod.rs) |
 | Search | Global search of repositories, issues, wiki, PRs, users and indexed code; repository code search in the browser and AI API (build a code index explicitly before the first search) | [Search API](../crates/rg-http/src/api/search.rs) |
-| Import | Pull repositories, issues, PRs, labels, milestones, release records and wiki from GitHub / GitLab / Gitea / Forgejo; issues and PRs keep their source numbers, and every PR head commit is kept even when its branch is gone; a PR's comments on lines of the diff come over under the review they were written in, on the line, side and commit the source placed them; who an issue or PR was assigned to, and whose review it asked for, is kept as the source's logins beside it; a GitHub, Gitea or Forgejo release brings its files, each stored under the SHA-256 of what arrived (checked against the one GitHub lists) and paid for out of the repository's `[limits]` and the import's clone budget, and a file that could not be brought is named in the task's stats with the reason — a GitLab release's links are not fetched; imported release authorship belongs to the importing account; a finished import answers a `receipt` (`GET /api/v1/imports/{id}`) that sets the source's listing beside what the repository holds — branches and tags by SHA, the default branch by its head commit, issues, PRs, labels, milestones, releases, comments, reviews and LFS objects — names what is missing, and lists what no import can bring (secret values, branch protection, webhooks, reactions) | [Import service](../crates/rg-core/src/import/service.rs) |
+| Import | Pull repositories, issues, PRs, labels, milestones, release records and wiki from GitHub / GitLab / Gitea / Forgejo; issues and PRs keep their source numbers, and every PR head commit is kept even when its branch is gone; a PR's comments on lines of the diff come over under the review they were written in, on the line, side and commit the source placed them; who an issue or PR was assigned to, and whose review it asked for, is kept as the source's logins beside it; a GitHub, Gitea or Forgejo release brings its files, each stored under the SHA-256 of what arrived (checked against the one GitHub lists) and paid for out of the repository's `[limits]` and the import's clone budget, and a file that could not be brought is named in the task's stats with the reason — a GitLab release's links are not fetched; imported release authorship belongs to the importing account; the repository an import creates is private unless the request says otherwise; a finished import answers a `receipt` (`GET /api/v1/imports/{id}`) that sets the source's listing beside what the repository holds — branches and tags by SHA, the default branch by its head commit, issues, PRs, labels, milestones, releases, comments, reviews and LFS objects — names what is missing, and lists what no import can bring (secret values, branch protection, webhooks, reactions) | [Import service](../crates/rg-core/src/import/service.rs) |
 | Operations | TLS/HTTPS, TOML config, rate limiting, log rotation, unified pagination, registered GPG/SSH commit-signature verification, audit log, health checks | [Server startup](../crates/rg-cli/src/serve.rs) |
 | AI agents | Model Context Protocol built into the server (`POST /api/v1/mcp`) and as a stdio binary (`plombir-git-mcp`); bot accounts, narrowed tokens, per-bot rate limits and audit ([details](mcp.md#mcp-over-http-and-agent-accounts)) | [MCP API](../crates/rg-http/src/api/mcp.rs) |
 | Releases | Release assets with optional in-toto / DSSE attestations signed by the instance key | [Release API](../crates/rg-http/src/api/releases.rs) |
@@ -225,7 +225,7 @@ for the source owner; it grants no continuing access to new source changes.
 | Async runtime | tokio | 1.x |
 | HTTP | axum + axum-server | 0.8 / 0.8 |
 | SSH server | russh | 0.60 |
-| Git objects | gix (gitoxide) + `git` CLI gateway | 0.84 |
+| Git objects | gix (gitoxide) + `git` CLI gateway | 0.90 |
 | ORM | SeaORM (SQLite / PostgreSQL / MySQL) | 1.1 |
 | Auth | argon2 + JWT | — |
 | TLS | rustls + tokio-rustls | 0.23 / 0.26 |
@@ -263,8 +263,9 @@ requires only read access to both repositories.
 
 A frozen diff reads only objects already fetched into the base repository and
 reports `head_source_unavailable: true`. It never falls back to the fork's refs.
-The last authorized head may never have been fetched, and unreachable objects
-may later be garbage-collected; in either case the diff returns HTTP 409 with
+The last authorized head may never have been fetched, or an earlier version,
+which deleted unreachable objects after two weeks, may have collected it; in
+either case the diff returns HTTP 409 with
 `reason: head_source_unavailable`. Merging a frozen PR returns the same refusal;
 auto-merge remains pending, and a merge-queue entry fails without starting CI.
 Approval of fork CI is a separate requirement and never replaces source rights.

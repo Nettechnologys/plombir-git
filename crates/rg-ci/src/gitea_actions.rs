@@ -4377,12 +4377,20 @@ fn changed_paths_between(source: &ChangedPathsSource<'_>) -> Result<Vec<String>>
                 .peel_to_commit()
                 .with_context(|| format!("pull request base is not a commit: {base_ref}"))?
                 .id;
-            let merge_base = repo.merge_base(base_id, commit.id).with_context(|| {
-                format!(
-                    "no merge base between pull request base {base_ref} and {}",
-                    source.commit_sha
-                )
-            })?;
+            let merge_base = repo
+                .merge_base(base_id, commit.id)
+                .with_context(|| {
+                    format!(
+                        "failed to compare pull request base {base_ref} with {}",
+                        source.commit_sha
+                    )
+                })?
+                .with_context(|| {
+                    format!(
+                        "no merge base between pull request base {base_ref} and {}",
+                        source.commit_sha
+                    )
+                })?;
             Some(merge_base.object()?.peel_to_commit()?.tree()?)
         }
     };
@@ -4409,7 +4417,7 @@ fn changed_paths_between(source: &ChangedPathsSource<'_>) -> Result<Vec<String>>
         let sink = &mut paths;
         platform.for_each_to_obtain_tree(
             &new_tree,
-            |change| -> Result<std::ops::ControlFlow<()>, anyhow::Error> {
+            |change| -> gix::Result<std::ops::ControlFlow<()>> {
                 let is_tree = match &change {
                     gix::object::tree::diff::Change::Addition { entry_mode, .. }
                     | gix::object::tree::diff::Change::Deletion { entry_mode, .. } => {

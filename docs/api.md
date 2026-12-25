@@ -35,6 +35,13 @@ not look missing. A request with no credential is anonymous as before, and so
 is a stale session cookie: the browser sends it to every page, and the server
 drops it rather than lock the browser out.
 
+`POST /repos` and `PATCH /repos/{owner}/{name}` take the visibility as
+`is_private`; `private`, the name GitHub and Gitea use, means the same, and a
+body with both is a `400`. A repository created without either is public. An
+import is the other way round: `POST /imports` creates a private repository
+unless it says `"is_private": false`, and never changes the visibility of a
+target that already exists.
+
 The browser uses the same full-page 404 for hidden and missing repositories,
 without mounting repository navigation or clone controls. The HTML document
 also has status 404 and is sent with `Cache-Control: private, no-store`.

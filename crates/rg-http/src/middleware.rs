@@ -82,6 +82,24 @@ fn answer_a_panic(panic: Box<dyn std::any::Any + Send + 'static>) -> Response {
     crate::error::AppError::internal(format!("request handler panicked: {message}")).into_response()
 }
 
+/// The `method` label of a request: one of the methods this server answers, or
+/// `other`.
+///
+/// HTTP allows any token as a method, and every new label value is a series
+/// that lives until the process ends.
+fn method_label(method: &Method) -> &'static str {
+    match method.as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        _ => "other",
+    }
+}
+
 pub async fn http_metrics_middleware(request: Request, next: Next) -> Response {
     use crate::metrics::http_requests::{IN_FLIGHT, REQUEST_COUNT, REQUEST_DURATION};
 
@@ -92,7 +110,7 @@ pub async fn http_metrics_middleware(request: Request, next: Next) -> Response {
         g.inc();
     }
 
-    let method = request.method().clone();
+    let method = method_label(request.method());
     let route = request
         .extensions()
         .get::<MatchedPath>()
@@ -111,8 +129,7 @@ pub async fn http_metrics_middleware(request: Request, next: Next) -> Response {
 
     // Record metrics
     if let Some(c) = REQUEST_COUNT.get() {
-        c.with_label_values(&[method.as_str(), &route, &status])
-            .inc();
+        c.with_label_values(&[method, &route, &status]).inc();
     }
     if let Some(h) = REQUEST_DURATION.get() {
         h.with_label_values(&[&route]).observe(elapsed);

@@ -520,7 +520,7 @@ fn branch_names(repo: &gix::Repository) -> anyhow::Result<Vec<String>> {
     let references = repo.references()?;
     let mut names = Vec::new();
     for reference in references.prefixed(b"refs/heads/".as_slice())? {
-        let reference = reference.map_err(anyhow::Error::from_boxed)?;
+        let reference = reference.map_err(anyhow::Error::from)?;
         let name = reference.name().as_bstr();
         names.push(String::from_utf8_lossy(&name["refs/heads/".len()..]).to_string());
     }
@@ -1987,7 +1987,7 @@ fn list_branch_refs(repo_path: &std::path::Path) -> anyhow::Result<Vec<BranchRef
                 });
             }
             Err(e) => {
-                return Err(anyhow::Error::from_boxed(e).context(format!(
+                return Err(anyhow::Error::from(e).context(format!(
                     "failed to read a branch reference in {}",
                     repo_path.display()
                 )));
@@ -2012,7 +2012,7 @@ fn list_tag_names(repo_path: &std::path::Path) -> anyhow::Result<Vec<String>> {
                 tags.push(String::from_utf8_lossy(stripped).to_string());
             }
             Err(e) => {
-                return Err(anyhow::Error::from_boxed(e).context(format!(
+                return Err(anyhow::Error::from(e).context(format!(
                     "failed to read a tag reference in {}",
                     repo_path.display()
                 )));

@@ -31,6 +31,7 @@ use std::sync::LazyLock;
 mod common;
 
 mod import_metric_funnel_tests;
+mod method_label_tests;
 mod repo_deletion_metric_tests;
 
 /// Held for the length of any test that reads a process-global counter.

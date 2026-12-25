@@ -1240,16 +1240,33 @@ impl ImportWorkerRegistry {
     }
 }
 
+/// Who may see a repository the import has to create.
+///
+/// Private unless the person asked otherwise: the importer cannot always tell
+/// whether the source is private — a plain git remote does not say — and
+/// content published by mistake cannot be taken back, while a private
+/// repository is one setting away from public. A target that already exists
+/// keeps the visibility its owner gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NewTargetVisibility {
+    #[default]
+    Private,
+    Public,
+}
+
 /// Run a full import pipeline and update the import task as it progresses.
 ///
 /// `auth_token` is the source platform's credential as the user supplied it.
 /// It is a parameter rather than a column of `task` on purpose — see the module
-/// note.
+/// note. `new_target_visibility` reaches the worker the same way: it is read
+/// once, when the repository is created.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_import(
     db: &DatabaseConnection,
     task: &ImportTask,
     repo_root: &Path,
     auth_token: Option<&str>,
+    new_target_visibility: NewTargetVisibility,
     trusted_origins: &crate::import::trust::TrustedImportOrigins,
     transport_policy: &crate::import::trust::ImportTransportPolicy,
     storage_limits: crate::storage_quota::StorageLimits,
@@ -1278,6 +1295,7 @@ pub async fn run_import(
                 task,
                 repo_root,
                 auth_token,
+                new_target_visibility,
                 &mut stats,
                 trusted_origins,
                 storage_limits,
@@ -1293,6 +1311,7 @@ pub async fn run_import(
                 task,
                 repo_root,
                 auth_token,
+                new_target_visibility,
                 &mut stats,
                 trusted_origins,
                 storage_limits,
@@ -1306,6 +1325,7 @@ pub async fn run_import(
                 task,
                 repo_root,
                 auth_token,
+                new_target_visibility,
                 &mut stats,
                 trusted_origins,
                 storage_limits,
@@ -1318,6 +1338,7 @@ pub async fn run_import(
                 task,
                 repo_root,
                 auth_token,
+                new_target_visibility,
                 &mut stats,
                 trusted_origins,
                 storage_limits,
@@ -1785,11 +1806,13 @@ async fn adopt_cloned_default_branch_locked(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_git_import(
     db: &DatabaseConnection,
     task: &ImportTask,
     repo_root: &Path,
     auth_token: &str,
+    new_target_visibility: NewTargetVisibility,
     stats: &mut ImportStats,
     trusted_origins: &crate::import::trust::TrustedImportOrigins,
     storage_limits: crate::storage_quota::StorageLimits,
@@ -1800,6 +1823,7 @@ async fn run_git_import(
         &task.target_owner,
         &task.target_name,
         repo_root,
+        new_target_visibility,
     )
     .await?;
     import_task_ops::set_repo_id(db, task.id, repo_id)
@@ -1926,6 +1950,7 @@ async fn run_github_import(
     task: &ImportTask,
     repo_root: &Path,
     token: &str,
+    new_target_visibility: NewTargetVisibility,
     stats: &mut ImportStats,
     trusted_origins: &crate::import::trust::TrustedImportOrigins,
     storage_limits: crate::storage_quota::StorageLimits,
@@ -1959,6 +1984,7 @@ async fn run_github_import(
         &task.target_owner,
         &task.target_name,
         repo_root,
+        new_target_visibility,
     )
     .await?;
 
@@ -2227,11 +2253,13 @@ async fn run_github_import(
 // GitLab import
 // ═══════════════════════════════════════════════════════════════════════
 
+#[allow(clippy::too_many_arguments)]
 async fn run_gitlab_import(
     db: &DatabaseConnection,
     task: &ImportTask,
     repo_root: &Path,
     token: &str,
+    new_target_visibility: NewTargetVisibility,
     stats: &mut ImportStats,
     trusted_origins: &crate::import::trust::TrustedImportOrigins,
     storage_limits: crate::storage_quota::StorageLimits,
@@ -2254,6 +2282,7 @@ async fn run_gitlab_import(
         &task.target_owner,
         &task.target_name,
         repo_root,
+        new_target_visibility,
     )
     .await?;
 
@@ -2524,6 +2553,7 @@ async fn resolve_or_create_target_repo(
     target_owner: &str,
     target_name: &str,
     repo_root: &Path,
+    new_target_visibility: NewTargetVisibility,
 ) -> Result<i64> {
     if let Some(repo_id) = anchored_repo_id {
         return match rg_db::ops::repo_ops::find_by_id(db, repo_id)
@@ -2565,8 +2595,8 @@ async fn resolve_or_create_target_repo(
         db,
         owner_id,
         target_name,
-        None,  // no description — imported repo
-        false, // public by default
+        None, // no description — imported repo
+        new_target_visibility == NewTargetVisibility::Private,
         repo_root,
         org_id,
     )
@@ -5983,6 +6013,7 @@ pub async fn start_import(
     target_owner: String,
     target_name: String,
     auth_token: Option<String>,
+    new_target_visibility: NewTargetVisibility,
     import_repo: bool,
     import_issues: bool,
     import_pull_requests: bool,
@@ -6093,6 +6124,7 @@ pub async fn start_import(
             &task_clone,
             &repo_root_clone,
             auth_token.as_deref(),
+            new_target_visibility,
             &trusted_origins,
             &transport_policy,
             storage_limits,
@@ -8746,10 +8778,16 @@ mod target_repo_resolution_tests {
         db.close().await.expect("close SQLite pool");
         let repo_root = tempfile::tempdir().expect("temporary repository root");
 
-        let error =
-            resolve_or_create_target_repo(&closed_db, None, "alice", "widgets", repo_root.path())
-                .await
-                .expect_err("the failed existence check must abort target resolution");
+        let error = resolve_or_create_target_repo(
+            &closed_db,
+            None,
+            "alice",
+            "widgets",
+            repo_root.path(),
+            Default::default(),
+        )
+        .await
+        .expect_err("the failed existence check must abort target resolution");
 
         assert_eq!(
             error.to_string(),
@@ -8883,6 +8921,7 @@ mod import_target_lifecycle_tests {
             &task,
             &repo_root,
             None,
+            Default::default(),
             &trusted_origins,
             &transport_policy,
             Default::default(),
@@ -8920,10 +8959,16 @@ mod import_target_lifecycle_tests {
         .await
         .expect("delete the target repository");
 
-        let error =
-            resolve_or_create_target_repo(&db, Some(1), "importer", "imported", repo_root.path())
-                .await
-                .expect_err("an anchored import must not resolve its target a second time");
+        let error = resolve_or_create_target_repo(
+            &db,
+            Some(1),
+            "importer",
+            "imported",
+            repo_root.path(),
+            Default::default(),
+        )
+        .await
+        .expect_err("an anchored import must not resolve its target a second time");
 
         assert!(
             error
@@ -9006,6 +9051,7 @@ mod import_target_lifecycle_tests {
             "importer".to_string(),
             "imported".to_string(),
             None,
+            Default::default(),
             false,
             false,
             false,
@@ -9036,6 +9082,7 @@ mod import_target_lifecycle_tests {
             "importer".to_string(),
             "brand-new".to_string(),
             None,
+            Default::default(),
             false,
             false,
             false,
@@ -9080,6 +9127,7 @@ mod import_target_lifecycle_tests {
                 "importer".to_string(),
                 "imported".to_string(),
                 None,
+                Default::default(),
                 true,
                 false,
                 false,
@@ -9115,10 +9163,16 @@ mod import_target_lifecycle_tests {
         let db = lifecycle_db().await;
         let repo_root = tempfile::tempdir().expect("temporary repository root");
 
-        let repo_id =
-            resolve_or_create_target_repo(&db, None, "importer", "fresh", repo_root.path())
-                .await
-                .expect("an import accepted for a name that does not exist yet creates it");
+        let repo_id = resolve_or_create_target_repo(
+            &db,
+            None,
+            "importer",
+            "fresh",
+            repo_root.path(),
+            Default::default(),
+        )
+        .await
+        .expect("an import accepted for a name that does not exist yet creates it");
 
         assert_ne!(
             repo_id, 1,
@@ -9471,9 +9525,16 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "fresh").await;
 
-        let repo_id = resolve_or_create_target_repo(&db, None, "importer", "fresh", &repo_root)
-            .await
-            .expect("the import creates the target it was accepted for");
+        let repo_id = resolve_or_create_target_repo(
+            &db,
+            None,
+            "importer",
+            "fresh",
+            &repo_root,
+            Default::default(),
+        )
+        .await
+        .expect("the import creates the target it was accepted for");
 
         let mut stats = ImportStats::default();
         clone_into_target_for_test(
@@ -9533,9 +9594,16 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "occupied").await;
 
-        let repo_id = resolve_or_create_target_repo(&db, None, "importer", "occupied", &repo_root)
-            .await
-            .expect("create the target");
+        let repo_id = resolve_or_create_target_repo(
+            &db,
+            None,
+            "importer",
+            "occupied",
+            &repo_root,
+            Default::default(),
+        )
+        .await
+        .expect("create the target");
 
         // Give the target a history of its own, so it is no longer the empty
         // skeleton the creation left.
@@ -9718,9 +9786,16 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "legacy").await;
 
-        let repo_id = resolve_or_create_target_repo(&db, None, "importer", "legacy", &repo_root)
-            .await
-            .expect("the import creates the target it was accepted for");
+        let repo_id = resolve_or_create_target_repo(
+            &db,
+            None,
+            "importer",
+            "legacy",
+            &repo_root,
+            Default::default(),
+        )
+        .await
+        .expect("the import creates the target it was accepted for");
         assert_eq!(
             rg_db::ops::repo_ops::find_by_id(&db, repo_id)
                 .await
@@ -9776,6 +9851,7 @@ mod clone_effect_tests {
             &owner,
             "settings-race",
             &directory.path().join("repo_root"),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -9871,6 +9947,7 @@ mod clone_effect_tests {
             "importer",
             "detached",
             &directory.path().join("repo_root"),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -9907,6 +9984,7 @@ mod clone_effect_tests {
             "importer",
             "unreadable",
             &directory.path().join("repo_root"),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -9952,9 +10030,16 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "desynced").await;
 
-        let repo_id = resolve_or_create_target_repo(&db, None, "importer", "desynced", &repo_root)
-            .await
-            .expect("the import creates the target it was accepted for");
+        let repo_id = resolve_or_create_target_repo(
+            &db,
+            None,
+            "importer",
+            "desynced",
+            &repo_root,
+            Default::default(),
+        )
+        .await
+        .expect("the import creates the target it was accepted for");
 
         let mut stats = ImportStats::default();
         let (logs, guard) = CapturedLogs::capture();
@@ -10017,9 +10102,16 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "pristine").await;
 
-        let repo_id = resolve_or_create_target_repo(&db, None, "importer", "pristine", &repo_root)
-            .await
-            .expect("the import creates the target it was accepted for");
+        let repo_id = resolve_or_create_target_repo(
+            &db,
+            None,
+            "importer",
+            "pristine",
+            &repo_root,
+            Default::default(),
+        )
+        .await
+        .expect("the import creates the target it was accepted for");
 
         let mut stats = ImportStats::default();
         let (logs, guard) = CapturedLogs::capture();
@@ -10066,9 +10158,16 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "occupied").await;
 
-        let repo_id = resolve_or_create_target_repo(&db, None, "importer", "occupied", &repo_root)
-            .await
-            .expect("create the target");
+        let repo_id = resolve_or_create_target_repo(
+            &db,
+            None,
+            "importer",
+            "occupied",
+            &repo_root,
+            Default::default(),
+        )
+        .await
+        .expect("create the target");
 
         // A history of its own on `main`, which is what the row already says.
         let target = repo_root.join("importer/occupied.git");
@@ -10539,9 +10638,16 @@ mod failure_reason_tests {
 
         let db = super::clone_effect_tests::importing_user().await;
         let task = super::clone_effect_tests::task_for(&db, &source_url, "target").await;
-        let repo_id = resolve_or_create_target_repo(&db, None, "importer", "target", &repo_root)
-            .await
-            .expect("the import creates the target it was accepted for");
+        let repo_id = resolve_or_create_target_repo(
+            &db,
+            None,
+            "importer",
+            "target",
+            &repo_root,
+            Default::default(),
+        )
+        .await
+        .expect("the import creates the target it was accepted for");
 
         let mut stats = ImportStats::default();
         let error = clone_into_target_for_test(

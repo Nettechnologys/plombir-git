@@ -277,7 +277,7 @@ pub fn collect(repo_path: &Path) -> Result<RefAdvertisement> {
 
     for reference in all_refs {
         let mut reference = reference
-            .map_err(anyhow::Error::from_boxed)
+            .map_err(anyhow::Error::from)
             .with_context(|| format!("failed to read a reference in {}", repo_path.display()))?;
         let refname = reference.name().as_bstr().to_string();
 
