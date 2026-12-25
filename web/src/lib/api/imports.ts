@@ -6,6 +6,8 @@ export interface StartImportPayload {
   target_owner: string;
   target_name?: string;
   auth_token?: string;
+  /** Visibility of a repository the import creates; the server's default is private. */
+  is_private?: boolean;
   import_repo?: boolean;
   import_issues?: boolean;
   import_pull_requests?: boolean;

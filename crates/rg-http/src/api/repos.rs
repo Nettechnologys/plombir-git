@@ -41,7 +41,9 @@ pub struct CreateRepoRequest {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `private`, the name GitHub and Gitea give this field, is accepted too;
+    /// a body that states both is refused.
+    #[serde(alias = "private", skip_serializing_if = "Option::is_none")]
     pub is_private: Option<bool>,
     /// Organization name — if provided, create repo under this org
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1087,7 +1089,8 @@ pub struct UpdateRepoRequest {
     #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
     #[schema(value_type = Option<String>)]
     pub description: Option<Option<String>>,
-    #[serde(default)]
+    /// `private` is accepted too; a body that states both is refused.
+    #[serde(default, alias = "private")]
     pub is_private: Option<bool>,
     /// An existing branch; `HEAD` of the repository moves to it.
     #[serde(default)]

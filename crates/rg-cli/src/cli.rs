@@ -651,6 +651,11 @@ pub(crate) enum Commands {
         #[arg(long)]
         token: Option<String>,
 
+        /// Make the repository this import creates public; it is private
+        /// otherwise. An existing target keeps its visibility
+        #[arg(long)]
+        public: bool,
+
         /// Root directory for repositories
         /// [config: [server].repo_root] [default: ./repos]
         #[arg(long)]

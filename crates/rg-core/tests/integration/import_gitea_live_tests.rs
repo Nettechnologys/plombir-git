@@ -82,6 +82,7 @@ async fn a_gitea_repository_imports_with_its_history() {
         &task,
         &repo_root,
         Some(&token),
+        Default::default(),
         &trusted,
         &transport,
         Default::default(),

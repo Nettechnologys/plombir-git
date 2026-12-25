@@ -23,7 +23,7 @@
 | Reachable from the browser | 325 (70%) |
 | Layout modules | 3 |
 | Pages | 76 |
-| Interactive controls | 1093 |
+| Interactive controls | 1094 |
 | Controls calling an API | 386 |
 | Controls from shared components | 435 |
 | Browser sweep: scenarios / inventory entries / routes | 54 / 201 / 190 |
@@ -82,11 +82,11 @@
 | `/dashboard` | 18 | 4 | 0 |
 | `/[owner]/[repo]/releases/edit/[id]` | 17 | 5 | 10 |
 | `/[owner]/[repo]/tags` | 17 | 5 | 11 |
+| `/imports` | 17 | 3 | 2 |
 | `/[owner]/[repo]/commits` | 16 | 6 | 12 |
 | `/[owner]/[repo]/packages/[format]/[...name]` | 16 | 6 | 10 |
 | `/[owner]/[repo]/packages/upload` | 16 | 5 | 10 |
 | `/[owner]/[repo]/wiki` | 16 | 5 | 10 |
-| `/imports` | 16 | 3 | 2 |
 | `/[owner]/[repo]/settings/branches` | 15 | 2 | 2 |
 | `/settings/profile` | 15 | 8 | 2 |
 | `/[owner]/[repo]/commits/[sha]` | 14 | 7 | 10 |
@@ -1157,10 +1157,10 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:imports.refresh | :220 | `GET /api/v1/imports` | `User` | rust+web |
-| GitHub GitLab Gitea / Forgejo Git | :232 | `POST /api/v1/imports` | `User` | rust+web |
-| GitHub GitLab Gitea / Forgejo Git | :232 | `GET /api/v1/imports` | `User` | rust+web |
-| i18n:imports.deleting | :332 | `DELETE /api/v1/imports/{id}` | `User` | rust+web |
+| i18n:imports.refresh | :223 | `GET /api/v1/imports` | `User` | rust+web |
+| GitHub GitLab Gitea / Forgejo Git | :235 | `POST /api/v1/imports` | `User` | rust+web |
+| GitHub GitLab Gitea / Forgejo Git | :235 | `GET /api/v1/imports` | `User` | rust+web |
+| i18n:imports.deleting | :341 | `DELETE /api/v1/imports/{id}` | `User` | rust+web |
 
 ### `/login`
 

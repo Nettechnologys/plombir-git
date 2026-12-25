@@ -18,6 +18,7 @@ use crate::api::auth::AuthUser;
 use crate::api::repo_access::{NamespaceWrite, TargetNamespace, TargetOwner};
 use crate::error::AppError;
 use crate::AppState;
+use rg_core::import::service::NewTargetVisibility;
 
 /// Request body for starting a new import.
 #[derive(Deserialize, ToSchema)]
@@ -33,6 +34,11 @@ pub struct StartImportRequest {
     pub target_name: Option<String>,
     /// API access token for the source platform
     pub auth_token: Option<String>,
+    /// Visibility of the repository this import creates; private when left
+    /// out. `private` is accepted too. A target that already exists keeps its
+    /// own visibility.
+    #[serde(default = "default_true", alias = "private")]
+    pub is_private: bool,
     /// Whether to import the repository itself
     #[serde(default = "default_true")]
     pub import_repo: bool,
@@ -165,6 +171,11 @@ pub async fn start_import(
         body.target_owner,
         target_name,
         body.auth_token,
+        if body.is_private {
+            NewTargetVisibility::Private
+        } else {
+            NewTargetVisibility::Public
+        },
         body.import_repo,
         body.import_issues,
         body.import_pull_requests,

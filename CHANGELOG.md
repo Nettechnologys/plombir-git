@@ -95,8 +95,26 @@ This project records user-facing changes here. The format follows
   a commit on its branch; anything else fails with the end of the log in the
   bot's comment. Recovery ends a run whose pipeline was cancelled elsewhere.
 
+### Changed
+
+- An import creates a private repository unless told otherwise. It used to
+  create a public one, whatever the source was, and said so nowhere. The form
+  has a *Private repository* box, ticked by default; `POST /api/v1/imports`
+  takes `is_private` (`true` when left out) and `plombir-git import` takes
+  `--public`. A script that relied on a public target has to ask for it. An
+  import into an existing repository leaves its visibility alone.
+  **Repositories imported earlier stay public: check theirs under
+  *Settings*.**
+
 ### Fixed
 
+- Commits that no branch or tag holds are kept. The daily `git gc` deleted
+  them after two weeks, and the head of a pull request that was closed,
+  squash-merged, rebase-merged or force-pushed is one of them: *Files changed*
+  then answered `409`, and the work of a pull request closed without merging
+  was gone. The same expiry applied to the collection `git fetch` and
+  `git commit` start on their own. What was already deleted does not come
+  back. A repository's directory now grows with what is force-pushed to it.
 - A job's live log showed nothing until its output outgrew the longest masked
   form of its secrets — about a kilobyte with a CI job token among them — so
   an agent run that printed little showed an empty log until it ended. The
@@ -122,6 +140,16 @@ This project records user-facing changes here. The format follows
 
 ### Security
 
+- `POST /api/v1/repos` and `PATCH /api/v1/repos/{owner}/{name}` accept
+  `private`, the name GitHub and Gitea give the field, as `is_private`. It was
+  dropped as unknown, so a client written for those APIs got a public
+  repository and a `201`. A body with both names is a `400`.
+- The `method` label of `http_requests_total` is one of the methods the server
+  answers or `other`; it used to be whatever the client sent.
+- Update `serde_json` to 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `lettre`
+  to 0.11.26 (RUSTSEC-2026-0665 to -0669) and `p521` to 0.14.1
+  (RUSTSEC-2026-0662). Upgrading is recommended for every instance with
+  accounts you do not control.
 - An agent run's job is handed no `CI_JOB_TOKEN` and no `CI_OIDC_TOKEN_URL`,
   and a job token that names such a job is refused: it would speak for the
   pipeline's ref, a workload identity for `main` among it. The run's own

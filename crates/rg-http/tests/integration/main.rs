@@ -251,6 +251,7 @@ mod repo_write_failure_status_tests;
 mod repo_write_new_branch_tests;
 mod repository_deletion_storage_tests;
 mod repository_open_ownership_guard;
+mod repository_visibility_input_tests;
 mod review_dismissal_tests;
 mod review_lookup_failure_status_tests;
 mod review_suggestion_guard_tests;
