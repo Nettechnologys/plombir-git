@@ -17,6 +17,7 @@ pub mod entities;
 mod entity_schema_guard;
 #[cfg(test)]
 mod fts_rebuild_tests;
+pub mod instance_schema;
 pub mod notification;
 pub mod ops;
 #[cfg(test)]
@@ -37,7 +38,7 @@ pub use token_digest::token_digest;
 // have always used.
 use rg_db_migration::serialized_user_grants;
 pub use rg_db_migration::{
-    migration_lock, migrations, package_version_key, prepare_sql, run_migrations,
+    migration_lock, migration_names, migrations, package_version_key, prepare_sql, run_migrations,
 };
 
 use std::any::Any;
@@ -455,14 +456,20 @@ pub async fn open_write_pool(
 /// after an idle timeout. (The previous approach ran the PRAGMAs once after
 /// connect, which silently lost per-connection settings such as `foreign_keys`
 /// and `busy_timeout` whenever the pool re-established a connection.)
+///
+/// Refuses a database whose files `restore-db` is replacing or was killed while
+/// replacing, and keeps the next restore away until SQLite has closed the file.
 async fn connect_sqlite(
     db_url: &str,
     connect_secs: u64,
     idle_secs: u64,
     max_connections: u32,
 ) -> Result<DatabaseConnection> {
+    let files = sqlite_process_guard::share_files(db_url)
+        .with_context(|| format!("failed to connect to database: {db_url}"))?;
+
     // Per-connection options — applied on every connect by sqlx.
-    let conn_opts = SqliteConnectOptions::from_str(db_url)
+    let mut conn_opts = SqliteConnectOptions::from_str(db_url)
         .with_context(|| format!("invalid sqlite url: {db_url}"))?
         .create_if_missing(true) // honour `?mode=rwc`
         .journal_mode(SqliteJournalMode::Wal) // WAL for reader/writer concurrency
@@ -472,6 +479,18 @@ async fn connect_sqlite(
         .pragma("cache_size", "-64000") // 64MB page cache
         .pragma("temp_store", "MEMORY") // temp tables in RAM
         .pragma("mmap_size", "268435456"); // 256MB memory-mapped I/O
+
+    if let Some(files) = files {
+        // No statement uses this collation; it is how a connection owns the lock.
+        // The pool keeps these options for its whole life, and SQLite drops the
+        // function of a connection only after it has closed the file. A hold
+        // beside the pool would end earlier: a dropped pool closes its
+        // connections, checkpointing and removing the WAL, on their own threads.
+        conn_opts = conn_opts.collation("PLOMBIR_GIT_OPEN_FILES", move |left, right| {
+            let _held = &files;
+            left.cmp(right)
+        });
+    }
 
     // WAL allows concurrent readers; writers serialise (busy_timeout absorbs
     // brief overlaps). Keep min_connections low to stay light on idle.
