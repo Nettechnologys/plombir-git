@@ -1966,6 +1966,9 @@ impl PipelineRunner {
             secret_values.extend(credentials.masked);
             egress = Some(credentials.egress);
         }
+        // After everything a repository can store, so a service and a step
+        // rebuild the same text from what was sealed.
+        env.insert(rg_core::ci::DOLLAR_PLACEHOLDER.into(), "$".into());
         if let Ok(path) = std::env::var("PATH") {
             env.insert("PATH".into(), path);
         }
@@ -3823,6 +3826,54 @@ mod tests {
             PipelineRunner::new_local_only(db, &root.join("repos"), &repo_path, pipeline.id);
         runner.set_repo_id(repo_id);
         runner
+    }
+
+    /// card_201c1acaec2e: `PLOMBIR_GIT_DOLLAR` is how a `$` of somebody's text
+    /// reaches a service and a step, so it is the runner's own whatever the
+    /// repository holds under that name. A secret and a job variable stored
+    /// before the name was reserved neither replace it nor stop the job.
+    #[tokio::test]
+    async fn nothing_a_repository_stores_replaces_the_runners_dollar() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut runner = cache_runner(temp.path()).await;
+        let encryption_key = "runner-at-rest-encryption-key";
+        runner.set_encryption_key(encryption_key.into());
+        let owner = rg_db::ops::repo_ops::find_by_id(&runner.db, runner.repo_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_id;
+        let encrypted = rg_core::auth::encryption::encrypt(
+            "stored-before",
+            &rg_core::auth::encryption::derive_key(encryption_key),
+        )
+        .unwrap();
+        rg_db::ops::ci_secret_ops::upsert(
+            &runner.db,
+            runner.repo_id,
+            None,
+            "PLOMBIR_GIT_DOLLAR",
+            &encrypted,
+            owner,
+        )
+        .await
+        .unwrap();
+        let named = std::collections::BTreeSet::from(["PLOMBIR_GIT_DOLLAR".to_string()]);
+        for (variables, scope) in [
+            (None, None),
+            (Some(r#"{"PLOMBIR_GIT_DOLLAR":"mine"}"#), Some(&named)),
+        ] {
+            let (env, _, _, _) = runner
+                .job_environment(None, variables, None, scope, DEFAULT_CI_TOKEN_SCOPES)
+                .await
+                .unwrap();
+            let dollars: Vec<&str> = env
+                .iter()
+                .filter(|(name, _)| name == "PLOMBIR_GIT_DOLLAR")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(dollars, ["$"], "{variables:?}");
+        }
     }
 
     /// card_b7a25458b98b: a branch cannot poison the cache the default

@@ -173,6 +173,7 @@ mod mirror_transport_policy_tests;
 mod namespace_identity_tests;
 mod namespace_reservation_guard;
 mod non_ascii_filename_download_tests;
+mod non_utf8_file_edit_tests;
 mod notification_tests;
 mod notification_websocket_cookie_tests;
 mod npm_live_client_tests;
@@ -272,6 +273,7 @@ mod same_origin_tests;
 mod search_pagination_tests;
 mod search_qualifier_quoting_tests;
 mod security_headers_tests;
+mod server_dialect_tests;
 mod service_failure_status_sweep_tests;
 mod service_failure_status_tests;
 mod session_gate_cost_tests;
@@ -333,3 +335,5 @@ mod wildcard_branch_protection_tests;
 mod remembered_session_tests;
 
 mod git_staged_authorization_tests;
+
+mod request_cancellation_tests;

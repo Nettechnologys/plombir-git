@@ -84,6 +84,48 @@ monitoring alert on "the last backup is older than N hours". It covers the
 database only — repositories under `repo_root` need a volume snapshot of their
 own. See `deploy/README.md` for the details.
 
+`restore-db` checks a backup before it changes anything and refuses a file that
+is not an intact Plombir Git database of this or an older version. With `--force` the database it replaces is
+renamed to `<database>.before-restore-<UTC time>`, never deleted, and the
+restored one is readable by its owner only. `backup-db --force` replaces an
+existing backup only once the new one is complete.
+
+Neither the server nor any other command may have the database open while it is
+replaced: `restore-db` refuses while one has, and they refuse while it runs.
+
+A `restore-db` that was killed leaves `<database>.restore-in-progress`, and every
+command that opens the database, `serve` included, refuses it until `restore-db`
+is run again. That run only resolves the interrupted one: it puts the previous
+database back, or confirms the backup that was already in place, says which of
+the two it did, and starts no restore of its own. It does not need the backup
+file for this. It exits with 0 only if the backup you named is the one now in
+place; otherwise run the command once more to restore it.
+
+`restore-db` and `backup-db` exit non-zero when the new file is in place but its
+directory could not be synced, since it may then not survive a power loss.
+`restore-db` also does when the database is confirmed and only the removal of
+the record is not: the record may be back after a power loss, and another run
+removes it.
+
+#### When the restore record cannot be used
+
+`restore-db` renames and deletes files by this record, so it does nothing when
+the record does not match its own checksum or the files are not where it says.
+It prints what it found, and the choice is yours:
+
+1. Keep the server stopped, and copy `<database>` and every file whose name
+   begins with `<database>.` or `<database>-` to another directory first.
+2. Decide which database you want. The previous one is
+   `<database>.before-restore-<UTC time>`, or still `<database>` itself if it had
+   not been moved. The backup is `<database>.restoring-<16 characters>`, or
+   `<database>` if it had already been installed. `plombir-git backup-db` with
+   `--db-url` pointing at a file in the copied directory shows whether it opens.
+3. Give that one the name `<database>`. Its `-wal`, `-shm` and `-journal` belong
+   to it: rename those that begin with the same name along with it, and leave
+   none of another database beside it. A log left with the wrong database
+   damages it, and a database without its log is missing its last changes.
+4. Remove `<database>.restore-in-progress` last, then start the server.
+
 Three tables grow with every event — webhook deliveries (each with its full
 payload and response), notifications, and login attempts (each with the
 client's IP address). `[retention]` keeps each to a window: by default 30 days

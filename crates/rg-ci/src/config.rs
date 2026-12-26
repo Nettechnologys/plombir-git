@@ -163,6 +163,24 @@ pub struct JobConfig {
     #[serde(skip)]
     pub(crate) job_context: Option<rg_process::ci_steps::JobContext>,
 
+    /// The calls of reusable workflows this job came through, outermost first:
+    /// it runs only when every one of them is made. Empty for a job of the
+    /// workflow itself, and for a native job, which cannot call one.
+    #[serde(skip)]
+    pub(crate) calls: Vec<CallGate>,
+
+    /// The job is a root of a called workflow, and its `needs` are those of the
+    /// job that calls it. It waits for them, and that is all: how they ended
+    /// was the call's question, and the job's own `if:` belongs to a file in
+    /// which it needs nothing.
+    #[serde(skip)]
+    pub(crate) needs_of_caller: bool,
+
+    /// The [`Self::variables`] that hold an input of the workflow: text, in
+    /// which no `${NAME}` is a reference.
+    #[serde(skip)]
+    pub(crate) input_variables: std::collections::BTreeSet<String>,
+
     /// An Actions job's `strategy.matrix`, `include` and `exclude` and all. A
     /// native job keeps its plain product in [`Self::matrix`]. One that reads
     /// a needed job's outputs is expanded only once the stage it is in is
@@ -173,6 +191,19 @@ pub struct JobConfig {
     /// `strategy.fail-fast` / `strategy.max-parallel` of an Actions matrix job.
     #[serde(skip)]
     pub(crate) matrix_strategy: Option<crate::matrix::MatrixStrategy>,
+}
+
+/// One call of a reusable workflow: what decides whether it is made. Read by
+/// the calling job's own names, not by those of the job it brings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CallGate {
+    /// The calling job. The jobs its call brings are named `<job>/<their own>`.
+    pub(crate) job: String,
+    /// Its `if:`.
+    pub(crate) condition: Option<String>,
+    /// Its `needs:`: alias in its expressions → job name in the pipeline.
+    pub(crate) needs: BTreeMap<String, String>,
 }
 
 /// The line every job script starts with, and the reason it has to.
