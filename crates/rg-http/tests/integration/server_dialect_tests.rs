@@ -771,38 +771,34 @@ async fn files_in_two_cases_are_indexed(base: &str, owner: &str) {
     );
 }
 
-/// MySQL finds a repository under another spelling of its name. The files of a
-/// package belong to the repository all the same: moving or deleting it goes by
-/// the name in its row (card_41c9b9bc7f38).
+/// A package is published to the repository of the very name, on MySQL too, and
+/// its files lie under that name: moving or deleting the repository goes by it
+/// (card_41c9b9bc7f38).
 #[tokio::test]
 #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
 async fn a_package_is_stored_under_the_repositorys_own_name() {
-    use sea_orm::ConnectionTrait as _;
-
     let _shared = crate::common::SHARED_SERVER_DB.lock().await;
     let (base, db, _dir) = server_app().await;
     let owner = unique("spelled");
     let (token, _) = register_full(&base, &owner, &format!("{owner}@example.com")).await;
     let repo_id = create_private_repo(&base, &token, "MyRepo").await;
-    let published = reqwest::Client::new()
-        .post(format!(
-            "{base}/api/v1/repos/{owner}/myrepo/packages/generic/publish?name=tool&version=1.0.0"
-        ))
-        .bearer_auth(&token)
-        .header(
-            reqwest::header::CONTENT_DISPOSITION,
-            "attachment; filename=\"tool.bin\"",
-        )
-        .body("bytes")
-        .send()
-        .await
-        .unwrap()
-        .status();
-    if db.get_database_backend() != sea_orm::DatabaseBackend::MySql {
-        assert_eq!(published, 404, "another name is another repository here");
-        return;
+    for (name, status) in [("myrepo", 404), ("MyRepo", 201)] {
+        let published = reqwest::Client::new()
+            .post(format!(
+                "{base}/api/v1/repos/{owner}/{name}/packages/generic/publish?name=tool&version=1.0.0"
+            ))
+            .bearer_auth(&token)
+            .header(
+                reqwest::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"tool.bin\"",
+            )
+            .body("bytes")
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(published, status, "{name}");
     }
-    assert_eq!(published, 201);
     let stored = rg_db::ops::package_file_ops::list_storage_paths_by_repo(&db, repo_id)
         .await
         .unwrap();
