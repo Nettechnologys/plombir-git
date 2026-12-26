@@ -65,15 +65,28 @@ then restart the server. The processes coordinate through a persistent sidecar
 lease next to the database; a live server makes these commands fail before they
 open a pool.
 
-PostgreSQL and MySQL migrations stay online — no server has to be stopped — but
-they are no longer unserialised. Every migrator takes a lock inside the database
-itself (`pg_advisory_lock` / `GET_LOCK`) first, so two replicas booting at once,
-a restart overlapping its predecessor, or a `migrate` run alongside a starting
-server queue up instead of racing inside `CREATE TABLE`. A migrator that waits
+On PostgreSQL and MySQL nothing enforces that, and it is still required for an
+upgrade: stop every server of the previous version that uses the database, then
+run `migrate` or start the new version. An old server does not know the new
+schema. What it writes while a migration moves data can fail or be missing
+afterwards, and once the migration is done its queries fail.
+
+Migrators, on the other hand, are safe beside each other. Each takes a lock
+inside the database itself (`pg_advisory_lock` / `GET_LOCK`) first, so two new
+replicas booting at once, or a `migrate` run alongside a new server that is
+starting, queue up instead of racing inside `CREATE TABLE`. The lock keeps out
+migrators only, not a running server. A migrator that waits
 more than five minutes for the holder gives up with a message naming Plombir Git
 and what to do, rather than a PostgreSQL system-index name. The lock belongs to
 a database session, so a crashed migrator releases it without leaving anything
 to clean up.
+
+A migration run may be interrupted at any point — `kill -9`, a container stopped
+during a long upgrade, a power cut. Start the server or `migrate` again and it
+continues: on SQLite each migration commits together with the record that it was
+applied, and on PostgreSQL the whole run is one transaction. MySQL commits every
+schema change by itself, so there the interrupted migration runs again from its
+first statement and skips what is already in place.
 
 That trap is the reason backups are not left to a manual command: enable
 `[backup]` in the config file and the server takes a `VACUUM INTO` snapshot
@@ -83,6 +96,48 @@ day later, and `plombir_git_db_backup_last_success_timestamp_seconds` lets
 monitoring alert on "the last backup is older than N hours". It covers the
 database only — repositories under `repo_root` need a volume snapshot of their
 own. See `deploy/README.md` for the details.
+
+`restore-db` checks a backup before it changes anything and refuses a file that
+is not an intact Plombir Git database of this or an older version. With `--force` the database it replaces is
+renamed to `<database>.before-restore-<UTC time>`, never deleted, and the
+restored one is readable by its owner only. `backup-db --force` replaces an
+existing backup only once the new one is complete.
+
+Neither the server nor any other command may have the database open while it is
+replaced: `restore-db` refuses while one has, and they refuse while it runs.
+
+A `restore-db` that was killed leaves `<database>.restore-in-progress`, and every
+command that opens the database, `serve` included, refuses it until `restore-db`
+is run again. That run only resolves the interrupted one: it puts the previous
+database back, or confirms the backup that was already in place, says which of
+the two it did, and starts no restore of its own. It does not need the backup
+file for this. It exits with 0 only if the backup you named is the one now in
+place; otherwise run the command once more to restore it.
+
+`restore-db` and `backup-db` exit non-zero when the new file is in place but its
+directory could not be synced, since it may then not survive a power loss.
+`restore-db` also does when the database is confirmed and only the removal of
+the record is not: the record may be back after a power loss, and another run
+removes it.
+
+#### When the restore record cannot be used
+
+`restore-db` renames and deletes files by this record, so it does nothing when
+the record does not match its own checksum or the files are not where it says.
+It prints what it found, and the choice is yours:
+
+1. Keep the server stopped, and copy `<database>` and every file whose name
+   begins with `<database>.` or `<database>-` to another directory first.
+2. Decide which database you want. The previous one is
+   `<database>.before-restore-<UTC time>`, or still `<database>` itself if it had
+   not been moved. The backup is `<database>.restoring-<16 characters>`, or
+   `<database>` if it had already been installed. `plombir-git backup-db` with
+   `--db-url` pointing at a file in the copied directory shows whether it opens.
+3. Give that one the name `<database>`. Its `-wal`, `-shm` and `-journal` belong
+   to it: rename those that begin with the same name along with it, and leave
+   none of another database beside it. A log left with the wrong database
+   damages it, and a database without its log is missing its last changes.
+4. Remove `<database>.restore-in-progress` last, then start the server.
 
 Three tables grow with every event — webhook deliveries (each with its full
 payload and response), notifications, and login attempts (each with the

@@ -20,6 +20,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 pub const NAME: &str = "m20261021_000001_ci_variables";
@@ -84,28 +86,24 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name(REPO_UNIQUE_INDEX)
-                    .table(CiVariables::Table)
-                    .col(CiVariables::RepoId)
-                    .col(CiVariables::Name)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name(REPO_CREATED_BY_INDEX)
-                    .table(CiVariables::Table)
-                    .col(CiVariables::CreatedById)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            CiVariables::Table,
+            REPO_UNIQUE_INDEX,
+            Index::create()
+                .col(CiVariables::RepoId)
+                .col(CiVariables::Name)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
+        create_index_if_absent(
+            manager,
+            CiVariables::Table,
+            REPO_CREATED_BY_INDEX,
+            Index::create().col(CiVariables::CreatedById).to_owned(),
+        )
+        .await?;
 
         manager
             .create_table(
@@ -162,28 +160,24 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name(ORG_UNIQUE_INDEX)
-                    .table(OrgCiVariables::Table)
-                    .col(OrgCiVariables::OrgId)
-                    .col(OrgCiVariables::Name)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name(ORG_CREATED_BY_INDEX)
-                    .table(OrgCiVariables::Table)
-                    .col(OrgCiVariables::CreatedById)
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            OrgCiVariables::Table,
+            ORG_UNIQUE_INDEX,
+            Index::create()
+                .col(OrgCiVariables::OrgId)
+                .col(OrgCiVariables::Name)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
+        create_index_if_absent(
+            manager,
+            OrgCiVariables::Table,
+            ORG_CREATED_BY_INDEX,
+            Index::create().col(OrgCiVariables::CreatedById).to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

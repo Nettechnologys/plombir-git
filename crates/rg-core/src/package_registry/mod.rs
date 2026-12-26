@@ -2,6 +2,7 @@
 pub mod adapter;
 pub mod adapters;
 pub mod artifact;
+pub mod namespace;
 pub mod oci;
 pub mod service;
 pub mod storage;

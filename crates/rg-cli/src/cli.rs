@@ -504,7 +504,8 @@ pub(crate) enum Commands {
         /// Backup file path to restore from.
         input: String,
 
-        /// Overwrite existing target DB and sidecar WAL/SHM files.
+        /// Replace an existing target database. It is kept beside the restored one
+        /// as `<database>.before-restore-<UTC time>`.
         #[arg(long, default_value_t = false)]
         force: bool,
     },

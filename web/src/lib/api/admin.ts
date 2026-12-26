@@ -1,4 +1,5 @@
 import { request, qs, type PaginatedResponse } from './_base.svelte';
+import { NO_TIMEOUT } from './timeouts';
 import { pathSegment } from './repoPath';
 
 export interface AdminUser {
@@ -185,13 +186,13 @@ export const admin = {
   resetUserMfa: (id: number) =>
     request<AdminUser>(`/admin/users/${id}/mfa/reset`, { method: 'POST' }),
   deleteUser: (id: number) =>
-    request<{ deleted: boolean }>(`/admin/users/${id}`, { method: 'DELETE' }),
+    request<{ deleted: boolean }>(`/admin/users/${id}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
   listOrgs: (page?: number, perPage?: number) =>
     request<PaginatedResponse<AdminOrg>>(`/admin/orgs${qs({ page, per_page: perPage })}`),
   getOrg: (name: string) =>
     request<AdminOrg>(`/admin/orgs/${pathSegment(name)}`),
   deleteOrg: (name: string) =>
-    request<{ deleted: boolean }>(`/admin/orgs/${pathSegment(name)}`, { method: 'DELETE' }),
+    request<{ deleted: boolean }>(`/admin/orgs/${pathSegment(name)}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
   listAuditLogs: (query?: AuditLogQuery) =>
     request<AuditLogResponse>(`/admin/audit/logs${qs({
       page: query?.page,

@@ -465,7 +465,9 @@ pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Pa
         match crate::repo::service::stage_repository_filesystem_directories(planned, repo_id) {
             Ok(staged) => staged,
             Err(error) => {
-                crate::deletion_recovery::close(&journal, &deletion_id).await;
+                if !crate::deletion_recovery::left_bytes_behind(&error) {
+                    crate::deletion_recovery::close(&journal, &deletion_id).await;
+                }
                 return Err(error);
             }
         };
@@ -478,8 +480,9 @@ pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Pa
     )
     .await;
     let abandon = async |staged: &[crate::repo::service::StagedRepositoryFilesystemDirectory]| {
-        crate::repo::service::restore_repository_filesystem_directories(staged, repo_id);
-        crate::deletion_recovery::close(&journal, &deletion_id).await;
+        if crate::repo::service::restore_repository_filesystem_directories(staged, repo_id) {
+            crate::deletion_recovery::close(&journal, &deletion_id).await;
+        }
     };
     let retirement = match retirement {
         Ok(retirement) => retirement,

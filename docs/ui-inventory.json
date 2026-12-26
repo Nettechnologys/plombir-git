@@ -2316,6 +2316,7 @@
       "access": "RepoAdmin",
       "handler": "api::lfs_storage::list_objects",
       "testedIn": [
+        "rust",
         "web",
         "browser"
       ],
@@ -3344,6 +3345,7 @@
       "access": "RepoRead",
       "handler": "api::repo_content::list_branches",
       "testedIn": [
+        "rust",
         "web",
         "browser"
       ],
@@ -6484,6 +6486,7 @@
           "handler": "api::repo_content::list_branches",
           "matched": true,
           "testedIn": [
+            "rust",
             "web",
             "browser"
           ],
@@ -6621,7 +6624,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 529,
+          "line": 534,
           "via": null,
           "href": "buildRepoHref(ref, '')",
           "handler": null,
@@ -6631,7 +6634,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 532,
+          "line": 537,
           "via": null,
           "href": "crumb.href",
           "handler": null,
@@ -6641,7 +6644,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.blob.hide_blame",
-          "line": 557,
+          "line": 562,
           "via": null,
           "href": null,
           "handler": "toggleBlame",
@@ -6665,7 +6668,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.blob.raw",
-          "line": 562,
+          "line": 567,
           "via": null,
           "href": null,
           "handler": "() => viewMode = viewMode === 'rendered' ? 'source' : 'rendered'",
@@ -6675,7 +6678,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.blob.copy_path",
-          "line": 570,
+          "line": 575,
           "via": null,
           "href": null,
           "handler": "copyPath",
@@ -6685,7 +6688,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.blob.copy_link",
-          "line": 573,
+          "line": 578,
           "via": null,
           "href": null,
           "handler": "copyLink",
@@ -6695,7 +6698,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.blob.download",
-          "line": 577,
+          "line": 582,
           "via": null,
           "href": null,
           "handler": "downloadFile",
@@ -6719,7 +6722,7 @@
         {
           "tag": "a",
           "label": "i18n:repo.edit_file",
-          "line": 583,
+          "line": 588,
           "via": null,
           "href": "buildEditHref()",
           "handler": null,
@@ -6729,7 +6732,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.blob.delete_file",
-          "line": 591,
+          "line": 596,
           "via": null,
           "href": null,
           "handler": "() => deleteOpen = !deleteOpen",
@@ -6739,7 +6742,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 631,
+          "line": 638,
           "via": null,
           "href": null,
           "handler": "() => deleteOpen = false",
@@ -6749,7 +6752,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.blob.deleting",
-          "line": 634,
+          "line": 641,
           "via": null,
           "href": null,
           "handler": "deleteFile",
@@ -6778,7 +6781,7 @@
         {
           "tag": "button",
           "label": "i18n:repo.blob.download",
-          "line": 655,
+          "line": 662,
           "via": null,
           "href": null,
           "handler": "downloadFile",
@@ -6802,7 +6805,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 686,
+          "line": 693,
           "via": null,
           "href": "`/${owner}/${repo}/commits/${blameLines[index].commit}`",
           "handler": null,
@@ -6812,7 +6815,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 693,
+          "line": 700,
           "via": null,
           "href": "`#L${line.num}`",
           "handler": "(event) => clickLine(event, line.num)",
@@ -7992,6 +7995,7 @@
               "handler": "api::repo_content::list_branches",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             },
@@ -8095,6 +8099,7 @@
               "handler": "api::repo_content::list_branches",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             },
@@ -8671,6 +8676,7 @@
           "handler": "api::repo_content::list_branches",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
@@ -14427,6 +14433,7 @@
           "handler": "api::repo_content::list_branches",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
@@ -14640,6 +14647,7 @@
               "handler": "api::repo_content::list_branches",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }
@@ -14711,6 +14719,7 @@
               "handler": "api::repo_content::list_branches",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }
@@ -14735,6 +14744,7 @@
               "handler": "api::repo_content::list_branches",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }
@@ -19280,6 +19290,7 @@
           "handler": "api::repo_content::list_branches",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
@@ -19632,6 +19643,7 @@
           "handler": "api::repo_content::list_branches",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         }
@@ -20972,6 +20984,7 @@
               "handler": "api::lfs_storage::list_objects",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }
@@ -21030,6 +21043,7 @@
               "handler": "api::lfs_storage::list_objects",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "browser"
               ],
@@ -21071,6 +21085,7 @@
               "handler": "api::lfs_storage::list_objects",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }

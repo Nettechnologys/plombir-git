@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 impl MigrationName for Migration {
     fn name(&self) -> &str {
@@ -103,36 +105,31 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .name("uq_ci_cache_entries_repo_key")
-                    .table(CiCacheEntries::Table)
-                    .col(CiCacheEntries::RepoId)
-                    .col(CiCacheEntries::KeyHash)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_ci_cache_entries_expires")
-                    .table(CiCacheEntries::Table)
-                    .col(CiCacheEntries::ExpiresAt)
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_artifacts_expires_at")
-                    .table(Artifacts::Table)
-                    .col(Artifacts::ExpiresAt)
-                    .if_not_exists()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            CiCacheEntries::Table,
+            "uq_ci_cache_entries_repo_key",
+            Index::create()
+                .col(CiCacheEntries::RepoId)
+                .col(CiCacheEntries::KeyHash)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
+        create_index_if_absent(
+            manager,
+            CiCacheEntries::Table,
+            "idx_ci_cache_entries_expires",
+            Index::create().col(CiCacheEntries::ExpiresAt).to_owned(),
+        )
+        .await?;
+        create_index_if_absent(
+            manager,
+            Artifacts::Table,
+            "idx_artifacts_expires_at",
+            Index::create().col(Artifacts::ExpiresAt).to_owned(),
+        )
+        .await?;
         Ok(())
     }
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

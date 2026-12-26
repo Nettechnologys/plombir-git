@@ -9,12 +9,24 @@
 use sea_orm::{ConnectionTrait, DatabaseBackend};
 use sea_orm_migration::prelude::*;
 
+use super::resumable::has_this_column;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        // One statement adds the column and its reference, so an interrupted
+        // run left both or neither. A column without the reference is somebody
+        // else's, and its runners would outlive their repository.
+        let repo_id = ColumnDef::new(Alias::new("repo_id"))
+            .big_integer()
+            .null()
+            .to_owned();
+        if has_this_column(manager, "runners", &repo_id, Some("repositories")).await? {
+            return Ok(());
+        }
         let statement = match manager.get_database_backend() {
             DatabaseBackend::Sqlite => {
                 "ALTER TABLE runners ADD COLUMN repo_id INTEGER NULL \

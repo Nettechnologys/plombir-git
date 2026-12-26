@@ -38,6 +38,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -93,15 +95,15 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_webauthn_ceremony_spend_expires_at")
-                    .table(WebauthnCeremonySpend::Table)
-                    .col(WebauthnCeremonySpend::ExpiresAt)
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            WebauthnCeremonySpend::Table,
+            "idx_webauthn_ceremony_spend_expires_at",
+            Index::create()
+                .col(WebauthnCeremonySpend::ExpiresAt)
+                .to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

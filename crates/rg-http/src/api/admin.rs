@@ -522,7 +522,7 @@ pub async fn unlock_user(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Admin required", body = serde_json::Value),
         (status = 404, description = "User not found", body = serde_json::Value),
-        (status = 409, description = "Account still owns organizations or organization repositories", body = serde_json::Value),
+        (status = 409, description = "Account still owns organizations or organization repositories, or one of its repositories is being moved right now", body = serde_json::Value),
     ),
 )]
 pub async fn delete_user(
@@ -546,20 +546,22 @@ pub async fn delete_user(
     };
     // The account's repositories are deleted with it, so this needs the same
     // three storage handles a routed repository deletion does — the row alone
-    // is not what the account owns.
-    match rg_core::user::service::delete_user(
-        &state.db,
-        &state.repo_root,
-        state.blob_storage.as_ref(),
-        state.oci_storage.as_ref(),
-        user_id,
-    )
-    .await
-    {
-        Ok(()) => {
+    // is not what the account owns. And with many of them it takes longer than
+    // a browser waits: cut half way, the account would stay claimed (F41).
+    let operation = state.clone();
+    let deleted = state
+        .tracked_ref_operation(async move {
+            rg_core::user::service::delete_user(
+                &operation.db,
+                &operation.repo_root,
+                operation.blob_storage.as_ref(),
+                operation.oci_storage.as_ref(),
+                user_id,
+            )
+            .await?;
             let details = serde_json::json!({"deleted_user_id": user_id});
             rg_core::audit::record(
-                &state.db,
+                &operation.db,
                 &audit_actor,
                 "admin.delete_user",
                 Some("user"),
@@ -569,8 +571,11 @@ pub async fn delete_user(
                 Some(details),
             )
             .await;
-            (StatusCode::OK, Json(serde_json::json!({"deleted": true}))).into_response()
-        }
+            Ok(())
+        })
+        .await;
+    match deleted {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"deleted": true}))).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
 }
@@ -678,41 +683,46 @@ pub async fn delete_org(
         Ok(actor) => actor,
         Err(error) => return AppError::from(error).into_response(),
     };
-    match rg_core::org::get_org_by_name(&state.db, &name).await {
-        // Instance admins delete organizations they do not own — that is the
-        // point of the route, and `InstanceAdmin` above is the gate that says
-        // so. Naming the actor keeps it a decision instead of the accident it
-        // was: this call used to pass `org.id` into the actor position, and it
-        // only worked while the owner's user id and the org id happened to
-        // match.
-        Ok(Some(org)) => match rg_core::org::delete_org(
-            &state.db,
-            &state.repo_root,
-            state.blob_storage.as_ref(),
-            state.oci_storage.as_ref(),
-            org.id,
-            rg_core::org::OrgDeleteActor::InstanceAdmin,
-        )
-        .await
-        {
-            Ok(()) => {
-                let details = serde_json::json!({"org_name": org.name});
-                rg_core::audit::record(
-                    &state.db,
-                    &audit_actor,
-                    "admin.delete_org",
-                    Some("org"),
-                    Some(org.id),
-                    Some(&org.name),
-                    Some(&headers),
-                    Some(details),
-                )
-                .await;
-                (StatusCode::OK, Json(serde_json::json!({"deleted": true}))).into_response()
-            }
-            Err(e) => AppError::from(e).into_response(),
-        },
-        Ok(None) => AppError::not_found("organization not found").into_response(),
+    let org = match rg_core::org::get_org_by_name(&state.db, &name).await {
+        Ok(Some(org)) => org,
+        Ok(None) => return AppError::not_found("organization not found").into_response(),
+        Err(e) => return AppError::from(e).into_response(),
+    };
+    let operation = state.clone();
+    let deleted = state
+        .tracked_ref_operation(async move {
+            // Instance admins delete organizations they do not own — that is the
+            // point of the route, and `InstanceAdmin` above is the gate that says
+            // so. Naming the actor keeps it a decision instead of the accident it
+            // was: this call used to pass `org.id` into the actor position, and it
+            // only worked while the owner's user id and the org id happened to
+            // match.
+            rg_core::org::delete_org(
+                &operation.db,
+                &operation.repo_root,
+                operation.blob_storage.as_ref(),
+                operation.oci_storage.as_ref(),
+                org.id,
+                rg_core::org::OrgDeleteActor::InstanceAdmin,
+            )
+            .await?;
+            let details = serde_json::json!({"org_name": org.name});
+            rg_core::audit::record(
+                &operation.db,
+                &audit_actor,
+                "admin.delete_org",
+                Some("org"),
+                Some(org.id),
+                Some(&org.name),
+                Some(&headers),
+                Some(details),
+            )
+            .await;
+            Ok(())
+        })
+        .await;
+    match deleted {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"deleted": true}))).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
 }

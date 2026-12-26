@@ -74,6 +74,17 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Repo>
         .context("db: find repo by id")
 }
 
+/// What a repository that is already deleted was forked from, while its row is
+/// still there to say. `None` also when it is not.
+pub async fn origin_of_retired(db: &DatabaseConnection, id: i64) -> Result<Option<i64>> {
+    Ok(RepoEntity::find_by_id(id)
+        .filter(repository::Column::DeletedAt.is_not_null())
+        .one(db)
+        .await
+        .context("db: find the origin of a deleted repo")?
+        .and_then(|repo| repo.origin_repo_id))
+}
+
 /// The live repositories among `ids`, in one query. An id that matches
 /// nothing, or a soft-deleted repository, is simply absent.
 pub async fn find_by_ids(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<Repo>> {
@@ -495,6 +506,31 @@ pub async fn list_non_ascii_names(db: &DatabaseConnection) -> Result<Vec<(String
 /// rename or transfer is released in the same transaction: the new repository
 /// owns the address now (card_e83bf21a5e5b).
 pub async fn create(db: &DatabaseConnection, model: RepoActiveModel) -> Result<Repo> {
+    create_with_lfs_objects(db, model, Vec::new()).await
+}
+
+/// The `COMMIT` of a transaction was sent and answered with an error, so its
+/// rows may be there: the server can have committed and lost the connection
+/// before it said so. Found on an error with `is::<CommitOutcomeUnknown>()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitOutcomeUnknown;
+
+impl std::fmt::Display for CommitOutcomeUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("it is not known whether the transaction was committed")
+    }
+}
+
+/// [`create`] a repository together with the LFS objects it already stores,
+/// as `(oid, size)`. Nobody can find the repository without all of them, so
+/// nobody can fork it, or pull from it, half filled (card_a4d189b0974c).
+///
+/// An error that is not [`CommitOutcomeUnknown`] leaves no row.
+pub async fn create_with_lfs_objects(
+    db: &DatabaseConnection,
+    model: RepoActiveModel,
+    objects: Vec<(String, i64)>,
+) -> Result<Repo> {
     let address = match (&model.owner_id, &model.org_id, &model.name) {
         (ActiveValue::Set(owner_id), org_id, ActiveValue::Set(name)) => {
             let org_id = match org_id {
@@ -532,10 +568,27 @@ pub async fn create(db: &DatabaseConnection, model: RepoActiveModel) -> Result<R
             .await?;
         }
     }
+    let now = chrono::Utc::now();
+    let objects = objects
+        .into_iter()
+        .map(|(oid, size)| crate::entities::lfs_object::ActiveModel {
+            id: ActiveValue::NotSet,
+            repo_id: ActiveValue::Set(repo.id),
+            oid: ActiveValue::Set(oid),
+            size: ActiveValue::Set(size),
+            uploaded: ActiveValue::Set(true),
+            created_at: ActiveValue::Set(now),
+            publisher_token: ActiveValue::Set(None),
+            publisher_since: ActiveValue::Set(None),
+            last_claimed_at: ActiveValue::Set(None),
+        })
+        .collect();
+    super::lfs_object_ops::insert_many(&transaction, objects).await?;
     transaction
         .commit()
         .await
-        .context("db: commit create repo")?;
+        .context("db: commit create repo")
+        .context(CommitOutcomeUnknown)?;
     Ok(repo)
 }
 
@@ -626,6 +679,27 @@ pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<()> {
         .await
         .context("db: delete repo")?;
     Ok(())
+}
+
+/// Take back what [`create_with_lfs_objects`] wrote. No foreign key ties the
+/// objects to the repository, so they are named here.
+pub async fn delete_with_lfs_objects(db: &DatabaseConnection, id: i64) -> Result<()> {
+    use crate::entities::lfs_object;
+
+    let transaction = db.begin().await.context("db: begin undo create repo")?;
+    lfs_object::Entity::delete_many()
+        .filter(lfs_object::Column::RepoId.eq(id))
+        .exec(&transaction)
+        .await
+        .context("db: delete the LFS objects of a repo")?;
+    RepoEntity::delete_by_id(id)
+        .exec(&transaction)
+        .await
+        .context("db: delete repo")?;
+    transaction
+        .commit()
+        .await
+        .context("db: commit undo create repo")
 }
 
 /// Whether the guarded soft-delete committed, or found a writer whose bytes it
@@ -1152,6 +1226,16 @@ pub async fn release_transfer_lease(
     Ok(released.rows_affected > 0)
 }
 
+/// The transfer leases there are, whoever holds them.
+pub async fn list_transfer_leases(
+    db: &DatabaseConnection,
+) -> Result<Vec<repository_transfer_lease::Model>> {
+    repository_transfer_lease::Entity::find()
+        .all(db)
+        .await
+        .context("db: list repository transfer leases")
+}
+
 /// Whether a repository's storage is being moved right now.
 ///
 /// Read by the deletion path, which must not treat a namespace emptied by a
@@ -1300,6 +1384,29 @@ async fn lock_transfer_lifecycles(
     Ok((destination, source))
 }
 
+/// Where the keys of one registry's objects begin before and after a move, both
+/// ending in `/`.
+///
+/// Taken from the caller and not built here: a key does not spell every name
+/// the way the row does — a leading dot is percent-encoded — and the one place
+/// that knows how is the blob storage in `rg-core`, which moves the bytes by the
+/// same two prefixes. Built from the names here, they pointed the rows of
+/// `.github` at keys that do not exist (F66).
+#[derive(Clone, Copy, Debug)]
+pub struct MovedKeyPrefix<'a> {
+    pub source: &'a str,
+    pub destination: &'a str,
+}
+
+impl MovedKeyPrefix<'_> {
+    /// The key `recorded` becomes, or nothing for a key outside the moved
+    /// prefix.
+    fn moved(&self, recorded: &str) -> Option<String> {
+        let suffix = recorded.strip_prefix(self.source)?;
+        Some(format!("{}{suffix}", self.destination))
+    }
+}
+
 /// Move a repository row and the namespace-bearing metadata of its registries
 /// in one database transaction.
 ///
@@ -1335,6 +1442,8 @@ pub async fn transfer_owner(
     destination_namespace: &str,
     repo_name: &str,
     destination_repo_name: &str,
+    package_keys: MovedKeyPrefix<'_>,
+    oci_keys: MovedKeyPrefix<'_>,
 ) -> Result<TransferOwnerOutcome> {
     let transaction = db.begin().await.context("db: begin repository transfer")?;
 
@@ -1423,9 +1532,6 @@ pub async fn transfer_owner(
     )
     .await?;
 
-    let source_package_prefix = format!("packages/{source_namespace}/{repo_name}/");
-    let destination_package_prefix =
-        format!("packages/{destination_namespace}/{destination_repo_name}/");
     let registries = package_registry::Entity::find()
         .filter(package_registry::Column::RepoId.eq(repo_id))
         .all(&transaction)
@@ -1451,15 +1557,11 @@ pub async fn transfer_owner(
                     .all(&transaction)
                     .await?;
                 for file in files {
-                    let Some(suffix) = file
-                        .storage_path
-                        .strip_prefix(&source_package_prefix)
-                        .map(str::to_owned)
-                    else {
+                    let Some(moved_key) = package_keys.moved(&file.storage_path) else {
                         continue;
                     };
                     let mut active: package_file::ActiveModel = file.into();
-                    active.storage_path = Set(format!("{destination_package_prefix}{suffix}"));
+                    active.storage_path = Set(moved_key);
                     active.update(&transaction).await?;
                 }
             }
@@ -1471,9 +1573,6 @@ pub async fn transfer_owner(
         .one(&transaction)
         .await?
     {
-        let source_oci_prefix = format!("oci/{source_namespace}/{repo_name}/");
-        let destination_oci_prefix =
-            format!("oci/{destination_namespace}/{destination_repo_name}/");
         let oci_repo_id = oci_repo.id;
         let mut active: oci_repository::ActiveModel = oci_repo.into();
         active.namespace = Set(format!("{destination_namespace}/{destination_repo_name}"));
@@ -1486,15 +1585,11 @@ pub async fn transfer_owner(
             .all(&transaction)
             .await?;
         for blob in blobs {
-            let Some(suffix) = blob
-                .storage_path
-                .strip_prefix(&source_oci_prefix)
-                .map(str::to_owned)
-            else {
+            let Some(moved_key) = oci_keys.moved(&blob.storage_path) else {
                 continue;
             };
             let mut active: oci_blob::ActiveModel = blob.into();
-            active.storage_path = Set(format!("{destination_oci_prefix}{suffix}"));
+            active.storage_path = Set(moved_key);
             active.update(&transaction).await?;
         }
     }

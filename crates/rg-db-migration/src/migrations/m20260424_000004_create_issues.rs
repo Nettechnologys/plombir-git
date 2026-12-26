@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -54,31 +56,29 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Unique index: (repo_id, number)
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_issues_repo_number")
-                    .table(Issues::Table)
-                    .col(Issues::RepoId)
-                    .col(Issues::Number)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Issues::Table,
+            "idx_issues_repo_number",
+            Index::create()
+                .col(Issues::RepoId)
+                .col(Issues::Number)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
 
         // Index for listing open issues by repo
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_issues_repo_state")
-                    .table(Issues::Table)
-                    .col(Issues::RepoId)
-                    .col(Issues::State)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Issues::Table,
+            "idx_issues_repo_state",
+            Index::create()
+                .col(Issues::RepoId)
+                .col(Issues::State)
+                .to_owned(),
+        )
+        .await?;
 
         // Issue comments
         manager
@@ -120,16 +120,13 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_issue_comments_issue_id")
-                    .table(IssueComments::Table)
-                    .col(IssueComments::IssueId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            IssueComments::Table,
+            "idx_issue_comments_issue_id",
+            Index::create().col(IssueComments::IssueId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

@@ -245,5 +245,6 @@ mod tests {
         assert!(!valid_secret_name("CI_JOB_TOKEN"));
         assert!(!valid_secret_name("CI_REPOSITORY"));
         assert!(!valid_secret_name("CI_REPOSITORY_OWNER"));
+        assert!(!valid_secret_name("PLOMBIR_GIT_DOLLAR"));
     }
 }

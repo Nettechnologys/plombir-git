@@ -272,6 +272,18 @@ pub async fn register(
     {
         return AppError::bad_request("repository must use owner/name format").into_response();
     }
+    for (field, value) in [
+        ("name", Some(req.name.as_str())),
+        ("version", req.version.as_deref()),
+        ("os", req.os.as_deref()),
+        ("arch", req.arch.as_deref()),
+    ] {
+        if let Err(error) =
+            rg_core::text_limits::check_optional(field, value, rg_core::text_limits::MAX_LINE_CHARS)
+        {
+            return AppError::from(error).into_response();
+        }
+    }
     let repository =
         match rg_core::repo::service::find_repo_by_owner_name(&state.db, owner, repo_name).await {
             Ok(Some(repository)) => repository,
@@ -517,7 +529,7 @@ pub(crate) async fn settle_lost_agent_runs(state: &AppState) {
         (status = 200, description = "Job assigned", body = PollJobResponse),
         (status = 204, description = "No job available (timeout)"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
-        (status = 426, description = "The only work this runner could take is a job of steps, or a job with services, and it did not send a protocol header that runs it", body = serde_json::Value),
+        (status = 426, description = "The jobs waiting for this runner need a newer runner protocol than its header names: steps, services, scoped secrets, an action's files, an egress proxy, or outputs put into fields as text. The error names the first one and what it needs", body = serde_json::Value),
     ),
 )]
 pub async fn poll_job(
@@ -529,15 +541,11 @@ pub async fn poll_job(
     let timeout_secs = query.timeout.unwrap_or(30).min(300);
     let protocol = runner_protocol(&headers);
     let runs_steps = protocol >= rg_core::ci::STEPS_PROTOCOL;
-    let runs_services = protocol >= rg_core::ci::SERVICES_PROTOCOL;
-    let scopes_secrets = protocol >= rg_core::ci::SCOPED_SECRETS_PROTOCOL;
-    let runs_javascript = protocol >= rg_core::ci::JS_ACTIONS_PROTOCOL;
-    let fetches_composite_files = protocol >= rg_core::ci::COMPOSITE_FILES_PROTOCOL;
     let confines_egress = protocol >= rg_core::ci::EGRESS_PROTOCOL;
 
     // Use tokio::time::timeout to wrap a polling loop
     let poll_future = async {
-        let (runner_repo_id, runner_labels) = poll_scope(&state, runner_id).await?;
+        let (runner_repo_id, runner_labels, runner_name) = poll_scope(&state, runner_id).await?;
 
         loop {
             // A matrix that reads a needed job's outputs becomes its variants
@@ -560,22 +568,20 @@ pub async fn poll_job(
                     return Err(steps_protocol_refusal(runner_id, &job));
                 }
                 Ok(rg_db::ops::pipeline_ops::PendingPick::Job(job)) => {
+                    let job = runnable_from(
+                        &state,
+                        job,
+                        &PollingRunner {
+                            id: runner_id,
+                            name: &runner_name,
+                            repo_id: runner_repo_id,
+                            labels: &runner_labels,
+                            protocol,
+                        },
+                    )
+                    .await?;
                     let (resp, encrypted_mask, run_token) =
                         prepare_dispatch(&state, runner_id, job.clone()).await?;
-                    if !resp.services.is_empty() && !runs_services {
-                        return Err(services_protocol_refusal(runner_id, &job));
-                    }
-                    if resp.secrets.as_ref().is_some_and(|names| !names.is_empty())
-                        && !scopes_secrets
-                    {
-                        return Err(scoped_secrets_protocol_refusal(runner_id, &job));
-                    }
-                    if !runs_javascript && runs_javascript_action(&resp) {
-                        return Err(javascript_protocol_refusal(runner_id, &job));
-                    }
-                    if !fetches_composite_files && runs_composite_with_files(&resp) {
-                        return Err(composite_files_protocol_refusal(runner_id, &job));
-                    }
                     // A runner that cannot hold an agent run's job to its
                     // allowlist would run it with an open network.
                     if resp.egress.is_some() && !confines_egress {
@@ -746,6 +752,125 @@ fn runner_protocol(headers: &HeaderMap) -> u32 {
         .unwrap_or(0)
 }
 
+/// The runner a poll came from.
+struct PollingRunner<'a> {
+    id: i64,
+    name: &'a str,
+    repo_id: i64,
+    labels: &'a [String],
+    protocol: u32,
+}
+
+/// What a job of steps needs that the polling runner is too old for.
+#[derive(Clone, Copy, PartialEq)]
+enum Lacking {
+    Services,
+    ScopedSecrets,
+    JavascriptActions,
+    CompositeFiles,
+    TextOutputs,
+}
+
+impl Lacking {
+    fn refusal(self, runner_id: i64, job: &rg_db::entities::pipeline_job::Model) -> Response {
+        match self {
+            Self::Services => services_protocol_refusal(runner_id, job),
+            Self::ScopedSecrets => scoped_secrets_protocol_refusal(runner_id, job),
+            Self::JavascriptActions => javascript_protocol_refusal(runner_id, job),
+            Self::CompositeFiles => composite_files_protocol_refusal(runner_id, job),
+            Self::TextOutputs => text_outputs_protocol_refusal(runner_id, job),
+        }
+    }
+}
+
+/// What a runner of `protocol` lacks for `job`, read off the job's row alone,
+/// so a job can be passed over before anything is prepared for it. A column
+/// that cannot be read lacks nothing: [`prepare_dispatch`] refuses the job.
+fn lacking(job: &rg_db::entities::pipeline_job::Model, protocol: u32) -> Option<Lacking> {
+    if protocol >= rg_core::ci::TEXT_OUTPUTS_PROTOCOL {
+        return None;
+    }
+    let steps: Vec<serde_json::Value> = stored(job.steps.as_deref());
+    let context: StoredJobContext = stored(job.job_context.as_deref());
+    let names_a_secret = context
+        .secrets
+        .iter()
+        .flatten()
+        .any(|name| !rg_core::ci::is_builtin_ci_variable(name));
+    if protocol < rg_core::ci::SERVICES_PROTOCOL && !context.services.is_empty() {
+        Some(Lacking::Services)
+    } else if protocol < rg_core::ci::SCOPED_SECRETS_PROTOCOL && names_a_secret {
+        Some(Lacking::ScopedSecrets)
+    } else if protocol < rg_core::ci::JS_ACTIONS_PROTOCOL && runs_javascript_action(&steps) {
+        Some(Lacking::JavascriptActions)
+    } else if protocol < rg_core::ci::COMPOSITE_FILES_PROTOCOL && runs_composite_with_files(&steps)
+    {
+        Some(Lacking::CompositeFiles)
+    } else if puts_an_output_into_a_field(
+        &steps,
+        context.secrets.as_ref(),
+        &stored(job.variables.as_deref()),
+    ) {
+        Some(Lacking::TextOutputs)
+    } else {
+        None
+    }
+}
+
+/// A JSON column of a job's row; empty when it is absent or unreadable.
+fn stored<T: serde::de::DeserializeOwned + Default>(column: Option<&str>) -> T {
+    column
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default()
+}
+
+/// `first`, the oldest job `runner` could be handed, or the next one behind it
+/// that the runner is new enough for. With none in reach, `426` naming `first`
+/// (card_201c1acaec2e). Every job passed over for its outputs says in its log
+/// why it waits.
+async fn runnable_from(
+    state: &AppState,
+    first: rg_db::entities::pipeline_job::Model,
+    runner: &PollingRunner<'_>,
+) -> Result<rg_db::entities::pipeline_job::Model, Response> {
+    let Some(lack) = lacking(&first, runner.protocol) else {
+        return Ok(first);
+    };
+    let mut to_explain = Vec::new();
+    if lack == Lacking::TextOutputs {
+        to_explain.push(first.id);
+    }
+    let next = rg_db::ops::pipeline_ops::next_pending_job(
+        &state.db,
+        runner.repo_id,
+        runner.labels,
+        first.id,
+        |job| {
+            let lack = lacking(job, runner.protocol);
+            if lack == Some(Lacking::TextOutputs) {
+                to_explain.push(job.id);
+            }
+            lack.is_none()
+        },
+    )
+    .await;
+    for job_id in to_explain {
+        say_why_the_job_waits(state, job_id, runner).await;
+    }
+    match next {
+        Ok(Some(job)) => Ok(job),
+        Ok(None) => Err(lack.refusal(runner.id, &first)),
+        Err(error) => {
+            tracing::error!(
+                runner_id = runner.id,
+                error = %format!("{error:#}"),
+                "poll_job: the jobs behind one the runner is too old for could not be read"
+            );
+            Err(AppError::from(error).into_response())
+        }
+    }
+}
+
 /// [`steps_protocol_refusal`] for a runner that runs steps but not services:
 /// it would run them against a `postgres` that is not there.
 fn services_protocol_refusal(
@@ -772,8 +897,8 @@ fn services_protocol_refusal(
 }
 
 /// The `using` of every step of the job that runs with an action's files.
-fn action_step_kinds(resp: &PollJobResponse) -> impl Iterator<Item = &str> {
-    resp.steps.iter().flatten().filter_map(|step| {
+fn action_step_kinds(steps: &[serde_json::Value]) -> impl Iterator<Item = &str> {
+    steps.iter().filter_map(|step| {
         step.get("action")
             .filter(|action| !action.is_null())
             .map(|action| action["using"].as_str().unwrap_or_default())
@@ -781,14 +906,14 @@ fn action_step_kinds(resp: &PollJobResponse) -> impl Iterator<Item = &str> {
 }
 
 /// Whether a step of the job runs a JavaScript action.
-fn runs_javascript_action(resp: &PollJobResponse) -> bool {
-    action_step_kinds(resp).any(|using| using != rg_core::ci::COMPOSITE_ACTION_USING)
+fn runs_javascript_action(steps: &[serde_json::Value]) -> bool {
+    action_step_kinds(steps).any(|using| using != rg_core::ci::COMPOSITE_ACTION_USING)
 }
 
 /// Whether a step of the job is a composite action's that needs the action's
 /// files beside it.
-fn runs_composite_with_files(resp: &PollJobResponse) -> bool {
-    action_step_kinds(resp).any(|using| using == rg_core::ci::COMPOSITE_ACTION_USING)
+fn runs_composite_with_files(steps: &[serde_json::Value]) -> bool {
+    action_step_kinds(steps).any(|using| using == rg_core::ci::COMPOSITE_ACTION_USING)
 }
 
 /// [`steps_protocol_refusal`] for a runner that does not fetch a composite
@@ -838,6 +963,104 @@ fn egress_protocol_refusal(runner_id: i64, job: &rg_db::entities::pipeline_job::
         })),
     )
         .into_response()
+}
+
+/// Whether the runner puts what a step or a needed job left into a field whose
+/// `${NAME}` references it fills in: a step's `env:` and `working-directory`,
+/// or a variable of the job. `run:`, `if:` and the job's `outputs:` take an
+/// output too, and nothing is filled in there. `secrets` is `None` for a job
+/// that is no Actions job, whose variables hold no expression.
+fn puts_an_output_into_a_field(
+    steps: &[serde_json::Value],
+    secrets: Option<&std::collections::BTreeSet<String>>,
+    variables: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let takes = |value: &serde_json::Value| match value.as_str() {
+        Some(text) => rg_core::ci::takes_an_output(text),
+        None => false,
+    };
+    let in_a_step = steps.iter().any(|step| {
+        takes(&step["working_directory"])
+            || step["env"]
+                .as_object()
+                .is_some_and(|env| env.values().any(takes))
+    });
+    // A variable whose name is a secret's or the server's own is replaced
+    // before the job is handed out.
+    let in_a_variable = secrets.is_some_and(|secrets| {
+        variables.iter().any(|(name, value)| {
+            !secrets.contains(name) && !rg_core::ci::is_builtin_ci_variable(name) && takes(value)
+        })
+    });
+    in_a_step || in_a_variable
+}
+
+/// [`steps_protocol_refusal`] for a runner that would read a `${NAME}` in an
+/// output as a variable or a secret of the job (card_201c1acaec2e).
+fn text_outputs_protocol_refusal(
+    runner_id: i64,
+    job: &rg_db::entities::pipeline_job::Model,
+) -> Response {
+    tracing::warn!(
+        runner_id,
+        job_id = job.id,
+        "poll_job: refused a job that puts an output into a field to a runner that would fill in the variables it spells"
+    );
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        Json(serde_json::json!({
+            "error": format!(
+                "job #{} ({}) puts an output of a step or of a needed job into env: or \
+                 working-directory, and this runner would read a ${{NAME}} in it as a variable \
+                 of the job. Upgrade plombir-git-runner; the job waits for a runner that can \
+                 run it.",
+                job.id, job.name
+            ),
+        })),
+    )
+        .into_response()
+}
+
+/// Tell whoever opens a waiting job which runner was refused it and what to do
+/// about it: the refusal itself is read only on the runner's machine. Written
+/// into the job's log, which the run replaces, once per runner and protocol
+/// however often it polls. Never the poll's failure.
+async fn say_why_the_job_waits(state: &AppState, job_id: i64, runner: &PollingRunner<'_>) {
+    /// More than every runner of a repository has to say here.
+    const READ: i64 = 64 * 1024;
+    let PollingRunner {
+        id: runner_id,
+        name: runner_name,
+        protocol,
+        ..
+    } = *runner;
+    let notice = format!(
+        "[plombir-git] This job is waiting: runner `{runner_name}` (#{runner_id}) is too old for \
+         it. The job puts an output of a step or of a needed job into `env:` or \
+         `working-directory`, which takes runner protocol {}; this runner speaks {protocol}. \
+         Upgrade plombir-git-runner on that machine, or let a newer runner take the job.",
+        rg_core::ci::TEXT_OUTPUTS_PROTOCOL
+    );
+    let said = rg_db::ops::pipeline_ops::get_job_log_slice(&state.db, job_id, 0, READ)
+        .await
+        .map(|slice| {
+            slice
+                .and_then(|slice| slice.content)
+                .is_some_and(|log| log.contains(&notice))
+        });
+    let written = match said {
+        Ok(true) => return,
+        Ok(false) => rg_db::ops::pipeline_ops::append_job_log(&state.db, job_id, &notice).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = written {
+        tracing::warn!(
+            job_id,
+            runner_id,
+            error = %format!("{error:#}"),
+            "poll_job: could not write into the job's log why it waits"
+        );
+    }
 }
 
 /// [`steps_protocol_refusal`] for a runner that does not run JavaScript
@@ -921,7 +1144,10 @@ fn steps_protocol_refusal(runner_id: i64, job: &rg_db::entities::pipeline_job::M
 /// Fetched together: the repository is the runner's immutable capability. A
 /// legacy row has no trustworthy scope and is therefore revoked until the
 /// operator explicitly re-registers it.
-async fn poll_scope(state: &AppState, runner_id: i64) -> Result<(i64, Vec<String>), Response> {
+async fn poll_scope(
+    state: &AppState,
+    runner_id: i64,
+) -> Result<(i64, Vec<String>, String), Response> {
     match rg_db::ops::runner_ops::find_by_id(&state.db, runner_id).await {
         Ok(Some(runner)) => {
             let Some(repo_id) = runner.repo_id else {
@@ -945,7 +1171,7 @@ async fn poll_scope(state: &AppState, runner_id: i64) -> Result<(i64, Vec<String
                 }
             }
             match serde_json::from_str(&runner.labels) {
-                Ok(labels) => Ok((repo_id, labels)),
+                Ok(labels) => Ok((repo_id, labels, runner.name)),
                 Err(error) => {
                     tracing::error!(
                         runner_id,
@@ -1130,6 +1356,10 @@ async fn add_server_variables(
         Ok(secrets) => {
             for (name, value) in secrets {
                 mask_secrets.push(value.clone());
+                // Stored before the name became the server's own.
+                if rg_core::ci::is_builtin_ci_variable(&name) {
+                    continue;
+                }
                 // Masked either way; an Actions job is given only the secrets
                 // it names (card_e42a6d0af271).
                 if secret_scope.is_none_or(|scope| scope.contains(&name)) {
@@ -1232,6 +1462,12 @@ async fn add_server_variables(
         );
     }
     let run_token = agent_run_variables(state, pipeline, &mut mask_secrets, variables).await?;
+    // Last, over everything a repository can store: the `$` of a sealed text
+    // is rebuilt from it, by a runner of any protocol.
+    variables.insert(
+        rg_core::ci::DOLLAR_PLACEHOLDER.into(),
+        serde_json::json!("$"),
+    );
     Ok((mask_secrets, run_token))
 }
 
@@ -1317,7 +1553,7 @@ async fn prepare_dispatch(
     let timeout_secs =
         rg_core::ci::resolve_job_timeout_secs(job.id, job.timeout_seconds, state.job_timeout_secs);
     // The stored context comes first: it says which secrets the job is given.
-    let context = match job
+    let mut context = match job
         .job_context
         .as_deref()
         .map(serde_json::from_str::<StoredJobContext>)
@@ -1329,6 +1565,11 @@ async fn prepare_dispatch(
             return Err(AppError::internal("invalid stored job context").into_response());
         }
     };
+    // A name of the server's own is no secret of the job, whatever is stored
+    // under it: a runner keeps what it is told is one from the other steps.
+    if let Some(secrets) = &mut context.secrets {
+        secrets.retain(|name| !rg_core::ci::is_builtin_ci_variable(name));
+    }
     let (mask_secrets, agent) = add_server_variables(
         state,
         &job,

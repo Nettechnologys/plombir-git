@@ -6,6 +6,96 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- A `${NAME}` typed into a `workflow_dispatch` input, or held by a repository
+  variable (`vars.*`), a step or job output, a matrix value or a branch name,
+  is no longer replaced with the variable or secret of that name.
+  `PLOMBIR_GIT_DOLLAR` is now a reserved name in workflows, secrets and
+  repository variables. A cache key that such a text with a `$` or `%` goes
+  into changes, so its first run starts without a cache.
+- `if:` of a job without `needs`, and of a job that calls a reusable workflow,
+  is now always evaluated; a false one skips the job, or every job of the call.
+  Before, `if: success() && github.ref == 'refs/heads/main'` let a deployment
+  run from any branch. The `if:` of a called workflow's root job is read in its
+  own file, so `needs.*` is refused there. A key on a calling job that cannot
+  be carried over is refused by name; a matrix of calls is not supported.
+- A value with a quote, a `$` or another character that could be code is no
+  longer written into a Python, PowerShell or Node script, nor into a quoted
+  here-document: the job fails before it starts and names the expression to pass
+  through `env:`.
+
+### Changed
+
+- Upgrade `plombir-git-runner` together with the server: a runner older than
+  protocol 8 is not handed a job that puts outputs into `env:` or
+  `working-directory`; the job's log names the runner to upgrade. A runner too
+  old for one job now takes the next job it can run instead of stopping at the
+  first.
+- Pipelines created before the upgrade keep the old reading of `if:` and
+  inputs. Finish or cancel them before upgrading, and retry them afterwards.
+- `contains`, `startsWith` and `endsWith` in a workflow ignore case, as on
+  GitHub. An older runner still compares case in the `if:` of a step.
+- `if:` of `actions/cache` and `actions/upload-artifact` may read `matrix.*`,
+  directly or through `env:`, and each variant decides for itself. A condition
+  that cannot be read is an error, no longer a missing cache.
+- Stop every server of the previous version before `migrate`. On PostgreSQL and
+  MySQL the migration of registry tags locks their tables while it runs.
+- Repositories cannot be moved or deleted while another such operation is at
+  work on them, in any process that shares the storage. On a file system
+  without file locks run a single server; see `deploy/README.md`.
+
+### Fixed
+
+- A repository transfer, rename or deletion, and the deletion of an account or
+  organization, that is cut short by a crash, a lost client or a lost database
+  is finished or undone by the next start, and never moves files on a guess.
+- A migration that was interrupted, on any database, runs again to its end, and
+  refuses a table, column or index of the same name that is something else.
+- A NUL character, or a name longer than its column, answers `400` instead of
+  `500` on PostgreSQL and MySQL.
+- LFS pointers are read as git-lfs reads them. A fork copies only the objects
+  its history names, is held to the storage budget by them, and is refused with
+  `409` when the source has lost one.
+- Removing unused LFS objects no longer races with a commit or a fork that
+  needs them: an edit that points at an object being removed answers `409`, and
+  a fork appears only once it has all of its objects.
+- A job with `always()` or `failure()` may take its matrix from the output of a
+  job it needs.
+- `always()`, `!cancelled()`, `failure()` and `cancelled()` are accepted in the
+  `if:` of a workflow job without `needs`, and answered as on GitHub.
+- The startup recovery pass no longer deletes a live repository whose path is
+  named by an old, unfinished creation entry.
+- A fork refused because its path is occupied no longer removes the directory
+  already there; it answers `409`.
+- A merge, auto-merge, merge-queue request or HTTP push now runs to completion
+  when the client disconnects, so CI, webhooks and notifications are no longer
+  lost.
+- On SQLite, a webhook that was sent while something else wrote to the database
+  no longer goes missing from the list of deliveries.
+- `restore-db` checks the backup before it touches the database: a file that is
+  damaged, belongs to another program or was written by a newer version is
+  refused and nothing changes. The replaced database is kept beside the new one
+  as `<database>.before-restore-<time>`, and the restored file is `0600`. A
+  restore that was killed halfway is recorded in
+  `<database>.restore-in-progress`: no command opens the database until
+  `restore-db` is run again and undoes or finishes it, which needs no backup.
+  `restore-db` and every command that opens the SQLite database exclude each
+  other.
+- `backup-db --force` replaces the previous backup only once the new one is
+  complete. `backup-db` and `restore-db` exit non-zero when the result could
+  not be synced to disk.
+- A file that is not UTF-8 (CP1251, KOI8-R) can no longer be destroyed by an
+  edit in the browser, through the contents API or MCP `write_file`: the editor
+  is off for it and says why, and the server answers `400` to content with
+  U+FFFD replacement characters over such a file. The blob API marks these
+  files with `lossy: true`.
+- On PostgreSQL a CI job's log opens again; every request for it answered 500,
+  and an agent run whose job had failed could not finish. An offset past 2^31
+  no longer returns the start of the log on SQLite.
+- On MySQL mentions, assignments and comments on issues and pull requests
+  notify people again, and taking part in a thread subscribes to it.
+
 ## [0.4.6] - 2026-12-25
 
 Security updates of dependencies, imports that are private by default, and

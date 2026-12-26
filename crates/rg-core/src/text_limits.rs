@@ -43,6 +43,19 @@ pub fn check(field: &str, value: &str, max: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuse `value` when it holds a NUL, which PostgreSQL's `text` cannot.
+///
+/// For text read out of an uploaded file. What a request says itself is
+/// refused before any handler runs (`rg_http`'s `nul`).
+pub fn refuse_nul(field: &str, value: &str) -> anyhow::Result<()> {
+    if value.contains('\0') {
+        return Err(invalid_request(format!(
+            "{field} must not contain a NUL character (U+0000)"
+        )));
+    }
+    Ok(())
+}
+
 /// [`check`] for a field the caller may leave out.
 pub fn check_optional(field: &str, value: Option<&str>, max: usize) -> anyhow::Result<()> {
     value.map_or(Ok(()), |value| check(field, value, max))
@@ -64,6 +77,16 @@ mod tests {
             .downcast_ref::<crate::error::InvalidRequest>()
             .is_some());
         assert_eq!(refused.to_string(), "title must be at most 255 characters");
+    }
+
+    #[test]
+    fn a_nul_is_refused_by_the_name_of_its_field() {
+        refuse_nul("package name", r"a\0b").expect("the two characters are text");
+        let refused = refuse_nul("package name", "a\0b").unwrap_err();
+        assert!(refused
+            .downcast_ref::<crate::error::InvalidRequest>()
+            .is_some());
+        assert!(refused.to_string().starts_with("package name "));
     }
 
     #[test]

@@ -181,8 +181,8 @@ async fn only_old_objects_no_ref_points_at_are_removed_and_a_fork_keeps_its_copy
     )
     .await;
 
-    // A fork taken now shares all three objects, and its history still
-    // points at the model.
+    // A fork taken now gets its own copy of what its history points at, the
+    // model included.
     let fork = reqwest::Client::new()
         .post(format!("{base}/api/v1/repos/{OWNER}/{REPO}/fork"))
         .bearer_auth(&forker)
@@ -201,7 +201,7 @@ async fn only_old_objects_no_ref_points_at_are_removed_and_a_fork_keeps_its_copy
         db.execute(Statement::from_string(
             DbBackend::Sqlite,
             format!(
-                "UPDATE lfs_objects SET created_at = '2020-01-01T00:00:00Z' \
+                "UPDATE lfs_objects SET created_at = '2020-01-01T00:00:00Z', last_claimed_at = NULL \
                  WHERE repo_id = {repo_id} AND oid = '{}'",
                 oid_of(payload)
             ),
@@ -320,7 +320,7 @@ async fn an_object_a_push_was_told_is_stored_survives_removal_until_the_push_lan
     db.execute(Statement::from_string(
         DbBackend::Sqlite,
         format!(
-            "UPDATE lfs_objects SET created_at = '2020-01-01T00:00:00Z' \
+            "UPDATE lfs_objects SET created_at = '2020-01-01T00:00:00Z', last_claimed_at = NULL \
              WHERE repo_id = {repo_id} AND oid = '{}'",
             oid_of(&reverted)
         ),
@@ -380,4 +380,133 @@ async fn an_object_a_push_was_told_is_stored_survives_removal_until_the_push_lan
         download(&base, &owner, OWNER, &reverted).await.as_deref(),
         Some(reverted.as_slice())
     );
+}
+
+/// card_a9cb58373053: what git-lfs still reads as a pointer keeps its object.
+///
+/// A blank line in the file is enough for a stricter reader to call it content,
+/// and the object behind it then looked unused. Beyond that are the files only
+/// some of git-lfs calls a pointer (a checkout fills in one padded past the
+/// size its scanner stops at), the ones that merely look like one, and the
+/// objects a tag reaches without a commit. All of them stay.
+#[tokio::test]
+async fn an_object_any_committed_file_may_point_at_is_never_offered_for_removal() {
+    let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (owner, _) = register_full(&base, OWNER, "lfs_gc_owner@example.com").await;
+    let created = reqwest::Client::new()
+        .post(format!("{base}/api/v1/repos"))
+        .bearer_auth(&owner)
+        .json(&serde_json::json!({"name": REPO, "is_private": false, "auto_init": true, "readme": "default"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let bare = repo_root.join(format!("{OWNER}/{REPO}.git"));
+
+    let object = |name: &str| format!("the content of {name}").into_bytes();
+    let pointers = [
+        (
+            "blank-end.bin",
+            format!("{}\n", pointer_text(&object("blank-end.bin"))),
+        ),
+        (
+            "blank-start.bin",
+            format!("\n{}", pointer_text(&object("blank-start.bin"))),
+        ),
+        (
+            "blank-middle.bin",
+            pointer_text(&object("blank-middle.bin")).replace("\noid", "\n\noid"),
+        ),
+    ];
+    let lookalikes = [
+        (
+            "padded.bin",
+            format!("{:<2000}", pointer_text(&object("padded.bin"))),
+        ),
+        (
+            "keys-swapped.bin",
+            format!(
+                "version https://git-lfs.github.com/spec/v1\nsize 1\noid sha256:{}\n",
+                oid_of(&object("keys-swapped.bin"))
+            ),
+        ),
+    ];
+    let mut kept = Vec::new();
+    for (path, text) in pointers.iter().chain(&lookalikes) {
+        upload_object(&base, &owner, &object(path)).await;
+        commit_file(&base, &owner, path, text).await;
+        kept.push(object(path));
+    }
+
+    // Reached by a tag of a tree and by a tag of a file; no commit has either.
+    let tip = git(&bare, &["rev-parse", "refs/heads/main"]);
+    for (path, tagged) in [
+        ("by-tree.bin", "HEAD^{tree}"),
+        ("by-blob.bin", "HEAD:by-blob.bin"),
+    ] {
+        upload_object(&base, &owner, &object(path)).await;
+        commit_file(&base, &owner, path, &pointer_text(&object(path))).await;
+        let id = git(&bare, &["rev-parse", tagged]);
+        git(&bare, &["update-ref", &format!("refs/tags/{path}"), &id]);
+        git(&bare, &["update-ref", "refs/heads/main", &tip]);
+        kept.push(object(path));
+    }
+
+    let unused = object("nothing at all");
+    upload_object(&base, &owner, &unused).await;
+    db.execute(Statement::from_string(
+        DbBackend::Sqlite,
+        "UPDATE lfs_objects SET created_at = '2020-01-01T00:00:00Z', last_claimed_at = NULL"
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+
+    let api = format!("{base}/api/v1/repos/{OWNER}/{REPO}");
+    let (status, orphans) = get_json(&format!("{api}/lfs/orphans"), &owner).await;
+    assert_eq!(status, 200, "{orphans}");
+    assert_eq!(
+        oids(&orphans["objects"]),
+        vec![oid_of(&unused)],
+        "an object a committed file may point at was offered for removal"
+    );
+
+    // Asked for by name, they are still refused.
+    let mut asked: Vec<String> = kept.iter().map(|payload| oid_of(payload)).collect();
+    asked.push(oid_of(&unused));
+    let pruned = reqwest::Client::new()
+        .post(format!("{api}/lfs/orphans/prune"))
+        .bearer_auth(&owner)
+        .json(&serde_json::json!({"oids": asked}))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(pruned["deleted"], serde_json::json!([oid_of(&unused)]));
+    for payload in &kept {
+        assert_eq!(
+            download(&base, &owner, OWNER, payload).await.as_deref(),
+            Some(payload.as_slice()),
+            "{} was removed",
+            String::from_utf8_lossy(payload)
+        );
+    }
+
+    // The file view reads the same pointers the clean-up does.
+    for (path, _) in &pointers {
+        let raw = reqwest::Client::new()
+            .get(format!("{api}/raw/{path}"))
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(raw.status(), 200);
+        assert_eq!(
+            raw.bytes().await.unwrap().as_ref(),
+            object(path).as_slice(),
+            "{path} was served as a pointer"
+        );
+    }
 }

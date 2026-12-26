@@ -43,6 +43,8 @@
 use sea_orm::{ConnectionTrait, DatabaseBackend};
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -179,14 +181,13 @@ impl MigrationTrait for Migration {
             ),
         ] {
             let mut index = Index::create();
-            index.if_not_exists().name(name).table(AgentRuns::Table);
             for column in columns {
                 index.col(column);
             }
             if unique {
                 index.unique();
             }
-            manager.create_index(index.to_owned()).await?;
+            create_index_if_absent(manager, AgentRuns::Table, name, index).await?;
         }
 
         manager
@@ -256,17 +257,13 @@ impl MigrationTrait for Migration {
             ),
         ] {
             let mut index = Index::create();
-            index
-                .if_not_exists()
-                .name(name)
-                .table(AgentRunAttempts::Table);
             for column in columns {
                 index.col(column);
             }
             if unique {
                 index.unique();
             }
-            manager.create_index(index.to_owned()).await?;
+            create_index_if_absent(manager, AgentRunAttempts::Table, name, index).await?;
         }
 
         for (column, definition) in [
@@ -327,17 +324,16 @@ impl MigrationTrait for Migration {
                 .execute_unprepared(statement)
                 .await?;
         }
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_access_tokens_agent_run_attempt_id")
-                    .table(AccessTokens::Table)
-                    .col(AccessTokens::AgentRunAttemptId)
-                    .unique()
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            AccessTokens::Table,
+            "idx_access_tokens_agent_run_attempt_id",
+            Index::create()
+                .col(AccessTokens::AgentRunAttemptId)
+                .unique()
+                .to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

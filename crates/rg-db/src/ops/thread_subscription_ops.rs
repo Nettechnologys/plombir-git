@@ -66,7 +66,9 @@ pub async fn subscribe_if_absent(
     ))
     .on_conflict(
         OnConflict::columns([Column::UserId, Column::SubjectType, Column::SubjectId])
-            .do_nothing()
+            // MySQL needs a harmless assignment for its DO NOTHING polyfill;
+            // PostgreSQL and SQLite emit DO NOTHING for the columns above.
+            .do_nothing_on([Column::Id])
             .to_owned(),
     )
     .do_nothing()

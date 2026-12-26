@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -79,31 +81,29 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Unique index: (repo_id, number)
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_pr_repo_number")
-                    .table(PullRequests::Table)
-                    .col(PullRequests::RepoId)
-                    .col(PullRequests::Number)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PullRequests::Table,
+            "idx_pr_repo_number",
+            Index::create()
+                .col(PullRequests::RepoId)
+                .col(PullRequests::Number)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
 
         // Index for listing open PRs by repo
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_pr_repo_state")
-                    .table(PullRequests::Table)
-                    .col(PullRequests::RepoId)
-                    .col(PullRequests::State)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PullRequests::Table,
+            "idx_pr_repo_state",
+            Index::create()
+                .col(PullRequests::RepoId)
+                .col(PullRequests::State)
+                .to_owned(),
+        )
+        .await?;
 
         // Milestones
         manager

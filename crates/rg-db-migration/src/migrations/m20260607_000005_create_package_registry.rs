@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -49,17 +51,17 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Index: one package type per repo
-        manager
-            .create_index(
-                Index::create()
-                    .unique()
-                    .name("idx_package_registry_repo_type")
-                    .table(PackageRegistry::Table)
-                    .col(PackageRegistry::RepoId)
-                    .col(PackageRegistry::PackageType)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PackageRegistry::Table,
+            "idx_package_registry_repo_type",
+            Index::create()
+                .unique()
+                .col(PackageRegistry::RepoId)
+                .col(PackageRegistry::PackageType)
+                .to_owned(),
+        )
+        .await?;
 
         manager
             .create_table(
@@ -110,17 +112,17 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Unique index: one package name per registry
-        manager
-            .create_index(
-                Index::create()
-                    .unique()
-                    .name("idx_package_registry_name")
-                    .table(Package::Table)
-                    .col(Package::PackageRegistryId)
-                    .col(Package::Name)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Package::Table,
+            "idx_package_registry_name",
+            Index::create()
+                .unique()
+                .col(Package::PackageRegistryId)
+                .col(Package::Name)
+                .to_owned(),
+        )
+        .await?;
 
         manager
             .create_table(
@@ -176,17 +178,17 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Unique: one version per package
-        manager
-            .create_index(
-                Index::create()
-                    .unique()
-                    .name("idx_package_version")
-                    .table(PackageVersion::Table)
-                    .col(PackageVersion::PackageId)
-                    .col(PackageVersion::Version)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PackageVersion::Table,
+            "idx_package_version",
+            Index::create()
+                .unique()
+                .col(PackageVersion::PackageId)
+                .col(PackageVersion::Version)
+                .to_owned(),
+        )
+        .await?;
 
         manager
             .create_table(
@@ -223,15 +225,13 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_package_file_version")
-                    .table(PackageFile::Table)
-                    .col(PackageFile::VersionId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PackageFile::Table,
+            "idx_package_file_version",
+            Index::create().col(PackageFile::VersionId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

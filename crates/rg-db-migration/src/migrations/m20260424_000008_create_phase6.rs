@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -40,16 +42,13 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_pr_reviews_pr_id")
-                    .table(PrReviews::Table)
-                    .col(PrReviews::PrId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PrReviews::Table,
+            "idx_pr_reviews_pr_id",
+            Index::create().col(PrReviews::PrId).to_owned(),
+        )
+        .await?;
 
         // ── Review Comments (inline comments on specific diff lines) ──
         manager
@@ -110,27 +109,21 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_review_comments_pr_id")
-                    .table(ReviewComments::Table)
-                    .col(ReviewComments::PrId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            ReviewComments::Table,
+            "idx_review_comments_pr_id",
+            Index::create().col(ReviewComments::PrId).to_owned(),
+        )
+        .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_review_comments_review_id")
-                    .table(ReviewComments::Table)
-                    .col(ReviewComments::ReviewId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            ReviewComments::Table,
+            "idx_review_comments_review_id",
+            Index::create().col(ReviewComments::ReviewId).to_owned(),
+        )
+        .await?;
 
         // ── Protected Branches ────────────────────────────────────────
         manager
@@ -210,18 +203,17 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_protected_branches_repo_branch")
-                    .table(ProtectedBranches::Table)
-                    .col(ProtectedBranches::RepoId)
-                    .col(ProtectedBranches::BranchName)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            ProtectedBranches::Table,
+            "idx_protected_branches_repo_branch",
+            Index::create()
+                .col(ProtectedBranches::RepoId)
+                .col(ProtectedBranches::BranchName)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
 
         // ── Repo Collaborators ────────────────────────────────────────
         manager
@@ -263,18 +255,17 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_repo_collaborators_repo_user")
-                    .table(RepoCollaborators::Table)
-                    .col(RepoCollaborators::RepoId)
-                    .col(RepoCollaborators::UserId)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            RepoCollaborators::Table,
+            "idx_repo_collaborators_repo_user",
+            Index::create()
+                .col(RepoCollaborators::RepoId)
+                .col(RepoCollaborators::UserId)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

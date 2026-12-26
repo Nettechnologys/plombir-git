@@ -1,4 +1,5 @@
 import { request } from './_base.svelte';
+import { NO_TIMEOUT } from './timeouts';
 import { buildUserRef } from './userRef';
 import { pathSegment } from './repoPath';
 
@@ -72,7 +73,7 @@ export const orgs = {
       body: JSON.stringify(data),
     }),
   delete: (name: string) =>
-    request<{ deleted: boolean }>(`/orgs/${pathSegment(name)}`, { method: 'DELETE' }),
+    request<{ deleted: boolean }>(`/orgs/${pathSegment(name)}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
   listMembers: (name: string) =>
     request<OrganizationMember[]>(`/orgs/${pathSegment(name)}/members`),
   // The owner types a name, not a row key: there is no endpoint on this

@@ -603,6 +603,7 @@ pub async fn register_pending(
     plaintext_password: &str,
 ) -> Result<()> {
     validate_username(username)?;
+    crate::text_limits::check("email", email, crate::text_limits::MAX_LINE_CHARS)?;
     if !valid_email(email) {
         return Err(crate::error::invalid_request(
             "email must contain '@' with a non-empty local and domain part",
@@ -704,6 +705,7 @@ pub async fn request_email_change(
             user.auth_provider
         )));
     }
+    crate::text_limits::check("email", new_email, crate::text_limits::MAX_LINE_CHARS)?;
     if !valid_email(new_email) {
         return Err(crate::error::invalid_request(
             "email must contain '@' with a non-empty local and domain part",

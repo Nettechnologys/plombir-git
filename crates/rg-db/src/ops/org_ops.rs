@@ -405,6 +405,17 @@ pub async fn abort_org_retirement(db: &DatabaseConnection, id: i64) -> Result<()
     Ok(())
 }
 
+/// The organizations claimed for retirement: the organization's side of
+/// [`super::user_ops::list_user_retirements`].
+pub async fn list_org_retirements(db: &DatabaseConnection) -> Result<Vec<organization::Model>> {
+    organization::Entity::find()
+        .filter(organization::Column::DeletedAt.is_not_null())
+        .order_by_asc(organization::Column::Id)
+        .all(db)
+        .await
+        .context("db: list org retirements")
+}
+
 /// Get an organization by name, ignoring one already claimed for retirement.
 ///
 /// The lookup that decides whether a *new* thing may join the organization's

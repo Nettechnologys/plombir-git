@@ -186,6 +186,20 @@ pub async fn abort_user_retirement(db: &DatabaseConnection, id: i64) -> Result<(
     Ok(())
 }
 
+/// The accounts claimed for retirement.
+///
+/// A finished deletion takes the row along and a failed one takes the claim off,
+/// so whatever is here belongs to a deletion that is under way or to one that
+/// died. The claim does not say which.
+pub async fn list_user_retirements(db: &DatabaseConnection) -> Result<Vec<User>> {
+    UserEntity::find()
+        .filter(user::Column::DeletedAt.is_not_null())
+        .order_by_asc(user::Column::Id)
+        .all(db)
+        .await
+        .context("db: list user retirements")
+}
+
 /// Whether an account is still open for new members of its namespace.
 ///
 /// `false` covers both "claimed for retirement" and "already gone": to anything

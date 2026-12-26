@@ -2,6 +2,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -44,15 +46,13 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_commit_signing_keys_user_id")
-                    .table(SigningKeys::Table)
-                    .col(SigningKeys::UserId)
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            SigningKeys::Table,
+            "idx_commit_signing_keys_user_id",
+            Index::create().col(SigningKeys::UserId).to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

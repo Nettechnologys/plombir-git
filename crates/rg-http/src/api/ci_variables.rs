@@ -48,20 +48,23 @@ impl From<Variable> for VariableResponse {
 
 /// `[A-Z_][A-Z0-9_]*`, at most 100 characters, and not `GITHUB_*` — GitHub's
 /// rule, so a variable that works there works here. Unlike a secret's name it
-/// never becomes an environment variable, so a runner name is not reserved.
+/// never becomes an environment variable, so a runner name is not reserved —
+/// but for the one every value travels to the runner with
+/// ([`rg_core::ci::DOLLAR_PLACEHOLDER`]), which would read as access to it.
 pub(crate) fn valid_variable_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some('_' | 'A'..='Z'))
         && chars.all(|ch| matches!(ch, '_' | 'A'..='Z' | '0'..='9'))
         && name.len() <= 100
         && !name.starts_with("GITHUB_")
+        && name != rg_core::ci::DOLLAR_PLACEHOLDER
 }
 
 fn invalid_request(name: &str, value: Option<&str>) -> Option<AppError> {
     if !valid_variable_name(name) {
         return Some(AppError::bad_request(
-            "variable names must match [A-Z_][A-Z0-9_]*, be at most 100 characters, and not \
-             start with GITHUB_",
+            "variable names must match [A-Z_][A-Z0-9_]*, be at most 100 characters, not start \
+             with GITHUB_, and not be PLOMBIR_GIT_DOLLAR",
         ));
     }
     if value.is_some_and(|value| value.is_empty() || value.len() > MAX_VARIABLE_VALUE_BYTES) {
@@ -320,6 +323,7 @@ mod tests {
         assert!(!valid_variable_name("deploy_region"));
         assert!(!valid_variable_name("1X"));
         assert!(!valid_variable_name("GITHUB_TOKEN"));
+        assert!(!valid_variable_name("PLOMBIR_GIT_DOLLAR"));
         assert!(!valid_variable_name(&"X".repeat(101)));
     }
 }
