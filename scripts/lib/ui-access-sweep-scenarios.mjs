@@ -566,7 +566,7 @@ async function seedRepositorySurface(context) {
   // that holds the contents API to a pull request as it holds `git push`.
   const disposableFile = await context.fetchJson(`${api}/contents/delete-me.txt`, {
     method: 'POST',
-    json: { branch: 'browser-feature', from: 'main', content: 'delete me', message: 'Seed disposable file' },
+    json: { branch: 'browser-feature', content: 'delete me', message: 'Seed disposable file' },
   });
   const featureLog = await context.fetchJson(`${api}/log?ref=browser-feature`);
   const commitSha = featureLog?.commits?.[0]?.sha;
@@ -596,9 +596,12 @@ async function seedRepositorySurface(context) {
 
 const repoContentCreateAndSeed = privileged(
   async (context) => {
-    await context.navigate(`${surfacePage(context, '/new')}?path=feature.txt&ref=browser-feature`);
+    await context.navigate(`${surfacePage(context, '/new')}?path=feature.txt`);
     await context.fill('#file-content', 'browser feature branch\n');
     await context.fill('#commit-message', 'Create browser feature');
+    // A branch that does not exist is created only once the author agrees to it.
+    await context.fill('#target-branch', 'browser-feature');
+    await context.setChecked('#create-branch', true);
     await context.click('.form-actions button.btn-primary');
     await context.waitForPath(surfacePage(context, '/blob/feature.txt'));
     await seedRepositorySurface(context);
