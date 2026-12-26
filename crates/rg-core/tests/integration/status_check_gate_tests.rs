@@ -74,6 +74,7 @@ async fn setup(directory: &std::path::Path) -> (sea_orm::DatabaseConnection, i64
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -96,7 +97,7 @@ async fn setup(directory: &std::path::Path) -> (sea_orm::DatabaseConnection, i64
         "gatekeeper",
         "gated",
         "main".to_string(),
-        false,
+        true,
         true,
         Some(vec!["build".to_string(), "test".to_string()]),
         false,
@@ -130,10 +131,15 @@ async fn an_undecodable_check_list_does_not_open_the_gate() {
     // migration or a hand-edited row leaves behind.
     set_checks(&db, repo_id, "'{\"build\": true}'").await;
 
-    let error =
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id)
-            .await
-            .expect_err("a rule the server cannot read must not be treated as no rule");
+    let error = rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect_err("a rule the server cannot read must not be treated as no rule");
 
     // Not a `Forbidden`: a broken row of ours is not the caller being refused.
     // That distinction is what makes it a 5xx at the HTTP layer instead of a
@@ -157,10 +163,15 @@ async fn a_readable_check_list_reaches_the_pipeline_check_and_refuses() {
     let directory = tempfile::tempdir().expect("temp dir");
     let (db, repo_id, pr_id, _) = setup(directory.path()).await;
 
-    let error =
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id)
-            .await
-            .expect_err("no pipeline has run for the head commit, so the gate holds");
+    let error = rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect_err("no pipeline has run for the head commit, so the gate holds");
 
     assert!(
         error.downcast_ref::<rg_core::error::Forbidden>().is_some(),
@@ -190,10 +201,15 @@ async fn a_null_check_list_still_requires_a_pipeline() {
 
     set_checks(&db, repo_id, "NULL").await;
 
-    let error =
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id)
-            .await
-            .expect_err("no pipeline has run for the head commit, so the gate holds");
+    let error = rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect_err("no pipeline has run for the head commit, so the gate holds");
 
     assert!(
         error.downcast_ref::<rg_core::error::Forbidden>().is_some(),
@@ -218,10 +234,15 @@ async fn an_empty_check_list_answers_the_same_as_an_absent_one() {
 
     set_checks(&db, repo_id, "'[]'").await;
 
-    let error =
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id)
-            .await
-            .expect_err("an empty list is still a required status check");
+    let error = rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect_err("an empty list is still a required status check");
 
     assert!(
         error.downcast_ref::<rg_core::error::Forbidden>().is_some(),
@@ -240,9 +261,15 @@ async fn an_unprotected_branch_is_still_allowed() {
     let directory = tempfile::tempdir().expect("temp dir");
     let (db, repo_id, pr_id, _) = setup(directory.path()).await;
 
-    rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "develop", pr_id)
-        .await
-        .expect("a branch with no protection row has nothing to check");
+    rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "develop",
+        pr_id,
+    )
+    .await
+    .expect("a branch with no protection row has nothing to check");
 }
 
 /// card_af64c0807560: the public core merge service is the security boundary,
@@ -451,9 +478,15 @@ async fn a_later_red_branch_run_does_not_overrule_the_pull_requests_green_run() 
     )
     .await;
 
-    rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id)
-        .await
-        .expect("the pull request's own green run is the verdict");
+    rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect("the pull request's own green run is the verdict");
 }
 
 /// The other side: the pull request's run is the verdict, so a red one is not
@@ -474,10 +507,15 @@ async fn a_later_green_branch_run_does_not_rescue_the_pull_requests_red_run() {
     .await;
     finished_pipeline(&db, repo_id, BRANCH_REF, "push", "success", GREEN).await;
 
-    let error =
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id)
-            .await
-            .expect_err("the pull request's red run holds the gate");
+    let error = rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect_err("the pull request's red run holds the gate");
     assert!(
         format!("{error}").contains(&format!("pipeline #{red} is failed")),
         "the refusal must name the pull request's run: {error:#}"
@@ -500,19 +538,30 @@ async fn without_a_pull_request_run_the_branch_run_is_the_verdict() {
         &[("build", "failed")],
     )
     .await;
-    let error =
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id)
-            .await
-            .expect_err("a red branch run holds the gate when it is the only run");
+    let error = rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect_err("a red branch run holds the gate when it is the only run");
     assert!(
         format!("{error}").contains(&format!("pipeline #{red} is failed")),
         "{error:#}"
     );
 
     finished_pipeline(&db, repo_id, BRANCH_REF, "push", "success", GREEN).await;
-    rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id)
-        .await
-        .expect("the newest branch run is green");
+    rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect("the newest branch run is green");
 }
 
 /// Another pull request on the same head commit — the same branch proposed
@@ -532,10 +581,15 @@ async fn another_pull_requests_run_is_not_this_ones_verdict() {
     )
     .await;
 
-    let error =
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id)
-            .await
-            .expect_err("pull request #2's green run says nothing about #1");
+    let error = rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect_err("pull request #2's green run says nothing about #1");
     assert!(
         format!("{error}").contains("no CI pipeline has run"),
         "{error:#}"
@@ -569,10 +623,15 @@ async fn a_required_check_only_the_branch_run_has_is_judged_there() {
         &[("build", "failed"), ("test", "success")],
     )
     .await;
-    let error =
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id)
-            .await
-            .expect_err("`build` failed on the branch, and only the branch runs it");
+    let error = rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect_err("`build` failed on the branch, and only the branch runs it");
     assert!(format!("{error}").contains("[\"build\"]"), "{error:#}");
 
     finished_pipeline(
@@ -584,9 +643,228 @@ async fn a_required_check_only_the_branch_run_has_is_judged_there() {
         &[("build", "success"), ("test", "failed")],
     )
     .await;
-    rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id)
+    rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect("`build` passed on the branch; `test` is the pull request's own check, and it passed");
+}
+
+/// F39 (card_569b140e762a): an agent run's pipeline carries the exit status of
+/// whatever an agent did about an issue, on a commit it did not even have to
+/// touch. A green one is not a check of the commit: the red CI below it stays
+/// the verdict, with and without named checks.
+#[tokio::test]
+async fn a_green_agent_run_does_not_open_a_gate_red_ci_holds() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (db, repo_id, pr_id, _) = setup(directory.path()).await;
+
+    let red = finished_pipeline(
+        &db,
+        repo_id,
+        BRANCH_REF,
+        "push",
+        "failed",
+        &[("build", "failed"), ("test", "success")],
+    )
+    .await;
+    // Named like the required checks: a name is not what makes a check.
+    finished_pipeline(
+        &db,
+        repo_id,
+        BRANCH_REF,
+        rg_core::ci::AGENT_RUN_EVENT,
+        "success",
+        GREEN,
+    )
+    .await;
+
+    for checks in ["NULL", "'[]'", "'[\"build\",\"test\"]'"] {
+        set_checks(&db, repo_id, checks).await;
+        let error = rg_core::branch_protection::service::check_merge_allowed(
+            &db,
+            directory.path(),
+            repo_id,
+            "main",
+            pr_id,
+        )
         .await
-        .expect(
-            "`build` passed on the branch; `test` is the pull request's own check, and it passed",
+        .expect_err("an agent run opened a gate the commit's CI holds shut");
+        assert!(
+            format!("{error}").contains(&format!("pipeline #{red} is failed")),
+            "the refusal must name the commit's CI ({checks}): {error:#}"
         );
+    }
+}
+
+/// The other half: a cancelled or failed agent run says nothing against a
+/// commit whose CI is green, and one beside the pull request's own run does
+/// not hide the branch run a push-only check is looked up in.
+#[tokio::test]
+async fn a_failed_agent_run_does_not_shut_a_gate_green_ci_opens() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (db, repo_id, pr_id, _) = setup(directory.path()).await;
+
+    finished_pipeline(&db, repo_id, BRANCH_REF, "push", "success", GREEN).await;
+    finished_pipeline(
+        &db,
+        repo_id,
+        BRANCH_REF,
+        rg_core::ci::AGENT_RUN_EVENT,
+        "canceled",
+        &[("agent", "canceled")],
+    )
+    .await;
+    rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect("a cancelled agent run is no verdict on the commit");
+
+    finished_pipeline(
+        &db,
+        repo_id,
+        PULL_REQUEST_REF,
+        "pull_request",
+        "success",
+        &[("test", "success")],
+    )
+    .await;
+    rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect("`build` is still found in the branch's own run, under the agent's");
+}
+
+/// A commit only an agent ran on has no CI at all, and is refused as such.
+#[tokio::test]
+async fn a_commit_with_nothing_but_an_agent_run_has_no_ci() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (db, repo_id, pr_id, _) = setup(directory.path()).await;
+    set_checks(&db, repo_id, "NULL").await;
+    finished_pipeline(
+        &db,
+        repo_id,
+        BRANCH_REF,
+        rg_core::ci::AGENT_RUN_EVENT,
+        "success",
+        &[("agent", "success")],
+    )
+    .await;
+
+    let error = rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect_err("an agent run stood in for the commit's CI");
+    assert!(
+        format!("{error}").contains("no CI pipeline has run"),
+        "{error:#}"
+    );
+}
+
+/// Two rules match the branch, and the head of the pull request moves while they
+/// are checked. The commit the verdict names is the one the approvals were
+/// counted for, never the one the row says by the time of the second rule.
+#[tokio::test]
+async fn the_verdict_names_the_head_its_approvals_were_counted_for() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (db, repo_id, pr_id, owner_id) = setup(directory.path()).await;
+    let bare = directory.path().join("gatekeeper/gated.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .unwrap()
+        .run_or_bail(&["init", "--quiet", "--bare", bare.to_str().unwrap()], None)
+        .unwrap();
+    let opener = rg_db::ops::user_ops::create_user(&db, "opener", "o@example.invalid", "", "O")
+        .await
+        .expect("create who opened the pull request");
+    let (approved, moved) = ("a".repeat(40), "b".repeat(40));
+    for statement in [
+        format!("UPDATE pull_requests SET author_id = {}", opener.id),
+        "UPDATE protected_branches SET require_status_check = 0, require_approval = 1, \
+         required_approvals = 1"
+            .to_string(),
+        format!(
+            "INSERT INTO pr_reviews (pr_id, repo_id, reviewer_id, action, commit_id, created_at) \
+             VALUES ({pr_id}, {repo_id}, {owner_id}, 'approve', '{approved}', \
+                     '2026-12-01 00:00:00+00:00')"
+        ),
+    ] {
+        db.execute_unprepared(&statement).await.unwrap();
+    }
+    rg_core::branch_protection::service::create_protection(
+        &db,
+        "gatekeeper",
+        "gated",
+        "m*".to_string(),
+        true,
+        false,
+        None,
+        true,
+        Some(1),
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect("a second rule for the branch");
+
+    let mover = tokio::spawn({
+        let (db, approved, moved) = (db.clone(), approved.clone(), moved);
+        async move {
+            loop {
+                for head in [&moved, &approved] {
+                    db.execute_unprepared(&format!(
+                        "UPDATE pull_requests SET head_sha = '{head}' WHERE id = {pr_id}"
+                    ))
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                }
+            }
+        }
+    });
+    let mut allowed = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while allowed < 30 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the approved head was let through {allowed} times"
+        );
+        let verdict = rg_core::branch_protection::service::check_merge_allowed(
+            &db,
+            directory.path(),
+            repo_id,
+            "main",
+            pr_id,
+        )
+        .await;
+        match verdict {
+            Ok(verdict) => {
+                assert_eq!(verdict.judged_head_sha.as_ref(), Some(&approved));
+                allowed += 1;
+            }
+            Err(error) => assert!(format!("{error}").contains("got 0"), "{error:#}"),
+        }
+    }
+    mover.abort();
 }

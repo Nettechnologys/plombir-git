@@ -126,7 +126,6 @@ pub async fn rubygems_gem_info(
             let filename = file
                 .map(|f| f.filename.clone())
                 .unwrap_or_else(|| format!("{}-{}.gem", gem_name, v.version));
-            let download_url = format!("{root}/{gem_name}/{}/{filename}", v.version);
             // `gems/{file}` under the registry root, because that is the only
             // path a client will ever ask for: `Gem::RemoteFetcher#download`
             // glues it onto the source URL itself. Advertising anything else
@@ -134,6 +133,9 @@ pub async fn rubygems_gem_info(
             let gem_uri = format!("{root}/gems/{filename}");
 
             rg_core::package_registry::RubyGemsVersionEntry {
+                id: v.id,
+                version_ref: v.version_ref.clone(),
+                version_id: v.version_id,
                 number: v.version.clone(),
                 platform: gem_declared_platform(v, &gem_name),
                 summary: info.summary,
@@ -144,7 +146,6 @@ pub async fn rubygems_gem_info(
                 // the version's, which is a different file as soon as the
                 // version carries more than one.
                 sha256: file.and_then(|f| v.sha256_of(f)),
-                download_url,
                 gem_uri,
                 created_at: v.created_at.clone(),
             }
@@ -422,7 +423,7 @@ pub async fn rubygems_gem_download(
                 &name,
                 "rubygems",
                 &pkg.name,
-                &version.version,
+                version.address(),
                 &filename,
             )
             .await;

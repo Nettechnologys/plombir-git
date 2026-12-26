@@ -1,7 +1,7 @@
 //! Database operations for users.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Func};
 use sea_orm::*;
 
 use crate::entities::user::{self, ActiveModel, Entity as UserEntity, Model as User};
@@ -19,6 +19,64 @@ impl std::fmt::Display for LastAdministrator {
 }
 
 impl std::error::Error for LastAdministrator {}
+
+/// The account still has organizations or repositories to its name, by name,
+/// and [`delete_by_id`] changed nothing (card_67f40facacf8). Typed for the same
+/// reason as [`LastAdministrator`].
+#[derive(Debug)]
+pub struct StillOwns {
+    pub organizations: Vec<String>,
+    pub repositories: Vec<String>,
+}
+
+impl std::fmt::Display for StillOwns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the account still owns organizations [{}] and repositories [{}]",
+            self.organizations.join(", "),
+            self.repositories.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for StillOwns {}
+
+impl StillOwns {
+    /// `None` when the account can go.
+    ///
+    /// A repository deleted earlier keeps a row marked `deleted_at` and nothing
+    /// in storage; those go with the account.
+    async fn read(transaction: &DatabaseTransaction, user_id: i64) -> Result<Option<Self>> {
+        use crate::entities::repository;
+        use crate::ops::org_ops;
+
+        let mut organizations: Vec<String> = org_ops::list_orgs_owned_by(transaction, user_id)
+            .await?
+            .into_iter()
+            .chain(org_ops::list_orgs_solely_owned_by(transaction, user_id).await?)
+            .map(|org| org.name)
+            .collect();
+        organizations.sort();
+        organizations.dedup();
+        let repositories: Vec<String> = repository::Entity::find()
+            .select_only()
+            .column(repository::Column::Name)
+            .filter(repository::Column::OwnerId.eq(user_id))
+            .filter(repository::Column::DeletedAt.is_null())
+            .order_by_asc(repository::Column::Id)
+            .into_tuple()
+            .all(transaction)
+            .await
+            .context("db: list what the account still owns")?;
+        Ok(
+            (!organizations.is_empty() || !repositories.is_empty()).then_some(Self {
+                organizations,
+                repositories,
+            }),
+        )
+    }
+}
 
 /// Lock the open administrator accounts and touch `target`, and return the
 /// administrators as locked.
@@ -186,6 +244,20 @@ pub async fn abort_user_retirement(db: &DatabaseConnection, id: i64) -> Result<(
     Ok(())
 }
 
+/// The accounts claimed for retirement.
+///
+/// A finished deletion takes the row along and a failed one takes the claim off,
+/// so whatever is here belongs to a deletion that is under way or to one that
+/// died. The claim does not say which.
+pub async fn list_user_retirements(db: &DatabaseConnection) -> Result<Vec<User>> {
+    UserEntity::find()
+        .filter(user::Column::DeletedAt.is_not_null())
+        .order_by_asc(user::Column::Id)
+        .all(db)
+        .await
+        .context("db: list user retirements")
+}
+
 /// Whether an account is still open for new members of its namespace.
 ///
 /// `false` covers both "claimed for retirement" and "already gone": to anything
@@ -201,13 +273,51 @@ pub async fn user_namespace_is_open(db: &DatabaseConnection, id: i64) -> Result<
     Ok(count > 0)
 }
 
-/// Find a user by email.
+/// Find the account whose address `email` is, however it was typed: with other
+/// capitals, spaces around it, or as `Name <address>`.
+///
+/// Every account is stored under [`crate::email_address::email_lookup_key`] of
+/// its address, except those that shared a mailbox before there was one
+/// spelling: they keep the address as they registered it, and an exact match is
+/// preferred so that typing it still finds them.
 pub async fn find_by_email(db: &DatabaseConnection, email: &str) -> Result<Option<User>> {
-    UserEntity::find()
-        .filter(user::Column::Email.eq(email))
-        .one(db)
+    let typed = email.trim();
+    let key = crate::email_address::email_lookup_key(email);
+    let mut found = UserEntity::find()
+        .filter(user::Column::Email.is_in([typed, key.as_str()]))
+        .order_by_asc(user::Column::Id)
+        .all(db)
         .await
-        .context("db: find user by email")
+        .context("db: find user by email")?;
+    let best = found
+        .iter()
+        .position(|user| user.email == typed)
+        .or_else(|| found.iter().position(|user| user.email == key))
+        // The column's own collation found it: MySQL's may ignore accents.
+        .unwrap_or(0);
+    Ok((!found.is_empty()).then(|| found.swap_remove(best)))
+}
+
+/// `email` as an account is stored with it. The doors refuse what is not a bare
+/// address, with a message for the person; whatever passes them is written in
+/// the one spelling [`find_by_email`] looks for.
+fn stored_email(email: &str) -> String {
+    crate::email_address::canonical_email(email).unwrap_or_else(|| email.to_string())
+}
+
+/// The one account whose e-mail is `email` in any case of letters; `None` also
+/// when several are. `email` is in lower case.
+pub async fn find_only_by_email_in_any_case(
+    db: &DatabaseConnection,
+    email: &str,
+) -> Result<Option<User>> {
+    let mut found = UserEntity::find()
+        .filter(Expr::expr(Func::lower(Expr::col(user::Column::Email))).eq(email))
+        .limit(2)
+        .all(db)
+        .await
+        .context("db: find user by email in any case")?;
+    Ok(if found.len() == 1 { found.pop() } else { None })
 }
 
 /// Find a directory identity by the provider and stable LDAP uid that own it.
@@ -356,7 +466,10 @@ pub async fn list_users(
 }
 
 /// Create a new user and return the persisted model.
-pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<User> {
+pub async fn create(db: &DatabaseConnection, mut model: ActiveModel) -> Result<User> {
+    if let ActiveValue::Set(email) = &model.email {
+        model.email = Set(stored_email(email));
+    }
     let txn = db.begin().await?;
     let user = model.insert(&txn).await.context("db: create user")?;
     // A new administrator is an instance trust change like a promotion: the
@@ -560,7 +673,7 @@ pub(crate) fn oauth_user_model(
     user::ActiveModel {
         id: NotSet,
         username: Set(username.to_string()),
-        email: Set(email.to_string()),
+        email: Set(stored_email(email)),
         password_hash: Set(if password_hash.is_empty() {
             "".into()
         } else {
@@ -1708,7 +1821,16 @@ pub async fn record_failed_login(
         .is_some_and(|locked_until| locked_until > now))
 }
 
-/// Delete a user by ID, returning whether a row existed.
+/// Delete a user by ID, returning whether a row existed. Refused with
+/// [`StillOwns`] while an organization or a repository is the account's.
+///
+/// `repositories.owner_id` is `ON DELETE CASCADE`, so this statement would
+/// destroy the rows of repositories nobody has retired, an organization's among
+/// them. The caller has looked before, but whatever arrived since — a handover
+/// of an organization, a repository being created — it has not seen. This looks
+/// again where nothing more can arrive: the organizations are locked first and
+/// the account after them ([`crate::namespace_locks`] states the order), and
+/// a row that would name the account waits for its lock.
 ///
 /// `repo_stars.user_id` is `ON DELETE CASCADE`, so this also retracts every star
 /// the account gave — and those stars sit on repositories belonging to *other*
@@ -1743,8 +1865,15 @@ where
 {
     let after_read = &after_read;
     crate::contention::retry_transaction("delete user", || async move {
+        // Read before the transaction: on MySQL its first plain read fixes what
+        // every later one sees, and that has to happen under the locks.
+        let organizations = super::org_ops::ids_naming_account(db, id).await?;
         let transaction = db.begin().await.context("db: begin user delete")?;
+        for org_id in organizations {
+            super::org_ops::lock_org(&transaction, org_id).await?;
+        }
         let Some(model) = UserEntity::find_by_id(id)
+            .lock_exclusive()
             .one(&transaction)
             .await
             .context("db: find user for delete")?
@@ -1755,6 +1884,13 @@ where
                 .context("db: commit absent user delete")?;
             return Ok(false);
         };
+        if let Some(still_owns) = StillOwns::read(&transaction, id).await? {
+            transaction
+                .rollback()
+                .await
+                .context("db: roll back a refused user delete")?;
+            return Err(still_owns.into());
+        }
 
         let starred = crate::ops::repo_star_ops::list_starred_repo_ids(&transaction, id).await?;
         after_read().await?;
@@ -2040,6 +2176,8 @@ async fn write_confirmed_email(
     before: &User,
     email: &str,
 ) -> Result<Option<User>> {
+    let email = stored_email(email);
+    let email = email.as_str();
     let now = chrono::Utc::now();
     UserEntity::update_many()
         .col_expr(user::Column::Email, Expr::value(email.to_string()))

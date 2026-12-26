@@ -6,6 +6,182 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- A `${NAME}` typed into a `workflow_dispatch` input, or held by a repository
+  variable (`vars.*`), a step or job output, a matrix value or a branch name,
+  is no longer replaced with the variable or secret of that name.
+  `PLOMBIR_GIT_DOLLAR` is now a reserved name in workflows, secrets and
+  repository variables. A cache key that such a text with a `$` or `%` goes
+  into changes, so its first run starts without a cache.
+- `if:` of a job without `needs`, and of a job that calls a reusable workflow,
+  is now always evaluated; a false one skips the job, or every job of the call.
+  Before, `if: success() && github.ref == 'refs/heads/main'` let a deployment
+  run from any branch. The `if:` of a called workflow's root job is read in its
+  own file, so `needs.*` is refused there. A key on a calling job that cannot
+  be carried over is refused by name; a matrix of calls is not supported.
+- A value with a quote, a `$` or another character that could be code is no
+  longer written into a Python, PowerShell or Node script, nor into a quoted
+  here-document: the job fails before it starts and names the expression to pass
+  through `env:`.
+- An approval counts only from somebody who did not make the change: not from
+  whoever pushed, authored or committed it, or started the agent run behind it.
+  Work brought in by a merge commit that somebody else approved or merged is
+  accepted; squashed and rebased work keeps its authors. When the server cannot
+  tell who made a release (more than 200 merged pull requests, 20,000 commits,
+  or commits that are gone) no approval counts, and the refused merge says why.
+  A push is refused when the server cannot record who made it.
+- A push between opening a pull request and pressing Approve or Merge no longer
+  gets the approval or the merge; the page says so and offers the new changes.
+- CI of a pull request imported from a fork, and of an agent's branch, waits for
+  a maintainer to approve the exact commit. A retry, a manual job, a manual run,
+  an environment approval and a schedule wait for it as the first run does.
+- A manual run and its form take a branch or a tag only; the server's own refs
+  are answered like refs that do not exist.
+- An agent run is no longer taken for a status check of a commit, and its token
+  no longer reaches the job log in base64. A credential that a Git remote
+  repeats in its error is masked.
+- An agent run ends when the person who started it, or its bot, loses write
+  access; only those who may cancel a run can unassign its bot.
+- Removing a collaborator or an organization member can also take back what they
+  leave behind: deploy keys, webhooks, mirrors and bots. The dialog lists it
+  first. Sessions that were already open lose access too.
+- An account without a password can no longer be locked by password attempts,
+  and a registry login to one is refused with `401` instead of `500`.
+- A username made of digits names its account, no longer the account with that
+  id.
+
+### Changed
+
+- Upgrade `plombir-git-runner` together with the server: a runner older than
+  protocol 8 is not handed a job that puts outputs into `env:` or
+  `working-directory`; the job's log names the runner to upgrade. A runner too
+  old for one job now takes the next job it can run instead of stopping at the
+  first.
+- Pipelines created before the upgrade keep the old reading of `if:` and
+  inputs. Finish or cancel them before upgrading, and retry them afterwards.
+- `contains`, `startsWith` and `endsWith` in a workflow ignore case, as on
+  GitHub. An older runner still compares case in the `if:` of a step.
+- `if:` of `actions/cache` and `actions/upload-artifact` may read `matrix.*`,
+  directly or through `env:`, and each variant decides for itself. A condition
+  that cannot be read is an error, no longer a missing cache.
+- Stop every server of the previous version before `migrate`. On PostgreSQL and
+  MySQL the migration of registry tags locks their tables while it runs.
+- Repositories cannot be moved or deleted while another such operation is at
+  work on them, in any process that shares the storage. On a file system
+  without file locks run a single server; see `deploy/README.md`.
+- **Breaking (API):** approving a pull request's CI (`POST …/ci-approval`)
+  requires `head_sha`, the full id of the commit that was reviewed.
+- Merging, auto-merge and the merge queue accept `head_sha`, and an approving
+  review checks `commit_id`: `409` with `error.reason` `head_moved` if the head
+  has moved. Without the field the current head is taken, as before. The MCP
+  tools `merge_pr`, `create_review` (to approve) and `create_review_comment`
+  (with a suggestion) require the commit.
+- Suggestions written before this version can be read but not applied (`409`):
+  earlier servers may have recorded the wrong commit for them. A suggestion sent
+  without `commit_id` is kept as an ordinary comment.
+- A protection rule takes 1 to 100 approvals, and approvals or status checks
+  only together with "require pull request". While approvals are required, a
+  writer's request for changes holds the merge until they approve or it is
+  dismissed.
+- In an organization its owners and admins create repositories; an owner can
+  allow members to do so in the organization's settings. Roles can be changed.
+- E-mail addresses are kept in one spelling, so one mailbox cannot hold two
+  accounts. Accounts that already share an address are left as they are and
+  recorded in the audit log as `user.email_shared`.
+- A NuGet id, a crate or a PyPI project published under another spelling of its
+  name is the same package; spellings that already exist side by side are kept.
+- A pull request into a branch that does not exist is refused with `400`.
+- An import tells what it brought before by a record of the source server. A
+  repository imported by an earlier version has no such record, so importing it
+  again reports conflicts instead of updating it.
+
+### Fixed
+
+- A repository transfer, rename or deletion, and the deletion of an account or
+  organization, that is cut short by a crash, a lost client or a lost database
+  is finished or undone by the next start, and never moves files on a guess.
+- A migration that was interrupted, on any database, runs again to its end, and
+  refuses a table, column or index of the same name that is something else.
+- A NUL character, or a name longer than its column, answers `400` instead of
+  `500` on PostgreSQL and MySQL.
+- LFS pointers are read as git-lfs reads them. A fork copies only the objects
+  its history names, is held to the storage budget by them, and is refused with
+  `409` when the source has lost one.
+- Removing unused LFS objects no longer races with a commit or a fork that
+  needs them: an edit that points at an object being removed answers `409`, and
+  a fork appears only once it has all of its objects.
+- A job with `always()` or `failure()` may take its matrix from the output of a
+  job it needs.
+- `always()`, `!cancelled()`, `failure()` and `cancelled()` are accepted in the
+  `if:` of a workflow job without `needs`, and answered as on GitHub.
+- The startup recovery pass no longer deletes a live repository whose path is
+  named by an old, unfinished creation entry.
+- A fork refused because its path is occupied no longer removes the directory
+  already there; it answers `409`.
+- A merge, auto-merge, merge-queue request or HTTP push now runs to completion
+  when the client disconnects, so CI, webhooks and notifications are no longer
+  lost.
+- On SQLite, a webhook that was sent while something else wrote to the database
+  no longer goes missing from the list of deliveries.
+- `restore-db` checks the backup before it touches the database: a file that is
+  damaged, belongs to another program or was written by a newer version is
+  refused and nothing changes. The replaced database is kept beside the new one
+  as `<database>.before-restore-<time>`, and the restored file is `0600`. A
+  restore that was killed halfway is recorded in
+  `<database>.restore-in-progress`: no command opens the database until
+  `restore-db` is run again and undoes or finishes it, which needs no backup.
+  `restore-db` and every command that opens the SQLite database exclude each
+  other.
+- `backup-db --force` replaces the previous backup only once the new one is
+  complete. `backup-db` and `restore-db` exit non-zero when the result could
+  not be synced to disk.
+- A file that is not UTF-8 (CP1251, KOI8-R) can no longer be destroyed by an
+  edit in the browser, through the contents API or MCP `write_file`: the editor
+  is off for it and says why, and the server answers `400` to content with
+  U+FFFD replacement characters over such a file. The blob API marks these
+  files with `lossy: true`.
+- On PostgreSQL a CI job's log opens again; every request for it answered 500,
+  and an agent run whose job had failed could not finish. An offset past 2^31
+  no longer returns the start of the log on SQLite.
+- On MySQL mentions, assignments and comments on issues and pull requests
+  notify people again, and taking part in a thread subscribes to it.
+- A pull request keeps its commits when its branch or fork is deleted,
+  force-pushed or merged.
+- An interrupted merge is finished or left alone, never made a second time, even
+  if the base branch was rewritten meanwhile. If the server cannot learn how it
+  ended, the pull request stays `merging` until a person decides.
+- A suggestion written on an older diff is refused instead of replacing whatever
+  line has that number now.
+- A merge-queue pass no longer runs forever when a finished merge cannot be
+  recorded in the database.
+- Every build of a gem has an address of its own, so deleting or downloading one
+  platform's build no longer touches the others.
+- A crate with dependencies from crates.io or another registry can be used from
+  this registry.
+- An import from GitHub brings milestones and keeps merged pull requests merged;
+  one from Gitea and Forgejo brings issues, pull requests and labels. An issue or
+  pull request is written with everything on it or not at all, an interrupted
+  import goes on where it stopped, and imports into one repository take turns.
+- A run whose concurrency group is busy waits for its turn instead of being
+  dropped; a newer run replaces the one waiting. Groups that differ only in case
+  are one group.
+- Approving an agent's head also runs the branch's `on: push` workflows, once.
+  An agent works from the issue text as saved, and a run cancelled before it was
+  queued starts nothing.
+- On MySQL branch and package names that differ only in case are different names:
+  a push to `Feature` no longer changes the pull request of `feature`.
+- A lost answer to a database commit no longer deletes published bytes or puts
+  deleted ones back; recovery asks the database first.
+- Deleting an attachment can no longer lose its file when the database refuses
+  the deletion. Copies left by an interrupted deletion in v0.4.6 are put back or
+  removed at start.
+- Deleting an account no longer takes repositories of an organization with it.
+- An owner leaving an organization, a repository transfer and a change of
+  settings no longer deadlock on PostgreSQL and MySQL.
+- `list-tombstones` no longer reports empty directories of finished repository
+  deletions.
+
 ## [0.4.6] - 2026-12-25
 
 Security updates of dependencies, imports that are private by default, and

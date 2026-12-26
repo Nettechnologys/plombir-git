@@ -16,8 +16,30 @@ pub enum RefNameError {
     QualifiedBranch,
     #[error("branch name must not start with '-'")]
     DashLeadingBranch,
+    #[error(
+        "a ref name must be at most {} bytes, `refs/heads/` included",
+        MAX_REFNAME_BYTES
+    )]
+    TooLong,
     #[error("invalid refname: {0}")]
     Invalid(String),
+}
+
+/// The longest full name a new ref may have.
+///
+/// A pipeline, a pull request and a release each record a ref in a
+/// `VARCHAR(255)` on MySQL. A longer one could be pushed there and was never
+/// built, and a pull request from it answered `500`.
+pub const MAX_REFNAME_BYTES: usize = 255;
+
+/// Refuse a name too long for a ref that is about to be created. One that
+/// already exists can still be read, pushed to and deleted, so this is not part
+/// of [`validate_refname`].
+pub fn check_new_refname_length(refname: &str) -> Result<(), RefNameError> {
+    if refname.len() > MAX_REFNAME_BYTES {
+        return Err(RefNameError::TooLong);
+    }
+    Ok(())
 }
 
 /// Validate one complete Git refname received from a protocol client.
@@ -45,6 +67,14 @@ pub fn validate_refname(refname: &str) -> Result<(), RefNameError> {
     }
 
     Ok(())
+}
+
+/// Whether `refname`, in full, is a branch or a tag: the only refs somebody may
+/// name to have built. The others are the server's own
+/// ([`crate::ref_advertisement::is_server_owned`]), or nothing a workflow is
+/// written for.
+pub fn is_branch_or_tag(refname: &str) -> bool {
+    refname.starts_with("refs/heads/") || refname.starts_with("refs/tags/")
 }
 
 /// Validate the short branch spelling accepted by Plombir Git's REST APIs.

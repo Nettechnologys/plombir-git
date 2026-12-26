@@ -44,6 +44,7 @@ async fn seed_pr(
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -160,6 +161,7 @@ async fn a_suggestion_without_a_right_side_line_is_a_typed_refusal() {
             "line": 4,
             "side": "RIGHT",
             "suggestion": "let x = 1;\n",
+            "commit_id": HEAD_SHA,
         }))
         .send()
         .await

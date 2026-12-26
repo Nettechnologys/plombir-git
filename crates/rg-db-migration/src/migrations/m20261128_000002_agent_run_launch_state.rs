@@ -28,6 +28,8 @@
 use sea_orm::DatabaseBackend;
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -98,18 +100,17 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_agent_run_quotas_bot_day")
-                    .table(AgentRunQuotas::Table)
-                    .col(AgentRunQuotas::BotId)
-                    .col(AgentRunQuotas::Day)
-                    .unique()
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            AgentRunQuotas::Table,
+            "idx_agent_run_quotas_bot_day",
+            Index::create()
+                .col(AgentRunQuotas::BotId)
+                .col(AgentRunQuotas::Day)
+                .unique()
+                .to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

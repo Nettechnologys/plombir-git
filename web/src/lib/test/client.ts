@@ -14,6 +14,8 @@ export {
 export {
 	buildBranchProtectionPayload,
 	parseStoredStringList,
+	requirementsAreBypassed,
+	storedRequiredApprovals,
 	parseStringList,
 } from '../api/branchProtectionForm';
 export { agentReadsUntrustedAuthor, buildIssueLinksPayload } from '../api/issueForm';

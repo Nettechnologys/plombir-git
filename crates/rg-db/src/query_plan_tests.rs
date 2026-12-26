@@ -147,17 +147,22 @@ async fn paginated_listings_read_their_page_off_an_index() {
 #[tokio::test]
 async fn runner_poll_starts_from_the_pending_jobs() {
     let db = migrated().await;
-    let plan = plan(&db, pipeline_ops::pending_jobs_query(1)).await;
+    for query in [
+        pipeline_ops::pending_jobs_query(1),
+        pipeline_ops::pending_jobs_after_query(1, 1),
+    ] {
+        let plan = plan(&db, query).await;
 
-    let first = plan.first().expect("a plan has at least one step");
-    assert!(
-        first.contains("pipeline_jobs") && first.contains("idx_pipeline_jobs_status_runner"),
-        "the poll does not start from the pending jobs — {plan:#?}"
-    );
-    assert!(
-        !plan.iter().any(|step| step.starts_with("SCAN ")),
-        "the poll scans a table — {plan:#?}"
-    );
+        let first = plan.first().expect("a plan has at least one step");
+        assert!(
+            first.contains("pipeline_jobs") && first.contains("idx_pipeline_jobs_status_runner"),
+            "the poll does not start from the pending jobs — {plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN ")),
+            "the poll scans a table — {plan:#?}"
+        );
+    }
 }
 
 /// Every foreign-key column is the leading column of some index, so deleting
@@ -308,6 +313,7 @@ async fn repository_inventory_walks_bind_one_value_however_long_the_history() {
         package_registry_id: Set(registry.id),
         owner_id: Set(owner.id),
         name: Set("walked".to_string()),
+        protocol_name_key: Set(Some("walked".to_string())),
         is_public: Set(true),
         download_count: Set(0),
         created_at: Set(now),

@@ -10,6 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use sea_orm::DatabaseConnection;
 
+use super::push_record::PushRecord;
 use super::push_rules::{branch_protection_rejected_refs, signed_commit_required_refs};
 
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
@@ -19,7 +20,9 @@ const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 /// Fields stay private so production callers cannot manufacture an unchecked
 /// permit.  Loading the value proves the actor/ref branch gate; presenting the
 /// created commit to [`verify_created_commit`](Self::verify_created_commit)
-/// proves the signature half immediately before the push.
+/// proves the signature half, and
+/// [`record_publication`](Self::record_publication) writes down whose it is
+/// immediately before the push.
 #[derive(Debug)]
 pub struct ServerSideCommitPolicy {
     target_ref: String,
@@ -29,6 +32,7 @@ pub struct ServerSideCommitPolicy {
     /// push that changes one of these paths, and a commit the server makes on
     /// the actor's behalf is held to the same lock (card_e486e8e09406).
     foreign_locks: Vec<rg_git::protocol::receive_pack::ForeignLock>,
+    record: PushRecord,
 }
 
 impl ServerSideCommitPolicy {
@@ -73,13 +77,34 @@ impl ServerSideCommitPolicy {
         let foreign_locks = crate::lfs::locks::held_by_others(db, repo_id, Some(actor_id))
             .await
             .context("load the LFS locks other people hold")?;
+        let record = PushRecord::load(
+            db,
+            repo_id,
+            Some(actor_id),
+            crate::auth::credential_context::current()
+                .and_then(|context| context.agent_run_attempt_id),
+        )
+        .await?;
 
         Ok(Self {
             target_ref,
             signed_commit_required_refs,
             signing_keys,
             foreign_locks,
+            record,
         })
+    }
+
+    /// Write down that the actor is about to leave the branch at `new_sha`, as
+    /// receive-pack does for a push. An error means the branch must not move.
+    ///
+    /// For the blocking thread the commit is made on: it waits for the
+    /// database, which an async worker may not.
+    pub fn record_publication(&self, new_sha: &str) -> Result<()> {
+        tokio::runtime::Handle::try_current()
+            .context("a server-side commit is published outside the server's runtime")?
+            .block_on(self.record.write(&self.target_ref, new_sha))
+            .context("the commit was not recorded, so the branch was not moved")
     }
 
     /// Verify every commit introduced by the prepared ref move.
@@ -143,6 +168,7 @@ mod tests {
             signed_commit_required_refs: vec!["refs/heads/main".to_string()],
             signing_keys: Vec::new(),
             foreign_locks: Vec::new(),
+            record: PushRecord::disconnected(),
         }
     }
 
@@ -212,6 +238,7 @@ mod tests {
                 path: path.to_string(),
                 owner: "alice".to_string(),
             }],
+            record: PushRecord::disconnected(),
         }
     }
 

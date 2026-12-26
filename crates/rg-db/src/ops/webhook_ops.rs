@@ -79,7 +79,20 @@ pub async fn list_by_scope(
 }
 
 /// Create a new webhook.
+///
+/// The owner is read before the row is written, a shape SQLite refuses while
+/// anyone else writes (see `crate::contention`), so the transaction is re-run.
 pub async fn create_webhook(db: &DatabaseConnection, model: WebhookActiveModel) -> Result<Webhook> {
+    crate::contention::retry_transaction("create a webhook", || {
+        create_webhook_once(db, model.clone())
+    })
+    .await
+}
+
+async fn create_webhook_once(
+    db: &DatabaseConnection,
+    model: WebhookActiveModel,
+) -> Result<Webhook> {
     let owner = match &model.scope_kind {
         ActiveValue::Set(kind) | ActiveValue::Unchanged(kind) => match kind.as_str() {
             "org" => Some("organization"),
@@ -226,6 +239,32 @@ pub async fn update_webhook(
     events: String,
     updated_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Webhook>> {
+    crate::contention::retry_transaction("update a webhook", || {
+        update_webhook_once(
+            db,
+            id,
+            url.clone(),
+            content_type.clone(),
+            secret_encrypted.clone(),
+            active,
+            events.clone(),
+            updated_at,
+        )
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_webhook_once(
+    db: &DatabaseConnection,
+    id: i64,
+    url: String,
+    content_type: String,
+    secret_encrypted: Option<String>,
+    active: bool,
+    events: String,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<Webhook>> {
     let transaction = db.begin().await?;
     WebhookEntity::update_many()
         .col_expr(
@@ -285,33 +324,18 @@ pub async fn update_webhook(
 /// no hook ([`create_delivery`]); on SQLite the first statement is a write,
 /// which takes the single writer slot outright.
 pub async fn delete_webhook_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a webhook", || delete_webhook_by_id_once(db, id))
+        .await
+}
+
+async fn delete_webhook_by_id_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
     let transaction = db.begin().await.context("db: begin webhook delete")?;
-    if db.get_database_backend() != DatabaseBackend::Sqlite {
-        WebhookEntity::find_by_id(id)
-            .lock_exclusive()
-            .one(&transaction)
-            .await
-            .context("db: lock webhook for delete")?;
-    }
-    DeliveryEntity::delete_many()
-        .filter(crate::entities::webhook_delivery::Column::WebhookId.eq(id))
-        .exec(&transaction)
-        .await
-        .context("db: delete webhook deliveries")?;
-    let previous = WebhookEntity::find_by_id(id).one(&transaction).await?;
-    let result = WebhookEntity::delete_by_id(id)
-        .exec(&transaction)
-        .await
-        .context("db: delete webhook")?;
-    if result.rows_affected == 0 {
+    if !delete_in(&transaction, id).await? {
         transaction
             .rollback()
             .await
             .context("db: roll back missing webhook delete")?;
         return Ok(false);
-    }
-    if let Some(previous) = previous {
-        notify(&transaction, &previous, "webhook_deleted").await?;
     }
     transaction
         .commit()
@@ -320,9 +344,41 @@ pub async fn delete_webhook_by_id(db: &DatabaseConnection, id: i64) -> Result<bo
     Ok(true)
 }
 
+/// [`delete_webhook_by_id`] as a step of the caller's transaction.
+pub async fn delete_in(txn: &impl ConnectionTrait, id: i64) -> Result<bool> {
+    if txn.get_database_backend() != DatabaseBackend::Sqlite {
+        WebhookEntity::find_by_id(id)
+            .lock_exclusive()
+            .one(txn)
+            .await
+            .context("db: lock webhook for delete")?;
+    }
+    DeliveryEntity::delete_many()
+        .filter(crate::entities::webhook_delivery::Column::WebhookId.eq(id))
+        .exec(txn)
+        .await
+        .context("db: delete webhook deliveries")?;
+    let previous = WebhookEntity::find_by_id(id).one(txn).await?;
+    let result = WebhookEntity::delete_by_id(id)
+        .exec(txn)
+        .await
+        .context("db: delete webhook")?;
+    if result.rows_affected == 0 {
+        return Ok(false);
+    }
+    if let Some(previous) = previous {
+        notify(txn, &previous, "webhook_deleted").await?;
+    }
+    Ok(true)
+}
+
 // ── Webhook Delivery ──────────────────────────────────────────────────────
 
 /// Create a new webhook delivery record.
+///
+/// The caller has already made the request, and nobody can make it again to
+/// learn how it went, so another writer must not cost the row: the transaction
+/// is re-run while the backend refuses it for contention.
 pub async fn create_delivery(
     db: &DatabaseConnection,
     model: DeliveryActiveModel,
@@ -331,31 +387,61 @@ pub async fn create_delivery(
         ActiveValue::Set(id) | ActiveValue::Unchanged(id) => *id,
         ActiveValue::NotSet => anyhow::bail!("webhook delivery has no webhook id"),
     };
+    crate::contention::retry_transaction("record a webhook delivery", || {
+        create_delivery_once(db, webhook_id, model.clone())
+    })
+    .await
+}
+
+async fn create_delivery_once(
+    db: &DatabaseConnection,
+    webhook_id: i64,
+    model: DeliveryActiveModel,
+) -> Result<WebhookDelivery> {
     let transaction = db.begin().await.context("db: begin webhook delivery")?;
     // A delivery may finish its network request after its hook is retired.
     // Lock the hook until the journal insert commits so deletion can neither
     // miss this row nor leave a new orphan after its cleanup statement.
-    let mut query = WebhookEntity::find_by_id(webhook_id);
-    if db.get_database_backend() != DatabaseBackend::Sqlite {
-        query = query.lock_exclusive();
-    }
-    if query
-        .one(&transaction)
-        .await
-        .context("db: check webhook delivery owner")?
-        .is_none()
-    {
-        anyhow::bail!("webhook was removed before its delivery was recorded");
-    }
-    let delivery = model
-        .insert(&transaction)
-        .await
-        .context("db: create webhook delivery")?;
+    //
+    // On SQLite the insert is what takes the one write lock there is, and it
+    // has to come first: `busy_timeout` waits for the writer ahead only while
+    // the transaction has read nothing (see `crate::contention`). A hook that
+    // turns out to be gone takes the row back with the rollback.
+    let delivery = if db.get_database_backend() == DatabaseBackend::Sqlite {
+        let delivery = insert_delivery(&transaction, model).await?;
+        require_hook(&transaction, WebhookEntity::find_by_id(webhook_id)).await?;
+        delivery
+    } else {
+        let hook = WebhookEntity::find_by_id(webhook_id).lock_exclusive();
+        require_hook(&transaction, hook).await?;
+        insert_delivery(&transaction, model).await?
+    };
     transaction
         .commit()
         .await
         .context("db: commit webhook delivery")?;
     Ok(delivery)
+}
+
+async fn insert_delivery(
+    transaction: &DatabaseTransaction,
+    model: DeliveryActiveModel,
+) -> Result<WebhookDelivery> {
+    model
+        .insert(transaction)
+        .await
+        .context("db: create webhook delivery")
+}
+
+async fn require_hook(
+    transaction: &DatabaseTransaction,
+    hook: Select<WebhookEntity>,
+) -> Result<()> {
+    hook.one(transaction)
+        .await
+        .context("db: check webhook delivery owner")?
+        .map(|_| ())
+        .context("webhook was removed before its delivery was recorded")
 }
 
 /// List deliveries for a webhook.

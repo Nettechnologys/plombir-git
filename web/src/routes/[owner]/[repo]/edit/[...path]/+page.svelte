@@ -19,6 +19,7 @@
     sha: string;
     encoding?: string;
     is_binary?: boolean;
+    lossy?: boolean;
   };
 
   let owner = $derived(page.params.owner!);
@@ -82,9 +83,11 @@
   let disabledReason = $derived(
     blobData?.is_binary
       ? t('repo.blob.binary_file')
-      : blobData && blobData.size > MAX_EDITABLE_SIZE
-        ? t('repo.blob.large_file')
-        : '',
+      : blobData?.lossy
+        ? t('repo.blob.not_utf8')
+        : blobData && blobData.size > MAX_EDITABLE_SIZE
+          ? t('repo.blob.large_file')
+          : '',
   );
 
   $effect(() => {

@@ -19,7 +19,9 @@ nothing exists the trigger is refused with a message naming every path. Workflow
 that refusal: a push to the branch of a repository whose only workflow is
 `on: pull_request` simply runs nothing — no pipeline, the way Gitea and GitHub
 treat it — while a manual run or a retry of such an event answers `400` naming
-the event and the ref. The native format is also the supported escape hatch
+the event and the ref. A manual run takes a branch or a tag; any other ref, such
+as the ones the server keeps for pull requests, is answered like one that does not
+exist. The native format is also the supported escape hatch
 for everything the Actions subset cannot express.
 
 **Unknown keys are refused, not ignored.** Every job block, the `concurrency`
@@ -231,7 +233,8 @@ nothing is left out of the pipeline.
 
 Exported into the job's environment. Names must look like `[A-Za-z_][A-Za-z0-9_]*`;
 a name that does not is refused when the pipeline is created. A name the runner
-sets itself (`CI`, `CI_*`) is ignored, and the job log says which ones.
+sets itself (`CI`, `CI_*`, `PLOMBIR_GIT`, `PLOMBIR_GIT_DOLLAR`) is ignored, and
+the job log says which ones.
 
 A job that runs in a container gets its variables through the runner's own
 `docker` client, which runs on the host. Names that would reconfigure that
@@ -360,7 +363,9 @@ the key:
 A job's log is shown while the job runs, on both the embedded runner and an
 external one, not only once it has ended. The live text is masked before it
 is stored or sent to the job page, including a secret that the border of two
-pieces of output cuts in half, and its base64 and percent-encoded forms. When
+pieces of output cuts in half, and its base64 and percent-encoded forms —
+base64 of a longer value the secret is part of, such as `user:password` in an
+`Authorization: Basic` header, included. When
 the job ends, the runner stores the whole log once more and the job page
 reads it from the start: that log is the one the job keeps.
 
@@ -573,7 +578,7 @@ deploy:
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
 | `group` | string | — | The group this pipeline joins. **Required** when the block is present. |
-| `cancel_in_progress` | bool | `false` | Cancel the running pipelines of the group instead of refusing the new one. |
+| `cancel_in_progress` | bool | `false` | Cancel the running pipeline of the group instead of waiting for it. |
 
 - `group` may use `${{ ref }}` (the full ref) and `${{ branch }}` (the short
   branch name). The Actions spellings `${{ github.ref }}`,
@@ -584,9 +589,14 @@ deploy:
   **refused**. Left alone it would be one literal group shared by every ref of
   the repository, which under `cancel_in_progress` is a standing order to cancel
   whatever else is running.
-- With `cancel_in_progress: false`, triggering while the group is busy is
-  answered with a conflict naming the group and the number of active pipelines —
-  wait for them, or set the flag.
+- A group is compared without regard to case: `Deploy` and `deploy` are one.
+- With `cancel_in_progress: false`, a pipeline triggered while the group is busy
+  is created and waits, `pending`, until the one before it has finished. Its page
+  names the pipeline it waits for. One pipeline waits at most: a newer one takes
+  the place of the one that waited, which is `canceled` with the reason in the
+  log of its jobs.
+- A pipeline that stopped at a `manual` job or an approval still holds its group.
+  Run the job, or cancel the pipeline, to let the next one start.
 
 ## When the file is wrong
 

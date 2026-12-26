@@ -197,12 +197,12 @@ async fn a_merged_pull_request_runs_the_post_push_hooks() {
     drain_delivery_tracker(&delivery_tracker).await;
     ci_engine.triggered.lock().unwrap().clear();
 
+    let pull = format!("{base}/api/v1/repos/mergehook/hook-repo/pulls/1");
+    let head = crate::common::head_of(&pull, &jwt).await;
     let merged = client
-        .post(format!(
-            "{base}/api/v1/repos/mergehook/hook-repo/pulls/1/merge"
-        ))
+        .post(format!("{pull}/merge"))
         .bearer_auth(&jwt)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&serde_json::json!({"strategy": "merge", "head_sha": head}))
         .send()
         .await
         .unwrap();
@@ -332,6 +332,7 @@ async fn a_pipeline_going_green_runs_the_hooks_for_the_merge_it_triggers() {
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -517,6 +518,7 @@ async fn a_merge_the_hooks_trigger_cascades_once_and_terminates() {
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -534,12 +536,12 @@ async fn a_merge_the_hooks_trigger_cascades_once_and_terminates() {
     .await
     .expect("seed the auto-merge PR");
 
+    let pull = format!("{base}/api/v1/repos/cascade/cascade-repo/pulls/1");
+    let head = crate::common::head_of(&pull, &jwt).await;
     let merged = client
-        .post(format!(
-            "{base}/api/v1/repos/cascade/cascade-repo/pulls/1/merge"
-        ))
+        .post(format!("{pull}/merge"))
         .bearer_auth(&jwt)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&serde_json::json!({"strategy": "merge", "head_sha": head}))
         .send()
         .await
         .unwrap();
@@ -694,6 +696,7 @@ async fn a_queue_pass_that_fails_later_still_runs_the_hooks_for_what_it_merged()
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -740,12 +743,12 @@ async fn a_queue_pass_that_fails_later_still_runs_the_hooks_for_what_it_merged()
 
     // Enqueueing an already-queued pull request adopts its entry untouched and
     // runs the pass — the production producer of this failure.
+    let pull = format!("{base}/api/v1/repos/queuepart/queue-repo/pulls/1");
+    let head = crate::common::head_of(&pull, &jwt).await;
     let response = client
-        .put(format!(
-            "{base}/api/v1/repos/queuepart/queue-repo/pulls/1/merge-queue"
-        ))
+        .put(format!("{pull}/merge-queue"))
         .bearer_auth(&jwt)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&serde_json::json!({"strategy": "merge", "head_sha": head}))
         .send()
         .await
         .unwrap();
@@ -848,6 +851,7 @@ async fn assert_broken_enqueue_event_is_best_effort(event_type: &str, auto_merge
             1,
             rg_core::pull_request::MergeStrategy::Merge,
             user_id,
+            pr.head_sha.as_deref(),
         )
         .await
         .expect("enable auto-merge before handing ownership to the queue");
@@ -868,7 +872,7 @@ async fn assert_broken_enqueue_event_is_best_effort(event_type: &str, auto_merge
             "{base}/api/v1/repos/{owner}/queue-repo/pulls/1/merge-queue"
         ))
         .bearer_auth(&jwt)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&serde_json::json!({"strategy": "merge", "head_sha": pr.head_sha}))
         .send()
         .await
         .unwrap();
@@ -982,6 +986,7 @@ async fn assert_auto_merge_toggle_survives_broken_timeline(enable: bool) {
         .bearer_auth(&jwt)
         .json(&serde_json::json!({
             "branch_name": "main",
+            "require_pr": true,
             "require_approval": true,
             "required_approvals": 1,
         }))
@@ -996,6 +1001,8 @@ async fn assert_auto_merge_toggle_survives_broken_timeline(enable: bool) {
     );
 
     if !enable {
+        let pull = format!("{base}/api/v1/repos/{owner}/auto-repo/pulls/1");
+        let head = crate::common::head_of(&pull, &jwt).await;
         rg_core::pull_request::enable_auto_merge(
             &db,
             owner,
@@ -1003,6 +1010,7 @@ async fn assert_auto_merge_toggle_survives_broken_timeline(enable: bool) {
             1,
             rg_core::pull_request::MergeStrategy::Merge,
             user_id,
+            Some(&head),
         )
         .await
         .expect("enable auto-merge before exercising the disable endpoint");
@@ -1021,12 +1029,14 @@ async fn assert_auto_merge_toggle_survives_broken_timeline(enable: bool) {
     .await
     .expect("install the auto-merge timeline write fault");
 
-    let url = format!("{base}/api/v1/repos/{owner}/auto-repo/pulls/1/auto-merge");
+    let pull = format!("{base}/api/v1/repos/{owner}/auto-repo/pulls/1");
+    let head = crate::common::head_of(&pull, &jwt).await;
+    let url = format!("{pull}/auto-merge");
     let response = if enable {
         client
             .put(url)
             .bearer_auth(&jwt)
-            .json(&serde_json::json!({"strategy": "merge"}))
+            .json(&serde_json::json!({"strategy": "merge", "head_sha": head}))
             .send()
             .await
             .unwrap()

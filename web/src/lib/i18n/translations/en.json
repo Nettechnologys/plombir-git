@@ -329,7 +329,7 @@
     "create_form": {
       "title": "Create a new repository",
       "owner": "Owner",
-      "owner_hint": "Your account, or an organization you belong to.",
+      "owner_hint": "Your account, or an organization you own or administer.",
       "owner_loading": "Loading repository owner options...",
       "owner_unavailable": "Repository owner options could not be loaded.",
       "owner_unavailable_hint": "The shown target is {owner}. Retry before creating the repository.",
@@ -404,6 +404,8 @@
     "visibility": "Visibility",
     "visibility_public": "Public",
     "visibility_private": "Private",
+    "members_can_create_repos": "Members can create repositories",
+    "members_can_create_repos_hint": "This covers creating, forking, transferring in and importing. When it is off, only owners and admins can. A name that still redirects to a renamed repository stays with owners and admins either way.",
     "submit": "Create Organization",
     "submitting": "Creating...",
     "no_orgs": "No organizations yet",
@@ -449,11 +451,28 @@
     "load_team_members_failed": "Failed to load team members",
     "add_team_member_failed": "Failed to add the team member",
     "remove_team_member_failed": "Failed to remove the team member",
+    "role_of": "Role of {user}",
+    "change_role_failed": "Failed to change the role",
+    "leave": "Leave organization",
+    "leave_confirm": "Leave the organization {name}? You lose its private repositories and your teams; only an administrator of the organization can bring you back.",
+    "leave_failed": "Failed to leave the organization",
     "permission": {
       "read": "Read",
       "write": "Write",
       "admin": "Admin"
     }
+  },
+  "left_access": {
+    "title": "These were set up by this person and will keep working:",
+    "revoke": "Also take these away",
+    "unknown": "What this person set up could not be checked. If the box below is ticked, whatever is found is taken away.",
+    "unattributed": "There are also keys, webhooks or mirrors without a recorded author. They will stay; review them in the settings.",
+    "deploy_key": "Deploy key {name}",
+    "webhook": "Webhook to {name}",
+    "push_mirror": "Push mirror to {name}",
+    "pull_mirror": "Mirror of {name}",
+    "bot": "Bot {name}",
+    "collaborator": "Direct access of {name}"
   },
   "repo": {
     "branches": {
@@ -593,6 +612,7 @@
       "delete_conflict": "This file changed since this page loaded. Reload before deleting.",
       "binary_file": "Binary file preview is not available in the browser.",
       "large_file": "Large files can be viewed but not edited in the browser.",
+      "not_utf8": "This file is not UTF-8 text. Characters that could not be decoded are shown as �, and editing in the browser is off because saving would destroy them. Download the file or edit it with git.",
       "edit_unavailable": "Browser editing is unavailable for this file.",
       "empty": "This file is empty.",
       "download": "Download",
@@ -884,6 +904,10 @@
     "delete_confirm_title": "Delete milestone"
   },
   "pulls": {
+    "head_moved": "This pull request has new commits since you opened the page, so nothing was approved or merged. Load the new changes, look at them and try again.",
+    "head_moved_reload": "Load the new changes",
+    "changes_not_loaded": "The changes of this pull request could not be loaded. Load them and look at them before you approve or merge.",
+    "changes_load": "Load the changes",
     "head_source_unavailable": "The source no longer permits updates to this pull request. Showing a previously fetched snapshot.",
     "delete": {
       "title": "Delete this pull request",
@@ -959,6 +983,8 @@
       "reapprove": "Reapprove CI for this commit",
       "reapprove_explanation": "If the previous approver is inactive or no longer has write access, approve this commit again. CI can use this repository's secrets.",
       "held": "CI is held for this fork's head",
+      "imported_held": "CI is held for the imported head",
+      "imported_explanation": "This commit was imported from a fork, so nobody with write access here wrote it, and a pipeline is handed this repository's CI secrets. Look at the change — workflow files included — before approving. Approving covers this commit only — a new push to the branch holds CI again.",
       "agent_held": "CI is held for the agent's head",
       "agent_explanation": "An agent run wrote this commit, working from text other people wrote, and a pipeline is handed this repository's CI secrets. Look at the change — workflow files included — before approving. Approving covers this commit only — the agent's next push holds CI again.",
       "explanation": "A pipeline runs under this repository and is handed its CI secrets, so a fork's commits do not build until someone with write access has looked at them. Approving covers this commit only — a new push to the fork holds CI again.",
@@ -1072,7 +1098,8 @@
       "apply_selected": "Apply selected in one commit",
       "applying_selected": "Applying suggestions...",
       "apply": "Apply suggestion",
-      "applied": "Suggestion applied"
+      "applied": "Suggestion applied",
+      "make_again": "The server does not know which commit the lines of this suggestion are of, so it cannot be applied. Make the suggestion again on the current changes."
     },
     "page_title": "PR #{number}",
     "opened_by_author": "opened {date} by {author}",
@@ -1139,6 +1166,7 @@
     "approval_recorded": "Approval recorded",
     "condition": "Condition",
     "condition_skipped": "Skipped by condition",
+    "waits_for": "Waits for pipeline #{id}, which holds the same concurrency group",
     "no_pipelines": "No pipelines yet.",
     "hint": "Push a commit with {file} to trigger a pipeline.",
     "file": ".plombir-git-ci.yml",
@@ -1520,15 +1548,17 @@
       "approvals_count": "{count} approval(s)",
       "status_checks_enabled": "Status checks",
       "force_push_allowed": "Force push allowed",
-      "signed_commits_required": "Signed commits required"
+      "signed_commits_required": "Signed commits required",
+      "bypassed_without_pr": "Direct pushes bypass this rule: turn on \"Require pull request\"",
+      "requires_pull_request": "Approvals and status checks belong to a pull request. Turn on \"Require pull request\" too, or anyone who can push goes around them."
     },
     "collaborators": {
       "title": "Collaborators",
-      "desc": "Grant repository access to existing users by username, email, or user ID.",
+      "desc": "Grant repository access to existing users by username, or by user ID written as #42.",
       "add_title": "Add collaborator",
       "user_id": "User ID",
-      "user_identifier": "Username, email, or user ID",
-      "user_placeholder": "octocat or octocat@example.com",
+      "user_identifier": "Username, or user ID as #42",
+      "user_placeholder": "octocat",
       "permission": "Permission",
       "add": "Add collaborator",
       "adding": "Adding...",
@@ -1541,9 +1571,10 @@
       "removed": "Collaborator removed.",
       "remove_confirm": "Remove {user} from this repository?",
       "remove_confirm_title": "Remove collaborator",
+      "bot_of": "bot of {user}",
       "unnamed_user": "User #{userId}",
       "user_id_required": "Enter a valid numeric user ID.",
-      "user_required": "Enter a username, email, or numeric user ID.",
+      "user_required": "Enter a username, or a user ID as #42.",
       "load_failed": "Failed to load collaborators",
       "add_failed": "Failed to add collaborator",
       "update_failed": "Failed to update permission",
@@ -2252,6 +2283,7 @@
         "milestones": "Milestones",
         "issues": "Issues",
         "pull_requests": "Pull requests",
+        "fork_heads": "Open pull requests from forks",
         "comments": "Comments",
         "reviews": "Reviews",
         "review_comments": "Review comments",

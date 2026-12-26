@@ -22,6 +22,10 @@ use rg_process::job_environment::valid_environment_name;
 /// runner heartbeat.
 const JOB_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How often a pipeline that waits for its concurrency group asks whether its
+/// turn has come.
+const CONCURRENCY_GROUP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Poll an execution future and a scoped heartbeat loop together. The loop is
 /// canceled as soon as execution completes, so no detached task can keep a
 /// settled job alive. The callback seam keeps the timing contract directly
@@ -106,8 +110,8 @@ enum StageOutcome {
     /// The stage finished; the bool is whether it failed (a non-`allow_failure`
     /// job failed or errored).
     Completed(bool),
-    /// The pipeline was paused mid-stage — a `manual` job or a job awaiting
-    /// environment approval — so no further stages should run.
+    /// Everything of the stage ran but a `manual` job or a job awaiting
+    /// environment approval, so no further stages should run.
     Paused,
     /// The pipeline settled behind this runner's back — a cancellation landed
     /// while the stage was executing. Nothing more may be written for it: the
@@ -555,7 +559,12 @@ impl PipelineRunner {
     /// Run the pipeline: iterate stages in order, run jobs in each stage.
     ///
     /// If a non-allowed job in a stage fails, subsequent stages are skipped.
+    ///
+    /// Waits first until the pipeline's `concurrency.group` is free.
     pub async fn run(&self) -> Result<()> {
+        if !self.wait_for_concurrency_group().await {
+            return Ok(());
+        }
         if let Err(error) = self.prepare_workspace().await {
             // The whole graph, not just its root. Nothing below will run — the
             // workspace this pipeline needed does not exist — so a `failed`
@@ -599,6 +608,51 @@ impl PipelineRunner {
             );
         }
         result
+    }
+
+    /// Wait until no earlier pipeline of this one's concurrency group is
+    /// active. `false` when there is nothing left to run here: the pipeline was
+    /// cancelled while it waited, or the server is stopping — then the next
+    /// start picks it up as any other unfinished pipeline.
+    async fn wait_for_concurrency_group(&self) -> bool {
+        let mut announced = false;
+        loop {
+            match self.pipeline_ahead().await {
+                Ok(None) => return true,
+                Ok(Some(ahead)) => {
+                    if !std::mem::replace(&mut announced, true) {
+                        tracing::info!(
+                            pipeline_id = self.pipeline_id,
+                            ahead,
+                            "the pipeline waits for its concurrency group"
+                        );
+                    }
+                }
+                // Not known is not free: ask again.
+                Err(error) => tracing::warn!(
+                    pipeline_id = self.pipeline_id,
+                    error = %format!("{error:#}"),
+                    "could not tell whether the pipeline's concurrency group is free"
+                ),
+            }
+            tokio::select! {
+                () = tokio::time::sleep(CONCURRENCY_GROUP_POLL) => {}
+                () = self.shutdown_requested() => return false,
+            }
+            match pipeline_ops::pipeline_is_active(&self.db, self.pipeline_id).await {
+                Ok(true) | Err(_) => {}
+                Ok(false) => return false,
+            }
+        }
+    }
+
+    /// The pipeline this one waits for.
+    async fn pipeline_ahead(&self) -> Result<Option<i64>> {
+        let Some(pipeline) = pipeline_ops::get_pipeline(&self.db, self.pipeline_id).await? else {
+            return Ok(None);
+        };
+        let ahead = rg_db::ops::pipeline_concurrency_ops::waits_for(&self.db, &[pipeline]).await?;
+        Ok(ahead.get(&self.pipeline_id).copied())
     }
 
     async fn run_pipeline(&self) -> Result<()> {
@@ -746,9 +800,9 @@ impl PipelineRunner {
 
     /// Run every runnable job in one stage in order, updating stage/job status.
     ///
-    /// Returns [`StageOutcome::Paused`] the moment a `manual` job or a job
-    /// awaiting environment approval is reached (the pipeline stops there),
-    /// [`StageOutcome::Settled`] when the pipeline was canceled mid-stage,
+    /// Returns [`StageOutcome::Paused`] when a `manual` job or a job awaiting
+    /// environment approval is all that is left of the stage (the pipeline
+    /// stops there), [`StageOutcome::Settled`] when the pipeline was canceled mid-stage,
     /// otherwise [`StageOutcome::Completed`] carrying whether the stage failed.
     ///
     /// `after_failure`: an earlier stage failed, and only a job that runs
@@ -798,6 +852,8 @@ impl PipelineRunner {
         }
 
         let mut stage_failed = false;
+        let mut gate = None;
+        let mut settled_a_job = false;
         let jobs = pipeline_ops::list_jobs_by_stage(&self.db_write, stage.id).await?;
 
         for job in &jobs {
@@ -833,41 +889,16 @@ impl PipelineRunner {
                 );
                 return Ok(StageOutcome::Settled);
             }
-            if job.status == "manual" {
-                if !pipeline_ops::pause_embedded_stage_at_gate(
-                    &self.db_write,
-                    self.pipeline_id,
-                    stage.id,
-                    "manual",
-                )
-                .await?
-                {
-                    return Ok(StageOutcome::Settled);
+            // A gate holds the stages after this one, not the jobs beside it.
+            if matches!(job.status.as_str(), "manual" | "waiting_approval") {
+                if gate != Some("waiting_approval") {
+                    gate = Some(if job.status == "manual" {
+                        "manual"
+                    } else {
+                        "waiting_approval"
+                    });
                 }
-                tracing::info!(
-                    pipeline_id = self.pipeline_id,
-                    job_id = job.id,
-                    "Pipeline paused at manual job"
-                );
-                return Ok(StageOutcome::Paused);
-            }
-            if job.status == "waiting_approval" {
-                if !pipeline_ops::pause_embedded_stage_at_gate(
-                    &self.db_write,
-                    self.pipeline_id,
-                    stage.id,
-                    "waiting_approval",
-                )
-                .await?
-                {
-                    return Ok(StageOutcome::Settled);
-                }
-                tracing::info!(
-                    pipeline_id = self.pipeline_id,
-                    job_id = job.id,
-                    "Pipeline paused for environment approval"
-                );
-                return Ok(StageOutcome::Paused);
+                continue;
             }
             if job.status != "pending" {
                 anyhow::bail!(
@@ -888,6 +919,7 @@ impl PipelineRunner {
                     Some(chrono::Utc::now().naive_utc()),
                 )
                 .await?;
+                settled_a_job = true;
                 continue;
             }
             // Two checks, not one. This is the cheap one: a stop already in
@@ -922,9 +954,34 @@ impl PipelineRunner {
                     None => return Ok(StageOutcome::Settled),
                 },
             };
+            settled_a_job = true;
             if job_failed {
                 stage_failed = true;
             }
+        }
+
+        if let Some(gate) = gate {
+            // The last job of the walk to finish has already parked the stage
+            // at its gate, in its own transaction. Parking it again could undo
+            // a gate somebody has opened since.
+            if !settled_a_job
+                && !pipeline_ops::pause_embedded_stage_at_gate(
+                    &self.db_write,
+                    self.pipeline_id,
+                    stage.id,
+                    gate,
+                )
+                .await?
+            {
+                return Ok(StageOutcome::Settled);
+            }
+            tracing::info!(
+                pipeline_id = self.pipeline_id,
+                stage_id = stage.id,
+                gate,
+                "Pipeline paused at a gate"
+            );
+            return Ok(StageOutcome::Paused);
         }
 
         // The confirming write. On a stage that ran at least one job the last
@@ -1066,11 +1123,15 @@ impl PipelineRunner {
 
     /// After a successful pipeline, evaluate auto-merges and the merge queue
     /// for the head commit. These are best-effort side effects: failures are
-    /// logged, never propagated back to the pipeline result.
+    /// logged, never propagated back to the pipeline result. An agent run's
+    /// success is none about its commit and evaluates nothing.
     async fn run_success_followups(&self) -> Result<()> {
         let Some(pipeline) = pipeline_ops::get_pipeline(&self.db, self.pipeline_id).await? else {
             return Ok(());
         };
+        if !rg_core::ci::checks_the_commit(&pipeline.trigger_type) {
+            return Ok(());
+        }
 
         self.post_push_context(&self.storage_root)
             .evaluate_merges_and_spawn_hooks(&self.db, pipeline.repo_id, &pipeline.commit_sha, None)
@@ -1966,6 +2027,9 @@ impl PipelineRunner {
             secret_values.extend(credentials.masked);
             egress = Some(credentials.egress);
         }
+        // After everything a repository can store, so a service and a step
+        // rebuild the same text from what was sealed.
+        env.insert(rg_core::ci::DOLLAR_PLACEHOLDER.into(), "$".into());
         if let Ok(path) = std::env::var("PATH") {
             env.insert("PATH".into(), path);
         }
@@ -1990,6 +2054,7 @@ impl PipelineRunner {
     async fn settle_agent_run(&self) {
         if let Err(error) = rg_core::agent::run::pipeline_settled(
             &rg_core::db::Db::new(self.db.clone(), self.db_write.clone()),
+            &self.storage_root,
             self.pipeline_id,
         )
         .await
@@ -3823,6 +3888,54 @@ mod tests {
             PipelineRunner::new_local_only(db, &root.join("repos"), &repo_path, pipeline.id);
         runner.set_repo_id(repo_id);
         runner
+    }
+
+    /// card_201c1acaec2e: `PLOMBIR_GIT_DOLLAR` is how a `$` of somebody's text
+    /// reaches a service and a step, so it is the runner's own whatever the
+    /// repository holds under that name. A secret and a job variable stored
+    /// before the name was reserved neither replace it nor stop the job.
+    #[tokio::test]
+    async fn nothing_a_repository_stores_replaces_the_runners_dollar() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut runner = cache_runner(temp.path()).await;
+        let encryption_key = "runner-at-rest-encryption-key";
+        runner.set_encryption_key(encryption_key.into());
+        let owner = rg_db::ops::repo_ops::find_by_id(&runner.db, runner.repo_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_id;
+        let encrypted = rg_core::auth::encryption::encrypt(
+            "stored-before",
+            &rg_core::auth::encryption::derive_key(encryption_key),
+        )
+        .unwrap();
+        rg_db::ops::ci_secret_ops::upsert(
+            &runner.db,
+            runner.repo_id,
+            None,
+            "PLOMBIR_GIT_DOLLAR",
+            &encrypted,
+            owner,
+        )
+        .await
+        .unwrap();
+        let named = std::collections::BTreeSet::from(["PLOMBIR_GIT_DOLLAR".to_string()]);
+        for (variables, scope) in [
+            (None, None),
+            (Some(r#"{"PLOMBIR_GIT_DOLLAR":"mine"}"#), Some(&named)),
+        ] {
+            let (env, _, _, _) = runner
+                .job_environment(None, variables, None, scope, DEFAULT_CI_TOKEN_SCOPES)
+                .await
+                .unwrap();
+            let dollars: Vec<&str> = env
+                .iter()
+                .filter(|(name, _)| name == "PLOMBIR_GIT_DOLLAR")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(dollars, ["$"], "{variables:?}");
+        }
     }
 
     /// card_b7a25458b98b: a branch cannot poison the cache the default
@@ -6175,6 +6288,170 @@ esac
                 .count(),
             1
         );
+    }
+
+    /// card_9430b5af79cd (F54): a gate holds the stages after it and nothing
+    /// beside it. The in-process runner stopped at the first gate it met, and
+    /// the automatic jobs behind it stayed `pending` under a pipeline that says
+    /// it waits for a person — where a polling runner would have taken them.
+    #[tokio::test]
+    async fn a_gate_does_not_hold_the_automatic_jobs_of_its_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = rg_db::connect_with_pool(
+            &format!(
+                "sqlite://{}?mode=rwc",
+                temp.path().join("gates.db").display()
+            ),
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            rg_db::DEFAULT_IDLE_TIMEOUT_SECS,
+            rg_db::DEFAULT_MAX_CONNECTIONS,
+        )
+        .await
+        .unwrap();
+        rg_db::run_migrations(&db).await.unwrap();
+        let user = rg_db::ops::user_ops::create_user(
+            &db,
+            "gate-owner",
+            "gate-owner@example.com",
+            "unused",
+            "Gate Owner",
+        )
+        .await
+        .unwrap();
+        let now = chrono::Utc::now();
+        let repo = rg_db::ops::repo_ops::create(
+            &db,
+            rg_db::entities::repository::ActiveModel {
+                id: NotSet,
+                owner_id: Set(user.id),
+                name: Set("gates".into()),
+                description: Set(None),
+                is_private: Set(true),
+                default_branch: Set("main".into()),
+                fork_id: Set(None),
+                stars_count: Set(0),
+                forks_count: Set(0),
+                org_id: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+                deleted_at: Set(None),
+                origin_repo_id: Set(None),
+            },
+        )
+        .await
+        .unwrap();
+        let repo_path = temp.path().join("repos/gate-owner/gates.git");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        assert!(git.run(&["init"], Some(&repo_path)).unwrap().success());
+        assert!(git
+            .run(&["config", "user.name", "CI"], Some(&repo_path))
+            .unwrap()
+            .success());
+        assert!(git
+            .run(
+                &["config", "user.email", "ci@example.com"],
+                Some(&repo_path)
+            )
+            .unwrap()
+            .success());
+        std::fs::write(repo_path.join("README.md"), "hi").unwrap();
+        assert!(git
+            .run(&["add", "README.md"], Some(&repo_path))
+            .unwrap()
+            .success());
+        assert!(git
+            .run(&["commit", "-m", "init"], Some(&repo_path))
+            .unwrap()
+            .success());
+        let commit_sha = git
+            .run(&["rev-parse", "HEAD"], Some(&repo_path))
+            .unwrap()
+            .stdout_str()
+            .trim()
+            .to_owned();
+
+        for gate in ["manual", "waiting_approval"] {
+            let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+                &db,
+                repo.id,
+                &commit_sha,
+                "refs/heads/main",
+                "gates",
+                Some(user.id),
+            )
+            .await
+            .unwrap();
+            let mut jobs = Vec::new();
+            for (order, names) in [["gate", "beside"], ["gate2", "later"]].iter().enumerate() {
+                let stage = rg_db::ops::pipeline_ops::create_stage(
+                    &db,
+                    pipeline.id,
+                    &format!("s{order}"),
+                    order as i32,
+                )
+                .await
+                .unwrap();
+                for name in names {
+                    let job = rg_db::ops::pipeline_ops::create_job(
+                        &db,
+                        stage.id,
+                        name,
+                        "echo ran",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        name.starts_with("gate").then_some("manual"),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    jobs.push((stage.id, job.id));
+                }
+            }
+            if gate == "waiting_approval" {
+                rg_db::ops::pipeline_ops::update_job_result(
+                    &db, jobs[0].1, gate, None, None, None, None,
+                )
+                .await
+                .unwrap();
+            }
+            let mut runner = PipelineRunner::new_local_only(
+                db.clone(),
+                &temp.path().join("repos"),
+                &repo_path,
+                pipeline.id,
+            );
+            runner.set_repo_id(repo.id);
+            runner.set_allow_host_runner(true);
+            runner.run().await.unwrap();
+
+            let mut statuses = Vec::new();
+            for (_, job) in &jobs {
+                statuses.push(
+                    rg_db::ops::pipeline_ops::get_job(&db, *job)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                );
+            }
+            assert_eq!(statuses, [gate, "success", "manual", "pending"], "{gate}");
+            let stage = rg_db::ops::pipeline_ops::get_stage_by_id(&db, jobs[0].0)
+                .await
+                .unwrap()
+                .unwrap();
+            let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&db, pipeline.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((stage.status, pipeline.status), (gate.into(), gate.into()));
+        }
     }
 
     /// A job that named a machine other than this one ran on this one.

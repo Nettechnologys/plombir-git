@@ -1,4 +1,5 @@
 import { request } from './_base.svelte';
+import { NO_TIMEOUT } from './timeouts';
 import type { TokenNarrowing, TokenNarrowingFields } from './tokens';
 
 /** A bot account — an AI agent's own identity — as its owner sees it. */
@@ -77,7 +78,8 @@ export const bots = {
       method: 'POST',
       body: JSON.stringify({ username, display_name }),
     }),
-  delete: (bot: string) => request<void>(`/users/bots/${encodeURIComponent(bot)}`, { method: 'DELETE' }),
+  delete: (bot: string) =>
+    request<void>(`/users/bots/${encodeURIComponent(bot)}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
   listTokens: (bot: string) => request<BotToken[]>(`/users/bots/${encodeURIComponent(bot)}/tokens`),
   createToken: (bot: string, name: string, expires_at?: string, narrowing: TokenNarrowing = {}) =>
     request<BotToken & { token: string }>(`/users/bots/${encodeURIComponent(bot)}/tokens`, {

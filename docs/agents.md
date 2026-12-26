@@ -170,7 +170,8 @@ What you will see:
   and file path in its details. A request the token's narrowing refused is
   there too, as `agent.scope_denied`.
 - The bot's approval does not count toward a protected branch's required
-  approvals, and its token cannot merge there. You review and press *Merge*.
+  approvals, nor does that of its owner or of whoever [started the
+  run](branch-protection.md#whose-approval-counts), and its token cannot merge there. You review and press *Merge*.
   Working alone with your own bot: [one person and their
   agent](mcp.md#one-person-and-their-agent).
 
@@ -246,6 +247,9 @@ curl -X PUT http://localhost:8080/api/v1/users/bots/you-agent/agent \
 the hooks and MCP servers a repository's `.claude/` and `.mcp.json` name. The
 Codex preset leaves repository hooks untrusted. The model key is the bot
 owner's: it is stored sealed, never shown again, and masked in the run's log.
+The run's token is masked there too, also inside `<bot>:<token>` in base64.
+git in the job gets the token from a credential helper that answers for this
+server only, so the token is not sent to any other host the agent fetches from.
 
 `repositories` is your consent. A repository admin can add anybody's bot as a
 collaborator; a run starts only in a repository you listed, so nobody else
@@ -262,8 +266,9 @@ curl -X PATCH http://localhost:8080/api/v1/repos/you/app/issues/1 \
   -d '{"assignee": "you-agent"}'
 ```
 
-Only a person with write access starts a run, never a bot. On the issue you
-then see:
+Only a person with write access starts a run, never a bot. The agent works from
+the issue as that request saves it: when you rewrite the issue and assign the
+bot in one save, it gets the new text. On the issue you then see:
 
 - the bot's comment *"I'm on it"* with a link to its live log;
 - the *Agent runs* panel: queued, running, then done with *Pull request #N*,
@@ -274,14 +279,30 @@ then see:
 The pull request is the bot's, on a branch under `agent/you-agent/`. Its CI
 does not run until a person with write access approves its current head
 (*Approve and run* on the pull request), and every new push asks again. The
-page approves the head it showed you: when the bot pushed after you loaded it,
-the approval is refused and the page asks you to look again. A person merges
-it; the bot's approval never counts.
+approval starts the workflows with `on: pull_request` and those with `on: push`,
+so a required check of either kind gets its answer. The `on: push` ones start once
+for a commit, however many people approve it. If the server stops between the
+approval and the start, approve the head once more with
+`POST /api/v1/repos/{owner}/{name}/pulls/{number}/ci-approval`; the page has no
+button for a head that is approved. The page approves the head it showed you:
+when the bot pushed after you loaded it, the approval is refused and the page asks
+you to look again. A person merges it; the bot's approval never counts.
 
 A push to a branch under `agent/you-agent/` starts no `push` pipeline, also
 when a person pushes it: a one-line fix on top of the agent's commits vouches
-for that line, not for the workflow files the agent left on the branch. CI for
-the branch runs through its pull request and the approval above.
+for that line, not for the workflow files the agent left on the branch. The
+pipeline of that push starts with the approval above, on the approved head.
+
+The approval has to stand whenever that branch is built again. A retry, a run
+started by hand, a manual job and the approval of a deployment answer `409` when
+nobody approved the commit, when whoever did can no longer write to the
+repository, and when the branch has no pull request to approve it on.
+
+The run's own pipeline is not CI of the commit it started from. A protected
+branch that requires status checks does not look at it: a run that succeeded
+opens no merge the commit's CI holds, one that failed or was cancelled shuts
+none, and a commit only an agent ran on counts as having no CI. A finished run
+starts no auto-merge either.
 
 ### Review rounds
 
@@ -308,6 +329,18 @@ curl -X POST http://localhost:8080/api/v1/repos/you/app/agent-runs/7/cancel \
 The person who started the run, the bot's owner and a repository admin may
 cancel it; a writer who is none of those may not. Cancelling the run's pipeline
 on the CI page does the same.
+
+Taking the issue off the bot, or giving it to somebody else, stops the run too,
+so while the bot is at work the same people may do it and anybody else is
+refused with `403`. The rest of the issue stays open to every writer, and so is
+the assignee once the run has ended.
+
+A run also stops by itself when what let it start is gone: the bot's profile is
+switched off or no longer lists the repository, or the bot or the person who
+started the run can no longer write to it. Removing either of them, lowering
+what they may do or deactivating the account ends the run right away; whatever
+else takes the access away does within a minute. The bot says which on the
+issue. A run cancelled before it reached the queue gets no pipeline.
 
 ### Limits
 

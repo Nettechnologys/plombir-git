@@ -438,6 +438,58 @@ async fn deploy_and_runner_credential_events_target_only_the_actor_and_keep_scop
     }
 }
 
+/// A key somebody else adds to a repository is its owner's to hear about: the
+/// person who added it already knows (card_1a06eda8bb7e).
+#[tokio::test]
+async fn a_deploy_key_is_reported_to_the_owners_of_the_repository() {
+    let (db, owner) = fixture().await;
+    let admin = user_ops::create_user(&db, "key-admin", "key-admin@example.invalid", "hash", "A")
+        .await
+        .unwrap();
+    let org = org_ops::create_org(&db, "key-org", None, None, owner.id, "private")
+        .await
+        .unwrap();
+    for org_id in [None, Some(org.id)] {
+        let repo = access_repo(&db, owner.id, org_id).await;
+        let title = format!("ci-{}", repo.id);
+        rg_db::notification::scope(Some(admin.id), Metadata::default(), async {
+            let key = deploy_key_ops::create(
+                &db,
+                deploy_key::ActiveModel {
+                    repo_id: Set(repo.id),
+                    created_by_id: Set(Some(admin.id)),
+                    title: Set(title.clone()),
+                    public_key: Set("private-key-material".into()),
+                    fingerprint: Set(format!("SHA256:{title}")),
+                    read_only: Set(false),
+                    created_at: Set(chrono::Utc::now()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(deploy_key_ops::delete_by_id(&db, key.id).await.unwrap());
+        })
+        .await;
+        for event in [Event::DeployKeyAdded, Event::DeployKeyRemoved] {
+            let told: Vec<_> = access_rows(&db, event)
+                .await
+                .into_iter()
+                .filter(|row| row.repo_id == Some(repo.id) && row.user_id == owner.id)
+                .collect();
+            assert_eq!(
+                told.len(),
+                1,
+                "{} never reached the owner of the repository",
+                event.key()
+            );
+            assert!(told[0].admin_only, "the notice outlives the ownership");
+            let metadata: Metadata = serde_json::from_str(&told[0].metadata).unwrap();
+            assert_eq!(metadata.name.as_deref(), Some(title.as_str()));
+        }
+    }
+}
+
 #[tokio::test]
 async fn outbox_failure_rolls_back_credential_creation_and_aborted_retirement_keeps_warnings() {
     let (db, user) = fixture().await;
@@ -692,9 +744,11 @@ async fn outbox_failure_rolls_back_access_grants_revocations_and_visibility() {
             .unwrap()
             .is_private
     );
-    assert!(org_ops::remove_org_member(&db, org.id, member.id)
-        .await
-        .is_err());
+    assert!(
+        org_ops::remove_org_member(&db, org.id, member.id, member.id)
+            .await
+            .is_err()
+    );
     assert!(org_ops::find_org_member(&db, org.id, member.id)
         .await
         .unwrap()
@@ -771,7 +825,7 @@ async fn removing_organization_membership_erases_team_authority_and_reinvitation
             .await
             .unwrap()
     );
-    crate::org::remove_org_member(&db, org.id, member.id)
+    crate::org::remove_org_member(&db, org.id, member.id, member.id)
         .await
         .unwrap();
     assert!(
@@ -797,7 +851,7 @@ async fn removing_organization_membership_erases_team_authority_and_reinvitation
             .unwrap()
     );
     // Old installations can contain dormant rows: invitation discards those too.
-    crate::org::remove_org_member(&db, org.id, member.id)
+    crate::org::remove_org_member(&db, org.id, member.id, member.id)
         .await
         .unwrap();
     team_member::ActiveModel {
@@ -1139,6 +1193,14 @@ async fn transfer_notices_keep_the_new_private_namespace_out_of_former_principal
         &org.name,
         &repo.name,
         &repo.name,
+        repo_ops::MovedKeyPrefix {
+            source: "packages/producer/access-fixture/",
+            destination: "packages/secret-destination/access-fixture/",
+        },
+        repo_ops::MovedKeyPrefix {
+            source: "oci/producer/access-fixture/",
+            destination: "oci/secret-destination/access-fixture/",
+        },
     )
     .await
     .unwrap();

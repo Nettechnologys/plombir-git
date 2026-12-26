@@ -43,15 +43,15 @@
 //     serialized into an API response (`Json(serde_json::json!(board))`,
 //     `Json(review)`), so serde reads every field and no `.field` appears
 //     anywhere. Two.
-//   * `package_version.protocol_variant_key` — read by the database rather
-//     than by Rust: it is a member of the UNIQUE index the rubygems migration
-//     built. One.
+//   * `package_version.protocol_variant_key` — read then by the database only,
+//     as a member of the UNIQUE index the rubygems migration built. One; the
+//     version lookup reads it now, so its entry below is gone.
 //   * the remaining six are real, and are what this check was written to find.
 //
 // Three false positives out of 693 fields is what settles the scope question
 // the card left open: the straightforward check is honest enough to run on
 // every column, and does not have to be narrowed to the `encrypted_columns`
-// registry. The three carry their reason in ALLOWED_WITHOUT_CONSUMER below,
+// registry. The other two carry their reason in ALLOWED_WITHOUT_CONSUMER below,
 // which is a ratchet — an entry naming a field that no longer exists, or one
 // that has grown a reader since, fails this check.
 
@@ -177,13 +177,6 @@ const ALLOWED_WITHOUT_CONSUMER = new Map([
     'pr_review.dismissed_by',
     'serde reads it, the same way `board.created_by` is read: `pr_review::Model` goes out whole ' +
       'through `Json(review)` in `api/reviews.rs`',
-  ],
-  [
-    'package_version.protocol_variant_key',
-    'the database reads it. It is a member of the UNIQUE index ' +
-      '`m20260811_000002_rubygems_protocol_version_key` built over ' +
-      '`(package_id, version, protocol_variant_key)`, which is what keeps two rubygems platform ' +
-      'variants of one version from colliding; no Rust has to read it back for that to work',
   ],
 ]);
 

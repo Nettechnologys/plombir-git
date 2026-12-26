@@ -186,21 +186,28 @@ pub async fn prune(
             Ok(identity) => identity,
             Err(error) => return AppError::from(error).into_response(),
         };
-    match gc::prune(
-        &state.db,
-        state.blob_storage.as_ref(),
-        &state.repo_root,
-        rg_core::lfs::service::LfsRepository {
-            id: repo.id,
-            owner: &namespace,
-            name: &repo_name,
-        },
-        &path,
-        &request.oids,
-        chrono::Utc::now(),
-    )
-    .await
-    {
+    // Tracked: it leases the objects before it removes them, and a client that
+    // hangs up must not leave them leased.
+    let owned_state = state.clone();
+    let pruned = state
+        .tracked_ref_operation(async move {
+            gc::prune(
+                &owned_state.db,
+                owned_state.blob_storage.as_ref(),
+                &owned_state.repo_root,
+                rg_core::lfs::service::LfsRepository {
+                    id: repo.id,
+                    owner: &namespace,
+                    name: &repo_name,
+                },
+                &path,
+                &request.oids,
+                chrono::Utc::now(),
+            )
+            .await
+        })
+        .await;
+    match pruned {
         Ok(outcome) => (StatusCode::OK, Json::<PruneOutcome>(outcome)).into_response(),
         Err(error) => AppError::from(error).into_response(),
     }

@@ -195,6 +195,7 @@ pub async fn create_push_mirror(
             last_sync_error: Set(None),
             lease_token: Set(None),
             lease_acquired_at: Set(None),
+            created_by_id: Set(rg_db::notification::current_actor_id()),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()

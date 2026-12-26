@@ -1,6 +1,49 @@
 //! Ownership boundaries for synchronous work called from async services.
 
+use std::any::Any;
+use std::future::Future;
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
+
+tokio::task_local! {
+    /// What the running task lets go of when it has made its last change.
+    static UNTIL_DONE: Arc<dyn Any + Send + Sync>;
+}
+
+/// Run `work`, and drop `witness` when nothing it began writes to a repository
+/// any more: not when `work` ends or is dropped, but when the last
+/// [`change_repository`] it asked for has ended too.
+pub(crate) async fn witnessed<F: Future>(
+    witness: Arc<dyn Any + Send + Sync>,
+    work: F,
+) -> F::Output {
+    UNTIL_DONE.scope(witness, work).await
+}
+
+/// [`run_blocking_git`] for a phase that writes to a repository somebody may
+/// want to move or delete.
+///
+/// Dropping the task that asked does not stop the thread, so the thread takes
+/// along the lock the operation works under
+/// ([`OperationLock::scope`](crate::operation_lock::OperationLock::scope)) and
+/// whatever waits for the task to be over ([`witnessed`]).
+pub(crate) async fn change_repository<T, F>(what: &'static str, operation: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    let lock = crate::operation_lock::held();
+    let witness = UNTIL_DONE.try_with(Clone::clone).ok();
+    run_blocking_git(what, move || {
+        let changed = operation();
+        // In this order: whoever waited for the end finds the lock free.
+        drop(lock);
+        drop(witness);
+        changed
+    })
+    .await
+}
 
 /// Run one complete synchronous Git phase without occupying a Tokio worker.
 ///
@@ -224,7 +267,7 @@ mod tests {
             (
                 review,
                 "apply_suggestions",
-                1,
+                2,
                 &["blob_size", "run", "update_files_in_commit"] as &[&str],
             ),
             (

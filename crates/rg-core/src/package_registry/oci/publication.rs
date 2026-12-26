@@ -187,7 +187,19 @@ async fn publish_blob_under_lease(
     )
     .await
     {
-        discard_unrecorded_blob(db, storage, oci_repo_id, &blob, lease).await;
+        // After a COMMIT nobody confirmed the row may be there and name these
+        // bytes. If it is not, the collector of unused objects finds them.
+        if error.is::<rg_db::CommitOutcomeUnknown>() {
+            tracing::warn!(
+                digest = %blob.digest,
+                oci_repository_id = oci_repo_id,
+                storage_path = %blob.storage_path,
+                error = %format!("{error:#}"),
+                "kept an OCI blob: it is not known whether its row was saved"
+            );
+        } else {
+            discard_unrecorded_blob(db, storage, oci_repo_id, &blob, lease).await;
+        }
         return Err(error).with_context(|| format!("db: record OCI blob {}", blob.digest));
     }
 

@@ -51,6 +51,9 @@ pub struct PushMirrorResponse {
     pub last_success_at: Option<DateTime<Utc>>,
     /// Why the last pass failed; `null` after a success.
     pub last_sync_error: Option<String>,
+    /// The account that configured it; `null` where that was not recorded or
+    /// the account is gone.
+    pub created_by_id: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -71,6 +74,7 @@ impl From<rg_db::entities::push_mirror::Model> for PushMirrorResponse {
             last_sync_at: m.last_sync_at,
             last_success_at: m.last_success_at,
             last_sync_error: m.last_sync_error,
+            created_by_id: m.created_by_id,
             created_at: m.created_at,
             updated_at: m.updated_at,
         }

@@ -159,7 +159,7 @@ async fn stage_directory(what: &str, live: &Path, aside: &Path) -> anyhow::Resul
             .await
             .map_err(|error| registry_path_error(what, parent, &error))?;
     }
-    tokio::fs::rename(live, aside)
+    crate::operation_lock::rename(live, aside)
         .await
         .map_err(|error| registry_path_error(what, live, &error))?;
     Ok(true)
@@ -196,7 +196,7 @@ async fn move_directory(what: &str, source: &Path, destination: &Path) -> anyhow
             .await
             .map_err(|error| registry_path_error(what, parent, &error))?;
     }
-    tokio::fs::rename(source, destination)
+    crate::operation_lock::rename(source, destination)
         .await
         .map_err(|error| registry_path_error(what, source, &error))?;
     Ok(true)
@@ -455,8 +455,8 @@ impl OciStorage {
             Ok(true) => moved.uploads = Some((source, destination)),
             Ok(false) => {}
             Err(error) => {
-                self.restore_repository_transfer(moved).await;
-                return Err(error);
+                let restored = self.restore_repository_transfer(moved).await;
+                return Err(crate::deletion_recovery::unless_restored(restored, error));
             }
         }
 
@@ -465,8 +465,8 @@ impl OciStorage {
                 Ok(true) => moved.legacy = Some((source, destination)),
                 Ok(false) => {}
                 Err(error) => {
-                    self.restore_repository_transfer(moved).await;
-                    return Err(error);
+                    let restored = self.restore_repository_transfer(moved).await;
+                    return Err(crate::deletion_recovery::unless_restored(restored, error));
                 }
             }
         }
@@ -539,10 +539,13 @@ impl OciStorage {
     }
 
     /// Put a registry moved by [`Self::transfer_repository`] back under its
-    /// source namespace after the repository transfer aborts.
-    pub async fn restore_repository_transfer(&self, moved: TransferredOciRepository) {
+    /// source namespace after the repository transfer aborts. Answers whether
+    /// all of it is back.
+    pub async fn restore_repository_transfer(&self, moved: TransferredOciRepository) -> bool {
+        let mut restored = true;
         if let Some((source, destination)) = moved.legacy {
-            if let Err(error) = tokio::fs::rename(&destination, &source).await {
+            if let Err(error) = crate::operation_lock::rename(&destination, &source).await {
+                restored = false;
                 tracing::warn!(
                     moved_to = %destination.display(),
                     belongs_at = %source.display(),
@@ -552,7 +555,8 @@ impl OciStorage {
             }
         }
         if let Some((source, destination)) = moved.uploads {
-            if let Err(error) = tokio::fs::rename(&destination, &source).await {
+            if let Err(error) = crate::operation_lock::rename(&destination, &source).await {
+                restored = false;
                 tracing::warn!(
                     moved_to = %destination.display(),
                     belongs_at = %source.display(),
@@ -564,19 +568,26 @@ impl OciStorage {
         if let Some((source, destination)) = moved.blobs {
             match self.backend.move_prefix(&destination, &source).await {
                 Ok(true) => {}
-                Ok(false) => tracing::warn!(
+                Ok(false) => {
+                    restored = false;
+                    tracing::warn!(
                     moved_to = %destination,
                     belongs_at = %source,
                     "failed to restore the OCI blob namespace after a repository transfer aborted — the active repository can no longer reach these layers until the prefix is moved back by hand"
-                ),
-                Err(error) => tracing::warn!(
+                    );
+                }
+                Err(error) => {
+                    restored = false;
+                    tracing::warn!(
                     moved_to = %destination,
                     belongs_at = %source,
                     %error,
                     "failed to restore the OCI blob namespace after a repository transfer aborted — the active repository can no longer reach these layers until the prefix is moved back by hand"
-                ),
+                    );
+                }
             }
         }
+        restored
     }
 
     /// Move everything `owner/repo` owns in the registry out of the live
@@ -630,8 +641,8 @@ impl OciStorage {
             }
             Ok(false) => {}
             Err(error) => {
-                self.restore_repository(staged).await;
-                return Err(error);
+                let restored = self.restore_repository(staged).await;
+                return Err(crate::deletion_recovery::unless_restored(restored, error));
             }
         }
 
@@ -643,8 +654,8 @@ impl OciStorage {
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    self.restore_repository(staged).await;
-                    return Err(error);
+                    let restored = self.restore_repository(staged).await;
+                    return Err(crate::deletion_recovery::unless_restored(restored, error));
                 }
             }
         }
@@ -721,10 +732,13 @@ impl OciStorage {
     /// Best-effort by construction: the caller is already returning a failure,
     /// and that failure is the one worth reading. What a botched restore must
     /// not do is stay quiet — the repository is live again with part of its
-    /// registry parked under a name nothing else records.
-    pub async fn restore_repository(&self, staged: StagedOciRepository) {
+    /// registry parked under a name nothing else records. Answers whether all
+    /// of it is back.
+    pub async fn restore_repository(&self, staged: StagedOciRepository) -> bool {
+        let mut restored = true;
         if let Some((live, aside)) = staged.legacy {
-            if let Err(error) = tokio::fs::rename(&aside, &live).await {
+            if let Err(error) = crate::operation_lock::rename(&aside, &live).await {
+                restored = false;
                 tracing::warn!(
                     staged_at = %aside.display(),
                     belongs_at = %live.display(),
@@ -734,7 +748,8 @@ impl OciStorage {
             }
         }
         if let Some((live, aside)) = staged.uploads {
-            if let Err(error) = tokio::fs::rename(&aside, &live).await {
+            if let Err(error) = crate::operation_lock::rename(&aside, &live).await {
+                restored = false;
                 tracing::warn!(
                     staged_at = %aside.display(),
                     belongs_at = %live.display(),
@@ -759,19 +774,26 @@ impl OciStorage {
         if let Some((live, aside)) = staged.blobs {
             match self.backend.move_prefix(&aside, &live).await {
                 Ok(true) => {}
-                Ok(false) => tracing::warn!(
+                Ok(false) => {
+                    restored = false;
+                    tracing::warn!(
                     staged_prefix = %aside,
                     live_prefix = %live,
                     "failed to restore the OCI blob namespace after a repository deletion aborted — the staged prefix disappeared and the active repository may now reference missing layers"
-                ),
-                Err(error) => tracing::warn!(
+                    );
+                }
+                Err(error) => {
+                    restored = false;
+                    tracing::warn!(
                     staged_prefix = %aside,
                     live_prefix = %live,
                     %error,
                     "failed to restore the OCI blob namespace after a repository deletion aborted — the active repository can no longer reach these layers until the prefix is moved back by hand"
-                ),
+                    );
+                }
             }
         }
+        restored
     }
 
     /// Remove a staged registry for good, once the metadata row is gone.
@@ -801,7 +823,7 @@ impl OciStorage {
         // siblings under a directory named by this deletion, so removing that
         // directory is what leaves nothing behind.
         if let Some(path) = staged.directories {
-            match tokio::fs::remove_dir_all(&path).await {
+            match crate::operation_lock::remove_dir_all(&path).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {

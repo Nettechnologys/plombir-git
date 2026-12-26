@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -66,26 +68,22 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Create index on status
-        manager
-            .create_index(
-                Index::create()
-                    .table(Runners::Table)
-                    .name("idx_runners_status")
-                    .col(Runners::Status)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Runners::Table,
+            "idx_runners_status",
+            Index::create().col(Runners::Status).to_owned(),
+        )
+        .await?;
 
         // Create index on last_seen_at
-        manager
-            .create_index(
-                Index::create()
-                    .table(Runners::Table)
-                    .name("idx_runners_last_seen")
-                    .col(Runners::LastSeenAt)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Runners::Table,
+            "idx_runners_last_seen",
+            Index::create().col(Runners::LastSeenAt).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

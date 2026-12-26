@@ -143,3 +143,52 @@ async fn an_organizations_variables_are_held_to_its_administrators() {
         204
     );
 }
+
+/// card_201c1acaec2e: `PLOMBIR_GIT_DOLLAR` is the runner's own, so neither
+/// store takes it for a new value. One stored before the name was reserved is
+/// still shown and can be removed.
+#[tokio::test]
+async fn the_runners_own_dollar_is_no_name_for_a_variable_or_a_secret() {
+    use reqwest::Method;
+    use sea_orm::ConnectionTrait;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let (owner, _) = register_full(&base, "vars_dollar", "vars_dollar@example.com").await;
+    create_repo(&base, &owner, "app").await;
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/api/v1/orgs"),
+        &owner,
+        Some(serde_json::json!({ "name": "vars-dollar-org" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let actions = format!("{base}/api/v1/repos/vars_dollar/app/actions");
+    let value = || Some(serde_json::json!({ "value": "mine" }));
+    for (store, table) in [("variables", "ci_variables"), ("secrets", "ci_secrets")] {
+        let url = |name: &str| format!("{actions}/{store}/{name}");
+        let (status, body) = call(Method::PUT, url("STORED_BEFORE"), &owner, value()).await;
+        assert_eq!(status, 201, "{store}: {body}");
+        db.execute_unprepared(&format!(
+            "UPDATE {table} SET name = 'PLOMBIR_GIT_DOLLAR' WHERE name = 'STORED_BEFORE'"
+        ))
+        .await
+        .unwrap();
+        // Neither a new one nor a new value for the one there is.
+        let (status, body) = call(Method::PUT, url("PLOMBIR_GIT_DOLLAR"), &owner, value()).await;
+        assert_eq!(status, 400, "{store}: {body}");
+        let (status, body) = call(Method::GET, format!("{actions}/{store}"), &owner, None).await;
+        assert_eq!(status, 200, "{store}: {body}");
+        assert_eq!(body[0]["name"], "PLOMBIR_GIT_DOLLAR", "{store}: {body}");
+        let (status, body) = call(Method::DELETE, url("PLOMBIR_GIT_DOLLAR"), &owner, None).await;
+        assert_eq!(status, 204, "{store}: {body}");
+    }
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/api/v1/orgs/vars-dollar-org/actions/variables/PLOMBIR_GIT_DOLLAR"),
+        &owner,
+        value(),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+}

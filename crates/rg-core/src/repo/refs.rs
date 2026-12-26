@@ -99,15 +99,14 @@ pub async fn change_ref(
         new_sha == NULL_SHA,
     )
     .await?;
-    let token_kept_off_protected = crate::auth::credential_context::current()
-        .is_some_and(|context| context.deny_protected_writes);
+    let credential = crate::auth::credential_context::current().unwrap_or_default();
     let policy = crate::branch_protection::push_rules::load_receive_pack_policy(
         db,
         repo_id,
         actor_id,
-        token_kept_off_protected,
+        credential.deny_protected_writes,
         None,
-        None,
+        credential.agent_run_attempt_id,
     )
     .await
     .context("load push policy")?;
@@ -128,6 +127,12 @@ pub async fn change_ref(
     Ok(update)
 }
 
+/// Refuse a ref no pipeline, pull request or release could record.
+fn check_new_ref_length(refname: &str) -> Result<()> {
+    rg_git::refname::check_new_refname_length(refname)
+        .map_err(|error| crate::error::invalid_request(error.to_string()))
+}
+
 /// Create `refs/heads/<branch>` at the commit `from` names.
 pub async fn create_branch(
     db: &DatabaseConnection,
@@ -139,6 +144,7 @@ pub async fn create_branch(
 ) -> Result<RefUpdate> {
     crate::auth::credential_context::refuse_protected_write(db, repo_id, branch).await?;
     let refname = format!("refs/heads/{branch}");
+    check_new_ref_length(&refname)?;
     let target = run_ref_read(repo_path, "resolve branch creation", {
         let refname = refname.clone();
         let branch = branch.to_owned();
@@ -169,6 +175,7 @@ pub async fn create_tag(
     target: &str,
 ) -> Result<RefUpdate> {
     let refname = format!("refs/tags/{tag}");
+    check_new_ref_length(&refname)?;
     let commit = run_ref_read(repo_path, "resolve tag creation", {
         let refname = refname.clone();
         let tag = tag.to_owned();

@@ -70,6 +70,7 @@ async fn fixture(prefix: &str) -> Fixture {
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -154,6 +155,7 @@ async fn seed_comment(fixture: &Fixture, review_id: i64) -> rg_db::entities::rev
             suggestion_applied_by_id: Set(None),
             suggestion_commit_sha: Set(None),
             commit_id: Set(None),
+            commit_named: Set(false),
             reply_to_id: Set(None),
             resolved_at: Set(None),
             resolved_by_id: Set(None),
@@ -189,7 +191,9 @@ async fn a_review_and_its_timeline_event_commit_or_roll_back_together() {
     let response = reqwest::Client::new()
         .post(format!("{}/reviews", pr_url(&fixture)))
         .bearer_auth(&fixture.reviewer_token)
-        .json(&serde_json::json!({"action": "approve", "body": "looks good"}))
+        .json(&serde_json::json!({
+            "action": "approve", "body": "looks good", "commit_id": fixture.pr.head_sha,
+        }))
         .send()
         .await
         .expect("submit review");

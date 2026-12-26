@@ -1,9 +1,10 @@
 //! Database operations for CI/CD pipelines.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::sea_query::{Alias, Expr, Func, OnConflict, SimpleExpr};
 use sea_orm::*;
 
+use crate::concurrency_key::concurrency_key;
 use crate::entities::{
     job_log_chunk, pipeline, pipeline_concurrency_lock, pipeline_job, pipeline_stage,
 };
@@ -104,6 +105,7 @@ pub async fn create_pipeline_row(
         trigger_type: Set(new.trigger_type.to_string()),
         triggered_by: Set(new.triggered_by),
         concurrency_group: Set(new.concurrency_group.map(str::to_string)),
+        concurrency_key: Set(new.concurrency_group.map(concurrency_key)),
         dispatch_inputs: Set(new.dispatch_inputs.map(str::to_string)),
         base_branch: Set(new.base_branch.map(str::to_string)),
         head_branch: Set(new.head_branch.map(str::to_string)),
@@ -762,6 +764,7 @@ pub async fn finalize_ci_job_token_job(
 /// this job. Keeping `updated_at` in the same write prevents the watchdog from
 /// handing a healthy, long-running job to a second runner.
 pub async fn update_job_log(db: &DatabaseConnection, id: i64, log: &str) -> Result<()> {
+    let log = &*storable_output(log);
     let tx = db.begin().await.context("db: begin job log replacement")?;
     // MySQL reports changed rows, not matched rows. Replacing the same log
     // twice within one timestamp tick must still be acknowledged as success.
@@ -816,12 +819,24 @@ pub async fn stream_job_log(db: &DatabaseConnection, id: i64, text: &str) -> Res
     append_job_log_text(db, id, text, false).await
 }
 
+/// What a job printed, as every backend can store it: PostgreSQL's `text` has
+/// no NUL, and one byte of a binary on the output must not cost the job its
+/// log. Character for character, so an offset means the same in both.
+pub(super) fn storable_output(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\0') {
+        text.replace('\0', "\u{fffd}").into()
+    } else {
+        text.into()
+    }
+}
+
 async fn append_job_log_text<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     id: i64,
     text: &str,
     on_its_own_line: bool,
 ) -> Result<()> {
+    let text = &*storable_output(text);
     let tx = db.begin().await.context("db: begin job log append")?;
     let now = chrono::Utc::now().naive_utc();
     let updated = pipeline_job::Entity::update_many()
@@ -984,6 +999,23 @@ pub struct JobLogSlice {
     pub total_length: Option<i64>,
 }
 
+/// `limit` characters of the stored base from the zero-based `offset`.
+///
+/// Built from sea-query's own nodes, so each backend gets its own bind marker:
+/// a `?` in a custom expression reaches PostgreSQL as written, a syntax error.
+/// The positions are bound as `i32` because PostgreSQL's `substr` takes
+/// `integer` and has no `bigint` overload. No backend lets this
+/// column hold `i32::MAX` characters, so a position clamped to it still reads
+/// past the end.
+fn job_log_base_slice(offset: i64, limit: i64) -> SimpleExpr {
+    let position = |value: i64| Expr::value(i32::try_from(value).unwrap_or(i32::MAX));
+    Func::cust(Alias::new("substr"))
+        .arg(Expr::col(pipeline_job::Column::Log))
+        .arg(position(offset.saturating_add(1)))
+        .arg(position(limit))
+        .into()
+}
+
 /// Offset and limit count Unicode characters. Fetch the legacy base by SQL
 /// substring and only the append-only chunks overlapping the requested range.
 pub async fn get_job_log_slice(
@@ -1013,10 +1045,7 @@ pub async fn get_job_log_slice(
     let Some(base) = pipeline_job::Entity::find_by_id(job_id)
         .select_only()
         .column(pipeline_job::Column::StageId)
-        .column_as(
-            Expr::cust_with_values("substr(log, ?, ?)", [offset + 1, limit]),
-            "content",
-        )
+        .column_as(job_log_base_slice(offset, limit), "content")
         .column_as(Expr::col(pipeline_job::Column::LogLength), "total_length")
         .into_model::<BaseSlice>()
         .one(&tx)
@@ -1163,12 +1192,17 @@ pub async fn list_jobs_by_pipeline(
 pub enum PipelineSelector<'a> {
     /// Only pipelines recorded against this ref (`refs/pull/<n>/head`).
     OnRef(&'a str),
-    /// Every pipeline except those this trigger produced.
+    /// Every pipeline of the commit's CI except those this trigger produced.
     NotTriggeredBy(&'a str),
 }
 
 /// Find the latest pipeline for a repo + commit SHA among those `selector`
 /// admits. Used by branch protection status checks to verify CI passed.
+///
+/// An agent run's pipeline is never among them, whatever the selector: it runs
+/// an agent, not the commit's CI, and its status is the agent's exit code. One
+/// that was green opened the merge red CI held shut, and one that was
+/// cancelled shut a merge green CI had opened (card_569b140e762a).
 ///
 /// `id` breaks a tie on `created_at`: two producers of one push can stamp the
 /// same instant, and "latest" must not then be whichever row the database
@@ -1181,7 +1215,8 @@ pub async fn find_latest_by_repo_and_commit(
 ) -> Result<Option<pipeline::Model>> {
     let query = pipeline::Entity::find()
         .filter(pipeline::Column::RepoId.eq(repo_id))
-        .filter(pipeline::Column::CommitSha.eq(commit_sha));
+        .filter(pipeline::Column::CommitSha.eq(commit_sha))
+        .filter(pipeline::Column::TriggerType.ne(AGENT_RUN_TRIGGER));
     let query = match selector {
         PipelineSelector::OnRef(ref_name) => query.filter(pipeline::Column::RefName.eq(ref_name)),
         PipelineSelector::NotTriggeredBy(trigger_type) => {
@@ -1478,9 +1513,8 @@ async fn first_pending_job(
     db: &DatabaseConnection,
     repo_id: i64,
     runner_labels: &[String],
-    accept: impl Fn(&pipeline_job::Model) -> bool,
+    accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
-    let mut declined = None;
     // Keep the capability boundary in the database query. Apart from being the
     // narrowest place to enforce it, this prevents another repository's backlog
     // from turning every poll into an instance-wide scan.
@@ -1488,6 +1522,45 @@ async fn first_pending_job(
         .all(db)
         .await
         .context("db: find pending jobs")?;
+    first_runnable(db, candidates, runner_labels, accept).await
+}
+
+/// How many pending jobs [`next_pending_job`] reads: a poll that passes a job
+/// over costs one bounded query more, however long the queue is.
+const PENDING_JOBS_LOOKED_PAST: u64 = 100;
+
+/// The first job after `after` — one the runner was just found unable to run —
+/// that `runner_labels` cover and `accept` takes, in the order of the queue.
+/// `accept` is asked only about jobs that could run now.
+///
+/// It looks at the next [`PENDING_JOBS_LOOKED_PAST`] pending jobs and no
+/// further. Like every pick this is a candidate: the claim decides who gets it.
+pub async fn next_pending_job(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    runner_labels: &[String],
+    after: i64,
+    accept: impl FnMut(&pipeline_job::Model) -> bool,
+) -> Result<Option<pipeline_job::Model>> {
+    let candidates = pending_jobs_after_query(repo_id, after)
+        .all(db)
+        .await
+        .context("db: find the pending jobs behind one")?;
+    Ok(first_runnable(db, candidates, runner_labels, accept)
+        .await?
+        .0)
+}
+
+/// The first of `candidates`, which are in the order of the queue, that may run
+/// now, that `runner_labels` cover and `accept` takes, and the first such one
+/// it turned down.
+async fn first_runnable(
+    db: &DatabaseConnection,
+    candidates: Vec<pipeline_job::Model>,
+    runner_labels: &[String],
+    mut accept: impl FnMut(&pipeline_job::Model) -> bool,
+) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
+    let mut declined = None;
     if candidates.is_empty() {
         return Ok((None, None));
     }
@@ -1561,7 +1634,9 @@ async fn first_pending_job(
 /// `canceled` holds its jobs back, and so does a pipeline that has left
 /// `pending`/`running`. Those are filtered here rather than per job afterwards
 /// so the poll reads only rows it may hand out; what is left for Rust is the
-/// stage order, which needs the job's sibling stages.
+/// stage order, which needs the job's sibling stages. A pipeline that waits for
+/// its concurrency group holds every job back (`pipeline_concurrency_ops`); the
+/// claim need not ask again, because a turn that has come is not taken back.
 ///
 /// The `(status, runner_id)` index on `pipeline_jobs` lets the engine start
 /// from the handful of pending jobs instead of walking every pipeline the
@@ -1575,6 +1650,14 @@ pub(crate) fn pending_jobs_query(repo_id: i64) -> Select<pipeline_job::Entity> {
     active_pending_jobs_query(repo_id)
         .filter(pipeline_job::Column::DeferredMatrix.is_null())
         .filter(pipeline_job::Column::DeferredCondition.is_null())
+}
+
+/// The [`PENDING_JOBS_LOOKED_PAST`] jobs of [`pending_jobs_query`] behind the
+/// job `after`.
+pub(crate) fn pending_jobs_after_query(repo_id: i64, after: i64) -> Select<pipeline_job::Entity> {
+    pending_jobs_query(repo_id)
+        .filter(pipeline_job::Column::Id.gt(after))
+        .limit(PENDING_JOBS_LOOKED_PAST)
 }
 
 /// [`pending_jobs_query`] with the matrix placeholders and held jobs still in
@@ -1598,6 +1681,7 @@ pub(crate) fn active_pending_jobs_query(repo_id: i64) -> Select<pipeline_job::En
             "waiting_approval",
             "canceled",
         ]))
+        .filter(crate::ops::pipeline_concurrency_ops::has_its_turn())
         .order_by_asc(pipeline_job::Column::Id)
 }
 
@@ -1781,6 +1865,68 @@ mod job_tag_matching_tests {
             None,
             "a job was handed out from a pipeline that is no longer running"
         );
+    }
+
+    /// card_201c1acaec2e: past a job a runner cannot run, the next one it can
+    /// is found in the order of the queue, by the same rules as the first, and
+    /// without reading the whole queue.
+    #[tokio::test]
+    async fn the_next_job_is_looked_for_in_order_and_not_without_end() {
+        let (db, first) = setup_with_job(None).await;
+        let stage_id = get_job(&db, first).await.unwrap().unwrap().stage_id;
+        let add = |name: String, tags: Option<&'static str>| {
+            let db = &db;
+            async move {
+                create_job(
+                    db, stage_id, &name, "echo", None, tags, None, None, None, None, false, None,
+                    None, None,
+                )
+                .await
+                .expect("create job")
+                .id
+            }
+        };
+        let tagged = add("tagged".into(), Some(r#"["gpu"]"#)).await;
+        let mut old = Vec::new();
+        for index in 0..PENDING_JOBS_LOOKED_PAST - 2 {
+            old.push(add(format!("new-only-{index}"), None).await);
+        }
+        let within = add("within".into(), None).await;
+        let beyond = add("beyond".into(), None).await;
+
+        let next = |after: i64, refused: Vec<i64>| {
+            let db = &db;
+            async move {
+                let mut asked = Vec::new();
+                let job = next_pending_job(db, 1, &[], after, |job| {
+                    asked.push(job.id);
+                    !refused.contains(&job.id)
+                })
+                .await
+                .expect("look past a job")
+                .map(|job| job.id);
+                (job, asked)
+            }
+        };
+
+        let (job, asked) = next(first, Vec::new()).await;
+        assert_eq!(job, Some(old[0]), "the oldest one behind it");
+        assert!(!asked.contains(&tagged), "its labels are not the runner's");
+
+        let (job, asked) = next(first, old.clone()).await;
+        assert_eq!(job, Some(within));
+        assert_eq!(asked.len(), old.len() + 1);
+
+        let mut refused = old.clone();
+        refused.push(within);
+        let (job, _) = next(first, refused).await;
+        assert_eq!(job, None, "`beyond` is past the bound");
+        assert_eq!(next(within, Vec::new()).await.0, Some(beyond));
+
+        let other_repository = next_pending_job(&db, 2, &[], first, |_| true)
+            .await
+            .expect("look in another repository");
+        assert!(other_repository.is_none());
     }
 
     #[tokio::test]
@@ -2320,7 +2466,7 @@ pub async fn acquire_pipeline_concurrency_lock(
     pipeline_concurrency_lock::Entity::insert(pipeline_concurrency_lock::ActiveModel {
         id: NotSet,
         repo_id: Set(repo_id),
-        group_name: Set(group.to_string()),
+        group_name: Set(concurrency_key(group)),
         touched_at: Set(now),
     })
     .on_conflict(
@@ -2383,6 +2529,9 @@ pub async fn count_active_pipelines(db: &DatabaseConnection, repo_id: i64) -> Re
 /// cancelled. `Column::ConcurrencyGroup.eq(group)` is already `NULL`-safe in SQL
 /// — `NULL = 'x'` is unknown, not true — but the guarantee is stated here
 /// because it is the half of the fix that prevents *over*-cancelling.
+///
+/// Two spellings of one group have one [`concurrency_key`], which is what is
+/// compared.
 pub async fn find_active_pipelines_by_group(
     db: &impl ConnectionTrait,
     repo_id: i64,
@@ -2390,7 +2539,7 @@ pub async fn find_active_pipelines_by_group(
 ) -> Result<Vec<pipeline::Model>> {
     pipeline::Entity::find()
         .filter(pipeline::Column::RepoId.eq(repo_id))
-        .filter(pipeline::Column::ConcurrencyGroup.eq(group))
+        .filter(pipeline::Column::ConcurrencyKey.eq(concurrency_key(group)))
         .filter(pipeline::Column::Status.is_in([
             "pending",
             "running",
@@ -2401,6 +2550,25 @@ pub async fn find_active_pipelines_by_group(
         .all(db)
         .await
         .context("db: find active pipelines by concurrency group")
+}
+
+/// Whether a push of `commit_sha` to `ref_name` has had its pipeline, whatever
+/// became of it.
+pub async fn push_pipeline_exists(
+    db: &impl ConnectionTrait,
+    repo_id: i64,
+    ref_name: &str,
+    commit_sha: &str,
+) -> Result<bool> {
+    Ok(pipeline::Entity::find()
+        .filter(pipeline::Column::RepoId.eq(repo_id))
+        .filter(pipeline::Column::CommitSha.eq(commit_sha))
+        .filter(pipeline::Column::RefName.eq(ref_name))
+        .filter(pipeline::Column::TriggerType.eq("push"))
+        .one(db)
+        .await
+        .context("db: look for the push pipeline of a commit")?
+        .is_some())
 }
 
 /// Find active pipelines on a specific git ref (branch/tag).
@@ -2485,6 +2653,17 @@ pub async fn cancel_pipeline_chain_in_transaction(
     settle_pipeline_chain_in_transaction(db, pipeline_id, "canceled", None).await
 }
 
+/// Cancel, through the caller's transaction, a pipeline that never got its
+/// turn. `reason` goes to the log of each of its jobs, where a person looks for
+/// why nothing ran.
+pub(crate) async fn cancel_waiting_pipeline_in_transaction(
+    db: &impl ConnectionTrait,
+    pipeline_id: i64,
+    reason: &str,
+) -> Result<bool> {
+    settle_pipeline_chain_in_transaction(db, pipeline_id, "canceled", Some(reason)).await
+}
+
 /// Settle a pipeline graph that never got to run, as one transition.
 ///
 /// The runner reaches this when the reason for the work is gone before any of
@@ -2540,39 +2719,100 @@ pub async fn fail_pipeline_chain(
 /// left exactly as it is and the call answers `false`. That is what makes a
 /// replay — a second cancellation, a runner retried after its first failure —
 /// harmless rather than a second set of writes over somebody else's verdict.
+///
+/// Every row is read under its lock, the pipeline first, then its stages and
+/// their jobs, each by id: the order they are written in and every other
+/// transition of the graph locks them in. The lock is not only against others.
+/// On MySQL a plain read answers from the snapshot the caller's transaction
+/// took with its first one, where a graph published since is not there; only a
+/// locking read sees it (card_6a3d63af7ea7). So nothing here reads a row any
+/// other way, the writes included.
 async fn settle_pipeline_chain_in_transaction(
     db: &impl ConnectionTrait,
     pipeline_id: i64,
     status: &str,
     log: Option<&str>,
 ) -> Result<bool> {
-    let pipeline_model = match get_pipeline(db, pipeline_id).await? {
-        Some(p) => p,
-        None => return Ok(false),
-    };
-
-    if !is_active_pipeline_work(&pipeline_model.status) {
+    let pipeline = pipeline::Entity::find_by_id(pipeline_id)
+        .lock_exclusive()
+        .one(db)
+        .await
+        .context("db: lock the pipeline to settle")?;
+    if !pipeline.is_some_and(|pipeline| is_active_pipeline_work(&pipeline.status)) {
         return Ok(false);
     }
+    let stages: Vec<i64> = pipeline_stage::Entity::find()
+        .select_only()
+        .column(pipeline_stage::Column::Id)
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .order_by_asc(pipeline_stage::Column::Id)
+        .lock_exclusive()
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: lock the stages of the pipeline to settle")?;
+    let jobs: Vec<(i64, String)> = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .column(pipeline_job::Column::Status)
+        .filter(pipeline_job::Column::StageId.is_in(stages.iter().copied()))
+        .order_by_asc(pipeline_job::Column::Id)
+        .lock_exclusive()
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: lock the jobs of the pipeline to settle")?;
+    let active_jobs: Vec<i64> = jobs
+        .into_iter()
+        .filter(|(_, status)| is_active_pipeline_work(status))
+        .map(|(id, _)| id)
+        .collect();
 
-    let now = Some(chrono::Utc::now().naive_utc());
-
-    let stages = list_stages_by_pipeline(db, pipeline_id).await?;
-    for stage in &stages {
-        let jobs = list_jobs_by_stage(db, stage.id).await?;
-        for job in &jobs {
-            if is_active_pipeline_work(&job.status) {
-                update_job_result(db, job.id, status, None, log, None, now).await?;
-            }
-        }
-
-        if is_active_pipeline_work(&stage.status) {
-            update_stage_status(db, stage.id, status, None, now).await?;
-        }
+    let now = chrono::Utc::now().naive_utc();
+    let mut settled = pipeline_job::Entity::update_many()
+        .col_expr(pipeline_job::Column::Status, Expr::value(status))
+        .col_expr(
+            pipeline_job::Column::ExitCode,
+            Expr::value(Option::<i32>::None),
+        )
+        .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now))
+        .col_expr(pipeline_job::Column::FinishedAt, Expr::value(now));
+    if let Some(log) = log {
+        settled = settled
+            .col_expr(pipeline_job::Column::Log, Expr::value(log))
+            .col_expr(
+                pipeline_job::Column::LogLength,
+                Expr::value(i64::try_from(log.chars().count())?),
+            );
     }
-
-    update_pipeline_status(db, pipeline_id, status, None, now).await?;
-
+    settled
+        .filter(pipeline_job::Column::Id.is_in(active_jobs.iter().copied()))
+        .exec(db)
+        .await
+        .context("db: settle the jobs of a pipeline")?;
+    if log.is_some() {
+        // As in `settle_job_if_active`: the column is the whole log now.
+        job_log_chunk::Entity::delete_many()
+            .filter(job_log_chunk::Column::JobId.is_in(active_jobs))
+            .exec(db)
+            .await
+            .context("db: delete the streamed logs a settled pipeline replaced")?;
+    }
+    pipeline_stage::Entity::update_many()
+        .col_expr(pipeline_stage::Column::Status, Expr::value(status))
+        .col_expr(pipeline_stage::Column::FinishedAt, Expr::value(now))
+        .filter(pipeline_stage::Column::Id.is_in(stages))
+        .filter(pipeline_stage::Column::Status.is_in(ACTIVE_WORK_STATUSES))
+        .exec(db)
+        .await
+        .context("db: settle the stages of a pipeline")?;
+    pipeline::Entity::update_many()
+        .col_expr(pipeline::Column::Status, Expr::value(status))
+        .col_expr(pipeline::Column::FinishedAt, Expr::value(now))
+        .filter(pipeline::Column::Id.eq(pipeline_id))
+        .exec(db)
+        .await
+        .context("db: settle a pipeline")?;
     Ok(true)
 }
 
@@ -2669,6 +2909,7 @@ pub async fn settle_job_if_active(
         .col_expr(pipeline_job::Column::ExitCode, Expr::value(exit_code))
         .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now));
     if let Some(log) = log {
+        let log = &*storable_output(log);
         update = update.col_expr(pipeline_job::Column::Log, Expr::value(log));
         update = update.col_expr(
             pipeline_job::Column::LogLength,

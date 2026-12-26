@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::pkt_line::{read_pkt_line, write_flush, write_pkt_line, PktLine};
-use crate::refname::validate_refname;
+use crate::refname::{check_new_refname_length, validate_refname};
 use crate::sideband;
 
 const NULL_SHA1: &str = "0000000000000000000000000000000000000000";
@@ -84,6 +84,22 @@ pub struct PushPolicy {
     /// [`ref_write_admitted`]. A push with even one update outside is refused
     /// whole: every update, so a multi-ref push cannot land its admitted half.
     pub write_ref_scope: Option<String>,
+    /// What the caller has to have written down before any ref moves. A push it
+    /// fails moves none.
+    pub before_publish: Option<std::sync::Arc<dyn BeforePublish>>,
+}
+
+/// The caller's own step between the last check of a push and its first ref
+/// write ([`PushPolicy::before_publish`]).
+pub trait BeforePublish: Send + Sync + std::fmt::Debug {
+    /// `updates` are all the updates of the push, each with the verdict the
+    /// checks left it: only the `ok` ones are about to be written, and any of
+    /// those can still fail. An error is the server's failure, not a refusal of
+    /// the push.
+    fn before_publish<'a>(
+        &'a self,
+        updates: &'a [RefUpdate],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
 }
 
 /// One path locked by another person, as [`PushPolicy::foreign_locks`] carries
@@ -668,6 +684,12 @@ fn checked_command(old_sha: String, new_sha: String, refname: String) -> RefUpda
                 .err()
                 .map(|error| error.to_string())
         })
+        .or_else(|| {
+            (old_sha == NULL_SHA1)
+                .then(|| check_new_refname_length(&refname).err())
+                .flatten()
+                .map(|error| error.to_string())
+        })
         // The server writes some of these for its own work and compares what
         // it wrote on the way out (`update-ref <ref> <new> <old>`), and gives
         // the others a meaning of its own (a pull request's pipeline ref,
@@ -984,6 +1006,12 @@ async fn check_and_write_refs(
                 .unwrap_or_default(),
         )
         .await;
+    }
+
+    if let Some(step) = &policy.before_publish {
+        step.before_publish(&updates)
+            .await
+            .context("the push was not recorded, so none of its refs moved")?;
     }
 
     publish_ref_updates_with(
@@ -1692,7 +1720,7 @@ fn enforce_fast_forward_only(
 
 /// `git merge-base --is-ancestor`: exit 0 is yes, 1 is no, anything else is a
 /// check that did not run.
-fn is_ancestor(
+pub(crate) fn is_ancestor(
     repo_path: &Path,
     ancestor: &str,
     descendant: &str,
@@ -3269,6 +3297,41 @@ mod wire_tests {
     use std::io::Cursor;
     use tokio::io::BufReader;
 
+    /// `pipelines.ref_name` holds 255 characters on MySQL. A longer ref was
+    /// accepted there and never built (card_eccda2fd5010).
+    #[test]
+    fn a_ref_too_long_to_record_is_not_created() {
+        let branch = |bytes: usize| {
+            let prefix = "refs/heads/";
+            let mut name = "abcdefg/".repeat(bytes / 8);
+            name.truncate(bytes - prefix.len());
+            // Neither may end in a slash.
+            name.pop();
+            format!("{prefix}{name}x")
+        };
+        let (old, new) = ("1".repeat(40), "2".repeat(40));
+        let answer = |old: &str, new: &str, refname: String| {
+            checked_command(old.to_string(), new.to_string(), refname)
+        };
+
+        let longest = branch(255);
+        assert_eq!(longest.len(), 255);
+        assert_eq!(answer(NULL_SHA1, &new, longest).status, "ok");
+
+        let too_long = branch(256);
+        let refused = answer(NULL_SHA1, &new, too_long.clone());
+        assert_eq!(refused.status, "error");
+        assert!(
+            refused.message.contains("at most 255 bytes"),
+            "{}",
+            refused.message
+        );
+
+        // One that is already there can still be pushed to and deleted.
+        assert_eq!(answer(&old, &new, too_long.clone()).status, "ok");
+        assert_eq!(answer(&old, NULL_SHA1, too_long).status, "ok");
+    }
+
     #[test]
     fn receive_negotiation_refuses_wire_bytes_past_its_ceiling() {
         assert_eq!(checked_receive_negotiation_bytes(2, 2, 4).unwrap(), 4);
@@ -4337,6 +4400,7 @@ mod push_policy_tests {
             &[
                 (NULL_SHA1, &next, "refs/merge-queue/1"),
                 (NULL_SHA1, &next, "refs/forks/x"),
+                (NULL_SHA1, &next, "refs/plombir/pr/1/head"),
                 (NULL_SHA1, &next, "refs/pull/7/head"),
                 (NULL_SHA1, &next, &format!("refs/replace/{}", served.base)),
                 (&served.base, &next, "refs/heads/main"),
@@ -4349,6 +4413,7 @@ mod push_policy_tests {
         for refname in [
             "refs/merge-queue/1",
             "refs/forks/x",
+            "refs/plombir/pr/1/head",
             "refs/pull/7/head",
             replace.as_str(),
         ] {
@@ -4366,6 +4431,7 @@ mod push_policy_tests {
                     "for-each-ref",
                     "refs/merge-queue/",
                     "refs/forks/",
+                    "refs/plombir/",
                     "refs/pull/",
                     "refs/replace/",
                 ],

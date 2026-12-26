@@ -49,7 +49,7 @@
 //! refs, merge-queue groups) are outside both and are left alone. The branches
 //! a pass moves get the hooks that keep derived data in step — open pull
 //! requests' head SHAs, auto-merge and the merge queue — but not the ones a
-//! push announces (`push_hooks::mirror_pass_hooks`, card_dbc5a1debb0a).
+//! push announces (`PostPushContext::spawn_for_mirror_pass`, card_dbc5a1debb0a).
 
 use super::transport::MirrorTransportPolicy;
 use crate::push_hooks::PostPushContext;
@@ -197,6 +197,7 @@ pub async fn create_mirror(
         last_sync_at: Set(None),
         last_sync_error: Set(None),
         status: Set(STATUS_ACTIVE.to_string()),
+        created_by_id: Set(rg_db::notification::current_actor_id()),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
@@ -465,7 +466,9 @@ pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Pa
         match crate::repo::service::stage_repository_filesystem_directories(planned, repo_id) {
             Ok(staged) => staged,
             Err(error) => {
-                crate::deletion_recovery::close(&journal, &deletion_id).await;
+                if !crate::deletion_recovery::left_bytes_behind(&error) {
+                    crate::deletion_recovery::close(&journal, &deletion_id).await;
+                }
                 return Err(error);
             }
         };
@@ -478,8 +481,9 @@ pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Pa
     )
     .await;
     let abandon = async |staged: &[crate::repo::service::StagedRepositoryFilesystemDirectory]| {
-        crate::repo::service::restore_repository_filesystem_directories(staged, repo_id);
-        crate::deletion_recovery::close(&journal, &deletion_id).await;
+        if crate::repo::service::restore_repository_filesystem_directories(staged, repo_id) {
+            crate::deletion_recovery::close(&journal, &deletion_id).await;
+        }
     };
     let retirement = match retirement {
         Ok(retirement) => retirement,
@@ -889,7 +893,13 @@ async fn finish_pass(
         }
     }
 
-    rg_db::ops::mirror_ops::update(db, model).await?;
+    if !rg_db::ops::mirror_ops::finish_pass(db, mirror.id, model).await? {
+        tracing::info!(
+            repo_id = mirror.repo_id,
+            mirror_id = mirror.id,
+            "a mirror was switched off or deleted while its last pass ran"
+        );
+    }
 
     // A branch the pass moved moves for the open pull requests on it too: a
     // head SHA left on a commit the branch no longer has is what review, the
@@ -1475,6 +1485,7 @@ mod tests {
             status: "active".to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            created_by_id: None,
         }
     }
 
@@ -1530,6 +1541,7 @@ mod tests {
                 status: Set(STATUS_ACTIVE.to_string()),
                 created_at: Set(now),
                 updated_at: Set(now),
+                created_by_id: Set(None),
             },
         )
         .await
@@ -1827,6 +1839,7 @@ mod tests {
                 merge_commit_sha: Set(None),
                 base_sha: Set(None),
                 head_repo_id: Set(None),
+                head_is_external: Set(false),
                 ci_approved_sha: Set(None),
                 ci_approved_by: Set(None),
                 ci_approved_at: Set(None),

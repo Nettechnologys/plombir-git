@@ -186,6 +186,10 @@ pub enum AssignmentOutcome {
     /// The run was recorded, but its pipeline could not be created; the run is
     /// ended as failed and the bot has said so on the issue.
     Failed { run_id: i64, reason: String },
+    /// The run was recorded, and by the time it was to be queued it had been
+    /// cancelled, or another request had queued it. Whoever did that has said
+    /// what there is to say.
+    NoLongerWaiting { run_id: i64 },
 }
 
 /// Who the bot speaks as, and where.
@@ -295,8 +299,11 @@ pub struct EndedRun {
     run: agent_run::Model,
     status: &'static str,
     reason: String,
-    /// The person who ended it, when one did (a cancel).
+    /// The person who ended it, when one did: a cancel, an unassignment, a
+    /// removal from the repository.
     by: Option<i64>,
+    /// The pipelines that carried it.
+    pipelines: Vec<i64>,
 }
 
 /// Read every check of D6 for an assignment of `issue` to `assignee_id` by
@@ -716,6 +723,14 @@ pub(super) async fn enqueue(
                 pipeline_id,
             }
         }
+        Err(error)
+            if error
+                .downcast_ref::<crate::ci::AttemptNotWaiting>()
+                .is_some() =>
+        {
+            tracing::info!(run_id, attempt_id, "{error:#}; nothing was queued");
+            AssignmentOutcome::NoLongerWaiting { run_id }
+        }
         Err(error) => {
             let reason = crate::error::client_facing_message(&error)
                 .unwrap_or_else(|| "the run's pipeline could not be created".to_string());
@@ -938,6 +953,11 @@ pub(super) async fn check_launch(
 /// and no job a runner will start. What needs the commit first — the bot's
 /// comment, the audit row — is the returned [`EndedRun`]'s, for
 /// [`after_end`].
+///
+/// The attempts are finished before their pipelines are read: a pipeline is
+/// queued only for an attempt that has not finished
+/// ([`rg_db::ops::agent_run_ops::link_attempt_pipeline`]), so one that is not
+/// seen here will not come after.
 pub async fn end_run_in(
     db: &impl ConnectionTrait,
     run_id: i64,
@@ -955,19 +975,18 @@ pub async fn end_run_in(
     if !rg_db::ops::agent_run_ops::finish_run(db, run_id, status, Some(reason), now).await? {
         return Ok(None);
     }
+    agent_run_attempt::Entity::update_many()
+        .col_expr(
+            agent_run_attempt::Column::FinishedAt,
+            sea_orm::sea_query::Expr::value(now),
+        )
+        .filter(agent_run_attempt::Column::RunId.eq(run_id))
+        .filter(agent_run_attempt::Column::FinishedAt.is_null())
+        .exec(db)
+        .await
+        .context("db: finish an agent run's attempts")?;
     let attempts = rg_db::ops::agent_run_ops::attempts_of_run(db, run_id).await?;
     for attempt in &attempts {
-        if attempt.finished_at.is_none() {
-            agent_run_attempt::Entity::update_many()
-                .col_expr(
-                    agent_run_attempt::Column::FinishedAt,
-                    sea_orm::sea_query::Expr::value(now),
-                )
-                .filter(agent_run_attempt::Column::Id.eq(attempt.id))
-                .exec(db)
-                .await
-                .context("db: finish an agent run attempt")?;
-        }
         crate::auth::access_token::revoke_for_agent_run_attempt(db, attempt.id).await?;
         // A pipeline that already finished stays as it finished.
         if let Some(pipeline_id) = attempt.pipeline_id {
@@ -979,6 +998,10 @@ pub async fn end_run_in(
         status,
         reason: reason.to_string(),
         by: None,
+        pipelines: attempts
+            .iter()
+            .filter_map(|attempt| attempt.pipeline_id)
+            .collect(),
     }))
 }
 
@@ -1024,6 +1047,20 @@ async fn end_run(
 pub async fn after_end(db: &impl crate::db::DbPools, ended: EndedRun, message: String) {
     let pools = db.owned();
     let write = pools.write();
+    // `end_run_in` has cancelled them already. This is a second look in case it
+    // could not see one, and finds nothing left to do.
+    for &pipeline_id in &ended.pipelines {
+        if let Err(error) =
+            rg_db::ops::pipeline_ops::cancel_pipeline_chain(write, pipeline_id).await
+        {
+            tracing::error!(
+                run_id = ended.run.id,
+                pipeline_id,
+                error = %format!("{error:#}"),
+                "the pipeline of an ended agent run could not be checked for being cancelled"
+            );
+        }
+    }
     let bot = rg_db::ops::user_ops::find_by_id(pools.read(), ended.run.bot_id)
         .await
         .ok()
@@ -1080,19 +1117,65 @@ pub async fn after_end(db: &impl crate::db::DbPools, ended: EndedRun, message: S
     }
 }
 
+/// The active runs of `previous_assignee` on `issue_id`, which taking the issue
+/// from it stops. Refused unless `actor_id` may cancel each of them
+/// ([`may_cancel`]); the server itself, which names nobody, may.
+pub async fn runs_to_unassign(
+    db: &DatabaseConnection,
+    issue_id: i64,
+    previous_assignee: i64,
+    actor_id: Option<i64>,
+) -> Result<Vec<i64>> {
+    let mut runs = Vec::new();
+    for run in rg_db::ops::agent_run_ops::active_runs_of_issue(db, issue_id).await? {
+        if run.bot_id != previous_assignee {
+            continue;
+        }
+        if let Some(actor_id) = actor_id {
+            let repository = rg_db::ops::repo_ops::find_by_id(db, run.repository_id)
+                .await?
+                .ok_or_else(|| crate::error::not_found("repository"))?;
+            let repo_admin =
+                crate::repo::service::can_admin_repo(db, &repository, Some(actor_id)).await?;
+            if !may_cancel(db, &run, actor_id, repo_admin).await? {
+                let bot = rg_db::ops::user_ops::find_by_id(db, run.bot_id)
+                    .await?
+                    .map_or_else(|| "The bot".to_string(), |bot| format!("@{}", bot.username));
+                return Err(crate::error::forbidden(format!(
+                    "{bot} is working on this issue, and taking the issue from it stops its run: \
+                     that is up to whoever started the run, the bot's owner or an admin of this \
+                     repository"
+                )));
+            }
+        }
+        runs.push(run.id);
+    }
+    Ok(runs)
+}
+
 /// End, in `txn`, the active runs of `previous_assignee` on `issue_id`: the
-/// issue was unassigned from it, or assigned to someone else.
+/// issue was unassigned from it, or assigned to someone else, by `actor_id`.
+///
+/// `allowed` is what [`runs_to_unassign`] let them stop. A run that began since
+/// was not asked about, and the edit is refused.
 pub async fn end_for_unassignment(
     txn: &impl ConnectionTrait,
     issue_id: i64,
     previous_assignee: i64,
+    allowed: &[i64],
+    actor_id: Option<i64>,
 ) -> Result<Vec<EndedRun>> {
     let mut ended = Vec::new();
     for run in rg_db::ops::agent_run_ops::active_runs_of_issue(txn, issue_id).await? {
         if run.bot_id != previous_assignee {
             continue;
         }
-        if let Some(run) = end_run_in(
+        if !allowed.contains(&run.id) {
+            return Err(crate::error::conflict(
+                "the bot began to work on this issue meanwhile; reload the issue and try again",
+            ));
+        }
+        if let Some(mut run) = end_run_in(
             txn,
             run.id,
             "cancelled",
@@ -1100,6 +1183,7 @@ pub async fn end_for_unassignment(
         )
         .await?
         {
+            run.by = actor_id;
             ended.push(run);
         }
     }
@@ -1123,6 +1207,104 @@ fn withdrawn_by_profile(saved: Option<&SavedProfile>, repository_id: i64) -> Opt
     }
 }
 
+/// Why `run` may not go on, if it may not: what let it start is gone. The one
+/// place that says so, for [`recover`] and for whoever takes the profile or the
+/// access away.
+///
+/// Besides its bot's profile, a run rests on two people's word (the checks of
+/// [`check_launch`]): it works because the person who started it may write to
+/// the repository, and pushes with the bot's own access. Neither outlives the
+/// access.
+async fn withdrawn(
+    db: &DatabaseConnection,
+    run: &agent_run::Model,
+    bot: Option<&user::Model>,
+    saved: Option<&SavedProfile>,
+) -> Result<Option<String>> {
+    if let Some(reason) = withdrawn_by_profile(saved, run.repository_id) {
+        return Ok(Some(reason.to_string()));
+    }
+    let Some(repository) = rg_db::ops::repo_ops::find_by_id(db, run.repository_id).await? else {
+        return Ok(None);
+    };
+    let may_write = |user: Option<user::Model>| {
+        let repository = &repository;
+        async move {
+            match user.filter(user::Model::is_usable) {
+                Some(user) => {
+                    crate::repo::service::can_write_repo(db, repository, Some(user.id)).await
+                }
+                None => Ok(false),
+            }
+        }
+    };
+    if !may_write(bot.cloned()).await? {
+        return Ok(Some(
+            "the bot no longer has write access to this repository".to_string(),
+        ));
+    }
+    let starter = rg_db::ops::user_ops::find_by_id(db, run.triggered_by).await?;
+    let who = starter.as_ref().map_or_else(
+        || "the person who asked me".to_string(),
+        |starter| format!("@{}, who asked me,", starter.username),
+    );
+    if !may_write(starter).await? {
+        return Ok(Some(format!(
+            "{who} no longer has write access to this repository"
+        )));
+    }
+    Ok(None)
+}
+
+/// End `run_id` for `reason`, which [`withdrawn`] gave, and have the bot say
+/// so; `false` when something else ended it first. `by` took it away.
+async fn stop_withdrawn(
+    pools: &crate::db::Db,
+    run_id: i64,
+    reason: &str,
+    by: Option<i64>,
+) -> Result<bool> {
+    let Some(mut ended) = end_run(pools, run_id, "cancelled", reason).await? else {
+        return Ok(false);
+    };
+    ended.by = by;
+    after_end(
+        pools,
+        ended,
+        format!("I stopped working on this: {reason}."),
+    )
+    .await;
+    Ok(true)
+}
+
+/// End every active run that `user_id` started, or whose bot it is, and that
+/// may not go on without the access they had. For whoever takes access away, `by`,
+/// once that has committed; [`recover`] asks the same question, so a run is
+/// stopped even if this call never ran.
+pub async fn end_runs_without_access(
+    db: &impl crate::db::DbPools,
+    user_id: i64,
+    by: Option<i64>,
+) -> Result<usize> {
+    let pools = db.owned();
+    let read = pools.read();
+    let mut stopped = 0;
+    for run in rg_db::ops::agent_run_ops::active_runs(read).await? {
+        if run.triggered_by != user_id && run.bot_id != user_id {
+            continue;
+        }
+        let bot = rg_db::ops::user_ops::find_by_id(read, run.bot_id).await?;
+        let saved = match &bot {
+            Some(bot) => profile::get(read, bot).await?,
+            None => None,
+        };
+        if let Some(reason) = withdrawn(read, &run, bot.as_ref(), saved.as_ref()).await? {
+            stopped += usize::from(stop_withdrawn(&pools, run.id, &reason, by).await?);
+        }
+    }
+    Ok(stopped)
+}
+
 /// End every active run of `bot` that its profile, as saved now, no longer
 /// allows: the profile was deleted or switched off, or its repository was
 /// taken off the list. Called after the profile is written; [`recover`] asks
@@ -1135,17 +1317,8 @@ pub async fn end_runs_withdrawn_by_profile(
     let saved = profile::get(pools.read(), bot).await?;
     let mut stopped = 0;
     for run in rg_db::ops::agent_run_ops::active_runs_of_bot(pools.read(), bot.id).await? {
-        let Some(reason) = withdrawn_by_profile(saved.as_ref(), run.repository_id) else {
-            continue;
-        };
-        if let Some(ended) = end_run(&pools, run.id, "cancelled", reason).await? {
-            after_end(
-                &pools,
-                ended,
-                format!("I stopped working on this: {reason}."),
-            )
-            .await;
-            stopped += 1;
+        if let Some(reason) = withdrawn(pools.read(), &run, Some(bot), saved.as_ref()).await? {
+            stopped += usize::from(stop_withdrawn(&pools, run.id, &reason, None).await?);
         }
     }
     Ok(stopped)
@@ -1294,7 +1467,13 @@ pub enum Outcome {
 ///   request asked for.
 /// - The job failed → `failed` with the tail of its log; the pipeline was
 ///   cancelled → `cancelled`.
-pub async fn pipeline_settled(db: &impl crate::db::DbPools, pipeline_id: i64) -> Result<bool> {
+///
+/// `repo_root` is where the instance keeps its repositories.
+pub async fn pipeline_settled(
+    db: &impl crate::db::DbPools,
+    repo_root: &Path,
+    pipeline_id: i64,
+) -> Result<bool> {
     let pools = db.owned();
     let read = pools.read();
     let Some((run, attempt)) =
@@ -1316,7 +1495,7 @@ pub async fn pipeline_settled(db: &impl crate::db::DbPools, pipeline_id: i64) ->
     let Some(pipeline) = rg_db::ops::pipeline_ops::get_pipeline(read, pipeline_id).await? else {
         return Ok(false);
     };
-    let Some(outcome) = outcome_of(read, &run, &pipeline).await? else {
+    let Some(outcome) = outcome_of(read, repo_root, &run, &pipeline).await? else {
         return Ok(false);
     };
     let (status, reason, message) = match outcome {
@@ -1345,6 +1524,7 @@ pub async fn pipeline_settled(db: &impl crate::db::DbPools, pipeline_id: i64) ->
 /// [`pipeline_settled`]'s reading of `pipeline`; `None` while it is active.
 async fn outcome_of(
     db: &DatabaseConnection,
+    repo_root: &Path,
     run: &agent_run::Model,
     pipeline: &rg_db::entities::pipeline::Model,
 ) -> Result<Option<Outcome>> {
@@ -1371,15 +1551,16 @@ async fn outcome_of(
     }
     if let Some(pr_id) = run.pull_request_id {
         // An iteration: the branch moved, or nothing was done.
-        let head = rg_db::ops::pull_request_ops::find_by_id(db, pr_id)
-            .await?
-            .and_then(|pr| pr.head_sha.map(|sha| (pr.number, sha)));
-        return Ok(Some(match head {
-            Some((number, sha)) if run.commit_sha.as_deref() != Some(sha.as_str()) => {
-                Outcome::Succeeded {
-                    message: format!("I pushed changes to #{number}."),
-                }
-            }
+        let pr = rg_db::ops::pull_request_ops::find_by_id(db, pr_id).await?;
+        let moved = match &pr {
+            Some(pr) if pr.head_sha.is_some() && pr.head_sha != run.commit_sha => true,
+            Some(_) => branch_moved(db, repo_root, run).await?,
+            None => false,
+        };
+        return Ok(Some(match pr {
+            Some(pr) if moved => Outcome::Succeeded {
+                message: format!("I pushed changes to #{}.", pr.number),
+            },
             _ => failed(
                 "the agent finished without pushing to the pull request's branch",
                 &log_tail(db, pipeline.id).await?,
@@ -1402,6 +1583,27 @@ async fn outcome_of(
             &log_tail(db, pipeline.id).await?,
         ),
     }))
+}
+
+/// Whether the branch an iteration may write is no longer at the commit the run
+/// started from. Asked of the repository itself: a pull request learns of a push
+/// from work done after the push was answered, and the job that pushed can end
+/// before that.
+async fn branch_moved(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    run: &agent_run::Model,
+) -> Result<bool> {
+    let Some(branch) = run.write_ref_prefix.clone() else {
+        return Ok(false);
+    };
+    let (owner, name) = crate::repo::service::repository_identity(db, run.repository_id).await?;
+    let repo_path = repo_root.join(format!("{owner}/{name}.git"));
+    let now = crate::blocking::run_blocking_git("read the branch an agent run wrote", move || {
+        crate::repo::refs::ref_value(&repo_path, &branch)
+    })
+    .await?;
+    Ok(now.is_some() && now != run.commit_sha)
 }
 
 /// Whether `pr` is one `run` can have opened: in the run's repository, by
@@ -1510,7 +1712,10 @@ fn no_runner_reason(labels: &[String]) -> String {
 /// failed because its runner was lost (`rg_db::ops::pipeline_ops::fail_agent_run_jobs`),
 /// a pipeline cancelled behind the run's back — so its token goes now rather
 /// than at the next [`recover`] tick. Returns how many it ended.
-pub async fn settle_runs_of_settled_pipelines(db: &impl crate::db::DbPools) -> Result<usize> {
+pub async fn settle_runs_of_settled_pipelines(
+    db: &impl crate::db::DbPools,
+    repo_root: &Path,
+) -> Result<usize> {
     let pools = db.owned();
     let mut ended = 0;
     for run in rg_db::ops::agent_run_ops::active_runs(pools.read()).await? {
@@ -1519,7 +1724,7 @@ pub async fn settle_runs_of_settled_pipelines(db: &impl crate::db::DbPools) -> R
             .into_iter()
             .last();
         if let Some(pipeline_id) = latest.and_then(|attempt| attempt.pipeline_id) {
-            if pipeline_settled(&pools, pipeline_id).await? {
+            if pipeline_settled(&pools, repo_root, pipeline_id).await? {
                 ended += 1;
             }
         }
@@ -1532,13 +1737,15 @@ pub async fn settle_runs_of_settled_pipelines(db: &impl crate::db::DbPools) -> R
 pub struct Recovered {
     /// Runs whose pipeline was queued by this pass.
     pub queued: usize,
-    /// Runs this pass ended: withdrawn by the profile, or past saving.
+    /// Runs this pass ended: no longer allowed, or past saving.
     pub ended: usize,
 }
 
 /// Bring every agent run back to what its row says (card_b391e92474a0).
 ///
-/// - An active run its bot's profile no longer allows ends `cancelled`.
+/// - An active run that may not go on ends `cancelled`: its bot's profile no
+///   longer allows it, or its bot or the person who started it may no longer
+///   write to the repository.
 /// - An active `queued` run, older than `min_age`, whose latest attempt no
 ///   pipeline carries is queued now: its assignment committed, and the request
 ///   that should have queued it did not get that far (a crash, a dropped
@@ -1589,17 +1796,12 @@ async fn recover_run(
         Some(bot) => profile::get(read, bot).await?,
         None => None,
     };
-    if let Some(reason) = withdrawn_by_profile(saved.as_ref(), run.repository_id) {
-        if let Some(ended) = end_run(pools, run.id, "cancelled", reason).await? {
-            after_end(
-                pools,
-                ended,
-                format!("I stopped working on this: {reason}."),
-            )
-            .await;
-            return Ok(RunRecovery::Ended);
-        }
-        return Ok(RunRecovery::Untouched);
+    if let Some(reason) = withdrawn(read, run, bot.as_ref(), saved.as_ref()).await? {
+        return Ok(if stop_withdrawn(pools, run.id, &reason, None).await? {
+            RunRecovery::Ended
+        } else {
+            RunRecovery::Untouched
+        });
     }
     let (Some(bot), Some(saved)) = (bot, saved) else {
         return Ok(RunRecovery::Untouched);
@@ -1614,7 +1816,7 @@ async fn recover_run(
     if let Some(pipeline_id) = attempt.pipeline_id {
         // Settled while nobody told the run (a cancel through the CI page, a
         // hook a restart cut off, a runner lost): its outcome is read now.
-        if pipeline_settled(pools, pipeline_id).await? {
+        if pipeline_settled(pools, launcher.repo_root, pipeline_id).await? {
             return Ok(RunRecovery::Ended);
         }
         // Queued, and no runner took its job (card_4e61d764c20c).
@@ -1717,6 +1919,7 @@ async fn recover_run(
     Ok(
         match enqueue(pools, launcher, &planned, place, run.id, attempt.id).await {
             AssignmentOutcome::Started { .. } => RunRecovery::Queued,
+            AssignmentOutcome::NoLongerWaiting { .. } => RunRecovery::Untouched,
             _ => RunRecovery::Ended,
         },
     )

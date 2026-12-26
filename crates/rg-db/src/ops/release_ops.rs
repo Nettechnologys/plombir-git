@@ -82,9 +82,16 @@ pub(crate) fn page_query(repo_id: i64, include_drafts: bool) -> Select<ReleaseEn
         .order_by_desc(release::Column::Id)
 }
 
-/// Create a new release.
+/// Create a new release. An error that is not [`crate::CommitOutcomeUnknown`]
+/// leaves no row.
 pub async fn create(db: &DatabaseConnection, model: ReleaseActiveModel) -> Result<ReleaseModel> {
-    model.insert(db).await.context("db: create release")
+    let transaction = db.begin().await.context("db: begin create release")?;
+    let created = model
+        .insert(&transaction)
+        .await
+        .context("db: create release")?;
+    crate::commit_transaction(transaction, "db: commit create release").await?;
+    Ok(created)
 }
 
 /// Update a release in one conditional statement.
@@ -137,10 +144,12 @@ pub async fn update(
 /// `rows_affected` is what stops a route from confirming a deletion that a
 /// concurrent request had already performed.
 pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    let transaction = db.begin().await.context("db: begin delete release")?;
     let result = ReleaseEntity::delete_by_id(id)
-        .exec(db)
+        .exec(&transaction)
         .await
         .context("db: delete release")?;
+    crate::commit_transaction(transaction, "db: commit delete release").await?;
     Ok(result.rows_affected > 0)
 }
 
@@ -173,10 +182,12 @@ pub async fn find_asset_by_id(db: &DatabaseConnection, id: i64) -> Result<Option
 /// `rows_affected` is what stops a route from confirming a deletion that a
 /// concurrent request had already performed.
 pub async fn delete_asset_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    let transaction = db.begin().await.context("db: begin delete asset")?;
     let result = AssetEntity::delete_by_id(id)
-        .exec(db)
+        .exec(&transaction)
         .await
         .context("db: delete asset")?;
+    crate::commit_transaction(transaction, "db: commit delete asset").await?;
     Ok(result.rows_affected > 0)
 }
 

@@ -10,7 +10,12 @@
 //!
 //! The SSH transport authenticates the key and authorizes the repository
 //! before it calls [`serve`]: reading for `download`, writing for `upload`,
-//! exactly as for `git-upload-pack` / `git-receive-pack`. Everything a batch
+//! exactly as for `git-upload-pack` / `git-receive-pack`. One session outlives
+//! many requests, so it is asked again, through [`TransferGate`], before each
+//! of them, and once more before an object that took time to arrive is stored:
+//! somebody removed from the repository gets nothing more out of a session
+//! they still have open (card_1a06eda8bb7e).
+//! Everything a batch
 //! decides, and everything an uploaded object has to pass, is the HTTP batch
 //! API's own: [`decide_object`] and [`crate::lfs::receive`].
 //!
@@ -33,6 +38,7 @@
 use std::path::Path;
 
 use anyhow::{bail, Context as _, Result};
+use futures::future::BoxFuture;
 use sea_orm::DatabaseConnection;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
@@ -65,6 +71,24 @@ pub enum TransferActor {
     DeployKey,
 }
 
+/// What the actor may do besides what the session was opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Admitted {
+    /// Whether they administer the repository, which `unlock` with `force`
+    /// needs.
+    pub administers: bool,
+}
+
+/// `None` when the actor no longer has the access the session was opened with;
+/// an error when that could not be found out.
+pub type Admission<'a> = BoxFuture<'a, Result<Option<Admitted>>>;
+
+/// The transport's decision about a session, taken anew every time.
+pub trait TransferGate: Send + Sync {
+    /// Whether the session may go on.
+    fn ask(&self) -> Admission<'_>;
+}
+
 /// What one `git-lfs-transfer` session serves.
 pub struct TransferContext<'a> {
     pub db: &'a DatabaseConnection,
@@ -77,10 +101,7 @@ pub struct TransferContext<'a> {
     /// What the client asked for on the command line, and was authorized for.
     pub operation: LfsActionKind,
     pub actor: TransferActor,
-    /// Whether the actor administers the repository, which `unlock` with
-    /// `force` needs. Decided by the transport's gate with the rest of the
-    /// session's access, not here.
-    pub administers: bool,
+    pub gate: &'a dyn TransferGate,
 }
 
 /// One packet off the wire.
@@ -150,6 +171,19 @@ where
         let (verb, operand) = command
             .split_once(' ')
             .map_or((command.as_str(), None), |(verb, rest)| (verb, Some(rest)));
+        let admitted = if matches!(verb, "version" | "quit") {
+            // Neither says anything about the repository.
+            Admitted { administers: false }
+        } else {
+            match still_admitted(ctx).await {
+                Ok(admitted) => admitted,
+                Err((refusal, end)) => {
+                    drain_if_delimited(&mut reader, &request).await?;
+                    out.refuse(&refusal).await?;
+                    return Err(end);
+                }
+            }
+        };
         match verb {
             "version" => {
                 drain_if_delimited(&mut reader, &request).await?;
@@ -184,7 +218,7 @@ where
             }
             "unlock" => {
                 drain_if_delimited(&mut reader, &request).await?;
-                unlock(&mut out, ctx, &request, operand).await?;
+                unlock(&mut out, ctx, admitted, &request, operand).await?;
             }
             "list-lock" => {
                 drain_if_delimited(&mut reader, &request).await?;
@@ -196,6 +230,27 @@ where
                     .await?;
             }
         }
+    }
+}
+
+/// Ask the gate again. Otherwise what to tell the client, and what the session
+/// ends with: nothing it could ask for next would be answered differently.
+async fn still_admitted(
+    ctx: &TransferContext<'_>,
+) -> std::result::Result<Admitted, (Refusal, anyhow::Error)> {
+    match ctx.gate.ask().await {
+        Ok(Some(admitted)) => Ok(admitted),
+        Ok(None) => Err((
+            Refusal::new(403, "you no longer have access to this repository"),
+            rg_git::protocol::ClientRefusal::new(
+                "the access this session was opened with is gone".to_string(),
+            )
+            .into(),
+        )),
+        Err(error) => Err((
+            Refusal::new(503, "server temporarily unavailable; try again later"),
+            error.context("could not check the access of an open LFS session"),
+        )),
     }
 }
 
@@ -399,6 +454,12 @@ where
             ))
             .await;
     }
+    // The object may have been on its way for an hour.
+    if let Err((refusal, end)) = still_admitted(ctx).await {
+        spool.discard().await;
+        out.refuse(&refusal).await?;
+        return Err(end);
+    }
     let spooled = spool.finish().await?;
     match accept_spooled(
         ctx.db,
@@ -561,6 +622,7 @@ where
 async fn unlock<W>(
     out: &mut Out<W>,
     ctx: &TransferContext<'_>,
+    admitted: Admitted,
     request: &Request,
     id: Option<&str>,
 ) -> Result<()>
@@ -577,7 +639,7 @@ where
         .any(|arg| arg == "force" || arg == "force=true");
     // `force` is an administrator's word whether or not the lock turns out to
     // be someone else's — the same rule as `POST …/locks/{id}/unlock`.
-    if force && !ctx.administers {
+    if force && !admitted.administers {
         return out
             .refuse(&Refusal::new(
                 403,
@@ -1019,6 +1081,16 @@ mod tests {
         repo: rg_db::entities::repository::Model,
         user_id: i64,
         limits: crate::storage_quota::StorageLimits,
+        gate: Always,
+    }
+
+    /// A gate that keeps to one answer.
+    struct Always(Option<Admitted>);
+
+    impl TransferGate for Always {
+        fn ask(&self) -> Admission<'_> {
+            Box::pin(std::future::ready(Ok(self.0)))
+        }
     }
 
     async fn fixture() -> Fixture {
@@ -1060,6 +1132,7 @@ mod tests {
             repo,
             user_id: user.id,
             limits: Default::default(),
+            gate: Always(Some(Admitted { administers: false })),
             dir,
         }
     }
@@ -1076,7 +1149,7 @@ mod tests {
                 repo_name: "assets",
                 operation,
                 actor,
-                administers: false,
+                gate: &self.gate,
             }
         }
 
@@ -1545,8 +1618,9 @@ mod tests {
         .await
         .unwrap();
 
+        let gate = Always(Some(Admitted { administers: true }));
         let administrator = TransferContext {
-            administers: true,
+            gate: &gate,
             ..f.context(LfsActionKind::Upload, f.user())
         };
         let id = lock.id.clone();
@@ -1562,6 +1636,35 @@ mod tests {
             .await
             .unwrap();
         assert!(page.locks.is_empty(), "the forced unlock left the lock");
+    }
+
+    /// "I could not find out" is neither an admission nor a verdict on the
+    /// client: it is told to come back, and the session ends as our failure.
+    #[tokio::test]
+    async fn a_gate_that_cannot_answer_ends_the_session_as_the_servers_failure() {
+        struct Broken;
+        impl TransferGate for Broken {
+            fn ask(&self) -> Admission<'_> {
+                Box::pin(std::future::ready(Err(anyhow::anyhow!(
+                    "db: connection lost"
+                ))))
+            }
+        }
+
+        let f = fixture().await;
+        let context = TransferContext {
+            gate: &Broken,
+            ..f.context(LfsActionKind::Download, f.user())
+        };
+        let ended = session(context, |mut c| async move {
+            c.handshake().await;
+            let answer = c.send("list-lock", &[]).await;
+            assert_eq!(answer.status(), "status 503", "{answer:?}");
+            assert!(!format!("{answer:?}").contains("connection lost"));
+        })
+        .await
+        .expect_err("the session goes on without an answer");
+        assert!(rg_git::protocol::client_refusal(&ended).is_none());
     }
 
     #[tokio::test]

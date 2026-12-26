@@ -137,6 +137,58 @@ pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<PullR
     model.insert(db).await.context("db: create PR")
 }
 
+/// Whether a pull request of `repo_id`, open or not, has the branch
+/// `head_branch` of that repository as its head.
+pub async fn names_head_branch(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    head_branch: &str,
+) -> Result<bool> {
+    let named = with_head_branch(repo_id, head_branch)
+        .count(db)
+        .await
+        .context("db: look up the pull requests of a branch")?;
+    Ok(named > 0)
+}
+
+/// Whether a pull request of `repo_id`, open or not, has its branch
+/// `head_branch` as its head and says that it was written on another server.
+pub async fn has_external_with_head(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    head_branch: &str,
+) -> Result<bool> {
+    let external = with_head_branch(repo_id, head_branch)
+        .filter(pull_request::Column::HeadIsExternal.eq(true))
+        .count(db)
+        .await
+        .context("db: look up the external pull requests of a branch")?;
+    Ok(external > 0)
+}
+
+/// The pull requests of `repo_id`, open or not, whose head is its branch
+/// `head_branch` and whose CI somebody approved for the commit `head_sha`.
+pub async fn list_ci_approved_with_head(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    head_branch: &str,
+    head_sha: &str,
+) -> Result<Vec<PullRequest>> {
+    with_head_branch(repo_id, head_branch)
+        .filter(pull_request::Column::CiApprovedSha.eq(head_sha))
+        .all(db)
+        .await
+        .context("db: list the approved pull requests of a branch")
+}
+
+/// The pull requests of `repo_id` whose head is its own branch `head_branch`.
+pub(super) fn with_head_branch(repo_id: i64, head_branch: &str) -> Select<PrEntity> {
+    PrEntity::find()
+        .filter(pull_request::Column::RepoId.eq(repo_id))
+        .filter(pull_request::Column::HeadBranch.eq(head_branch))
+        .filter(pull_request::Column::HeadRepoId.is_null())
+}
+
 /// Update a PR.
 pub async fn update(db: &DatabaseConnection, model: ActiveModel) -> Result<PullRequest> {
     model.update(db).await.context("db: update PR")
@@ -244,6 +296,117 @@ fn head_repository_condition(source_repo_id: i64) -> Condition {
         .add(pull_request::Column::HeadRepoId.eq(source_repo_id))
 }
 
+/// What a pull request names a commit as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitRole {
+    Head,
+    Base,
+    Merge,
+    /// Reviewed, commented on, or made by applying a suggestion.
+    Reviewed,
+}
+
+/// A commit one pull request of a repository names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedCommit {
+    pub pr_id: i64,
+    pub number: i64,
+    pub role: CommitRole,
+    pub sha: String,
+}
+
+/// Every commit the pull requests of a repository name: their heads, what a
+/// merged one is diffed from, and the ones reviews and review comments were
+/// written about. As the rows spell them, repeats included.
+pub async fn commits_named_in_repo(
+    db: &DatabaseConnection,
+    repo_id: i64,
+) -> Result<Vec<NamedCommit>> {
+    use crate::entities::{pr_review, review_comment};
+
+    type PrRow = (i64, i64, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<PrRow> = PrEntity::find()
+        .select_only()
+        .column(pull_request::Column::Id)
+        .column(pull_request::Column::Number)
+        .column(pull_request::Column::HeadSha)
+        .column(pull_request::Column::BaseSha)
+        .column(pull_request::Column::MergeCommitSha)
+        .filter(pull_request::Column::RepoId.eq(repo_id))
+        .order_by_asc(pull_request::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list the commits pull requests name")?;
+    let numbers: std::collections::HashMap<i64, i64> =
+        rows.iter().map(|row| (row.0, row.1)).collect();
+    let mut named = Vec::new();
+    for (pr_id, number, head, base, merge) in rows {
+        for (role, sha) in [
+            (CommitRole::Head, head),
+            (CommitRole::Base, base),
+            (CommitRole::Merge, merge),
+        ] {
+            named.extend(sha.map(|sha| NamedCommit {
+                pr_id,
+                number,
+                role,
+                sha,
+            }));
+        }
+    }
+
+    let reviewed: Vec<(i64, String)> = pr_review::Entity::find()
+        .select_only()
+        .column(pr_review::Column::PrId)
+        .column(pr_review::Column::CommitId)
+        .distinct()
+        .filter(pr_review::Column::RepoId.eq(repo_id))
+        .filter(pr_review::Column::CommitId.is_not_null())
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list the commits reviews name")?;
+    let in_repo = || {
+        sea_orm::sea_query::Query::select()
+            .column(pull_request::Column::Id)
+            .from(PrEntity)
+            .and_where(pull_request::Column::RepoId.eq(repo_id))
+            .to_owned()
+    };
+    let mut commented = Vec::new();
+    for column in [
+        review_comment::Column::CommitId,
+        review_comment::Column::SuggestionCommitSha,
+    ] {
+        let shas: Vec<(i64, String)> = review_comment::Entity::find()
+            .select_only()
+            .column(review_comment::Column::PrId)
+            .column(column)
+            .distinct()
+            .filter(review_comment::Column::PrId.in_subquery(in_repo()))
+            .filter(column.is_not_null())
+            .into_tuple()
+            .all(db)
+            .await
+            .context("db: list the commits review comments name")?;
+        commented.extend(shas);
+    }
+    for (pr_id, sha) in reviewed.into_iter().chain(commented) {
+        // A pull request opened since the first query is the next caller's.
+        let Some(&number) = numbers.get(&pr_id) else {
+            continue;
+        };
+        named.push(NamedCommit {
+            pr_id,
+            number,
+            role: CommitRole::Reviewed,
+            sha,
+        });
+    }
+    Ok(named)
+}
+
 /// Open PRs whose head is the named branch of this source repository.
 pub async fn list_open_with_head(
     db: &DatabaseConnection,
@@ -281,6 +444,31 @@ pub async fn list_open_with_head_under(
         .collect())
 }
 
+/// Commits asked about in one statement. SQLite binds at most 32766 values.
+const COMMITS_PER_QUERY: usize = 1000;
+
+/// The merged pull requests of `repo_id` whose merge left their base branch at
+/// one of `commits`.
+pub async fn list_merged_as(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    commits: &[String],
+) -> Result<Vec<PullRequest>> {
+    let mut merged = Vec::new();
+    for commits in commits.chunks(COMMITS_PER_QUERY) {
+        merged.extend(
+            PrEntity::find()
+                .filter(pull_request::Column::RepoId.eq(repo_id))
+                .filter(pull_request::Column::State.eq("merged"))
+                .filter(pull_request::Column::MergeCommitSha.is_in(commits))
+                .all(db)
+                .await
+                .context("db: list the pull requests merged as commits")?,
+        );
+    }
+    Ok(merged)
+}
+
 /// Result of reconciling the open PRs for one source branch.
 #[derive(Debug)]
 pub struct OpenHeadShaRefresh {
@@ -292,6 +480,9 @@ pub struct OpenHeadShaRefresh {
     /// It is still observable so the caller can re-read its authoritative ref
     /// and retry instead of reporting a silently stale refresh as successful.
     pub stale_rows: u64,
+    /// Pull requests left at the head they had because the new one could not be
+    /// put on a ref that keeps it. Not among `open_prs`.
+    pub unheld: std::collections::HashSet<i64>,
 }
 
 /// Replace one open PR head only while it still has the observed value.
@@ -395,6 +586,7 @@ where
     Ok(OpenHeadShaRefresh {
         open_prs,
         stale_rows,
+        unheld: Default::default(),
     })
 }
 
@@ -567,9 +759,13 @@ fn auto_merge_attempt(attempt: &PullRequest) -> Condition {
 }
 
 /// Atomically move an open PR into the short-lived `merging` state.
-pub async fn claim_merge(db: &DatabaseConnection, pr_id: i64) -> Result<bool> {
+///
+/// `strategy` is written with the claim: whoever finishes the merge of a
+/// process that died has nothing else to learn it from.
+pub async fn claim_merge(db: &DatabaseConnection, pr_id: i64, strategy: &str) -> Result<bool> {
     let result = PrEntity::update_many()
         .col_expr(pull_request::Column::State, Expr::value("merging"))
+        .col_expr(pull_request::Column::MergeStrategy, Expr::value(strategy))
         .col_expr(
             pull_request::Column::UpdatedAt,
             Expr::value(chrono::Utc::now()),
@@ -582,9 +778,14 @@ pub async fn claim_merge(db: &DatabaseConnection, pr_id: i64) -> Result<bool> {
     Ok(result.rows_affected == 1)
 }
 
+/// Give a claim back: the merge did not take place.
 pub async fn restore_merge_claim(db: &DatabaseConnection, pr_id: i64) -> Result<()> {
     PrEntity::update_many()
         .col_expr(pull_request::Column::State, Expr::value("open"))
+        .col_expr(
+            pull_request::Column::MergeStrategy,
+            Expr::value(Option::<String>::None),
+        )
         .col_expr(
             pull_request::Column::UpdatedAt,
             Expr::value(chrono::Utc::now()),
@@ -597,26 +798,26 @@ pub async fn restore_merge_claim(db: &DatabaseConnection, pr_id: i64) -> Result<
     Ok(())
 }
 
-/// Recover a merge claim left behind by a crashed process after its lease has
-/// expired. Returns true only when this call restored the PR.
-pub async fn recover_stale_merge_claim(
-    db: &DatabaseConnection,
-    pr_id: i64,
-    cutoff: chrono::DateTime<chrono::Utc>,
-) -> Result<bool> {
-    let result = PrEntity::update_many()
-        .col_expr(pull_request::Column::State, Expr::value("open"))
-        .col_expr(
-            pull_request::Column::UpdatedAt,
-            Expr::value(chrono::Utc::now()),
-        )
-        .filter(pull_request::Column::Id.eq(pr_id))
+/// Pull requests with a merge claimed and not settled, on every repository.
+/// Whether somebody is still at work on one, the row does not say.
+pub async fn list_merging(db: &DatabaseConnection) -> Result<Vec<PullRequest>> {
+    PrEntity::find()
         .filter(pull_request::Column::State.eq("merging"))
-        .filter(pull_request::Column::UpdatedAt.lt(cutoff))
-        .exec(db)
+        .order_by_asc(pull_request::Column::Id)
+        .all(db)
         .await
-        .context("db: recover stale PR merge claim")?;
-    Ok(result.rows_affected == 1)
+        .context("db: list claimed PR merges")
+}
+
+/// The open pull requests opened against one repository.
+pub async fn list_open_in_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<PullRequest>> {
+    PrEntity::find()
+        .filter(pull_request::Column::RepoId.eq(repo_id))
+        .filter(pull_request::Column::State.eq("open"))
+        .order_by_asc(pull_request::Column::Id)
+        .all(db)
+        .await
+        .context("db: list the open pull requests of a repository")
 }
 
 /// Record a maintainer's permission for this PR's CI to run, against the head
@@ -754,6 +955,7 @@ mod head_sha_refresh_tests {
                 merge_commit_sha: Set(None),
                 base_sha: Set(None),
                 head_repo_id: Set(None),
+                head_is_external: Set(false),
                 ci_approved_sha: Set(None),
                 ci_approved_by: Set(None),
                 ci_approved_at: Set(None),

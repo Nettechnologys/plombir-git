@@ -14,6 +14,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -78,26 +80,22 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_imported_assignments_issue")
-                    .table(ImportedAssignments::Table)
-                    .col(ImportedAssignments::IssueId)
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_imported_assignments_pull_request")
-                    .table(ImportedAssignments::Table)
-                    .col(ImportedAssignments::PullRequestId)
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            ImportedAssignments::Table,
+            "idx_imported_assignments_issue",
+            Index::create().col(ImportedAssignments::IssueId).to_owned(),
+        )
+        .await?;
+        create_index_if_absent(
+            manager,
+            ImportedAssignments::Table,
+            "idx_imported_assignments_pull_request",
+            Index::create()
+                .col(ImportedAssignments::PullRequestId)
+                .to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

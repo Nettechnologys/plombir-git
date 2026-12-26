@@ -117,8 +117,9 @@ curl -H "Authorization: Bearer ${TOKEN}" "$BASE_URL/api-docs/openapi.json"
 Repository collaborator, organization membership/team, webhook (repository,
 organization and system), mirror, branch/tag protection, CI secret/environment
 writes, repository transfer/deletion and organization deletion require a browser
-login session with fresh sudo proof. A PATCH containing `is_private` (repository)
-or `visibility` (organization) uses the same rule, including a mixed or no-op patch.
+login session with fresh sudo proof. A PATCH containing `is_private` (repository),
+`visibility` or `members_can_create_repos` (organization) uses the same rule,
+including a mixed or no-op patch.
 Admin unlock/account/org/provider/runner deletion and bot deletion are guarded too.
 MFA-enabled accounts must have proved their current factor. Failure is `403` with
 `error.reason = "sudo_required"`; a revoked session is `401 session_revoked`.
@@ -126,6 +127,21 @@ Resource authorization precedes this check, preserving the private/missing 404 e
 PATs are rejected on these writes regardless of scope; clients must not retry with a
 PAT or treat the refusal as success. Ordinary operations, CI variables and emergency
 credential revocation retain their existing role/scope contract.
+
+### What a text field accepts
+
+The limits are the same on SQLite, PostgreSQL and MySQL, and past them the
+answer is a `400` that names the field:
+
+- a title or a name holds 255 characters, a body 65 536;
+- a new branch or tag holds 255 bytes, `refs/heads/` or `refs/tags/` included.
+  `git push` refuses a longer one too. A longer ref that already exists can
+  still be read, pushed to and deleted;
+- no text contains a NUL character (`\u0000` in JSON, `%00` in an address). A
+  file may hold one, whether it is written through the contents API or uploaded
+  — a release asset, an LFS object, an artifact, a package — and whatever
+  `Content-Type` it is sent with. Its name may not, and neither may the
+  description or another field read out of a package.
 
 ### Repository overview (0.4.4)
 
@@ -173,5 +189,36 @@ requests at the same time as well. An administrator locked out after failed
 sign-ins still counts. If the only administrator is locked out or cannot sign
 in, run `plombir-git create-admin` on the host to promote or create another.
 
+Where one string names a person (`allowed_push_users`, `allowed_users`,
+`allowed_approvers`, an issue's `assignee`), it is a username, also when it
+consists of digits: `"12345"` is the account called 12345. An id is written
+`"#12345"`, or sent in the field made for it (`allowed_push_user_ids`,
+`allowed_user_ids`, `allowed_approver_ids`, `assignee_id`, `user_id`).
+
 Team membership creation now rejects a user who is not a current organization
 member with `400`; removal from the organization deletes its team grants atomically.
+Adding a user who is already a member of the organization or of the team, and
+creating a team whose name the organization already uses, answer `409` and change
+nothing. `PATCH /orgs/{name}/members/{user_id}` with `{"role": "owner" | "admin" |
+"member"}` changes a role; `DELETE /orgs/{name}/membership` takes the caller out.
+Both ask for the same recent sign-in as the other membership writes, and both
+answer `409` when they would leave the organization without an owner.
+
+`GET /repos/{owner}/{name}/collaborators/{id}/left-access` and
+`GET /orgs/{name}/members/{user_id}/left-access` list what a person would leave
+behind: `left` is what a removal can take along, `unattributed` what has no recorded
+author and stays. `?revoke_left_access=true` on the matching `DELETE` removes the
+person and everything in `left` in one transaction and answers `200` with `revoked`.
+Without the parameter both `DELETE`s behave as before. Webhooks and mirrors carry
+`created_by_id`, `null` when their author is not known. The right to remove a member
+or change a role is decided when the change is made: a role that changed while the
+request was on its way answers `403` or `409`.
+
+`GET /orgs` lists the caller's organizations with `viewer_role` and
+`viewer_can_create_repositories`, and `GET /orgs/{name}` answers a member the same
+two; `POST /repos`, a fork, a transfer or an import into an organization where the
+latter is `false` is refused with `403`. It is `true` for owners and admins, and
+for members once an owner sends `{"members_can_create_repos": true}` to
+`PATCH /orgs/{name}`. Only owners receive that field back; from anybody else a
+patch that contains it is refused whole with `403`. A name that still redirects to
+another repository is refused to a member with `403` even then.

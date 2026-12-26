@@ -173,4 +173,22 @@ settings list the locks (**LFS locks**) and show what the LFS store holds
 (**LFS storage**): its size, its objects, and the objects no branch, tag or
 pull request points at any more, which an administrator can remove. Objects
 uploaded in the last 24 hours are never offered, since a push uploads them
-before it moves its ref.
+before it moves its ref. A file counts as pointing at an object whenever
+git-lfs would read it so, blank lines included, and also when it only looks like
+a pointer: one with its lines out of order, or one padded with spaces. The first
+1024 bytes of a file decide, and files above 1 MiB are never taken for one. When
+in doubt the object stays.
+
+The server looks at the refs again right before it removes anything, and keeps
+the objects if they changed. An edit made in the browser or through the API, and
+an applied suggestion, answer `409` when the file would point at an object that
+is being removed at that moment: upload the object again and retry.
+
+A fork gets its own copy of the LFS objects its branches and tags point at,
+tip or history. Objects only the source's store holds do not come along: what a
+force-push took back, what only a pull request points at, what was uploaded and
+never committed. The fork appears once it has all of them. If the source has
+lost one that the fork's history points at, forking answers `409`: after a
+clean-up that ran at the same time a second attempt succeeds or no longer needs
+the object, while bytes missing from the source's storage have to be restored
+there first.

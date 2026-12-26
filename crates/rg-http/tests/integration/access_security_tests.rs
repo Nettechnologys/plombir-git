@@ -352,7 +352,7 @@ fn sensitive_administration_doors_keep_their_session_proof_extractor() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
     for (file, handlers) in [
         ("collaborators", "add_collaborator update_permission remove_collaborator"),
-        ("orgs", "delete_org add_org_member remove_org_member create_team delete_team add_team_member remove_team_member update_org"),
+        ("orgs", "delete_org add_org_member change_org_member_role remove_org_member leave_org create_team delete_team add_team_member remove_team_member update_org"),
         ("repos", "delete_repo_handler transfer_repo_handler update_repo_handler"),
         ("webhooks", "create_webhook update_webhook delete_webhook org_create org_update org_delete system_create system_update system_delete"),
         ("mirrors", "create_mirror update_mirror delete_mirror"),

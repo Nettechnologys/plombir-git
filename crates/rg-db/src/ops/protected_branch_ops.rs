@@ -83,6 +83,17 @@ pub async fn create_with_push_grants(
     model: ActiveModel,
     allowed_push_user_ids: Option<Vec<i64>>,
 ) -> Result<ProtectedBranch> {
+    crate::contention::retry_transaction("create a branch rule", || {
+        create_with_push_grants_once(db, model.clone(), allowed_push_user_ids.clone())
+    })
+    .await
+}
+
+async fn create_with_push_grants_once(
+    db: &DatabaseConnection,
+    model: ActiveModel,
+    allowed_push_user_ids: Option<Vec<i64>>,
+) -> Result<ProtectedBranch> {
     let transaction = db
         .begin()
         .await
@@ -141,6 +152,17 @@ pub async fn create_with_push_grants(
 /// the repository the caller was authorized for instead of trusting a stale
 /// active model.
 pub async fn update_with_push_grants(
+    db: &DatabaseConnection,
+    model: ProtectedBranch,
+    allowed_push_user_ids: Option<Vec<i64>>,
+) -> Result<Option<ProtectedBranch>> {
+    crate::contention::retry_transaction("update a branch rule", || {
+        update_with_push_grants_once(db, model.clone(), allowed_push_user_ids.clone())
+    })
+    .await
+}
+
+async fn update_with_push_grants_once(
     db: &DatabaseConnection,
     model: ProtectedBranch,
     allowed_push_user_ids: Option<Vec<i64>>,
@@ -287,6 +309,10 @@ pub async fn update_with_push_grants(
 /// `rows_affected` is what stops a route from confirming a deletion that a
 /// concurrent request had already performed.
 pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a branch rule", || delete_by_id_once(db, id)).await
+}
+
+async fn delete_by_id_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
     let transaction = db.begin().await?;
     PbEntity::update_many()
         .col_expr(

@@ -4,6 +4,8 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
+pub mod commit_in_flight;
+
 /// A migrated SQLite database at `db_path`, without running the migration chain
 /// for it.
 ///

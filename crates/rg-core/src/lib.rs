@@ -27,6 +27,7 @@ pub mod collaborator;
 pub mod issue;
 pub mod issue_template;
 pub mod label;
+pub mod left_access; // What somebody removed leaves working behind them
 pub mod notification;
 pub mod pull_request;
 pub mod push_hooks; // Transport-neutral post-push hooks (HTTP + SSH both call these)
@@ -58,6 +59,7 @@ pub mod lfs;
 pub mod list_state; // The `?state=` filter every issue / PR / milestone listing parses
 pub mod namespace; // Which first path segments the application already answers for
 pub mod net; // SSRF-hardened outbound HTTP for user-supplied URLs
+pub mod operation_lock; // Who may move the bytes of a repository, account or organization, or merge a pull request
 pub mod platform;
 pub mod retention; // Bounded windows for the tables every event appends to
 pub mod search; // Cross-platform abstractions
@@ -75,6 +77,8 @@ pub mod error; // Domain error types (CoreError)
 pub mod git_sessions;
 pub mod metrics_hook; // Observer hooks so the HTTP layer can meter core-crate events
 
+#[cfg(all(test, unix))]
+mod operation_lock_fault_tests; // What happens where locking a file fails
 #[cfg(test)]
 pub(crate) mod test_support; // Fixtures shared by unit tests of several services
 

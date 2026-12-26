@@ -4,7 +4,7 @@ use sea_orm::{
 use sea_orm_migration::MigratorTrait;
 
 use super::{backfill_owner_roles, NAME};
-use rg_db::entities::{audit_log, organization_member};
+use rg_db::entities::{audit_log, organization, organization_member};
 
 struct TempDb {
     path: std::path::PathBuf,
@@ -47,10 +47,35 @@ async fn user(db: &DatabaseConnection, name: &str) -> i64 {
 /// An organization owned by `owner` in `owner_id`, with its membership left as
 /// `role` — or removed altogether, the state an admin could leave it in on an
 /// earlier release.
+///
+/// Not `org_ops::create_org`: that reads the row back with every column of
+/// today's entity, and half of these tests run on the schema of the migration.
 async fn org(db: &DatabaseConnection, name: &str, owner: i64, role: Option<&str>) -> i64 {
-    let org = rg_db::ops::org_ops::create_org(db, name, None, None, owner, "private")
-        .await
-        .expect("create organization");
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let now = chrono::Utc::now();
+    let org_id = organization::Entity::insert(organization::ActiveModel {
+        name: Set(name.to_string()),
+        owner_id: Set(owner),
+        visibility: Set("private".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    })
+    .exec(db)
+    .await
+    .expect("create organization")
+    .last_insert_id;
+    organization_member::ActiveModel {
+        org_id: Set(org_id),
+        user_id: Set(owner),
+        role: Set("owner".to_string()),
+        created_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("add the creator as the owner");
     match role {
         Some("owner") => {}
         Some(role) => {
@@ -59,20 +84,20 @@ async fn org(db: &DatabaseConnection, name: &str, owner: i64, role: Option<&str>
                     organization_member::Column::Role,
                     sea_orm::sea_query::Expr::value(role),
                 )
-                .filter(organization_member::Column::OrgId.eq(org.id))
+                .filter(organization_member::Column::OrgId.eq(org_id))
                 .exec(db)
                 .await
                 .expect("demote the creator");
         }
         None => {
             organization_member::Entity::delete_many()
-                .filter(organization_member::Column::OrgId.eq(org.id))
+                .filter(organization_member::Column::OrgId.eq(org_id))
                 .exec(db)
                 .await
                 .expect("remove the creator");
         }
     }
-    org.id
+    org_id
 }
 
 async fn owners(db: &DatabaseConnection, org_id: i64) -> Vec<organization_member::Model> {

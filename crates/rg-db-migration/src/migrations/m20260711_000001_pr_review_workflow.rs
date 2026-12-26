@@ -2,6 +2,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -108,18 +110,18 @@ impl MigrationTrait for Migration {
                         .to_owned(),
                 )
                 .await?;
-            manager
-                .create_index(
-                    Index::create()
-                        .name("idx_pr_reviewer_request_unique")
-                        .table(PrReviewerRequests::Table)
-                        .col(PrReviewerRequests::PrId)
-                        .col(PrReviewerRequests::ReviewerId)
-                        .unique()
-                        .to_owned(),
-                )
-                .await?;
         }
+        create_index_if_absent(
+            manager,
+            PrReviewerRequests::Table,
+            "idx_pr_reviewer_request_unique",
+            Index::create()
+                .col(PrReviewerRequests::PrId)
+                .col(PrReviewerRequests::ReviewerId)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

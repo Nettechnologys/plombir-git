@@ -176,7 +176,7 @@ async fn confirm_first_factor(
         confirm_directory_password(state, headers, user, password).await?;
         return Ok("ldap");
     }
-    if !crate::api::mfa::has_local_password(user) {
+    if !user.has_local_password() {
         return Err(AppError::bad_request(format!(
             "this account signs in through {}; sign in again through it, or use a passkey",
             user.auth_provider
@@ -225,9 +225,9 @@ async fn confirm_directory_password(
         },
     };
     let (ip_address, user_agent) = crate::api::audit::extract_ip_and_ua(headers);
-    let attempt = rg_core::auth::lockout::settle_password_attempt(
+    let attempt = rg_core::auth::lockout::settle_directory_attempt(
         &state.db,
-        Some(user),
+        user,
         bound,
         rg_core::auth::lockout::AttemptOrigin {
             login: &user.username,

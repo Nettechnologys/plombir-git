@@ -23,23 +23,16 @@
 //! `staging_registry_is_the_only_producer_of_tmp_paths` is what keeps a new
 //! area from being spelled past it.
 //!
-//! Not every spool can live under `.tmp/`. Five more producers write theirs
+//! Not every spool can live under `.tmp/`. Four more producers write theirs
 //! *beside* the destination — an LFS object (uploaded, or fetched by an
 //! import), a CI cache archive, any blob a local backend writes, an audit
-//! archive, the rollback copy of an attachment being deleted. For the first four the reason is that publishing is a rename,
-//! and a rename that stays inside one directory cannot fail across a device
+//! archive. The reason is that publishing is a rename, and a rename that stays inside one directory cannot fail across a device
 //! boundary the way a move out of `<repo_root>/.tmp/` onto a bind-mounted
 //! volume can. That is a deliberate and correct choice, so [`StagingArea`] must
 //! not swallow them: their roots are per-repository (`<owner>.lfs/<repo>`,
 //! `_ci_cache/<repo_id>`) or configured somewhere else entirely. They get
 //! [`SiblingSpool`] instead — the same pair of halves, a namer the producer
 //! calls and a matcher the sweep asks, so the two cannot drift apart.
-//!
-//! The fifth is there for the opposite reason: it is never renamed anywhere,
-//! and it used to be written into the system temp directory — a tree under no
-//! Plombir Git root, which nothing here can sweep and which is a tmpfs on a
-//! typical deployment. Putting it beside the blob it protects is what brings it
-//! inside the walk.
 //!
 //! Two more producers stage neither a file nor a rename but a whole *tree*: an
 //! import clones the upstream — and, separately, its wiki — into a directory
@@ -69,8 +62,7 @@
 //! repository per interrupted request, under a name nothing would ever read
 //! again, on what is a tmpfs share of RAM on a typical deployment.
 //! [`worktree_staging_name`] brings them beside the bare repository they are
-//! cloned from, which is the same move [`attachment_backup_spool_name`] made
-//! and for the same reason: inside a root this sweep already walks.
+//! cloned from, inside a root this sweep already walks.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -198,18 +190,16 @@ pub fn audit_archive_spool_name(archive_id: uuid::Uuid) -> String {
     format!(".audit-{archive_id}.tmp")
 }
 
-/// The copy `attachment::delete_attachment` keeps of a blob while it deletes
-/// it, so a metadata delete that fails can put the bytes back.
+/// Whether `name` is a copy that v0.4.6 and older made of an attachment's file
+/// while they deleted it, `.attachment-backup-<uuid>.tmp` beside the file.
 ///
-/// Written beside the blob it protects rather than in the system temp
-/// directory, which is where it used to go. `TMPDIR` is under no Plombir Git
-/// root, so nothing swept it — and on a typical deployment `/tmp` is a tmpfs,
-/// which makes a leaked 100 MiB copy memory rather than disk. Beside the blob
-/// it is inside the tree [`sweep_stale_sibling_spools`] walks, and it inherits
-/// the storage directory's permissions instead of a directory every other
-/// process on the host can read.
-pub fn attachment_backup_spool_name(backup_id: uuid::Uuid) -> String {
-    format!(".attachment-backup-{backup_id}.tmp")
+/// Not a [`SiblingSpool`], although it looks like one: it can be the last copy
+/// of the file, and only the database knows. So the sweep leaves it alone, and
+/// `attachment::settle_deletion_copies` puts it back or deletes it.
+pub fn is_attachment_deletion_copy(name: &str) -> bool {
+    name.strip_prefix(".attachment-backup-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|copy_id| uuid::Uuid::parse_str(copy_id).is_ok())
 }
 
 /// One family of spool written next to its destination instead of under
@@ -242,11 +232,6 @@ pub enum SiblingSpool {
     BlobWrite,
     /// `.audit-<uuid>.tmp` in the audit archive directory.
     AuditArchive,
-    /// `.attachment-backup-<uuid>.tmp` beside an attachment blob being deleted,
-    /// up to `attachment::MAX_ATTACHMENT_SIZE`. The only family here that is
-    /// never renamed into place: it is a rollback copy, restored through the
-    /// storage backend and otherwise dropped.
-    AttachmentBackup,
 }
 
 impl SiblingSpool {
@@ -258,7 +243,6 @@ impl SiblingSpool {
         SiblingSpool::CiCacheArchive,
         SiblingSpool::BlobWrite,
         SiblingSpool::AuditArchive,
-        SiblingSpool::AttachmentBackup,
     ];
 
     /// Whether `name` is a spool of this family.
@@ -313,10 +297,6 @@ impl SiblingSpool {
                 .strip_prefix(".audit-")
                 .and_then(|rest| rest.strip_suffix(".tmp"))
                 .is_some_and(|archive_id| uuid::Uuid::parse_str(archive_id).is_ok()),
-            SiblingSpool::AttachmentBackup => name
-                .strip_prefix(".attachment-backup-")
-                .and_then(|rest| rest.strip_suffix(".tmp"))
-                .is_some_and(|backup_id| uuid::Uuid::parse_str(backup_id).is_ok()),
         }
     }
 }
@@ -908,8 +888,8 @@ async fn staging_tree_age(path: &Path, metadata: &std::fs::Metadata) -> Option<D
 #[cfg(test)]
 mod tests {
     use super::{
-        attachment_backup_spool_name, audit_archive_spool_name, blob_write_spool_name,
-        import_clone_staging_name, import_wiki_clone_staging_name, is_sibling_spool,
+        audit_archive_spool_name, blob_write_spool_name, import_clone_staging_name,
+        import_wiki_clone_staging_name, is_attachment_deletion_copy, is_sibling_spool,
         is_sibling_spool_tree, lfs_compressed_spool_name, lfs_object_fetch_spool_name,
         lfs_object_spool_name, sweep_stale_spools, worktree_staging_name, worktree_staging_path,
         SiblingSpool, SiblingSpoolTree, StagingArea, SweepReport, WorktreePurpose,
@@ -1219,10 +1199,6 @@ mod tests {
                 SiblingSpool::AuditArchive,
                 audit_archive_spool_name(write_id),
             ),
-            (
-                SiblingSpool::AttachmentBackup,
-                attachment_backup_spool_name(write_id),
-            ),
         ];
 
         for (family, name) in &named {
@@ -1318,7 +1294,7 @@ mod tests {
             "audit-20260908T101500-00000000-0000-0000-0000-000000000000.ndjson.zst",
             ".audit-.tmp",
             ".audit-1234.tmp",
-            // The attachment rollback copy's shape without a real id, and an
+            // The shape of an attachment's deletion copy without a real id, and an
             // attachment a user uploaded under a name that imitates one — the
             // leading dot is not decoration, it is half of what makes the name
             // ours rather than a stored object's.
@@ -1329,6 +1305,10 @@ mod tests {
             assert!(
                 !is_sibling_spool(innocent),
                 "the sweep would have deleted {innocent}"
+            );
+            assert!(
+                !is_attachment_deletion_copy(innocent),
+                "{innocent} would have passed for the copy of a deleted attachment"
             );
         }
     }
@@ -1389,12 +1369,13 @@ mod tests {
         let fresh_audit = archives.join(audit_archive_spool_name(uuid::Uuid::new_v4()));
         let live_audit = archives.join("audit-20260908T101500-x.ndjson.zst");
 
-        // Attachment rollback copy: beside the attachment blob it protects,
-        // which is where it went instead of the system temp directory.
+        // The copy an older version made of an attachment it was deleting may
+        // be the last one, so it is not this sweep's however old it is.
         let attachments = root.join("attachments").join("7").join("evidence");
         std::fs::create_dir_all(&attachments).expect("attachment directory");
-        let stale_backup = attachments.join(attachment_backup_spool_name(uuid::Uuid::new_v4()));
-        let fresh_backup = attachments.join(attachment_backup_spool_name(uuid::Uuid::new_v4()));
+        let deletion_copy = format!(".attachment-backup-{}.tmp", uuid::Uuid::new_v4());
+        assert!(is_attachment_deletion_copy(&deletion_copy));
+        let deletion_copy = attachments.join(deletion_copy);
         let live_attachment = attachments.join("evidence.txt");
 
         let stale = [
@@ -1405,7 +1386,6 @@ mod tests {
             &stale_cache,
             &stale_blob,
             &stale_audit,
-            &stale_backup,
         ];
         let fresh = [
             &fresh_lfs,
@@ -1413,7 +1393,6 @@ mod tests {
             &fresh_cache,
             &fresh_blob,
             &fresh_audit,
-            &fresh_backup,
         ];
         let live = [
             &live_object,
@@ -1422,6 +1401,7 @@ mod tests {
             &live_blob,
             &live_audit,
             &live_attachment,
+            &deletion_copy,
         ];
         for path in stale.iter().chain(fresh.iter()).chain(live.iter()) {
             if !path.exists() {

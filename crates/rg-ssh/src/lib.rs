@@ -15,6 +15,7 @@ use russh::{Channel, ChannelId, ChannelStream};
 use sea_orm::DatabaseConnection;
 use tokio::io::AsyncWriteExt;
 
+use rg_core::db::DbPools;
 use rg_git::io_timeout::{is_idle_timeout, IdleTimeout};
 use rg_git::protocol::receive_pack::{
     handle_receive_pack_stream_with_rejections, AppliedRefUpdates, PushPolicy, ReceivePackOutcome,
@@ -1499,7 +1500,7 @@ impl Handler for SshHandler {
 
         let receive_pack_context = if service == "git-receive-pack" {
             match load_receive_pack_context(
-                db,
+                &rg_core::db::Db::new(db.clone(), self.shared.db_write.as_ref().clone()),
                 &repo_path,
                 self.authenticated_identity
                     .as_ref()
@@ -2108,25 +2109,6 @@ impl SshHandler {
         let Ok((owner, repo_name)) = parse_repo_owner_name(&repo_path) else {
             return refuse(session, &GitServiceError::RepositoryNotFound, &repo_path);
         };
-        // `git lfs unlock --force` takes someone else's lock away, which the
-        // HTTP locking API reserves to an administrator; asked here, with the
-        // rest of the session's access.
-        let administers = match actor {
-            TransferActor::User { user_id } if operation == LfsActionKind::Upload => {
-                match rg_core::repo::service::can_admin_repo(db, &repo, Some(user_id)).await {
-                    Ok(administers) => administers,
-                    Err(error) => {
-                        return refuse(
-                            session,
-                            &GitServiceError::ServerUnavailable(error),
-                            &repo_path,
-                        )
-                    }
-                }
-            }
-            _ => false,
-        };
-
         // No place in the git-session limiter: that one bounds `git` child
         // processes, and this runs none — it is the HTTP LFS API's work on
         // another socket, which that limiter does not count either. Charging
@@ -2161,7 +2143,13 @@ impl SshHandler {
                 repo_name: &repo_name,
                 operation,
                 actor,
-                administers,
+                gate: &OpenTransfer {
+                    db: &shared.db,
+                    service,
+                    repo_path: &repo_path,
+                    repo_id: repo.id,
+                    identity: identity.as_ref(),
+                },
             };
             let result = rg_core::lfs::transfer::serve(&mut stream, &context).await;
             match &result {
@@ -2519,16 +2507,55 @@ async fn authorize_git_service(
     Ok(repo)
 }
 
+/// The gate of a `git-lfs-transfer` session that is already open: the question
+/// its `exec` was admitted by, asked again.
+struct OpenTransfer<'a> {
+    db: &'a DatabaseConnection,
+    service: &'static str,
+    repo_path: &'a str,
+    /// The repository the session was opened on. Its path may come to name
+    /// another one.
+    repo_id: i64,
+    identity: Option<&'a AuthenticatedIdentity>,
+}
+
+impl rg_core::lfs::transfer::TransferGate for OpenTransfer<'_> {
+    fn ask(&self) -> rg_core::lfs::transfer::Admission<'_> {
+        Box::pin(async move {
+            let repo =
+                match authorize_git_service(self.db, self.service, self.repo_path, self.identity)
+                    .await
+                {
+                    Ok(repo) if repo.id == self.repo_id => repo,
+                    Ok(_) => return Ok(None),
+                    Err(GitServiceError::ServerUnavailable(error)) => return Err(error),
+                    Err(_) => return Ok(None),
+                };
+            // `git lfs unlock --force` takes someone else's lock away, which
+            // the HTTP locking API reserves to an administrator.
+            let administers = match self.identity {
+                Some(AuthenticatedIdentity::User { user_id, .. })
+                    if self.service == "git-receive-pack" =>
+                {
+                    rg_core::repo::service::can_admin_repo(self.db, &repo, Some(*user_id)).await?
+                }
+                _ => false,
+            };
+            Ok(Some(rg_core::lfs::transfer::Admitted { administers }))
+        })
+    }
+}
+
 /// Build the extra receive-pack policy context without letting a failed lookup
 /// tear down the SSH connection as an opaque handler error.
 async fn load_receive_pack_context(
-    db: &DatabaseConnection,
+    db: &rg_core::db::Db,
     repo_path: &str,
     actor_id: Option<i64>,
 ) -> std::result::Result<ReceivePackContext, GitServiceError> {
     let (owner, repo_name) =
         parse_repo_owner_name(repo_path).map_err(|_| GitServiceError::RepositoryNotFound)?;
-    let repo = rg_core::repo::service::find_repo_by_owner_name(db, &owner, &repo_name)
+    let repo = rg_core::repo::service::find_repo_by_owner_name(db.read(), &owner, &repo_name)
         .await
         .map_err(GitServiceError::ServerUnavailable)?
         .ok_or(GitServiceError::RepositoryNotFound)?;

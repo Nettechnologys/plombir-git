@@ -10,6 +10,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -61,18 +63,17 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .unique()
-                    .name(UNIQUE_GROUP)
-                    .table(PipelineConcurrencyLocks::Table)
-                    .col(PipelineConcurrencyLocks::RepoId)
-                    .col(PipelineConcurrencyLocks::GroupName)
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            PipelineConcurrencyLocks::Table,
+            UNIQUE_GROUP,
+            Index::create()
+                .unique()
+                .col(PipelineConcurrencyLocks::RepoId)
+                .col(PipelineConcurrencyLocks::GroupName)
+                .to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

@@ -1640,7 +1640,15 @@ async fn init_storage(settings: &mut ServeSettings) -> anyhow::Result<ServeStora
     .await
     .map_err(|e| dbconn::annotate_db_open_error(e, &db_url))?;
 
-    recover_interrupted_storage(&db, &repo_root).await;
+    // What the previous run left is settled now, before the first request. Where
+    // no operation lock tells whether somebody is still working on it, it is
+    // settled when nobody else can be, and otherwise once its age says so.
+    let settled_after = if server_db.excludes_other_processes() {
+        std::time::Duration::ZERO
+    } else {
+        rg_core::deletion_recovery::INTERRUPTED_DELETION_AGE
+    };
+    recover_interrupted_storage(&db, &repo_root, settled_after).await;
 
     // ── At-rest encryption key preflight ──────────────────────────
     // Refuse to serve with a key that cannot open what is already stored. On a
@@ -1710,26 +1718,35 @@ async fn sweep_stale_spools(repo_root: &Path) {
 ///
 /// The spool sweep retires drafts; this pass finishes journalled deletions,
 /// moves, repository creations and attachment publications. Deletes and moves
-/// carry a marker that decides whether bytes return or stay retired. A create
+/// carry a marker that decides whether bytes return or stay retired, and a
+/// repository whose marker is missing is looked up instead. A create
 /// is the inverse: it claims the final Git path before inserting its row, and a
 /// process can die after that insert but before its marker write. The pass
 /// therefore runs only after migrations and asks the database before it removes
 /// a create path. Failure is never guessed through: the entry and path remain
 /// for the next start or an operator.
-async fn recover_interrupted_storage(db: &rg_db::DatabaseConnection, repo_root: &Path) {
-    let recovered = rg_core::deletion_recovery::recover_interrupted_storage_at(
-        db,
-        repo_root,
-        rg_core::deletion_recovery::INTERRUPTED_DELETION_AGE,
-    )
-    .await;
+async fn recover_interrupted_storage(
+    db: &rg_db::DatabaseConnection,
+    repo_root: &Path,
+    older_than: std::time::Duration,
+) {
+    let recovered =
+        rg_core::deletion_recovery::recover_interrupted_storage_at(db, repo_root, older_than).await;
+    report_recovery(recovered);
+}
+
+fn report_recovery(recovered: rg_core::deletion_recovery::RecoveryReport) {
     if recovered != rg_core::deletion_recovery::RecoveryReport::default() {
         tracing::info!(
             restored = recovered.restored,
             destroyed = recovered.destroyed,
+            tombstoned = recovered.tombstoned,
             kept = recovered.kept,
             discarded_creations = recovered.discarded_creations,
             discarded_publications = recovered.discarded_publications,
+            released_leases = recovered.released_leases,
+            finished_retirements = recovered.finished_retirements,
+            reopened_retirements = recovered.reopened_retirements,
             retained = recovered.retained,
             failed = recovered.failed,
             "finished storage mutations a previous run did not survive"
@@ -1802,10 +1819,44 @@ fn spawn_maintenance_tasks(
         storage.repo_root.clone(),
         shutdown_rx.clone(),
     )];
+    workers.push(spawn_recovery_watch(storage, shutdown_rx));
     workers.extend(spawn_audit_archiver(cfg, storage, shutdown_rx)?);
     workers.extend(spawn_db_backup(cfg, storage, shutdown_rx)?);
     workers.extend(spawn_retention(cfg, storage, shutdown_rx)?);
     Ok(workers)
+}
+
+/// How often a running server looks for operations that nobody finished.
+const RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Finish the moves and deletions that died while this server was running.
+///
+/// The process that ran them can be another server of this database, or the one
+/// this server replaced and that went on for a while. Without this, a
+/// repository whose move died with it answered `500` until somebody restarted a
+/// server (F72). It also finishes what this server itself could not put back.
+fn spawn_recovery_watch(
+    storage: &ServeStorage,
+    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let db = storage.db.clone();
+    let repo_root = storage.repo_root.clone();
+    let mut shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let mut watch = rg_core::deletion_recovery::RecoveryWatch::default();
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(RECOVERY_INTERVAL) => {}
+                _ = shutdown.changed() => return,
+            }
+            let recovered = watch.pass(&db, &repo_root).await;
+            // An operation under way is no news every minute.
+            report_recovery(rg_core::deletion_recovery::RecoveryReport {
+                retained: 0,
+                ..recovered
+            });
+        }
+    })
 }
 
 fn spawn_audit_archiver(

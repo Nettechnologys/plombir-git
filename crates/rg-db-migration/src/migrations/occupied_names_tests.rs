@@ -1,0 +1,563 @@
+//! A migration finds the name of its column or index already taken.
+//!
+//! Its own work, left by an interrupted run, is what `resumable` looks for. A
+//! name says nothing about whose work it is, though: accepting any column
+//! called `head_repo_id` records the migration as applied over a schema it did
+//! not make, and no later start looks again. These tests put something else
+//! under the name first and expect a refusal that leaves the database as it
+//! was (review of card_54ae1f314149 and card_eccda2fd5010, R1).
+
+use std::time::Duration;
+
+use rg_db::test_support::assert_writer_stays_blocked;
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
+use sea_orm_migration::prelude::*;
+
+use super::interrupted_start_tests::{
+    applied, difference, names, seed_before, snapshot, tables, wipe,
+};
+use super::m20260813_000003_oci_tags_name_manifests::move_the_tags_on_mysql;
+use super::m20261226_000003_identifiers_keep_their_case_mysql::case_sensitive_collation;
+use super::resumable::{add_column_if_absent, create_index_if_absent};
+use super::Migrator;
+
+async fn open(url: &str) -> DatabaseConnection {
+    rg_db::connect_with_pool(url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .expect("open the test database")
+}
+
+/// Something under a name that `migration` is about to use.
+struct Occupied {
+    migration: &'static str,
+    /// Run after every migration before it. `{string}` is the type the
+    /// migrations give a column of text without a length, `{cased}` the one of
+    /// a column that tells `A` from `a`.
+    by: &'static [&'static str],
+    /// What the refusal has to name.
+    named: &'static str,
+}
+
+const HEAD_REPO: &str = "m20260511_000001_add_pr_head_repo_id";
+const RUNNER_SCOPE: &str = "m20260901_000001_scope_runners_to_repositories";
+const LFS_COMPRESSION: &str = "m20260427_000001_add_lfs_compression";
+const USER_AUTH: &str = "m20260607_000006_alter_users_auth";
+const OAUTH_UNIQUE: &str = "m20260608_000002_oauth_accounts_unique";
+const INTEGRATION_AUTHOR: &str = "m20261226_000004_integrations_name_their_author";
+const PACKAGE_NAME_KEY: &str = "m20261226_000005_package_name_key";
+const IMPORTED_OBJECTS: &str = "m20261226_000007_imported_objects";
+
+const FOREIGN: &[Occupied] = &[
+    Occupied {
+        migration: HEAD_REPO,
+        by: &["ALTER TABLE pull_requests ADD COLUMN head_repo_id VARCHAR(20) NULL"],
+        named: "head_repo_id",
+    },
+    Occupied {
+        migration: HEAD_REPO,
+        by: &["ALTER TABLE pull_requests ADD COLUMN head_repo_id BIGINT NOT NULL DEFAULT 0"],
+        named: "head_repo_id",
+    },
+    Occupied {
+        migration: HEAD_REPO,
+        by: &["ALTER TABLE pull_requests ADD COLUMN head_repo_id BIGINT NULL DEFAULT 1"],
+        named: "head_repo_id",
+    },
+    Occupied {
+        migration: HEAD_REPO,
+        by: &[
+            "ALTER TABLE pull_requests ADD COLUMN head_repo_id BIGINT NULL",
+            "CREATE INDEX idx_pull_requests_head_repo_id ON pull_requests (repo_id)",
+        ],
+        named: "idx_pull_requests_head_repo_id",
+    },
+    Occupied {
+        migration: IMPORTED_OBJECTS,
+        by: &["ALTER TABLE pull_requests ADD COLUMN head_is_external VARCHAR(20) NULL"],
+        named: "head_is_external",
+    },
+    Occupied {
+        migration: IMPORTED_OBJECTS,
+        by: &[
+            "CREATE TABLE imported_objects (id BIGINT NOT NULL PRIMARY KEY, \
+               repo_id BIGINT NOT NULL)",
+        ],
+        named: "imported_objects",
+    },
+    // Text that reads like something else once its quotes are off: like having
+    // no default, like a cast, like the same word without the quotes in it.
+    Occupied {
+        migration: LFS_COMPRESSION,
+        by: &["ALTER TABLE lfs_objects ADD COLUMN compression {string} NULL DEFAULT 'NULL'"],
+        named: "compression",
+    },
+    Occupied {
+        migration: USER_AUTH,
+        by: &[
+            "ALTER TABLE users ADD COLUMN auth_provider VARCHAR(20) NOT NULL \
+               DEFAULT 'local::x'",
+        ],
+        named: "auth_provider",
+    },
+    Occupied {
+        migration: USER_AUTH,
+        by: &[
+            "ALTER TABLE users ADD COLUMN auth_provider VARCHAR(20) NOT NULL \
+               DEFAULT '''local'''",
+        ],
+        named: "auth_provider",
+    },
+    // Not unique: the migration exists to forbid the second row. The table had
+    // this name until m20260712_000015.
+    Occupied {
+        migration: OAUTH_UNIQUE,
+        by: &["CREATE INDEX uq_oauth_accounts_provider_uid \
+             ON o_auth_accounts (provider, provider_user_id)"],
+        named: "uq_oauth_accounts_provider_uid",
+    },
+    Occupied {
+        migration: OAUTH_UNIQUE,
+        by: &["CREATE UNIQUE INDEX uq_oauth_accounts_provider_uid \
+             ON o_auth_accounts (provider_user_id, provider)"],
+        named: "uq_oauth_accounts_provider_uid",
+    },
+    // A runner that would outlive its repository, without any reference and
+    // with one that does not cascade. (MySQL reads the second as the first.)
+    Occupied {
+        migration: RUNNER_SCOPE,
+        by: &["ALTER TABLE runners ADD COLUMN repo_id BIGINT NULL"],
+        named: "repo_id",
+    },
+    Occupied {
+        migration: RUNNER_SCOPE,
+        by: &["ALTER TABLE runners ADD COLUMN repo_id BIGINT NULL REFERENCES repositories(id)"],
+        named: "repo_id",
+    },
+    // An author that is no account, and one whose deletion would take the
+    // integration along. (MySQL reads the second as the first.)
+    Occupied {
+        migration: INTEGRATION_AUTHOR,
+        by: &["ALTER TABLE webhooks ADD COLUMN created_by_id BIGINT NULL"],
+        named: "created_by_id",
+    },
+    Occupied {
+        migration: INTEGRATION_AUTHOR,
+        by: &[
+            "ALTER TABLE push_mirrors ADD COLUMN created_by_id BIGINT NULL \
+             REFERENCES users(id) ON DELETE CASCADE",
+        ],
+        named: "created_by_id",
+    },
+    Occupied {
+        migration: PACKAGE_NAME_KEY,
+        by: &["ALTER TABLE packages ADD COLUMN protocol_name_key BIGINT NULL"],
+        named: "protocol_name_key",
+    },
+    // An index that lets two packages have one name, and one that would refuse
+    // nothing the migration is about.
+    Occupied {
+        migration: PACKAGE_NAME_KEY,
+        by: &[
+            "ALTER TABLE packages ADD COLUMN protocol_name_key {cased} NULL",
+            "CREATE INDEX uq_packages_registry_protocol_name_key \
+             ON packages (package_registry_id, protocol_name_key)",
+        ],
+        named: "uq_packages_registry_protocol_name_key",
+    },
+    Occupied {
+        migration: PACKAGE_NAME_KEY,
+        by: &[
+            "ALTER TABLE packages ADD COLUMN protocol_name_key {cased} NULL",
+            "CREATE UNIQUE INDEX uq_packages_registry_protocol_name_key \
+             ON packages (package_registry_id, id)",
+        ],
+        named: "uq_packages_registry_protocol_name_key",
+    },
+];
+
+/// The key in a collation that takes `JSONStream` and `jsonstream` for one name,
+/// which only MySQL has.
+const FOLDED_NAME_KEY: Occupied = Occupied {
+    migration: PACKAGE_NAME_KEY,
+    by: &[
+        "ALTER TABLE packages ADD COLUMN protocol_name_key VARCHAR(255) \
+           CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL",
+    ],
+    named: "protocol_name_key",
+};
+
+/// `oci_tag` as an interrupted run leaves it, except that `latest` names
+/// another image than `oci_manifest` says.
+const OTHER_TAG: Occupied = Occupied {
+    migration: "m20260813_000003_oci_tags_name_manifests",
+    by: &[
+        "INSERT INTO oci_manifest (id, oci_repository_id, digest, tag, media_type, size, \
+                                   manifest_json, schema_version, push_by, created_at, updated_at) \
+         VALUES (2, 1, 'sha256:bb', NULL, 'application/json', 2, '{}', 2, 7, \
+                 '2026-01-02 00:00:00', '2026-01-02 00:00:00')",
+        "CREATE TABLE oci_tag (id BIGINT NOT NULL PRIMARY KEY, oci_repository_id BIGINT NOT NULL, \
+                               tag VARCHAR(255) NOT NULL, oci_manifest_id BIGINT NOT NULL, \
+                               created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL)",
+        "CREATE UNIQUE INDEX idx_oci_tag_repo_tag ON oci_tag (oci_repository_id, tag)",
+        "INSERT INTO oci_tag (id, oci_repository_id, tag, oci_manifest_id, created_at, updated_at) \
+         VALUES (1, 1, 'latest', 2, '2026-01-02 00:00:00', '2026-01-02 00:00:00')",
+    ],
+    named: "latest",
+};
+
+/// Apply every migration before `migration`, answering how many that is.
+async fn migrate_up_to(db: &DatabaseConnection, migration: &str) -> usize {
+    let names = names();
+    let before = names
+        .iter()
+        .position(|name| name == migration)
+        .unwrap_or_else(|| panic!("{migration} is not a migration"));
+    Migrator::up(
+        db,
+        Some(<u32 as TryFrom<_>>::try_from(before).expect("fewer than 2^32")),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("apply the migrations before {migration}: {error}"));
+    seed_before(db, migration).await;
+    before
+}
+
+/// Run the statements that take a name, on the database as a migration finds it.
+async fn occupy(db: &DatabaseConnection, by: &[&str]) {
+    let string = match db.get_database_backend() {
+        DatabaseBackend::MySql => "VARCHAR(255)",
+        _ => "VARCHAR",
+    };
+    let cased = match db.get_database_backend() {
+        DatabaseBackend::MySql => {
+            let manager = SchemaManager::new(db);
+            let collation = case_sensitive_collation(manager.get_connection())
+                .await
+                .expect("a collation that keeps case");
+            format!("VARCHAR(255) CHARACTER SET utf8mb4 COLLATE {collation}")
+        }
+        _ => string.to_owned(),
+    };
+    for statement in by {
+        let statement = statement
+            .replace("{string}", string)
+            .replace("{cased}", &cased);
+        db.execute_unprepared(&statement)
+            .await
+            .unwrap_or_else(|error| panic!("`{statement}`: {error}"));
+    }
+}
+
+/// The columns a migration would have made itself, with a default of `NULL`
+/// spelled out: that is no default, and the migration goes on.
+async fn accept_a_default_of_null(db: &DatabaseConnection) {
+    let before = migrate_up_to(db, LFS_COMPRESSION).await;
+    occupy(
+        db,
+        &[
+            "ALTER TABLE lfs_objects ADD COLUMN compression {string} NULL DEFAULT NULL",
+            "ALTER TABLE lfs_objects ADD COLUMN compressed_size BIGINT NULL",
+        ],
+    )
+    .await;
+    Migrator::up(db, Some(1))
+        .await
+        .expect("both columns are what the migration makes");
+    assert_eq!(applied(db).await, before + 1);
+}
+
+#[tokio::test]
+async fn a_default_of_null_is_no_default() {
+    accept_a_default_of_null(&open("sqlite::memory:").await).await;
+}
+
+/// Run `case` on an empty database and answer what went wrong, if anything.
+async fn check_refusal(db: &DatabaseConnection, case: &Occupied) -> Result<(), String> {
+    let before = migrate_up_to(db, case.migration).await;
+    occupy(db, case.by).await;
+    let found = snapshot(db).await;
+
+    let setup = case.by.join("; ");
+    let Err(error) = Migrator::up(db, Some(1)).await else {
+        return Err(format!("{} accepted `{setup}`", case.migration));
+    };
+    let error = error.to_string();
+    if !error.contains(case.named) {
+        return Err(format!("`{setup}` was refused without its name: {error}"));
+    }
+    let left = snapshot(db).await;
+    if left != found {
+        return Err(format!(
+            "refusing `{setup}` changed the database: {}",
+            difference(&found, &left)
+        ));
+    }
+    if applied(db).await != before {
+        return Err(format!("`{setup}` was refused and recorded all the same"));
+    }
+    Ok(())
+}
+
+fn report(wrong: &[String]) {
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_name_taken_by_something_else_stops_the_migration() {
+    let mut wrong = Vec::new();
+    for case in FOREIGN {
+        let db = open("sqlite::memory:").await;
+        wrong.extend(check_refusal(&db, case).await.err());
+    }
+    report(&wrong);
+}
+
+/// The column goes away for good, so the name it holds has to be in the new
+/// table first — and the table naming another image for it does not count (R2).
+#[tokio::test]
+async fn a_tag_that_names_another_image_keeps_the_column_it_came_from() {
+    let db = open("sqlite::memory:").await;
+    report(check_refusal(&db, &OTHER_TAG).await.err().as_slice());
+}
+
+/// Every kind of column and index the migrations add through the helpers, added
+/// twice. The second call meets the server's own account of the first, so a
+/// spelling the comparison does not know shows up here as a false refusal —
+/// on a database where nothing is wrong.
+async fn add_everything_twice(db: &DatabaseConnection) {
+    let manager = SchemaManager::new(db);
+    db.execute_unprepared("CREATE TABLE helper_probe (id BIGINT NOT NULL PRIMARY KEY)")
+        .await
+        .expect("create the probe table");
+    let table = || Alias::new("helper_probe");
+    let column = |name: &str| ColumnDef::new(Alias::new(name));
+    let columns = || {
+        [
+            column("role")
+                .string_len(20)
+                .not_null()
+                .default("Local")
+                .to_owned(),
+            column("dn").string_len(512).null().to_owned(),
+            column("position").string().null().to_owned(),
+            column("codes").text().null().to_owned(),
+            column("enabled")
+                .boolean()
+                .not_null()
+                .default(false)
+                .to_owned(),
+            column("attempts")
+                .integer()
+                .not_null()
+                .default(0)
+                .to_owned(),
+            column("repo").big_integer().null().to_owned(),
+            column("seen_at")
+                .timestamp_with_time_zone()
+                .null()
+                .to_owned(),
+            column("changed_at").date_time().null().to_owned(),
+        ]
+    };
+    let indexes = || {
+        [
+            (
+                "probe_plain",
+                Index::create().col(Alias::new("repo")).to_owned(),
+            ),
+            (
+                "probe_unique",
+                Index::create()
+                    .unique()
+                    .col(Alias::new("role"))
+                    .col(Alias::new("position"))
+                    .col(Alias::new("repo"))
+                    .to_owned(),
+            ),
+        ]
+    };
+    for time in ["first", "second"] {
+        for mut definition in columns() {
+            add_column_if_absent(&manager, table(), &mut definition)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{time} time, `{}`: {error}", definition.get_column_name())
+                });
+        }
+        for (name, index) in indexes() {
+            create_index_if_absent(&manager, table(), name, index)
+                .await
+                .unwrap_or_else(|error| panic!("{time} time, `{name}`: {error}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_a_migration_added_itself_is_accepted() {
+    add_everything_twice(&open("sqlite::memory:").await).await;
+}
+
+/// Both of the above on a real server. It empties the database it is given, so
+/// it takes the variable of `interrupted_start_tests` and, like that test,
+/// refuses a database that is not empty.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: an empty PostgreSQL or MySQL database for this test alone"]
+async fn a_server_database_keeps_what_it_finds_under_a_migrations_name() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL must be set");
+    let db = open(&url).await;
+    assert_eq!(
+        tables(&db).await,
+        Vec::<String>::new(),
+        "this test drops every table of its database and only starts on an empty one"
+    );
+
+    add_everything_twice(&db).await;
+    wipe(&db).await;
+    accept_a_default_of_null(&db).await;
+    wipe(&db).await;
+    let mut wrong = Vec::new();
+    let folded = (db.get_database_backend() == DatabaseBackend::MySql).then_some(&FOLDED_NAME_KEY);
+    for case in FOREIGN.iter().chain([&OTHER_TAG]).chain(folded) {
+        wrong.extend(check_refusal(&db, case).await.err());
+        wipe(&db).await;
+    }
+    report(&wrong);
+}
+
+/// Sessions waiting for a table that another one holds.
+async fn waiting_for_a_table(db: &DatabaseConnection) -> i64 {
+    let backend = db.get_database_backend();
+    let query = match backend {
+        DatabaseBackend::MySql => {
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+             WHERE DB = DATABASE() AND STATE = 'Waiting for table metadata lock'"
+        }
+        _ => "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND locktype = 'relation'",
+    };
+    db.query_one(Statement::from_string(backend, query))
+        .await
+        .expect("ask who waits")
+        .expect("a count is one row")
+        .try_get_by_index(0)
+        .expect("a count")
+}
+
+/// Move the tags once more, with the old server saving one at the worst moment:
+/// it has to wait, and then hear that the column is gone.
+async fn nobody_saves_a_tag_before_the_drop(
+    db: &DatabaseConnection,
+    old_server: &DatabaseConnection,
+) {
+    for statement in [
+        "ALTER TABLE oci_manifest ADD COLUMN tag VARCHAR(255) NULL",
+        "CREATE UNIQUE INDEX idx_oci_manifest_tag ON oci_manifest (oci_repository_id, tag)",
+    ] {
+        db.execute_unprepared(statement)
+            .await
+            .unwrap_or_else(|error| panic!("`{statement}`: {error}"));
+    }
+    let save = {
+        let old_server = old_server.clone();
+        async move {
+            old_server
+                .execute_unprepared("UPDATE oci_manifest SET tag = 'too-late' WHERE id = 90")
+                .await
+                .map(|done| done.rows_affected())
+        }
+    };
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    move_the_tags_on_mysql(db, true, || async move {
+        let mut save = tokio::spawn(save);
+        assert_writer_stays_blocked(&mut save, "a tag was saved into the column about to go").await;
+        assert!(sender.send(save).is_ok(), "the test waits for the save");
+    })
+    .await
+    .expect("move the tags");
+    let saved = receiver
+        .await
+        .expect("the migration reached the drop")
+        .await
+        .expect("the save does not panic");
+    let refusal = saved.expect_err("the save wrote to a column that is gone");
+    assert!(refusal.to_string().contains("tag"), "{refusal}");
+}
+
+/// A server of the previous version may still be saving an image while the
+/// tags move to a table of their own. A tag it was told is saved has to be in
+/// the new table: the column it was written to is about to go (RR2).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: an empty PostgreSQL or MySQL database for this test alone"]
+async fn a_server_database_keeps_a_tag_saved_while_the_tags_move() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL must be set");
+    let db = open(&url).await;
+    assert_eq!(
+        tables(&db).await,
+        Vec::<String>::new(),
+        "this test drops every table of its database and only starts on an empty one"
+    );
+    migrate_up_to(&db, OTHER_TAG.migration).await;
+
+    // The old server is in the middle of a push: its transaction has written to
+    // the table, so nothing can change the table's columns until it ends.
+    let old_server = open(&url).await;
+    let push = old_server.begin().await.expect("begin the push");
+    push.execute_unprepared("UPDATE oci_manifest SET size = size WHERE id = -1")
+        .await
+        .expect("take hold of the table");
+
+    let migrating = tokio::spawn({
+        let db = db.clone();
+        async move { Migrator::up(&db, Some(1)).await }
+    });
+    let watching = open(&url).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while waiting_for_a_table(&watching).await == 0 {
+            assert!(
+                !migrating.is_finished(),
+                "the migration did not wait for the push"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the migration reaches the table the push holds");
+
+    push.execute_unprepared(
+        "INSERT INTO oci_manifest (id, oci_repository_id, digest, tag, media_type, size, \
+                                   manifest_json, schema_version, push_by, created_at, updated_at) \
+         VALUES (90, 1, 'sha256:ee', 'saved-late', 'application/json', 2, '{}', 2, 7, \
+                 '2026-01-03 00:00:00', '2026-01-03 00:00:00')",
+    )
+    .await
+    .expect("the push saves its tag");
+    push.commit().await.expect("commit the push");
+    migrating
+        .await
+        .expect("the migration does not panic")
+        .expect("the migration goes on after the push");
+
+    // Between the last look at the tags and the drop there is nothing to wait
+    // for, so the test holds the migration there. MySQL only: PostgreSQL keeps
+    // its lock until the transaction ends, whatever happens in between.
+    if db.get_database_backend() == DatabaseBackend::MySql {
+        nobody_saves_a_tag_before_the_drop(&db, &old_server).await;
+    }
+
+    let kept = watching
+        .query_one(Statement::from_string(
+            watching.get_database_backend(),
+            "SELECT oci_manifest_id FROM oci_tag \
+             WHERE oci_repository_id = 1 AND tag = 'saved-late'",
+        ))
+        .await
+        .expect("look for the tag")
+        .map(|row| row.try_get_by_index::<i64>(0).expect("a manifest id"));
+    wipe(&db).await;
+    assert_eq!(
+        kept,
+        Some(90),
+        "the push was told its tag is saved, and the migration dropped it"
+    );
+}

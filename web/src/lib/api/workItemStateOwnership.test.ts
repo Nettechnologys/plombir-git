@@ -341,11 +341,13 @@ describe('repository work-item state ownership', () => {
 	it('shares one pull-detail mutation claim across conflicting controls', async () => {
 		const update = deferred<ReturnType<typeof pullRequest>>();
 		pulls.update.mockReturnValueOnce(update.promise);
+		pulls.diff.mockResolvedValue({ head_sha: 'head', files_changed: [], stats: {} });
 		setTestPage('/alice/demo/pulls/7', { owner: 'alice', repo: 'demo', number: '7' });
 		rendered = await renderComponent(PullPage);
 
-		await click(element(rendered.container, '.pr-meta .btn-link'));
 		const merge = element<HTMLButtonElement>(rendered.container, '.btn-merge');
+		expect(merge.disabled).toBe(false);
+		await click(element(rendered.container, '.pr-meta .btn-link'));
 		expect(merge.disabled).toBe(true);
 		await click(merge);
 		expect(pulls.update).toHaveBeenCalledOnce();

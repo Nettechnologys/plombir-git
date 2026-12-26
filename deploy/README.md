@@ -225,7 +225,10 @@ names the newest release —
 and `plombir-git.docker.toml` / `.env.example` from the v0.1.1 tag:
 `https://raw.githubusercontent.com/Nettechnologys/plombir-git/v0.1.1/deploy/plombir-git.docker.toml`.
 Upgrading is the same procedure with the next bundle, after the backup and
-migration steps under [SQLite Backup / Restore](#sqlite-backup--restore).
+migration steps under [SQLite Backup / Restore](#sqlite-backup--restore). With
+several servers on one PostgreSQL or MySQL, stop **all** of them before you
+start the first one of the new version; see
+[Several servers on one database](#several-servers-on-one-database).
 
 ### Reverse proxy
 
@@ -535,6 +538,86 @@ loopback, and link-local SSRF checks remain active.
 |------|---------|
 | `/data` | Repos, SQLite DB, logs, the SSH host key (`ssh_host_key`) and the at-rest key (`encryption_key`) — all persistent |
 
+### Several servers on one database
+
+Several servers can share one PostgreSQL or MySQL database under two conditions:
+
+- They share **one repository root** (`/data/repos`). The database says where a
+  repository is, and its bytes have to be there for every server.
+- **File locks on that directory work between their hosts.** A server that moves
+  or deletes a repository, deletes an account or an organization, or merges a pull
+  request holds a lock file in `<repo root>/.locks` meanwhile. The others leave whatever is locked
+  alone, and finish an operation once its lock is free, which is when the server
+  that ran it has died.
+
+Servers on one host with a local disk meet both. On NFS or SMB, check the second
+one: a lock that was granted does not prove it. NFS mounted with `nolock` or
+`local_lock=flock` (or `all`) grants the same lock to every host, and so two
+servers can work on one repository at once. To check, run on one host
+
+```bash
+flock /path/to/repos/.lock-check sleep 60
+```
+
+and meanwhile on the other
+
+```bash
+flock --nonblock /path/to/repos/.lock-check true && echo "NOT SAFE" || echo "locked, as it should be"
+```
+
+Run a single server where that prints `NOT SAFE`, or where file locks are not
+supported at all (the server says so in its log when it deletes or moves
+something).
+
+**On a file system without file locks** moves and deletions still work, and one
+server keeps its own requests apart. Nothing keeps a second process out, so run
+exactly one server there, and no `plombir-git` command that moves or deletes
+repositories, accounts or organizations while it runs. Recovery changes nothing
+there, on SQLite either:
+
+- A repository whose move or deletion was interrupted stays as it is until the
+  next rename, transfer or deletion of it. That request first puts the storage
+  where the database says it belongs.
+- An account or organization whose deletion was interrupted stays closed. Open it
+  again by hand, as described under **Upgrading** below, and delete it once more.
+- A pull request whose merge was interrupted stays `merging` until somebody
+  merges, closes or opens it.
+
+If a lock fails for any other reason, such as an NFS server whose lock manager
+does not answer, the request is refused before it changes anything, and the
+error is in the server log. Recovery tries again within the hour.
+
+Do not delete `.locks` or anything in it while a server is running. The files are
+empty: one for each repository, account or organization that was ever moved or
+deleted, and one for each pull request that was ever merged, closed or reopened.
+
+A server that hangs in the middle of such an operation keeps its lock, and
+requests for that repository are answered `409` until you stop that server.
+Another one then finishes the operation within a minute or two.
+
+If a server loses the database in the middle of such an operation, it cannot
+know whether its last change was saved. It then answers with an error, leaves the
+storage as it is, and refuses further moves and deletions of that repository with
+`409` until the database has answered. That takes no action of yours: the next
+pass, or the next such request, finds out and finishes the operation either way.
+
+**Upgrading:** versions up to v0.4.6 take no such locks, so a newer server cannot
+tell whether an older one is still at work. Before you start the first new server,
+stop every old one, and let every `plombir-git` command of the old version that
+changes data finish. Do not run old and new versions side by side.
+
+What an old version left unfinished is settled when a new server starts, once it
+is an hour old (at once on SQLite, which has a single server). On PostgreSQL and
+MySQL anything younger than that waits for the **next start**: a running server
+does not come back to it, and until then it refuses to move or delete that
+repository. The refusal says so: restart the server an hour after the old one
+stopped.
+
+On PostgreSQL and MySQL a deletion of an account or organization that an old
+server did not finish is only reported in the log. To finish it, open the row
+again (`UPDATE users SET deleted_at = NULL WHERE id = …`, or `organizations`)
+with the id from the log, and delete the account or organization once more.
+
 ### Runtime Binaries
 
 The Docker image includes all runtime binaries:
@@ -615,6 +698,32 @@ docker compose run --rm plombir-git plombir-git restore-db \
 docker compose up -d plombir-git
 ```
 
+The backup is copied beside the database and checked there before anything else
+is touched: a file that is not SQLite, is damaged, belongs to another program or
+was written by a newer version of Plombir Git is refused, and the current
+database stays as it was. A backup of an older version is taken; the next start
+migrates it. A database copied by hand together with a non-empty `-wal` is
+refused too, because the file alone is missing what is still in the log; make
+the backup with `backup-db`.
+
+The replaced database is not deleted. It stays beside the restored one as
+`plombir-git.db.before-restore-<UTC time>`, with its `-wal` under the same name,
+and opens as a database again. So a restore needs free space for a second copy;
+delete the old one once the instance has proved itself. The restored file is
+always `0600`, whatever mode the backup had.
+
+If the restore is killed halfway, `plombir-git.db.restore-in-progress` stays
+beside the database. It records which file was renamed to what, and until it is
+resolved neither the server nor any other command opens the database. Run the
+`restore-db` command again, with or without the backup file still there: it
+undoes or finishes the interrupted restore, says which, and does nothing else.
+Its exit status is 0 only if the backup you named is now in place; otherwise run
+it once more to restore. It also asks for another run, with a non-zero status,
+when a file is in place but its directory could not be synced to the disk.
+Do not delete the record by hand: without it a server starts on whatever files
+happen to be there. If the command says the record cannot be used, follow
+[the steps in the CLI guide](../docs/cli.md#when-the-restore-record-cannot-be-used).
+
 If you deploy with a config file, pass `--config /app/plombir-git.toml` instead of
 `--db-url`: every DB-touching subcommand (`migrate`, `rebuild-fts`, `backup-db`,
 `restore-db`, `rotate-instance-key`, `revoke-instance-key`, `instance-key-status`,
@@ -639,18 +748,20 @@ docker compose run --rm plombir-git plombir-git migrate --config /app/plombir-gi
 docker compose up -d plombir-git
 ```
 
-The `.plombir-git.lock` sidecar next to the database is persistent by design; do
-not delete it as a stale PID file. The lock itself is owned by the OS and is
-released automatically when the server or migration process exits.
+The `.plombir-git.lock` and `.open.plombir-git.lock` sidecars next to the
+database are persistent by design; do not delete them as stale PID files. The
+locks themselves are owned by the OS and are released automatically when the
+process exits. The first keeps a second server, a migration and other offline
+commands apart; the second is held by every process that has the database open,
+and keeps `restore-db` away from it.
 
-On PostgreSQL and MySQL there is no sidecar: a server backend has no
-cross-process schema cache. Routine additive migrations can stay online, but a
-release note may still require an offline window for a table rewrite; follow
-that migration's runbook instead of treating the database lock as an
-application-writer lock. Migration processes are serialised, in the database
-rather than the filesystem —
-`pg_advisory_lock` / `GET_LOCK` — because applying two migration runs at once
-makes them collide inside `CREATE TABLE`. Whoever arrives second waits for the
+On PostgreSQL and MySQL there is no sidecar, so nothing refuses to migrate
+beside a running server. Stop every server of the previous version yourself
+before the upgrade: a migration may rewrite or drop what an old server is still
+writing to, and the migration lock does not hold application writers back.
+Migration processes are serialised, in the database rather than the
+filesystem — `pg_advisory_lock` / `GET_LOCK` — because applying two migration
+runs at once makes them collide inside `CREATE TABLE`. Whoever arrives second waits for the
 first (up to five minutes) and then applies whatever is left, which is usually
 nothing. The lock is held by a database session, so a killed migrator releases
 it immediately and the next boot is not blocked by a leftover.
@@ -661,8 +772,7 @@ This migration widens the historical pipeline ids to `BIGINT`, converts
 `pipeline_jobs.updated_at` to the entity's timestamp type, and rebuilds the
 `ci_environment_approvals.job_id` foreign key. PostgreSQL takes table locks for
 the type changes; MySQL may rebuild the tables and its DDL is not transactional.
-Use an offline application window even though the migration lock itself is
-online-capable:
+Migrate it in an offline window:
 
 1. Stop Plombir Git servers and runners that write pipelines. Confirm there are
    no remaining application sessions or long transactions holding the five CI

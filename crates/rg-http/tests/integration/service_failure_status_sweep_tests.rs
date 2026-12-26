@@ -91,6 +91,7 @@ async fn create_pr_suggestion(
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -594,10 +595,12 @@ async fn pr_merge_names_a_deleted_head_branch_as_a_conflict() {
         Some(&repository_path),
     );
 
+    let pull = format!("{pulls_url}/{number}");
+    let head = crate::common::head_of(&pull, &token).await;
     let response = client
-        .post(format!("{pulls_url}/{number}/merge"))
+        .post(format!("{pull}/merge"))
         .bearer_auth(&token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&serde_json::json!({"strategy": "merge", "head_sha": head}))
         .send()
         .await
         .expect("merge request");
@@ -667,10 +670,12 @@ async fn pr_merge_names_a_deleted_fork_head_branch_as_a_conflict() {
         Some(&fork_path),
     );
 
+    let pull = format!("{pulls_url}/{number}");
+    let head = crate::common::head_of(&pull, &owner_token).await;
     let response = client
-        .post(format!("{pulls_url}/{number}/merge"))
+        .post(format!("{pull}/merge"))
         .bearer_auth(&owner_token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&serde_json::json!({"strategy": "merge", "head_sha": head}))
         .send()
         .await
         .expect("merge request");
@@ -865,10 +870,12 @@ async fn a_fork_pull_request_diffs_and_merges_after_its_branch_is_rewritten() {
     let changed_body = changed.text().await.unwrap();
     assert!(changed_body.contains("second rewrite"), "{changed_body}");
     assert!(!changed_body.contains("first rewrite"), "{changed_body}");
+    let pull = format!("{pulls_url}/{number}");
+    let head = crate::common::head_of(&pull, &owner_token).await;
     let merge = client
-        .post(format!("{pulls_url}/{number}/merge"))
+        .post(format!("{pull}/merge"))
         .bearer_auth(&owner_token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&serde_json::json!({"strategy": "merge", "head_sha": head}))
         .send()
         .await
         .expect("merge request");

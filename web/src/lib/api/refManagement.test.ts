@@ -247,7 +247,7 @@ describe('merge with head-branch deletion', () => {
 	beforeEach(() => {
 		setTestPage('/alice/demo/pulls/7', { owner: 'alice', repo: 'demo', number: '7' });
 		routePulls.get.mockResolvedValueOnce(pullRequest()).mockResolvedValue(pullRequest({ state: 'merged' }));
-		routePulls.diff.mockResolvedValue(null);
+		routePulls.diff.mockResolvedValue({ head_sha: 'head', files_changed: [], stats: {} });
 		routePulls.mergeQueue.mockResolvedValue([]);
 		routePulls.merge.mockImplementation(pulls.merge);
 		routeAttachments.list.mockResolvedValue([]);
@@ -266,7 +266,7 @@ describe('merge with head-branch deletion', () => {
 		await click(element(rendered.container, '.btn-merge'));
 
 		const call = requestTo('/repos/alice/demo/pulls/7/merge', 'POST');
-		expect(JSON.parse(call![1].body)).toEqual({ strategy: 'merge', delete_head_branch: false });
+		expect(JSON.parse(call![1].body)).toEqual({ strategy: 'merge', head_sha: 'head', delete_head_branch: false });
 		expect(rendered.container.querySelector('.head-branch-outcome')).toBeNull();
 	});
 
@@ -285,7 +285,7 @@ describe('merge with head-branch deletion', () => {
 		await click(element(rendered.container, '.btn-merge'));
 
 		const call = requestTo('/repos/alice/demo/pulls/7/merge', 'POST');
-		expect(JSON.parse(call![1].body)).toEqual({ strategy: 'merge', delete_head_branch: true });
+		expect(JSON.parse(call![1].body)).toEqual({ strategy: 'merge', head_sha: 'head', delete_head_branch: true });
 		const outcome = element(rendered.container, '.head-branch-outcome');
 		expect(outcome.textContent).toContain('feature/x');
 		expect(outcome.textContent).toContain('pull request #9 still uses it');

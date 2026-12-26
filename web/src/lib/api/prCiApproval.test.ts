@@ -55,7 +55,7 @@ beforeEach(() => {
 	repos.get.mockResolvedValue({ default_branch: 'main', viewer_permission: 'admin' });
 	setTestPage('/alice/demo/pulls/7', { owner: 'alice', repo: 'demo', number: '7' });
 	routePulls.get.mockResolvedValue(pullRequest());
-	routePulls.diff.mockResolvedValue(null);
+	routePulls.diff.mockResolvedValue({ head_sha: 'new-head', files_changed: [], stats: {} });
 	routePulls.mergeQueue.mockResolvedValue([]);
 	routeAttachments.list.mockResolvedValue([]);
 	routeReviews.list.mockResolvedValue([]);
@@ -95,6 +95,22 @@ describe('fork CI approval production wiring', () => {
 
 		expect(routePulls.approveCi).toHaveBeenCalledWith('alice', 'demo', 7, 'new-head');
 		expect(routePulls.get).toHaveBeenCalledTimes(2);
+		expect(rendered.container.querySelector('.ci-held')).toBeNull();
+	});
+
+	it('holds the head of an imported pull request until this commit is approved', async () => {
+		const imported = { head_repo_id: null, head_is_external: true };
+		routePulls.get
+			.mockResolvedValueOnce(pullRequest(imported))
+			.mockResolvedValueOnce(pullRequest({ ...imported, ci_approved_sha: 'new-head' }));
+		rendered = await renderComponent(PullRequestPage);
+
+		const banner = element(rendered.container, '.ci-held');
+		expect(banner.textContent).toContain(en.pulls.fork_ci.imported_held);
+		expect(banner.textContent).toContain(en.pulls.fork_ci.imported_explanation);
+		await click(element(banner, '.ci-approve'));
+
+		expect(routePulls.approveCi).toHaveBeenCalledWith('alice', 'demo', 7, 'new-head');
 		expect(rendered.container.querySelector('.ci-held')).toBeNull();
 	});
 
@@ -166,7 +182,7 @@ describe('fork CI approval production wiring', () => {
 		expect(rendered.container.querySelector('.ci-reapprove')).toBeNull();
 	});
 
-	it.each(['held', 'explanation', 'approve', 'approving', 'reapprove', 'reapprove_explanation'])(
+	it.each(['held', 'explanation', 'imported_held', 'imported_explanation', 'approve', 'approving', 'reapprove', 'reapprove_explanation'])(
 		'has a real label in all catalogs: pulls.fork_ci.%s',
 		(key) => {
 			expect(en.pulls.fork_ci).toHaveProperty(key);

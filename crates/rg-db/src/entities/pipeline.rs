@@ -21,6 +21,11 @@ pub struct Model {
     /// from. `None` neither waits nor is waited for: a workflow that asked for
     /// no serialization must not be cancelled by one that did (card_4c5214698ae9).
     pub concurrency_group: Option<String>,
+    /// [`crate::concurrency_key::concurrency_key`] of `concurrency_group`: what
+    /// two pipelines of one group have in common, whatever the case of its name.
+    /// `None` also for a pipeline that had finished before it was kept.
+    #[serde(skip)]
+    pub concurrency_key: Option<String>,
     /// The named `workflow_dispatch` inputs this run was started with, as a
     /// JSON object of the caller's own map, or `None` for every producer that
     /// has none.

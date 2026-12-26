@@ -568,6 +568,11 @@ async fn a_token_kept_off_protected_branches_cannot_write_there() {
         assert_eq!(response.status(), 403, "{schedule}");
     }
 
+    let head = crate::common::head_of(
+        &format!("{}/api/v1/repos/alice/app/pulls/{number}", f.base),
+        &f.alice,
+    )
+    .await;
     let merge = |token: &str| {
         f.http
             .post(format!(
@@ -575,7 +580,7 @@ async fn a_token_kept_off_protected_branches_cannot_write_there() {
                 f.base
             ))
             .bearer_auth(token.to_string())
-            .json(&serde_json::json!({ "strategy": "merge" }))
+            .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
             .send()
     };
     assert_eq!(merge(&kept_off).await.unwrap().status(), 403);
@@ -711,6 +716,11 @@ async fn a_lone_owner_merges_the_bots_pull_request_and_the_bot_cannot() {
     let number = response.json::<serde_json::Value>().await.unwrap()["number"]
         .as_i64()
         .unwrap();
+    let head = crate::common::head_of(
+        &format!("{}/api/v1/repos/alice/app/pulls/{number}", f.base),
+        &f.alice,
+    )
+    .await;
     let merge = |token: &str| {
         f.http
             .post(format!(
@@ -718,7 +728,7 @@ async fn a_lone_owner_merges_the_bots_pull_request_and_the_bot_cannot() {
                 f.base
             ))
             .bearer_auth(token.to_string())
-            .json(&serde_json::json!({ "strategy": "merge" }))
+            .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
             .send()
     };
 
@@ -731,7 +741,7 @@ async fn a_lone_owner_merges_the_bots_pull_request_and_the_bot_cannot() {
             f.base
         ))
         .bearer_auth(&f.alice)
-        .json(&serde_json::json!({ "action": "approve" }))
+        .json(&serde_json::json!({ "action": "approve", "commit_id": head }))
         .send()
         .await
         .unwrap();
@@ -995,11 +1005,13 @@ impl Fixture {
 
     /// Approve `alice/app#number` as `token`.
     async fn approve(&self, token: &str, number: i64) {
+        let pull = format!("{}/api/v1/repos/alice/app/pulls/{number}", self.base);
+        let head = crate::common::head_of(&pull, &self.alice).await;
         let (status, body) = self
             .post(
                 token,
                 &format!("/repos/alice/app/pulls/{number}/reviews"),
-                serde_json::json!({ "action": "approve" }),
+                serde_json::json!({ "action": "approve", "commit_id": head }),
             )
             .await;
         assert_eq!(status, 201, "{body}");
@@ -1243,7 +1255,7 @@ async fn an_agents_pull_request_merges_only_after_a_code_owner_approves() {
         .post(
             &f.alice,
             &merge_path,
-            serde_json::json!({ "strategy": "merge" }),
+            serde_json::json!({ "strategy": "merge", "head_sha": head }),
         )
         .await;
     assert_eq!(status, 403, "a merge with no counted approval: {refused}");
@@ -1275,7 +1287,10 @@ async fn an_agents_pull_request_merges_only_after_a_code_owner_approves() {
         .tool(
             &agent,
             "merge_pr",
-            serde_json::json!({ "owner": "alice", "repo": "app", "number": number, "strategy": "merge" }),
+            serde_json::json!({
+                "owner": "alice", "repo": "app", "number": number,
+                "strategy": "merge", "head_sha": head,
+            }),
         )
         .await;
     assert!(
@@ -1288,7 +1303,7 @@ async fn an_agents_pull_request_merges_only_after_a_code_owner_approves() {
         .post(
             &f.alice,
             &merge_path,
-            serde_json::json!({ "strategy": "merge" }),
+            serde_json::json!({ "strategy": "merge", "head_sha": head }),
         )
         .await;
     assert_eq!(
@@ -1674,13 +1689,14 @@ async fn a_review_thread_names_its_authors_and_only_an_edit_marks_one_edited() {
             .send()
     };
 
+    let head = crate::common::head_of(&pr, &f.alice).await;
     let response = send(
         reqwest::Method::POST,
         format!("{pr}/comments"),
         &f.alice,
         serde_json::json!({
             "path": "feature.txt", "line": 1, "side": "RIGHT",
-            "body": "Shout it", "suggestion": "FEATURE\n",
+            "body": "Shout it", "suggestion": "FEATURE\n", "commit_id": head,
         }),
     )
     .await

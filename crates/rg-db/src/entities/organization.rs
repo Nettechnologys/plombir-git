@@ -17,6 +17,9 @@ pub struct Model {
     pub owner_id: i64,
     /// Organization visibility: "public" or "private"
     pub visibility: String,
+    /// Whether a plain member may bring repositories in; owners and admins
+    /// always may. Read through `rg_core::org::may_create_repositories`.
+    pub members_can_create_repos: bool,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
     pub deleted_at: Option<DateTimeUtc>,

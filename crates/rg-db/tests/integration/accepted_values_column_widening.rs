@@ -212,6 +212,7 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
         secret_encrypted: Set(None),
         active: Set(false),
         events: Set(old_events.clone()),
+        created_by_id: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }

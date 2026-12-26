@@ -80,7 +80,7 @@ const WINDOWS_PROCESS_VARIABLES: &[&str] = &[
 /// server, `plombir-git-runner` — and both drop a job's own copy of any of
 /// these names. Kept here, below both, so a new built-in is protected on every
 /// path at once; `rg_core::ci::BUILTIN_CI_VARIABLES` is this list.
-pub const RUNNER_OWNED_VARIABLES: [&str; 15] = [
+pub const RUNNER_OWNED_VARIABLES: [&str; 16] = [
     "CI",
     "PLOMBIR_GIT",
     "CI_PIPELINE_ID",
@@ -100,6 +100,9 @@ pub const RUNNER_OWNED_VARIABLES: [&str; 15] = [
     "CI_REPOSITORY_OWNER",
     "CI_JOB_TOKEN",
     "CI_OIDC_TOKEN_URL",
+    // The `$` a sealed text is rebuilt with, in a service's fields as in a
+    // step's: whoever set it to something else would rewrite that text.
+    crate::ci_steps::DOLLAR_PLACEHOLDER,
 ];
 
 pub fn valid_environment_name(name: &str) -> bool {

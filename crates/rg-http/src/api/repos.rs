@@ -76,6 +76,10 @@ impl TargetOwnerOrSelf for CreateRepoRequest {
     fn target_owner_or_self(&self) -> Option<&str> {
         self.org.as_deref()
     }
+
+    fn new_repo_name(&self) -> Option<&str> {
+        Some(&self.name)
+    }
 }
 
 /// Repository response (matches DB model fields exposed to API).
@@ -206,6 +210,15 @@ impl From<rg_core::repo::service::ForkSummary> for ForkResponse {
     }
 }
 
+/// A default branch is a ref every push to it builds, so its full name has to
+/// fit where a pipeline records it.
+fn check_default_branch_length(branch: Option<&str>) -> Result<(), AppError> {
+    branch.map_or(Ok(()), |branch| {
+        rg_git::refname::check_new_refname_length(&format!("refs/heads/{branch}"))
+            .map_err(AppError::bad_request)
+    })
+}
+
 #[utoipa::path(
     post,
     path = "/repos",
@@ -238,6 +251,9 @@ pub async fn create_repo(
         ..
     }: NamespaceCreate<CreateRepoRequest>,
 ) -> impl IntoResponse {
+    if let Err(error) = check_default_branch_length(body.default_branch.as_deref()) {
+        return error.into_response();
+    }
     // Get owner identity for template substitution and initial commit author.
     let owner_user = match rg_db::ops::user_ops::find_by_id(&state.db, owner_id).await {
         Ok(Some(user)) => user,
@@ -744,7 +760,7 @@ pub async fn unwatch_repo(
     responses(
         (status = 200, description = "Deleted", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
-        (status = 409, description = "Repository still has active CI pipelines", body = serde_json::Value),
+        (status = 409, description = "Repository still has active CI pipelines, or is being moved, deleted or imported into right now", body = serde_json::Value),
     ),
 )]
 pub async fn delete_repo_handler(
@@ -766,24 +782,27 @@ pub async fn delete_repo_handler(
         Err(error) => return AppError::from(error).into_response(),
     };
 
-    match rg_core::repo::service::delete_repo(
-        &state.db,
-        &state.repo_root,
-        state.blob_storage.as_ref(),
-        state.oci_storage.as_ref(),
-        &repo,
-    )
-    .await
-    {
-        Ok(()) => {
-            // Record audit log
-            let resource_name = format!("{}/{}", owner, name);
+    // From the first rename to the audit entry this is one operation, and a
+    // client that hangs up in between must not leave the row and the bytes
+    // telling two stories (F49).
+    let operation = state.clone();
+    let deleted = state
+        .tracked_ref_operation(async move {
+            rg_core::repo::service::delete_repo(
+                &operation.db,
+                &operation.repo_root,
+                operation.blob_storage.as_ref(),
+                operation.oci_storage.as_ref(),
+                &repo,
+            )
+            .await?;
+            let resource_name = format!("{owner}/{name}");
             let details = serde_json::json!({
                 "owner": owner,
                 "name": name
             });
             rg_core::audit::record(
-                &state.db,
+                &operation.db,
                 &audit_actor,
                 "repo.delete",
                 Some("repo"),
@@ -793,12 +812,15 @@ pub async fn delete_repo_handler(
                 Some(details),
             )
             .await;
+            Ok(())
+        })
+        .await;
 
-            // The deletion is counted by `rg_core::repo::service::delete_repo`
-            // itself — organization and account retirement reach it without a
-            // handler — so recording it again here would double-count this path.
-            (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))).into_response()
-        }
+    match deleted {
+        // The deletion is counted by `rg_core::repo::service::delete_repo`
+        // itself — organization and account retirement reach it without a
+        // handler — so recording it again here would double-count this path.
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
 }
@@ -816,6 +838,11 @@ pub struct ForkRequest {
 impl TargetOwnerOrSelf for ForkRequest {
     fn target_owner_or_self(&self) -> Option<&str> {
         self.org.as_deref()
+    }
+
+    /// A fork keeps the name of its source.
+    fn new_repo_name(&self) -> Option<&str> {
+        None
     }
 
     fn from_empty_body() -> Option<Self> {
@@ -839,7 +866,7 @@ impl TargetOwnerOrSelf for ForkRequest {
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Source repository not readable, or destination namespace not writable by this caller", body = serde_json::Value),
         (status = 404, description = "No such source repository", body = serde_json::Value),
-        (status = 409, description = "The destination namespace already holds a repository of that name", body = serde_json::Value),
+        (status = 409, description = "The destination namespace already holds a repository of that name, or an LFS object the fork needs is gone from the source", body = serde_json::Value),
         (status = 413, description = "The source's LFS objects, which the fork copies, do not fit one repository's `[limits].repo_quota_mb` budget", body = serde_json::Value),
     ),
 )]
@@ -868,19 +895,26 @@ pub async fn fork_repo_handler(
         body: _,
     }: NamespaceCreate<ForkRequest>,
 ) -> impl IntoResponse {
-    match rg_core::repo::service::fork_repo(
-        &state.db,
-        user_id,
-        org_id,
-        namespace_name.as_deref(),
-        &owner,
-        &source,
-        state.blob_storage.as_ref(),
-        &state.repo_root,
-        &state.storage_limits,
-    )
-    .await
-    {
+    // Tracked: the clone and the LFS objects are in place before there is a row
+    // that names them, and a client that hangs up must not leave them behind.
+    let (owned_state, source_owner) = (state.clone(), owner.clone());
+    let forked = state
+        .tracked_ref_operation(async move {
+            rg_core::repo::service::fork_repo(
+                &owned_state.db,
+                user_id,
+                org_id,
+                namespace_name.as_deref(),
+                &source_owner,
+                &source,
+                owned_state.blob_storage.as_ref(),
+                &owned_state.repo_root,
+                &owned_state.storage_limits,
+            )
+            .await
+        })
+        .await;
+    match forked {
         Ok(rg_core::repo::service::ForkedRepo { repo, owner_name }) => {
             // Record audit log. The fork is named the way every other record in
             // this module names a repository — `owner/name` — not `<user id>/name`:
@@ -1004,7 +1038,7 @@ impl TargetOwner for TransferRequest {
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden (source not owned, or destination namespace is someone else's)", body = serde_json::Value),
-        (status = 409, description = "The destination namespace already holds a repository of that name", body = serde_json::Value),
+        (status = 409, description = "The destination namespace already holds a repository of that name, or the repository is being moved, deleted or imported into right now", body = serde_json::Value),
     ),
 )]
 pub async fn transfer_repo_handler(
@@ -1038,20 +1072,23 @@ pub async fn transfer_repo_handler(
         Err(error) => return AppError::from(error).into_response(),
     };
 
-    match rg_core::repo::service::transfer_repo(
-        &state.db,
-        user_id,
-        &owner,
-        &name,
-        &body.new_owner,
-        &state.repo_root,
-        state.blob_storage.as_ref(),
-        state.oci_storage.as_ref(),
-    )
-    .await
-    {
-        Ok(repo) => {
-            // Record audit log
+    // The bytes move before the row does, and until both have the repository
+    // answers `500` at either address: one operation, whoever is still waiting
+    // for the answer (F72).
+    let operation = state.clone();
+    let transferred = state
+        .tracked_ref_operation(async move {
+            let repo = rg_core::repo::service::transfer_repo(
+                &operation.db,
+                user_id,
+                &owner,
+                &name,
+                &body.new_owner,
+                &operation.repo_root,
+                operation.blob_storage.as_ref(),
+                operation.oci_storage.as_ref(),
+            )
+            .await?;
             let details = serde_json::json!({
                 "old_owner": owner,
                 "new_owner": body.new_owner,
@@ -1059,7 +1096,7 @@ pub async fn transfer_repo_handler(
             });
             let resource_name = format!("{}/{}", body.new_owner, name);
             rg_core::audit::record(
-                &state.db,
+                &operation.db,
                 &audit_actor,
                 "repo.transfer",
                 Some("repo"),
@@ -1069,9 +1106,12 @@ pub async fn transfer_repo_handler(
                 Some(details),
             )
             .await;
+            Ok(repo)
+        })
+        .await;
 
-            (StatusCode::OK, Json(serde_json::json!(repo))).into_response()
-        }
+    match transferred {
+        Ok(repo) => (StatusCode::OK, Json(serde_json::json!(repo))).into_response(),
         // Unknown repository → 404, non-owner → 403, unknown destination owner or
         // a name already taken there → 400. The directory rename that moves the
         // repository on disk is ours and no longer masquerades as a bad request.
@@ -1121,7 +1161,7 @@ pub struct UpdateRepoRequest {
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
         (status = 404, description = "Repository not found", body = serde_json::Value),
-        (status = 409, description = "The namespace already holds a repository of that name", body = serde_json::Value),
+        (status = 409, description = "The namespace already holds a repository of that name, or the repository is being moved, deleted or imported into right now", body = serde_json::Value),
     ),
 )]
 pub async fn update_repo_handler(
@@ -1132,6 +1172,9 @@ pub async fn update_repo_handler(
     fresh_proof: Result<super::auth::SudoUser, AppError>,
     Json(body): Json<UpdateRepoRequest>,
 ) -> impl IntoResponse {
+    if let Err(error) = check_default_branch_length(body.default_branch.as_deref()) {
+        return error.into_response();
+    }
     // A supplied visibility field can change access, including in a racing write.
     // Preserve ordinary metadata edits while requiring proof for every such patch.
     if body.is_private.is_some() {
@@ -1143,6 +1186,15 @@ pub async fn update_repo_handler(
     for segment in [&owner, &name] {
         if let Err(e) = rg_core::platform::validate_repo_path(segment) {
             return AppError::bad_request(e.to_string()).into_response();
+        }
+    }
+    // Before anything is written, so a refused rename leaves the other fields of
+    // the same patch alone too.
+    if let Some(new_name) = body.name.as_deref().filter(|new_name| *new_name != name) {
+        if let Err(refusal) =
+            super::repo_access::require_rename_to(&state, &repo, actor_id, new_name).await
+        {
+            return refusal.into_response();
         }
     }
     let audit_actor = match rg_core::audit::AuditActor::resolve(&state.db, actor_id).await {
@@ -1167,6 +1219,7 @@ pub async fn update_repo_handler(
         Err(e) => return AppError::from(e).into_response(),
     };
     if updated.is_private != was_private {
+        state.notification_hub.access_changed();
         rg_core::audit::record(
             &state.db,
             &audit_actor,
@@ -1183,20 +1236,23 @@ pub async fn update_repo_handler(
     let Some(new_name) = body.name.filter(|new_name| *new_name != name) else {
         return (StatusCode::OK, Json(serde_json::json!(updated))).into_response();
     };
-    match rg_core::repo::service::rename_repo(
-        &state.db,
-        &owner,
-        &name,
-        &new_name,
-        &state.repo_root,
-        state.blob_storage.as_ref(),
-        state.oci_storage.as_ref(),
-    )
-    .await
-    {
-        Ok(renamed) => {
+    // A rename is a transfer that stays in its namespace, and is cut the same
+    // way when its client leaves.
+    let operation = state.clone();
+    let renamed = state
+        .tracked_ref_operation(async move {
+            let renamed = rg_core::repo::service::rename_repo(
+                &operation.db,
+                &owner,
+                &name,
+                &new_name,
+                &operation.repo_root,
+                operation.blob_storage.as_ref(),
+                operation.oci_storage.as_ref(),
+            )
+            .await?;
             rg_core::audit::record(
-                &state.db,
+                &operation.db,
                 &audit_actor,
                 "repo.rename",
                 Some("repo"),
@@ -1206,8 +1262,12 @@ pub async fn update_repo_handler(
                 Some(serde_json::json!({ "old_name": name, "new_name": new_name })),
             )
             .await;
-            (StatusCode::OK, Json(serde_json::json!(renamed))).into_response()
-        }
+            Ok(renamed)
+        })
+        .await;
+
+    match renamed {
+        Ok(renamed) => (StatusCode::OK, Json(serde_json::json!(renamed))).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
 }

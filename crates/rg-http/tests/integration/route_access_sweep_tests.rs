@@ -386,6 +386,12 @@ const VACUOUS_ALLOW: &[(&str, &str)] = &[
          the route working rather than the fixture missing. The owner's cell is real",
     ),
     (
+        "outsider global DELETE /api/v1/orgs/{name}/membership",
+        "leaving is the caller's own membership, and the outsider holds none: they are answered \
+         404 like a caller naming an organization that does not exist. The owner's cell is real — \
+         the last owner is told 409",
+    ),
+    (
         "DELETE /api/v1/repos/{owner}/{name}/mirror",
         "the fixture's repositories are ordinary repositories, not mirrors",
     ),
@@ -1494,6 +1500,7 @@ async fn seed_repo_rows(
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -1533,6 +1540,7 @@ async fn seed_repo_rows(
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),

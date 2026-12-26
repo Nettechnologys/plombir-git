@@ -61,11 +61,11 @@ async fn create_org(base: &str, token: &str, name: &str) {
     );
 }
 
-async fn add_org_member(base: &str, token: &str, org: &str, user_id: i64) {
+async fn add_org_admin(base: &str, token: &str, org: &str, user_id: i64) {
     let response = reqwest::Client::new()
         .post(format!("{base}/api/v1/orgs/{org}/members"))
         .bearer_auth(token)
-        .json(&serde_json::json!({ "user_id": user_id, "role": "member" }))
+        .json(&serde_json::json!({ "user_id": user_id, "role": "admin" }))
         .send()
         .await
         .expect("add organization member");
@@ -86,7 +86,7 @@ fn head_commit(bare: &Path) -> String {
 }
 
 /// The fork destination is a second authorization subject, independent of the
-/// readable source. A member may fork into their organization, a stranger may
+/// readable source. An admin may fork into their organization, a stranger may
 /// not, and the historical request with no body still means the caller's own
 /// account.
 #[tokio::test]
@@ -103,7 +103,7 @@ async fn organization_destination_is_gated_and_no_body_stays_personal() {
     let (outsider_token, _) =
         register_full(&base, "fork-org-outsider", "fork-org-outsider@example.com").await;
     create_org(&base, &org_owner_token, "fork-org-target").await;
-    add_org_member(&base, &org_owner_token, "fork-org-target", member_id).await;
+    add_org_admin(&base, &org_owner_token, "fork-org-target", member_id).await;
 
     let client = reqwest::Client::new();
     let url = format!("{base}/api/v1/repos/fork-org-source/share-me/fork");
@@ -158,7 +158,7 @@ async fn organization_destination_is_gated_and_no_body_stays_personal() {
     let body: serde_json::Value = accepted.json().await.expect("organization fork body");
     assert_eq!(
         status, 201,
-        "an organization member could not fork into it: {body}"
+        "an organization admin could not fork into it: {body}"
     );
     assert!(
         body["org_id"].as_i64().is_some(),

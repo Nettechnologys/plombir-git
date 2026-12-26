@@ -6,8 +6,9 @@
  * human is ever going to have at hand is the name. So the forms ask for "user",
  * not "User ID", and this decides which key that answer becomes.
  *
- * A bare run of digits is read as an id, which keeps working for anyone who
- * genuinely has one; anything containing `@` is sent as an e-mail, which the
+ * `#42` is read as an id. A bare run of digits is not: an account may be called
+ * `12345`, and reading that as an id let in whoever has the number. No username
+ * contains a `#`. Anything containing `@` is sent as an e-mail, which the
  * server refuses with the reason (an unconfirmed address names whoever
  * registered it first, and resolving a confirmed one would reveal which
  * account holds it); everything else is a
@@ -20,8 +21,9 @@ export function buildUserRef(value: string | number): UserRefPayload | null {
   const raw = String(value).trim();
   if (!raw) return null;
 
-  if (/^\d+$/.test(raw)) {
-    const userId = Number(raw);
+  const id = typeof value === 'number' ? raw : /^#(\d+)$/.exec(raw)?.[1];
+  if (id !== undefined) {
+    const userId = Number(id);
     return Number.isSafeInteger(userId) && userId > 0 ? { user_id: userId } : null;
   }
 
@@ -45,5 +47,5 @@ export interface AllowedUser {
 
 /** How one entry of an allow-list is written back into the form's text field. */
 export function allowedUserLabel(user: AllowedUser): string {
-  return user.username ?? String(user.user_id);
+  return user.username ?? `#${user.user_id}`;
 }

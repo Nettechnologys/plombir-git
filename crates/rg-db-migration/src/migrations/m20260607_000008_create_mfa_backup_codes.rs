@@ -1,6 +1,8 @@
 //! Migration: create `mfa_backup_codes` table.
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -55,16 +57,13 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .table(MfaBackupCodes::Table)
-                    .name("idx_mfa_backup_codes_user_id")
-                    .col(MfaBackupCodes::UserId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            MfaBackupCodes::Table,
+            "idx_mfa_backup_codes_user_id",
+            Index::create().col(MfaBackupCodes::UserId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

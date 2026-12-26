@@ -153,12 +153,12 @@ async fn merge_squash_and_rebase_update_refs_and_pr_state() {
         let (_worktree, base_sha) = seed_diverged_repository(&bare_path);
         open_pr(&base, &author_token, &repo, "main").await;
 
+        let pull = format!("{base}/api/v1/repos/merge-owner/{repo}/pulls/1");
+        let head = crate::common::head_of(&pull, &token).await;
         let merged = client
-            .post(format!(
-                "{base}/api/v1/repos/merge-owner/{repo}/pulls/1/merge"
-            ))
+            .post(format!("{pull}/merge"))
             .bearer_auth(&token)
-            .json(&serde_json::json!({"strategy": strategy}))
+            .json(&serde_json::json!({"strategy": strategy, "head_sha": head}))
             .send()
             .await
             .unwrap();
@@ -363,12 +363,12 @@ async fn a_squash_credits_the_other_authors_of_the_commits_it_replaces() {
         let _worktree = seed_feature_by(&bare_path, &commits);
         open_pr(&base, &author_token, repo, "main").await;
 
+        let pull = format!("{base}/api/v1/repos/merge-owner/{repo}/pulls/1");
+        let head = crate::common::head_of(&pull, &token).await;
         let merged = client
-            .post(format!(
-                "{base}/api/v1/repos/merge-owner/{repo}/pulls/1/merge"
-            ))
+            .post(format!("{pull}/merge"))
             .bearer_auth(&token)
-            .json(&serde_json::json!({"strategy": "squash"}))
+            .json(&serde_json::json!({"strategy": "squash", "head_sha": head}))
             .send()
             .await
             .unwrap();
@@ -458,12 +458,12 @@ async fn merge_strategies_update_the_selected_base_without_moving_repo_head() {
         assert_ne!(develop_before, main_before);
 
         open_pr(&base, &token, &repo, "develop").await;
+        let pull = format!("{base}/api/v1/repos/merge-owner/{repo}/pulls/1");
+        let head = crate::common::head_of(&pull, &token).await;
         let response = client
-            .post(format!(
-                "{base}/api/v1/repos/merge-owner/{repo}/pulls/1/merge"
-            ))
+            .post(format!("{pull}/merge"))
             .bearer_auth(&token)
-            .json(&serde_json::json!({"strategy": strategy}))
+            .json(&serde_json::json!({"strategy": strategy, "head_sha": head}))
             .send()
             .await
             .unwrap();
@@ -541,12 +541,12 @@ async fn merge_conflict_keeps_base_ref_and_restores_open_pr_state() {
         let (_worktree, base_sha) = seed_conflicting_repository(&bare_path);
         open_pr(&base, &token, &repo, "main").await;
 
+        let pull = format!("{base}/api/v1/repos/merge-owner/{repo}/pulls/1");
+        let head = crate::common::head_of(&pull, &token).await;
         let failed = client
-            .post(format!(
-                "{base}/api/v1/repos/merge-owner/{repo}/pulls/1/merge"
-            ))
+            .post(format!("{pull}/merge"))
             .bearer_auth(&token)
-            .json(&serde_json::json!({"strategy": strategy}))
+            .json(&serde_json::json!({"strategy": strategy, "head_sha": head}))
             .send()
             .await
             .unwrap();

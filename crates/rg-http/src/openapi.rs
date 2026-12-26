@@ -535,7 +535,10 @@ pub(crate) fn stamp_security(
         crate::api::orgs::delete_org,
         crate::api::orgs::list_org_members,
         crate::api::orgs::add_org_member,
+        crate::api::orgs::change_org_member_role,
         crate::api::orgs::remove_org_member,
+        crate::api::orgs::org_member_leftovers,
+        crate::api::orgs::leave_org,
         crate::api::orgs::create_team,
         crate::api::orgs::list_org_teams,
         crate::api::orgs::get_team,
@@ -588,6 +591,7 @@ pub(crate) fn stamp_security(
         crate::api::collaborators::add_collaborator,
         crate::api::collaborators::update_permission,
         crate::api::collaborators::remove_collaborator,
+        crate::api::collaborators::collaborator_leftovers,
         // Repository Content
         crate::api::repo_content::list_tree,
         crate::api::repo_overview::tree_commits,

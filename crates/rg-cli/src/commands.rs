@@ -712,7 +712,7 @@ pub(crate) async fn cmd_backup_db(
 }
 
 /// `plombir-git restore-db` — restore a SQLite database from a backup.
-pub(crate) fn cmd_restore_db(
+pub(crate) async fn cmd_restore_db(
     db_url: Option<String>,
     cfg: Option<&config::ConfigFile>,
     input: String,
@@ -721,7 +721,7 @@ pub(crate) fn cmd_restore_db(
     init_cli_logging();
 
     let db_url = config::resolve_db_url(db_url, cfg);
-    admin::restore_sqlite_db(&db_url, &PathBuf::from(input), force)?;
+    admin::restore_sqlite_db(&db_url, &PathBuf::from(input), force).await?;
     Ok(())
 }
 

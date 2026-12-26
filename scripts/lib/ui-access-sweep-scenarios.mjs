@@ -1260,6 +1260,7 @@ const repoCollaborators = privileged(
       method: 'PATCH',
       json: { permission: 'write' },
     }],
+    [settingsApi(context, `/collaborators/${context.fixture.collaboratorUserId}/left-access`)],
     [settingsApi(context, `/collaborators/${context.fixture.collaboratorUserId}`), { method: 'DELETE' }],
   ]),
 );
@@ -1591,6 +1592,12 @@ const organizationAdmin = privileged(
     await context.click('.confirm-modal-accept');
     await context.clickWithin('.managed-item', context.fixture.teamName, 'button', 'Delete');
     await context.click('.confirm-modal-accept');
+    await context.selectWithin(
+      '.grid .section:last-child .item',
+      context.fixture.resourceUsername,
+      '.role-select',
+      'admin',
+    );
     await context.clickWithin(
       '.grid .section:last-child .item',
       context.fixture.resourceUsername,
@@ -1622,6 +1629,11 @@ const organizationAdmin = privileged(
       method: 'POST',
       json: { username: context.fixture.resourceUsername, role: 'member' },
     }],
+    [`/api/v1/orgs/${context.fixture.managedOrg}/members/${context.fixture.resourceUserId}`, {
+      method: 'PATCH',
+      json: { role: 'admin' },
+    }],
+    [`/api/v1/orgs/${context.fixture.managedOrg}/members/${context.fixture.resourceUserId}/left-access`],
     [`/api/v1/orgs/${context.fixture.managedOrg}/members/${context.fixture.resourceUserId}`, { method: 'DELETE' }],
     [`/api/v1/orgs/${context.fixture.managedOrg}/teams`, {
       method: 'POST',

@@ -197,6 +197,11 @@ async fn upsert_in(
 
 /// Remove `owner`'s variable `name`; whether there was one.
 pub async fn delete(db: &DatabaseConnection, owner: Owner, name: &str) -> Result<bool> {
+    crate::contention::retry_transaction("delete a CI variable", || delete_once(db, owner, name))
+        .await
+}
+
+async fn delete_once(db: &DatabaseConnection, owner: Owner, name: &str) -> Result<bool> {
     let transaction = db.begin().await?;
     let rows = match owner {
         Owner::Repository(repo_id) => {
@@ -255,6 +260,19 @@ pub async fn for_repo(db: &DatabaseConnection, repo_id: i64) -> Result<BTreeMap<
 
 /// Serialize configuration changes with the owner's row and publish once.
 pub async fn upsert(
+    db: &DatabaseConnection,
+    owner: Owner,
+    name: &str,
+    value: &str,
+    actor_id: i64,
+) -> Result<Written> {
+    crate::contention::retry_transaction("store a CI variable", || {
+        upsert_once(db, owner, name, value, actor_id)
+    })
+    .await
+}
+
+async fn upsert_once(
     db: &DatabaseConnection,
     owner: Owner,
     name: &str,

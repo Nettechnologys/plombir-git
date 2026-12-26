@@ -135,6 +135,7 @@ describe.each(LEVELS)('viewer_permission %s', (level, writes) => {
 				body: 'Rename this',
 				suggestion: 'renamed()',
 				commit_id: 'head',
+				commit_named: true,
 				reply_to_id: null,
 				resolved_at: null,
 				created_at: '2026-10-01T10:00:00Z',

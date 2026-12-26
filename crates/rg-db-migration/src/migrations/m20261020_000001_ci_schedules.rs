@@ -19,6 +19,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 pub const NAME: &str = "m20261020_000001_ci_schedules";
@@ -76,19 +78,18 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name(KEY_INDEX)
-                    .table(CiScheduleTicks::Table)
-                    .col(CiScheduleTicks::RepoId)
-                    .col(CiScheduleTicks::Workflow)
-                    .col(CiScheduleTicks::Cron)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            CiScheduleTicks::Table,
+            KEY_INDEX,
+            Index::create()
+                .col(CiScheduleTicks::RepoId)
+                .col(CiScheduleTicks::Workflow)
+                .col(CiScheduleTicks::Cron)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
 
         for (column, name) in PIPELINE_COLUMNS {
             if !manager.has_column("pipelines", name).await? {
