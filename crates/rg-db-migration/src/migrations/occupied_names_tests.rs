@@ -17,6 +17,7 @@ use super::interrupted_start_tests::{
     applied, difference, names, seed_before, snapshot, tables, wipe,
 };
 use super::m20260813_000003_oci_tags_name_manifests::move_the_tags_on_mysql;
+use super::m20261226_000003_identifiers_keep_their_case_mysql::case_sensitive_collation;
 use super::resumable::{add_column_if_absent, create_index_if_absent};
 use super::Migrator;
 
@@ -30,7 +31,8 @@ async fn open(url: &str) -> DatabaseConnection {
 struct Occupied {
     migration: &'static str,
     /// Run after every migration before it. `{string}` is the type the
-    /// migrations give a column of text without a length.
+    /// migrations give a column of text without a length, `{cased}` the one of
+    /// a column that tells `A` from `a`.
     by: &'static [&'static str],
     /// What the refusal has to name.
     named: &'static str,
@@ -41,6 +43,7 @@ const RUNNER_SCOPE: &str = "m20260901_000001_scope_runners_to_repositories";
 const LFS_COMPRESSION: &str = "m20260427_000001_add_lfs_compression";
 const USER_AUTH: &str = "m20260607_000006_alter_users_auth";
 const OAUTH_UNIQUE: &str = "m20260608_000002_oauth_accounts_unique";
+const PACKAGE_NAME_KEY: &str = "m20261226_000005_package_name_key";
 
 const FOREIGN: &[Occupied] = &[
     Occupied {
@@ -115,7 +118,43 @@ const FOREIGN: &[Occupied] = &[
         by: &["ALTER TABLE runners ADD COLUMN repo_id BIGINT NULL REFERENCES repositories(id)"],
         named: "repo_id",
     },
+    Occupied {
+        migration: PACKAGE_NAME_KEY,
+        by: &["ALTER TABLE packages ADD COLUMN protocol_name_key BIGINT NULL"],
+        named: "protocol_name_key",
+    },
+    // An index that lets two packages have one name, and one that would refuse
+    // nothing the migration is about.
+    Occupied {
+        migration: PACKAGE_NAME_KEY,
+        by: &[
+            "ALTER TABLE packages ADD COLUMN protocol_name_key {cased} NULL",
+            "CREATE INDEX uq_packages_registry_protocol_name_key \
+             ON packages (package_registry_id, protocol_name_key)",
+        ],
+        named: "uq_packages_registry_protocol_name_key",
+    },
+    Occupied {
+        migration: PACKAGE_NAME_KEY,
+        by: &[
+            "ALTER TABLE packages ADD COLUMN protocol_name_key {cased} NULL",
+            "CREATE UNIQUE INDEX uq_packages_registry_protocol_name_key \
+             ON packages (package_registry_id, id)",
+        ],
+        named: "uq_packages_registry_protocol_name_key",
+    },
 ];
+
+/// The key in a collation that takes `JSONStream` and `jsonstream` for one name,
+/// which only MySQL has.
+const FOLDED_NAME_KEY: Occupied = Occupied {
+    migration: PACKAGE_NAME_KEY,
+    by: &[
+        "ALTER TABLE packages ADD COLUMN protocol_name_key VARCHAR(255) \
+           CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL",
+    ],
+    named: "protocol_name_key",
+};
 
 /// `oci_tag` as an interrupted run leaves it, except that `latest` names
 /// another image than `oci_manifest` says.
@@ -159,8 +198,20 @@ async fn occupy(db: &DatabaseConnection, by: &[&str]) {
         DatabaseBackend::MySql => "VARCHAR(255)",
         _ => "VARCHAR",
     };
+    let cased = match db.get_database_backend() {
+        DatabaseBackend::MySql => {
+            let manager = SchemaManager::new(db);
+            let collation = case_sensitive_collation(manager.get_connection())
+                .await
+                .expect("a collation that keeps case");
+            format!("VARCHAR(255) CHARACTER SET utf8mb4 COLLATE {collation}")
+        }
+        _ => string.to_owned(),
+    };
     for statement in by {
-        let statement = statement.replace("{string}", string);
+        let statement = statement
+            .replace("{string}", string)
+            .replace("{cased}", &cased);
         db.execute_unprepared(&statement)
             .await
             .unwrap_or_else(|error| panic!("`{statement}`: {error}"));
@@ -336,7 +387,8 @@ async fn a_server_database_keeps_what_it_finds_under_a_migrations_name() {
     accept_a_default_of_null(&db).await;
     wipe(&db).await;
     let mut wrong = Vec::new();
-    for case in FOREIGN.iter().chain([&OTHER_TAG]) {
+    let folded = (db.get_database_backend() == DatabaseBackend::MySql).then_some(&FOLDED_NAME_KEY);
+    for case in FOREIGN.iter().chain([&OTHER_TAG]).chain(folded) {
         wrong.extend(check_refusal(&db, case).await.err());
         wipe(&db).await;
     }

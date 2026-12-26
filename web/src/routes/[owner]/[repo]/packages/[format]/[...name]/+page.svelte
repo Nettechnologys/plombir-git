@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import { packages } from '#lib/api/client.svelte';
+  import type { PackageVersionAddress } from '#lib/api/packageVersion';
   import { nextYankState } from '#lib/api/packageYank';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
@@ -27,6 +28,10 @@
 
   type PackageVersion = {
     version: string;
+    /** Names one platform build of a gem, `1.0.0-java`; otherwise the version. */
+    version_ref?: string;
+    /** Sent only where `version_ref` names several builds: which one this is. */
+    version_id?: number;
     is_yanked?: boolean;
     files?: PackageFile[];
   };
@@ -67,6 +72,23 @@
       && repo === expectedRepo
       && format === expectedFormat
       && name === expectedName;
+  }
+
+  /**
+   * What names this version in a URL. The platform builds of a gem share one
+   * number, so the number alone would delete or download a sibling.
+   */
+  function versionAddress(version: PackageVersion): PackageVersionAddress {
+    const written = version.version_ref ?? version.version;
+    return version.version_id === undefined
+      ? written
+      : { version: written, version_id: version.version_id };
+  }
+
+  /** The same for the reader; also what tells the versions of this page apart. */
+  function versionLabel(version: PackageVersion): string {
+    const written = version.version_ref ?? version.version;
+    return version.version_id === undefined ? written : `${written} (ID ${version.version_id})`;
   }
 
   function isVersionBusy(version: string): boolean {
@@ -126,16 +148,17 @@
     }
   }
 
-  async function handleDeleteVersion(version: string) {
+  async function handleDeleteVersion(version: PackageVersion) {
     const expectedOwner = owner!;
     const expectedRepo = repo!;
     const expectedFormat = format!;
     const expectedName = name!;
     const expectedRoute = routeGeneration;
-    if (!claimVersion(version)) return;
+    const versionName = versionLabel(version);
+    if (!claimVersion(versionName)) return;
     packageRequests.begin(expectedOwner, expectedRepo, packageIdentity(expectedFormat, expectedName));
     try {
-      await packages.delete(expectedOwner, expectedRepo, expectedFormat, expectedName, version);
+      await packages.delete(expectedOwner, expectedRepo, expectedFormat, expectedName, versionAddress(version));
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedFormat, expectedName, expectedRoute)) return;
       confirmDelete = null;
       await loadPackage();
@@ -143,7 +166,7 @@
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedFormat, expectedName, expectedRoute)) error = e.message;
     } finally {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedFormat, expectedName, expectedRoute)) {
-        releaseVersion(version);
+        releaseVersion(versionName);
       }
     }
   }
@@ -161,13 +184,13 @@
     const expectedFormat = format!;
     const expectedName = name!;
     const expectedRoute = routeGeneration;
-    const versionName = version.version;
+    const versionName = versionLabel(version);
     const yanked = nextYankState(version.is_yanked);
     if (!claimVersion(versionName)) return;
     packageRequests.begin(expectedOwner, expectedRepo, packageIdentity(expectedFormat, expectedName));
     error = '';
     try {
-      await packages.yank(expectedOwner, expectedRepo, expectedFormat, expectedName, versionName, yanked);
+      await packages.yank(expectedOwner, expectedRepo, expectedFormat, expectedName, versionAddress(version), yanked);
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedFormat, expectedName, expectedRoute)) return;
       await loadVersions(expectedOwner, expectedRepo, expectedFormat, expectedName);
     } catch (e: any) {
@@ -210,7 +233,7 @@
     return `${value >= 10 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
   }
 
-  function packageDownloadUrl(ver: string, filename: string): string {
+  function packageDownloadUrl(ver: PackageVersionAddress, filename: string): string {
     return packages.downloadUrl(owner!, repo!, format!, name!, ver, filename);
   }
 </script>
@@ -257,7 +280,7 @@
         {#each versions as version}
           <div class="version-card" class:yanked={version.is_yanked}>
             <div class="version-header">
-              <span class="version-name">v{version.version}</span>
+              <span class="version-name">v{versionLabel(version)}</span>
               {#if version.is_yanked}
                 <span class="yanked-badge" title={t('packages.yanked_hint')}>{t('packages.yanked')}</span>
               {/if}
@@ -268,13 +291,13 @@
                 {#if permission.canWrite}
                   <button
                     class="secondary-btn"
-                    disabled={isVersionBusy(version.version)}
+                    disabled={isVersionBusy(versionLabel(version))}
                     title={t('packages.yank_hint')}
                     onclick={() => handleToggleYank(version)}
                   >
                     {version.is_yanked ? t('packages.unyank') : t('packages.yank')}
                   </button>
-                  <button class="danger-btn" disabled={isVersionBusy(version.version)} onclick={() => { confirmDelete = version.version; }}>
+                  <button class="danger-btn" disabled={isVersionBusy(versionLabel(version))} onclick={() => { confirmDelete = versionLabel(version); }}>
                     {t('common.delete')}
                   </button>
                 {/if}
@@ -284,7 +307,7 @@
             {#if version.files && version.files.length > 0}
               <div class="version-files">
                 {#each version.files as file}
-                  <a class="file-link" href={packageDownloadUrl(version.version, file.filename)}>
+                  <a class="file-link" href={packageDownloadUrl(versionAddress(version), file.filename)}>
                     <span>{file.filename}</span>
                     {#if file.size !== undefined}
                       <span class="file-size">{formatSize(file.size)}</span>
@@ -294,13 +317,13 @@
               </div>
             {/if}
 
-            {#if confirmDelete === version.version}
+            {#if confirmDelete === versionLabel(version)}
               <div class="delete-confirm">
-                <span>{t('packages.delete_confirm', { name: packageInfo.name, version: version.version })}</span>
-                <button class="danger-btn" disabled={isVersionBusy(version.version)} onclick={() => handleDeleteVersion(version.version)}>
+                <span>{t('packages.delete_confirm', { name: packageInfo.name, version: versionLabel(version) })}</span>
+                <button class="danger-btn" disabled={isVersionBusy(versionLabel(version))} onclick={() => handleDeleteVersion(version)}>
                   {t('common.delete')}
                 </button>
-                <button class="secondary-btn" disabled={isVersionBusy(version.version)} onclick={() => { confirmDelete = null; }}>
+                <button class="secondary-btn" disabled={isVersionBusy(versionLabel(version))} onclick={() => { confirmDelete = null; }}>
                   {t('common.cancel')}
                 </button>
               </div>

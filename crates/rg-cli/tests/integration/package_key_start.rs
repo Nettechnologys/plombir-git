@@ -82,9 +82,11 @@ async fn recorded_after_a_start(name: &str, recorded: &str, bytes_are_there: boo
     )
     .await
     .expect("open the database again");
-    rg_db::ops::package_file_ops::find_by_id(&db, file.id)
+    rg_db::ops::package_file_ops::list_by_version(&db, file.version_id)
         .await
         .unwrap()
+        .into_iter()
+        .find(|row| row.id == file.id)
         .expect("the file row")
         .storage_path
 }

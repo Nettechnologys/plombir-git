@@ -9,6 +9,7 @@
 //!   through (card_4a40b70a6796).
 //! * A branch that forbids force push takes fast-forwards and refuses
 //!   rewrites, from the allow-list too (card_a5c343996db3).
+//! * A push that cannot be written down moves nothing (card_1b189c69b5ec).
 //!
 //! And the fetch half of the same stream: a protocol v0 fetch over SSH gets
 //! what it lacks and never a hidden ref's objects (card_ad83ad72d14a).
@@ -208,12 +209,17 @@ async fn a_push_into_a_server_namespace_is_refused_over_ssh_too() {
                 "HEAD:refs/heads/main",
                 "HEAD:refs/merge-queue/1",
                 "HEAD:refs/forks/x",
+                "HEAD:refs/plombir/pr/1/head",
             ],
         )
         .await;
 
     assert!(!pushed.success, "{}", pushed.output);
-    for refname in ["refs/merge-queue/1", "refs/forks/x"] {
+    for refname in [
+        "refs/merge-queue/1",
+        "refs/forks/x",
+        "refs/plombir/pr/1/head",
+    ] {
         assert!(
             pushed
                 .output
@@ -310,6 +316,46 @@ async fn a_path_someone_else_has_locked_cannot_be_changed_over_ssh() {
     // The same commit, pushed by the lock holder.
     let accepted = fixture.push(&fixture.owner, &["main"]).await;
     assert!(accepted.success, "{}", accepted.output);
+    fixture.server.abort();
+}
+
+/// Who pushed is written down before the branch moves, and what cannot be
+/// written down does not move it. A tag brings nothing to approve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_that_cannot_be_recorded_moves_no_branch_over_ssh() {
+    let fixture = fixture().await;
+    let before = fixture.served("refs/heads/main");
+    fixture
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER no_push_record BEFORE INSERT ON branch_pushes \
+             BEGIN SELECT RAISE(ABORT, 'the record is refused'); END",
+        )
+        .await
+        .unwrap();
+    git_ok(&fixture.work, &["tag", "v1"]);
+    let tagged = fixture.push(&fixture.owner, &["v1"]).await;
+    assert!(tagged.success, "{}", tagged.output);
+
+    let next = commit(&fixture.work, "next.txt", "next\n");
+    let refused = fixture.push(&fixture.owner, &["main"]).await;
+    assert!(!refused.success, "{}", refused.output);
+    assert_eq!(fixture.served("refs/heads/main"), before);
+
+    fixture
+        .db
+        .execute_unprepared("DROP TRIGGER no_push_record")
+        .await
+        .unwrap();
+    let accepted = fixture.push(&fixture.owner, &["main"]).await;
+    assert!(accepted.success, "{}", accepted.output);
+    assert_eq!(fixture.served("refs/heads/main"), Some(next.clone()));
+    let recorded =
+        rg_db::ops::branch_push_ops::list_of_commits(&fixture.db, &[fixture.repo_id], &[next])
+            .await
+            .unwrap();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].pusher_id, Some(fixture.owner.id));
     fixture.server.abort();
 }
 

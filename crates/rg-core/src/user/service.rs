@@ -1201,8 +1201,26 @@ async fn finish_claimed_user_deletion(
         Ok(false) => Err(crate::error::not_found("user")),
         Err(error) => {
             release_user_retirement_claim(db, user_id).await;
-            Err(error)
+            Err(what_arrived_late_is_a_conflict(error))
         }
+    }
+}
+
+/// [`user_ops::StillOwns`] as a refusal: something reached the account after
+/// the last look at what it owns. Asking again retires it, or names it.
+fn what_arrived_late_is_a_conflict(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<user_ops::StillOwns>() {
+        Some(owned) => crate::error::conflict(format!(
+            "the account came to own something while it was being deleted ({}); nothing was \
+             deleted with it, try again",
+            [
+                owned.organizations.as_slice(),
+                owned.repositories.as_slice()
+            ]
+            .concat()
+            .join(", ")
+        )),
+        None => error,
     }
 }
 
@@ -2717,6 +2735,65 @@ mod account_retirement_race_tests {
         )
         .await
         .expect("the reopened namespace still refuses new repositories");
+    }
+
+    /// card_67f40facacf8: an organization's repository that comes to name the
+    /// account after the last look at what it owns stops the deletion, and the
+    /// account is open again.
+    ///
+    /// It arrives with the first write of the final transaction, the lock on
+    /// the organization the account belongs to.
+    #[tokio::test]
+    async fn a_handover_after_the_last_inventory_stops_the_deletion() {
+        use sea_orm::ConnectionTrait;
+
+        let db = setup_db().await;
+        let (owner_id, _owner_sandbox, repo_root) = seed_account(&db, "handing-over").await;
+        let (leaving_id, _sandbox, _) = seed_account(&db, "being-deleted").await;
+        let org = rg_db::ops::org_ops::create_org(&db, "handed", None, None, owner_id, "public")
+            .await
+            .expect("create the organization");
+        rg_db::ops::org_ops::add_org_member(&db, org.id, leaving_id, "member")
+            .await
+            .expect("add the member");
+        let repo = crate::repo::service::create_repo(
+            &db,
+            owner_id,
+            "shared",
+            None,
+            false,
+            &repo_root,
+            Some(org.id),
+        )
+        .await
+        .expect("create the organization's repository");
+        db.execute_unprepared(&format!(
+            "CREATE TRIGGER late_handover AFTER UPDATE ON organizations BEGIN \
+             UPDATE repositories SET owner_id = {leaving_id} WHERE id = {}; END",
+            repo.id
+        ))
+        .await
+        .expect("plant the handover");
+
+        let blob_storage = LocalBlobStorage::new(&repo_root);
+        let refused = delete_user(
+            &db,
+            &repo_root,
+            &blob_storage,
+            &oci_storage_for(&repo_root),
+            leaving_id,
+        )
+        .await
+        .expect_err("the account was deleted together with an organization's repository");
+        assert!(
+            refused.downcast_ref::<crate::error::Conflict>().is_some(),
+            "{refused:#}"
+        );
+        assert!(refused.to_string().contains("shared"), "{refused:#}");
+        assert!(user_ops::user_namespace_is_open(&db, leaving_id)
+            .await
+            .unwrap());
+        assert!(repo_ops::find_by_id(&db, repo.id).await.unwrap().is_some());
     }
 
     /// The invariant under real concurrency, both orderings included: whichever

@@ -8,6 +8,7 @@ use sea_orm::{
 };
 use std::collections::{BTreeMap, HashSet};
 
+use crate::pull_request::held_commits::{self, HeldCommit};
 use rg_db::entities::pr_review::{self, Model as PrReview};
 use rg_db::entities::pull_request;
 use rg_db::entities::review_comment::{self, Model as ReviewComment};
@@ -53,7 +54,7 @@ async fn create_review_with_event<C: ConnectionTrait>(
     reviewer_id: i64,
     action: ReviewAction,
     body: Option<String>,
-    commit_id: Option<String>,
+    commit_id: Option<HeldCommit>,
 ) -> Result<PrReview> {
     let model = pr_review::ActiveModel {
         id: sea_orm::NotSet,
@@ -62,7 +63,10 @@ async fn create_review_with_event<C: ConnectionTrait>(
         reviewer_id: Set(reviewer_id),
         action: Set(action.as_str().to_string()),
         body: Set(body),
-        commit_id: Set(commit_id.or_else(|| pr.head_sha.clone())),
+        // The row was given its head after a ref was.
+        commit_id: Set(commit_id
+            .map(HeldCommit::into_sha)
+            .or_else(|| pr.head_sha.clone())),
         created_at: Set(Utc::now()),
         dismissed_at: Set(None),
         dismissed_by: Set(None),
@@ -118,7 +122,7 @@ pub async fn submit_review(
     reviewer_id: i64,
     action: ReviewAction,
     body: Option<String>,
-    commit_id: Option<String>,
+    commit_id: Option<HeldCommit>,
 ) -> Result<PrReview> {
     crate::text_limits::check_optional(
         "body",
@@ -364,7 +368,7 @@ pub async fn create_review_comment(
     start_side: Option<String>,
     body: String,
     suggestion: Option<String>,
-    commit_id: Option<String>,
+    commit_id: Option<HeldCommit>,
     reply_to_id: Option<i64>,
 ) -> Result<ReviewComment> {
     crate::text_limits::check("path", &path, crate::text_limits::MAX_PATH_CHARS)?;
@@ -471,7 +475,9 @@ pub async fn create_review_comment(
         suggestion_applied_at: Set(None),
         suggestion_applied_by_id: Set(None),
         suggestion_commit_sha: Set(None),
-        commit_id: Set(commit_id.or_else(|| review.commit_id.clone())),
+        commit_id: Set(commit_id
+            .map(HeldCommit::into_sha)
+            .or_else(|| review.commit_id.clone())),
         reply_to_id: Set(reply_to_id),
         resolved_at: Set(None),
         resolved_by_id: Set(None),
@@ -899,12 +905,14 @@ pub async fn apply_suggestions(
     // merge-queue evaluation the new head can unblock. That is the whole set
     // card_e324a9281789 was written to deliver; a locked database must not be
     // able to withdraw it while answering the author `5xx: not applied`.
+    let new_head = commit_sha.as_str();
     if let Err(error) = crate::pull_request::fork_source::advance_open_heads(
         db,
         source_repo.id,
         &pr.head_branch,
         head_sha,
         &commit_sha,
+        |pr| async move { held_commits::follow_with(db, repo_root, &pr, new_head).await },
     )
     .await
     {
@@ -922,6 +930,21 @@ pub async fn apply_suggestions(
              could not be advanced — the row now lags the branch until the next push"
         );
     }
+
+    // The comments name the commit only if a ref of this pull request keeps it.
+    let kept_commit = match HeldCommit::of(db, repo_root, pr, &commit_sha).await {
+        Ok(held) => Some(held.into_sha()),
+        Err(error) => {
+            tracing::error!(
+                pr_id = pr.id,
+                commit_sha = %commit_sha,
+                error = %format!("{error:#}"),
+                "suggestion commit is on the head branch but could not be kept for the pull \
+                 request — its comments are marked applied without naming it"
+            );
+            None
+        }
+    };
 
     let now = Utc::now();
     // What each comment looks like once applied. This is both the source of
@@ -941,13 +964,13 @@ pub async fn apply_suggestions(
             let mut active: review_comment::ActiveModel = suggestion.comment.clone().into();
             active.suggestion_applied_at = Set(Some(now));
             active.suggestion_applied_by_id = Set(Some(actor.id));
-            active.suggestion_commit_sha = Set(Some(commit_sha.clone()));
+            active.suggestion_commit_sha = Set(kept_commit.clone());
             updates.push(active);
 
             let mut applied = suggestion.comment.clone();
             applied.suggestion_applied_at = Some(now);
             applied.suggestion_applied_by_id = Some(actor.id);
-            applied.suggestion_commit_sha = Some(commit_sha.clone());
+            applied.suggestion_commit_sha = kept_commit.clone();
             comments.push(applied);
         }
     }

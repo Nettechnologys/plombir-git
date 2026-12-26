@@ -320,6 +320,19 @@ const DECISIONS: &[(&str, &str, &str, &str)] = &[
          bot and day, which nothing reads once the day is over",
     ),
     (
+        "branch_pushes",
+        "pusher_id",
+        "NO FOREIGN KEY",
+        "card_1b189c69b5ec: who moved a branch of somebody's repository; the push stays theirs \
+         after they leave, so nobody else's approval is mistaken for theirs or theirs for nobody's",
+    ),
+    (
+        "branch_pushes",
+        "pusher_owner_id",
+        "NO FOREIGN KEY",
+        "card_1b189c69b5ec: whose bot pushed, kept because a deleted bot no longer says it",
+    ),
+    (
         "audit_log",
         "user_id",
         "NO FOREIGN KEY",
@@ -467,6 +480,8 @@ const USER_REFERENCE_COLUMN_NAMES: &[&str] = &[
     "enqueued_by_id",
     "owner_id",
     "push_by",
+    "pusher_id",
+    "pusher_owner_id",
     "requested_by_id",
     "resolved_by_id",
     "reviewer_id",

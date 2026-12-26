@@ -12,6 +12,7 @@ import {
 	element,
 	input,
 	renderComponent,
+	settle,
 	submit,
 	type RenderedComponent,
 } from '../test/render';
@@ -104,6 +105,63 @@ describe('organization management', () => {
 		});
 	});
 
+	it('lets an owner open repository creation to members, and sends the choice only when it changed', async () => {
+		orgs.get.mockResolvedValue({ ...organization, members_can_create_repos: false });
+		orgs.update.mockResolvedValue({ ...organization, members_can_create_repos: true });
+		rendered = await renderComponent(OrganizationPage);
+		const edit = async () => {
+			await click(element(rendered!.container, '.header-actions .btn-secondary'));
+			return element<HTMLFormElement>(rendered!.container, '.edit-organization');
+		};
+
+		const closed = await edit();
+		expect(closed.textContent).toContain('Members can create repositories');
+		const box = element<HTMLInputElement>(closed, 'input[type="checkbox"]');
+		expect(box.checked).toBe(false);
+		await click(box);
+		await submit(closed);
+		expect(orgs.update).toHaveBeenLastCalledWith(
+			'acme',
+			expect.objectContaining({ members_can_create_repos: true }),
+		);
+
+		// The answer said it is on, and saving the form again says nothing about it.
+		const opened = await edit();
+		expect(element<HTMLInputElement>(opened, 'input[type="checkbox"]').checked).toBe(true);
+		await submit(opened);
+		expect(orgs.update.mock.lastCall?.[1].members_can_create_repos).toBeUndefined();
+	});
+
+	it('keeps the creation setting from an admin and follows it for a member', async () => {
+		const carol = { id: 3, user_id: 3, username: 'carol', role: 'owner' };
+		orgs.listMembers.mockResolvedValue([{ ...members[0], role: 'admin' }, carol]);
+		rendered = await renderComponent(OrganizationPage);
+		await click(element(rendered.container, '.header-actions .btn-secondary'));
+		expect(
+			element(rendered.container, '.edit-organization').querySelector('input[type="checkbox"]'),
+		).toBeNull();
+		await rendered.destroy();
+
+		orgs.listMembers.mockResolvedValue([{ ...members[0], role: 'member' }, carol]);
+		orgs.get.mockResolvedValue({ ...organization, viewer_can_create_repositories: true });
+		rendered = await renderComponent(OrganizationPage);
+		expect(rendered.container.querySelector('.repositories-section .create-form')).not.toBeNull();
+	});
+
+	it('asks again what the viewer may do once they change their own role', async () => {
+		const carol = { id: 3, user_id: 3, username: 'carol', role: 'owner' };
+		orgs.listMembers.mockResolvedValue([{ ...members[0], role: 'admin' }, carol]);
+		orgs.get.mockResolvedValue({ ...organization, viewer_can_create_repositories: true });
+		orgs.changeMemberRole.mockResolvedValue({});
+		rendered = await renderComponent(OrganizationPage);
+		expect(rendered.container.querySelector('.repositories-section .create-form')).not.toBeNull();
+
+		orgs.listMembers.mockResolvedValue([{ ...members[0], role: 'member' }, carol]);
+		orgs.get.mockResolvedValue({ ...organization, viewer_can_create_repositories: false });
+		await choose(element<HTMLSelectElement>(memberRow('alice'), '.role-select'), 'member');
+		expect(rendered.container.querySelector('.repositories-section .create-form')).toBeNull();
+	});
+
 	it('renders working organization and team membership controls', async () => {
 		rendered = await renderComponent(OrganizationPage);
 		const sections = rendered.container.querySelectorAll<HTMLElement>('.grid > .section');
@@ -141,6 +199,60 @@ describe('organization management', () => {
 		expect(orgs.delete).not.toHaveBeenCalled();
 		expect(await answerConfirm()).toContain('Delete organization');
 		expect(orgs.delete).toHaveBeenCalledWith('acme');
+	});
+
+	function memberRow(name: string): Element {
+		const row = Array.from(
+			rendered!.container.querySelectorAll('.grid > .section:last-child .item'),
+		).find((item) => item.textContent?.includes(name));
+		if (!row) throw new Error(`no member row for ${name}`);
+		return row;
+	}
+
+	async function choose(control: HTMLSelectElement, value: string) {
+		control.value = value;
+		control.dispatchEvent(new Event('change', { bubbles: true }));
+		await settle();
+	}
+
+	it('changes a member\'s role in place and puts the old one back when refused', async () => {
+		rendered = await renderComponent(OrganizationPage);
+		const control = element<HTMLSelectElement>(memberRow('bob'), '.role-select');
+		expect(control.value).toBe('member');
+
+		orgs.changeMemberRole.mockRejectedValueOnce(new Error('the server said no'));
+		await choose(control, 'admin');
+		expect(orgs.changeMemberRole).toHaveBeenCalledWith('acme', 2, 'admin');
+		expect(rendered.container.textContent).toContain('the server said no');
+		expect(element<HTMLSelectElement>(memberRow('bob'), '.role-select').value).toBe('member');
+
+		orgs.changeMemberRole.mockResolvedValueOnce({});
+		orgs.listMembers.mockResolvedValue([members[0], { ...members[1], role: 'admin' }]);
+		await choose(element<HTMLSelectElement>(memberRow('bob'), '.role-select'), 'admin');
+		expect(element<HTMLSelectElement>(memberRow('bob'), '.role-select').value).toBe('admin');
+		expect(orgs.removeMember).not.toHaveBeenCalled();
+	});
+
+	it('lets a member leave, offers them no repository form, and keeps the last owner in', async () => {
+		// Alice is the only owner: there is no way out to offer.
+		rendered = await renderComponent(OrganizationPage);
+		expect(memberRow('alice').querySelector('.btn-danger')).toBeNull();
+		expect(rendered.container.querySelector('.repositories-section .create-form')).not.toBeNull();
+		await rendered.destroy();
+
+		orgs.listMembers.mockResolvedValue([
+			{ id: 1, user_id: 1, username: 'alice', role: 'member' },
+			{ id: 3, user_id: 3, username: 'carol', role: 'owner' },
+		]);
+		orgs.leave.mockResolvedValue({ left: true });
+		rendered = await renderComponent(OrganizationPage);
+		expect(rendered.container.querySelector('.repositories-section .create-form')).toBeNull();
+		expect(rendered.container.querySelector('.role-select')).toBeNull();
+		await click(element(memberRow('alice'), '.btn-danger'));
+		expect(orgs.leave).not.toHaveBeenCalled();
+		expect(await answerConfirm()).toContain('acme');
+		expect(orgs.leave).toHaveBeenCalledWith('acme');
+		expect(orgs.removeMember).not.toHaveBeenCalled();
 	});
 
 	it('keys every control on the viewer\'s membership role, never on owner_id', async () => {

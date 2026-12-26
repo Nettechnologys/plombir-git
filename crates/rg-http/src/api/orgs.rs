@@ -23,6 +23,17 @@ struct OrgResponse {
     visibility: String,
     created_at: String,
     updated_at: String,
+    /// The owners' setting, shown to them alone; everybody else is told what
+    /// it means for them, below.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    members_can_create_repos: Option<bool>,
+    /// The caller's own role. Left out for a caller who is not a member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    viewer_role: Option<String>,
+    /// Whether the caller may bring repositories in, so a client offers the
+    /// choice by the rule the server applies rather than by a copy of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    viewer_can_create_repositories: Option<bool>,
 }
 
 /// A membership row, named.
@@ -84,6 +95,9 @@ pub struct UpdateOrgRequest {
     display_name: Option<String>,
     description: Option<String>,
     visibility: Option<String>,
+    /// Whether plain members may create, fork, transfer and import
+    /// repositories here. An owner's to change.
+    members_can_create_repos: Option<bool>,
 }
 
 /// Who to let into the organization, and as what.
@@ -97,6 +111,12 @@ pub struct AddOrgMemberRequest {
     #[serde(flatten)]
     user: UserRef,
     role: Option<String>,
+}
+
+/// The role a member is to hold from now on.
+#[derive(Deserialize)]
+pub struct ChangeOrgMemberRoleRequest {
+    role: String,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +147,7 @@ pub struct AddTeamMemberRequest {
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "The caller is a bot, which cannot own an organization", body = serde_json::Value),
         (status = 409, description = "That organization name is already taken", body = serde_json::Value),
         (status = 502, description = "A configured directory is unavailable", body = serde_json::Value),
     ),
@@ -210,8 +231,20 @@ pub async fn create_org(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
-pub async fn get_org(OrgRead { org, .. }: OrgRead) -> impl IntoResponse {
-    Json(org_to_response(&org)).into_response()
+pub async fn get_org(
+    State(state): State<AppState>,
+    OrgRead { org, .. }: OrgRead,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    // `OrgRead` has decided; this only asks what else to say to a member.
+    let role = match super::auth::extract_user_id(&headers, &state.jwt_secret) {
+        Some(viewer) => match member_role(&state.db, &org, viewer).await {
+            Ok(role) => role,
+            Err(error) => return AppError::from(error).into_response(),
+        },
+        None => None,
+    };
+    Json(org_to_response(&org, role)).into_response()
 }
 
 /// GET /api/v1/orgs
@@ -229,9 +262,12 @@ pub async fn list_orgs(
     State(state): State<AppState>,
     AuthUser(user_id): AuthUser,
 ) -> impl IntoResponse {
-    match rg_core::org::list_user_orgs(&state.db, user_id).await {
+    match rg_core::org::list_user_orgs_with_roles(&state.db, user_id).await {
         Ok(orgs) => {
-            let resp: Vec<OrgResponse> = orgs.iter().map(org_to_response).collect();
+            let resp: Vec<OrgResponse> = orgs
+                .into_iter()
+                .map(|(org, role)| org_to_response(&org, Some(role)))
+                .collect();
             Json(resp).into_response()
         }
         Err(e) => AppError::from(e).into_response(),
@@ -265,9 +301,21 @@ pub async fn update_org(
     headers: HeaderMap,
     Json(body): Json<UpdateOrgRequest>,
 ) -> impl IntoResponse {
-    // A supplied visibility field can change access, including in a racing write.
-    // Preserve ordinary metadata edits while requiring proof for every such patch.
-    if body.visibility.is_some() {
+    // An admin runs the organization; whether its members may add to it is the
+    // owners' decision, so the whole patch is refused to anybody else.
+    let role = match member_role(&state.db, &org, actor_id).await {
+        Ok(role) => role,
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    if body.members_can_create_repos.is_some() && role.as_deref() != Some("owner") {
+        return AppError::forbidden(
+            "only an organization owner may change `members_can_create_repos`",
+        )
+        .into_response();
+    }
+    // Either field can change access, including in a racing write. Preserve
+    // ordinary metadata edits while requiring proof for every such patch.
+    if body.visibility.is_some() || body.members_can_create_repos.is_some() {
         if let Err(refusal) = fresh_proof {
             return refusal.into_response();
         }
@@ -289,6 +337,7 @@ pub async fn update_org(
         body.display_name.as_deref(),
         body.description.as_deref(),
         body.visibility.as_deref(),
+        body.members_can_create_repos,
     )
     .await
     {
@@ -296,7 +345,8 @@ pub async fn update_org(
             let details = serde_json::json!({
                 "name": org.name,
                 "display_name": body.display_name,
-                "visibility": body.visibility
+                "visibility": body.visibility,
+                "members_can_create_repos": body.members_can_create_repos
             });
             rg_core::audit::record(
                 &state.db,
@@ -309,7 +359,7 @@ pub async fn update_org(
                 Some(details),
             )
             .await;
-            Json(org_to_response(&updated)).into_response()
+            Json(org_to_response(&updated, role)).into_response()
         }
         Err(e) => AppError::from(e).into_response(),
     }
@@ -450,6 +500,7 @@ pub async fn list_org_members(
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
+        (status = 409, description = "The user is already a member; change the role instead", body = serde_json::Value),
     ),
 )]
 pub async fn add_org_member(
@@ -534,6 +585,154 @@ pub async fn add_org_member(
     }
 }
 
+/// PATCH /api/v1/orgs/:name/members/:user_id
+///
+/// The membership and the team seats stay; only the role changes. Before this
+/// the one way to change it was to remove the member and add them again, which
+/// took their teams with it.
+#[utoipa::path(
+    patch,
+    path = "/orgs/{name}/members/{user_id}",
+    tag = "Organizations",
+    params(
+        ("name" = String, Path, description = "name"),
+        ("user_id" = i64, Path, description = "user_id"),
+    ),
+    request_body(content = serde_json::Value, description = "`{ \"role\": \"owner\" | \"admin\" | \"member\" }`"),
+    responses(
+        (status = 200, description = "The member with the role they hold now", body = serde_json::Value),
+        (status = 400, description = "Unknown role, or a bot offered the owner role", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "Only an owner gives or takes the owner role", body = serde_json::Value),
+        (status = 404, description = "Organization member not found", body = serde_json::Value),
+        (status = 409, description = "The member is the organization's last owner", body = serde_json::Value),
+    ),
+)]
+pub async fn change_org_member_role(
+    State(state): State<AppState>,
+    OrgAdmin { org, actor_id }: OrgAdmin,
+    super::auth::SudoUser(_): super::auth::SudoUser,
+    headers: HeaderMap,
+    Path((_name, user_id)): Path<(String, i64)>,
+    Json(body): Json<ChangeOrgMemberRoleRequest>,
+) -> impl IntoResponse {
+    let audit_actor = match rg_core::audit::AuditActor::resolve(&state.db, actor_id).await {
+        Ok(actor) => actor,
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    let previous = match member_role(&state.db, &org, user_id).await {
+        Ok(Some(role)) => role,
+        Ok(None) => return AppError::not_found("organization member not found").into_response(),
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    // Giving the role and taking it are both an owner's; that is decided where
+    // the change is made, on the roles as they are then.
+    let member = match rg_core::org::change_org_member_role(
+        &state.db, org.id, user_id, &previous, &body.role, actor_id,
+    )
+    .await
+    {
+        Ok(member) => member,
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    let named = match accounts_by_id(&state.db, &[member.user_id]).await {
+        Ok(mut named) => named.remove(&member.user_id),
+        Err(error) => {
+            // The change has committed; a name that could not be read is not a
+            // reason to report it as failed.
+            tracing::warn!(user_id, error = %format!("{error:#}"), "could not name the member whose role changed");
+            None
+        }
+    };
+    if previous != member.role {
+        rg_core::audit::record(
+            &state.db,
+            &audit_actor,
+            "org.change_member_role",
+            Some("org"),
+            Some(org.id),
+            Some(&org.name),
+            Some(&headers),
+            Some(serde_json::json!({
+                "org_name": org.name,
+                "member_user_id": user_id,
+                "member_username": named.as_ref().map(|user| &user.username),
+                "old_role": previous,
+                "role": member.role,
+            })),
+        )
+        .await;
+        announce_membership_change(
+            &state,
+            org.clone(),
+            MembershipNotice::Org {
+                role: member.role.clone(),
+            },
+            user_id,
+            actor_id,
+            rg_core::collaborator::service::AccessChange::Changed,
+        );
+    }
+    Json(OrgMemberResponse {
+        id: member.id,
+        org_id: member.org_id,
+        user_id: member.user_id,
+        username: named.as_ref().map(|user| user.username.clone()),
+        display_name: named.and_then(|user| user.display_name),
+        role: member.role,
+        created_at: member.created_at.to_string(),
+    })
+    .into_response()
+}
+
+/// DELETE /api/v1/orgs/:name/membership
+///
+/// Leaving, which is every member's own: the removal below it is an admin's,
+/// so without this a plain member could only ask somebody to take them out.
+#[utoipa::path(
+    delete,
+    path = "/orgs/{name}/membership",
+    tag = "Organizations",
+    params(
+        ("name" = String, Path, description = "name"),
+    ),
+    responses(
+        (status = 200, description = "The caller left the organization", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "Fresh authentication required", body = serde_json::Value),
+        (status = 404, description = "No such organization, or the caller is not a member of it", body = serde_json::Value),
+        (status = 409, description = "The caller is the organization's last owner", body = serde_json::Value),
+    ),
+)]
+pub async fn leave_org(
+    State(state): State<AppState>,
+    super::auth::SudoUser(user_id): super::auth::SudoUser,
+    OrgRead { org }: OrgRead,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let audit_actor = match rg_core::audit::AuditActor::resolve(&state.db, user_id).await {
+        Ok(actor) => actor,
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    match rg_core::org::remove_org_member(&state.db, org.id, user_id, user_id).await {
+        Ok(()) => {
+            rg_core::audit::record(
+                &state.db,
+                &audit_actor,
+                "org.leave",
+                Some("org"),
+                Some(org.id),
+                Some(&org.name),
+                Some(&headers),
+                Some(serde_json::json!({ "org_name": org.name })),
+            )
+            .await;
+            Json(serde_json::json!({"left": true})).into_response()
+        }
+        Err(error) => AppError::from(error).into_response(),
+    }
+}
+
 /// DELETE /api/v1/orgs/:name/members/:user_id
 #[utoipa::path(
     delete,
@@ -570,17 +769,9 @@ pub async fn remove_org_member(
         Err(error) => return AppError::from(error).into_response(),
     };
     // Removing an owner takes away the power to dispose of the organization,
-    // so it is an owner's to do, as handing it out is.
-    match member_role(&state.db, &org, user_id).await {
-        Ok(Some(role)) if role == "owner" => {
-            if let Err(refusal) = require_owner_role(&state.db, &org, actor_id).await {
-                return refusal.into_response();
-            }
-        }
-        Ok(_) => {}
-        Err(error) => return AppError::from(error).into_response(),
-    }
-    match rg_core::org::remove_org_member(&state.db, org.id, user_id).await {
+    // so it is an owner's to do, as handing it out is. Which of the two this is
+    // is decided inside, on the roles as they are when the member is removed.
+    match rg_core::org::remove_org_member(&state.db, org.id, user_id, actor_id).await {
         Ok(()) => {
             let details = serde_json::json!({
                 "org_name": org.name,
@@ -629,6 +820,7 @@ pub async fn remove_org_member(
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
+        (status = 409, description = "The organization already has a team of that name", body = serde_json::Value),
     ),
 )]
 pub async fn create_team(
@@ -910,6 +1102,7 @@ pub async fn list_team_members(
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
+        (status = 409, description = "The user is already a member of the team", body = serde_json::Value),
     ),
 )]
 pub async fn add_team_member(
@@ -1382,7 +1575,11 @@ async fn org_name_in_path(
         .ok_or_else(|| AppError::internal("route is not organization-scoped: no {name} capture"))
 }
 
-fn org_to_response(org: &rg_db::entities::organization::Model) -> OrgResponse {
+/// `role` is the caller's own in `org`, `None` for anybody else.
+fn org_to_response(
+    org: &rg_db::entities::organization::Model,
+    role: Option<String>,
+) -> OrgResponse {
     OrgResponse {
         id: org.id,
         name: org.name.clone(),
@@ -1392,5 +1589,11 @@ fn org_to_response(org: &rg_db::entities::organization::Model) -> OrgResponse {
         visibility: org.visibility.clone(),
         created_at: org.created_at.to_string(),
         updated_at: org.updated_at.to_string(),
+        members_can_create_repos: (role.as_deref() == Some("owner"))
+            .then_some(org.members_can_create_repos),
+        viewer_can_create_repositories: role
+            .as_deref()
+            .map(|role| rg_core::org::may_create_repositories(org, role)),
+        viewer_role: role,
     }
 }

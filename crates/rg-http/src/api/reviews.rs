@@ -445,6 +445,32 @@ pub async fn list_reviews(
     }
 }
 
+/// The commit a request says it is about, once it is known to be one of `pr`
+/// and is kept for it. Tracked: it may write a ref, and a client that hangs up
+/// must not cut that off halfway.
+async fn commit_of_pull_request(
+    state: &AppState,
+    pr: &rg_db::entities::pull_request::Model,
+    commit_id: Option<String>,
+) -> anyhow::Result<Option<rg_core::pull_request::held_commits::HeldCommit>> {
+    let Some(sha) = commit_id else {
+        return Ok(None);
+    };
+    let (owned_state, pr) = (state.clone(), pr.clone());
+    state
+        .tracked_ref_operation(async move {
+            rg_core::pull_request::held_commits::HeldCommit::of(
+                &owned_state.db,
+                &owned_state.repo_root,
+                &pr,
+                &sha,
+            )
+            .await
+            .map(Some)
+        })
+        .await
+}
+
 /// Submit a review on a PR.
 /// POST /api/v1/repos/:owner/:name/pulls/:number/reviews
 #[utoipa::path(
@@ -488,6 +514,10 @@ pub async fn submit_review(
         .into_response();
     }
     let should_attempt_auto_merge = action.as_str() == "approve";
+    let commit_id = match commit_of_pull_request(&state, &pr, req.commit_id).await {
+        Ok(commit_id) => commit_id,
+        Err(e) => return AppError::from(e).into_response(),
+    };
 
     match rg_core::review::service::submit_review(
         &state.db_pools(),
@@ -496,7 +526,7 @@ pub async fn submit_review(
         user_id,
         action,
         req.body,
-        req.commit_id,
+        commit_id,
     )
     .await
     {
@@ -1184,6 +1214,19 @@ pub async fn create_review_comment(
     }: RepoAuthRead,
     Json(req): Json<CreateReviewCommentRequest>,
 ) -> impl IntoResponse {
+    let commit_id = match req.commit_id {
+        None => None,
+        commit_id => {
+            let checked = async {
+                let pr = rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await?;
+                commit_of_pull_request(&state, &pr, commit_id).await
+            };
+            match checked.await {
+                Ok(commit_id) => commit_id,
+                Err(e) => return AppError::from(e).into_response(),
+            }
+        }
+    };
     match rg_core::review::service::create_review_comment(
         &state.db_pools(),
         repo_model.id,
@@ -1197,7 +1240,7 @@ pub async fn create_review_comment(
         req.start_side,
         req.body,
         req.suggestion,
-        req.commit_id,
+        commit_id,
         req.reply_to_id,
     )
     .await

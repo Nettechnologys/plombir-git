@@ -516,7 +516,7 @@ async fn current_git_push_policy(
     let grant = credential.and_then(|credential| credential.grant.as_ref());
     let token_kept_off_protected = grant.is_some_and(|grant| grant.denies_protected_writes());
     rg_core::branch_protection::push_rules::load_receive_pack_policy(
-        &state.db,
+        &state.db_pools(),
         repo_id,
         actor_id,
         token_kept_off_protected,

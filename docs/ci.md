@@ -361,7 +361,9 @@ the key:
 A job's log is shown while the job runs, on both the embedded runner and an
 external one, not only once it has ended. The live text is masked before it
 is stored or sent to the job page, including a secret that the border of two
-pieces of output cuts in half, and its base64 and percent-encoded forms. When
+pieces of output cuts in half, and its base64 and percent-encoded forms —
+base64 of a longer value the secret is part of, such as `user:password` in an
+`Authorization: Basic` header, included. When
 the job ends, the runner stores the whole log once more and the job page
 reads it from the start: that log is the one the job keeps.
 

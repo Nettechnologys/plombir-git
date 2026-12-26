@@ -36,6 +36,11 @@ pub async fn list_by_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<D
 }
 
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<DeployKey> {
+    crate::contention::retry_transaction("create a deploy key", || create_once(db, model.clone()))
+        .await
+}
+
+async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<DeployKey> {
     let txn = db.begin().await?;
     let key = model.insert(&txn).await.context("db: create deploy key")?;
     record(

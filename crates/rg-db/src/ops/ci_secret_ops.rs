@@ -137,6 +137,20 @@ pub async fn upsert(
     encrypted_value: &str,
     actor_id: i64,
 ) -> Result<Option<Model>> {
+    crate::contention::retry_transaction("store a CI secret", || {
+        upsert_once(db, repo_id, environment_id, name, encrypted_value, actor_id)
+    })
+    .await
+}
+
+async fn upsert_once(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    environment_id: Option<i64>,
+    name: &str,
+    encrypted_value: &str,
+    actor_id: i64,
+) -> Result<Option<Model>> {
     let now = chrono::Utc::now();
     if let Some(model) = find_by_repo_and_name(db, repo_id, environment_id, name).await? {
         return update_existing(db, model.id, model.repo_id, encrypted_value, now).await;
@@ -253,6 +267,18 @@ pub async fn update_existing(
 /// Delete one scope's secret by name. The same name in another scope is a
 /// different secret and stays.
 pub async fn delete_by_repo_and_name(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    environment_id: Option<i64>,
+    name: &str,
+) -> Result<bool> {
+    crate::contention::retry_transaction("delete a CI secret", || {
+        delete_by_repo_and_name_once(db, repo_id, environment_id, name)
+    })
+    .await
+}
+
+async fn delete_by_repo_and_name_once(
     db: &DatabaseConnection,
     repo_id: i64,
     environment_id: Option<i64>,

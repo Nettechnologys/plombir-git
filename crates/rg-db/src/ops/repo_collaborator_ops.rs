@@ -130,6 +130,11 @@ pub async fn get_permission(
 
 /// Create a new collaborator.
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<RepoCollaborator> {
+    crate::contention::retry_transaction("add a collaborator", || create_once(db, model.clone()))
+        .await
+}
+
+async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<RepoCollaborator> {
     let transaction = db.begin().await?;
     let created = model
         .insert(&transaction)
@@ -165,6 +170,17 @@ pub struct PermissionUpdate {
 /// Filtering out an already-equal value also makes `changed` independent of
 /// each backend's affected-row convention for no-op updates.
 pub async fn update_permission(
+    db: &DatabaseConnection,
+    id: i64,
+    permission: String,
+) -> Result<Option<PermissionUpdate>> {
+    crate::contention::retry_transaction("change a collaborator", || {
+        update_permission_once(db, id, permission.clone())
+    })
+    .await
+}
+
+async fn update_permission_once(
     db: &DatabaseConnection,
     id: i64,
     permission: String,
@@ -215,6 +231,17 @@ pub async fn update_permission(
 /// indistinguishable at the HTTP layer from the `.context("db: …")` failure
 /// below it. An `Err` from here always means the database itself failed.
 pub async fn delete_by_repo_and_user(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    user_id: i64,
+) -> Result<bool> {
+    crate::contention::retry_transaction("remove a collaborator", || {
+        delete_by_repo_and_user_once(db, repo_id, user_id)
+    })
+    .await
+}
+
+async fn delete_by_repo_and_user_once(
     db: &DatabaseConnection,
     repo_id: i64,
     user_id: i64,

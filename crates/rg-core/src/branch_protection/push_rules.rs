@@ -14,6 +14,8 @@
 //! adds to the protection rules the repository's pull mirror and the LFS locks
 //! other people hold, so a new rule reaches HTTP and SSH in the same change.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use rg_db::ops::{agent_run_ops, protected_branch_ops, protected_tag_ops, pull_request_ops};
 use rg_git::protocol::receive_pack::{
@@ -21,6 +23,9 @@ use rg_git::protocol::receive_pack::{
 };
 use rg_git::signatures::{RegisteredSigningKey, SigningKeyKind};
 use sea_orm::DatabaseConnection;
+
+use super::push_record::PushRecord;
+use crate::db::DbPools;
 
 const TOKEN_PROTECTED_REFUSAL: &str = "this token may not write to protected branch '";
 
@@ -137,14 +142,19 @@ pub async fn refs_held_from_agent_run(
 /// A rule whose stored allow-list does not decode fails the whole load — the
 /// caller answers with a server error, because refusing the ref instead would
 /// blame the pusher for a broken row.
+///
+/// The policy also carries the record of who pushes
+/// ([`PushPolicy::before_publish`]), written through the write pool of `db`.
 pub async fn load_receive_pack_policy(
-    db: &DatabaseConnection,
+    db: &impl DbPools,
     repo_id: i64,
     actor_id: Option<i64>,
     token_kept_off_protected: bool,
     write_ref_prefix: Option<&str>,
     agent_run_attempt_id: Option<i64>,
 ) -> Result<PushPolicy> {
+    let record = PushRecord::load(db, repo_id, actor_id, agent_run_attempt_id).await?;
+    let db = db.read();
     let mut rejected_refs = Vec::new();
     if let Some(reason) = crate::mirror::write_guard::read_only_reason(db, repo_id).await? {
         rejected_refs.push(("*".to_string(), reason));
@@ -203,6 +213,7 @@ pub async fn load_receive_pack_policy(
         foreign_locks,
         undeletable_refs,
         write_ref_scope: write_ref_prefix.map(str::to_owned),
+        before_publish: Some(Arc::new(record)),
     })
 }
 

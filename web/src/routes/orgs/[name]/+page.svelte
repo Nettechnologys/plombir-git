@@ -38,6 +38,7 @@
   let editDisplayName = $state('');
   let editDescription = $state('');
   let editVisibility = $state<OrganizationVisibility>('public');
+  let editMembersCanCreate = $state(false);
 
   let newMemberIdentifier = $state('');
   let newMemberRole = $state<OrganizationMemberRole>('member');
@@ -70,11 +71,16 @@
   // an owner's; an admin runs the organization without disposing of it.
   const isOwner = $derived(org !== null && viewerRole === 'owner');
 
-  // Creating a repository here is a *member's* right, not an admin's: the API
-  // gate (`NamespaceCreate`) admits anyone on the membership roll. The form
-  // used to be rendered for everybody, including a stranger reading a public
-  // organization, whose only feedback was a 403 on submit.
-  const canCreateRepo = $derived(org !== null && viewerRole !== null);
+  // Owners and admins create repositories here, and members where an owner
+  // allows it; the API says so for the viewer. A form shown to anybody else
+  // would answer only with a 403 on submit.
+  const canCreateRepo = $derived(canManage || org?.viewer_can_create_repositories === true);
+  // The server keeps the last owner in place; offering them the way out would
+  // promise a refusal.
+  const canLeave = $derived(
+    viewerRole !== null &&
+      !(isOwner && members.filter((member) => member.role === 'owner').length === 1),
+  );
 
   $effect(() => {
     const expectedName = name;
@@ -95,6 +101,7 @@
     editDisplayName = '';
     editDescription = '';
     editVisibility = 'public';
+    editMembersCanCreate = false;
     newMemberIdentifier = '';
     newMemberRole = 'member';
     newTeamName = '';
@@ -248,6 +255,7 @@
     editDisplayName = org.display_name || '';
     editDescription = org.description || '';
     editVisibility = org.visibility;
+    editMembersCanCreate = org.members_can_create_repos === true;
     editingOrg = true;
     error = '';
   }
@@ -267,6 +275,10 @@
           displayName: editDisplayName,
           description: editDescription,
           visibility: editVisibility,
+          membersCanCreateRepos:
+            isOwner && editMembersCanCreate !== (org?.members_can_create_repos === true)
+              ? editMembersCanCreate
+              : undefined,
         }),
       );
       if (
@@ -331,6 +343,53 @@
     } catch (cause: unknown) {
       actionError(cause, t('orgs.add_member_failed'), expectedName, expectedRoute);
     } finally {
+      if (isCurrentRoute(expectedName, expectedRoute)) busyAction = null;
+    }
+  }
+
+  async function changeMemberRole(member: OrganizationMember, control: HTMLSelectElement) {
+    const role = control.value as OrganizationMemberRole;
+    if (busyAction !== null || role === member.role) {
+      control.value = member.role;
+      return;
+    }
+    const expectedName = name;
+    const expectedRoute = routeGeneration;
+    memberRequests.begin(expectedName);
+    busyAction = `change-org-member-role-${member.user_id}`;
+    error = '';
+    try {
+      await orgs.changeMemberRole(expectedName, member.user_id, role);
+      if (!isCurrentRoute(expectedName, expectedRoute)) return;
+      // The organization's own answer depends on who asks, too.
+      if (member.user_id === getUser()?.id) await load(expectedName, expectedRoute);
+      else await refreshMembers(expectedName, expectedRoute);
+    } catch (cause: unknown) {
+      // The list still holds the old role, so nothing would redraw the control.
+      control.value = member.role;
+      actionError(cause, t('orgs.change_role_failed'), expectedName, expectedRoute);
+    } finally {
+      if (isCurrentRoute(expectedName, expectedRoute)) busyAction = null;
+    }
+  }
+
+  async function leaveOrganization() {
+    if (busyAction !== null || !(await confirmer.ask({
+      title: t('orgs.leave'),
+      message: t('orgs.leave_confirm', { name }),
+      confirmLabel: t('orgs.leave'),
+    }))) {
+      return;
+    }
+    const expectedName = name;
+    const expectedRoute = routeGeneration;
+    busyAction = 'leave-org';
+    error = '';
+    try {
+      await orgs.leave(expectedName);
+      if (isCurrentRoute(expectedName, expectedRoute)) await goto('/orgs');
+    } catch (cause: unknown) {
+      actionError(cause, t('orgs.leave_failed'), expectedName, expectedRoute);
       if (isCurrentRoute(expectedName, expectedRoute)) busyAction = null;
     }
   }
@@ -570,6 +629,20 @@
             <span>{t('orgs.description')}</span>
             <textarea bind:value={editDescription} rows="3" disabled={busyAction !== null}></textarea>
           </label>
+          {#if isOwner}
+            <div class="wide-field">
+              <label class="checkbox-label">
+                <input
+                  type="checkbox"
+                  bind:checked={editMembersCanCreate}
+                  aria-describedby="members-can-create-hint"
+                  disabled={busyAction !== null}
+                />
+                {t('orgs.members_can_create_repos')}
+              </label>
+              <p class="setting-hint" id="members-can-create-hint">{t('orgs.members_can_create_repos_hint')}</p>
+            </div>
+          {/if}
         </div>
         <div class="form-actions">
           <button type="submit" class="btn-sm" disabled={busyAction !== null}>
@@ -756,8 +829,35 @@
             <div class="item">
               <span class="item-name">{memberName(member)}</span>
               <div class="item-actions">
-                <span class="badge">{t(`orgs.role_${member.role}`, undefined, formatTranslationFallback(member.role))}</span>
                 {#if canManage && (member.role !== 'owner' || isOwner)}
+                  <select
+                    class="role-select"
+                    aria-label={t('orgs.role_of', { user: memberName(member) })}
+                    value={member.role}
+                    onchange={(event) => changeMemberRole(member, event.currentTarget)}
+                    disabled={busyAction !== null}
+                  >
+                    <option value="member">{t('orgs.role_member')}</option>
+                    <option value="admin">{t('orgs.role_admin')}</option>
+                    {#if isOwner}
+                      <option value="owner">{t('orgs.role_owner')}</option>
+                    {/if}
+                  </select>
+                {:else}
+                  <span class="badge">{t(`orgs.role_${member.role}`, undefined, formatTranslationFallback(member.role))}</span>
+                {/if}
+                {#if member.user_id === getUser()?.id}
+                  {#if canLeave}
+                    <button
+                      type="button"
+                      class="btn-danger"
+                      onclick={leaveOrganization}
+                      disabled={busyAction !== null}
+                    >
+                      {busyAction === 'leave-org' ? t('common.loading') : t('orgs.leave')}
+                    </button>
+                  {/if}
+                {:else if canManage && (member.role !== 'owner' || isOwner)}
                   <button
                     type="button"
                     class="btn-danger"
@@ -878,6 +978,18 @@
     gap: 0.35rem;
     color: var(--text-secondary);
     font-size: 0.85rem;
+  }
+
+  .form-grid .checkbox-label {
+    flex-direction: row;
+    gap: 0.5rem;
+    white-space: normal;
+  }
+
+  .setting-hint {
+    margin: 0.35rem 0 0;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
   }
 
   .wide-field {

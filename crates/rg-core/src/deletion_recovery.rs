@@ -2111,6 +2111,7 @@ async fn restore(storage: &dyn BlobStorage, entry: &DeletionJournalEntry) -> boo
                         finished = false;
                     }
                 }
+                remove_emptied_tombstone(storage, &entry.deletion_id, &staged_key).await;
             }
             StagedBytes::Path { live, staged } => {
                 if !restore_path(entry, Path::new(live), Path::new(staged)).await {
@@ -2306,6 +2307,7 @@ async fn destroy(storage: &dyn BlobStorage, entry: &DeletionJournalEntry) -> boo
                         finished = false;
                     }
                 }
+                remove_emptied_tombstone(storage, &entry.deletion_id, &staged_key).await;
             }
             StagedBytes::Path { staged, .. } => {
                 if !destroy_path(entry, Path::new(staged)).await {
@@ -2334,6 +2336,39 @@ async fn destroy(storage: &dyn BlobStorage, entry: &DeletionJournalEntry) -> boo
         }
     }
     finished
+}
+
+/// Remove the directory behind `key` if nothing is left in it.
+///
+/// Returns whether it is gone. Only a local backend has directories at all, and
+/// a directory that still holds something is the ordinary answer, not a fault:
+/// `remove_dir` never takes anything with it.
+pub(crate) async fn remove_empty_directory(storage: &dyn BlobStorage, key: &BlobKey) -> bool {
+    let Some(path) = storage.local_path(key) else {
+        return false;
+    };
+    match tokio::fs::remove_dir(&path).await {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Drop the directory a deletion parked its objects in, once a recovery pass
+/// has moved or destroyed the last of them.
+///
+/// A deletion that parks several objects gives them one directory named after
+/// itself. The inventory of leftover deletions reads that name, so an empty one
+/// would be reported to the operator as bytes still waiting for a decision.
+async fn remove_emptied_tombstone(storage: &dyn BlobStorage, deletion_id: &str, staged: &BlobKey) {
+    let Some((parent, _)) = staged.as_str().rsplit_once('/') else {
+        return;
+    };
+    if parent.rsplit('/').next() != Some(deletion_id) {
+        return;
+    }
+    if let Ok(parent) = BlobKey::new(parent) {
+        remove_empty_directory(storage, &parent).await;
+    }
 }
 
 async fn destroy_path(entry: &DeletionJournalEntry, staged: &Path) -> bool {
@@ -2694,6 +2729,48 @@ mod tests {
             .exists(),
             "a finished deletion must not leave its commit marker"
         );
+    }
+
+    /// A package deletion parks each file below one directory of its own. A pass
+    /// that finishes or undoes it must not leave that directory for the
+    /// inventory of leftover deletions to report.
+    #[tokio::test]
+    async fn a_deletion_of_several_objects_leaves_no_empty_directory() {
+        const ID: &str = "abababababababababababababababab";
+        for committed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = storage(root.path());
+            let parked = format!("_deleted/package-deletions/alice/demo/rubygems/foo/1.0.0/{ID}");
+            let live = "packages/alice/demo/rubygems/foo/1.0.0/objects";
+            let mut pairs = Vec::new();
+            for object in ["0", "1"] {
+                let staged = BlobKey::new(format!("{parked}/{object}")).unwrap();
+                storage
+                    .put(&BlobKey::new(format!("{staged}/foo.gem")).unwrap(), b"gem")
+                    .await
+                    .unwrap();
+                let live = BlobKey::new(format!("{live}/{object}")).unwrap();
+                pairs.push(StagedBytes::blob_prefix(&live, &staged));
+            }
+            open_aged(&storage, ID, "package version", pairs, AN_HOUR_AND_A_HALF).await;
+            if committed {
+                mark_committed(&storage, ID).await.unwrap();
+            }
+
+            recover_interrupted_deletions(&storage, INTERRUPTED_DELETION_AGE, None).await;
+
+            for object in ["0", "1"] {
+                assert_eq!(
+                    root.path().join(live).join(object).join("foo.gem").exists(),
+                    !committed,
+                    "object {object}, committed: {committed}"
+                );
+            }
+            assert!(
+                !root.path().join(&parked).exists(),
+                "the emptied tombstone is still there, committed: {committed}"
+            );
+        }
     }
 
     /// The directories a repository deletion moved, as opposed to its blobs.

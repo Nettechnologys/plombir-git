@@ -239,6 +239,32 @@ pub async fn update_webhook(
     events: String,
     updated_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Webhook>> {
+    crate::contention::retry_transaction("update a webhook", || {
+        update_webhook_once(
+            db,
+            id,
+            url.clone(),
+            content_type.clone(),
+            secret_encrypted.clone(),
+            active,
+            events.clone(),
+            updated_at,
+        )
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_webhook_once(
+    db: &DatabaseConnection,
+    id: i64,
+    url: String,
+    content_type: String,
+    secret_encrypted: Option<String>,
+    active: bool,
+    events: String,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<Webhook>> {
     let transaction = db.begin().await?;
     WebhookEntity::update_many()
         .col_expr(
@@ -298,6 +324,11 @@ pub async fn update_webhook(
 /// no hook ([`create_delivery`]); on SQLite the first statement is a write,
 /// which takes the single writer slot outright.
 pub async fn delete_webhook_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a webhook", || delete_webhook_by_id_once(db, id))
+        .await
+}
+
+async fn delete_webhook_by_id_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
     let transaction = db.begin().await.context("db: begin webhook delete")?;
     if db.get_database_backend() != DatabaseBackend::Sqlite {
         WebhookEntity::find_by_id(id)

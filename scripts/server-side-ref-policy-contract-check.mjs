@@ -54,6 +54,7 @@ const GIX_REF_METHODS = new Map([
   ['reference', 1],
   ['edit_reference', 1],
   ['edit_references', 1],
+  ['edit_references_as', 2],
   ['tag_reference', 1],
   ['commit', 4],
   ['commit_as', 6],
@@ -73,11 +74,13 @@ const CLASSIFIED_MOVERS = new Map(
     ['crates/rg-core/src/repo/service.rs', 'update_files_in_commit', 'git:clone', 'scratch_clone'],
     ['crates/rg-core/src/repo/service.rs', 'delete_file', 'git:clone', 'scratch_clone'],
     ['crates/rg-core/src/pull_request/service.rs', 'git_rebase_merge', 'git:push', 'pull_request_merge_policy'],
-    ['crates/rg-core/src/pull_request/service.rs', 'gix_merge_no_ff', 'gix:commit_as', 'pull_request_merge_policy'],
-    ['crates/rg-core/src/pull_request/service.rs', 'gix_squash_merge', 'gix:commit_as', 'pull_request_merge_policy'],
+    ['crates/rg-core/src/pull_request/service.rs', 'advance_base_branch', 'gix:edit_references_as', 'pull_request_merge_policy'],
     ['crates/rg-core/src/pull_request/service.rs', 'gix_delete_ref', 'gix:edit_reference', 'pull_request_merge_policy'],
     ['crates/rg-core/src/pull_request/service.rs', 'run_fork_fetch', 'git:fetch', 'server_scratch_ref'],
-    ['crates/rg-core/src/pull_request/service.rs', 'rebase_group_tree', 'git:fetch', 'object_transfer_only'],
+    // The commits a pull request needs, under the server-private
+    // `refs/plombir/`; `write_refs` refuses any other name (card_67ac65da9504).
+    ['crates/rg-git/src/kept_refs.rs', 'write_refs', 'gix:edit_references', 'kept_pull_request_commits'],
+    ['crates/rg-core/src/pull_request/service.rs', 'bring_replay_home', 'git:fetch', 'object_transfer_only'],
     ['crates/rg-core/src/pull_request/service.rs', 'replay_rebase', 'git:clone', 'scratch_clone'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'ensure_merge_group_ci', 'git:fetch', 'object_transfer_only'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'cleanup_merge_group_ref', 'git:update-ref', 'internal_merge_queue_ref'],
@@ -341,6 +344,16 @@ for (const producer of SERVER_SIDE_POLICY_PRODUCERS) {
   if (!body.includes('verify_created_commit')) {
     failures.push(
       `${producer.file}:${producer.symbol} no longer verifies the created commit before publishing.`,
+    );
+  }
+  // Between the two: who makes the commit is written down before the branch
+  // moves, or the branch does not move (card_1b189c69b5ec).
+  const verified = body.indexOf('verify_created_commit');
+  const recorded = body.indexOf('push_policy.record_publication(&commit_sha)?');
+  const published = body.indexOf('push_branch_with_lease');
+  if (recorded < verified || published < recorded) {
+    failures.push(
+      `${producer.file}:${producer.symbol} does not record whose commit it publishes before the branch moves.`,
     );
   }
   if (!body.includes('push_branch_with_lease')) {

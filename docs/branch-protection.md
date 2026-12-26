@@ -1,0 +1,123 @@
+# Branch protection — what a rule holds back
+
+A rule names a branch, or a pattern such as `release/*`, under *Settings →
+Branches* or `POST /api/v1/repos/{owner}/{name}/branches/protection`. Every
+rule whose pattern matches applies; the strictest answer wins.
+
+| Setting | What it does |
+|---|---|
+| *any rule at all* | The branch cannot be deleted, nor force-pushed unless the rule allows it |
+| `require_pr` | Changes arrive through a pull request. Users in `allowed_push_users` may still push |
+| `require_approval`, `required_approvals` | A merge needs that many approvals that [count](#whose-approval-counts), 1 to 100, and no [standing request for changes](#requested-changes) |
+| `require_status_check`, `required_status_checks` | A merge needs a green pipeline on the head commit; the names, when given, must be among its passed jobs. An agent run is never one of them |
+| `require_signed_commits` | Pushed commits carry a trusted signature. The server cannot sign, so its *Merge* button is refused too |
+
+Approvals and status checks belong to a pull request, so a rule that asks for
+them without `require_pr` is refused with `400`: anyone who can push would
+change the branch directly and never be asked. So is a count of zero or less.
+A rule like that saved by an earlier version keeps working as it did, with two
+differences: a stored count below 1 is read as 1, and the settings page marks a
+rule direct pushes go around. Its next edit has to mend it.
+
+A pull request is opened only into a branch that exists.
+
+## Whose approval counts
+
+"Requires N approvals" means that N people who did **not** make the change, and
+who could have pushed it, looked at its current head commit. The change is what
+the pull request brings, less what [was accepted before](#what-was-accepted-before). An approval by a
+bot or by somebody without write access is shown and does not count. Neither
+does one by anybody whose change it is:
+
+| Who | Counts as an author | Known from |
+|---|---|---|
+| Whoever opened the pull request | yes | the pull request |
+| **Everybody who pushed** a branch to a commit that is in the pull request now | yes — not only the last to push; on any branch of the repository the head is in, or of the base; by `git push`, forced or not, the branches API, the web editor or an applied suggestion | the server's own record of the push |
+| The **author** and the **committer** named in such a commit | yes, by the e-mail of their account, in any case of letters | the commit |
+| The owner of a **bot** that did any of the above | yes, also after the bot is deleted | the bot's account when it pushed |
+| Whoever **started the agent run** that opened the pull request, worked on it or pushed to it | yes — by assigning the issue or by a mention | the run |
+| Somebody in a **`Co-authored-by:`** line | **no** | — |
+
+The refused merge names each approval that did not count and says why.
+
+Three of these deserve a reason:
+
+- **The push decides, not the e-mail.** The names in a commit are whatever the
+  committer's configuration says, so they prove nothing. They only ever take an
+  approval away. For a push made before the server kept a record they are all
+  there is: such a push is judged by the e-mails in its commits, so whoever
+  pushed somebody else's commits back then is not known.
+- **The record comes first.** The server writes down who pushes before it moves
+  the branch, and refuses a push it cannot write down. A push that fails after
+  that leaves a note of the attempt, which holds nobody to anything they did not
+  bring.
+- **A co-author stays a reviewer.** Anyone writes that line about anyone, and
+  this server writes the reviewer's name there when their suggestion is applied.
+  Counting it would take away the approval of whoever reviews with suggestions.
+- **A deleted account still pushed.** It cannot approve any more, and nobody
+  else's approval is mistaken for its own.
+
+### What was accepted before
+
+**What clears its authors:** when `develop` goes into `main`, whoever wrote or
+pushed work that this server merged into `develop` by a **merge commit** is not
+an author of the release on that account, if somebody whose approval would count
+by the table above approved the very commit that was merged, or merged it.
+
+**What does not:** a squash or a rebase, whoever approved it; a pull request only
+its authors approved or merged; a push past any pull request; a merge that came
+with an import. Everybody who took part in such work is an author of the release
+too.
+
+**Where it cannot be told:** when the release brings more than 200 merged pull
+requests or 20,000 commits in them, or the commits of one can no longer be read,
+nobody can be told from its authors and no approval counts. The refused merge says
+which it is. Release in smaller parts, or have an administrator of the repository
+turn `require_approval` off in the rule for that merge, which needs no approval
+and is written to the audit log.
+
+**What a small team does:** merge into `develop` by merge commits, each approved
+or merged by somebody who did not work on it, and release before it gets that
+large; otherwise the release needs an approval by somebody who took no part.
+
+> **Protect the branch the work goes into as well.** This only settles who may
+> approve the release. A rule with `require_approval` on `develop` has the work
+> looked at when it is merged, while it is small.
+
+### Beside GitHub
+
+GitHub refuses the approval of whoever opened the pull request. Everybody else
+who pushed is covered by an option: "the most recent reviewable push must be
+approved by someone other than the person who pushed it" ([about protected
+branches][gh-protected], [rules for rulesets][gh-rulesets]). For a pull request
+its agent opened, the approval of the person who asked for it does not count
+([reviewing Copilot's output][gh-copilot]).
+
+Plombir Git has no such option: it is always on, and it looks at every push
+that brought a commit still in the pull request, not only the last. With the
+last push alone, two people who each wrote half of a change could not approve
+it only depending on who pushed second.
+
+### What follows from it
+
+- In a small team a pull request may have nobody left to approve it: everybody
+  pushed to it, or `develop` is merged into `main` after everybody pushed to it
+  directly. Work that goes into `develop` by merge commits somebody else looked
+  at does not have this problem; working alone with a bot, see [one person and their
+  agent](mcp.md#one-person-and-their-agent).
+- A reviewer who pushes a fix to the pull request becomes one of its authors.
+  A suggestion somebody else applies does not do that to them.
+- Whoever writes a commit can put somebody's e-mail into it and so take that
+  person's approval away. That can hold a merge up; it can never open one.
+
+## Requested changes
+
+While a rule requires approvals, a request for changes by a person with write
+access holds the merge, however many others approved. It stands until that
+person approves the pull request, at whatever commit, or somebody with write
+access dismisses the review; a new push does not lift it. The refusal names who it waits for. GitHub does [the
+same][gh-protected].
+
+[gh-protected]: https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches
+[gh-rulesets]: https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets
+[gh-copilot]: https://docs.github.com/en/copilot/how-tos/copilot-on-github/use-copilot-agents/review-copilot-output

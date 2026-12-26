@@ -308,29 +308,7 @@ fn validate_sdist(artifact: &PackageArtifact) -> Result<(), anyhow::Error> {
 
 // ── Simple Repository API helpers ─────────────────────────
 
-/// Normalize a project name the way PEP 503 defines it: every run of `-`, `_`
-/// or `.` collapses to a single `-`, and the result is lower-cased.
-///
-/// This is the spelling a client puts in the URL. pip, poetry and uv all
-/// normalize before requesting, whatever case the project was published under,
-/// so `Matrix_PyPI` is fetched as `matrix-pypi` — and a registry that only
-/// answers to the stored spelling answers nothing at all.
-pub fn normalize_project_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut in_separator = false;
-    for ch in name.chars() {
-        if matches!(ch, '-' | '_' | '.') {
-            if !in_separator {
-                out.push('-');
-                in_separator = true;
-            }
-        } else {
-            out.extend(ch.to_lowercase());
-            in_separator = false;
-        }
-    }
-    out
-}
+pub use rg_db::package_name_key::normalize_project_name;
 
 /// Escape text for inclusion in HTML, in element text and in a quoted
 /// attribute alike.

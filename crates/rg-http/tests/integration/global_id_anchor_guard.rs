@@ -628,7 +628,10 @@ const UNSCOPED_ROW_PRIMITIVES: &[UnscopedRowPrimitives] = &[
 /// `pipeline_in_repo` and `job_belongs_to_pipeline` as the job-log route is.
 /// 164 since card_f07e83bd6bf4: `api::agent_runs::cancel_agent_run` takes an
 /// agent run id, anchored by `run_in_repo`.
-const CENSUS_TOTAL: usize = 164;
+/// 165 since card_ae5803b9e525: `api::orgs::change_org_member_role` takes a
+/// user id, a scoped call — the gated organization's id goes beside it and the
+/// membership is found only by both, as in `remove_org_member`.
+const CENSUS_TOTAL: usize = 165;
 
 /// Path parameters that name the gated repository or organisation rather than a
 /// row inside it. A call that carries one of these is carrying the scope.

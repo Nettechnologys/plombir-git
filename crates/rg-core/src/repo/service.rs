@@ -4589,18 +4589,20 @@ where
     // for, that the source namespace is still open — so a claim that already
     // landed refuses this transfer before a single byte moves.
     let lease_token = deletion_recovery::new_move_id();
-    match repo_ops::bid_for_transfer_lease(
-        db,
-        repo.id,
-        repo.owner_id,
-        repo.org_id,
-        owner,
-        &new_owner_name,
-        &lease_token,
-        chrono::Utc::now() - repo_ops::TRANSFER_LEASE_STALE_AFTER,
-    )
-    .await?
-    {
+    let bid = rg_db::contention::retry_transaction("bid for a repository transfer lease", || {
+        repo_ops::bid_for_transfer_lease(
+            db,
+            repo.id,
+            repo.owner_id,
+            repo.org_id,
+            owner,
+            &new_owner_name,
+            &lease_token,
+            chrono::Utc::now() - repo_ops::TRANSFER_LEASE_STALE_AFTER,
+        )
+    })
+    .await?;
+    match bid {
         repo_ops::TransferLeaseBid::Granted | repo_ops::TransferLeaseBid::TakenOver => {}
         repo_ops::TransferLeaseBid::Busy => {
             return Err(crate::error::conflict(format!(
@@ -4866,26 +4868,32 @@ async fn move_journaled_repository_storage_and_commit(
         }
     }
 
-    let transfer = repo_ops::transfer_owner(
-        db,
-        repo.id,
-        new_owner_id,
-        new_org_id,
-        repo.owner_id,
-        repo.org_id,
-        owner,
-        new_owner_name,
-        repo_name,
-        new_repo_name,
-        repo_ops::MovedKeyPrefix {
-            source: &package_source,
-            destination: &package_destination,
-        },
-        repo_ops::MovedKeyPrefix {
-            source: &oci_source,
-            destination: &oci_destination,
-        },
-    )
+    // Retried, because giving up here means moving every byte back. Transactions
+    // agree on the order of their locks (`rg_db`'s `namespace_locks`), but on a
+    // server the database takes locks of its own for foreign keys and index
+    // gaps, and may still end this transaction in favour of another one.
+    let transfer = rg_db::contention::retry_transaction("transfer a repository", || {
+        repo_ops::transfer_owner(
+            db,
+            repo.id,
+            new_owner_id,
+            new_org_id,
+            repo.owner_id,
+            repo.org_id,
+            owner,
+            new_owner_name,
+            repo_name,
+            new_repo_name,
+            repo_ops::MovedKeyPrefix {
+                source: &package_source,
+                destination: &package_destination,
+            },
+            repo_ops::MovedKeyPrefix {
+                source: &oci_source,
+                destination: &oci_destination,
+            },
+        )
+    })
     .await;
     // An error leaves open whether the row was changed, so the row says it.
     let transfer = match transfer {
@@ -5387,6 +5395,7 @@ pub async fn create_or_update_file(
         commit_sha.ensure_success()?;
         let commit_sha = commit_sha.stdout_str().trim().to_string();
         push_policy.verify_created_commit(tmp_path, previous_head_sha.as_deref(), &commit_sha)?;
+        push_policy.record_publication(&commit_sha)?;
 
         held.ensure_live()?;
         push_branch_with_lease(
@@ -5666,6 +5675,7 @@ pub fn update_files_in_commit(
         commit_sha.ensure_success()?;
         let commit_sha = commit_sha.stdout_str().trim().to_string();
         push_policy.verify_created_commit(&tmp, Some(expected_head_sha), &commit_sha)?;
+        push_policy.record_publication(&commit_sha)?;
 
         push_branch_with_lease(gateway, &tmp, &repo_path, branch, Some(expected_head_sha))?;
         Ok(commit_sha)
@@ -5772,6 +5782,7 @@ pub async fn delete_file(
         commit_sha.ensure_success()?;
         let commit_sha = commit_sha.stdout_str().trim().to_string();
         push_policy.verify_created_commit(tmp_path, previous_head_sha.as_deref(), &commit_sha)?;
+        push_policy.record_publication(&commit_sha)?;
 
         push_branch_with_lease(
             gateway,
@@ -7981,7 +7992,7 @@ mod repository_deletion_tests {
             "portable",
             "generic",
             "widget",
-            "1.0.0",
+            "1.0.0".into(),
             "widget.bin",
         )
         .await
@@ -10015,7 +10026,7 @@ mod permission_matrix_tests {
         assert!(can_write_repo(&read, &org_repo, Some(member))
             .await
             .unwrap());
-        org_ops::remove_org_member(&write, org.id, member)
+        org_ops::remove_org_member(&write, org.id, member, member)
             .await
             .unwrap();
         invalidate_perm_cache_all(&write);

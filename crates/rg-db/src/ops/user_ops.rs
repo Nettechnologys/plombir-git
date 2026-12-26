@@ -1,7 +1,7 @@
 //! Database operations for users.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Func};
 use sea_orm::*;
 
 use crate::entities::user::{self, ActiveModel, Entity as UserEntity, Model as User};
@@ -19,6 +19,64 @@ impl std::fmt::Display for LastAdministrator {
 }
 
 impl std::error::Error for LastAdministrator {}
+
+/// The account still has organizations or repositories to its name, by name,
+/// and [`delete_by_id`] changed nothing (card_67f40facacf8). Typed for the same
+/// reason as [`LastAdministrator`].
+#[derive(Debug)]
+pub struct StillOwns {
+    pub organizations: Vec<String>,
+    pub repositories: Vec<String>,
+}
+
+impl std::fmt::Display for StillOwns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the account still owns organizations [{}] and repositories [{}]",
+            self.organizations.join(", "),
+            self.repositories.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for StillOwns {}
+
+impl StillOwns {
+    /// `None` when the account can go.
+    ///
+    /// A repository deleted earlier keeps a row marked `deleted_at` and nothing
+    /// in storage; those go with the account.
+    async fn read(transaction: &DatabaseTransaction, user_id: i64) -> Result<Option<Self>> {
+        use crate::entities::repository;
+        use crate::ops::org_ops;
+
+        let mut organizations: Vec<String> = org_ops::list_orgs_owned_by(transaction, user_id)
+            .await?
+            .into_iter()
+            .chain(org_ops::list_orgs_solely_owned_by(transaction, user_id).await?)
+            .map(|org| org.name)
+            .collect();
+        organizations.sort();
+        organizations.dedup();
+        let repositories: Vec<String> = repository::Entity::find()
+            .select_only()
+            .column(repository::Column::Name)
+            .filter(repository::Column::OwnerId.eq(user_id))
+            .filter(repository::Column::DeletedAt.is_null())
+            .order_by_asc(repository::Column::Id)
+            .into_tuple()
+            .all(transaction)
+            .await
+            .context("db: list what the account still owns")?;
+        Ok(
+            (!organizations.is_empty() || !repositories.is_empty()).then_some(Self {
+                organizations,
+                repositories,
+            }),
+        )
+    }
+}
 
 /// Lock the open administrator accounts and touch `target`, and return the
 /// administrators as locked.
@@ -222,6 +280,21 @@ pub async fn find_by_email(db: &DatabaseConnection, email: &str) -> Result<Optio
         .one(db)
         .await
         .context("db: find user by email")
+}
+
+/// The one account whose e-mail is `email` in any case of letters; `None` also
+/// when several are. `email` is in lower case.
+pub async fn find_only_by_email_in_any_case(
+    db: &DatabaseConnection,
+    email: &str,
+) -> Result<Option<User>> {
+    let mut found = UserEntity::find()
+        .filter(Expr::expr(Func::lower(Expr::col(user::Column::Email))).eq(email))
+        .limit(2)
+        .all(db)
+        .await
+        .context("db: find user by email in any case")?;
+    Ok(if found.len() == 1 { found.pop() } else { None })
 }
 
 /// Find a directory identity by the provider and stable LDAP uid that own it.
@@ -1722,7 +1795,16 @@ pub async fn record_failed_login(
         .is_some_and(|locked_until| locked_until > now))
 }
 
-/// Delete a user by ID, returning whether a row existed.
+/// Delete a user by ID, returning whether a row existed. Refused with
+/// [`StillOwns`] while an organization or a repository is the account's.
+///
+/// `repositories.owner_id` is `ON DELETE CASCADE`, so this statement would
+/// destroy the rows of repositories nobody has retired, an organization's among
+/// them. The caller has looked before, but whatever arrived since — a handover
+/// of an organization, a repository being created — it has not seen. This looks
+/// again where nothing more can arrive: the organizations are locked first and
+/// the account after them ([`crate::namespace_locks`] states the order), and
+/// a row that would name the account waits for its lock.
 ///
 /// `repo_stars.user_id` is `ON DELETE CASCADE`, so this also retracts every star
 /// the account gave — and those stars sit on repositories belonging to *other*
@@ -1757,8 +1839,15 @@ where
 {
     let after_read = &after_read;
     crate::contention::retry_transaction("delete user", || async move {
+        // Read before the transaction: on MySQL its first plain read fixes what
+        // every later one sees, and that has to happen under the locks.
+        let organizations = super::org_ops::ids_naming_account(db, id).await?;
         let transaction = db.begin().await.context("db: begin user delete")?;
+        for org_id in organizations {
+            super::org_ops::lock_org(&transaction, org_id).await?;
+        }
         let Some(model) = UserEntity::find_by_id(id)
+            .lock_exclusive()
             .one(&transaction)
             .await
             .context("db: find user for delete")?
@@ -1769,6 +1858,13 @@ where
                 .context("db: commit absent user delete")?;
             return Ok(false);
         };
+        if let Some(still_owns) = StillOwns::read(&transaction, id).await? {
+            transaction
+                .rollback()
+                .await
+                .context("db: roll back a refused user delete")?;
+            return Err(still_owns.into());
+        }
 
         let starred = crate::ops::repo_star_ops::list_starred_repo_ids(&transaction, id).await?;
         after_read().await?;

@@ -280,6 +280,12 @@ fn field_label(field: &str, locale: Locale) -> String {
             "Участник организации добавлен",
             "组织成员已添加",
         ),
+        "org_member_role_changed" => translated(
+            locale,
+            "Organization member's role changed",
+            "Роль участника организации изменена",
+            "组织成员角色已更改",
+        ),
         "org_member_removed" => translated(
             locale,
             "Organization member and team grants removed",

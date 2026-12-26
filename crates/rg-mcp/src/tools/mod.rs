@@ -280,7 +280,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "number":    { "type": "number", "description": "Pull request number" },
                     "action":    { "type": "string", "enum": ["comment", "approve", "request_changes"], "description": "What the review says" },
                     "body":      { "type": "string", "description": "Review body (Markdown)" },
-                    "commit_id": { "type": "string", "description": "Commit SHA the review pins to (optional)" }
+                    "commit_id": { "type": "string", "description": "Full SHA of the commit the review pins to; must be one of this pull request (optional, defaults to its head)" }
                 },
                 "required": ["owner", "repo", "number", "action"]
             }
@@ -303,7 +303,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "review_id":  { "type": "number", "description": "Attach to an existing review (optional)" },
                     "suggestion": { "type": "string", "description": "Suggested replacement text (optional)" },
                     "reply_to_id":{ "type": "number", "description": "Id of the comment this one replies to (optional); `path` repeats that comment's path" },
-                    "commit_id":  { "type": "string", "description": "Commit SHA the comment pins to (optional, defaults to the review's)" }
+                    "commit_id":  { "type": "string", "description": "Full SHA of the commit the comment pins to; must be one of this pull request (optional, defaults to the review's)" }
                 },
                 "required": ["owner", "repo", "number", "path", "body"]
             }

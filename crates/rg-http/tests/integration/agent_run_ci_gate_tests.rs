@@ -687,6 +687,52 @@ async fn a_run_opens_one_pull_request() {
     assert_eq!(run.result_pull_request_id, Some(first.id));
 }
 
+/// A pull request that could neither be linked to its run nor taken back is
+/// still there, so its head stays on a ref (card_67ac65da9504). One that was
+/// taken back leaves none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_that_could_not_be_taken_back_keeps_its_head() {
+    use sea_orm::ConnectionTrait;
+
+    let f = fixture().await;
+    let (_, attempt) = f.run_attempt("unlinked").await;
+    let (_, agent) = f.token(Some(attempt)).await;
+    let head = f.head(&format!("refs/heads/{BRANCH}"));
+    let held = || {
+        git(
+            &["for-each-ref", "--format=%(objectname)", "refs/plombir/"],
+            Some(&f.bare),
+        )
+    };
+    f.db.execute_unprepared(
+        "CREATE TRIGGER agent_run_link_outage BEFORE UPDATE ON agent_runs \
+         WHEN new.result_pull_request_id IS NOT NULL \
+         BEGIN SELECT RAISE(ABORT, 'storage is unavailable'); END;",
+    )
+    .await
+    .unwrap();
+
+    let refused = f.open_pr(&agent, "taken back").await.status();
+    assert!(refused.is_server_error(), "{refused}");
+    let pull_requests = || rg_db::entities::pull_request::Entity::find().all(&f.db);
+    assert!(pull_requests().await.unwrap().is_empty());
+    assert_eq!(held(), "", "the control: nobody needs this head");
+
+    f.db.execute_unprepared(
+        "CREATE TRIGGER pull_request_delete_outage BEFORE DELETE ON pull_requests \
+         BEGIN SELECT RAISE(ABORT, 'storage is unavailable'); END;",
+    )
+    .await
+    .unwrap();
+
+    let refused = f.open_pr(&agent, "left behind").await.status();
+    assert!(refused.is_server_error(), "{refused}");
+    let left = pull_requests().await.unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].head_sha.as_deref(), Some(head.as_str()));
+    assert_eq!(held(), head, "the row names a commit no ref keeps");
+}
+
 /// A person's merge consent is for the head they saw (card_07ec0cf0c06a).
 ///
 /// Alice turns auto-merge on for the agent's pull request; the gate keeps it
@@ -1067,4 +1113,1449 @@ async fn a_ci_approval_of_a_head_that_moved_approves_nothing() {
         Some(moved.as_str())
     );
     f.settle().await;
+}
+
+/// People beside `alice/app` for the tests of who may approve, and the rule
+/// that asks one of them (F24, card_1b189c69b5ec).
+struct Reviewers<'a> {
+    f: &'a Fixture,
+    bob: String,
+    carol: String,
+    /// Reads the repository and nothing more.
+    eve: String,
+}
+
+/// `bob` and `carol` write, `eve` reads, and `main` takes pull requests only,
+/// each with one approval.
+async fn reviewers(f: &Fixture) -> Reviewers<'_> {
+    let mut tokens = Vec::new();
+    for (name, permission) in [("bob", "write"), ("carol", "write"), ("eve", "read")] {
+        let (token, _) = register_full(&f.base, name, &format!("{name}@example.test")).await;
+        f.api(
+            &f.alice,
+            reqwest::Method::POST,
+            "/collaborators",
+            serde_json::json!({ "username": name, "permission": permission }),
+        )
+        .await;
+        tokens.push(token);
+    }
+    let [bob, carol, eve] = tokens.try_into().unwrap();
+    let rule = f
+        .api(
+            &f.alice,
+            reqwest::Method::POST,
+            "/branches/protection",
+            serde_json::json!({
+                "branch_name": "main", "require_pr": true,
+                "require_approval": true, "required_approvals": 1,
+            }),
+        )
+        .await;
+    assert_eq!(rule.0, 201, "{}", rule.1);
+    Reviewers { f, bob, carol, eve }
+}
+
+impl Fixture {
+    /// One request to `alice/app`: the status and the body.
+    async fn api(
+        &self,
+        token: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let response = self
+            .http
+            .request(
+                method,
+                format!("{}/api/v1/repos/alice/app{path}", self.base),
+            )
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or_default())
+    }
+
+    /// A token `session`'s account pushes with.
+    async fn push_token(&self, session: &str) -> String {
+        let response = self
+            .http
+            .post(format!("{}/api/v1/users/tokens", self.base))
+            .bearer_auth(session)
+            .json(&serde_json::json!({ "name": "push" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
+        response.json::<serde_json::Value>().await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Commit `file` on top of `from` as `email` and push it to `to` with
+    /// `git push <remote>` of `user`, or straight into the bare repository —
+    /// a push the server saw nothing of — without one. `message` is the
+    /// commit's whole message.
+    fn commit_and_push(
+        &self,
+        user: Option<(&str, &str)>,
+        from: &str,
+        to: &str,
+        email: &str,
+        file: &str,
+        message: &str,
+    ) -> String {
+        let remote = match user {
+            Some((name, token)) => self.remote("alice/app", name, token),
+            None => self.bare.to_string_lossy().to_string(),
+        };
+        self.commit_and_push_to(&remote, from, to, email, file, message)
+    }
+
+    /// `repo` over HTTP as `user`.
+    fn remote(&self, repo: &str, user: &str, token: &str) -> String {
+        let host = self.base.trim_start_matches("http://");
+        format!("http://{user}:{token}@{host}/{repo}.git")
+    }
+
+    /// [`Self::commit_and_push`] in the repository at `remote`.
+    fn commit_and_push_to(
+        &self,
+        remote: &str,
+        from: &str,
+        to: &str,
+        email: &str,
+        file: &str,
+        message: &str,
+    ) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("app");
+        git(
+            &[
+                "clone",
+                "--quiet",
+                "--branch",
+                from,
+                remote,
+                checkout.to_str().unwrap(),
+            ],
+            None,
+        );
+        let run = |args: &[&str]| git(args, Some(&checkout));
+        run(&["config", "user.name", "Somebody"]);
+        run(&["config", "user.email", email]);
+        std::fs::write(checkout.join(file), format!("{file}\n")).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "--quiet", "-m", message]);
+        run(&["push", "--quiet", "--force", remote, &format!("HEAD:{to}")]);
+        run(&["rev-parse", "HEAD"])
+    }
+}
+
+impl Reviewers<'_> {
+    /// One more account that may write; its session.
+    async fn another_writer(&self, name: &str) -> String {
+        let f = self.f;
+        let (token, _) = register_full(&f.base, name, &format!("{name}@example.test")).await;
+        let (status, body) = f
+            .api(
+                &f.alice,
+                reqwest::Method::POST,
+                "/collaborators",
+                serde_json::json!({ "username": name, "permission": "write" }),
+            )
+            .await;
+        assert!(status < 300, "{status}: {body}");
+        token
+    }
+
+    /// Open a pull request of `head` into `main` as `token`.
+    async fn open(&self, token: &str, head: &str) -> i64 {
+        self.f.settle().await;
+        let (status, body) = self
+            .f
+            .api(
+                token,
+                reqwest::Method::POST,
+                "/pulls",
+                serde_json::json!({ "title": head, "head": head, "base": "main" }),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+        body["number"].as_i64().unwrap()
+    }
+
+    async fn review(&self, token: &str, number: i64, action: &str) -> serde_json::Value {
+        self.f.settle().await;
+        let (status, body) = self
+            .f
+            .api(
+                token,
+                reqwest::Method::POST,
+                &format!("/pulls/{number}/reviews"),
+                serde_json::json!({ "action": action, "body": "seen" }),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+        body
+    }
+
+    async fn merge(&self, number: i64) -> (u16, String) {
+        self.f.settle().await;
+        let (status, body) = self
+            .f
+            .api(
+                &self.f.alice,
+                reqwest::Method::POST,
+                &format!("/pulls/{number}/merge"),
+                serde_json::json!({ "strategy": "merge" }),
+            )
+            .await;
+        (status, body.to_string())
+    }
+
+    /// The approvals recorded so far do not open the gate, and the refusal
+    /// says `why` one of them does not.
+    async fn assert_held(&self, number: i64, why: &str) {
+        let (status, body) = self.merge(number).await;
+        assert_eq!(status, 403, "an approval that must not count did: {body}");
+        assert!(
+            body.contains("got 0") && body.contains(why),
+            "expected {why:?} in {body}"
+        );
+    }
+
+    async fn assert_merges(&self, number: i64) {
+        let (status, body) = self.merge(number).await;
+        assert_eq!(status, 200, "{body}");
+    }
+}
+
+/// F24: the person whose commits a pull request carries approved them, because
+/// somebody else had opened it — any account that can read the repository may.
+/// The commits name nobody the server knows, so only the push tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_pushed_the_commits_does_not_approve_them() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let push = f.push_token(&people.bob).await;
+    f.commit_and_push(
+        Some(("bob", &push)),
+        "main",
+        "feature",
+        "somebody@elsewhere.test",
+        "bob.txt",
+        "bob's change",
+    );
+    let number = people.open(&people.eve, "feature").await;
+    people.review(&people.bob, number, "approve").await;
+    people.assert_held(number, "bob pushed").await;
+
+    people.review(&people.carol, number, "approve").await;
+    people.assert_merges(number).await;
+}
+
+/// Everybody who brought a commit that is in the pull request now, not only
+/// the last one to push, and whichever branch they brought it on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_pusher_does_not_approve_what_a_later_one_pushed_on_top() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let bob = f.push_token(&people.bob).await;
+    let carol = f.push_token(&people.carol).await;
+    f.commit_and_push(
+        Some(("bob", &bob)),
+        "main",
+        "bobs-own",
+        "somebody@elsewhere.test",
+        "bob.txt",
+        "bob's change",
+    );
+    f.commit_and_push(
+        Some(("carol", &carol)),
+        "bobs-own",
+        "feature",
+        "somebody@elsewhere.test",
+        "carol.txt",
+        "carol's change on top",
+    );
+    let number = people.open(&people.eve, "feature").await;
+    people.review(&people.bob, number, "approve").await;
+    people.assert_held(number, "bob pushed").await;
+    people.review(&people.carol, number, "approve").await;
+    people.assert_held(number, "carol pushed").await;
+    people.review(&f.alice, number, "approve").await;
+    people.assert_merges(number).await;
+}
+
+/// A push the server has no record of, made before it kept one, leaves the
+/// commits to say whose they are: their author's and their committer's e-mail,
+/// in any case of letters.
+///
+/// A `Co-authored-by:` line does not: anyone writes it about anyone, and the
+/// server itself writes the reviewer's name there when their suggestion is
+/// applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_author_of_an_unrecorded_push_does_not_approve_and_a_co_author_does() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    f.commit_and_push(
+        None,
+        "main",
+        "feature",
+        "Bob@Example.TEST",
+        "bob.txt",
+        "bob's change\n\nCo-authored-by: Carol <carol@example.test>",
+    );
+    let number = people.open(&people.eve, "feature").await;
+    people.review(&people.bob, number, "approve").await;
+    people.assert_held(number, "bob").await;
+    people.review(&people.carol, number, "approve").await;
+    people.assert_merges(number).await;
+}
+
+/// An agent's change is as little reviewed by the person who asked for it as
+/// by the bot's owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_started_the_agent_run_does_not_approve_its_pull_request() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let carol = rg_db::ops::user_ops::find_by_username(&f.db, "carol")
+        .await
+        .unwrap()
+        .unwrap();
+    let (run, attempt) = f.run_attempt_under("asked-by-carol", Some(PREFIX)).await;
+    rg_db::entities::agent_run::ActiveModel {
+        id: Set(run),
+        triggered_by: Set(carol.id),
+        ..Default::default()
+    }
+    .update(&f.db)
+    .await
+    .unwrap();
+    let (_, token) = f.token(Some(attempt)).await;
+    f.push_commit(&token, "agent.txt");
+    f.settle().await;
+    let opened = f.open_pr(&token, "agent").await;
+    assert_eq!(opened.status(), 201, "{}", opened.text().await.unwrap());
+
+    people.review(&people.carol, 1, "approve").await;
+    people.assert_held(1, "carol started").await;
+    people.review(&f.alice, 1, "approve").await;
+    people.assert_held(1, "alice owns").await;
+    people.review(&people.bob, 1, "approve").await;
+    people.assert_merges(1).await;
+}
+
+/// Deleting an account does not launder what it pushed: a deleted bot is still
+/// its owner's, and a person who left stands in nobody else's way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_pusher_neither_frees_the_owner_nor_blocks_anybody_else() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let (_, bot) = f.token(None).await;
+    f.push_commit(&bot, "bot.txt");
+    let bots = people.open(&people.eve, BRANCH).await;
+    let bob = f.push_token(&people.bob).await;
+    f.commit_and_push(
+        Some(("bob", &bob)),
+        "main",
+        "feature",
+        "somebody@elsewhere.test",
+        "bob.txt",
+        "bob's change",
+    );
+    let bobs = people.open(&people.eve, "feature").await;
+    f.settle().await;
+    for account in [BOT, "bob"] {
+        let id = rg_db::ops::user_ops::find_by_username(&f.db, account)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        assert!(rg_db::ops::user_ops::delete_by_id(&f.db, id)
+            .await
+            .expect("an account that pushed is deletable"));
+    }
+
+    people.review(&f.alice, bots, "approve").await;
+    people.assert_held(bots, "alice owns").await;
+    people.review(&people.carol, bots, "approve").await;
+    people.assert_merges(bots).await;
+    people.review(&f.alice, bobs, "approve").await;
+    people.assert_merges(bobs).await;
+}
+
+/// F25, first and second points: a rule that would hold nothing back is not
+/// saved, and the answer says what is missing. A change that leaves such a
+/// rule behind is refused like one that creates it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_that_requires_nothing_it_names_is_not_saved() {
+    let f = fixture().await;
+    let create = |body: serde_json::Value| {
+        let f = &f;
+        async move {
+            f.api(
+                &f.alice,
+                reqwest::Method::POST,
+                "/branches/protection",
+                body,
+            )
+            .await
+        }
+    };
+    for required in [0, -1, i64::MIN, i64::MAX] {
+        let (status, body) = create(serde_json::json!({
+            "branch_name": "main", "require_pr": true,
+            "require_approval": true, "required_approvals": required,
+        }))
+        .await;
+        assert_eq!(status, 400, "{required} approvals: {body}");
+        assert!(body.to_string().contains("required_approvals"), "{body}");
+    }
+    for requirement in ["require_approval", "require_status_check"] {
+        let (status, body) = create(serde_json::json!({
+            "branch_name": "main", "require_pr": false, requirement: true,
+        }))
+        .await;
+        assert_eq!(status, 400, "{requirement} without require_pr: {body}");
+        let body = body.to_string();
+        assert!(
+            body.contains(requirement) && body.contains("require_pr"),
+            "{body}"
+        );
+    }
+    let (_, rules) = f
+        .api(
+            &f.alice,
+            reqwest::Method::GET,
+            "/branches/protection",
+            serde_json::Value::Null,
+        )
+        .await;
+    assert_eq!(rules, serde_json::json!([]), "a refused rule was saved");
+
+    let (status, rule) = create(serde_json::json!({
+        "branch_name": "main", "require_pr": true, "require_status_check": true,
+        "require_approval": true, "required_approvals": 2,
+    }))
+    .await;
+    assert_eq!(status, 201, "{rule}");
+    let path = format!("/branches/protection/{}", rule["id"]);
+    for change in [
+        serde_json::json!({ "require_pr": false }),
+        serde_json::json!({ "required_approvals": 0 }),
+        serde_json::json!({ "require_pr": false, "require_approval": false }),
+    ] {
+        let (status, body) = f
+            .api(&f.alice, reqwest::Method::PATCH, &path, change.clone())
+            .await;
+        assert_eq!(status, 400, "{change}: {body}");
+    }
+    let (_, kept) = f
+        .api(
+            &f.alice,
+            reqwest::Method::GET,
+            &path,
+            serde_json::Value::Null,
+        )
+        .await;
+    assert_eq!(kept["require_pr"], true, "{kept}");
+    assert_eq!(kept["required_approvals"], 2, "{kept}");
+    // Dropping every requirement together is a rule that says what it does.
+    let (status, body) = f
+        .api(
+            &f.alice,
+            reqwest::Method::PATCH,
+            &path,
+            serde_json::json!({
+                "require_pr": false, "require_approval": false, "require_status_check": false,
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// A rule an earlier version saved with zero approvals: the author merged
+/// their own pull request, while the settings page showed "1 approval(s)".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_rule_of_zero_approvals_asks_for_one() {
+    use sea_orm::ConnectionTrait;
+
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    f.db.execute_unprepared("UPDATE protected_branches SET required_approvals = 0")
+        .await
+        .unwrap();
+    f.commit_and_push(
+        None,
+        "main",
+        "feature",
+        "alice@example.test",
+        "alice.txt",
+        "alice's change",
+    );
+    let number = people.open(&f.alice, "feature").await;
+    let (status, body) = people.merge(number).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("at least 1 approval(s), got 0"), "{body}");
+    people.review(&people.bob, number, "approve").await;
+    people.assert_merges(number).await;
+}
+
+/// F25, third point: a writer's request for changes holds the merge however
+/// many others approve, until that person approves or the review is dismissed.
+/// A reader's does not, and neither does a bot's: neither could approve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requested_changes_hold_a_merge_others_approved() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    for (branch, resolved_by_approval) in [("first", true), ("second", false)] {
+        f.commit_and_push(
+            None,
+            "main",
+            branch,
+            "somebody@elsewhere.test",
+            &format!("{branch}.txt"),
+            "a change",
+        );
+        let number = people.open(&f.alice, branch).await;
+        people.review(&people.eve, number, "request_changes").await;
+        let review = people
+            .review(&people.carol, number, "request_changes")
+            .await;
+        people.review(&people.bob, number, "approve").await;
+        let (status, body) = people.merge(number).await;
+        assert_eq!(status, 403, "carol asked for changes: {body}");
+        assert!(
+            body.contains("carol") && body.contains("requested changes") && !body.contains("eve"),
+            "{body}"
+        );
+        // An approval on any commit lifts it, so none is asked for by name.
+        assert!(
+            body.contains("until each of them approves the pull request")
+                && !body.contains("current commit"),
+            "{body}"
+        );
+        if resolved_by_approval {
+            people.review(&people.carol, number, "approve").await;
+        } else {
+            let (status, body) = f
+                .api(
+                    &f.alice,
+                    reqwest::Method::POST,
+                    &format!("/pulls/{number}/reviews/{}/dismiss", review["id"]),
+                    serde_json::json!({ "message": "settled" }),
+                )
+                .await;
+            assert_eq!(status, 200, "{body}");
+        }
+        people.assert_merges(number).await;
+    }
+}
+
+/// F25, third point: a pull request into a branch that is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_into_a_missing_branch_is_not_opened() {
+    let f = fixture().await;
+    let (status, body) = f
+        .api(
+            &f.alice,
+            reqwest::Method::POST,
+            "/pulls",
+            serde_json::json!({ "title": "nowhere", "head": BRANCH, "base": "no-such-branch" }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string()
+            .contains("base branch 'no-such-branch' not found"),
+        "{body}"
+    );
+}
+
+/// A fork's commits are pushed to the fork, and the base has moved on since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_pushed_to_the_fork_does_not_approve_its_pull_request() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let forked = f
+        .http
+        .post(format!("{}/api/v1/repos/alice/app/fork", f.base))
+        .bearer_auth(&people.eve)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        forked.status().is_success(),
+        "{}",
+        forked.text().await.unwrap()
+    );
+    let shared = f
+        .http
+        .post(format!("{}/api/v1/repos/eve/app/collaborators", f.base))
+        .bearer_auth(&people.eve)
+        .json(&serde_json::json!({ "username": "bob", "permission": "write" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        shared.status().is_success(),
+        "{}",
+        shared.text().await.unwrap()
+    );
+    let bob = f.push_token(&people.bob).await;
+    f.commit_and_push_to(
+        &f.remote("eve/app", "bob", &bob),
+        "main",
+        "feature",
+        "somebody@elsewhere.test",
+        "bob.txt",
+        "bob's change",
+    );
+    f.commit_and_push(
+        None,
+        "main",
+        "main",
+        "carol@example.test",
+        "later.txt",
+        "already in the base, so no part of the pull request",
+    );
+    let number = people.open(&people.eve, "eve:feature").await;
+    people.review(&people.bob, number, "approve").await;
+    people.assert_held(number, "bob pushed").await;
+    people.review(&people.carol, number, "approve").await;
+    people.assert_merges(number).await;
+}
+
+/// Who moves a branch is written down before the branch moves. When it cannot
+/// be, no door moves it: nobody could be told apart from the people who made
+/// the change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_that_cannot_be_recorded_moves_no_branch() {
+    use sea_orm::{ConnectionTrait, PaginatorTrait};
+
+    let f = fixture().await;
+    let alice = f.push_token(&f.alice).await;
+    f.commit_file(&f.alice, "notes.txt").await;
+    let opened = f.open_pr(&f.alice, "suggested on").await;
+    assert_eq!(opened.status(), 201, "{}", opened.text().await.unwrap());
+    let suggestion = f.suggest("changed\n").await;
+    f.settle().await;
+    f.ci.take();
+    let recorded = || rg_db::entities::branch_push::Entity::find().count(&f.db);
+    let (before, at) = (
+        recorded().await.unwrap(),
+        f.head(&format!("refs/heads/{BRANCH}")),
+    );
+    f.db.execute_unprepared(
+        "CREATE TRIGGER no_push_record BEFORE INSERT ON branch_pushes \
+         BEGIN SELECT RAISE(ABORT, 'the record is refused'); END",
+    )
+    .await
+    .unwrap();
+
+    let remote = f.remote("alice/app", "alice", &alice);
+    let bare = f.bare.to_string_lossy().to_string();
+    let pushed = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .unwrap()
+        .run(
+            &["--git-dir", &bare, "push", &remote, "main:refs/heads/new"],
+            None,
+        )
+        .unwrap();
+    assert!(!pushed.success(), "git push went through unrecorded");
+    let created = f
+        .api(
+            &f.alice,
+            reqwest::Method::POST,
+            "/branches",
+            serde_json::json!({ "name": "made", "from": "main" }),
+        )
+        .await;
+    let written = f
+        .api(
+            &f.alice,
+            reqwest::Method::POST,
+            "/contents/written.txt",
+            serde_json::json!({ "branch": BRANCH, "content": "x\n", "message": "written" }),
+        )
+        .await;
+    let applied = f
+        .api(
+            &f.alice,
+            reqwest::Method::POST,
+            &format!("/pulls/1/comments/{suggestion}/suggestion/apply"),
+            serde_json::json!({}),
+        )
+        .await;
+    for (door, (status, body)) in [
+        ("the branches API", created),
+        ("the contents editor", written),
+        ("a suggestion", applied),
+    ] {
+        assert!(status >= 500, "{door} answered {status}: {body}");
+    }
+    f.settle().await;
+    let branches = git(
+        &[
+            "--git-dir",
+            &bare,
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads",
+        ],
+        None,
+    );
+    assert!(
+        !branches.contains("refs/heads/new") && !branches.contains("refs/heads/made"),
+        "{branches}"
+    );
+    assert_eq!(f.head(&format!("refs/heads/{BRANCH}")), at);
+    assert_eq!(recorded().await.unwrap(), before);
+    let triggered = f.ci.take();
+    assert!(
+        triggered.is_empty(),
+        "a push that did not happen ran its hooks: {triggered:?}"
+    );
+
+    f.db.execute_unprepared("DROP TRIGGER no_push_record")
+        .await
+        .unwrap();
+    git(
+        &["--git-dir", &bare, "push", &remote, "main:refs/heads/new"],
+        None,
+    );
+    assert_eq!(recorded().await.unwrap(), before + 1);
+}
+
+impl Reviewers<'_> {
+    /// The rule on `main` asks for `count` approvals from now on.
+    async fn require(&self, count: i64) {
+        let f = self.f;
+        let path = "/branches/protection";
+        let (_, rules) = f
+            .api(&f.alice, reqwest::Method::GET, path, serde_json::json!({}))
+            .await;
+        let (status, body) = f
+            .api(
+                &f.alice,
+                reqwest::Method::PATCH,
+                &format!("{path}/{}", rules[0]["id"]),
+                serde_json::json!({ "required_approvals": count }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    /// Open a pull request of `head` into `develop` as `token` and have alice
+    /// merge it by `strategy`; its number.
+    async fn land_on_develop(&self, token: &str, head: &str, strategy: &str) -> i64 {
+        let number = self.open_on_develop(token, head).await;
+        self.merge_as(&self.f.alice, number, strategy).await;
+        number
+    }
+
+    async fn open_on_develop(&self, token: &str, head: &str) -> i64 {
+        self.f.settle().await;
+        let (status, body) = self
+            .f
+            .api(
+                token,
+                reqwest::Method::POST,
+                "/pulls",
+                serde_json::json!({ "title": head, "head": head, "base": "develop" }),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+        body["number"].as_i64().unwrap()
+    }
+
+    /// Merge pull request `number` as `token`, whatever it goes into.
+    async fn merge_as(&self, token: &str, number: i64, strategy: &str) {
+        self.f.settle().await;
+        let (status, body) = self
+            .f
+            .api(
+                token,
+                reqwest::Method::POST,
+                &format!("/pulls/{number}/merge"),
+                serde_json::json!({ "strategy": strategy }),
+            )
+            .await;
+        assert_eq!(status, 200, "{strategy}: {body}");
+    }
+}
+
+/// A release brings work that was accepted one pull request at a time. Whoever
+/// wrote and pushed that work did not make the release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_of_accepted_work_is_approved_by_those_who_did_it() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    people.require(2).await;
+    let bare = f.bare.to_string_lossy().to_string();
+    git(&["--git-dir", &bare, "branch", "develop", "main"], None);
+    let bob = f.push_token(&people.bob).await;
+    let carol = f.push_token(&people.carol).await;
+    for round in ["first", "second"] {
+        let (bobs, carols) = (format!("bob-{round}"), format!("carol-{round}"));
+        for (user, token, branch) in [("bob", &bob, &bobs), ("carol", &carol, &carols)] {
+            f.commit_and_push(
+                Some((user, token)),
+                "develop",
+                branch,
+                &format!("{user}@example.test"),
+                &format!("{branch}.txt"),
+                "a change",
+            );
+        }
+        people
+            .land_on_develop(&people.carol, &carols, "merge")
+            .await;
+        people.land_on_develop(&people.bob, &bobs, "merge").await;
+
+        let release = people.open(&f.alice, "develop").await;
+        people.review(&people.bob, release, "approve").await;
+        let (status, body) = people.merge(release).await;
+        assert_eq!(status, 403, "{round}: {body}");
+        assert!(
+            body.contains("got 1") && !body.contains("bob"),
+            "{round}: {body}"
+        );
+        people.review(&people.carol, release, "approve").await;
+        people.assert_merges(release).await;
+    }
+}
+
+/// What reached the branch past any pull request was accepted by nobody. Those
+/// who pushed it do not approve it, whoever pushed on top and whatever was
+/// merged around it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_is_not_approved_by_those_who_pushed_past_review() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let bare = f.bare.to_string_lossy().to_string();
+    git(&["--git-dir", &bare, "branch", "develop", "main"], None);
+    let bob = f.push_token(&people.bob).await;
+    let carol = f.push_token(&people.carol).await;
+    let push = |user: &'static str, token: &str, from: &str, to: &str| {
+        f.commit_and_push(
+            Some((user, token)),
+            from,
+            to,
+            "somebody@elsewhere.test",
+            &format!("{user}-{to}.txt"),
+            "a change",
+        )
+    };
+    push("carol", &carol, "develop", "develop");
+    push("bob", &bob, "develop", "reviewed");
+    people
+        .land_on_develop(&people.bob, "reviewed", "merge")
+        .await;
+    let release = people.open(&people.eve, "develop").await;
+    people.review(&people.carol, release, "approve").await;
+    people.assert_held(release, "carol pushed").await;
+
+    push("bob", &bob, "develop", "develop");
+    people.review(&people.carol, release, "approve").await;
+    people.assert_held(release, "carol pushed").await;
+    people.review(&people.bob, release, "approve").await;
+    people.assert_held(release, "bob pushed").await;
+    people.review(&f.alice, release, "approve").await;
+    people.assert_merges(release).await;
+}
+
+/// Merging one's own pull request is not somebody else's look at it. Where
+/// `develop` asks for no approval, whoever merged their own work there is still
+/// its author in the release that carries it, however they merged it and
+/// whatever their commits say about who made them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_is_not_approved_by_whoever_merged_their_own_work_into_it() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let bare = f.bare.to_string_lossy().to_string();
+    git(&["--git-dir", &bare, "branch", "develop", "main"], None);
+    let bob = f.push_token(&people.bob).await;
+    let push = |from: &str, to: &str, email: &str| {
+        let file = format!("{to}-from-{from}.txt");
+        f.commit_and_push(Some(("bob", &bob)), from, to, email, &file, "a change");
+    };
+    let nobody = "somebody@elsewhere.test";
+    // Bob is the only one who touched any of it, whoever his commits name.
+    for (strategy, email) in [
+        ("merge", nobody),
+        ("squash", nobody),
+        ("rebase", "carol@example.test"),
+    ] {
+        let branch = format!("own-{strategy}");
+        push("develop", &branch, email);
+        let number = people.open_on_develop(&people.bob, &branch).await;
+        // Nobody asked eve, who only reads.
+        people.review(&people.eve, number, "approve").await;
+        people.merge_as(&people.bob, number, strategy).await;
+
+        let release = people.open(&people.eve, "develop").await;
+        people.review(&people.bob, release, "approve").await;
+        people.assert_held(release, "bob").await;
+        people.review(&f.alice, release, "approve").await;
+        people.assert_merges(release).await;
+    }
+
+    // Carol looked at what was there before bob's last push, and at nothing of
+    // what he merged.
+    push("develop", "late", nobody);
+    let number = people.open_on_develop(&people.bob, "late").await;
+    people.review(&people.carol, number, "approve").await;
+    push("late", "late", nobody);
+    people.merge_as(&people.bob, number, "merge").await;
+    let release = people.open(&people.eve, "develop").await;
+    people.review(&people.bob, release, "approve").await;
+    people.assert_held(release, "bob").await;
+    people.review(&f.alice, release, "approve").await;
+    people.assert_merges(release).await;
+
+    // What she did look at is accepted, whoever pressed the button: a merge
+    // commit names the head it merged.
+    push("develop", "looked-at", nobody);
+    let number = people.open_on_develop(&people.bob, "looked-at").await;
+    people.review(&people.carol, number, "approve").await;
+    people.merge_as(&people.bob, number, "merge").await;
+    let release = people.open(&people.eve, "develop").await;
+    people.review(&people.bob, release, "approve").await;
+    people.assert_merges(release).await;
+}
+
+/// Nothing says where a rebase began. The branch may have moved after its tip was
+/// read for the pull request, by a merge as well as by a push, and what moved it
+/// then looks like more of the rebase. So none of it is accepted, nor of a squash:
+/// those who made a change that was put onto `develop` in either way are its
+/// authors in the release too, whoever approved it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_with_rebased_work_is_approved_by_somebody_who_took_no_part_in_it() {
+    use sea_orm::ConnectionTrait;
+
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let dave = people.another_writer("dave").await;
+    let bare = f.bare.to_string_lossy().to_string();
+    git(&["--git-dir", &bare, "branch", "develop", "main"], None);
+    let start = f.head("refs/heads/develop");
+    let bob = f.push_token(&people.bob).await;
+    let carol = f.push_token(&people.carol).await;
+    for (user, token, branch) in [("bob", &bob, "alone"), ("carol", &carol, "looked-at")] {
+        f.commit_and_push(
+            Some((user, token)),
+            "develop",
+            branch,
+            "somebody@elsewhere.test",
+            &format!("{branch}.txt"),
+            "a change",
+        );
+    }
+    // Eve opens carol's, so that only the push says whose it is.
+    let alone = people.open_on_develop(&people.bob, "alone").await;
+    let looked_at = people.open_on_develop(&people.eve, "looked-at").await;
+    people.merge_as(&people.bob, alone, "rebase").await;
+    people.merge_as(&f.alice, looked_at, "rebase").await;
+    // As if the second had read the tip of develop before the first moved it.
+    f.db.execute_unprepared(&format!(
+        "UPDATE pull_requests SET base_sha = '{start}' WHERE number = {looked_at}"
+    ))
+    .await
+    .unwrap();
+
+    let release = people.open(&people.eve, "develop").await;
+    people.review(&people.bob, release, "approve").await;
+    people.assert_held(release, "bob").await;
+    people.review(&people.carol, release, "approve").await;
+    people.assert_held(release, "carol pushed").await;
+    people.review(&dave, release, "approve").await;
+    people.assert_merges(release).await;
+
+    // Eve opens this one too, and dave approves it for develop.
+    f.commit_and_push(
+        Some(("carol", &carol)),
+        "develop",
+        "squashed",
+        "somebody@elsewhere.test",
+        "squashed.txt",
+        "a change",
+    );
+    let squashed = people.open_on_develop(&people.eve, "squashed").await;
+    people.review(&dave, squashed, "approve").await;
+    people.merge_as(&f.alice, squashed, "squash").await;
+    let release = people.open(&people.eve, "develop").await;
+    people.review(&people.carol, release, "approve").await;
+    people.assert_held(release, "carol pushed").await;
+    people.review(&dave, release, "approve").await;
+    people.assert_merges(release).await;
+}
+
+/// A squash names no head it was made of, and the row of a pull request may lag
+/// behind the branch: the server moves one without anybody pushing. An approval
+/// of what the row names is then no look at what was merged. So a squash accepts
+/// nothing, like a rebase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_of_an_older_head_does_not_accept_what_was_squashed() {
+    use sea_orm::ConnectionTrait;
+
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let bare = f.bare.to_string_lossy().to_string();
+    git(&["--git-dir", &bare, "branch", "develop", "main"], None);
+    let bob = f.push_token(&people.bob).await;
+    let push = |from: &str, to: &str| {
+        let file = format!("{to}.txt");
+        let nobody = "somebody@elsewhere.test";
+        f.commit_and_push(Some(("bob", &bob)), from, to, nobody, &file, "a change")
+    };
+    let looked_at = push("develop", "work");
+    let number = people.open_on_develop(&people.bob, "work").await;
+    people.review(&people.carol, number, "approve").await;
+
+    // The server moves the branch by a merge of bob's into it. No push is on
+    // record for that.
+    push("work", "more");
+    let (status, body) = f
+        .api(
+            &people.bob,
+            reqwest::Method::POST,
+            "/pulls",
+            serde_json::json!({ "title": "more", "head": "more", "base": "work" }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    people
+        .merge_as(&people.bob, body["number"].as_i64().unwrap(), "merge")
+        .await;
+    f.settle().await;
+    assert_ne!(f.head("refs/heads/work"), looked_at);
+    people.merge_as(&people.bob, number, "squash").await;
+    // As if the row had yet to follow the branch when it was merged.
+    f.db.execute_unprepared(&format!(
+        "UPDATE pull_requests SET head_sha = '{looked_at}' WHERE number = {number}"
+    ))
+    .await
+    .unwrap();
+
+    let release = people.open(&people.eve, "develop").await;
+    people.review(&people.bob, release, "approve").await;
+    people.assert_held(release, "bob").await;
+    people.review(&f.alice, release, "approve").await;
+    people.assert_merges(release).await;
+}
+
+impl Reviewers<'_> {
+    /// `count` more rows like that of the merged pull request `number`: the same
+    /// commits from as many branches.
+    async fn merged_again(&self, number: i64, count: i64) {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+        let merged = self.f.pr(number).await;
+        for nth in 1..=count {
+            let mut again = merged.clone().into_active_model();
+            again.id = sea_orm::NotSet;
+            again.number = Set(10_000 + nth);
+            again.head_branch = Set(format!("{}-{nth}", merged.head_branch));
+            again.insert(&self.f.db).await.unwrap();
+        }
+    }
+}
+
+/// Several branches at one commit, each merged by a rebase that had nothing to
+/// replay, leave pull requests with the same commits. Each is read once, and not
+/// again for every order they can be asked about each other in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merged_pull_requests_with_the_same_commits_are_each_read_once() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let bare = f.bare.to_string_lossy().to_string();
+    git(&["--git-dir", &bare, "branch", "develop", "main"], None);
+    let bob = f.push_token(&people.bob).await;
+    f.commit_and_push(
+        Some(("bob", &bob)),
+        "develop",
+        "work",
+        "somebody@elsewhere.test",
+        "work.txt",
+        "a change",
+    );
+    let number = people.land_on_develop(&people.bob, "work", "rebase").await;
+    people.merged_again(number, 9).await;
+
+    let release = people.open(&people.eve, "develop").await;
+    people.review(&people.bob, release, "approve").await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        people.assert_held(release, "bob"),
+    )
+    .await
+    .expect("ten merged pull requests are not read in every order");
+    people.review(&people.carol, release, "approve").await;
+    people.assert_merges(release).await;
+}
+
+/// A squash leaves a commit nobody pushed, also when it went into a branch that
+/// was merged further. Those who pushed what it was made of have a part in every
+/// pull request that carries it, and do not accept that one for the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn those_whose_work_was_squashed_on_the_way_do_not_accept_the_whole() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let dave = people.another_writer("dave").await;
+    let bare = f.bare.to_string_lossy().to_string();
+    git(&["--git-dir", &bare, "branch", "develop", "main"], None);
+    let bob = f.push_token(&people.bob).await;
+    let carol = f.push_token(&people.carol).await;
+    let daves = f.push_token(&dave).await;
+    for (round, merger) in [("held", &people.bob), ("accepted", &f.alice)] {
+        let [work, feature, detail] =
+            ["work", "feature", "detail"].map(|name| format!("{name}-{round}"));
+        for (user, token, from, to) in [
+            ("bob", &bob, "develop", &work),
+            ("carol", &carol, work.as_str(), &feature),
+            ("dave", &daves, feature.as_str(), &detail),
+        ] {
+            f.commit_and_push(
+                Some((user, token)),
+                from,
+                to,
+                "somebody@elsewhere.test",
+                &format!("{to}.txt"),
+                "a change",
+            );
+        }
+        for (head, base) in [(&detail, &feature), (&feature, &work)] {
+            f.settle().await;
+            let (status, body) = f
+                .api(
+                    &people.eve,
+                    reqwest::Method::POST,
+                    "/pulls",
+                    serde_json::json!({ "title": head, "head": head, "base": base }),
+                )
+                .await;
+            assert_eq!(status, 201, "{body}");
+            let number = body["number"].as_i64().unwrap();
+            people.merge_as(&people.bob, number, "squash").await;
+        }
+        let number = people.open_on_develop(&people.eve, &work).await;
+        people.review(&people.carol, number, "approve").await;
+        people.review(&dave, number, "approve").await;
+        people.merge_as(merger, number, "merge").await;
+
+        let release = people.open(&people.eve, "develop").await;
+        people.review(&people.bob, release, "approve").await;
+        if round == "held" {
+            people.assert_held(release, "bob pushed").await;
+            people.review(&people.carol, release, "approve").await;
+            people.assert_held(release, "carol pushed").await;
+            people.review(&dave, release, "approve").await;
+            people.assert_held(release, "dave pushed").await;
+            people.review(&f.alice, release, "approve").await;
+        }
+        people.assert_merges(release).await;
+    }
+}
+
+/// Bob pushed what carol wrote and squashed it: no push is hers, and the squash
+/// does not name her as its author. She made the release as long as the server
+/// can read that. Where it cannot, because there is too much of it or a commit is
+/// gone, nobody's approval counts, hers no more than anybody's; an administrator
+/// lets the release through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_nobody_can_tell_the_authors_of_is_approved_by_nobody() {
+    use sea_orm::ConnectionTrait;
+
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let bare = f.bare.to_string_lossy().to_string();
+    git(&["--git-dir", &bare, "branch", "develop", "main"], None);
+    let bob = f.push_token(&people.bob).await;
+    f.commit_and_push(
+        Some(("bob", &bob)),
+        "develop",
+        "work",
+        "carol@example.test",
+        "work.txt",
+        "a change",
+    );
+    let number = people.land_on_develop(&people.bob, "work", "squash").await;
+    let release = people.open(&people.eve, "develop").await;
+    people.review(&people.carol, release, "approve").await;
+    people.assert_held(release, "carol is the author").await;
+
+    let untold = "cannot be told who made the change";
+    people.merged_again(number, 200).await;
+    people.assert_held(release, untold).await;
+    f.db.execute_unprepared("DELETE FROM pull_requests WHERE number > 10000")
+        .await
+        .unwrap();
+    f.db.execute_unprepared(&format!(
+        "UPDATE pull_requests SET head_sha = '{}' WHERE number = {number}",
+        "b".repeat(40)
+    ))
+    .await
+    .unwrap();
+    people.assert_held(release, untold).await;
+    people.review(&f.alice, release, "approve").await;
+    people.assert_held(release, untold).await;
+
+    let path = "/branches/protection";
+    let (_, rules) = f
+        .api(&f.alice, reqwest::Method::GET, path, serde_json::json!({}))
+        .await;
+    let (status, body) = f
+        .api(
+            &f.alice,
+            reqwest::Method::PATCH,
+            &format!("{path}/{}", rules[0]["id"]),
+            serde_json::json!({ "require_approval": false }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    people.assert_merges(release).await;
+}
+
+/// The server writes a push down before it moves the branch, so a push it then
+/// could not make is written down as well. That one brought nothing, and does
+/// not stand in for whoever brought the same commits later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_that_failed_does_not_clear_who_pushed_the_same_commits_later() {
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let dave = people.another_writer("dave").await;
+    let bare = f.bare.to_string_lossy().to_string();
+    git(&["--git-dir", &bare, "branch", "develop", "main"], None);
+    let start = f.head("refs/heads/develop");
+    let mut remotes = Vec::new();
+    for (name, session) in [
+        ("bob", &people.bob),
+        ("carol", &people.carol),
+        ("dave", &dave),
+    ] {
+        remotes.push(f.remote("alice/app", name, &f.push_token(session).await));
+    }
+    let [bob, carol, dave] = remotes.try_into().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path().join("app");
+    git(
+        &[
+            "clone",
+            "--quiet",
+            "--branch",
+            "develop",
+            &bare,
+            checkout.to_str().unwrap(),
+        ],
+        None,
+    );
+    let run = |args: &[&str]| git(args, Some(&checkout));
+    let commit = |file: &str| {
+        std::fs::write(checkout.join(file), "x\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "--quiet", "-m", file]);
+        run(&["rev-parse", "HEAD"])
+    };
+    run(&["config", "user.name", "Somebody"]);
+    run(&["config", "user.email", "somebody@elsewhere.test"]);
+    let lower = commit("lower.txt");
+
+    // Somebody else holds the branch at the moment bob's push is published.
+    let lock = f.bare.join("refs/heads/develop.lock");
+    std::fs::write(&lock, "").unwrap();
+    let to_develop = format!("{lower}:refs/heads/develop");
+    let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+    let refused = gateway
+        .run(&["push", "--quiet", &bob, &to_develop], Some(&checkout))
+        .unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    assert!(!refused.success(), "the branch was locked and moved");
+    assert_eq!(f.head("refs/heads/develop"), start);
+    let recorded = rg_db::entities::branch_push::Entity::find()
+        .all(&f.db)
+        .await
+        .unwrap();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].new_sha, lower);
+
+    // Carol brings that commit with one of her own on top. It then reaches
+    // develop past her pull request, which is left with the upper one.
+    commit("upper.txt");
+    run(&["push", "--quiet", &carol, "HEAD:refs/heads/work"]);
+    run(&["push", "--quiet", &dave, &to_develop]);
+    people.land_on_develop(&people.carol, "work", "merge").await;
+
+    let release = people.open(&people.eve, "develop").await;
+    people.review(&people.carol, release, "approve").await;
+    people.assert_held(release, "carol pushed").await;
+    people.review(&f.alice, release, "approve").await;
+    people.assert_merges(release).await;
+}
+
+/// Accepted is what this server merged and can show the whole of. A merged pull
+/// request an import wrote down proves nothing here, and one whose recorded
+/// base is older than what its merge moved does not cover what was pushed in
+/// between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_that_cannot_be_told_whole_accepts_nothing() {
+    use sea_orm::ConnectionTrait;
+
+    let f = fixture().await;
+    let people = reviewers(&f).await;
+    let bare = f.bare.to_string_lossy().to_string();
+    let bob = f.push_token(&people.bob).await;
+    let carol = f.push_token(&people.carol).await;
+    git(&["--git-dir", &bare, "branch", "develop", "main"], None);
+    let start = f.head("refs/heads/develop");
+    let push = |user: &'static str, token: &str, from: &str, to: &str| {
+        f.commit_and_push(
+            Some((user, token)),
+            from,
+            to,
+            "somebody@elsewhere.test",
+            &format!("{user}-{to}.txt"),
+            "a change",
+        );
+    };
+    push("bob", &bob, "develop", "one");
+    push("bob", &bob, "develop", "another");
+    push("carol", &carol, "develop", "develop");
+    let one = people.land_on_develop(&people.bob, "one", "merge").await;
+    let another = people
+        .land_on_develop(&people.bob, "another", "merge")
+        .await;
+    let release = people.open(&people.eve, "develop").await;
+    people.review(&people.carol, release, "approve").await;
+    people.assert_held(release, "carol pushed").await;
+
+    let set = |column: &str, value: String, number: i64| {
+        let statement =
+            format!("UPDATE pull_requests SET {column} = {value} WHERE number = {number}");
+        let db = f.db.clone();
+        async move { db.execute_unprepared(&statement).await.unwrap() }
+    };
+    let bases = [
+        f.pr(one).await.base_sha.unwrap(),
+        f.pr(another).await.base_sha.unwrap(),
+    ];
+    // Both now claim to have begun before carol's push.
+    for number in [one, another] {
+        set("base_sha", format!("'{start}'"), number).await;
+    }
+    people.assert_held(release, "carol pushed").await;
+
+    // An import records a merge without a strategy of this server's.
+    for (number, base) in [one, another].into_iter().zip(&bases) {
+        set("base_sha", format!("'{base}'"), number).await;
+        set("merge_strategy", "NULL".to_string(), number).await;
+    }
+    people.review(&people.bob, release, "approve").await;
+    people.assert_held(release, "bob pushed").await;
+
+    // The same two rows as this server wrote them free bob, and only bob.
+    for number in [one, another] {
+        set("merge_strategy", "'merge'".to_string(), number).await;
+    }
+    people.assert_merges(release).await;
+}
+
+/// What the record holds: every push of a branch over the wire or the web, for
+/// the commit it left the branch at, and neither a tag nor a deletion. It goes
+/// with the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_is_recorded_with_its_pusher_and_leaves_with_the_repository() {
+    let f = fixture().await;
+    let (_, attempt) = f.run_attempt_under("recorded", Some(PREFIX)).await;
+    let (_, token) = f.token(Some(attempt)).await;
+    let pushed = f.push_commit(&token, "pushed.txt");
+    f.settle().await;
+    let written = f.commit_file(&f.alice, "written.txt").await;
+    f.settle().await;
+    let alice = f.push_token(&f.alice).await;
+    let remote = f.remote("alice/app", "alice", &alice);
+    let bare = f.bare.to_string_lossy().to_string();
+    let at_main = f.head("refs/heads/main");
+    git(
+        &["--git-dir", &bare, "push", &remote, "main:refs/tags/v1"],
+        None,
+    );
+    git(
+        &["--git-dir", &bare, "push", &remote, "main:refs/heads/gone"],
+        None,
+    );
+    f.settle().await;
+    git(
+        &["--git-dir", &bare, "push", &remote, ":refs/heads/gone"],
+        None,
+    );
+    f.settle().await;
+
+    let alice_id = rg_db::ops::user_ops::find_by_username(&f.db, "alice")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let pushes = rg_db::entities::branch_push::Entity::find()
+        .all(&f.db)
+        .await
+        .unwrap();
+    let recorded: Vec<_> = pushes
+        .iter()
+        .map(|push| {
+            assert_eq!(push.repository_id, f.repo_id);
+            (
+                push.ref_name.as_str(),
+                push.new_sha.as_str(),
+                push.pusher_id,
+                push.pusher_owner_id,
+                push.agent_run_attempt_id,
+            )
+        })
+        .collect();
+    let branch = format!("refs/heads/{BRANCH}");
+    assert_eq!(
+        recorded,
+        [
+            (
+                branch.as_str(),
+                pushed.as_str(),
+                Some(f.bot_id),
+                Some(alice_id),
+                Some(attempt)
+            ),
+            (
+                branch.as_str(),
+                written.as_str(),
+                Some(alice_id),
+                None,
+                None
+            ),
+            (
+                "refs/heads/gone",
+                at_main.as_str(),
+                Some(alice_id),
+                None,
+                None
+            ),
+        ]
+    );
+
+    rg_db::ops::repo_ops::soft_delete_unless_mirror_syncing(&f.db, f.repo_id, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(rg_db::entities::branch_push::Entity::find()
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_none());
 }

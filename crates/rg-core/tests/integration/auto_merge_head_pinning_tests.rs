@@ -196,7 +196,7 @@ async fn protect_main_with_a_green_pipeline(fixture: &Fixture) {
         &fixture.owner.username,
         &fixture.repo.name,
         "main".to_string(),
-        false,
+        true,
         true,
         None,
         false,
@@ -501,9 +501,11 @@ mod fork_auto_merge_approval_tests {
         git(&["commit", "-qam", "fork conflict"], Some(path));
         git(&["push", "-q", "origin", "feature"], Some(path));
         let h1 = rev_parse(path, "HEAD");
-        rg_core::pull_request::refresh_open_heads(&f.db, fork.id, "feature", Some(&h1))
-            .await
-            .unwrap();
+        rg_core::pull_request::refresh_open_heads(&f.db, fork.id, "feature", Some(&h1), |_| {
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
         approve(&f, &h1).await;
 
         git(&["checkout", "-q", "main"], Some(path));
@@ -538,9 +540,11 @@ mod fork_auto_merge_approval_tests {
         git(&["push", "-q", "--force", "origin", "feature"], Some(path));
         let h2 = rev_parse(path, "HEAD");
         assert_ne!(h1, h2);
-        rg_core::pull_request::refresh_open_heads(&f.db, fork.id, "feature", Some(&h2))
-            .await
-            .unwrap();
+        rg_core::pull_request::refresh_open_heads(&f.db, fork.id, "feature", Some(&h2), |_| {
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
         let outcomes = rg_core::pull_request::try_auto_merges_for_head_commit(
             &f.db,
             &f.repo_root,

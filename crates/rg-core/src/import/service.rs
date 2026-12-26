@@ -88,9 +88,10 @@ use crate::import::github_client::{
 };
 use crate::import::gitlab_client::{
     GitLabApproval, GitLabClient, GitLabDiscussion, GitLabIssue, GitLabLabel, GitLabMR,
-    GitLabMilestone, GitLabNote, GitLabRelease,
+    GitLabMilestone, GitLabNote, GitLabNotePosition, GitLabRelease,
 };
 use crate::platform::fs::{path_error, REPO_ROOT_HINT};
+use crate::pull_request::held_commits::ImportedCommits;
 
 /// Statistics collected during import.
 #[derive(Debug, Default, serde::Serialize)]
@@ -2112,7 +2113,7 @@ async fn run_github_import(
             let reviews = client
                 .list_pr_reviews(&gh_owner, &gh_repo, pr.number)
                 .await?;
-            let review_comments = client
+            let mut review_comments = client
                 .list_pr_review_comments(&gh_owner, &gh_repo, pr.number, &reviews)
                 .await?;
             *stats.inventory.comments.get_or_insert(0) += comments.len();
@@ -2134,6 +2135,26 @@ async fn run_github_import(
                         .is_some_and(|review| drafts.contains(&review))
                 })
                 .count();
+            let commits = ImportedCommits::hold(
+                &repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name)),
+                Some(&pr.head.sha),
+                pr.merge_base
+                    .as_deref()
+                    .filter(|sha| !sha.is_empty())
+                    .or(Some(&pr.base.sha)),
+                pr.merge_commit_sha.as_deref(),
+                review_comments
+                    .iter()
+                    .flat_map(|comment| [&comment.commit_id, &comment.original_commit_id])
+                    .flatten()
+                    .cloned()
+                    .collect(),
+            )
+            .await;
+            for comment in &mut review_comments {
+                comment.commit_id = commits.own(comment.commit_id.take());
+                comment.original_commit_id = commits.own(comment.original_commit_id.take());
+            }
             import_github_pr_with_review_comments(
                 db,
                 repo_id,
@@ -2150,6 +2171,7 @@ async fn run_github_import(
                 stats,
             )
             .await?;
+            commits.settle(db, repo_id, pr.number).await;
 
             let pct = 60 + (i as f64 / total.max(1) as f64 * 15.0) as i32;
             update_stage(
@@ -2161,6 +2183,7 @@ async fn run_github_import(
             )
             .await?;
         }
+        keep_imported_commits(db, repo_root, repo_id).await;
     }
 
     // Step 6: Releases
@@ -2410,13 +2433,28 @@ async fn run_gitlab_import(
         let total = mrs.len();
 
         for (i, mr) in mrs.iter().enumerate() {
-            let discussions = client.list_mr_discussions(&project_path, mr.iid).await?;
+            let mut discussions = client.list_mr_discussions(&project_path, mr.iid).await?;
             count_gitlab_mr_threads(&mut stats.inventory, &discussions);
             let approvals = client
                 .get_mr_approvals(&project_path, mr.iid)
                 .await?
                 .approved_by;
             *stats.inventory.reviews.get_or_insert(0) += approvals.len();
+            let commits = ImportedCommits::hold(
+                &repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name)),
+                mr.sha.as_deref(),
+                None,
+                mr.merge_commit_sha
+                    .as_deref()
+                    .or(mr.squash_commit_sha.as_deref()),
+                positions(&mut discussions)
+                    .filter_map(|position| position.head_sha.clone())
+                    .collect(),
+            )
+            .await;
+            for position in positions(&mut discussions) {
+                position.head_sha = commits.own(position.head_sha.take());
+            }
             import_gitlab_mr(
                 db,
                 repo_id,
@@ -2429,6 +2467,7 @@ async fn run_gitlab_import(
                 stats,
             )
             .await?;
+            commits.settle(db, repo_id, mr.iid).await;
 
             let pct = 60 + (i as f64 / total.max(1) as f64 * 15.0) as i32;
             update_stage(
@@ -2440,6 +2479,7 @@ async fn run_gitlab_import(
             )
             .await?;
         }
+        keep_imported_commits(db, repo_root, repo_id).await;
     }
 
     // Step 6: Releases
@@ -3116,6 +3156,34 @@ async fn clone_repo_with_pull_heads(
         pull_heads,
         source_refs: Some(source_refs),
     })
+}
+
+/// Put what the imported pull requests are shown from — the merges among it —
+/// on the refs that keep it. The daily pass makes up for a failure.
+async fn keep_imported_commits(db: &DatabaseConnection, repo_root: &Path, repo_id: i64) {
+    let kept = async {
+        let repository = rg_db::ops::repo_ops::find_by_id(db, repo_id)
+            .await?
+            .context("the repository an import writes to is gone")?;
+        crate::pull_request::held_commits::reconcile(db, repo_root, &repository).await
+    };
+    if let Err(error) = kept.await {
+        tracing::warn!(
+            repo_id,
+            error = %format!("{error:#}"),
+            "could not keep the commits of the imported pull requests"
+        );
+    }
+}
+
+/// Where the notes of a merge request's discussions sit in its diff.
+fn positions(
+    discussions: &mut [GitLabDiscussion],
+) -> impl Iterator<Item = &mut GitLabNotePosition> {
+    discussions
+        .iter_mut()
+        .flat_map(|discussion| &mut discussion.notes)
+        .filter_map(|note| note.position.as_mut())
 }
 
 /// The private namespace imported pull request heads are kept under, one

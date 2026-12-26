@@ -73,6 +73,8 @@ pub enum Subject {
     Repository(i64),
     Account(i64),
     Organization(i64),
+    /// The merge of one pull request.
+    Merge(i64),
 }
 
 impl Subject {
@@ -81,6 +83,7 @@ impl Subject {
             Self::Repository(id) => format!("repository-{id}.lock"),
             Self::Account(id) => format!("account-{id}.lock"),
             Self::Organization(id) => format!("organization-{id}.lock"),
+            Self::Merge(id) => format!("merge-{id}.lock"),
         };
         repo_root.join(DIRECTORY).join(name)
     }
@@ -93,6 +96,7 @@ impl Subject {
             }
             Self::Account(_) => "this account is being deleted right now",
             Self::Organization(_) => "this organization is being deleted right now",
+            Self::Merge(_) => "another merge attempt is already in progress",
         });
         refusal.context(Busy)
     }

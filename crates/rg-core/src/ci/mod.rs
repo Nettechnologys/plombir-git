@@ -205,6 +205,18 @@ pub fn receives_ci_secrets(trigger_type: &str) -> bool {
     trigger_type != AGENT_RUN_EVENT
 }
 
+/// Whether a pipeline created under `trigger_type` says anything about the
+/// commit it ran on — whether it is CI at all.
+///
+/// Every pipeline does, except an agent run's: its one job is the agent, and
+/// its status is whether the agent did its work. So its success evaluates no
+/// merge of that commit, just as no status check is looked up in it
+/// (`rg_db::ops::pipeline_ops::find_latest_by_repo_and_commit`,
+/// card_569b140e762a).
+pub fn checks_the_commit(trigger_type: &str) -> bool {
+    trigger_type != AGENT_RUN_EVENT
+}
+
 /// The event a cron tick of `on: schedule` runs a workflow under.
 ///
 /// Produced by [`schedule`] alone, once per tick of one `- cron:` entry of one

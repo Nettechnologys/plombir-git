@@ -11,7 +11,7 @@ pub mod url_path;
 pub use adapter::{get_adapter, ExtractedMetadata, PackageAdapter};
 pub use adapters::cargo::{
     build_cargo_index_config, build_sparse_index, build_sparse_index_entry, cargo_index_prefix,
-    CargoIndexVersion,
+    cargo_index_url, remember_own_index, CargoIndexVersion,
 };
 pub use adapters::helm::{build_helm_index, HelmIndexEntry};
 pub use adapters::maven::{build_maven_metadata_xml, MavenChecksum, MavenVersionEntry};
@@ -38,7 +38,7 @@ pub use adapters::rubygems::{
 pub use artifact::{ArtifactReader, PackageArtifact, PackageArtifactInspection};
 pub use service::{
     package_types, FileDetail, NuGetSearchPackage, PackageDetail, PackageSummary, PublishInfo,
-    PublishResult, VersionDetail,
+    PublishResult, VersionAddress, VersionDetail,
 };
 pub use storage::PackageStorage;
 pub use url_path::encode_path_segment;

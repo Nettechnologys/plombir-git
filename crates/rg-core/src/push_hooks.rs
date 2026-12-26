@@ -16,6 +16,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use sea_orm::DatabaseConnection;
@@ -272,13 +273,70 @@ impl PostPushContext {
 
     /// Run the hooks a pull mirror's pass owes for the branches and tags it
     /// re-published, detached through the delivery tracker — see
-    /// [`mirror_pass_hooks`] for which ones (card_dbc5a1debb0a).
+    /// [`RefMoveOrigin::MirrorPass`] for which ones (card_dbc5a1debb0a).
     pub fn spawn_for_mirror_pass(
         &self,
         db: &DatabaseConnection,
         owner: String,
         repo_name: String,
         ref_updates: Vec<RefUpdate>,
+    ) {
+        self.spawn_unpushed_moves(db, owner, repo_name, ref_updates, RefMoveOrigin::MirrorPass);
+    }
+
+    /// Bring the open pull requests of `repository` whose recorded head is not
+    /// the tip of their branch up to it, with what a push owes them.
+    ///
+    /// For the heads a push could not record: the ref that keeps them could not
+    /// be written then, or the server stopped before its hooks ran. The rows of
+    /// a push that is being followed right now lag as well, so only the ones
+    /// that still do after [`HEAD_CATCH_UP_GRACE`] are taken up.
+    pub async fn catch_up_pull_request_heads(
+        &self,
+        db: &DatabaseConnection,
+        repository: &rg_db::entities::repository::Model,
+    ) -> anyhow::Result<()> {
+        use crate::pull_request::held_commits::lagging_heads;
+
+        let lagging = lagging_heads(db, &self.repo_root, repository).await?;
+        if lagging.is_empty() {
+            return Ok(());
+        }
+        tokio::time::sleep(HEAD_CATCH_UP_GRACE).await;
+        for head in lagging_heads(db, &self.repo_root, repository).await? {
+            if !lagging.contains(&head) {
+                continue;
+            }
+            tracing::warn!(
+                pr_id = head.pr_id,
+                recorded = ?head.recorded,
+                tip = %head.tip,
+                "a pull request lags behind its branch; synchronizing it"
+            );
+            self.spawn_unpushed_moves(
+                db,
+                head.owner,
+                head.repo_name,
+                vec![RefUpdate {
+                    old_sha: head.recorded.unwrap_or_else(|| "0".repeat(40)),
+                    new_sha: head.tip,
+                    refname: format!("refs/heads/{}", head.branch),
+                    status: "ok".to_string(),
+                    message: String::new(),
+                }],
+                RefMoveOrigin::HeadCatchUp,
+            );
+        }
+        Ok(())
+    }
+
+    fn spawn_unpushed_moves(
+        &self,
+        db: &DatabaseConnection,
+        owner: String,
+        repo_name: String,
+        ref_updates: Vec<RefUpdate>,
+        moves: RefMoveOrigin,
     ) {
         if ref_updates.is_empty() {
             return;
@@ -287,7 +345,7 @@ impl PostPushContext {
         let db = db.clone();
         self.delivery_tracker.spawn(async move {
             let repo_path = context.repo_root.join(format!("{owner}/{repo_name}.git"));
-            mirror_pass_hooks(
+            run_ref_move_hooks(
                 &PostPushParams {
                     db: &db,
                     repo_path: &repo_path,
@@ -310,6 +368,7 @@ impl PostPushContext {
                     storage_limits: context.storage_limits,
                 },
                 &ref_updates,
+                moves,
             )
             .await;
         });
@@ -665,17 +724,49 @@ enum RefMoveOrigin {
     /// evaluation performs is this server's own ref move, in a repository that
     /// is not the mirror, and owes the full set.
     MirrorPass,
+    /// A move that was made and announced long ago, whose pull requests never
+    /// followed it ([`PostPushContext::catch_up_pull_request_heads`]). They are
+    /// owed everything a push owes them, their pipelines included; the branch
+    /// itself is owed nothing. Who made the move is not known any more, so the
+    /// merge consent given for the old head does not carry over.
+    HeadCatchUp,
+}
+
+/// How long a pull request may lag behind its branch before the lag counts as
+/// one no running hook is about to close.
+const HEAD_CATCH_UP_GRACE: Duration = Duration::from_secs(60);
+
+/// The waits before a head that could not be kept is tried again within the
+/// hook run of its push. What outlasts them is left to the next push and to
+/// [`PostPushContext::catch_up_pull_request_heads`].
+const UNHELD_HEAD_RETRIES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(5)];
+
+/// Who moved the head of the pull requests a hook run synchronises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadMover {
+    /// The account the run is attributed to, if any.
+    Pusher,
+    /// The agent run of [`PostPushParams::origin`].
+    AgentRun,
+    /// Nobody knows any more.
+    Unknown,
+}
+
+/// Pull requests left at their old head because the new one could not be kept,
+/// with what the move owes them once it can.
+struct UnheldHeads {
+    target: Arc<HookTarget>,
+    branch: String,
+    update: RefUpdate,
+    depth: usize,
+    pull_request_ci: bool,
+    mover: HeadMover,
+    pull_requests: HashSet<i64>,
 }
 
 /// Post-push hook: trigger CI pipeline and webhook for push events.
 pub async fn post_push_hooks(params: &PostPushParams<'_>, ref_updates: &[RefUpdate]) {
     run_ref_move_hooks(params, ref_updates, RefMoveOrigin::Push).await;
-}
-
-/// The hooks owed after a pull mirror's pass moved its repository's branches
-/// and tags — see [`RefMoveOrigin::MirrorPass`] for which ones.
-pub async fn mirror_pass_hooks(params: &PostPushParams<'_>, ref_updates: &[RefUpdate]) {
-    run_ref_move_hooks(params, ref_updates, RefMoveOrigin::MirrorPass).await;
 }
 
 async fn run_ref_move_hooks(
@@ -762,7 +853,45 @@ async fn run_ref_move_hooks(
     let mut moved_repositories = std::collections::BTreeSet::new();
 
     let mut cascade = RefUpdateCascade::new(Arc::new(seed), ref_updates);
-    while let Some((target, update, depth)) = cascade.next() {
+    let mut unheld: Vec<UnheldHeads> = Vec::new();
+    let mut retries = UNHELD_HEAD_RETRIES.iter();
+    loop {
+        let Some((target, update, depth)) = cascade.next() else {
+            // Everything else is done; what could not be kept is tried again
+            // with nobody waiting behind it.
+            if unheld.is_empty() {
+                break;
+            }
+            let Some(delay) = retries.next() else {
+                break;
+            };
+            tokio::time::sleep(*delay).await;
+            for mut heads in std::mem::take(&mut unheld) {
+                let synchronized = synchronize_pull_requests(
+                    params,
+                    &heads.target,
+                    &heads.branch,
+                    &heads.update,
+                    heads.pull_request_ci,
+                    heads.mover,
+                    Some(&heads.pull_requests),
+                )
+                .await;
+                queue_merged_refs(
+                    params,
+                    &mut cascade,
+                    &heads.target,
+                    synchronized.merged,
+                    heads.depth + 1,
+                )
+                .await;
+                if !synchronized.unheld.is_empty() {
+                    heads.pull_requests = synchronized.unheld;
+                    unheld.push(heads);
+                }
+            }
+            continue;
+        };
         if update.status != "ok" {
             continue;
         }
@@ -778,45 +907,55 @@ async fn run_ref_move_hooks(
             "Post-push: triggering hooks"
         );
 
-        // The moves the mirror pass itself made; everything the cascade adds
-        // below is a merge of this server's.
-        let announced = !(origin == RefMoveOrigin::MirrorPass && depth == 0);
+        // Not the moves a mirror pass or a catch-up started from; everything
+        // the cascade adds below is a merge of this server's.
+        let announced = origin == RefMoveOrigin::Push || depth > 0;
         // The moves an agent run made itself; a merge the cascade adds below is
         // this server's, released by whoever enabled it.
         let agent_move = depth == 0 && params.origin.is_agent_run();
 
         // 0. PR head-SHA refresh + auto-merge/merge-queue + protected-branch audit
         if let Some(branch_name) = update.refname.strip_prefix("refs/heads/") {
-            let merged = post_push_branch_maintenance(
+            let mover = match origin {
+                _ if agent_move => HeadMover::AgentRun,
+                RefMoveOrigin::HeadCatchUp if depth == 0 => HeadMover::Unknown,
+                _ => HeadMover::Pusher,
+            };
+            let pull_request_ci = if mover == HeadMover::Unknown {
+                may_run_ci_for_unknown_mover(params, &target, &update).await
+            } else {
+                announced && !agent_move
+            };
+            // A merge the maintenance performed advanced *another* branch, and
+            // that move owes these same hooks. Back into the work list it goes
+            // rather than into a recursive call (card_87c4912c51ed).
+            let synchronized = post_push_branch_maintenance(
                 params,
                 &target,
                 branch_name,
                 &update,
-                announced && !agent_move,
-                agent_move,
+                pull_request_ci,
+                mover,
             )
             .await;
-            // A merge the maintenance above performed advanced *another* branch,
-            // and that move owes these same hooks. Back into the work list it
-            // goes rather than into a recursive call (card_87c4912c51ed) — under
-            // the repository whose branch moved, which for a fork PR is not the
-            // one that received the push.
-            for merged_ref in merged {
-                let next = if merged_ref.repo_id == target.repo_id {
-                    Some(target.clone())
-                } else {
-                    resolve_hook_target(
-                        params.db,
-                        params.repo_root,
-                        &merged_ref.owner,
-                        &merged_ref.repo_name,
-                    )
-                    .await
-                    .map(Arc::new)
-                };
-                if let Some(next) = next {
-                    cascade.extend(next, [merged_ref.update], depth + 1);
-                }
+            queue_merged_refs(
+                params,
+                &mut cascade,
+                &target,
+                synchronized.merged,
+                depth + 1,
+            )
+            .await;
+            if !synchronized.unheld.is_empty() {
+                unheld.push(UnheldHeads {
+                    target: target.clone(),
+                    branch: branch_name.to_string(),
+                    update: update.clone(),
+                    depth,
+                    pull_request_ci,
+                    mover,
+                    pull_requests: synchronized.unheld,
+                });
             }
         }
 
@@ -880,6 +1019,59 @@ async fn run_ref_move_hooks(
     // marks the mirrors behind and wakes the loop that sends them.
     for repo_id in moved_repositories {
         crate::mirror::push::after_ref_move(params.write_pool.unwrap_or(params.db), repo_id).await;
+    }
+}
+
+/// Queue the hooks of base branches that merges just moved — under the
+/// repository whose branch moved, which for a fork pull request is not the one
+/// that received the push.
+async fn queue_merged_refs(
+    params: &PostPushParams<'_>,
+    cascade: &mut RefUpdateCascade,
+    from: &Arc<HookTarget>,
+    merged: Vec<crate::pull_request::MergedRef>,
+    depth: usize,
+) {
+    for merged_ref in merged {
+        let next = if merged_ref.repo_id == from.repo_id {
+            Some(from.clone())
+        } else {
+            resolve_hook_target(
+                params.db,
+                params.repo_root,
+                &merged_ref.owner,
+                &merged_ref.repo_name,
+            )
+            .await
+            .map(Arc::new)
+        };
+        if let Some(next) = next {
+            cascade.extend(next, [merged_ref.update], depth);
+        }
+    }
+}
+
+/// Whether the pull requests of a move nobody can be named for may start a
+/// pipeline: not for a branch an agent run writes, whose workflow files are the
+/// agent's, and not for one a mirror brought from its upstream.
+async fn may_run_ci_for_unknown_mover(
+    params: &PostPushParams<'_>,
+    target: &HookTarget,
+    update: &RefUpdate,
+) -> bool {
+    if agent_branch_move(params, target, update).await {
+        return false;
+    }
+    match rg_db::ops::mirror_ops::find_by_repo_id(params.db, target.repo_id).await {
+        Ok(mirror) => mirror.is_none(),
+        Err(error) => {
+            tracing::warn!(
+                repo_id = target.repo_id,
+                error = %format!("{error:#}"),
+                "cannot tell whether a repository is a mirror; starting no pull request pipeline"
+            );
+            false
+        }
     }
 }
 
@@ -1077,6 +1269,16 @@ const OPEN_PR_HEAD_REFRESH_ATTEMPTS: usize = 4;
 struct OpenPrHeadSync {
     open_prs: Vec<rg_db::entities::pull_request::Model>,
     head_sha: Option<String>,
+    unheld: HashSet<i64>,
+}
+
+/// What following a branch did for the pull requests opened from it.
+#[derive(Default)]
+struct SynchronizedPullRequests {
+    /// The base branches merges of them moved.
+    merged: Vec<crate::pull_request::MergedRef>,
+    /// The ones still at their old head: the new one could not be kept.
+    unheld: HashSet<i64>,
 }
 
 /// Reconcile the PR rows with the branch ref that exists *now*, not merely the
@@ -1100,11 +1302,21 @@ async fn synchronize_open_pr_heads(
                 crate::repo::service::try_get_branch_sha(&path, &branch)
             })
             .await?;
+        let new_head = head_before.as_deref().unwrap_or_default();
         let refreshed = crate::pull_request::fork_source::refresh_open_heads(
             params.db,
             target.repo_id,
             branch_name,
             head_before.as_deref(),
+            |pr| async move {
+                crate::pull_request::held_commits::follow_with(
+                    params.db,
+                    params.repo_root,
+                    &pr,
+                    new_head,
+                )
+                .await
+            },
         )
         .await?;
         let path = target.path.clone();
@@ -1134,6 +1346,7 @@ async fn synchronize_open_pr_heads(
             return Ok(OpenPrHeadSync {
                 open_prs: refreshed.open_prs,
                 head_sha: head_after,
+                unheld: refreshed.unheld,
             });
         }
 
@@ -1154,12 +1367,52 @@ async fn synchronize_open_pr_heads(
     )
 }
 
-/// Section 0 of the post-push hook (branch updates only): refresh open-PR head
-/// SHAs, run the auto-merge / merge-queue evaluations for the new commit, and
-/// emit the protected-branch acceptance audit log.
-///
-/// Returns the base-branch moves the merges it performed produced, so the caller
-/// can run this same hook run over them (card_87c4912c51ed).
+/// Section 0 of the post-push hook (branch updates only): synchronise the open
+/// pull requests of the branch and emit the protected-branch acceptance audit
+/// log. See [`synchronize_pull_requests`].
+async fn post_push_branch_maintenance(
+    params: &PostPushParams<'_>,
+    target: &HookTarget,
+    branch_name: &str,
+    update: &RefUpdate,
+    trigger_pull_request_ci: bool,
+    mover: HeadMover,
+) -> SynchronizedPullRequests {
+    let synchronized = synchronize_pull_requests(
+        params,
+        target,
+        branch_name,
+        update,
+        trigger_pull_request_ci,
+        mover,
+        None,
+    )
+    .await;
+    match rg_db::ops::protected_branch_ops::find_by_repo_and_branch(
+        params.db,
+        target.repo_id,
+        branch_name,
+    )
+    .await
+    {
+        Ok(Some(_protection)) => {
+            tracing::info!(
+                branch = %branch_name,
+                "Post-push: protected branch update accepted by pre-receive rules"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "Failed to check branch protection");
+        }
+        _ => {}
+    }
+    synchronized
+}
+
+/// Bring the open pull requests of a branch to its current head, run the
+/// auto-merge / merge-queue evaluations for that commit, and report the
+/// base-branch moves the merges it performed produced, so the caller can run
+/// this same hook run over them (card_87c4912c51ed).
 ///
 /// `trigger_pull_request_ci` is `false` for a move a mirror pass made: the pull
 /// requests are still synchronised and evaluated, but the upstream's workflows
@@ -1169,17 +1422,26 @@ async fn synchronize_open_pr_heads(
 /// gave a pull request this move synchronised is withdrawn when the move is
 /// one that consent does not cover — see [`unconsented_head_move`] and
 /// [`crate::pull_request::disarm_merges_after_head_move`].
-async fn post_push_branch_maintenance(
+///
+/// `only` narrows it to the pull requests an earlier pass over the same move
+/// left behind; the others have had their webhook and their pipeline.
+async fn synchronize_pull_requests(
     params: &PostPushParams<'_>,
     target: &HookTarget,
     branch_name: &str,
     update: &RefUpdate,
     trigger_pull_request_ci: bool,
-    agent_move: bool,
-) -> Vec<crate::pull_request::MergedRef> {
-    let mut merged_refs = Vec::new();
+    mover: HeadMover,
+    only: Option<&HashSet<i64>>,
+) -> SynchronizedPullRequests {
+    let mut outcome = SynchronizedPullRequests::default();
     match synchronize_open_pr_heads(params, target, branch_name).await {
-        Ok(synchronized) => {
+        Ok(mut synchronized) => {
+            if let Some(only) = only {
+                synchronized.open_prs.retain(|pr| only.contains(&pr.id));
+                synchronized.unheld.retain(|pr_id| only.contains(pr_id));
+            }
+            outcome.unheld = std::mem::take(&mut synchronized.unheld);
             let protocol_head = (!update.new_sha.chars().all(|character| character == '0'))
                 .then_some(update.new_sha.as_str());
             if protocol_head != synchronized.head_sha.as_deref() {
@@ -1242,8 +1504,7 @@ async fn post_push_branch_maintenance(
                 }
                 if update.old_sha != update.new_sha {
                     for pr in &synchronized.open_prs {
-                        if let Some(cause) =
-                            unconsented_head_move(params, target, pr, agent_move).await
+                        if let Some(cause) = unconsented_head_move(params, target, pr, mover).await
                         {
                             crate::pull_request::disarm_merges_after_head_move(
                                 params.write_pool.unwrap_or(params.db),
@@ -1255,7 +1516,7 @@ async fn post_push_branch_maintenance(
                         }
                     }
                 }
-                merged_refs = evaluate_merges_for_head_commit(
+                outcome.merged = evaluate_merges_for_head_commit(
                     params.db,
                     params.repo_root,
                     target.repo_id,
@@ -1269,31 +1530,14 @@ async fn post_push_branch_maintenance(
             tracing::warn!(error = %format!("{error:#}"), "failed to refresh PR head SHA after push")
         }
     }
-    match rg_db::ops::protected_branch_ops::find_by_repo_and_branch(
-        params.db,
-        target.repo_id,
-        branch_name,
-    )
-    .await
-    {
-        Ok(Some(_protection)) => {
-            tracing::info!(
-                branch = %branch_name,
-                "Post-push: protected branch update accepted by pre-receive rules"
-            );
-        }
-        Err(e) => {
-            tracing::warn!(error = %format!("{e:#}"), "Failed to check branch protection");
-        }
-        _ => {}
-    }
-    merged_refs
+    outcome
 }
 
 /// Why moving `pr`'s head withdraws the merge consent given for the old head,
 /// or `None` when it does not.
 ///
-/// - `agent_move`: an agent run made the move (card_07ec0cf0c06a).
+/// - An agent run made the move (card_07ec0cf0c06a).
+/// - Nobody can say who made it.
 /// - A fork pull request (the move landed in a repository other than its base)
 ///   moved by an account that cannot write to the base — the fork author
 ///   pushing their own branch (card_103cc54294b1). A maintainer who can write
@@ -1303,10 +1547,15 @@ async fn unconsented_head_move(
     params: &PostPushParams<'_>,
     target: &HookTarget,
     pr: &rg_db::entities::pull_request::Model,
-    agent_move: bool,
+    mover: HeadMover,
 ) -> Option<crate::pull_request::UnconsentedHeadMove> {
-    if let (true, Some(attempt_id)) = (agent_move, params.origin.agent_run_attempt_id) {
+    if let (HeadMover::AgentRun, Some(attempt_id)) = (mover, params.origin.agent_run_attempt_id) {
         return Some(crate::pull_request::UnconsentedHeadMove::AgentRun { attempt_id });
+    }
+    if mover == HeadMover::Unknown {
+        return Some(
+            crate::pull_request::UnconsentedHeadMove::WithoutBaseWriteAccess { pusher_id: None },
+        );
     }
     if pr.repo_id == target.repo_id {
         return None;
@@ -2661,10 +2910,17 @@ mod tests {
         };
         let (logs, _guard) = CapturedLogs::capture();
 
-        let merged =
-            post_push_branch_maintenance(&params, &target, "feature", &stale_update, true, false)
-                .await;
-        assert!(merged.is_empty());
+        let synchronized = post_push_branch_maintenance(
+            &params,
+            &target,
+            "feature",
+            &stale_update,
+            true,
+            HeadMover::Pusher,
+        )
+        .await;
+        assert!(synchronized.merged.is_empty());
+        assert!(synchronized.unheld.is_empty());
 
         let stored = rg_db::ops::pull_request_ops::find_by_id(&db, pr.id)
             .await

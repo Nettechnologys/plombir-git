@@ -17,6 +17,12 @@ export interface Organization {
   visibility: OrganizationVisibility;
   created_at: string;
   updated_at: string;
+  /** Whether plain members may create repositories here; only an owner is told. */
+  members_can_create_repos?: boolean;
+  /** The viewer's own role; absent for somebody who is not a member. */
+  viewer_role?: OrganizationMemberRole;
+  /** Whether the viewer may create, fork, transfer or import repositories here. */
+  viewer_can_create_repositories?: boolean;
 }
 
 export interface OrganizationMember {
@@ -55,6 +61,8 @@ export interface OrganizationUpdatePayload {
   display_name: string;
   description: string;
   visibility: OrganizationVisibility;
+  /** An owner's to send; the server refuses the whole request to anybody else. */
+  members_can_create_repos?: boolean;
 }
 
 export const orgs = {
@@ -86,6 +94,13 @@ export const orgs = {
       body: JSON.stringify({ ...ref, role: role || 'member' }),
     });
   },
+  changeMemberRole: (name: string, userId: number, role: OrganizationMemberRole) =>
+    request<OrganizationMember>(`/orgs/${pathSegment(name)}/members/${userId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    }),
+  leave: (name: string) =>
+    request<{ left: boolean }>(`/orgs/${pathSegment(name)}/membership`, { method: 'DELETE' }),
   removeMember: (name: string, userId: number) =>
     request<{ removed: boolean }>(`/orgs/${pathSegment(name)}/members/${userId}`, { method: 'DELETE' }),
   listTeams: (name: string) =>

@@ -38,6 +38,7 @@ mod lfs_race_tests;
 mod local_number_race_tests;
 mod merge_bookkeeping_failure_tests;
 mod mirror_create_race_tests;
+mod pull_request_backfill_tests;
 mod read_then_write_snapshot_tests;
 mod request_write_contention_tests;
 mod status_check_gate_tests;

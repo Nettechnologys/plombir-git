@@ -5,6 +5,7 @@ import {
   buildBranchProtectionPayload,
   parseStoredStringList,
   parseStringList,
+  storedRequiredApprovals,
   type BranchProtectionFormState
 } from './branchProtectionForm';
 import { setTestPage } from '../test/app';
@@ -296,6 +297,47 @@ describe('stored status-check list parsing', () => {
   });
 });
 
+describe('a rule says what it does', () => {
+  it('sends a typed zero as typed and an emptied or switched-off count as one', () => {
+    const sent = (overrides: Partial<BranchProtectionFormState>) =>
+      buildBranchProtectionPayload(formState(overrides), false).required_approvals;
+    expect(sent({ required_approvals: 0 })).toBe(0);
+    expect(sent({ required_approvals: '' })).toBe(1);
+    expect(sent({ required_approvals: 0, require_approval: false })).toBe(1);
+    expect(sent({ required_approvals: 3, require_approval: false })).toBe(3);
+  });
+
+  it('reads a stored count the way the server applies it', () => {
+    expect([null, -1, 0, 1, 4].map(storedRequiredApprovals)).toEqual([1, 1, 1, 1, 4]);
+  });
+
+  it('marks a stored rule direct pushes go around, and does not save one', async () => {
+    branchProtections.list.mockResolvedValue([
+      {
+        id: 7,
+        branch_name: 'main',
+        require_pr: false,
+        require_status_check: false,
+        required_status_checks: null,
+        require_approval: true,
+        required_approvals: 0,
+        allow_force_push: false,
+        require_signed_commits: false,
+        allowed_push_users: [],
+      },
+    ]);
+
+    rendered = await renderComponent(SettingsPage);
+    expect(element(rendered.container, '.rule-bypassed').textContent).toContain('bypass');
+    expect(element(rendered.container, '.rule-list').textContent).toContain('1 approval(s)');
+
+    await click(button(rendered.container, 'Edit'));
+    await submit(element(rendered.container, '.rule-form'));
+    expect(branchProtections.update).not.toHaveBeenCalled();
+    expect(element(rendered.container, '.error-box').textContent).toContain('Require pull request');
+  });
+});
+
 describe('list parsing', () => {
   it('reads an empty or blank field as an empty list, never as "leave it alone"', () => {
     expect(parseStringList('')).toEqual([]);
@@ -303,9 +345,9 @@ describe('list parsing', () => {
   });
 
   it('keeps every entry the operator typed, trimmed', () => {
-    // Nothing is dropped for not looking like a name: a bare id still resolves
-    // (`UserRef::from_identifier` reads it as one), and an entry that matches
-    // nobody is a `400` naming it rather than a silent omission.
-    expect(parseStringList(' alice , 42,, bob ')).toEqual(['alice', '42', 'bob']);
+    // Nothing is dropped for not looking like a name: `42` can be one, `#42` is
+    // an id (`UserRef::from_identifier`), and an entry that matches nobody is a
+    // `400` naming it rather than a silent omission.
+    expect(parseStringList(' alice , 42,, #42 ')).toEqual(['alice', '42', '#42']);
   });
 });

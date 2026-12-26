@@ -84,6 +84,22 @@ pub struct PushPolicy {
     /// [`ref_write_admitted`]. A push with even one update outside is refused
     /// whole: every update, so a multi-ref push cannot land its admitted half.
     pub write_ref_scope: Option<String>,
+    /// What the caller has to have written down before any ref moves. A push it
+    /// fails moves none.
+    pub before_publish: Option<std::sync::Arc<dyn BeforePublish>>,
+}
+
+/// The caller's own step between the last check of a push and its first ref
+/// write ([`PushPolicy::before_publish`]).
+pub trait BeforePublish: Send + Sync + std::fmt::Debug {
+    /// `updates` are all the updates of the push, each with the verdict the
+    /// checks left it: only the `ok` ones are about to be written, and any of
+    /// those can still fail. An error is the server's failure, not a refusal of
+    /// the push.
+    fn before_publish<'a>(
+        &'a self,
+        updates: &'a [RefUpdate],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
 }
 
 /// One path locked by another person, as [`PushPolicy::foreign_locks`] carries
@@ -992,6 +1008,12 @@ async fn check_and_write_refs(
         .await;
     }
 
+    if let Some(step) = &policy.before_publish {
+        step.before_publish(&updates)
+            .await
+            .context("the push was not recorded, so none of its refs moved")?;
+    }
+
     publish_ref_updates_with(
         repo_path.to_path_buf(),
         updates,
@@ -1698,7 +1720,7 @@ fn enforce_fast_forward_only(
 
 /// `git merge-base --is-ancestor`: exit 0 is yes, 1 is no, anything else is a
 /// check that did not run.
-fn is_ancestor(
+pub(crate) fn is_ancestor(
     repo_path: &Path,
     ancestor: &str,
     descendant: &str,
@@ -4378,6 +4400,7 @@ mod push_policy_tests {
             &[
                 (NULL_SHA1, &next, "refs/merge-queue/1"),
                 (NULL_SHA1, &next, "refs/forks/x"),
+                (NULL_SHA1, &next, "refs/plombir/pr/1/head"),
                 (NULL_SHA1, &next, "refs/pull/7/head"),
                 (NULL_SHA1, &next, &format!("refs/replace/{}", served.base)),
                 (&served.base, &next, "refs/heads/main"),
@@ -4390,6 +4413,7 @@ mod push_policy_tests {
         for refname in [
             "refs/merge-queue/1",
             "refs/forks/x",
+            "refs/plombir/pr/1/head",
             "refs/pull/7/head",
             replace.as_str(),
         ] {
@@ -4407,6 +4431,7 @@ mod push_policy_tests {
                     "for-each-ref",
                     "refs/merge-queue/",
                     "refs/forks/",
+                    "refs/plombir/",
                     "refs/pull/",
                     "refs/replace/",
                 ],

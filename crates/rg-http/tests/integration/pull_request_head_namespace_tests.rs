@@ -738,7 +738,7 @@ async fn an_org_fork_creator_still_needs_the_organizations_write_grant() {
     let joined = client
         .post(format!("{base}/api/v1/orgs/source-team/members"))
         .bearer_auth(&owner)
-        .json(&serde_json::json!({"user_id": member_id, "role": "member"}))
+        .json(&serde_json::json!({"user_id": member_id, "role": "admin"}))
         .send()
         .await
         .unwrap();
@@ -774,6 +774,18 @@ async fn an_org_fork_creator_still_needs_the_organizations_write_grant() {
     let fork: serde_json::Value = forked.json().await.unwrap();
     assert_eq!(status, 201, "{fork}");
     assert_eq!(fork["is_private"], true);
+    // Creating the fork took an admin's role; having created it is no grant
+    // once that role is gone.
+    let demoted = client
+        .patch(format!(
+            "{base}/api/v1/orgs/source-team/members/{member_id}"
+        ))
+        .bearer_auth(&owner)
+        .json(&serde_json::json!({"role": "member"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(demoted.status(), 200, "{}", demoted.text().await.unwrap());
     let row = repository::Entity::find_by_id(fork["id"].as_i64().unwrap())
         .one(&db)
         .await

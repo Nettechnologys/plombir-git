@@ -100,6 +100,13 @@ async fn handler_inputs_reach_the_published_openapi_document() {
             &["label", "labels", "page", "per_page", "state"][..],
         ),
         ("get", "/repos/{owner}/{name}/milestones", &["state"][..]),
+        // The one thing that tells two builds of a gem apart when their written
+        // versions are the same, so a client has to be told of it.
+        (
+            "delete",
+            "/repos/{owner}/{name}/packages/{pkg_type}/{pkg_name}/{version}",
+            &["version_id"][..],
+        ),
         // `session`, `pat` and `ssh_key` are the spellings of the credential half
         // of a signed URL — a session generation, an `access_tokens.id`, or the
         // SSH key behind `git-lfs-authenticate` — and exactly one of them is ever

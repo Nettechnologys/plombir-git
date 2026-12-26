@@ -3001,7 +3001,7 @@ impl Fixture {
 }
 
 /// The whole path on an external runner: the prologue clones at the run's
-/// commit with the token in a header, the agent pushes under its prefix and
+/// commit with the token from its helper, the agent pushes under its prefix and
 /// opens a pull request over MCP as the bot, and the run succeeds with the
 /// bot saying which pull request it opened. The key printed into the log
 /// reaches the stored log masked.
@@ -3065,6 +3065,181 @@ async fn a_fake_agent_opens_its_pull_request_through_an_external_runner() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// Everything a reader can decode out of the base64 texts in `log`: each one
+/// at each of its four alignments, a value `base64` wrapped over several lines
+/// included.
+fn base64_contents(log: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    let lenient = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+    let in_alphabet = |c: char| c.is_ascii_alphanumeric() || c == '+' || c == '/';
+    let mut out = Vec::new();
+    for text in [log.to_string(), log.replace('\n', "")] {
+        for run in text.split(|c: char| !in_alphabet(c)) {
+            for start in 0..run.len().min(4) {
+                let whole = (run.len() - start) / 4 * 4;
+                out.extend(
+                    lenient
+                        .decode(&run[start..start + whole])
+                        .unwrap_or_default(),
+                );
+                out.push(b' ');
+            }
+        }
+    }
+    out
+}
+
+/// F40 (card_569b140e762a): a job that prints its environment — which an agent
+/// does when the text it was given tells it to — must not publish its own
+/// working token. git needs `<bot>:<token>` in base64, and base64 of a longer
+/// value is not the base64 of the token in it: the mask knew only the latter,
+/// so whether the log gave the token away depended on the length of the bot's
+/// name. `alice-agent`, every other test's bot, is one of the lucky lengths.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_that_prints_its_environment_does_not_print_its_token() {
+    for bot_name in ["alice-agent", "alice-agent2", "alice-agent22"] {
+        let f = fixture().await;
+        let mut renamed: rg_db::entities::user::ActiveModel = f.bot.clone().into();
+        renamed.username = Set(bot_name.to_string());
+        renamed.update(&f.db).await.unwrap();
+        f.save_profile(|update| {
+            update.command = Some(
+                "env\ngit config --list\n\
+                 printf '%s:%s' \"$PLOMBIR_AGENT_BOT\" \"$PLOMBIR_AGENT_TOKEN\" | base64\n\
+                 echo \"agent: done\"\n"
+                    .to_string(),
+            );
+        })
+        .await;
+        f.assign_in_core(f.alice_id).await;
+        let run = f.runs().await.remove(0);
+        let (runner_id, runner_token, polled) = f.hand_out_to_a_runner(run.id).await;
+        assert_eq!(polled["variables"]["PLOMBIR_AGENT_BOT"], bot_name);
+        let token = polled["variables"]["PLOMBIR_AGENT_TOKEN"]
+            .as_str()
+            .expect("the job has a token")
+            .to_string();
+        assert_eq!(f.execute(runner_id, &runner_token, &polled).await, 0);
+
+        let log = rg_db::ops::pipeline_ops::get_job_log_slice(
+            &f.db,
+            polled["job_id"].as_i64().unwrap(),
+            0,
+            100_000,
+        )
+        .await
+        .unwrap()
+        .and_then(|slice| slice.content)
+        .unwrap_or_default();
+        assert!(
+            log.contains("agent: done") && log.contains("PLOMBIR_AGENT_BOT="),
+            "the job printed no environment: {log}"
+        );
+        assert!(!log.contains(&token), "{bot_name}: the token is in the log");
+        assert!(
+            !base64_contents(&log)
+                .windows(token.len())
+                .any(|window| window == token.as_bytes()),
+            "{bot_name}: the token is in the log in base64: {log}"
+        );
+    }
+}
+
+/// F39 (card_569b140e762a): a finished agent run is no news about the commit
+/// it started from, so it evaluates no merge. An armed pull request on that
+/// very commit stays open; the same evaluation run for the commit's own CI
+/// then merges it, so the pull request was ready all along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successful_agent_run_merges_nothing() {
+    let f = fixture().await;
+    let worktree = tempfile::tempdir().unwrap();
+    let bare = f._dir.path().join("repos/alice/app.git");
+    let seed = |args: &[&str]| git(args, Some(worktree.path()));
+    seed(&["clone", "--quiet", &bare.to_string_lossy(), "."]);
+    seed(&["config", "user.name", "Alice"]);
+    seed(&["config", "user.email", "alice@example.test"]);
+    seed(&["switch", "--quiet", "-c", "feature"]);
+    std::fs::write(worktree.path().join("FEATURE.md"), "feature\n").unwrap();
+    seed(&["add", "."]);
+    seed(&["commit", "--quiet", "-m", "feature"]);
+    seed(&["push", "--quiet", "origin", "feature"]);
+    let head = seed(&["rev-parse", "HEAD"]);
+    let response = f
+        .http
+        .post(format!("{}/api/v1/repos/alice/app/pulls", f.base))
+        .bearer_auth(&f.alice)
+        .json(&serde_json::json!({ "title": "Feature", "head": "feature", "base": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let pr = f
+        .pull_requests()
+        .await
+        .into_iter()
+        .find(|pr| pr.head_branch == "feature")
+        .unwrap();
+    // Armed behind the API's back: over it, a pull request nothing holds
+    // merges on the spot.
+    let mut armed: rg_db::entities::pull_request::ActiveModel = pr.clone().into();
+    armed.auto_merge_enabled = Set(true);
+    armed.auto_merge_strategy = Set(Some("merge".to_string()));
+    armed.auto_merge_enabled_by_id = Set(Some(f.alice_id));
+    armed.auto_merge_enabled_at = Set(Some(chrono::Utc::now()));
+    armed.update(&f.db).await.unwrap();
+
+    f.save_profile(|update| update.command = Some("echo \"agent: done\"".to_string()))
+        .await;
+    f.assign_in_core(f.alice_id).await;
+    let run = f.runs().await.remove(0);
+    let pipeline_id = f.attempts(run.id).await[0].pipeline_id.unwrap();
+    rg_db::entities::pipeline::ActiveModel {
+        id: Set(pipeline_id),
+        commit_sha: Set(head.clone()),
+        ..Default::default()
+    }
+    .update(&f.db)
+    .await
+    .unwrap();
+    let (runner_id, runner_token, polled) = f.hand_out_to_a_runner(run.id).await;
+    assert_eq!(f.execute(runner_id, &runner_token, &polled).await, 0);
+    let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&f.db, pipeline_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (pipeline.status.as_str(), pipeline.commit_sha.as_str()),
+        ("success", head.as_str())
+    );
+
+    let state = |id: i64| {
+        let db = f.db.clone();
+        async move {
+            rg_db::ops::pull_request_ops::find_by_id(&db, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+        }
+    };
+    assert_eq!(
+        state(pr.id).await,
+        "open",
+        "an agent run's success merged a pull request"
+    );
+    f.state
+        .evaluate_merges_and_spawn_hooks(f.repo_id, &head, None)
+        .await;
+    assert_eq!(
+        state(pr.id).await,
+        "merged",
+        "the stand: the pull request was never ready to merge"
+    );
 }
 
 /// Exit 0 without a pull request is a failed run, with the end of its log in

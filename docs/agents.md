@@ -170,7 +170,8 @@ What you will see:
   and file path in its details. A request the token's narrowing refused is
   there too, as `agent.scope_denied`.
 - The bot's approval does not count toward a protected branch's required
-  approvals, and its token cannot merge there. You review and press *Merge*.
+  approvals, nor does that of its owner or of whoever [started the
+  run](branch-protection.md#whose-approval-counts), and its token cannot merge there. You review and press *Merge*.
   Working alone with your own bot: [one person and their
   agent](mcp.md#one-person-and-their-agent).
 
@@ -246,6 +247,9 @@ curl -X PUT http://localhost:8080/api/v1/users/bots/you-agent/agent \
 the hooks and MCP servers a repository's `.claude/` and `.mcp.json` name. The
 Codex preset leaves repository hooks untrusted. The model key is the bot
 owner's: it is stored sealed, never shown again, and masked in the run's log.
+The run's token is masked there too, also inside `<bot>:<token>` in base64.
+git in the job gets the token from a credential helper that answers for this
+server only, so the token is not sent to any other host the agent fetches from.
 
 `repositories` is your consent. A repository admin can add anybody's bot as a
 collaborator; a run starts only in a repository you listed, so nobody else
@@ -282,6 +286,12 @@ A push to a branch under `agent/you-agent/` starts no `push` pipeline, also
 when a person pushes it: a one-line fix on top of the agent's commits vouches
 for that line, not for the workflow files the agent left on the branch. CI for
 the branch runs through its pull request and the approval above.
+
+The run's own pipeline is not CI of the commit it started from. A protected
+branch that requires status checks does not look at it: a run that succeeded
+opens no merge the commit's CI holds, one that failed or was cancelled shuts
+none, and a commit only an agent ran on counts as having no CI. A finished run
+starts no auto-merge either.
 
 ### Review rounds
 

@@ -189,6 +189,10 @@ pub mod m20261128_000001_agent_run_write_ref_prefix;
 pub mod m20261128_000002_agent_run_launch_state;
 pub mod m20261128_000003_agent_run_review_cursor;
 pub mod m20261128_000004_agent_profile_egress_allow;
+pub mod m20261226_000001_organization_members_create_repos;
+pub mod m20261226_000002_branch_pushes;
+pub mod m20261226_000003_identifiers_keep_their_case_mysql;
+pub mod m20261226_000005_package_name_key;
 #[cfg(test)]
 mod occupied_names_tests;
 mod resumable;
@@ -503,6 +507,10 @@ impl MigratorTrait for Migrator {
             Box::new(m20261128_000002_agent_run_launch_state::Migration),
             Box::new(m20261128_000003_agent_run_review_cursor::Migration),
             Box::new(m20261128_000004_agent_profile_egress_allow::Migration),
+            Box::new(m20261226_000001_organization_members_create_repos::Migration),
+            Box::new(m20261226_000002_branch_pushes::Migration),
+            Box::new(m20261226_000003_identifiers_keep_their_case_mysql::Migration),
+            Box::new(m20261226_000005_package_name_key::Migration),
         ]
     }
 }

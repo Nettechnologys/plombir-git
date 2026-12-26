@@ -2481,11 +2481,17 @@ pub(crate) fn build_all_routes(
         .delete(OrgAdmin, "/orgs/{name}", api::orgs::delete_org)
         .get(OrgRead, "/orgs/{name}/members", api::orgs::list_org_members)
         .post(OrgAdmin, "/orgs/{name}/members", api::orgs::add_org_member)
+        .patch(
+            OrgAdmin,
+            "/orgs/{name}/members/{user_id}",
+            api::orgs::change_org_member_role,
+        )
         .delete(
             OrgAdmin,
             "/orgs/{name}/members/{user_id}",
             api::orgs::remove_org_member,
         )
+        .delete(User, "/orgs/{name}/membership", api::orgs::leave_org)
         .get(OrgRead, "/orgs/{name}/teams", api::orgs::list_org_teams)
         .post(OrgAdmin, "/orgs/{name}/teams", api::orgs::create_team)
         .get(OrgRead, "/orgs/{name}/teams/{team_id}", api::orgs::get_team)

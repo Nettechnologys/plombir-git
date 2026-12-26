@@ -91,7 +91,7 @@ async fn seed_waiting_environment_job(
 /// must all revoke that verdict without erasing the review from the timeline.
 #[tokio::test]
 async fn ghost_review_stays_in_history_but_stops_authorizing_merge() {
-    let (base, db, _state) = spawn_test_app_with_state().await;
+    let (base, db, state) = spawn_test_app_with_state().await;
     let client = reqwest::Client::new();
 
     let (admin_token, admin_id) =
@@ -195,6 +195,7 @@ async fn ghost_review_stays_in_history_but_stops_authorizing_merge() {
         .bearer_auth(&host_token)
         .json(&serde_json::json!({
             "branch_name": "main",
+            "require_pr": true,
             "require_approval": true,
             "required_approvals": 1
         }))
@@ -209,9 +210,15 @@ async fn ghost_review_stays_in_history_but_stops_authorizing_merge() {
     );
 
     assert!(
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pull.id,)
-            .await
-            .is_ok(),
+        rg_core::branch_protection::service::check_merge_allowed(
+            &db,
+            &state.repo_root,
+            repo_id,
+            "main",
+            pull.id,
+        )
+        .await
+        .is_ok(),
         "an active reviewer's current approval must satisfy the gate"
     );
 
@@ -224,9 +231,15 @@ async fn ghost_review_stays_in_history_but_stops_authorizing_merge() {
         .expect("deactivate reviewer");
     assert_eq!(deactivated.status(), 200);
     assert!(
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pull.id,)
-            .await
-            .is_err(),
+        rg_core::branch_protection::service::check_merge_allowed(
+            &db,
+            &state.repo_root,
+            repo_id,
+            "main",
+            pull.id,
+        )
+        .await
+        .is_err(),
         "a deactivated reviewer still authorizes a merge"
     );
 
@@ -239,9 +252,15 @@ async fn ghost_review_stays_in_history_but_stops_authorizing_merge() {
         .expect("reactivate reviewer");
     assert_eq!(reactivated.status(), 200);
     assert!(
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pull.id,)
-            .await
-            .is_ok(),
+        rg_core::branch_protection::service::check_merge_allowed(
+            &db,
+            &state.repo_root,
+            repo_id,
+            "main",
+            pull.id,
+        )
+        .await
+        .is_ok(),
         "reactivating the reviewer did not restore the live approval"
     );
 
@@ -251,18 +270,30 @@ async fn ghost_review_stays_in_history_but_stops_authorizing_merge() {
             .expect("mark reviewer for retirement")
     );
     assert!(
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pull.id,)
-            .await
-            .is_err(),
+        rg_core::branch_protection::service::check_merge_allowed(
+            &db,
+            &state.repo_root,
+            repo_id,
+            "main",
+            pull.id,
+        )
+        .await
+        .is_err(),
         "a reviewer already claimed for deletion still authorizes a merge"
     );
     rg_db::ops::user_ops::abort_user_retirement(&db, reviewer_id)
         .await
         .expect("release reviewer retirement marker");
     assert!(
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pull.id,)
-            .await
-            .is_ok(),
+        rg_core::branch_protection::service::check_merge_allowed(
+            &db,
+            &state.repo_root,
+            repo_id,
+            "main",
+            pull.id,
+        )
+        .await
+        .is_ok(),
         "releasing the retirement marker did not restore the live approval"
     );
 
@@ -278,10 +309,15 @@ async fn ghost_review_stays_in_history_but_stops_authorizing_merge() {
         "reviewer deletion failed: {}",
         deleted.text().await.unwrap_or_default()
     );
-    let merge_error =
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pull.id)
-            .await
-            .expect_err("a deleted reviewer still authorizes a merge");
+    let merge_error = rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        &state.repo_root,
+        repo_id,
+        "main",
+        pull.id,
+    )
+    .await
+    .expect_err("a deleted reviewer still authorizes a merge");
     assert!(
         format!("{merge_error:#}").contains("requires at least 1 approval(s), got 0"),
         "unexpected merge-gate error: {merge_error:#}"

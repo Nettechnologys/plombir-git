@@ -137,6 +137,7 @@ async fn a_push_into_a_server_namespace_is_refused_ref_by_ref() {
                 "HEAD:refs/merge-queue/1",
                 "HEAD:refs/forks/x",
                 "HEAD:refs/imported-pulls/1/head",
+                "HEAD:refs/plombir/pr/1/head",
             ],
         );
         (pushed, head)
@@ -152,6 +153,7 @@ async fn a_push_into_a_server_namespace_is_refused_ref_by_ref() {
         "refs/merge-queue/1",
         "refs/forks/x",
         "refs/imported-pulls/1/head",
+        "refs/plombir/pr/1/head",
     ] {
         assert!(
             pushed
@@ -171,7 +173,12 @@ async fn a_push_into_a_server_namespace_is_refused_ref_by_ref() {
     assert_eq!(
         refs_in(
             &bare,
-            &["refs/merge-queue/", "refs/forks/", "refs/imported-pulls/"]
+            &[
+                "refs/merge-queue/",
+                "refs/forks/",
+                "refs/imported-pulls/",
+                "refs/plombir/"
+            ]
         ),
         "",
         "a refused ref was written anyway"

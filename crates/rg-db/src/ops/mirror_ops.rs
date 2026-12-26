@@ -13,6 +13,10 @@ use crate::entities::{mirror_sync_lease, repository};
 
 /// Create a mirror record.
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
+    crate::contention::retry_transaction("create a mirror", || create_once(db, model.clone())).await
+}
+
+async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
     let transaction = db.begin().await?;
     let created = model
         .insert(&transaction)
@@ -68,6 +72,32 @@ pub async fn update(db: &DatabaseConnection, mut model: ActiveModel) -> Result<M
 /// reported as `None` instead of leaking SeaORM's `RecordNotUpdated`.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_settings(
+    db: &DatabaseConnection,
+    id: i64,
+    url: Option<String>,
+    username: Option<Option<String>>,
+    password_encrypted: Option<Option<String>>,
+    sync_interval_seconds: Option<i64>,
+    status: Option<String>,
+    updated_at: DateTimeUtc,
+) -> Result<Option<Model>> {
+    crate::contention::retry_transaction("change mirror settings", || {
+        update_settings_once(
+            db,
+            id,
+            url.clone(),
+            username.clone(),
+            password_encrypted.clone(),
+            sync_interval_seconds,
+            status.clone(),
+            updated_at,
+        )
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_settings_once(
     db: &DatabaseConnection,
     id: i64,
     url: Option<String>,
@@ -182,6 +212,18 @@ pub enum MirrorRetirement {
 /// a no-op: a transaction whose first statement is a write takes the single
 /// writer slot outright instead of leaving a lock-upgrade window.
 pub async fn delete_by_id_unless_syncing(
+    db: &DatabaseConnection,
+    id: i64,
+    repo_id: i64,
+    stale_before: DateTimeUtc,
+) -> Result<MirrorRetirement> {
+    crate::contention::retry_transaction("delete a mirror", || {
+        delete_by_id_unless_syncing_once(db, id, repo_id, stale_before)
+    })
+    .await
+}
+
+async fn delete_by_id_unless_syncing_once(
     db: &DatabaseConnection,
     id: i64,
     repo_id: i64,

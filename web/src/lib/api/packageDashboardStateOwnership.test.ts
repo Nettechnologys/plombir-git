@@ -104,6 +104,8 @@ function organization(name: string) {
 		description: `${name} description`,
 		visibility: 'public',
 		created_at: timestamp,
+		viewer_role: 'admin',
+		viewer_can_create_repositories: true,
 	};
 }
 

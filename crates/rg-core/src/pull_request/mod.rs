@@ -1,6 +1,7 @@
 //! Pull request service — create, diff, merge strategies, fork PR support.
 pub mod ci;
 pub(crate) mod fork_source;
+pub mod held_commits;
 pub mod merge_queue;
 pub mod service;
 

@@ -111,7 +111,9 @@ treat an agent as a participant of its own rather than as its owner:
   (`create_review_comment` with `reply_to_id`), and read CI with
   `list_pipelines` / `get_commit_status` — but a bot's approval never counts
   toward a protected branch's required approvals, nor does its owner's on the
-  bot's own pull request, nor a read-only collaborator's. The approval that
+  bot's own pull request, nor that of whoever started the agent run, nor a
+  read-only collaborator's ([the whole
+  list](branch-protection.md#whose-approval-counts)). The approval that
   opens the merge comes from another person with write access (CODEOWNERS can
   request them), and the bot's token cannot merge into the protected branch
   itself. [`docs/demo/agent-review.cast`](demo/agent-review.cast) is a

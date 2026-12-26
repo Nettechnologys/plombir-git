@@ -12,11 +12,14 @@ use std::sync::{Mutex, OnceLock};
 use crate::db::DbPools;
 use crate::error::NotFound;
 use crate::lfs::service::LfsRepository;
+use crate::operation_lock::{self, OperationLock, Subject};
 use rg_git::protocol::receive_pack::RefUpdate;
 
 use rg_db::entities::pull_request::{self, Model as PullRequest};
 use rg_db::entities::repository as repo_entity;
 use rg_db::ops::pull_request_ops;
+
+use super::held_commits::{MergeMarks, MergeOutcome};
 
 // ── PR CRUD ─────────────────────────────────────────────────────────────
 
@@ -113,7 +116,7 @@ pub async fn create_pr(
     // A missing branch is a caller error, but an unreadable repository or ref store
     // is ours: `try_get_branch_sha` preserves that distinction instead of turning both
     // into a nullable `head_sha` on a newly-created PR.
-    let head_path = if let Some(head_repo_id) = head_repo_id {
+    let fork_path = if let Some(head_repo_id) = head_repo_id {
         // For fork PRs, resolve from the fork repo's git data
         let head_repo = repo_entity::Entity::find_by_id(head_repo_id)
             .one(db)
@@ -128,19 +131,44 @@ pub async fn create_pr(
             ));
         }
         let head_namespace = repository_namespace(db, &head_repo).await?;
-        let head_path = repo_root.join(format!("{head_namespace}/{}.git", head_repo.name));
-        head_path
+        Some(repo_root.join(format!("{head_namespace}/{}.git", head_repo.name)))
     } else {
-        target_path
+        None
     };
+    let head_path = fork_path.clone().unwrap_or_else(|| target_path.clone());
     let branch_for_read = head_branch.clone();
-    let head_sha = crate::blocking::run_blocking_git("read pull request head ref", move || {
-        crate::repo::service::try_get_branch_sha(&head_path, &branch_for_read)
-    })
-    .await?
-    .ok_or_else(|| {
+    let base_for_read = base_branch.clone();
+    let base_path = target_path.clone();
+    let (head_sha, base_sha) =
+        crate::blocking::run_blocking_git("read pull request branches", move || {
+            Ok((
+                crate::repo::service::try_get_branch_sha(&head_path, &branch_for_read)?,
+                crate::repo::service::try_get_branch_sha(&base_path, &base_for_read)?,
+            ))
+        })
+        .await?;
+    let head_sha = head_sha.ok_or_else(|| {
         crate::error::invalid_request(format!("head branch '{head_branch}' not found"))
     })?;
+    // Nothing merges into a branch that is not there, and no protection rule
+    // was asked about it: the pull request would sit open until somebody
+    // created the branch (F25, card_1b189c69b5ec).
+    if base_sha.is_none() {
+        return Err(crate::error::invalid_request(format!(
+            "base branch '{base_branch}' not found"
+        )));
+    }
+    // Held in the target repository before the row that needs it exists: from
+    // then on neither a force-push nor deleting the branch or the whole fork
+    // takes the head away. A fork may have moved since it was read; what was
+    // brought over is the head.
+    let head = match &fork_path {
+        Some(fork_path) => {
+            super::held_commits::bring_from_fork(&target_path, fork_path, &head_branch, None).await
+        }
+        None => super::held_commits::PendingCommit::local(&target_path, head_sha).await,
+    }
+    .context("hold the head of a new pull request")?;
 
     let model = pull_request::ActiveModel {
         id: sea_orm::NotSet,
@@ -160,7 +188,7 @@ pub async fn create_pr(
         reviewer_id: Set(None),
         head_branch: Set(head_branch),
         base_branch: Set(base_branch),
-        head_sha: Set(Some(head_sha)),
+        head_sha: Set(Some(head.sha.clone())),
         merge_strategy: Set(None),
         merge_commit_sha: Set(None),
         base_sha: Set(None),
@@ -179,10 +207,30 @@ pub async fn create_pr(
         original_service: sea_orm::NotSet,
     };
 
-    let pr = insert_with_repo_number(db, repo_id, model).await?;
+    let pr = match insert_with_repo_number(db, repo_id, model).await {
+        Ok(pr) => pr,
+        Err(error) => {
+            // The database may have committed the row and lost the answer. Then
+            // the ref is all that keeps its head.
+            if insert_was_refused(&error) {
+                head.discard().await;
+            } else {
+                head.leave();
+            }
+            return Err(error);
+        }
+    };
     if let Some(run_id) = agent_run {
-        link_to_agent_run(db, run_id, &pr).await?;
+        if let Err(refused) = link_to_agent_run(db, run_id, &pr).await {
+            if refused.row_is_gone {
+                head.discard().await;
+            } else {
+                head.leave();
+            }
+            return Err(refused.error);
+        }
     }
+    head.settle(pr.id).await;
     if let Err(error) = rg_db::ops::pr_event_ops::record(
         db,
         pr.repo_id,
@@ -433,14 +481,21 @@ where
 /// request of the same run won the race, or the write failed — the pull request
 /// is deleted again before anything (its `pull_request` pipeline, its
 /// webhook) has seen it, and the caller gets the error.
-async fn link_to_agent_run(db: &DatabaseConnection, run_id: i64, pr: &PullRequest) -> Result<()> {
-    let refusal =
-        match rg_db::ops::agent_run_ops::record_opened_pull_request(db, run_id, pr.id).await {
-            Ok(true) => return Ok(()),
-            Ok(false) => crate::error::conflict("this agent run already has its pull request"),
-            Err(error) => error.context("record the pull request an agent run opened"),
-        };
-    if let Err(error) = rg_db::ops::pull_request_ops::delete_with_dependents(db, pr.id).await {
+async fn link_to_agent_run(
+    db: &DatabaseConnection,
+    run_id: i64,
+    pr: &PullRequest,
+) -> std::result::Result<(), UnlinkedPullRequest> {
+    let error = match rg_db::ops::agent_run_ops::record_opened_pull_request(db, run_id, pr.id).await
+    {
+        Ok(true) => return Ok(()),
+        Ok(false) => crate::error::conflict("this agent run already has its pull request"),
+        Err(error) => error.context("record the pull request an agent run opened"),
+    };
+    use rg_db::ops::pull_request_ops::PrDeletion;
+
+    let deleted = pull_request_ops::delete_with_dependents(db, pr.id).await;
+    if let Err(error) = &deleted {
         tracing::error!(
             pr_id = pr.id,
             run_id,
@@ -449,7 +504,27 @@ async fn link_to_agent_run(db: &DatabaseConnection, run_id: i64, pr: &PullReques
              its CI is not held for a person — delete it"
         );
     }
-    Err(refusal)
+    Err(UnlinkedPullRequest {
+        error,
+        row_is_gone: matches!(deleted, Ok(PrDeletion::Deleted | PrDeletion::Gone)),
+    })
+}
+
+/// A pull request that could not be linked to the agent run that opened it.
+struct UnlinkedPullRequest {
+    error: anyhow::Error,
+    /// `false` when taking the row back failed as well: it may be there still.
+    row_is_gone: bool,
+}
+
+/// Whether a failed insert certainly left no row: a constraint refused it. Any
+/// other failure may be of the answer, or of the read that follows an insert on
+/// a backend without `RETURNING`.
+fn insert_was_refused(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<sea_orm::DbErr>())
+        .any(|error| error.sql_err().is_some())
 }
 
 /// Resolve a head reference in `owner:branch` format to (head_branch, head_repo_id).
@@ -768,11 +843,15 @@ pub async fn update_pr(
     let mut active: pull_request::ActiveModel = pr.into();
     active.title = Set(final_title);
     active.body = Set(final_body);
-    active.state = Set(final_state);
     active.is_draft = Set(final_is_draft);
-    active.auto_merge_enabled = Set(final_auto_merge_enabled);
-    active.closed_at = Set(final_closed_at);
     active.updated_at = Set(final_updated_at);
+    // Only when asked for: the state read above may be the `merging` of a merge
+    // that has finished in the meantime.
+    if state.is_some() {
+        active.state = Set(final_state);
+        active.auto_merge_enabled = Set(final_auto_merge_enabled);
+        active.closed_at = Set(final_closed_at);
+    }
     let updated = pull_request_ops::update(db, active).await?;
     if previous_draft != updated.is_draft {
         let event_type = if updated.is_draft {
@@ -801,7 +880,7 @@ pub async fn update_pr(
             );
         }
     }
-    if previous_state != updated.state {
+    if state.is_some() && previous_state != updated.state {
         let event_type = match updated.state.as_str() {
             "open" => "pull_request_reopened",
             "closed" => "pull_request_closed",
@@ -4692,6 +4771,7 @@ pub async fn try_auto_merge(
     }
     if let Err(error) = crate::branch_protection::service::check_merge_allowed(
         db,
+        repo_root,
         pr.repo_id,
         &pr.base_branch,
         pr.id,
@@ -4785,6 +4865,13 @@ pub async fn try_auto_merge(
         Err(error) => {
             if let Err(restore_error) = pull_request_ops::restore_auto_merge(db, &pr).await {
                 tracing::error!(pr_id = pr.id, %restore_error, "failed to restore auto-merge after merge error");
+            }
+            if operation_lock::is_busy(&error) {
+                return Ok(AutoMergeOutcome {
+                    status: "pending".into(),
+                    reason: crate::error::client_facing_message(&error),
+                    merge: None,
+                });
             }
             return Err(error);
         }
@@ -4995,15 +5082,29 @@ pub async fn merge_pr(
         ));
     }
 
-    if pr.state == "merging"
-        && pull_request_ops::recover_stale_merge_claim(
-            db,
-            pr.id,
-            Utc::now() - chrono::Duration::minutes(30),
+    // Held from before the claim until the row is settled, by the thread that
+    // moves the branch too: a merge is somebody else's to look after only when
+    // nobody holds this.
+    let lock = operation_lock::take(repo_root, Subject::Merge(pr.id)).await?;
+    // Whoever held it before may have changed the row.
+    pr = get_pr(db, owner, repo_name, number).await?;
+    if pr.state == "merging" {
+        match settle_interrupted_merge(
+            &pools,
+            repo_root,
+            owner,
+            repo_name,
+            &pr,
+            delivery_tracker,
+            &lock,
         )
         .await?
-    {
-        pr = get_pr(db, owner, repo_name, number).await?;
+        {
+            Interrupted::Merged(merged) => return Ok(*merged),
+            Interrupted::Unsaved(error) => return Err(error),
+            Interrupted::Unknown => return Err(crate::error::conflict(UNKNOWN_MERGE)),
+            Interrupted::Reopened => pr = get_pr(db, owner, repo_name, number).await?,
+        }
     }
 
     // These three are states, not bad requests: the caller asked for a merge
@@ -5028,6 +5129,7 @@ pub async fn merge_pr(
 
     let verdict = crate::branch_protection::service::check_merge_allowed(
         db,
+        repo_root,
         pr.repo_id,
         &pr.base_branch,
         pr.id,
@@ -5036,13 +5138,17 @@ pub async fn merge_pr(
     let pinned_head =
         reconcile_pinned_head(&pr, expected_head_sha, verdict.judged_head_sha.as_deref())?;
 
-    if !pull_request_ops::claim_merge(db, pr.id).await? {
+    let repo_path = repo_root.join(format!("{owner}/{repo_name}.git"));
+    super::held_commits::forget_merge_attempts(&repo_path, pr.id, &lock)
+        .await
+        .context("forget what an earlier attempt to merge left")?;
+    if !pull_request_ops::claim_merge(db, pr.id, strategy.as_str()).await? {
         return Err(crate::error::conflict(
-            "another merge attempt is already in progress",
+            "the pull request changed while its merge began; retry the merge",
         ));
     }
 
-    let result = merge_claimed_pr(
+    let attempt = merge_claimed_pr(
         &pools,
         repo_root,
         owner,
@@ -5053,18 +5159,302 @@ pub async fn merge_pr(
         pinned_head.as_deref(),
         delivery_tracker,
         storage_limits,
+        &lock,
     )
     .await;
-    if result.is_err() {
-        if let Err(error) = pull_request_ops::restore_merge_claim(db, pr.id).await {
-            tracing::error!(pr_id = pr.id, error = %format!("{error:#}"), "failed to restore PR merge state");
+    let result = match attempt {
+        Ok(merged) => merged,
+        // An error does not say that the base branch did not move: a push may
+        // land and its answer be lost.
+        Err(error) => match super::held_commits::merge_outcome(&repo_path, &pr).await {
+            Ok(MergeOutcome::NotPublished) => {
+                reopen_unmerged(db, pr.id).await;
+                return Err(error);
+            }
+            Ok(MergeOutcome::Unknown) => {
+                tracing::error!(
+                    pr_id = pr.id,
+                    "a failed merge may have reached the base branch, which has changed since; \
+                     the pull request stays 'merging' until somebody closes or opens it"
+                );
+                return Err(error);
+            }
+            Ok(MergeOutcome::Landed(landed)) => {
+                tracing::error!(
+                    pr_id = pr.id,
+                    merge_commit_sha = %landed.merge,
+                    error = %format!("{error:#}"),
+                    "a merge failed after its commit had reached the base branch; finishing it"
+                );
+                update_pr_merged(
+                    &pools,
+                    owner,
+                    repo_name,
+                    pr,
+                    landed.merge,
+                    strategy,
+                    landed.base,
+                    delivery_tracker,
+                )
+                .await?
+            }
+            Err(unknown) => {
+                tracing::error!(
+                    pr_id = pr.id,
+                    error = %format!("{unknown:#}"),
+                    "could not tell whether a failed merge moved the base branch; \
+                     the pull request stays 'merging' until the server can"
+                );
+                return Err(error);
+            }
+        },
+    };
+    // Count the merge here (not in the HTTP handler) so the REST path,
+    // auto-merge, and the merge queue all funnel through one recording site.
+    crate::metrics_hook::record_pr_merged();
+    Ok(result)
+}
+
+/// What is said of a merge that only a person can settle.
+pub(super) const UNKNOWN_MERGE: &str =
+    "an earlier merge of this pull request was interrupted, and the server cannot tell whether it \
+     reached the base branch; look at the branch, then set the state of the pull request to \
+     closed, or to open to merge it again";
+
+/// What became of a merge that nobody is at work on any more.
+enum Interrupted {
+    Merged(Box<MergeResult>),
+    /// It took place, but the row still cannot be written and stays `merging`.
+    /// Nobody was told anything: whoever writes the row does that, and gets the
+    /// move of the base branch.
+    Unsaved(anyhow::Error),
+    /// It never reached the base branch, and the pull request is open again.
+    Reopened,
+    /// The row stays `merging`; see [`MergeOutcome::Unknown`].
+    Unknown,
+}
+
+/// Settle the merge of a `merging` pull request, left by a server that died or
+/// by a row that could not be written.
+///
+/// Holding `_lock` is what says that nobody is at work on it. If the merge took
+/// place, only its row is missing and is written now: merging again would put the
+/// same work on the branch twice.
+async fn settle_interrupted_merge(
+    pools: &crate::db::Db,
+    repo_root: &std::path::Path,
+    owner: &str,
+    repo_name: &str,
+    pr: &PullRequest,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+    _lock: &OperationLock,
+) -> Result<Interrupted> {
+    let repo_path = repo_root.join(format!("{owner}/{repo_name}.git"));
+    // Versions up to v0.4.6 put neither the strategy into their claim nor a word
+    // about the merge anywhere else.
+    let recorded = pr.merge_strategy.as_deref();
+    let outcome = match recorded {
+        None => MergeOutcome::Unknown,
+        Some(_) => super::held_commits::merge_outcome(&repo_path, pr)
+            .await
+            .context("find out whether an interrupted merge took place")?,
+    };
+    let landed = match outcome {
+        MergeOutcome::Landed(landed) => landed,
+        MergeOutcome::NotPublished => {
+            pull_request_ops::restore_merge_claim(pools.read(), pr.id).await?;
+            return Ok(Interrupted::Reopened);
         }
-    } else {
-        // Count the merge here (not in the HTTP handler) so the REST path,
-        // auto-merge, and the merge queue all funnel through one recording site.
-        crate::metrics_hook::record_pr_merged();
+        MergeOutcome::Unknown => {
+            tracing::warn!(
+                pr_id = pr.id,
+                repo_id = pr.repo_id,
+                number = pr.number,
+                "an interrupted merge may or may not have reached the base branch; the pull \
+                 request stays 'merging' until somebody closes or opens it"
+            );
+            return Ok(Interrupted::Unknown);
+        }
+    };
+    let strategy = recorded
+        .and_then(|strategy| MergeStrategy::parse(strategy).ok())
+        .unwrap_or(MergeStrategy::Merge);
+    // Unlike the merge itself, this is tried again and again, so it says nothing
+    // to anybody before the row stands: each attempt would say it once more.
+    let row = merged_row(pr.clone(), &landed.merge, strategy, landed.base.as_deref());
+    let row = match save_merged_row(pools.read(), pr.clone(), &row).await {
+        Ok(row) => row,
+        Err(error) => {
+            return Ok(Interrupted::Unsaved(error.context(
+                "a merge reached the base branch, but its pull request cannot be marked merged",
+            )))
+        }
+    };
+    let mut merged = announce_merged(
+        pools,
+        owner,
+        repo_name,
+        row,
+        landed.merge,
+        strategy,
+        landed.base,
+        delivery_tracker,
+    )
+    .await;
+    if !landed.on_branch {
+        // Whatever took the merge off the branch had its own hooks; to run them
+        // for a commit the branch does not hold would test and announce that.
+        merged.base_ref_update = None;
     }
-    result
+    crate::metrics_hook::record_pr_merged();
+    Ok(Interrupted::Merged(Box::new(merged)))
+}
+
+/// Settle the merges on the instance that nobody is at work on any more, and
+/// return the base-branch moves whose hooks may never have run.
+pub async fn settle_stale_merges(
+    db: &impl crate::db::DbPools,
+    repo_root: &std::path::Path,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+) -> Result<Vec<MergedRef>> {
+    let pools = db.owned();
+    let mut moved = Vec::new();
+    for pr in pull_request_ops::list_merging(pools.read()).await? {
+        let settled: Result<Option<MergedRef>> = async {
+            let Some(lock) = operation_lock::attempt(repo_root, Subject::Merge(pr.id)).await?
+            else {
+                return Ok(None);
+            };
+            let settled =
+                settle_under_lock(&pools, repo_root, pr.id, delivery_tracker, &lock).await?;
+            Ok(match settled {
+                Some(Interrupted::Merged(merged)) => merged.base_ref_update,
+                Some(Interrupted::Unsaved(error)) => return Err(error),
+                Some(Interrupted::Reopened | Interrupted::Unknown) | None => None,
+            })
+        }
+        .await;
+        match settled {
+            Ok(update) => moved.extend(update),
+            Err(error) => tracing::error!(
+                pr_id = pr.id,
+                error = %format!("{error:#}"),
+                "could not settle an interrupted merge; it is tried again"
+            ),
+        }
+    }
+    Ok(moved)
+}
+
+/// [`settle_interrupted_merge`] of a pull request read again under `lock`.
+/// Nothing if it is not `merging` any more.
+async fn settle_under_lock(
+    pools: &crate::db::Db,
+    repo_root: &std::path::Path,
+    pr_id: i64,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+    lock: &OperationLock,
+) -> Result<Option<Interrupted>> {
+    let db = pools.read();
+    let Some(pr) = pull_request_ops::find_by_id(db, pr_id).await? else {
+        return Ok(None);
+    };
+    if pr.state != "merging" {
+        return Ok(None);
+    }
+    let Some(repository) = rg_db::ops::repo_ops::find_by_id(db, pr.repo_id).await? else {
+        // Deleted: its refs are not where they were.
+        return Ok(Some(Interrupted::Unknown));
+    };
+    let owner = repository_namespace(db, &repository).await?;
+    settle_interrupted_merge(
+        pools,
+        repo_root,
+        &owner,
+        &repository.name,
+        &pr,
+        delivery_tracker,
+        lock,
+    )
+    .await
+    .map(Some)
+}
+
+/// A `merging` pull request as the merge queue finds it.
+pub(super) enum QueuedMerge {
+    /// Somebody else is merging it.
+    AtWork,
+    /// The row says by now what became of it.
+    Settled(Option<MergedRef>),
+    /// It is merged, and the row cannot be made to say so for now.
+    Unsaved,
+    /// See [`UNKNOWN_MERGE`].
+    Unknown,
+}
+
+/// Settle the merge of a queued pull request unless somebody is at work on it.
+pub(super) async fn settle_queued_merge(
+    pools: &crate::db::Db,
+    repo_root: &std::path::Path,
+    pr_id: i64,
+) -> Result<QueuedMerge> {
+    let lock = match operation_lock::take(repo_root, Subject::Merge(pr_id)).await {
+        Ok(lock) => lock,
+        Err(error) if operation_lock::is_busy(&error) => return Ok(QueuedMerge::AtWork),
+        Err(error) => return Err(error),
+    };
+    Ok(
+        match settle_under_lock(pools, repo_root, pr_id, None, &lock).await? {
+            Some(Interrupted::Merged(merged)) => QueuedMerge::Settled(merged.base_ref_update),
+            Some(Interrupted::Unsaved(error)) => {
+                tracing::error!(
+                    pr_id,
+                    error = %format!("{error:#}"),
+                    "the merge queue could not settle an interrupted merge; it is tried again"
+                );
+                QueuedMerge::Unsaved
+            }
+            Some(Interrupted::Unknown) => QueuedMerge::Unknown,
+            Some(Interrupted::Reopened) | None => QueuedMerge::Settled(None),
+        },
+    )
+}
+
+/// Whether the state of a pull request may be changed by hand.
+pub enum StateChange {
+    /// While this is held no merge of it begins. An earlier one that was
+    /// interrupted did not take place, or nobody can tell and the change is the
+    /// answer ([`UNKNOWN_MERGE`]).
+    Allowed(OperationLock),
+    /// It was merged after all, and its row says so now.
+    Merged(Box<MergeResult>),
+}
+
+/// Make sure that no merge is under way before somebody closes or opens a pull
+/// request, and settle one that was interrupted. One under way is a `Conflict`.
+pub async fn begin_state_change(
+    db: &impl crate::db::DbPools,
+    repo_root: &std::path::Path,
+    pr_id: i64,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+) -> Result<StateChange> {
+    let lock = operation_lock::take(repo_root, Subject::Merge(pr_id)).await?;
+    let settled = settle_under_lock(&db.owned(), repo_root, pr_id, delivery_tracker, &lock).await?;
+    Ok(match settled {
+        Some(Interrupted::Merged(merged)) => StateChange::Merged(merged),
+        Some(Interrupted::Unsaved(error)) => return Err(error),
+        Some(Interrupted::Reopened | Interrupted::Unknown) | None => StateChange::Allowed(lock),
+    })
+}
+
+async fn reopen_unmerged(db: &DatabaseConnection, pr_id: i64) {
+    if let Err(error) = pull_request_ops::restore_merge_claim(db, pr_id).await {
+        tracing::error!(
+            pr_id,
+            error = %format!("{error:#}"),
+            "failed to restore PR merge state"
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5079,6 +5469,7 @@ async fn merge_claimed_pr(
     expected_head_sha: Option<&str>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
+    lock: &OperationLock,
 ) -> Result<MergeResult> {
     let pools = db.owned();
     let db = pools.read();
@@ -5095,24 +5486,6 @@ async fn merge_claimed_pr(
         .await
         .context("load the LFS locks other people hold")?;
     let identity = merge_identity(db, &pr, actor_id).await?;
-
-    // Read the base tip *before* the merge: afterwards the old commit is only
-    // reachable through the reflog, and the post-push hooks need the `before`
-    // half of the ref move to tell "branch advanced" from "branch created".
-    // The required-ref check above turns a deleted base into a conflict; a
-    // later failed read only costs the hooks for this merge, never the merge.
-    let base_sha_before = match get_ref_sha(&repo_path, &pr.base_branch) {
-        Ok(sha) => Some(sha),
-        Err(error) => {
-            tracing::warn!(
-                pr_id = pr.id,
-                base_branch = %pr.base_branch,
-                error = %format!("{error:#}"),
-                "could not read the base branch tip before merging — post-push hooks will be skipped for this merge"
-            );
-            None
-        }
-    };
 
     // For fork PRs, fetch head branch into target repo
     if let super::fork_source::Source::Available(head_repo) = source {
@@ -5188,6 +5561,19 @@ async fn merge_claimed_pr(
             return Err(error);
         }
 
+        if let Err(error) =
+            super::held_commits::replace_head(&repo_path, pr.id, pr.head_sha.as_deref(), &head_sha)
+                .await
+        {
+            let repo_path = repo_path.clone();
+            if let Err(cleanup) =
+                tokio::task::spawn_blocking(move || discard_fork_ref(&repo_path, &merge_ref)).await
+            {
+                tracing::warn!(error = %cleanup, "failed to discard a scratch fork ref");
+            }
+            return Err(error).context("hold the head that is about to be merged");
+        }
+
         // Before the merge, not after it: once the base branch moves, its
         // pointers are public, and an object still missing then is a `404` for
         // the next `git lfs pull` rather than a refusal the author can act on.
@@ -5225,8 +5611,11 @@ async fn merge_claimed_pr(
         let repo_path_for_git = repo_path.clone();
         let pr_for_git = pr.clone();
         let identity = identity.clone();
-        let merge_commit_sha = tokio::task::spawn_blocking(move || -> Result<String> {
-            let merged = merge_head_rev(
+        let lock = lock.clone();
+        let merged = tokio::task::spawn_blocking(move || -> Result<PublishedMerge> {
+            // Nothing stops this thread, whatever becomes of who waits for it.
+            let _lock = lock;
+            let merged = merge_and_hold(
                 &repo_path_for_git,
                 &pr_for_git,
                 &head_sha,
@@ -5244,9 +5633,9 @@ async fn merge_claimed_pr(
             owner,
             repo_name,
             pr,
-            merge_commit_sha,
+            merged.commit,
             strategy,
-            base_sha_before,
+            Some(merged.onto),
             delivery_tracker,
         )
         .await;
@@ -5260,12 +5649,20 @@ async fn merge_claimed_pr(
     // them is new to the branches, so there is nothing for
     // `refuse_locked_paths` to read here.
 
+    // The branch may be deleted or rewritten while the merge below reads the
+    // commit it named, and the objects and LFS files only it reaches with it.
+    super::held_commits::replace_head(&repo_path, pr.id, pr.head_sha.as_deref(), &head_sha)
+        .await
+        .context("hold the head that is about to be merged")?;
+
     // Same-repo merge — offload gix merge operations to spawn_blocking
-    let merge_commit_sha = {
-        let repo_path = repo_path.clone();
+    let merged = {
         let pr = pr.clone();
-        tokio::task::spawn_blocking(move || -> Result<String> {
-            merge_head_rev(&repo_path, &pr, &head_sha, strategy, &identity)
+        let lock = lock.clone();
+        tokio::task::spawn_blocking(move || {
+            // Nothing stops this thread, whatever becomes of who waits for it.
+            let _lock = lock;
+            merge_and_hold(&repo_path, &pr, &head_sha, strategy, &identity)
         })
         .await??
     };
@@ -5275,9 +5672,9 @@ async fn merge_claimed_pr(
         owner,
         repo_name,
         pr,
-        merge_commit_sha,
+        merged.commit,
         strategy,
-        base_sha_before,
+        Some(merged.onto),
         delivery_tracker,
     )
     .await
@@ -5307,6 +5704,38 @@ async fn refuse_locked_paths(
     }
 }
 
+/// A merge the base branch has moved to.
+struct PublishedMerge {
+    /// The tip it was made onto: what the merged pull request is diffed from,
+    /// and the `before` of the ref move its hooks are told about.
+    onto: String,
+    commit: String,
+}
+
+/// [`merge_head_rev`], with both commits the merge is shown from on refs that
+/// keep them before the base branch moves.
+fn merge_and_hold(
+    repo_path: &std::path::Path,
+    pr: &PullRequest,
+    head_rev: &str,
+    strategy: MergeStrategy,
+    identity: &MergeIdentity,
+) -> Result<PublishedMerge> {
+    let held = std::cell::OnceCell::new();
+    let hold = |base: &str, merge: &str| -> Result<()> {
+        super::held_commits::hold_merge(repo_path, pr.id, base, merge)?;
+        held.get_or_init(|| base.to_string());
+        Ok(())
+    };
+    let marks = MergeMarks::of(repo_path, pr.id);
+    let commit = merge_head_rev(repo_path, pr, head_rev, strategy, identity, &hold, &marks)?;
+    let onto = held
+        .get()
+        .cloned()
+        .context("a merge was published without its commits being held")?;
+    Ok(PublishedMerge { onto, commit })
+}
+
 /// Merge one named revision of the head into the base branch.
 ///
 /// `head_rev` is a resolved commit id, not a branch name, and that is the point:
@@ -5316,12 +5745,19 @@ async fn refuse_locked_paths(
 /// push landing between the check and the merge would be merged unverified.
 ///
 /// Uses gix merge APIs for Merge and Squash strategies; Rebase still uses git CLI.
+///
+/// `hold` is called with the tip the merge is made onto and the commit it
+/// becomes, once that commit is in the repository and before the base branch
+/// moves to it. Its error is the merge's, and leaves the branch where it was.
+/// `marks` are written around that move.
 fn merge_head_rev(
     repo_path: &std::path::Path,
     pr: &PullRequest,
     head_rev: &str,
     strategy: MergeStrategy,
     identity: &MergeIdentity,
+    hold: HoldMerge<'_>,
+    marks: &MergeMarks,
 ) -> Result<String> {
     match strategy {
         MergeStrategy::Merge => {
@@ -5332,14 +5768,24 @@ fn merge_head_rev(
                 head_rev,
                 &merge_msg,
                 &identity.committer,
+                hold,
+                marks,
             )
         }
-        MergeStrategy::Squash => gix_squash_merge(repo_path, pr, head_rev, identity),
-        MergeStrategy::Rebase => {
-            git_rebase_merge(repo_path, &pr.base_branch, head_rev, &identity.committer)
-        }
+        MergeStrategy::Squash => gix_squash_merge(repo_path, pr, head_rev, identity, hold, marks),
+        MergeStrategy::Rebase => git_rebase_merge(
+            repo_path,
+            &pr.base_branch,
+            head_rev,
+            &identity.committer,
+            hold,
+            marks,
+        ),
     }
 }
+
+/// See [`merge_head_rev`].
+type HoldMerge<'a> = &'a dyn Fn(&str, &str) -> Result<()>;
 
 /// Who a merge writes into the commits it produces.
 ///
@@ -5603,38 +6049,35 @@ fn squashed_commits(
     Ok(squashed)
 }
 
-/// Update PR state after successful merge.
+/// The row of `pr` as it ought to be once it is merged.
 ///
 /// `base_sha_before` is the base branch tip read before the merge — see
 /// [`MergeResult::base_ref_update`], which is built from it.
-#[allow(clippy::too_many_arguments)]
-async fn update_pr_merged(
-    db: &impl crate::db::DbPools,
-    owner: &str,
-    repo_name: &str,
+fn merged_row(
     mut pr: PullRequest,
-    merge_commit_sha: String,
+    merge_commit_sha: &str,
     strategy: MergeStrategy,
-    base_sha_before: Option<String>,
-    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
-) -> Result<MergeResult> {
-    let pools = db.owned();
-    let db = pools.read();
+    base_sha_before: Option<&str>,
+) -> PullRequest {
     pr.state = "merged".to_string();
     pr.merge_strategy = Some(format!("{:?}", strategy).to_lowercase());
-    pr.merge_commit_sha = Some(merge_commit_sha.clone());
+    pr.merge_commit_sha = Some(merge_commit_sha.to_string());
     // What the merged pull request's diff is measured from from now on: the
     // tip it merged onto (card_95b947a371fc).
-    pr.base_sha = base_sha_before.clone();
+    pr.base_sha = base_sha_before.map(str::to_string);
     pr.merged_at = Some(Utc::now());
     pr.closed_at = Some(Utc::now());
     pr.updated_at = Utc::now();
     pr.auto_merge_enabled = false;
+    pr
+}
 
-    // The merged row as it ought to be, taken before the conversion consumes
-    // `pr`: it is both the source of the `Set` values below and what the rest of
-    // this function reads when the write that should have persisted it fails.
-    let merged = pr.clone();
+/// Write [`merged_row`] over `pr`.
+async fn save_merged_row(
+    db: &DatabaseConnection,
+    pr: PullRequest,
+    merged: &PullRequest,
+) -> Result<PullRequest> {
     let mut active: pull_request::ActiveModel = pr.into();
     active.state = Set(merged.state.clone());
     active.merge_strategy = Set(merged.merge_strategy.clone());
@@ -5644,7 +6087,28 @@ async fn update_pr_merged(
     active.merged_at = Set(merged.merged_at);
     active.closed_at = Set(merged.closed_at);
     active.updated_at = Set(merged.updated_at);
+    pull_request_ops::update(db, active).await
+}
 
+/// Update PR state after a merge this call has just made.
+#[allow(clippy::too_many_arguments)]
+async fn update_pr_merged(
+    db: &impl crate::db::DbPools,
+    owner: &str,
+    repo_name: &str,
+    pr: PullRequest,
+    merge_commit_sha: String,
+    strategy: MergeStrategy,
+    base_sha_before: Option<String>,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+) -> Result<MergeResult> {
+    let pools = db.owned();
+    let merged = merged_row(
+        pr.clone(),
+        &merge_commit_sha,
+        strategy,
+        base_sha_before.as_deref(),
+    );
     // Everything from here on is bookkeeping *about* a merge that has already
     // happened: `merge_claimed_pr` wrote the merge commit and moved
     // `refs/heads/<base>` before calling this function, and no `?` can take that
@@ -5654,7 +6118,7 @@ async fn update_pr_merged(
     // commit on the branch that no pipeline, webhook or watcher ever hears
     // about, while the caller is told the merge did not happen and, over REST,
     // answers 5xx for a branch that did move (card_1cf8a3004b6d).
-    let merged_pr = match pull_request_ops::update(db, active).await {
+    let merged_pr = match save_merged_row(pools.read(), pr, &merged).await {
         Ok(merged_pr) => merged_pr,
         Err(error) => {
             tracing::error!(
@@ -5662,11 +6126,38 @@ async fn update_pr_merged(
                 repo_id = merged.repo_id,
                 merge_commit_sha = %merge_commit_sha,
                 error = %format!("{error:#}"),
-                "the merge commit is already on the base branch, but the pull request row could not be marked merged — it stays 'merging' until its claim lease expires"
+                "the merge commit is already on the base branch, but the pull request row could not be marked merged — it stays 'merging' until the server looks for interrupted merges"
             );
             merged
         }
     };
+    Ok(announce_merged(
+        &pools,
+        owner,
+        repo_name,
+        merged_pr,
+        merge_commit_sha,
+        strategy,
+        base_sha_before,
+        delivery_tracker,
+    )
+    .await)
+}
+
+/// Tell everybody who has to know that `merged_pr` was merged. None of it can
+/// fail the merge.
+#[allow(clippy::too_many_arguments)]
+async fn announce_merged(
+    pools: &crate::db::Db,
+    owner: &str,
+    repo_name: &str,
+    merged_pr: PullRequest,
+    merge_commit_sha: String,
+    strategy: MergeStrategy,
+    base_sha_before: Option<String>,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+) -> MergeResult {
+    let db = pools.read();
     if let Err(error) = rg_db::ops::pr_event_ops::record(
         db,
         merged_pr.repo_id,
@@ -5700,7 +6191,7 @@ async fn update_pr_merged(
         "strategy": format!("{:?}", strategy).to_lowercase(),
     });
     if let Err(e) =
-        crate::webhook::service::trigger_pr_merged(&pools, merged_pr.repo_id, &merge_payload).await
+        crate::webhook::service::trigger_pr_merged(pools, merged_pr.repo_id, &merge_payload).await
     {
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger PR merged webhook");
     }
@@ -5709,7 +6200,7 @@ async fn update_pr_merged(
     // alike, and the last two have no user behind them. `merge_pr` does not
     // carry the caller's id, so naming one here would mean guessing.
     announce_pr_to_watchers(
-        &pools,
+        pools,
         delivery_tracker,
         merged_pr.repo_id,
         repo_name,
@@ -5723,7 +6214,7 @@ async fn update_pr_merged(
     // `cancel_pull_request_ci` for why `merged` cancels just like `closed`.
     super::ci::cancel_pull_request_ci(db, &merged_pr, "pull request merged").await;
 
-    Ok(MergeResult {
+    MergeResult {
         base_ref_update: base_sha_before
             .as_deref()
             .and_then(|before| base_ref_update(&merged_pr.base_branch, before, &merge_commit_sha))
@@ -5735,7 +6226,7 @@ async fn update_pr_merged(
             }),
         merge_commit_sha,
         strategy: format!("{:?}", strategy).to_lowercase(),
-    })
+    }
 }
 
 /// Settle which commit this merge is allowed to be about.
@@ -5816,7 +6307,7 @@ fn require_pinned_head(pr: &PullRequest, expected: Option<&str>, actual: &str) -
 
 /// Resolve a full ref name — `refs/forks/<ns>/<branch>` and friends — to its
 /// commit id. [`get_ref_sha`] is the `refs/heads/` half of the same job.
-fn resolve_ref_sha(repo_path: &std::path::Path, ref_name: &str) -> Result<String> {
+pub(super) fn resolve_ref_sha(repo_path: &std::path::Path, ref_name: &str) -> Result<String> {
     let repo = rg_git::repository::open(repo_path)
         .with_context(|| format!("failed to open repository: {:?}", repo_path))?;
     let mut reference = repo
@@ -5831,15 +6322,19 @@ fn resolve_ref_sha(repo_path: &std::path::Path, ref_name: &str) -> Result<String
 
 /// Rebase a PR head in an isolated worktree and fast-forward the bare repository's base ref.
 ///
-/// The final push is a normal fast-forward, so a concurrently advanced base branch is rejected
-/// instead of overwritten. Everything before it is [`replay_rebase`], which the merge queue also
-/// runs to build the artifact it puts under CI — the rehearsal and the merge are the same replay
-/// or the queue's verdict is about a different operation (card_1a416b30dc15).
+/// The final push moves the base branch from the tip the head was replayed onto, and from no
+/// other: one that advanced, was put back to an older commit or was deleted meanwhile is left
+/// alone. It is a push for the hooks of the bare repository, which it runs. Everything before it
+/// is [`replay_rebase`], which the merge queue also runs to build the artifact it puts under CI —
+/// the rehearsal and the merge are the same replay or the queue's verdict is about a different
+/// operation (card_1a416b30dc15).
 fn git_rebase_merge(
     repo_path: &std::path::Path,
     base_branch: &str,
     head_ref: &str,
     committer: &GitPerson,
+    hold: HoldMerge<'_>,
+    marks: &MergeMarks,
 ) -> Result<String> {
     let canonical_repo = std::fs::canonicalize(repo_path)
         .with_context(|| format!("failed to canonicalize repository: {:?}", repo_path))?;
@@ -5883,9 +6378,21 @@ fn git_rebase_merge(
         }
     };
 
-    let target_ref = format!("HEAD:refs/heads/{base_branch}");
-    let push = git.run(&["push", "origin", &target_ref], Some(worktree.path()))?;
+    let rebased = bring_replay_home(&git, &canonical_repo, worktree.path())?;
+    hold(&upstream_before, &rebased)?;
+
+    let target_ref = format!("{rebased}:refs/heads/{base_branch}");
+    // Not a leave to overwrite anything: the replay is on top of that tip.
+    let lease = format!("--force-with-lease=refs/heads/{base_branch}:{upstream_before}");
+    marks.begin(&rebased)?;
+    let push = git.run(
+        &["push", "--porcelain", &lease, "origin", &target_ref],
+        Some(worktree.path()),
+    )?;
     if !push.success() {
+        if push_was_refused(&push.stdout_str()) {
+            marks.clear();
+        }
         // Split the lost race from our own failures the way
         // `repo::service::push_branch_with_lease` does: ask the repository
         // what the base branch says now, rather than reading the rejection
@@ -5905,12 +6412,44 @@ fn git_rebase_merge(
                 "base branch advanced while rebasing; retry the merge",
             ));
         }
-        bail!("rebase merge push failed: {}", push.stderr_str());
+        bail!(
+            "rebase merge push failed: {}{}",
+            push.stdout_str(),
+            push.stderr_str()
+        );
     }
+    marks.land(&rebased);
+    Ok(rebased)
+}
 
-    let head = git.run(&["rev-parse", "HEAD"], Some(worktree.path()))?;
+/// Whether `git push --porcelain` of one ref says that the ref stayed where it
+/// was: this side did not send it, or the other side answered that it refused.
+/// A push that ended before that answer (`[remote failure]`, or no line at all)
+/// may have moved it.
+fn push_was_refused(porcelain: &str) -> bool {
+    porcelain.lines().any(|line| {
+        line.starts_with("!\t")
+            && (line.contains("\t[rejected] ") || line.contains("\t[remote rejected] "))
+    })
+}
+
+/// Copy what a replay wrote into its clone, which is about to be removed, into
+/// the served repository, and answer with the commit it ended on. No ref names
+/// it there yet.
+fn bring_replay_home(
+    git: &rg_git::invocation::LocalGitInvocation<'_>,
+    canonical_repo: &std::path::Path,
+    worktree: &std::path::Path,
+) -> Result<String> {
+    git.run(
+        &["fetch", "--no-tags", &worktree.to_string_lossy(), "HEAD"],
+        Some(canonical_repo),
+    )?
+    .ensure_success()
+    .context("failed to bring the replayed objects into the repository")?;
+    let head = git.run(&["rev-parse", "HEAD"], Some(worktree))?;
     head.ensure_success()
-        .context("failed to resolve rebased HEAD")?;
+        .context("failed to resolve the replayed HEAD")?;
     Ok(head.stdout_str().trim().to_string())
 }
 
@@ -5960,23 +6499,10 @@ pub(super) fn rebase_group_tree(
     )? {
         RebaseReplay::Conflicted { git_output } => Ok(MergeGroupRebase::Conflict(git_output)),
         RebaseReplay::Replayed { .. } => {
-            // The replay wrote its result into the clone, and the clone is about
-            // to be removed. The caller builds the group commit inside the
-            // served repository, so the objects have to travel there first —
-            // they are unreferenced until that commit's ref is published, which
-            // is the same window the group commit itself already lives in.
-            let fetched = git.run(
-                &[
-                    "fetch",
-                    "--no-tags",
-                    &worktree.path().to_string_lossy(),
-                    "HEAD",
-                ],
-                Some(&canonical_repo),
-            )?;
-            fetched
-                .ensure_success()
-                .context("failed to bring the replayed objects into the repository")?;
+            // The caller builds the group commit inside the served repository,
+            // so the objects have to be there. They are unreferenced until that
+            // commit's ref is published, as the group commit itself is.
+            bring_replay_home(&git, &canonical_repo, worktree.path())?;
 
             let tree = git.run(&["rev-parse", "HEAD^{tree}"], Some(worktree.path()))?;
             tree.ensure_success()
@@ -6243,7 +6769,7 @@ fn fork_fetch_refspec(fetch_ref: &str, local_ref: &str) -> String {
 /// the *base* repository's `refs/tags/*` — past tag protection, past the
 /// post-push hooks, and left behind by `discard_fork_ref`, which removes the
 /// scratch ref only. A diff of a fork pull request published its tags.
-fn run_fork_fetch(
+pub(super) fn run_fork_fetch(
     git: &rg_git::cli_gateway::GitCommandGateway,
     head_repo_path: &std::path::Path,
     fetch_ref: &str,
@@ -6269,7 +6795,7 @@ fn run_fork_fetch(
 /// in every advertisement with the fork's branch name in it, and let two
 /// operations on the same pull request fetch over — and delete — each other's
 /// ref. Every operation removes its own in the phase that fetched it.
-fn scratch_fork_ref() -> String {
+pub(super) fn scratch_fork_ref() -> String {
     format!("refs/forks/{}", uuid::Uuid::new_v4().simple())
 }
 
@@ -6294,7 +6820,7 @@ fn discard_legacy_fork_ref(repo_path: &std::path::Path, ref_name: &str) {
 /// Remove a diff's or merge's scratch fork ref, logging rather than failing:
 /// the outcome has been decided by the time this runs, and a leftover is a ref
 /// no client is shown and nothing reads again.
-fn discard_fork_ref(repo_path: &std::path::Path, ref_name: &str) {
+pub(super) fn discard_fork_ref(repo_path: &std::path::Path, ref_name: &str) {
     if let Err(error) = gix_delete_ref(repo_path, ref_name) {
         tracing::warn!(
             ref_name,
@@ -6432,6 +6958,8 @@ fn gix_merge_no_ff(
     head_ref: &str,
     message: &str,
     merger: &GitPerson,
+    hold: HoldMerge<'_>,
+    marks: &MergeMarks,
 ) -> Result<String> {
     // `rg_git::repository::open`, not `gix::open`: the bytes of a merge must not
     // depend on the machine — see [`plombir_git_merge_options`].
@@ -6450,21 +6978,86 @@ fn gix_merge_no_ff(
 
     // Create merge commit (two parents).
     //
-    // `commit_as`, not `commit`: the latter reads the identity out of the host's
-    // git configuration — see [`MERGE_SIGNATURE_NAME`].
+    // `new_commit_as`, not `new_commit`: the latter reads the identity out of the
+    // host's git configuration — see [`MERGE_SIGNATURE_NAME`].
     let stamp = merge_signature_time();
-    let commit_id = repo
-        .commit_as(
+    let merged = repo
+        .new_commit_as(
             merger.signature(&stamp),
             merger.signature(&stamp),
-            base_ref.as_str(),
             message,
             merged_tree_id.detach(),
             [our_commit.detach(), their_commit.detach()],
         )
-        .map_err(|e| anyhow::anyhow!("failed to create merge commit: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("failed to create merge commit: {}", e))?
+        .id;
 
-    Ok(commit_id.detach().to_string())
+    let ours = our_commit.detach();
+    hold(&ours.to_string(), &merged.to_string())?;
+    advance_base_branch(
+        &repo,
+        &base_ref,
+        ours,
+        merged,
+        merger.signature(&stamp),
+        marks,
+    )?;
+    Ok(merged.to_string())
+}
+
+/// Move `base_ref` from the tip a merge was made onto to the merge, or fail if
+/// it is no longer there.
+///
+/// One transaction with the marks of the merge: all of its refs are locked and
+/// the old tip compared before the first is written, and they are written in the
+/// order given here. So the branch does not move without its marks, and a crash
+/// between two of the writes leaves `publishing` without `landed`.
+fn advance_base_branch(
+    repo: &gix::Repository,
+    base_ref: &str,
+    from: gix::ObjectId,
+    to: gix::ObjectId,
+    committer: gix::actor::SignatureRef<'_>,
+    marks: &MergeMarks,
+) -> Result<()> {
+    use gix::refs::transaction::{PreviousValue, RefEdit};
+    use gix::refs::{FullName, Target};
+
+    // The edit of what a symbolic name stands for would be put behind the others,
+    // and `landed` has to be the last.
+    let mut branch = repo
+        .find_reference(base_ref)
+        .map_err(|e| anyhow::anyhow!("failed to find {base_ref}: {e}"))?;
+    while let Some(next) = branch.follow() {
+        branch = next.map_err(|e| anyhow::anyhow!("failed to follow {base_ref}: {e}"))?;
+    }
+    let mark = |name: &str| -> Result<RefEdit> {
+        let name: FullName = name
+            .try_into()
+            .map_err(|e| anyhow::anyhow!("invalid ref '{name}': {e}"))?;
+        Ok(RefEdit::update(
+            name,
+            to,
+            PreviousValue::Any,
+            "merge pull request",
+        ))
+    };
+    repo.edit_references_as(
+        [
+            mark(&marks.publishing)?,
+            RefEdit::update(
+                branch.name().to_owned(),
+                to,
+                PreviousValue::MustExistAndMatch(Target::Object(from)),
+                "merge pull request",
+            ),
+            mark(&marks.landed)?,
+        ],
+        Some(committer),
+    )
+    .map_err(|e| anyhow::anyhow!("failed to move {base_ref} to the merge: {e}"))?;
+    marks.clear();
+    Ok(())
 }
 
 /// Perform a squash merge: merge commits, then create a single-parent commit.
@@ -6473,6 +7066,8 @@ fn gix_squash_merge(
     pr: &PullRequest,
     head_ref: &str,
     identity: &MergeIdentity,
+    hold: HoldMerge<'_>,
+    marks: &MergeMarks,
 ) -> Result<String> {
     let base_branch = pr.base_branch.as_str();
     // Opened the same way `gix_merge_no_ff` is, and for the same reason.
@@ -6494,20 +7089,30 @@ fn gix_squash_merge(
 
     // Squash merge: single-parent commit, authored by the pull request's author
     // and committed by the merger — see [`MergeIdentity`], and
-    // [`MERGE_SIGNATURE_NAME`] for why not `repo.commit`.
+    // [`MERGE_SIGNATURE_NAME`] for why not `repo.new_commit`.
     let stamp = merge_signature_time();
-    let commit_id = repo
-        .commit_as(
+    let merged = repo
+        .new_commit_as(
             identity.committer.signature(&stamp),
             identity.author.signature(&stamp),
-            base_ref.as_str(),
             message.as_str(),
             merged_tree_id.detach(),
             [our_commit.detach()],
         )
-        .map_err(|e| anyhow::anyhow!("failed to create squash commit: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("failed to create squash commit: {}", e))?
+        .id;
 
-    Ok(commit_id.detach().to_string())
+    let ours = our_commit.detach();
+    hold(&ours.to_string(), &merged.to_string())?;
+    advance_base_branch(
+        &repo,
+        &base_ref,
+        ours,
+        merged,
+        identity.committer.signature(&stamp),
+        marks,
+    )?;
+    Ok(merged.to_string())
 }
 
 /// The merge semantics Plombir Git guarantees, written down instead of looked up.
@@ -7543,6 +8148,8 @@ mod rebase_configuration_ownership_tests {
             "main",
             "refs/heads/feature",
             &super::GitPerson::server(),
+            &|_, _| Ok(()),
+            &super::MergeMarks::of(served, 1),
         )
         .expect("Plombir Git rebases this fixture");
         git_stdout(served, &["rev-parse", &format!("{head}^{{tree}}")])
@@ -7894,7 +8501,15 @@ mod merge_conflict_gate_tests {
         head: &str,
         message: &str,
     ) -> anyhow::Result<String> {
-        super::gix_merge_no_ff(worktree, base, head, message, &super::GitPerson::server())
+        super::gix_merge_no_ff(
+            worktree,
+            base,
+            head,
+            message,
+            &super::GitPerson::server(),
+            &|_, _| Ok(()),
+            &super::MergeMarks::of(worktree, 1),
+        )
     }
 
     /// The `squash` strategy's entry point, shaped like [`merge_no_ff`].
@@ -7939,7 +8554,14 @@ mod merge_conflict_gate_tests {
             author: server.clone(),
             committer: server,
         };
-        super::gix_squash_merge(worktree, &pr, head, &identity)
+        super::gix_squash_merge(
+            worktree,
+            &pr,
+            head,
+            &identity,
+            &|_, _| Ok(()),
+            &super::MergeMarks::of(worktree, pr.id),
+        )
     }
 
     fn file_at(worktree: &Path, commit_sha: &str, path: &str) -> String {
@@ -8125,6 +8747,8 @@ mod rebase_merge_status_tests {
             "main",
             "refs/heads/feature",
             &super::GitPerson::server(),
+            &|_, _| Ok(()),
+            &super::MergeMarks::of(&bare, 1),
         ) {
             Ok(sha) => panic!("rebase accepted two rewrites of one line as commit {sha}"),
             Err(error) => error,
@@ -8166,6 +8790,8 @@ mod rebase_merge_status_tests {
             "main",
             "refs/heads/feature",
             &super::GitPerson::server(),
+            &|_, _| Ok(()),
+            &super::MergeMarks::of(&bare, 1),
         ) {
             Ok(sha) => panic!("the rejected push was reported as merge commit {sha}"),
             Err(error) => error,
@@ -8177,6 +8803,46 @@ mod rebase_merge_status_tests {
             "a lost race for the base branch was reported as {message:?}"
         );
         assert_no_internals(&message, &bare);
+    }
+
+    /// What was replayed belongs on the tip it was replayed onto. Put back to an
+    /// older commit, or deleted, in the meantime, the branch would take it as a
+    /// fast-forward or as a new branch, and with it the commits its owner had
+    /// just removed.
+    #[test]
+    fn a_rebase_does_not_bring_back_what_was_taken_off_the_base_branch() {
+        for deleted in [false, true] {
+            let dir = tempfile::tempdir().expect("fixture directory");
+            let worktree = content_merge_fixture(dir.path());
+            let bare = dir.path().join("served.git");
+            serve_bare(&worktree, &bare);
+            let older = git_stdout(&bare, &["rev-parse", "refs/heads/main^"]);
+
+            let merged = super::git_rebase_merge(
+                &bare,
+                "main",
+                "refs/heads/feature",
+                &super::GitPerson::server(),
+                &|_, _| {
+                    if deleted {
+                        git(&bare, &["update-ref", "-d", "refs/heads/main"]);
+                    } else {
+                        git(&bare, &["update-ref", "refs/heads/main", &older]);
+                    }
+                    Ok(())
+                },
+                &super::MergeMarks::of(&bare, 1),
+            );
+
+            let heads = git_stdout(
+                &bare,
+                &["for-each-ref", "--format=%(objectname)", "refs/heads/main"],
+            );
+            assert_eq!(heads, if deleted { "" } else { older.as_str() });
+            let error = merged.expect_err("the tip it was replayed onto is gone");
+            let message = expect_conflict(&error, "a base branch that was put back");
+            assert_no_internals(&message, &bare);
+        }
     }
 
     /// The other direction: the push is rejected with the base branch still
@@ -8197,6 +8863,8 @@ mod rebase_merge_status_tests {
             "main",
             "refs/heads/feature",
             &super::GitPerson::server(),
+            &|_, _| Ok(()),
+            &super::MergeMarks::of(&bare, 1),
         ) {
             Ok(sha) => panic!("the rejected push was reported as merge commit {sha}"),
             Err(error) => error,

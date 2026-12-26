@@ -350,21 +350,28 @@ pub async fn create_pr(
 
     {
         {
-            match rg_core::pull_request::create_pr(
-                &state.db_pools(),
-                &state.repo_root,
-                repo_id,
-                user_id,
-                req.title,
-                req.body,
-                head_branch,
-                req.base,
-                head_repo_id,
-                req.draft,
-                Some(&state.delivery_tracker),
-            )
-            .await
-            {
+            // Tracked: it holds the head on a ref of its own until the row is
+            // written, and a client that hangs up must not leave that ref behind.
+            let owned_state = state.clone();
+            let created = state
+                .tracked_ref_operation(async move {
+                    rg_core::pull_request::create_pr(
+                        &owned_state.db_pools(),
+                        &owned_state.repo_root,
+                        repo_id,
+                        user_id,
+                        req.title,
+                        req.body,
+                        head_branch,
+                        req.base,
+                        head_repo_id,
+                        req.draft,
+                        Some(&owned_state.delivery_tracker),
+                    )
+                    .await
+                })
+                .await;
+            match created {
                 Ok(pr) => {
                     // Counted by `pull_request::service::insert_with_repo_number`,
                     // not here — same reason as issues: the import subsystem
@@ -529,6 +536,7 @@ pub async fn delete_pr(
     responses(
         (status = 200, description = "Updated", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 409, description = "The draft status of a pull request that is not open, or the state of one that is being merged or was merged already", body = serde_json::Value),
     ),
 )]
 pub async fn update_pr(
@@ -559,6 +567,29 @@ pub async fn update_pr(
         return AppError::bad_request("use the merge endpoint to merge a pull request")
             .into_response();
     }
+
+    // Held until the new state is written: a merge may not begin in between.
+    let _no_merge = match &req.state {
+        None => None,
+        Some(_) => match rg_core::pull_request::begin_state_change(
+            &state.db_pools(),
+            &state.repo_root,
+            existing.id,
+            Some(&state.delivery_tracker),
+        )
+        .await
+        {
+            Ok(rg_core::pull_request::StateChange::Allowed(lock)) => Some(lock),
+            Ok(rg_core::pull_request::StateChange::Merged(merged)) => {
+                spawn_hooks_for_merge(&state, actor_id, merged.base_ref_update);
+                return AppError::conflict(
+                    "this pull request was merged already; the server had not recorded it yet",
+                )
+                .into_response();
+            }
+            Err(e) => return AppError::from(e).into_response(),
+        },
+    };
 
     match rg_core::pull_request::update_pr(
         &state.db_pools(),
@@ -797,6 +828,7 @@ pub async fn merge_pr(
     }
     if let Err(e) = rg_core::branch_protection::service::check_merge_allowed(
         &state.db,
+        &state.repo_root,
         repo_model.id,
         &pr.base_branch,
         pr.id,

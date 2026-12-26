@@ -111,6 +111,7 @@ async fn exercise_organization_update_contract(
         Some("Cross-backend organization"),
         Some("ordinary organization update"),
         Some("private"),
+        Some(true),
     )
     .await
     .expect("update smoke-test organization")
@@ -124,6 +125,7 @@ async fn exercise_organization_update_contract(
         Some("ordinary organization update")
     );
     assert_eq!(org.visibility, "private");
+    assert!(org.members_can_create_repos);
 
     // Not `retiring{suffix}`: the account-retirement contract of the same run
     // holds that name, and one owner name has one holder (card_8f3f821705f2).
@@ -138,6 +140,10 @@ async fn exercise_organization_update_contract(
     .await
     .expect("create organization for the absent update outcome");
     assert!(
+        !retiring_org.members_can_create_repos,
+        "a new organization keeps repository creation to its owners and admins"
+    );
+    assert!(
         rg_db::ops::org_ops::begin_org_retirement(db, retiring_org.id)
             .await
             .expect("claim organization for retirement")
@@ -149,6 +155,7 @@ async fn exercise_organization_update_contract(
             Some("Too late"),
             Some("must not overwrite a closing namespace"),
             Some("private"),
+            Some(true),
         )
         .await
         .expect("a retiring organization is an outcome, not a database error")
@@ -168,6 +175,7 @@ async fn exercise_organization_update_contract(
         db,
         retiring_org.id,
         Some("Still too late"),
+        None,
         None,
         None,
     )
@@ -2980,6 +2988,167 @@ async fn agent_run_keys_and_cascades_are_portable() {
     assert!(runs_of(repo.id).await.unwrap().is_empty());
 }
 
+/// Who pushed what outlives the accounts and goes with the repository
+/// (card_1b189c69b5ec). A repository's deletion as a person asks for it keeps
+/// the row of the repository, and takes these all the same.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn branch_pushes_outlive_accounts_and_go_with_the_repository() {
+    use rg_db::ops::branch_push_ops;
+
+    let database_url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    let db = rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 2)
+        .await
+        .expect("connect to test database");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = &suffix[..10];
+    let account = |role: &str| {
+        let username = format!("{role}{suffix}");
+        let db = db.clone();
+        async move {
+            rg_db::ops::user_ops::create_user(
+                &db,
+                &username,
+                &format!("{username}@example.invalid"),
+                "unused",
+                "Branch Push Smoke",
+            )
+            .await
+            .expect("create an account")
+        }
+    };
+    let owner = account("pushowner").await;
+    let pusher = account("pusher").await;
+    let bot = rg_core::user::bots::create_bot(
+        &db,
+        rg_core::user::service::LdapDirectories {
+            encryption_key: "test-encryption-key",
+            transport_policy: &Default::default(),
+        },
+        owner.id,
+        &format!("pushbot{suffix}"),
+        None,
+    )
+    .await
+    .expect("create bot");
+    let mut repositories = Vec::new();
+    for name in ["kept", "erased", "deleted"] {
+        repositories.push(
+            rg_db::ops::repo_ops::create(
+                &db,
+                namespace_repo(owner.id, None, &format!("{name}{suffix}")),
+            )
+            .await
+            .expect("create repository")
+            .id,
+        );
+    }
+
+    // A SHA-256 object id and a ref name longer than MySQL's VARCHAR(255).
+    let sha = "ab".repeat(32);
+    let long_ref = format!("refs/heads/{}", "ветка/".repeat(60));
+    for &repository in &repositories {
+        for pusher in [Some(pusher.id), None] {
+            branch_push_ops::record(&db, repository, &long_ref, &sha, pusher, None, None)
+                .await
+                .expect("record a push");
+        }
+        branch_push_ops::record(
+            &db,
+            repository,
+            "refs/heads/x",
+            &"0".repeat(40),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("record a push of another commit");
+    }
+
+    // The bot's pushes are admitted while it is there and recorded after it is
+    // gone: whose it was is known all the same.
+    let mut admitted = Vec::new();
+    for &repository in &repositories {
+        let policy = rg_core::branch_protection::push_rules::load_receive_pack_policy(
+            &db,
+            repository,
+            Some(bot.id),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("load the policy of the bot's push");
+        admitted.push(policy.before_publish.expect("a push is recorded"));
+    }
+    for id in [bot.id, pusher.id] {
+        rg_db::entities::user::Entity::delete_by_id(id)
+            .exec(&db)
+            .await
+            .expect("an account that pushed is deletable");
+    }
+    let update = |status: &str, refname: &str| rg_git::protocol::receive_pack::RefUpdate {
+        old_sha: "0".repeat(40),
+        new_sha: sha.clone(),
+        refname: refname.to_string(),
+        status: status.to_string(),
+        message: String::new(),
+    };
+    for push in admitted {
+        push.before_publish(&[
+            update("ok", &long_ref),
+            update("error", "refs/heads/refused"),
+            update("ok", "refs/tags/v1"),
+        ])
+        .await
+        .expect("record the bot's push");
+    }
+    // More commits than one statement asks about.
+    let mut commits: Vec<String> = (0..1500).map(|n| format!("{n:040x}")).skip(1).collect();
+    commits.push(sha.clone());
+    let pushes_of = |repository: i64| {
+        let (db, commits) = (&db, &commits);
+        async move {
+            branch_push_ops::list_of_commits(db, &[repository], commits)
+                .await
+                .expect("list the pushes")
+        }
+    };
+    let pushes = pushes_of(repositories[0]).await;
+    assert!(pushes.iter().all(|push| push.ref_name == long_ref));
+    let mut who: Vec<_> = pushes
+        .iter()
+        .map(|push| (push.pusher_id, push.pusher_owner_id))
+        .collect();
+    who.sort();
+    let mut expected = vec![
+        (None, None),
+        (Some(pusher.id), None),
+        (Some(bot.id), Some(owner.id)),
+    ];
+    expected.sort();
+    assert_eq!(who, expected);
+
+    rg_db::entities::repository::Entity::delete_by_id(repositories[1])
+        .exec(&db)
+        .await
+        .expect("erase a repository row");
+    assert!(pushes_of(repositories[1]).await.is_empty());
+    rg_db::ops::repo_ops::soft_delete_unless_mirror_syncing(
+        &db,
+        repositories[2],
+        chrono::Utc::now(),
+    )
+    .await
+    .expect("delete a repository");
+    assert!(pushes_of(repositories[2]).await.is_empty());
+    assert_eq!(pushes_of(repositories[0]).await.len(), 3);
+}
+
 /// The task a run keeps is at most `MAX_TASK_CHARS` characters of anybody's
 /// text — four bytes each in UTF-8 at worst — and reads back whole. A `TEXT`
 /// column on MySQL holds 64 KiB, and strict mode refused such a task with the
@@ -3304,10 +3473,15 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
         .await
         .unwrap();
     assert_eq!(ids(&listed), ids(&prs[..3]));
-    let first =
-        rg_core::pull_request::refresh_open_heads(&db, source.id, "feature", Some(published))
-            .await
-            .unwrap();
+    let first = rg_core::pull_request::refresh_open_heads(
+        &db,
+        source.id,
+        "feature",
+        Some(published),
+        |_| std::future::ready(Ok(())),
+    )
+    .await
+    .unwrap();
     assert_eq!(first.stale_rows, 0);
     assert_eq!(ids(&first.open_prs), ids(&prs[..3]));
     assert!(first
@@ -3322,7 +3496,10 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
     // Deliberately no cache invalidation: publication must use current grants.
     let live_ids = ids(&[prs[0].clone(), prs[2].clone()]);
     for next in [Some(moved), None, Some(recreated)] {
-        let refreshed = rg_core::pull_request::refresh_open_heads(&db, source.id, "feature", next)
+        let refreshed =
+            rg_core::pull_request::refresh_open_heads(&db, source.id, "feature", next, |_| {
+                std::future::ready(Ok(()))
+            })
             .await
             .unwrap();
         assert_eq!(
@@ -3410,9 +3587,11 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
     // without invalidation so it proves that positive grants are not leased.
     rg_core::repo::service::invalidate_perm_cache_user(&db, source.id, author.id);
     let resumed =
-        rg_core::pull_request::refresh_open_heads(&db, source.id, "feature", Some(winner))
-            .await
-            .unwrap();
+        rg_core::pull_request::refresh_open_heads(&db, source.id, "feature", Some(winner), |_| {
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
     assert_eq!(resumed.stale_rows, 0);
     assert_eq!(ids(&resumed.open_prs), ids(&prs[..3]));
     assert!(resumed
@@ -4570,7 +4749,7 @@ const NARROW_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
             "version",
         ],
     ),
-    ("packages", &["name"]),
+    ("packages", &["name", "protocol_name_key"]),
     ("passkey_credentials", &["name"]),
     ("pipeline_concurrency_locks", &["group_name"]),
     (
@@ -4663,6 +4842,186 @@ const NARROW_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
     ("webhooks", &["content_type", "scope_kind"]),
     ("wiki_pages", &["sha", "title"]),
 ];
+
+/// Names MySQL has to compare by case, read back from the schema rather than
+/// from the migration's own list (card_4ca2a54bcbd1).
+const CASE_SENSITIVE_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
+    ("agent_runs", &["trigger_key"]),
+    ("ci_schedule_ticks", &["cron", "workflow"]),
+    ("commit_signing_keys", &["fingerprint"]),
+    ("commit_statuses", &["context"]),
+    ("deploy_keys", &["fingerprint"]),
+    ("lfs_locks", &["path", "ref_name"]),
+    ("npm_dist_tags", &["tag"]),
+    ("oauth_accounts", &["provider_user_id"]),
+    ("oci_tag", &["tag"]),
+    ("package_files", &["filename", "storage_path"]),
+    (
+        "package_versions",
+        &["protocol_variant_key", "protocol_version_key", "version"],
+    ),
+    ("packages", &["name", "protocol_name_key"]),
+    ("passkey_credentials", &["credential_id"]),
+    ("pipeline_concurrency_locks", &["group_name"]),
+    (
+        "pipelines",
+        &[
+            "base_branch",
+            "concurrency_group",
+            "head_branch",
+            "ref_name",
+            "schedule_workflow",
+        ],
+    ),
+    ("protected_branches", &["branch_name"]),
+    ("protected_tags", &["pattern"]),
+    ("pull_requests", &["base_branch", "head_branch"]),
+    ("releases", &["tag_name", "target_commitish"]),
+    ("ssh_keys", &["fingerprint"]),
+    ("webauthn_ceremony_spend", &["ceremony_id"]),
+    ("wiki_pages", &["title"]),
+];
+
+/// Text under a unique index that may stay in MySQL's default collation, and
+/// why. Naming a column that has no such index is harmless.
+const FOLDED_UNIQUE_MYSQL_COLUMNS: &[&str] = &[
+    // An account, an organization, a repository or an address is one whatever
+    // its case, on every backend.
+    "organizations.name",
+    "owner_names.name",
+    "owner_names.name_key",
+    "repositories.name",
+    "repositories.name_key",
+    "repositories.namespace_key",
+    "repository_redirects.name",
+    "repository_redirects.namespace_kind",
+    "users.email",
+    "users.ldap_uid",
+    "users.username",
+    // Written in one case only: the server makes them (hex, uuid, a constant),
+    // or its door refuses the other case.
+    "access_tokens.token_hash",
+    "agent_run_quotas.day",
+    "attachments.blob_key",
+    "attachments.uuid",
+    "ci_cache_entries.key_hash",
+    "ci_secrets.name",
+    "ci_variables.name",
+    "commit_statuses.sha",
+    "email_confirmations.token_hash",
+    "instance_signing_keys.kid",
+    "known_browsers.witness_hash",
+    "lfs_objects.oid",
+    "mfa_backup_codes.code_hash",
+    "notification_deliveries.channel",
+    "notification_deliveries.event_id",
+    "notification_deliveries.event_key",
+    "oci_blob.digest",
+    "oci_manifest.digest",
+    "oci_publication_lease.storage_key",
+    "oci_repository.namespace",
+    "oci_upload.uuid",
+    "org_ci_variables.name",
+    "package_registry.package_type",
+    "password_reset_tokens.token_hash",
+    "repo_number_floors.space",
+    "runners.token_hash",
+    "seaql_migrations.version",
+    "sso_providers.slug",
+    "thread_subscriptions.subject_type",
+    "oauth_accounts.provider",
+    // Labels a person reads, not names anything is looked up by across a
+    // boundary.
+    "board_columns.name",
+    "boards.name",
+    "ci_environments.name",
+    "labels.name",
+    "milestones.title",
+    "teams.name",
+];
+
+/// Git, a file tree, a package client and an identity provider all tell
+/// `Feature` from `feature`. PostgreSQL and SQLite do too; MySQL does only in a
+/// column whose collation says so.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn mysql_compares_identifiers_by_case() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 5)
+        .await
+        .unwrap();
+    rg_db::run_migrations(&db).await.unwrap();
+    if db.get_database_backend() != DatabaseBackend::MySql {
+        return;
+    }
+    let columns = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.query_all(Statement::from_string(DatabaseBackend::MySql, sql))
+                .await
+                .expect("read the MySQL catalogue")
+                .iter()
+                .map(|row| {
+                    let table: String = row.try_get_by_index(0).expect("TABLE_NAME");
+                    let column: String = row.try_get_by_index(1).expect("COLUMN_NAME");
+                    format!("{table}.{column}")
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        }
+    };
+
+    let sensitive = columns(
+        "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND COLLATION_NAME LIKE '%\\_cs'",
+    )
+    .await;
+    let expected: std::collections::BTreeSet<String> = CASE_SENSITIVE_MYSQL_COLUMNS
+        .iter()
+        .flat_map(|(table, columns)| {
+            columns
+                .iter()
+                .map(move |column| format!("{table}.{column}"))
+        })
+        .collect();
+    let folded: Vec<_> = expected.difference(&sensitive).collect();
+    assert!(
+        folded.is_empty(),
+        "MySQL compares these without their case: {folded:?}"
+    );
+
+    // sqlx 0.8 takes a column with a `_bin` collation for bytes and refuses to
+    // read it into a `String`, so every query of the table would fail.
+    let binary = columns(
+        "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND COLLATION_NAME LIKE '%\\_bin'",
+    )
+    .await;
+    assert!(
+        binary.is_empty(),
+        "sqlx cannot read these as text: {binary:?}"
+    );
+
+    // The ratchet: a unique index is where folding the case turns two names
+    // into a refused write, so a new one says which kind of name it holds.
+    let unique = columns(
+        "SELECT DISTINCT c.TABLE_NAME, c.COLUMN_NAME FROM information_schema.STATISTICS s \
+         JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA = s.TABLE_SCHEMA \
+          AND c.TABLE_NAME = s.TABLE_NAME AND c.COLUMN_NAME = s.COLUMN_NAME \
+         WHERE s.TABLE_SCHEMA = DATABASE() AND s.NON_UNIQUE = 0 \
+           AND c.COLLATION_NAME IS NOT NULL",
+    )
+    .await;
+    let unexplained: Vec<_> = unique
+        .difference(&sensitive)
+        .filter(|column| !FOLDED_UNIQUE_MYSQL_COLUMNS.contains(&column.as_str()))
+        .collect();
+    assert!(
+        unexplained.is_empty(),
+        "unique on MySQL without their case: {unexplained:?}. A name another system tells apart \
+         by case belongs in CASE_SENSITIVE_MYSQL_COLUMNS, with a migration that gives its column a \
+         case-sensitive collation; anything else in FOLDED_UNIQUE_MYSQL_COLUMNS with a reason"
+    );
+}
 
 #[tokio::test]
 #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
@@ -4895,7 +5254,8 @@ async fn audited_account_and_organization_policy_transitions_are_portable() {
             org.id,
             Some("must not change"),
             None,
-            Some(visibility)
+            Some(visibility),
+            None,
         )
         .await
         .is_err());
@@ -4906,7 +5266,7 @@ async fn audited_account_and_organization_policy_transitions_are_portable() {
                 .unwrap(),
             org
         );
-        rg_core::org::update_org(&db, org.id, None, None, Some("private"))
+        rg_core::org::update_org(&db, org.id, None, None, Some("private"), None)
             .await
             .unwrap();
         assert!(!org_ops::invalid_visibility_sample(&db)
@@ -5831,10 +6191,15 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     )
     .await
     .expect("create cross-backend PR head fixture");
-    let refreshed =
-        rg_core::pull_request::refresh_open_heads(&db, repo.id, "feature", Some(refreshed_pr_head))
-            .await
-            .expect("CAS-refresh the PR head");
+    let refreshed = rg_core::pull_request::refresh_open_heads(
+        &db,
+        repo.id,
+        "feature",
+        Some(refreshed_pr_head),
+        |_| std::future::ready(Ok(())),
+    )
+    .await
+    .expect("CAS-refresh the PR head");
     assert_eq!(refreshed.stale_rows, 0);
     assert_eq!(
         refreshed.open_prs[0].head_sha.as_deref(),
@@ -5861,15 +6226,22 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         Some(refreshed_pr_head),
         "the losing writer must not roll the PR head back"
     );
-    let deleted = rg_core::pull_request::refresh_open_heads(&db, repo.id, "feature", None)
-        .await
-        .expect("clear the PR head for a deleted branch");
+    let deleted = rg_core::pull_request::refresh_open_heads(&db, repo.id, "feature", None, |_| {
+        std::future::ready(Ok(()))
+    })
+    .await
+    .expect("clear the PR head for a deleted branch");
     assert_eq!(deleted.stale_rows, 0);
     assert_eq!(deleted.open_prs[0].head_sha, None);
-    let recreated =
-        rg_core::pull_request::refresh_open_heads(&db, repo.id, "feature", Some(recreated_pr_head))
-            .await
-            .expect("restore the PR head after branch recreation");
+    let recreated = rg_core::pull_request::refresh_open_heads(
+        &db,
+        repo.id,
+        "feature",
+        Some(recreated_pr_head),
+        |_| std::future::ready(Ok(())),
+    )
+    .await
+    .expect("restore the PR head after branch recreation");
     assert_eq!(recreated.stale_rows, 0);
     assert_eq!(
         recreated.open_prs[0].head_sha.as_deref(),

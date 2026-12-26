@@ -545,8 +545,8 @@ Several servers can share one PostgreSQL or MySQL database under two conditions:
 - They share **one repository root** (`/data/repos`). The database says where a
   repository is, and its bytes have to be there for every server.
 - **File locks on that directory work between their hosts.** A server that moves
-  or deletes a repository, or deletes an account or an organization, holds a lock
-  file in `<repo root>/.locks` meanwhile. The others leave whatever is locked
+  or deletes a repository, deletes an account or an organization, or merges a pull
+  request holds a lock file in `<repo root>/.locks` meanwhile. The others leave whatever is locked
   alone, and finish an operation once its lock is free, which is when the server
   that ran it has died.
 
@@ -580,14 +580,16 @@ there, on SQLite either:
   where the database says it belongs.
 - An account or organization whose deletion was interrupted stays closed. Open it
   again by hand, as described under **Upgrading** below, and delete it once more.
+- A pull request whose merge was interrupted stays `merging` until somebody
+  merges, closes or opens it.
 
 If a lock fails for any other reason, such as an NFS server whose lock manager
 does not answer, the request is refused before it changes anything, and the
 error is in the server log. Recovery tries again within the hour.
 
 Do not delete `.locks` or anything in it while a server is running. The files are
-empty and stay small in number: one for each repository, account or organization
-that was ever moved or deleted.
+empty: one for each repository, account or organization that was ever moved or
+deleted, and one for each pull request that was ever merged, closed or reopened.
 
 A server that hangs in the middle of such an operation keeps its lock, and
 requests for that repository are answered `409` until you stop that server.

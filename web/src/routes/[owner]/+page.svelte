@@ -75,9 +75,12 @@
     try {
       const mine = await orgs.list();
       if (!isCurrentRoute(expectedOwner, expectedRoute)) return;
-      // Membership is the API's own rule for creating under an organization —
-      // `NamespaceCreate` admits any member, not only an admin.
-      canCreate = mine.some((candidate) => candidate.name === expectedOwner);
+      // The server says whether the viewer's role may create here, so this
+      // action cannot drift from the gate that answers it.
+      canCreate = mine.some(
+        (candidate) =>
+          candidate.name === expectedOwner && candidate.viewer_can_create_repositories === true,
+      );
     } catch (_) {
       // Leave the action hidden.
     }

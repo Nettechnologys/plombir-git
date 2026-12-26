@@ -787,6 +787,7 @@ async fn creating_pr_requests_matching_codeowner_user() {
         .bearer_auth(&owner_token)
         .json(&serde_json::json!({
             "branch_name": "main",
+            "require_pr": true,
             "require_approval": true,
             "required_approvals": 1
         }))
@@ -826,17 +827,19 @@ async fn creating_pr_requests_matching_codeowner_user() {
         .trim()
         .to_string();
     let updated_prs =
-        rg_core::pull_request::refresh_open_heads(&db, repo_id, "feature", Some(&new_head))
-            .await
-            .unwrap()
-            .open_prs;
+        rg_core::pull_request::refresh_open_heads(&db, repo_id, "feature", Some(&new_head), |_| {
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap()
+        .open_prs;
     assert_eq!(updated_prs.len(), 1);
     let pr_id = updated_prs[0].id;
-    assert!(
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr_id,)
-            .await
-            .is_err()
-    );
+    assert!(rg_core::branch_protection::service::check_merge_allowed(
+        &db, &repo_root, repo_id, "main", pr_id,
+    )
+    .await
+    .is_err());
 
     let enabled = client
         .put(format!(

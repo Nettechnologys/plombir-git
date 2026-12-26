@@ -631,3 +631,184 @@ async fn unstorable_text_is_refused(base: &str, owner: &str) {
     .await;
     assert_eq!(status, 201, "{body}");
 }
+
+#[tokio::test]
+async fn a_push_to_a_branch_in_another_case_leaves_the_pull_request_alone() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    branches_in_two_cases(&base, "branchcase").await;
+}
+
+/// MySQL compared branch names without their case, so anyone who could push a
+/// branch `Feature` changed what the pull request of `feature` would merge
+/// (card_4ca2a54bcbd1).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_push_to_a_branch_in_another_case_leaves_the_pull_request_alone_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, _db, _dir) = server_app().await;
+    branches_in_two_cases(&base, &unique("branchcase")).await;
+}
+
+/// Commit `path` to `branch` and answer the new commit.
+async fn commit(repo: &str, token: &str, branch: &str, path: &str, content: &str) -> String {
+    let (status, body) = api(
+        reqwest::Method::POST,
+        format!("{repo}/contents/{path}"),
+        token,
+        Some(serde_json::json!({
+            "branch": branch,
+            "content": content,
+            "message": format!("add {path}"),
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    body["commit_sha"].as_str().unwrap().to_string()
+}
+
+async fn branches_in_two_cases(base: &str, owner: &str) {
+    use reqwest::Method;
+    use serde_json::json;
+
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    create_private_repo(base, &token, "cases").await;
+    let repo = format!("{base}/api/v1/repos/{owner}/cases");
+    commit(&repo, &token, "main", "base.txt", "base").await;
+    for branch in ["feature", "Feature"] {
+        let (status, body) = api(
+            Method::POST,
+            format!("{repo}/branches"),
+            &token,
+            Some(json!({ "name": branch, "from": "main" })),
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+    }
+    let reviewed = commit(&repo, &token, "feature", "good.txt", "reviewed").await;
+    let (status, pull) = api(
+        Method::POST,
+        format!("{repo}/pulls"),
+        &token,
+        Some(json!({ "title": "reviewed", "head": "feature", "base": "main" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{pull}");
+    let pull = format!("{repo}/pulls/{}", pull["number"].as_i64().unwrap());
+
+    // The head is moved by a hook that runs after the push has answered, so
+    // the pull request is watched for a while rather than read once.
+    commit(&repo, &token, "Feature", "evil.txt", "unreviewed").await;
+    for _ in 0..30 {
+        let (status, body) = api(Method::GET, pull.clone(), &token, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["head_sha"],
+            reviewed.as_str(),
+            "a push to `Feature` moved the pull request of `feature`"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Its own branch still moves it.
+    let next = commit(&repo, &token, "feature", "more.txt", "more").await;
+    eventually(&pull, &token, "the new head", |body| {
+        body["head_sha"] == next.as_str()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_code_index_keeps_files_that_differ_in_case() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    files_in_two_cases_are_indexed(&base, "filecase").await;
+}
+
+/// A push of `needle.rs` took `Needle.rs` out of the code index on MySQL
+/// (card_4ca2a54bcbd1).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn the_code_index_keeps_files_that_differ_in_case_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, _db, _dir) = server_app().await;
+    files_in_two_cases_are_indexed(&base, &unique("filecase")).await;
+}
+
+async fn files_in_two_cases_are_indexed(base: &str, owner: &str) {
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    create_private_repo(base, &token, "files").await;
+    let repo = format!("{base}/api/v1/repos/{owner}/files");
+    commit(&repo, &token, "main", "Needle.rs", "fn zzupperneedle() {}").await;
+    let ai = format!("{base}/api/v1/ai/repos/{owner}/files");
+    let (status, body) = api(reqwest::Method::POST, format!("{ai}/index"), &token, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["indexed_files"], 1, "{body}");
+
+    commit(&repo, &token, "main", "needle.rs", "fn zzlowerneedle() {}").await;
+    let finds = |path: &'static str| {
+        move |hits: &serde_json::Value| {
+            hits.as_array()
+                .is_some_and(|hits| hits.iter().any(|hit| hit["file_path"] == path))
+        }
+    };
+    eventually(
+        &format!("{ai}/search/code?q=zzlowerneedle"),
+        &token,
+        "the pushed file",
+        finds("needle.rs"),
+    )
+    .await;
+    let (status, body) = api(
+        reqwest::Method::GET,
+        format!("{ai}/search/code?q=zzupperneedle"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        finds("Needle.rs")(&body),
+        "the push of `needle.rs` took `Needle.rs` out of the index: {body}"
+    );
+}
+
+/// MySQL finds a repository under another spelling of its name. The files of a
+/// package belong to the repository all the same: moving or deleting it goes by
+/// the name in its row (card_41c9b9bc7f38).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_package_is_stored_under_the_repositorys_own_name() {
+    use sea_orm::ConnectionTrait as _;
+
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, db, _dir) = server_app().await;
+    let owner = unique("spelled");
+    let (token, _) = register_full(&base, &owner, &format!("{owner}@example.com")).await;
+    let repo_id = create_private_repo(&base, &token, "MyRepo").await;
+    let published = reqwest::Client::new()
+        .post(format!(
+            "{base}/api/v1/repos/{owner}/myrepo/packages/generic/publish?name=tool&version=1.0.0"
+        ))
+        .bearer_auth(&token)
+        .header(
+            reqwest::header::CONTENT_DISPOSITION,
+            "attachment; filename=\"tool.bin\"",
+        )
+        .body("bytes")
+        .send()
+        .await
+        .unwrap()
+        .status();
+    if db.get_database_backend() != sea_orm::DatabaseBackend::MySql {
+        assert_eq!(published, 404, "another name is another repository here");
+        return;
+    }
+    assert_eq!(published, 201);
+    let stored = rg_db::ops::package_file_ops::list_storage_paths_by_repo(&db, repo_id)
+        .await
+        .unwrap();
+    let own = format!("packages/{owner}/MyRepo/");
+    assert!(
+        stored.len() == 1 && stored[0].starts_with(&own),
+        "{stored:?} is not under {own}"
+    );
+}

@@ -176,14 +176,6 @@ pub async fn repo_usage(db: &DatabaseConnection, repo_id: i64) -> anyhow::Result
     .await
 }
 
-/// Find a file by id.
-pub async fn find_by_id(
-    db: &DatabaseConnection,
-    id: i64,
-) -> Result<Option<package_file::Model>, DbErr> {
-    PackageFile::find_by_id(id).one(db).await
-}
-
 /// Delete all files for a version.
 ///
 /// Takes any connection, not just the pool: a version delete has to remove the

@@ -304,6 +304,19 @@ fn content_bytes_expr(backend: DatabaseBackend) -> &'static str {
     }
 }
 
+/// `file_path` as the bytes git has for it.
+///
+/// The path is part of MySQL's `FULLTEXT` index, whose columns share one
+/// collation, and a search ignores case. Looking a row up by path must not:
+/// `Main.rs` and `main.rs` are two files, and a push of one replaced the row of
+/// the other (card_4ca2a54bcbd1).
+fn file_path_bytes_expr(backend: DatabaseBackend) -> &'static str {
+    match backend {
+        DatabaseBackend::Sqlite | DatabaseBackend::Postgres => "file_path",
+        DatabaseBackend::MySql => "CAST(file_path AS BINARY)",
+    }
+}
+
 /// Code indexer service.
 pub struct CodeIndexer {
     db: DatabaseConnection,
@@ -1408,9 +1421,10 @@ impl CodeIndexer {
             let sql = rg_db::prepare_sql(
                 backend,
                 &format!(
-                    "SELECT {}, {} FROM code_fts WHERE {under} AND file_path IN ({placeholders})",
+                    "SELECT {}, {} FROM code_fts WHERE {under} AND {} IN ({placeholders})",
                     row_id_column(backend),
-                    content_bytes_expr(backend)
+                    content_bytes_expr(backend),
+                    file_path_bytes_expr(backend)
                 ),
             );
             let mut values = key_values(&[key.into()], times);

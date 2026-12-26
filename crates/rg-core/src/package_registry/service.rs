@@ -3,6 +3,8 @@
 //! Provides generic package publish/download/list/delete operations,
 //! coordinating the DB ops and the storage layer.
 
+use std::collections::HashMap;
+
 use anyhow::Context as _;
 use rg_db::package_version_key::{
     cargo_version_key, composer_version_key, helm_version_key, npm_version_key,
@@ -124,6 +126,14 @@ struct PackageSelection {
 pub struct VersionDetail {
     pub id: i64,
     pub version: String,
+    /// What names this version in a URL. The number for everything but a native
+    /// gem, which shares its number with its siblings: that one is
+    /// `1.0.0-x86_64-linux`, the way RubyGems spells it.
+    pub version_ref: String,
+    /// Present where `version_ref` names another build as well: the id to send
+    /// with it, `?version_id=`. See [`shared_ref_ids`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<i64>,
     pub semver: Option<String>,
     pub metadata: Option<String>,
     pub size: i64,
@@ -144,7 +154,112 @@ pub const fn is_install_candidate(is_yanked: bool) -> bool {
     !is_yanked
 }
 
+/// The way a stored version is written.
+///
+/// A version row is identified by its number *and* its protocol variant, and
+/// RubyGems is the protocol that uses the second half: `1.0.0` for `ruby`,
+/// `java` and `x86_64-linux` are three releases with three files. The number
+/// alone cannot say which of them a download or a deletion is about, so a
+/// native build is addressed the way its file name and the compact index spell
+/// it. The pure-Ruby build, and every version of every other protocol, keeps
+/// its plain number.
+fn short_ref(version: &rg_db::entities::package_version::Model) -> String {
+    match version.protocol_variant_key.as_str() {
+        "" | RUBY_PLATFORM => version.version.clone(),
+        platform => format!("{}-{platform}", version.version),
+    }
+}
+
+/// The id a request has to name each version by beside its [`short_ref`], given
+/// all versions of the package. `None` where the written form is enough.
+///
+/// It takes all of them because the written form may belong to two:
+/// `1.0.0-java` is a number, and it is `1.0.0` built for `java`. Where it does,
+/// it is refused without an id until only one of them is left. The id is a
+/// parameter of its own and not a spelling, because a stored number can be any
+/// text and would be taken for the spelling.
+fn shared_ref_ids(versions: &[rg_db::entities::package_version::Model]) -> Vec<Option<i64>> {
+    let mut answering: HashMap<String, usize> = HashMap::new();
+    for version in versions {
+        let (short, explicit) = (short_ref(version), explicit_ref(version));
+        if explicit != short {
+            *answering.entry(explicit).or_default() += 1;
+        }
+        *answering.entry(short).or_default() += 1;
+    }
+    versions
+        .iter()
+        .map(|version| (answering[&short_ref(version)] > 1).then_some(version.id))
+        .collect()
+}
+
+/// How a request names a version: in writing, and by its id where the writing
+/// names several.
+#[derive(Debug, Clone, Copy)]
+pub struct VersionAddress<'a> {
+    pub written: &'a str,
+    pub id: Option<i64>,
+}
+
+impl<'a> From<&'a str> for VersionAddress<'a> {
+    fn from(written: &'a str) -> Self {
+        Self { written, id: None }
+    }
+}
+
+impl std::fmt::Display for VersionAddress<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.written)?;
+        match self.id {
+            Some(id) => write!(f, " (id {id})"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The platform of a gem with no native code.
+const RUBY_PLATFORM: &str = "ruby";
+
 impl VersionDetail {
+    fn from_rows(
+        version: rg_db::entities::package_version::Model,
+        version_id: Option<i64>,
+        files: Vec<rg_db::entities::package_file::Model>,
+    ) -> Self {
+        Self {
+            id: version.id,
+            version_ref: short_ref(&version),
+            version_id,
+            version: version.version,
+            semver: version.semver,
+            metadata: version.metadata,
+            size: version.size,
+            sha256: version.sha256,
+            is_yanked: version.is_yanked,
+            download_count: version.download_count,
+            files: files
+                .into_iter()
+                .map(|file| FileDetail {
+                    id: file.id,
+                    filename: file.filename,
+                    size: file.size,
+                    sha256: file.sha256,
+                    sha1: file.sha1,
+                    sha512: file.sha512,
+                })
+                .collect(),
+            created_at: version.created_at.to_rfc3339(),
+        }
+    }
+
+    /// What names this version, and no other, in a request.
+    pub fn address(&self) -> VersionAddress<'_> {
+        VersionAddress {
+            written: &self.version_ref,
+            id: self.version_id,
+        }
+    }
+
     pub const fn is_install_candidate(&self) -> bool {
         is_install_candidate(self.is_yanked)
     }
@@ -279,27 +394,9 @@ async fn bytes_the_publish_adds(
         else {
             return Ok(Vec::new());
         };
-        let Some(package) =
-            rg_db::ops::package_ops::find_by_registry_and_name(db, registry.id, &info.name).await?
-        else {
-            return Ok(Vec::new());
-        };
-        let version = match protocol_version_key {
-            Some(key) => {
-                rg_db::ops::package_version_ops::find_by_package_and_protocol_version_key(
-                    db, package.id, key,
-                )
-                .await?
-            }
-            None => {
-                rg_db::ops::package_version_ops::find_by_package_and_version(
-                    db,
-                    package.id,
-                    &info.version,
-                )
-                .await?
-            }
-        };
+        let packages =
+            rg_db::ops::package_ops::find_every_spelling(db, &registry, &info.name).await?;
+        let version = published_version(db, &packages, info, protocol_version_key).await?;
         match version {
             Some(version) => rg_db::ops::package_file_ops::list_by_version(db, version.id).await,
             None => Ok(Vec::new()),
@@ -309,8 +406,47 @@ async fn bytes_the_publish_adds(
     Ok(info
         .files
         .iter()
-        .filter(|(filename, _)| !held.iter().any(|file| &file.filename == filename))
+        .filter(|(filename, _)| {
+            !held
+                .iter()
+                .any(|file| is_same_file(&info.package_type, &file.filename, filename))
+        })
         .fold(0_u64, |total, (_, file)| total.saturating_add(file.len())))
+}
+
+/// The version `info` names, if one of `packages` has it.
+///
+/// A version whose protocol defines an identity is looked up by that identity,
+/// not by its raw spelling.
+async fn published_version(
+    db: &DatabaseConnection,
+    packages: &[rg_db::entities::package::Model],
+    info: &PublishInfo,
+    protocol_version_key: Option<&str>,
+) -> std::result::Result<Option<rg_db::entities::package_version::Model>, sea_orm::DbErr> {
+    use rg_db::ops::package_version_ops as versions;
+    for package in packages {
+        let found = match protocol_version_key {
+            Some(key) => {
+                versions::find_by_package_and_protocol_version_key(db, package.id, key).await?
+            }
+            None => versions::find_by_package_and_version(db, package.id, &info.version).await?,
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// Whether two files of one version are the same file to the protocol. The name
+/// of a crate's or a NuGet package's file carries the package's name, which
+/// neither tells apart by case.
+fn is_same_file(package_type: &str, one: &str, other: &str) -> bool {
+    match package_type {
+        package_types::CARGO | package_types::NUGET => one.to_lowercase() == other.to_lowercase(),
+        _ => one == other,
+    }
 }
 
 /// Publish a package version to the registry.
@@ -394,6 +530,9 @@ pub async fn publish(
     let repo = crate::repo::service::find_repo_by_owner_name(db, &info.owner, &info.repo)
         .await?
         .ok_or_else(|| not_found("repository"))?;
+    // MySQL finds it in any case. The files go where a transfer or a deletion of
+    // the repository looks for them: under the name its row has.
+    info.repo.clone_from(&repo.name);
 
     if limits.repo_quota_bytes.is_some() {
         let incoming =
@@ -421,20 +560,22 @@ pub async fn publish(
     )
     .await?;
 
-    // 3. Check if version already exists. A version whose protocol defines an
-    //    identity is looked up by that identity, not by its raw spelling.
-    let existing = match protocol_version_key.as_deref() {
-        Some(key) => {
-            rg_db::ops::package_version_ops::find_by_package_and_protocol_version_key(
-                db, pkg.id, key,
-            )
-            .await?
-        }
-        None => {
-            rg_db::ops::package_version_ops::find_by_package_and_version(db, pkg.id, &info.version)
-                .await?
-        }
-    };
+    // Cargo takes the name from the index entry, so a crate cannot go on under
+    // another spelling the way a NuGet or a PyPI package does.
+    if info.package_type == package_types::CARGO && pkg.name != info.name {
+        return Err(crate::error::conflict(format!(
+            "this registry already has a crate `{}`, and cargo cannot tell `{}` from it: \
+             the names differ in case only",
+            pkg.name, info.name
+        )));
+    }
+
+    // 3. Check if version already exists, under any spelling of the package:
+    //    clients are offered the versions of all of them as one list.
+    let packages = rg_db::ops::package_ops::find_every_spelling(db, &registry, &info.name).await?;
+    let existing = published_version(db, &packages, &info, protocol_version_key.as_deref()).await?;
+    // From here on the package has the name it was first published under.
+    info.name.clone_from(&pkg.name);
     let existing_version = existing.is_some();
     let mut added_files = Vec::new();
 
@@ -653,7 +794,7 @@ pub async fn publish(
     }
 
     Ok(PublishResult {
-        package_id: pkg.id,
+        package_id: version.package_id,
         version_id: version.id,
         existing: existing_version,
         added_files,
@@ -809,7 +950,10 @@ async fn add_files_to_version(
 ) -> Result<Vec<AddedFile>> {
     let published = rg_db::ops::package_file_ops::list_by_version(db, version.id).await?;
     for (filename, _) in &info.files {
-        if published.iter().any(|f| &f.filename == filename) {
+        if published
+            .iter()
+            .any(|f| is_same_file(&info.package_type, &f.filename, filename))
+        {
             return Err(crate::error::conflict(format!(
                 "file '{}' is already published in version {} of package '{}'",
                 filename, info.version, info.name
@@ -1012,8 +1156,17 @@ async fn list_package_selections(
     let packages = rg_db::ops::package_ops::list_by_registry(db, registry.id).await?;
     let mut selections = Vec::new();
 
-    for pkg in packages {
-        let versions = rg_db::ops::package_version_ops::list_by_package(db, pkg.id).await?;
+    // A search is about packages as clients tell them apart; the package list
+    // shows every row there is.
+    let groups = if collect_nuget_versions {
+        by_identity(package_type, packages)
+    } else {
+        packages.into_iter().map(|package| vec![package]).collect()
+    };
+    for group in groups {
+        let pkg = group[0].clone();
+        let download_count: i64 = group.iter().map(|package| package.download_count).sum();
+        let versions = newest_first(versions_of_each(db, package_type, group).await?);
         let nuget_rows = if package_type == package_types::NUGET {
             nuget_version_rows(&pkg.name, &versions, nuget_filter)?
         } else {
@@ -1069,7 +1222,7 @@ async fn list_package_selections(
                 homepage: pkg.homepage.clone(),
                 version_count: count,
                 latest_version: latest,
-                download_count: pkg.download_count,
+                download_count,
                 keywords: None, // package DB table doesn't store keywords; extracted from versions
             },
             nuget_versions,
@@ -1125,14 +1278,19 @@ fn nuget_version_rows<'a>(
         .collect()
 }
 
-/// Get a package by name.
-pub async fn get_package(
+/// The packages that are `name` to the clients of a registry, the one a request
+/// for `name` is about first. Never empty.
+///
+/// More than one only for a name a registry has had in several spellings since
+/// before the database refused the second; see
+/// [`find_every_spelling`](rg_db::ops::package_ops::find_every_spelling).
+async fn packages_named(
     db: &DatabaseConnection,
     owner: &str,
     repo: &str,
     package_type: &str,
     name: &str,
-) -> Result<crate::package_registry::PackageDetail> {
+) -> Result<Vec<rg_db::entities::package::Model>> {
     let repo_model = crate::repo::service::find_repo_by_owner_name(db, owner, repo)
         .await?
         .ok_or_else(|| not_found("repository"))?;
@@ -1142,9 +1300,91 @@ pub async fn get_package(
             .await?
             .ok_or_else(|| not_found("package registry"))?;
 
-    let pkg = rg_db::ops::package_ops::find_by_registry_and_name(db, registry.id, name)
+    let packages = rg_db::ops::package_ops::find_every_spelling(db, &registry, name).await?;
+    if packages.is_empty() {
+        return Err(not_found("package"));
+    }
+    Ok(packages)
+}
+
+/// `packages` with the spellings of one name put together, the one that takes
+/// new releases first.
+fn by_identity(
+    package_type: &str,
+    packages: Vec<rg_db::entities::package::Model>,
+) -> Vec<Vec<rg_db::entities::package::Model>> {
+    let mut group_of: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<Vec<rg_db::entities::package::Model>> = Vec::new();
+    for package in packages {
+        let key = rg_db::package_name_key::package_name_key(package_type, &package.name);
+        let group = *group_of.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(package);
+    }
+    for group in &mut groups {
+        group.sort_by_key(|package| (package.protocol_name_key.is_none(), package.id));
+    }
+    groups
+}
+
+/// A package and versions published into it.
+type Published = (
+    rg_db::entities::package::Model,
+    Vec<rg_db::entities::package_version::Model>,
+);
+
+/// The versions each of `packages`, spellings of one name, has to offer.
+///
+/// Two of them may have published the same version. A client can be given one,
+/// and it is the one of the earlier package.
+async fn versions_of_each(
+    db: &DatabaseConnection,
+    package_type: &str,
+    packages: Vec<rg_db::entities::package::Model>,
+) -> Result<Vec<Published>> {
+    let identity = |version: &rg_db::entities::package_version::Model| {
+        protocol_version_key(
+            package_type,
+            &version.version,
+            &version.protocol_variant_key,
+        )
+        .unwrap_or_else(|| version.version.clone())
+    };
+    let mut offered = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for package in packages {
+        let mut versions = rg_db::ops::package_version_ops::list_by_package(db, package.id).await?;
+        versions.retain(|version| !offered.contains(&identity(version)));
+        offered.extend(versions.iter().map(identity));
+        found.push((package, versions));
+    }
+    Ok(found)
+}
+
+/// The versions of several packages in the order one package lists its own.
+fn newest_first(packages: Vec<Published>) -> Vec<rg_db::entities::package_version::Model> {
+    let mut versions: Vec<_> = packages
+        .into_iter()
+        .flat_map(|(_, versions)| versions)
+        .collect();
+    versions.sort_by_key(|version| std::cmp::Reverse((version.created_at, version.id)));
+    versions
+}
+
+/// Get a package by name: the package itself with the versions published into
+/// it, each of which can be deleted under this name.
+pub async fn get_package(
+    db: &DatabaseConnection,
+    owner: &str,
+    repo: &str,
+    package_type: &str,
+    name: &str,
+) -> Result<crate::package_registry::PackageDetail> {
+    let pkg = packages_named(db, owner, repo, package_type, name)
         .await?
-        .ok_or_else(|| not_found("package"))?;
+        .swap_remove(0);
 
     let versions = rg_db::ops::package_version_ops::list_by_package(db, pkg.id).await?;
     let version_details: Vec<VersionDetail> = futures_for_versions(db, versions).await?;
@@ -1160,7 +1400,7 @@ pub async fn get_package(
     })
 }
 
-/// List versions of a package.
+/// The versions a client asking for `name` is offered.
 pub async fn list_versions(
     db: &DatabaseConnection,
     owner: &str,
@@ -1168,21 +1408,43 @@ pub async fn list_versions(
     package_type: &str,
     name: &str,
 ) -> Result<Vec<VersionDetail>> {
-    let repo_model = crate::repo::service::find_repo_by_owner_name(db, owner, repo)
+    Ok(list_versions_with_name(db, owner, repo, package_type, name)
         .await?
-        .ok_or_else(|| not_found("repository"))?;
+        .1)
+}
 
-    let registry =
-        rg_db::ops::package_registry_ops::find_by_repo_and_type(db, repo_model.id, package_type)
-            .await?
-            .ok_or_else(|| not_found("package registry"))?;
+/// [`list_versions`], and the name the package was published under.
+pub async fn list_versions_with_name(
+    db: &DatabaseConnection,
+    owner: &str,
+    repo: &str,
+    package_type: &str,
+    name: &str,
+) -> Result<(String, Vec<VersionDetail>)> {
+    let packages = packages_named(db, owner, repo, package_type, name).await?;
+    let published_as = packages[0].name.clone();
+    let versions = newest_first(versions_of_each(db, package_type, packages).await?);
+    Ok((published_as, futures_for_versions(db, versions).await?))
+}
 
-    let pkg = rg_db::ops::package_ops::find_by_registry_and_name(db, registry.id, name)
-        .await?
-        .ok_or_else(|| not_found("package"))?;
-
-    let versions = rg_db::ops::package_version_ops::list_by_package(db, pkg.id).await?;
-    futures_for_versions(db, versions).await
+/// The crates at an index path, each with its versions.
+///
+/// Cargo spells the path in lower case and learns the crate's real name from
+/// the entry, so the name it asks for is not always the one it means. Crates
+/// that differ in case only have been refused since they were found to share a
+/// path; those from before share it still, each entry under its crate's name.
+pub async fn list_crate_versions(
+    db: &DatabaseConnection,
+    owner: &str,
+    repo: &str,
+    name: &str,
+) -> Result<Vec<(String, Vec<VersionDetail>)>> {
+    let packages = packages_named(db, owner, repo, package_types::CARGO, name).await?;
+    let mut crates = Vec::new();
+    for (package, versions) in versions_of_each(db, package_types::CARGO, packages).await? {
+        crates.push((package.name, futures_for_versions(db, versions).await?));
+    }
+    Ok(crates)
 }
 
 async fn resolve_npm_package(
@@ -1301,50 +1563,173 @@ pub async fn get_version(
     repo: &str,
     package_type: &str,
     name: &str,
-    version_str: &str,
+    address: VersionAddress<'_>,
 ) -> Result<VersionDetail> {
-    let repo_model = crate::repo::service::find_repo_by_owner_name(db, owner, repo)
-        .await?
-        .ok_or_else(|| not_found("repository"))?;
+    let packages = packages_named(db, owner, repo, package_type, name).await?;
+    let mut rows = version_rows(db, package_type, &packages, address).await?;
+    // Of two spellings of the package that both have the version, the first.
+    if let Some(first) = rows.first().map(|row| row.package_id) {
+        rows.retain(|row| row.package_id == first);
+    }
+    // Reading a number that only one native build carries shows that build:
+    // nothing is lost by it, and that is how such a gem was always addressed.
+    let version = match pick_version(rows, address)? {
+        Picked::Addressed(version) | Picked::OnlyBuild(version) => version,
+    };
+    let files = rg_db::ops::package_file_ops::list_by_version(db, version.id).await?;
+    let version_id = if package_type == package_types::RUBYGEMS {
+        let builds =
+            rg_db::ops::package_version_ops::list_by_package(db, version.package_id).await?;
+        builds
+            .iter()
+            .zip(shared_ref_ids(&builds))
+            .find(|(build, _)| build.id == version.id)
+            .and_then(|(_, id)| id)
+    } else {
+        None
+    };
+    Ok(VersionDetail::from_rows(version, version_id, files))
+}
 
-    let registry =
-        rg_db::ops::package_registry_ops::find_by_repo_and_type(db, repo_model.id, package_type)
-            .await?
-            .ok_or_else(|| not_found("package registry"))?;
+/// Every stored version of `packages` that `address` could mean.
+///
+/// One row in a package whose protocol has unique version text. For a gem, the
+/// builds of the number itself and the build of every `{number}-{platform}`
+/// split of the address: both halves may contain a dash, so all splits are
+/// candidates and [`pick_version`] keeps the one that spells the address back.
+async fn version_rows(
+    db: &DatabaseConnection,
+    package_type: &str,
+    packages: &[rg_db::entities::package::Model],
+    address: VersionAddress<'_>,
+) -> Result<Vec<rg_db::entities::package_version::Model>> {
+    use rg_db::ops::package_version_ops as versions;
+    let written = address.written;
+    let mut rows = Vec::new();
+    for package in packages {
+        if package_type != package_types::RUBYGEMS {
+            rows.extend(versions::find_by_package_and_version(db, package.id, written).await?);
+            continue;
+        }
+        let numbers = std::iter::once(written)
+            .chain(written.match_indices('-').map(|(dash, _)| &written[..dash]))
+            .filter(|number| !number.is_empty() && number.len() <= MAX_VERSION_LEN)
+            .map(str::to_string)
+            .collect();
+        rows.extend(versions::list_by_package_and_versions(db, package.id, numbers).await?);
+    }
+    if address.id.is_some() {
+        rows.retain(|row| is_addressed(row, address));
+    }
+    Ok(rows)
+}
 
-    let pkg = rg_db::ops::package_ops::find_by_registry_and_name(db, registry.id, name)
-        .await?
-        .ok_or_else(|| not_found("package"))?;
+/// The longest version text the schema can hold.
+const MAX_VERSION_LEN: usize = 255;
 
-    let v = rg_db::ops::package_version_ops::find_by_package_and_version(db, pkg.id, version_str)
-        .await?
-        .ok_or_else(|| not_found("package version"))?;
+/// How an address found its version.
+#[derive(Debug)]
+enum Picked {
+    /// The address is this version's own.
+    Addressed(rg_db::entities::package_version::Model),
+    /// The address is a bare number no pure-Ruby build carries, and exactly one
+    /// native build does. Good enough to read; never to destroy.
+    OnlyBuild(rg_db::entities::package_version::Model),
+}
 
-    let files = rg_db::ops::package_file_ops::list_by_version(db, v.id).await?;
-    let file_details: Vec<FileDetail> = files
+/// The one version `address` means, or a refusal that says how to name one.
+fn pick_version(
+    rows: Vec<rg_db::entities::package_version::Model>,
+    address: VersionAddress<'_>,
+) -> Result<Picked> {
+    let (mut addressed, rest): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|row| is_addressed(row, address));
+    if addressed.len() > 1 {
+        return Err(shared_address(address.written, &addressed));
+    }
+    if let Some(version) = addressed.pop() {
+        return Ok(Picked::Addressed(version));
+    }
+
+    let mut builds: Vec<_> = rest
         .into_iter()
-        .map(|f| FileDetail {
-            id: f.id,
-            filename: f.filename,
-            size: f.size,
-            sha256: f.sha256,
-            sha1: f.sha1,
-            sha512: f.sha512,
+        .filter(|row| has_the_number(row, address))
+        .collect();
+    if builds.len() > 1 {
+        return Err(ambiguous_version(address.written, &builds));
+    }
+    builds
+        .pop()
+        .map(Picked::OnlyBuild)
+        .ok_or_else(|| not_found("package version"))
+}
+
+/// Whether `address` is one of this version's.
+///
+/// With an id the bare number of a native build is as good as its full
+/// spelling: there is nothing left to guess.
+fn is_addressed(
+    version: &rg_db::entities::package_version::Model,
+    address: VersionAddress<'_>,
+) -> bool {
+    let written = short_ref(version) == address.written || explicit_ref(version) == address.written;
+    match address.id {
+        Some(id) => id == version.id && (written || version.version == address.written),
+        None => written,
+    }
+}
+
+/// Whether `address` is this version's number and says nothing else.
+fn has_the_number(
+    version: &rg_db::entities::package_version::Model,
+    address: VersionAddress<'_>,
+) -> bool {
+    address.id.is_none() && version.version == address.written
+}
+
+/// The address that names a build's platform even when it is `ruby`.
+///
+/// Accepted beside [`short_ref`], so that `1.0.0-ruby` works like the address of
+/// every other platform.
+fn explicit_ref(version: &rg_db::entities::package_version::Model) -> String {
+    match version.protocol_variant_key.as_str() {
+        "" => version.version.clone(),
+        platform => format!("{}-{platform}", version.version),
+    }
+}
+
+fn ambiguous_version(
+    address: &str,
+    builds: &[rg_db::entities::package_version::Model],
+) -> anyhow::Error {
+    let mut addresses: Vec<String> = builds.iter().map(explicit_ref).collect();
+    addresses.sort_unstable();
+    crate::error::conflict(format!(
+        "version {address} is published for several platforms or only for a native one; name \
+         the build: {}",
+        addresses.join(", ")
+    ))
+}
+
+/// The refusal of an address that is several builds' own.
+fn shared_address(
+    address: &str,
+    builds: &[rg_db::entities::package_version::Model],
+) -> anyhow::Error {
+    let addresses: Vec<String> = builds
+        .iter()
+        .map(|build| {
+            format!(
+                "{} ({} for {})",
+                build.id, build.version, build.protocol_variant_key
+            )
         })
         .collect();
-
-    Ok(VersionDetail {
-        id: v.id,
-        version: v.version,
-        semver: v.semver,
-        metadata: v.metadata,
-        size: v.size,
-        sha256: v.sha256,
-        is_yanked: v.is_yanked,
-        download_count: v.download_count,
-        files: file_details,
-        created_at: v.created_at.to_rfc3339(),
-    })
+    crate::error::conflict(format!(
+        "{address} is the address of several builds; add ?version_id= with the id of the \
+         one you mean: {}",
+        addresses.join(", ")
+    ))
 }
 
 /// One stored package file, located and checked against its recorded digest.
@@ -1381,21 +1766,29 @@ pub async fn download_file(
     repo: &str,
     package_type: &str,
     name: &str,
-    version_str: &str,
+    address: VersionAddress<'_>,
     filename: &str,
 ) -> Result<DownloadedFile> {
-    // Resolve and increment download count
-    let version_detail = get_version(db, owner, repo, package_type, name, version_str).await?;
-
-    let file = version_detail
-        .files
-        .iter()
-        .find(|f| f.filename == filename)
-        .ok_or_else(|| not_found("package file"))?;
-
-    let file_model = rg_db::ops::package_file_ops::find_by_id(db, file.id)
-        .await?
-        .ok_or_else(|| not_found("package file"))?;
+    // The file name settles which build of a gem is meant where the version
+    // cannot: links handed out before builds had addresses of their own say
+    // `1.0.0/foo-1.0.0-x86_64-linux.gem`, and they are still right.
+    let packages = packages_named(db, owner, repo, package_type, name).await?;
+    let rows = version_rows(db, package_type, &packages, address).await?;
+    let (mut named, rest): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|row| is_addressed(row, address));
+    named.extend(rest.into_iter().filter(|row| has_the_number(row, address)));
+    if named.is_empty() {
+        return Err(not_found("package version"));
+    }
+    let mut found = None;
+    for row in named {
+        let files = rg_db::ops::package_file_ops::list_by_version(db, row.id).await?;
+        if let Some(file) = files.into_iter().find(|file| file.filename == filename) {
+            found = Some((row, file));
+            break;
+        }
+    }
+    let (version, file_model) = found.ok_or_else(|| not_found("package file"))?;
 
     let source = storage
         .resolve_file_source(&file_model.storage_path)
@@ -1429,7 +1822,7 @@ pub async fn download_file(
                 owner = %owner,
                 repo = %repo,
                 name = %name,
-                version = %version_str,
+                version = %address,
                 filename = %filename,
                 expected_sha256 = %expected,
                 actual_sha256 = %actual,
@@ -1445,30 +1838,26 @@ pub async fn download_file(
     // client already got — but it does mean the published statistics undercount
     // from now on, so it cannot pass unnoticed either.
     if let Err(error) =
-        rg_db::ops::package_version_ops::increment_download_count(db, version_detail.id).await
+        rg_db::ops::package_version_ops::increment_download_count(db, version.id).await
     {
         tracing::warn!(
-            version_id = version_detail.id,
+            version_id = version.id,
             name = %name,
-            version = %version_str,
+            version = %address,
             error = %format!("{error:#}"),
             "package version download counter not incremented — the version's download count now undercounts this download"
         );
     }
-    // Need to get package_id from version — we already know it
-    let v = rg_db::ops::package_version_ops::find_by_id(db, version_detail.id).await?;
-    if let Some(v) = v {
-        if let Err(error) =
-            rg_db::ops::package_ops::increment_download_count(db, v.package_id).await
-        {
-            tracing::warn!(
-                package_id = v.package_id,
-                name = %name,
-                version = %version_str,
-                error = %format!("{error:#}"),
-                "package download counter not incremented — the package's download count now undercounts this download"
-            );
-        }
+    if let Err(error) =
+        rg_db::ops::package_ops::increment_download_count(db, version.package_id).await
+    {
+        tracing::warn!(
+            package_id = version.package_id,
+            name = %name,
+            version = %address,
+            error = %format!("{error:#}"),
+            "package download counter not incremented — the package's download count now undercounts this download"
+        );
     }
 
     let content_type = mime_guess_for_filename(filename);
@@ -1476,7 +1865,7 @@ pub async fn download_file(
     Ok(DownloadedFile {
         source,
         content_type,
-        size: file.size,
+        size: file_model.size,
         sha256: file_model.sha256,
     })
 }
@@ -1489,17 +1878,32 @@ pub async fn delete_version(
     repo: &str,
     package_type: &str,
     name: &str,
-    version_str: &str,
+    address: VersionAddress<'_>,
 ) -> Result<()> {
-    let v = get_version(db, owner, repo, package_type, name, version_str).await?;
+    // Only the package a request for this name is about: once its version is
+    // gone, a repeated request must not move on to another spelling's.
+    let packages = packages_named(db, owner, repo, package_type, name).await?;
+    let rows = version_rows(db, package_type, &packages[..1], address).await?;
+    // Reading may guess which build a bare number means; destroying may not. A
+    // repeated `DELETE …/1.0.0` finds the pure-Ruby build gone, and must not
+    // move on to the native one.
+    let v = match pick_version(rows, address)? {
+        Picked::Addressed(version) => version,
+        Picked::OnlyBuild(version) => {
+            return Err(ambiguous_version(
+                address.written,
+                std::slice::from_ref(&version),
+            ))
+        }
+    };
 
-    // Rows written before the blob-storage migration hold an absolute path
-    // instead of a key, so they sit outside the version prefix and the prefix
-    // move cannot reach them. They are staged by path alongside it.
-    let legacy_paths: Vec<String> = rg_db::ops::package_file_ops::list_by_version(db, v.id)
+    // What goes is exactly what this version's rows name. The directory the
+    // files sit in is not the version's own: every platform build of a gem
+    // number shares it, and a name the request spells differently from the
+    // publish would point at another one altogether.
+    let storage_paths: Vec<String> = rg_db::ops::package_file_ops::list_by_version(db, v.id)
         .await?
         .into_iter()
-        .filter(|file| crate::blob_storage::BlobKey::new(&file.storage_path).is_err())
         .map(|file| file.storage_path)
         .collect();
 
@@ -1513,8 +1917,8 @@ pub async fn delete_version(
             repo,
             package_type,
             name,
-            version_str,
-            &legacy_paths,
+            &v.version,
+            &storage_paths,
             &deletion_id,
         )
         .await?;
@@ -1523,7 +1927,7 @@ pub async fn delete_version(
     // cascade — a version carrying no files legitimately matches zero of them —
     // but a failure between the two used to leave a live version whose files
     // had already been removed, which no rollback of the bytes could repair.
-    match delete_version_metadata(db, v.id).await {
+    match delete_version_metadata(db, v.id, storage_paths.len()).await {
         // `get_version` above ran as a separate statement, so a concurrent
         // delete can take the row in between. That request owns the deletion, so
         // this one must not answer 204 for it — the staged bytes are still
@@ -1548,12 +1952,20 @@ pub async fn delete_version(
 /// delete rolls the whole thing back: the concurrent request that took the row
 /// owns its file rows too, and committing a partial delete on top of it would
 /// destroy rows this call was never entitled to.
-async fn delete_version_metadata(db: &DatabaseConnection, version_id: i64) -> Result<bool> {
+///
+/// `staged_files` is how many file rows the caller read the storage paths of. A
+/// file published into the version since then was not staged, and dropping its
+/// row here would leave bytes nothing names, so the whole deletion backs off.
+async fn delete_version_metadata(
+    db: &DatabaseConnection,
+    version_id: i64,
+    staged_files: usize,
+) -> Result<bool> {
     let transaction = db
         .begin()
         .await
         .context("db: begin package version delete")?;
-    rg_db::ops::package_file_ops::delete_by_version(&transaction, version_id).await?;
+    let files = rg_db::ops::package_file_ops::delete_by_version(&transaction, version_id).await?;
     let deleted = rg_db::ops::package_version_ops::delete_by_id(&transaction, version_id).await?;
     if deleted == 0 {
         transaction
@@ -1561,6 +1973,16 @@ async fn delete_version_metadata(db: &DatabaseConnection, version_id: i64) -> Re
             .await
             .context("db: roll back package version delete")?;
         return Ok(false);
+    }
+    if files != staged_files as u64 {
+        transaction
+            .rollback()
+            .await
+            .context("db: roll back package version delete")?;
+        return Err(crate::error::conflict(
+            "the files of this version changed while it was being deleted; nothing was deleted, \
+             try again",
+        ));
     }
     transaction
         .commit()
@@ -1576,10 +1998,10 @@ pub async fn yank_version(
     repo: &str,
     package_type: &str,
     name: &str,
-    version_str: &str,
+    address: VersionAddress<'_>,
     yank: bool,
 ) -> Result<()> {
-    let v = get_version(db, owner, repo, package_type, name, version_str).await?;
+    let v = get_version(db, owner, repo, package_type, name, address).await?;
     rg_db::ops::package_version_ops::set_yanked(db, v.id, yank)
         .await?
         .ok_or_else(|| not_found("package version"))?;
@@ -1600,37 +2022,16 @@ pub struct PackageDetail {
 
 // ── helpers ────────────────────────────────────────────────
 
+/// The details of `versions`, all that the package has.
 async fn futures_for_versions(
     db: &DatabaseConnection,
     versions: Vec<rg_db::entities::package_version::Model>,
 ) -> Result<Vec<VersionDetail>> {
     let mut details = Vec::new();
-    for v in versions {
+    let ids = shared_ref_ids(&versions);
+    for (v, version_id) in versions.into_iter().zip(ids) {
         let files = rg_db::ops::package_file_ops::list_by_version(db, v.id).await?;
-        let file_details: Vec<FileDetail> = files
-            .into_iter()
-            .map(|f| FileDetail {
-                id: f.id,
-                filename: f.filename,
-                size: f.size,
-                sha256: f.sha256,
-                sha1: f.sha1,
-                sha512: f.sha512,
-            })
-            .collect();
-
-        details.push(VersionDetail {
-            id: v.id,
-            version: v.version,
-            semver: v.semver,
-            metadata: v.metadata,
-            size: v.size,
-            sha256: v.sha256,
-            is_yanked: v.is_yanked,
-            download_count: v.download_count,
-            files: file_details,
-            created_at: v.created_at.to_rfc3339(),
-        });
+        details.push(VersionDetail::from_rows(v, version_id, files));
     }
     Ok(details)
 }
@@ -1648,3 +2049,123 @@ fn mime_guess_for_filename(filename: &str) -> String {
 
 pub type Error = anyhow::Error;
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::{pick_version, shared_ref_ids, short_ref, Picked, VersionAddress};
+    use rg_db::entities::package_version::Model;
+
+    fn build(id: i64, number: &str, platform: &str) -> Model {
+        Model {
+            id,
+            package_id: 1,
+            version: number.into(),
+            protocol_version_key: None,
+            protocol_variant_key: platform.into(),
+            semver: None,
+            metadata: None,
+            size: 0,
+            sha256: None,
+            is_yanked: false,
+            download_count: 0,
+            author_id: None,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// What `address` finds: the row id, and whether it was named outright.
+    fn pick<'a>(
+        rows: &[Model],
+        address: impl Into<VersionAddress<'a>>,
+    ) -> Result<(i64, bool), String> {
+        match pick_version(rows.to_vec(), address.into()) {
+            Ok(Picked::Addressed(version)) => Ok((version.id, true)),
+            Ok(Picked::OnlyBuild(version)) => Ok((version.id, false)),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    #[test]
+    fn every_build_answers_to_its_own_address_only() {
+        let builds = [
+            build(1, "1.0.0", "ruby"),
+            build(2, "1.0.0", "java"),
+            build(3, "1.0.0", "x86_64-linux"),
+        ];
+
+        assert_eq!(pick(&builds, "1.0.0"), Ok((1, true)));
+        assert_eq!(pick(&builds, "1.0.0-ruby"), Ok((1, true)));
+        assert_eq!(pick(&builds, "1.0.0-java"), Ok((2, true)));
+        assert_eq!(pick(&builds, "1.0.0-x86_64-linux"), Ok((3, true)));
+        assert!(pick(&builds, "1.0.0-x86_64")
+            .unwrap_err()
+            .contains("not found"));
+        assert!(pick(&builds, "1.0").unwrap_err().contains("not found"));
+
+        // No pure-Ruby build: the number is nobody's address any more.
+        assert_eq!(pick(&builds[1..2], "1.0.0"), Ok((2, false)));
+        let refusal = pick(&builds[1..], "1.0.0").unwrap_err();
+        assert!(
+            refusal.contains("1.0.0-java, 1.0.0-x86_64-linux"),
+            "{refusal}"
+        );
+    }
+
+    /// `1.0.0-java` can be a number as well as a number and a platform. Neither
+    /// reading wins while both releases are there, and both stay reachable. A
+    /// number that reads like a way to name another build is still a number.
+    #[test]
+    fn every_build_has_an_address_of_its_own_beside_all_the_others() {
+        let builds = [
+            build(1, "1.0.0-java", "ruby"),
+            build(2, "1.0.0", "java"),
+            build(3, "1.0.0", "ruby"),
+            build(4, "1.0.0-ruby", "ruby"),
+            build(5, "id:2", "ruby"),
+            build(6, "1.0.0-java?version_id=2", "ruby"),
+        ];
+        let ids = shared_ref_ids(&builds);
+        assert_eq!(ids, [Some(1), Some(2), None, Some(4), None, None]);
+        for (build, id) in builds.iter().zip(ids) {
+            let written = &short_ref(build);
+            let address = VersionAddress { written, id };
+            assert_eq!(pick(&builds, address), Ok((build.id, true)), "{address}");
+        }
+
+        let refusal = pick(&builds, "1.0.0-java").unwrap_err();
+        assert!(
+            refusal.contains("the one you mean: 1 (1.0.0-java for ruby), 2 (1.0.0 for java)"),
+            "{refusal}"
+        );
+        assert_eq!(shared_ref_ids(&builds[1..3]), [None, None]);
+        assert_eq!(pick(&builds[1..], "1.0.0-java"), Ok((2, true)));
+
+        // An id settles which of the builds a text means, and nothing more.
+        let by_id = |written, id| {
+            pick(
+                &builds,
+                VersionAddress {
+                    written,
+                    id: Some(id),
+                },
+            )
+        };
+        assert_eq!(by_id("1.0.0", 2), Ok((2, true)));
+        for (written, id) in [("1.0.0-java", 3), ("1.0.0", 1), ("1.0.0", 9), ("2.0.0", 2)] {
+            let refusal = by_id(written, id).unwrap_err();
+            assert!(
+                refusal.contains("not found"),
+                "{written} by {id}: {refusal}"
+            );
+        }
+    }
+
+    /// Other protocols have no variant, so their text is the whole address.
+    #[test]
+    fn a_version_without_a_platform_is_its_own_text() {
+        let version = build(1, "1.0.0-beta.1", "");
+        assert_eq!(short_ref(&version), "1.0.0-beta.1");
+        assert_eq!(shared_ref_ids(std::slice::from_ref(&version)), [None]);
+        assert_eq!(pick(&[version], "1.0.0-beta.1"), Ok((1, true)));
+    }
+}

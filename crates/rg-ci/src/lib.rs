@@ -1183,7 +1183,9 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
 
     if rg_db::ops::pipeline_ops::get_pipeline(db, pipeline_id)
         .await?
-        .is_some_and(|pipeline| pipeline.status == "success")
+        .is_some_and(|pipeline| {
+            pipeline.status == "success" && rg_core::ci::checks_the_commit(&pipeline.trigger_type)
+        })
     {
         evaluate_initial_success(
             db,

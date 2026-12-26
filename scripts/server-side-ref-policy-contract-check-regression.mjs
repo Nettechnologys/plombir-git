@@ -20,6 +20,7 @@ const check = path.join(scriptsDir, 'server-side-ref-policy-contract-check.mjs')
 const fixture = scratchDir(path.join(tmpdir(), 'plombir-git-ref-policy-'));
 const sources = [
   'crates/rg-git/src/protocol/receive_pack.rs',
+  'crates/rg-git/src/kept_refs.rs',
   'crates/rg-core/src/repo/service.rs',
   'crates/rg-core/src/pull_request/service.rs',
   'crates/rg-core/src/pull_request/merge_queue.rs',
@@ -89,6 +90,15 @@ try {
   expectRed(
     'dropped commit verification mutation',
     'no longer verifies the created commit before publishing',
+  );
+
+  writeFileSync(
+    repoService,
+    cleanRepoService.replace('        push_policy.record_publication(&commit_sha)?;\n', ''),
+  );
+  expectRed(
+    'dropped push record mutation',
+    'does not record whose commit it publishes before the branch moves',
   );
 
   writeFileSync(

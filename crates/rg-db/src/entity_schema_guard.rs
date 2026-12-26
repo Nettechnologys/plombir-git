@@ -79,6 +79,7 @@ probed_entities!(
     board,
     board_card,
     board_column,
+    branch_push,
     ci_cache_entry,
     ci_environment,
     ci_environment_approval,

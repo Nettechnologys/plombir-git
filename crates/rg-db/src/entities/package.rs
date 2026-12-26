@@ -10,7 +10,12 @@ pub struct Model {
     pub id: i64,
     pub package_registry_id: i64,
     pub owner_id: i64,
+    /// As its publisher wrote it.
     pub name: String,
+    /// The name as its protocol compares names, unique in the registry
+    /// (`rg_db::package_name_key`). `None` marks a package from before there was
+    /// a key, whose name another, older package has in a different spelling.
+    pub protocol_name_key: Option<String>,
     pub description: Option<String>,
     pub homepage: Option<String>,
     pub repository_url: Option<String>,

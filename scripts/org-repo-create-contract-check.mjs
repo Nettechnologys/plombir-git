@@ -133,7 +133,7 @@ if (/repos\.create\(\s*newRepoName\s*,/.test(orgPage)) {
 
 // ── The way in has to exist, not just the endpoint behind it ─────────────────
 //
-// Everything above proves a member *can* create a repository under an
+// Everything above proves an admin *can* create a repository under an
 // organization. None of it proves anyone can find out how. The whole feature
 // was reported as missing while every assertion above was green: the only entry
 // point was the small form on `/orgs/{name}`, the dashboard's create form had
@@ -173,16 +173,23 @@ if (!/href=\{`\/dashboard\?owner=\$\{encodeURIComponent\(owner\)\}`\}/.test(owne
   failures.push('Owner page must offer repository creation for a namespace the viewer may create in');
 }
 
-if (!/canCreate\s*=\s*mine\.some/.test(ownerPage)) {
+if (!/canCreate\s*=\s*mine\.some\([\s\S]{0,160}?\.viewer_can_create_repositories\s*===\s*true/.test(ownerPage)) {
   failures.push(
-    "Owner page must decide the create action by the viewer's own organization membership — the API " +
-      'admits any member, and a button shown to a stranger only promises a 403',
+    "Owner page must decide the create action by the viewer's `viewer_can_create_repositories` — the API " +
+      'admits owners and admins only, and a button shown to anyone else only promises a 403',
+  );
+}
+
+if (!/\.filter\([\s\S]{0,80}?\.viewer_can_create_repositories\s*===\s*true/.test(dashboard)) {
+  failures.push(
+    'Dashboard owner selector must offer only the organizations whose `viewer_can_create_repositories` ' +
+      'is true — a plain member of the others is refused on submit',
   );
 }
 
 if (!/\{#if canCreateRepo\}/.test(orgPage)) {
   failures.push(
-    'Organization page must gate its create form on membership: it renders for every reader of a ' +
+    'Organization page must gate its create form on the viewer\'s role: it renders for every reader of a ' +
       'public organization otherwise, and a stranger learns of the refusal only on submit',
   );
 }

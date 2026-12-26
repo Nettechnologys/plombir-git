@@ -99,15 +99,14 @@ pub async fn change_ref(
         new_sha == NULL_SHA,
     )
     .await?;
-    let token_kept_off_protected = crate::auth::credential_context::current()
-        .is_some_and(|context| context.deny_protected_writes);
+    let credential = crate::auth::credential_context::current().unwrap_or_default();
     let policy = crate::branch_protection::push_rules::load_receive_pack_policy(
         db,
         repo_id,
         actor_id,
-        token_kept_off_protected,
+        credential.deny_protected_writes,
         None,
-        None,
+        credential.agent_run_attempt_id,
     )
     .await
     .context("load push policy")?;

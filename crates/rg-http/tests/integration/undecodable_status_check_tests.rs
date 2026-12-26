@@ -135,6 +135,7 @@ impl Fixture {
             .bearer_auth(&token)
             .json(&serde_json::json!({
                 "branch_name": "main",
+                "require_pr": true,
                 "require_status_check": true,
                 "required_status_checks": ["build", "test"],
             }))

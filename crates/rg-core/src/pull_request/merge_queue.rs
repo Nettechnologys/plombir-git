@@ -875,6 +875,9 @@ async fn process_repository_into(
     result: &mut MergeQueueProcessResult,
 ) -> Result<()> {
     let namespace = service::repository_namespace(db, repository).await?;
+    // Each interrupted merge is looked at once in a pass. One that is still, or
+    // again, `merging` after that is somebody else's or the next pass's.
+    let mut settled = HashSet::new();
 
     loop {
         let Some(entry) = merge_queue_ops::list_by_repo(db, repository.id)
@@ -931,6 +934,37 @@ async fn process_repository_into(
             }
             continue;
         }
+        if pr.state == "merging" {
+            if !settled.insert(pr.id) {
+                result.waiting_reason =
+                    Some("another merge of the pull request is under way".into());
+                break;
+            }
+            let pools = crate::db::Db::new(db.clone(), ci.write_pool.unwrap_or(db).clone());
+            match service::settle_queued_merge(&pools, repo_root, pr.id).await? {
+                service::QueuedMerge::AtWork => {
+                    result.waiting_reason =
+                        Some("another merge of the pull request is under way".into());
+                    break;
+                }
+                service::QueuedMerge::Settled(moved) => result.merged_ref_updates.extend(moved),
+                service::QueuedMerge::Unsaved => {
+                    result.waiting_reason = Some(
+                        "the pull request was merged, but the server could not record that yet; \
+                         it tries again"
+                            .into(),
+                    );
+                    break;
+                }
+                service::QueuedMerge::Unknown => {
+                    let reason = Some(service::UNKNOWN_MERGE.to_string());
+                    if finish_entry(db, repo_root, &entry, "failed", reason).await? {
+                        result.failed.push(pr.id);
+                    }
+                }
+            }
+            continue;
+        }
         if pr.state != "open" || pr.is_draft {
             if finish_entry(
                 db,
@@ -947,6 +981,7 @@ async fn process_repository_into(
         }
         if let Err(error) = crate::branch_protection::service::check_merge_allowed(
             db,
+            repo_root,
             repository.id,
             &pr.base_branch,
             pr.id,
@@ -3800,7 +3835,7 @@ mod branch_protection_check_failure_tests {
             &fixture.owner.username,
             &fixture.repository.name,
             "main".to_string(),
-            false,
+            true,
             false,
             None,
             true,
@@ -4092,6 +4127,194 @@ mod merged_ref_survives_entry_settlement_tests {
             "this pass did not settle the entry, so it does not claim to have: {:?}",
             run.done
         );
+    }
+}
+
+/// A merge that reached the base branch and whose pull request could not be marked
+/// merged, found by the queue while the row still cannot be written
+/// (card_bf23c7da81e9).
+#[cfg(test)]
+mod unsaved_merge_tests {
+    use super::merge_group_config_refusal_tests::ci;
+    use super::merge_group_ref_cleanup_tests::{fixture, git, Fixture};
+    use super::merged_ref_survives_entry_settlement_tests::{
+        make_mergeable, repo_path, rev_parse, NoCiConfig,
+    };
+    use super::*;
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, ConnectionTrait, NotSet, PaginatorTrait, QueryFilter,
+    };
+
+    /// Only this write fails: reads go through, and so does every other update.
+    async fn refuse_to_mark_merged(fixture: &Fixture, pr_id: i64) {
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                "CREATE TRIGGER merged_row_fault BEFORE UPDATE ON pull_requests \
+                 WHEN new.state = 'merged' AND new.id = {pr_id} \
+                 BEGIN SELECT RAISE(ABORT, 'the row cannot be written'); END;"
+            ))
+            .await
+            .expect("install the row fault");
+    }
+
+    /// Merge by hand: the branch moves, and the row stays `merging`.
+    async fn merge_unsaved(fixture: &Fixture, pr: &pull_request::Model) {
+        refuse_to_mark_merged(fixture, pr.id).await;
+        service::merge_pr(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.owner.username,
+            &fixture.repository.name,
+            pr.number,
+            fixture.owner.id,
+            MergeStrategy::Merge,
+            None,
+            None,
+            &Default::default(),
+        )
+        .await
+        .expect("the merge itself takes place");
+        assert_eq!(state(fixture, pr.id).await, "merging");
+    }
+
+    async fn state(fixture: &Fixture, pr_id: i64) -> String {
+        pull_request::Entity::find_by_id(pr_id)
+            .one(&fixture.db)
+            .await
+            .expect("read the pull request")
+            .expect("the pull request is there")
+            .state
+    }
+
+    async fn merged_events(fixture: &Fixture, pr_id: i64) -> u64 {
+        use rg_db::entities::pr_event;
+        pr_event::Entity::find()
+            .filter(pr_event::Column::PrId.eq(pr_id))
+            .filter(pr_event::Column::EventType.eq("pull_request_merged"))
+            .count(&fixture.db)
+            .await
+            .expect("count the events")
+    }
+
+    /// One pass, which has to come to an end by itself.
+    async fn pass(fixture: &Fixture) -> MergeQueueProcessResult {
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            process_repository_with_ci(
+                &fixture.db,
+                &fixture.repo_root,
+                &fixture.repository,
+                &ci(&NoCiConfig),
+            ),
+        )
+        .await
+        .expect("the pass goes round in circles");
+        if let Some(error) = run.error {
+            panic!("the pass failed: {error:#}");
+        }
+        run.done
+    }
+
+    #[tokio::test]
+    async fn a_merge_whose_row_cannot_be_written_waits_for_the_next_pass() {
+        let fixture = fixture("queue-unsaved-merge").await;
+        let base_before = make_mergeable(&fixture).await;
+        merge_unsaved(&fixture, &fixture.pr).await;
+        let tip = rev_parse(&fixture, "refs/heads/main");
+        assert_ne!(tip, base_before);
+        let events = merged_events(&fixture, fixture.pr.id).await;
+
+        let done = pass(&fixture).await;
+        assert!(done.waiting_reason.is_some(), "{done:?}");
+        assert!(
+            done.merged.is_empty() && done.failed.is_empty(),
+            "nothing was settled: {done:?}"
+        );
+        assert_eq!(state(&fixture, fixture.pr.id).await, "merging");
+        assert_eq!(merged_events(&fixture, fixture.pr.id).await, events);
+        let entry = merge_queue_ops::find_by_pr(&fixture.db, fixture.pr.id)
+            .await
+            .expect("read the entry")
+            .expect("the entry stays");
+        assert_eq!(entry.status, "queued");
+
+        fixture
+            .db
+            .execute_unprepared("DROP TRIGGER merged_row_fault;")
+            .await
+            .expect("lift the row fault");
+        let done = pass(&fixture).await;
+        assert_eq!(done.merged, vec![fixture.pr.id], "{done:?}");
+        assert_eq!(state(&fixture, fixture.pr.id).await, "merged");
+        assert_eq!(merged_events(&fixture, fixture.pr.id).await, events + 1);
+        // The hooks of the move are owed once, now that it is written down.
+        let [moved] = done.merged_ref_updates.as_slice() else {
+            panic!("one move is owed to the hooks: {done:?}");
+        };
+        assert_eq!(moved.update.old_sha, base_before);
+        assert_eq!(moved.update.new_sha, tip);
+        assert_eq!(
+            rev_parse(&fixture, "refs/heads/main"),
+            tip,
+            "it is not merged a second time"
+        );
+    }
+
+    #[tokio::test]
+    async fn what_the_pass_merged_before_it_is_handed_back() {
+        let fixture = fixture("queue-unsaved-after-merged").await;
+        let base = make_mergeable(&fixture).await;
+        let commit = git()
+            .run_with_env(
+                &["commit-tree", "main^{tree}", "-p", &base, "-m", "second"],
+                Some(&repo_path(&fixture)),
+                &[
+                    ("GIT_AUTHOR_NAME", "Queue"),
+                    ("GIT_AUTHOR_EMAIL", "queue@example.invalid"),
+                    ("GIT_COMMITTER_NAME", "Queue"),
+                    ("GIT_COMMITTER_EMAIL", "queue@example.invalid"),
+                ],
+            )
+            .expect("commit-tree");
+        commit.ensure_success().expect("commit-tree");
+        let head = commit.stdout_str().trim().to_string();
+        git()
+            .run(
+                &["update-ref", "refs/heads/second", &head],
+                Some(&repo_path(&fixture)),
+            )
+            .expect("publish the second branch")
+            .ensure_success()
+            .expect("publish the second branch");
+        let mut second: pull_request::ActiveModel = fixture.pr.clone().into();
+        second.id = NotSet;
+        second.number = Set(2);
+        second.head_branch = Set("second".into());
+        second.head_sha = Set(Some(head));
+        let second = second.insert(&fixture.db).await.expect("open a second one");
+        merge_queue_ops::enqueue(
+            &fixture.db,
+            fixture.repository.id,
+            second.id,
+            fixture.owner.id,
+            "merge",
+        )
+        .await
+        .expect("enqueue")
+        .expect("the pull request is there");
+        merge_unsaved(&fixture, &second).await;
+        let before = rev_parse(&fixture, "refs/heads/main");
+
+        let done = pass(&fixture).await;
+        assert_eq!(done.merged, vec![fixture.pr.id], "{done:?}");
+        assert!(done.waiting_reason.is_some(), "{done:?}");
+        let [moved] = done.merged_ref_updates.as_slice() else {
+            panic!("the first merge is owed its hooks, and only it: {done:?}");
+        };
+        assert_eq!(moved.update.old_sha, before);
+        assert_eq!(moved.update.new_sha, rev_parse(&fixture, "refs/heads/main"));
+        assert_eq!(state(&fixture, second.id).await, "merging");
     }
 }
 
@@ -5210,9 +5433,11 @@ mod fork_merge_group_approval_tests {
         let h2 =
             advance_private_branch(&source_path, f.pr.head_sha.as_deref().unwrap(), "legal H2");
         let refreshed =
-            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h2))
-                .await
-                .unwrap();
+            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h2), |_| {
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
         assert_eq!(refreshed.open_prs.len(), 1);
         assert_eq!(refreshed.open_prs[0].head_sha.as_deref(), Some(h2.as_str()));
         let before = service::compute_diff(
@@ -5248,14 +5473,23 @@ mod fork_merge_group_approval_tests {
         let h3 = advance_private_branch(&source_path, &h2, "private H3 after downgrade");
         assert!(!base_holds(&f, &h3));
         let refreshed =
-            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h3))
-                .await
-                .unwrap();
+            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h3), |_| {
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
         assert!(refreshed.open_prs.is_empty());
         assert_eq!(
-            super::super::fork_source::advance_open_heads(&f.db, source_id, "feature", &h2, &h3)
-                .await
-                .unwrap(),
+            super::super::fork_source::advance_open_heads(
+                &f.db,
+                source_id,
+                "feature",
+                &h2,
+                &h3,
+                |_| std::future::ready(Ok(()))
+            )
+            .await
+            .unwrap(),
             0,
             "a different PR's suggestion must not advance this channel"
         );
@@ -5305,9 +5539,11 @@ mod fork_merge_group_approval_tests {
 
         set_source_role(&f, author, Some("write")).await;
         let refreshed =
-            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h3))
-                .await
-                .unwrap();
+            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h3), |_| {
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
         assert_eq!(refreshed.open_prs[0].head_sha.as_deref(), Some(h3.as_str()));
         assert!(
             !service::compute_diff(
@@ -5339,6 +5575,7 @@ mod fork_merge_group_approval_tests {
                 f.pr.head_repo_id.unwrap(),
                 "feature",
                 Some(&head),
+                |_| std::future::ready(Ok(())),
             )
             .await
             .unwrap();

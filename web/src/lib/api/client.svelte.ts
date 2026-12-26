@@ -123,6 +123,8 @@ export { branchProtections, type BranchProtectionPayload, type BranchProtectionR
 export {
   buildBranchProtectionPayload,
   parseStoredStringList,
+  requirementsAreBypassed,
+  storedRequiredApprovals,
   parseStringList,
   type BranchProtectionFormState,
   type StoredStringListParseResult

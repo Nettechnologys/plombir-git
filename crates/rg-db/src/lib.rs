@@ -19,6 +19,7 @@ mod entity_schema_guard;
 #[cfg(test)]
 mod fts_rebuild_tests;
 pub mod instance_schema;
+pub mod namespace_locks;
 pub mod notification;
 pub mod ops;
 #[cfg(test)]
@@ -40,7 +41,8 @@ pub use token_digest::token_digest;
 // have always used.
 use rg_db_migration::serialized_user_grants;
 pub use rg_db_migration::{
-    migration_lock, migration_names, migrations, package_version_key, prepare_sql, run_migrations,
+    migration_lock, migration_names, migrations, package_name_key, package_version_key,
+    prepare_sql, run_migrations,
 };
 
 use std::any::Any;

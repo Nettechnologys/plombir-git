@@ -33,6 +33,11 @@ pub fn due_now() -> chrono::DateTime<Utc> {
 }
 
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
+    crate::contention::retry_transaction("create a push mirror", || create_once(db, model.clone()))
+        .await
+}
+
+async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
     let transaction = db.begin().await?;
     let created = model.insert(&transaction).await?;
     super::security_notification_ops::repo_event(
@@ -80,6 +85,11 @@ pub async fn find_for_repo(
 }
 
 pub async fn update(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
+    crate::contention::retry_transaction("update a push mirror", || update_once(db, model.clone()))
+        .await
+}
+
+async fn update_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
     let transaction = db.begin().await?;
     let id = *model.id.as_ref();
     Entity::update_many()
@@ -113,6 +123,13 @@ pub async fn update(db: &DatabaseConnection, model: ActiveModel) -> Result<Model
 
 /// Delete one push mirror of `repo_id`. `false` when there was none.
 pub async fn delete_for_repo(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a push mirror", || {
+        delete_for_repo_once(db, repo_id, id)
+    })
+    .await
+}
+
+async fn delete_for_repo_once(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<bool> {
     let transaction = db.begin().await?;
     let deleted = Entity::delete_many()
         .filter(Column::Id.eq(id))

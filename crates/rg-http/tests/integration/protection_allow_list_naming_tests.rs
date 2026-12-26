@@ -83,7 +83,7 @@ async fn a_branch_rule_takes_the_names_of_the_people_it_excepts_and_gives_them_b
         "an e-mail must not name an exception"
     );
 
-    // A username and a bare id: `UserRef::from_identifier` decides which is
+    // A username and a marked id: `UserRef::from_identifier` decides which is
     // which, so the form can ask for "user".
     let created = client
         .post(&endpoint)
@@ -91,7 +91,7 @@ async fn a_branch_rule_takes_the_names_of_the_people_it_excepts_and_gives_them_b
         .json(&serde_json::json!({
             "branch_name": "main",
             "require_pr": true,
-            "allowed_push_users": ["namedpush-alice", bob_id.to_string()]
+            "allowed_push_users": ["namedpush-alice", format!("#{bob_id}")]
         }))
         .send()
         .await
@@ -285,7 +285,7 @@ async fn an_environment_takes_the_names_of_its_approvers_and_gives_them_back() {
         "an e-mail must not name an approver"
     );
 
-    // A username and a bare id, as on the other two rules.
+    // A username and a marked id, as on the other two rules.
     let created = client
         .post(&endpoint)
         .bearer_auth(&owner_token)
@@ -293,7 +293,7 @@ async fn an_environment_takes_the_names_of_its_approvers_and_gives_them_back() {
             "name": "production",
             "protected": true,
             "required_approvals": 2,
-            "allowed_approvers": ["namedenv-alice", bob_id.to_string()]
+            "allowed_approvers": ["namedenv-alice", format!("#{bob_id}")]
         }))
         .send()
         .await

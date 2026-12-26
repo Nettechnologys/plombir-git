@@ -15,6 +15,7 @@ use russh::{Channel, ChannelId, ChannelStream};
 use sea_orm::DatabaseConnection;
 use tokio::io::AsyncWriteExt;
 
+use rg_core::db::DbPools;
 use rg_git::io_timeout::{is_idle_timeout, IdleTimeout};
 use rg_git::protocol::receive_pack::{
     handle_receive_pack_stream_with_rejections, AppliedRefUpdates, PushPolicy, ReceivePackOutcome,
@@ -1499,7 +1500,7 @@ impl Handler for SshHandler {
 
         let receive_pack_context = if service == "git-receive-pack" {
             match load_receive_pack_context(
-                db,
+                &rg_core::db::Db::new(db.clone(), self.shared.db_write.as_ref().clone()),
                 &repo_path,
                 self.authenticated_identity
                     .as_ref()
@@ -2522,13 +2523,13 @@ async fn authorize_git_service(
 /// Build the extra receive-pack policy context without letting a failed lookup
 /// tear down the SSH connection as an opaque handler error.
 async fn load_receive_pack_context(
-    db: &DatabaseConnection,
+    db: &rg_core::db::Db,
     repo_path: &str,
     actor_id: Option<i64>,
 ) -> std::result::Result<ReceivePackContext, GitServiceError> {
     let (owner, repo_name) =
         parse_repo_owner_name(repo_path).map_err(|_| GitServiceError::RepositoryNotFound)?;
-    let repo = rg_core::repo::service::find_repo_by_owner_name(db, &owner, &repo_name)
+    let repo = rg_core::repo::service::find_repo_by_owner_name(db.read(), &owner, &repo_name)
         .await
         .map_err(GitServiceError::ServerUnavailable)?
         .ok_or(GitServiceError::RepositoryNotFound)?;

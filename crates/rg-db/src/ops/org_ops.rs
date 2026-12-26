@@ -182,39 +182,42 @@ pub async fn list_all_orgs(
     Ok((orgs, total as i64))
 }
 
-/// List organizations owned by or belonging to a user.
-pub async fn list_user_orgs(
+/// The organizations a user is a member of, each with the role they hold in it.
+pub async fn list_user_orgs_with_roles(
     db: &DatabaseConnection,
     user_id: i64,
-) -> Result<Vec<organization::Model>> {
-    // Find org IDs where the user is a member
-    let memberships = organization_member::Entity::find()
+) -> Result<Vec<(organization::Model, String)>> {
+    let mut roles: std::collections::HashMap<i64, String> = organization_member::Entity::find()
         .filter(organization_member::Column::UserId.eq(user_id))
         .all(db)
         .await
-        .context("db: list user org memberships")?;
-
-    let org_ids: Vec<i64> = memberships.iter().map(|m| m.org_id).collect();
-    if org_ids.is_empty() {
+        .context("db: list user org memberships")?
+        .into_iter()
+        .map(|member| (member.org_id, member.role))
+        .collect();
+    if roles.is_empty() {
         return Ok(Vec::new());
     }
 
-    organization::Entity::find()
-        .filter(organization::Column::Id.is_in(org_ids))
+    Ok(organization::Entity::find()
+        .filter(organization::Column::Id.is_in(roles.keys().copied()))
         .all(db)
         .await
-        .context("db: list user orgs")
+        .context("db: list user orgs")?
+        .into_iter()
+        .filter_map(|org| roles.remove(&org.id).map(|role| (org, role)))
+        .collect())
 }
 
 /// List the organizations this user **owns**, as opposed to belongs to.
 ///
-/// [`list_user_orgs`] answers membership, which is the wrong question when an
-/// account is about to disappear: `organizations.owner_id` carries no foreign
-/// key at all, so deleting the owner leaves the organization row alive pointing
-/// at a user id nothing resolves. The caller needs the owned set to refuse
-/// before that happens.
+/// [`list_user_orgs_with_roles`] answers membership, which is the wrong question
+/// when an account is about to disappear: `organizations.owner_id` carries no
+/// foreign key at all, so deleting the owner leaves the organization row alive
+/// pointing at a user id nothing resolves. The caller needs the owned set to
+/// refuse before that happens.
 pub async fn list_orgs_owned_by(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     user_id: i64,
 ) -> Result<Vec<organization::Model>> {
     organization::Entity::find()
@@ -232,6 +235,7 @@ pub async fn update_org(
     display_name: Option<&str>,
     description: Option<&str>,
     visibility: Option<&str>,
+    members_can_create_repos: Option<bool>,
 ) -> Result<Option<organization::Model>> {
     let transaction = db.begin().await?;
     organization::Entity::update_many()
@@ -268,6 +272,12 @@ pub async fn update_org(
         update = update.col_expr(
             organization::Column::Visibility,
             Expr::value(vis.to_string()),
+        );
+    }
+    if let Some(open) = members_can_create_repos {
+        update = update.col_expr(
+            organization::Column::MembersCanCreateRepos,
+            Expr::value(open),
         );
     }
 
@@ -496,145 +506,426 @@ pub enum RemoveOrgMemberOutcome {
     Removed,
     /// The account holds no membership in the organization.
     NotMember,
-    /// The membership is the organization's last `owner` role and stays: an
+    /// The membership is the last `owner` role a person holds and stays: an
     /// organization without one can no longer be deleted or given an owner.
     LastOwner,
+    /// Whoever asked does not hold the role this takes.
+    NotAllowed(RoleNeeded),
 }
 
-/// Remove `user_id`'s membership of `org_id`, unless it is the last `owner`.
-///
-/// One transaction, serialized per organization: its first statement writes
-/// the organization row, which locks that row on PostgreSQL and MySQL and
-/// takes the single writer slot on SQLite. Two owners removing each other at
-/// once therefore cannot both see the other still there and leave nobody.
-///
-/// When the account leaving is the one `organizations.owner_id` names, the
-/// column moves to a remaining owner in the same transaction, together with
-/// every repository of the organization whose `owner_id` names the account:
-/// that column carries `ON DELETE CASCADE`, so a row left naming a departed
-/// member would be destroyed with that member's account later. Neither column
-/// grants anything; they are kept pointing at someone who still belongs.
-pub async fn remove_org_member(
-    db: &DatabaseConnection,
-    org_id: i64,
-    user_id: i64,
-) -> Result<RemoveOrgMemberOutcome> {
-    use crate::entities::repository;
+/// The role a change of the membership takes and its author does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleNeeded {
+    Owner,
+    AdminOrOwner,
+}
 
-    let transaction = db.begin().await.context("db: begin org member removal")?;
-    let org_rows = organization::Entity::update_many()
+/// Lock the row of `org_id` until `transaction` ends, reporting whether it is
+/// there.
+///
+/// A write that changes nothing: it holds the row on PostgreSQL and MySQL and
+/// takes the single writer slot on SQLite. Every change of the membership
+/// starts with it, and so does the end of an account deletion: organizations
+/// come before accounts, see [`crate::namespace_locks`] for the whole order.
+pub(crate) async fn lock_org(transaction: &DatabaseTransaction, org_id: i64) -> Result<bool> {
+    let rows = organization::Entity::update_many()
         .col_expr(
             organization::Column::UpdatedAt,
             Expr::col(organization::Column::UpdatedAt).into(),
         )
         .filter(organization::Column::Id.eq(org_id))
-        .exec(&transaction)
+        .exec(transaction)
         .await
-        .context("db: lock the org whose member is removed")?;
-    let member = organization_member::Entity::find()
+        .context("db: lock the organization")?;
+    Ok(rows.rows_affected > 0)
+}
+
+/// What `by` lacks to remove or change a member, where `an_owners` says
+/// whether the owner role is among what is given or taken: that is an owner's
+/// to do, the rest an admin's as well.
+async fn role_lacking(
+    transaction: &DatabaseTransaction,
+    org_id: i64,
+    by: i64,
+    an_owners: bool,
+) -> Result<Option<RoleNeeded>> {
+    let role = find_member(transaction, org_id, by)
+        .await?
+        .map(|member| member.role);
+    Ok(match role.as_deref() {
+        Some("owner") => None,
+        Some("admin") if !an_owners => None,
+        Some("admin") => Some(RoleNeeded::Owner),
+        _ => Some(RoleNeeded::AdminOrOwner),
+    })
+}
+
+async fn find_member(
+    db: &impl ConnectionTrait,
+    org_id: i64,
+    user_id: i64,
+) -> Result<Option<organization_member::Model>> {
+    organization_member::Entity::find()
         .filter(organization_member::Column::OrgId.eq(org_id))
         .filter(organization_member::Column::UserId.eq(user_id))
-        .one(&transaction)
+        .one(db)
         .await
-        .context("db: read the org member to remove")?;
-    let Some(member) = member.filter(|_| org_rows.rows_affected > 0) else {
-        transaction
-            .rollback()
-            .await
-            .context("db: roll back removing a non-member")?;
-        return Ok(RemoveOrgMemberOutcome::NotMember);
-    };
+        .context("db: read the org member")
+}
 
-    let successor = if member.role == "owner" {
-        let successor = organization_member::Entity::find()
-            .filter(organization_member::Column::OrgId.eq(org_id))
-            .filter(organization_member::Column::Role.eq("owner"))
-            .filter(organization_member::Column::UserId.ne(user_id))
-            .order_by_asc(organization_member::Column::Id)
-            .one(&transaction)
-            .await
-            .context("db: find the org's other owners")?;
-        let Some(successor) = successor else {
-            transaction
-                .rollback()
-                .await
-                .context("db: roll back removing the last owner")?;
-            return Ok(RemoveOrgMemberOutcome::LastOwner);
-        };
-        Some(successor.user_id)
-    } else {
-        None
-    };
+/// The other people holding the `owner` role of `org_id`, the longest-standing
+/// first.
+///
+/// A person, because a bot has no session and running an organization asks for
+/// one: an `owner` row of a bot, left from before the role was refused to
+/// bots, is nobody who could give the role on or delete the organization. And
+/// not somebody whose account is being deleted: they will not be there
+/// (card_67f40facacf8).
+async fn other_owners<C: ConnectionTrait>(db: &C, org_id: i64, user_id: i64) -> Result<Vec<i64>> {
+    use crate::entities::user;
 
-    clear_team_memberships(&transaction, org_id, user_id).await?;
-    organization_member::Entity::delete_by_id(member.id)
-        .exec(&transaction)
+    let people = sea_orm::sea_query::Query::select()
+        .column(user::Column::Id)
+        .from(user::Entity)
+        .and_where(Expr::col(user::Column::BotOwnerId).is_null())
+        .and_where(Expr::col(user::Column::DeletedAt).is_null())
+        .to_owned();
+    organization_member::Entity::find()
+        .select_only()
+        .column(organization_member::Column::UserId)
+        .filter(organization_member::Column::OrgId.eq(org_id))
+        .filter(organization_member::Column::Role.eq("owner"))
+        .filter(organization_member::Column::UserId.ne(user_id))
+        .filter(organization_member::Column::UserId.in_subquery(people))
+        .order_by_asc(organization_member::Column::Id)
+        .into_tuple()
+        .all(db)
         .await
-        .context("db: remove org member")?;
+        .context("db: find the org's other owners")
+}
 
-    let mut recorded = organization::Entity::find_by_id(org_id)
-        .one(&transaction)
+/// Who is left to answer for an organization once an account goes.
+struct Remaining {
+    /// `organizations.owner_id` as it is.
+    recorded: i64,
+    /// Whether that is somebody else, and an account that stays.
+    recorded_stays: bool,
+    /// The longest-standing other owner.
+    owner: Option<i64>,
+}
+
+/// Read who remains without `user_id`, and keep them from being deleted until
+/// `transaction` ends.
+///
+/// The accounts are locked and read again under the lock. The claim that
+/// starts an account deletion writes the same row, so either it is seen here,
+/// or it waits for this transaction and its own look at what the account owns
+/// finds what was handed over.
+async fn lock_remaining(
+    transaction: &DatabaseTransaction,
+    org_id: i64,
+    user_id: i64,
+) -> Result<Remaining> {
+    use crate::entities::user;
+
+    let recorded = organization::Entity::find_by_id(org_id)
+        .one(transaction)
         .await
         .context("db: read the org's recorded owner")?
         .map_or(user_id, |org| org.owner_id);
-    if recorded == user_id {
-        // `successor` is set when the leaving member held the `owner` role;
-        // a recorded owner holding another role (data from before the role
-        // was the rule) hands the column to any remaining owner.
-        let next = match successor {
-            Some(successor) => Some(successor),
-            None => organization_member::Entity::find()
-                .filter(organization_member::Column::OrgId.eq(org_id))
-                .filter(organization_member::Column::Role.eq("owner"))
-                .order_by_asc(organization_member::Column::Id)
-                .one(&transaction)
+    let owners = other_owners(transaction, org_id, user_id).await?;
+    let staying: Vec<i64> = user::Entity::find()
+        .select_only()
+        .column(user::Column::Id)
+        .filter(user::Column::Id.is_in(owners.iter().copied().chain([recorded])))
+        .filter(user::Column::Id.ne(user_id))
+        .filter(user::Column::DeletedAt.is_null())
+        .order_by_asc(user::Column::Id)
+        .lock_exclusive()
+        .into_tuple()
+        .all(transaction)
+        .await
+        .context("db: lock the accounts that stay")?;
+    Ok(Remaining {
+        recorded,
+        recorded_stays: staying.contains(&recorded),
+        owner: owners.into_iter().find(|owner| staying.contains(owner)),
+    })
+}
+
+/// Remove `user_id`'s membership of `org_id`, unless it is the last `owner`.
+///
+/// `by` is who asks. Leaving is everybody's own; taking somebody else out is
+/// an admin's, and an owner's when it is an owner who goes. That is decided
+/// here, on both roles as the transaction reads them: a role that changed
+/// after the request was let in decides, not the one it was let in with
+/// (card_67f38287b170).
+///
+/// One transaction, serialized per organization by [`lock_org`]. Two owners
+/// removing each other at once therefore cannot both see the other still there
+/// and leave nobody.
+///
+/// When the account leaving is the one `organizations.owner_id` names, the
+/// column moves to a remaining owner in the same transaction, together with
+/// every repository of the organization whose `owner_id` names the account:
+/// that column carries `ON DELETE CASCADE`, so a row left naming a departed
+/// member would stand in the way of that member's account being deleted later.
+/// Neither column grants anything; they are kept pointing at someone who still
+/// belongs.
+pub async fn remove_org_member(
+    db: &DatabaseConnection,
+    org_id: i64,
+    user_id: i64,
+    by: i64,
+) -> Result<RemoveOrgMemberOutcome> {
+    crate::contention::retry_transaction("remove org member", || async move {
+        let transaction = db.begin().await.context("db: begin org member removal")?;
+        let outcome = remove_member_locked(&transaction, org_id, user_id, by).await?;
+        if outcome == RemoveOrgMemberOutcome::Removed {
+            transaction
+                .commit()
                 .await
-                .context("db: find an owner to record")?
-                .map(|owner| owner.user_id),
-        };
-        if let Some(next) = next {
-            organization::Entity::update_many()
-                .col_expr(organization::Column::OwnerId, Expr::value(next))
-                .filter(organization::Column::Id.eq(org_id))
-                .exec(&transaction)
+                .context("db: commit org member removal")?;
+        } else {
+            transaction
+                .rollback()
                 .await
-                .context("db: record the org's new owner")?;
-            recorded = next;
+                .context("db: roll back a refused org member removal")?;
+        }
+        Ok(outcome)
+    })
+    .await
+}
+
+async fn remove_member_locked(
+    transaction: &DatabaseTransaction,
+    org_id: i64,
+    user_id: i64,
+    by: i64,
+) -> Result<RemoveOrgMemberOutcome> {
+    if !lock_org(transaction, org_id).await? {
+        return Ok(RemoveOrgMemberOutcome::NotMember);
+    }
+    let Some(member) = find_member(transaction, org_id, user_id).await? else {
+        return Ok(RemoveOrgMemberOutcome::NotMember);
+    };
+    let is_owner = member.role == "owner";
+    if by != user_id {
+        if let Some(needed) = role_lacking(transaction, org_id, by, is_owner).await? {
+            return Ok(RemoveOrgMemberOutcome::NotAllowed(needed));
         }
     }
-    if recorded != user_id {
-        repository::Entity::update_many()
-            .col_expr(repository::Column::OwnerId, Expr::value(recorded))
-            .filter(repository::Column::OrgId.eq(org_id))
-            .filter(repository::Column::OwnerId.eq(user_id))
-            .exec(&transaction)
-            .await
-            .context("db: move the org's repository rows off the departed member")?;
+    let remaining = lock_remaining(transaction, org_id, user_id).await?;
+    if is_owner && remaining.owner.is_none() {
+        return Ok(RemoveOrgMemberOutcome::LastOwner);
     }
 
+    clear_team_memberships(transaction, org_id, user_id).await?;
+    organization_member::Entity::delete_by_id(member.id)
+        .exec(transaction)
+        .await
+        .context("db: remove org member")?;
+    hand_over_recorded_ownership(transaction, org_id, user_id, &remaining).await?;
     super::security_notification_ops::org_event(
-        &transaction,
+        transaction,
         org_id,
         crate::notification::Event::OrganizationAccessChanged,
         "org_member_removed",
         &[user_id],
     )
     .await?;
-    transaction
-        .commit()
-        .await
-        .context("db: commit org member removal")?;
     Ok(RemoveOrgMemberOutcome::Removed)
 }
 
-/// The live organizations in which `user_id` is the only member holding the
+/// Move `organizations.owner_id`, and every repository row of the organization
+/// that names `user_id`, to somebody who stays — for an account that is leaving
+/// the organization or laying the owner role down.
+///
+/// Neither column grants anything. An organization with nobody to record keeps
+/// them as they are: an account they name cannot be deleted
+/// ([`super::user_ops::StillOwns`]), so nothing is lost with it.
+async fn hand_over_recorded_ownership<C: ConnectionTrait>(
+    db: &C,
+    org_id: i64,
+    user_id: i64,
+    remaining: &Remaining,
+) -> Result<()> {
+    use crate::entities::repository;
+
+    let Some(next) = remaining
+        .recorded_stays
+        .then_some(remaining.recorded)
+        .or(remaining.owner)
+    else {
+        return Ok(());
+    };
+    if next != remaining.recorded {
+        organization::Entity::update_many()
+            .col_expr(organization::Column::OwnerId, Expr::value(next))
+            .filter(organization::Column::Id.eq(org_id))
+            .exec(db)
+            .await
+            .context("db: record the org's new owner")?;
+    }
+    repository::Entity::update_many()
+        .col_expr(repository::Column::OwnerId, Expr::value(next))
+        .filter(repository::Column::OrgId.eq(org_id))
+        .filter(repository::Column::OwnerId.eq(user_id))
+        .exec(db)
+        .await
+        .context("db: move the org's repository rows off the former owner")?;
+    Ok(())
+}
+
+/// What [`change_org_member_role`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChangeOrgMemberRoleOutcome {
+    Changed(organization_member::Model),
+    /// The account holds no membership in the organization.
+    NotMember,
+    /// The membership is the last `owner` role a person holds and stays.
+    LastOwner,
+    /// The role is no longer the one the caller decided about.
+    Stale,
+    /// Whoever asked does not hold the role this takes.
+    NotAllowed(RoleNeeded),
+}
+
+/// Change `user_id`'s role in `org_id` from `from` to `to`, unless that takes
+/// the last `owner` away.
+///
+/// `from` is the role the caller saw, and one that changed since is
+/// [`Stale`](ChangeOrgMemberRoleOutcome::Stale). `by` is who asks; what they
+/// may do is decided inside, as in [`remove_org_member`], and giving or taking
+/// `owner` is an owner's. Serialized per organization the same way, so of two
+/// owners stepping down at once one stays. The team seats are untouched.
+pub async fn change_org_member_role(
+    db: &DatabaseConnection,
+    org_id: i64,
+    user_id: i64,
+    from: &str,
+    to: &str,
+    by: i64,
+) -> Result<ChangeOrgMemberRoleOutcome> {
+    crate::contention::retry_transaction("change org member role", || async move {
+        let transaction = db.begin().await.context("db: begin org role change")?;
+        let outcome = change_role_locked(&transaction, org_id, user_id, from, to, by).await?;
+        if matches!(outcome, ChangeOrgMemberRoleOutcome::Changed(_)) {
+            transaction
+                .commit()
+                .await
+                .context("db: commit org role change")?;
+        } else {
+            transaction
+                .rollback()
+                .await
+                .context("db: roll back a refused org role change")?;
+        }
+        Ok(outcome)
+    })
+    .await
+}
+
+async fn change_role_locked(
+    transaction: &DatabaseTransaction,
+    org_id: i64,
+    user_id: i64,
+    from: &str,
+    to: &str,
+    by: i64,
+) -> Result<ChangeOrgMemberRoleOutcome> {
+    if !lock_org(transaction, org_id).await? {
+        return Ok(ChangeOrgMemberRoleOutcome::NotMember);
+    }
+    let Some(member) = find_member(transaction, org_id, user_id).await? else {
+        return Ok(ChangeOrgMemberRoleOutcome::NotMember);
+    };
+    if member.role != from {
+        return Ok(ChangeOrgMemberRoleOutcome::Stale);
+    }
+    let an_owners = from == "owner" || to == "owner";
+    if let Some(needed) = role_lacking(transaction, org_id, by, an_owners).await? {
+        return Ok(ChangeOrgMemberRoleOutcome::NotAllowed(needed));
+    }
+    let remaining = if from == "owner" && to != "owner" {
+        let remaining = lock_remaining(transaction, org_id, user_id).await?;
+        if remaining.owner.is_none() {
+            return Ok(ChangeOrgMemberRoleOutcome::LastOwner);
+        }
+        Some(remaining)
+    } else {
+        None
+    };
+
+    let mut change: organization_member::ActiveModel = member.into();
+    change.role = Set(to.to_string());
+    let member = change
+        .update(transaction)
+        .await
+        .context("db: change org member role")?;
+    if let Some(remaining) = &remaining {
+        hand_over_recorded_ownership(transaction, org_id, user_id, remaining).await?;
+    }
+    super::security_notification_ops::org_event(
+        transaction,
+        org_id,
+        crate::notification::Event::OrganizationAccessChanged,
+        "org_member_role_changed",
+        &[user_id],
+    )
+    .await?;
+    Ok(ChangeOrgMemberRoleOutcome::Changed(member))
+}
+
+/// The organizations whose membership, recorded owner or repositories name
+/// `user_id`, in ascending id: what the end of an account deletion locks before
+/// the account.
+pub(crate) async fn ids_naming_account(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+) -> Result<std::collections::BTreeSet<i64>> {
+    use crate::entities::repository;
+
+    let mut ids: std::collections::BTreeSet<i64> = organization_member::Entity::find()
+        .select_only()
+        .column(organization_member::Column::OrgId)
+        .filter(organization_member::Column::UserId.eq(user_id))
+        .into_tuple::<i64>()
+        .all(db)
+        .await
+        .context("db: list the orgs the account belongs to")?
+        .into_iter()
+        .collect();
+    ids.extend(
+        list_orgs_owned_by(db, user_id)
+            .await?
+            .into_iter()
+            .map(|org| org.id),
+    );
+    ids.extend(
+        repository::Entity::find()
+            .select_only()
+            .column(repository::Column::OrgId)
+            .filter(repository::Column::OwnerId.eq(user_id))
+            .filter(repository::Column::OrgId.is_not_null())
+            .into_tuple::<i64>()
+            .all(db)
+            .await
+            .context("db: list the orgs whose repositories name the account")?,
+    );
+    Ok(ids)
+}
+
+/// The live organizations in which `user_id` is the only person holding the
 /// `owner` role.
 ///
 /// Membership carries `ON DELETE CASCADE`, so deleting this account would
 /// remove that last role without anything asking: the last-owner rule
-/// [`remove_org_member`] keeps would be bypassed by deleting the account.
+/// [`remove_org_member`] keeps would be bypassed by deleting the account. Of
+/// two owners whose accounts are both being deleted neither counts for the
+/// other.
 pub async fn list_orgs_solely_owned_by(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     user_id: i64,
 ) -> Result<Vec<organization::Model>> {
     let held: Vec<i64> = organization_member::Entity::find()
@@ -648,22 +939,16 @@ pub async fn list_orgs_solely_owned_by(
         .context("db: list orgs the account owns by role")?;
     let mut sole = Vec::new();
     for org_id in held {
-        let others = organization_member::Entity::find()
-            .filter(organization_member::Column::OrgId.eq(org_id))
-            .filter(organization_member::Column::Role.eq("owner"))
-            .filter(organization_member::Column::UserId.ne(user_id))
-            .count(db)
-            .await
-            .context("db: count the org's other owners")?;
-        if others > 0 {
+        if !other_owners(db, org_id, user_id).await?.is_empty() {
             continue;
         }
-        if let Some(org) = get_org(db, org_id)
-            .await?
-            .filter(|org| org.deleted_at.is_none())
-        {
-            sole.push(org);
-        }
+        sole.extend(
+            organization::Entity::find_by_id(org_id)
+                .filter(organization::Column::DeletedAt.is_null())
+                .one(db)
+                .await
+                .context("db: read an org the account owns by role")?,
+        );
     }
     sole.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(sole)

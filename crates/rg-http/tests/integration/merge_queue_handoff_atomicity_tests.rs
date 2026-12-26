@@ -31,6 +31,7 @@ async fn fixture(owner: &'static str, repo_name: &'static str) -> Fixture {
         .bearer_auth(&token)
         .json(&serde_json::json!({
             "branch_name": "main",
+            "require_pr": true,
             "require_approval": true,
             "required_approvals": 1,
         }))

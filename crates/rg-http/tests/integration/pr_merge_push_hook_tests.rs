@@ -982,6 +982,7 @@ async fn assert_auto_merge_toggle_survives_broken_timeline(enable: bool) {
         .bearer_auth(&jwt)
         .json(&serde_json::json!({
             "branch_name": "main",
+            "require_pr": true,
             "require_approval": true,
             "required_approvals": 1,
         }))

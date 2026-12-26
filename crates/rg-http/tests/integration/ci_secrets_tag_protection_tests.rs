@@ -346,7 +346,7 @@ async fn branch_protection_persists_signed_commit_requirement() {
 /// that matters is the re-read, not the status code.
 #[tokio::test]
 async fn branch_protection_patch_actually_writes_the_new_rule() {
-    let (base, _) = spawn_test_app_with_db().await;
+    let (base, db) = spawn_test_app_with_db().await;
     let (owner_token, _) = register_full(&base, "bpatch-owner", "bpatch-owner@example.com").await;
     create_repo(&base, &owner_token, "bpatch").await;
     let client = reqwest::Client::new();
@@ -357,7 +357,7 @@ async fn branch_protection_patch_actually_writes_the_new_rule() {
         .bearer_auth(&owner_token)
         .json(&serde_json::json!({
             "branch_name": "main",
-            "require_pr": false,
+            "require_pr": true,
             "require_signed_commits": false,
             // Left out of the PATCH below, so they double as the check that a
             // partial update does not clobber what it was not asked to touch.
@@ -372,6 +372,15 @@ async fn branch_protection_patch_actually_writes_the_new_rule() {
     let created: serde_json::Value = created.json().await.unwrap();
     let rule_id = created["id"].as_i64().expect("created rule carries an id");
     let created_updated_at = created["updated_at"].as_str().unwrap().to_string();
+    // The PATCH below turns `require_pr` on, so the stored rule has it off: one
+    // an earlier version saved, since these requirements are no longer accepted
+    // without it (card_1b189c69b5ec).
+    sea_orm::ConnectionTrait::execute_unprepared(
+        &db,
+        "UPDATE protected_branches SET require_pr = FALSE",
+    )
+    .await
+    .unwrap();
 
     let patched = client
         .patch(format!("{endpoint}/{rule_id}"))

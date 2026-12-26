@@ -49,7 +49,7 @@
 //! refs, merge-queue groups) are outside both and are left alone. The branches
 //! a pass moves get the hooks that keep derived data in step — open pull
 //! requests' head SHAs, auto-merge and the merge queue — but not the ones a
-//! push announces (`push_hooks::mirror_pass_hooks`, card_dbc5a1debb0a).
+//! push announces (`PostPushContext::spawn_for_mirror_pass`, card_dbc5a1debb0a).
 
 use super::transport::MirrorTransportPolicy;
 use crate::push_hooks::PostPushContext;

@@ -692,9 +692,11 @@ async fn outbox_failure_rolls_back_access_grants_revocations_and_visibility() {
             .unwrap()
             .is_private
     );
-    assert!(org_ops::remove_org_member(&db, org.id, member.id)
-        .await
-        .is_err());
+    assert!(
+        org_ops::remove_org_member(&db, org.id, member.id, member.id)
+            .await
+            .is_err()
+    );
     assert!(org_ops::find_org_member(&db, org.id, member.id)
         .await
         .unwrap()
@@ -771,7 +773,7 @@ async fn removing_organization_membership_erases_team_authority_and_reinvitation
             .await
             .unwrap()
     );
-    crate::org::remove_org_member(&db, org.id, member.id)
+    crate::org::remove_org_member(&db, org.id, member.id, member.id)
         .await
         .unwrap();
     assert!(
@@ -797,7 +799,7 @@ async fn removing_organization_membership_erases_team_authority_and_reinvitation
             .unwrap()
     );
     // Old installations can contain dormant rows: invitation discards those too.
-    crate::org::remove_org_member(&db, org.id, member.id)
+    crate::org::remove_org_member(&db, org.id, member.id, member.id)
         .await
         .unwrap();
     team_member::ActiveModel {

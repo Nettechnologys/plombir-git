@@ -76,6 +76,10 @@ impl TargetOwnerOrSelf for CreateRepoRequest {
     fn target_owner_or_self(&self) -> Option<&str> {
         self.org.as_deref()
     }
+
+    fn new_repo_name(&self) -> Option<&str> {
+        Some(&self.name)
+    }
 }
 
 /// Repository response (matches DB model fields exposed to API).
@@ -836,6 +840,11 @@ impl TargetOwnerOrSelf for ForkRequest {
         self.org.as_deref()
     }
 
+    /// A fork keeps the name of its source.
+    fn new_repo_name(&self) -> Option<&str> {
+        None
+    }
+
     fn from_empty_body() -> Option<Self> {
         Some(Self::default())
     }
@@ -1177,6 +1186,15 @@ pub async fn update_repo_handler(
     for segment in [&owner, &name] {
         if let Err(e) = rg_core::platform::validate_repo_path(segment) {
             return AppError::bad_request(e.to_string()).into_response();
+        }
+    }
+    // Before anything is written, so a refused rename leaves the other fields of
+    // the same patch alone too.
+    if let Some(new_name) = body.name.as_deref().filter(|new_name| *new_name != name) {
+        if let Err(refusal) =
+            super::repo_access::require_rename_to(&state, &repo, actor_id, new_name).await
+        {
+            return refusal.into_response();
         }
     }
     let audit_actor = match rg_core::audit::AuditActor::resolve(&state.db, actor_id).await {

@@ -129,7 +129,7 @@ pub(super) async fn has_this_column(
     ))
 }
 
-fn taken(what: &str, found: &str, wanted: &str) -> DbErr {
+pub(super) fn taken(what: &str, found: &str, wanted: &str) -> DbErr {
     DbErr::Migration(format!(
         "the {what} already exists as `{found}`, where this migration makes it `{wanted}`. It is \
          left as it is and the migration is not recorded as applied: correct or drop it, then \

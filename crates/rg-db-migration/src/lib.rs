@@ -5,8 +5,8 @@
 //! 145 migrations were three quarters of `rg-db`, so every edit to an op or an
 //! entity recompiled them and everything downstream. `rg-db` re-exports what
 //! callers use — `rg_db::run_migrations`, `rg_db::migrations`,
-//! `rg_db::migration_lock`, `rg_db::package_version_key`, `rg_db::prepare_sql` —
-//! so no caller had to change its path.
+//! `rg_db::migration_lock`, `rg_db::package_name_key`,
+//! `rg_db::package_version_key`, `rg_db::prepare_sql` — so no caller had to change its path.
 //!
 //! A migration describes the schema as it was on its date. It therefore never
 //! reaches for `rg-db`'s live entities: a data migration that needs typed
@@ -15,6 +15,7 @@
 pub mod grant_tables;
 pub mod migration_lock;
 pub mod migrations;
+pub mod package_name_key;
 pub mod package_version_key;
 #[doc(hidden)]
 pub mod serialized_user_grants;

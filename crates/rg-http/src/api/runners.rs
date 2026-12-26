@@ -641,7 +641,7 @@ async fn pipeline_finished(
     pipeline: &rg_db::entities::pipeline::Model,
     completed_now: bool,
 ) {
-    if pipeline.status == "success" {
+    if pipeline.status == "success" && rg_core::ci::checks_the_commit(&pipeline.trigger_type) {
         // The graph is committed before success follow-ups can move refs
         // or spawn new work. Re-running this hook remains guarded by the
         // merge/queue operations it evaluates.

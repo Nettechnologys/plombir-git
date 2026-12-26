@@ -211,14 +211,15 @@ jobs:
       - name: Run workspace tests
         run: cargo nextest run --workspace
 
-      # The stock clients against the registry and the LFS API: `docker` and
-      # `git lfs`, not our idea of what they send. `#[ignore]`d because a
-      # developer machine may lack either; this runner has both, and until this
-      # step nothing ran them anywhere (card_7404df85da21).
-      - name: Run stock Docker and Git LFS client tests
+      # The stock clients against the registries and the LFS API: `docker`,
+      # `cargo` and `git lfs`, not our idea of what they send. `#[ignore]`d because a
+      # developer machine may lack one or be offline; this runner has them, and
+      # until this step nothing ran them anywhere (card_7404df85da21).
+      - name: Run stock Docker, Cargo and Git LFS client tests
         run: >-
           cargo nextest run -p rg-http --test integration --run-ignored only
           -E 'test(/^oci_live_client_tests::/) | test(/^lfs_locks_stock_client_tests::/)
+          | test(/^cargo_live_client_tests::/)
           | test(old_url_clone_with_lfs_checks_out_the_file_content)'
 
       # The step model's container half against a real daemon: one container
@@ -497,6 +498,12 @@ jobs:
       - name: Prove racing removals keep a PostgreSQL instance administered
         run: "cargo test -p rg-db -j 6 --test integration last_administrator_guard:: -- --ignored --nocapture"
 
+      - name: Prove an account deletion and an organization handover wait on PostgreSQL
+        run: "cargo test -p rg-db -j 6 --test integration org_member_removal_guards:: -- --ignored --nocapture"
+
+      - name: Prove a member leaving and a repository transfer wait on PostgreSQL
+        run: "cargo test -p rg-db -j 6 --test integration namespace_lock_order:: -- --ignored --nocapture"
+
       # The claim that the migration lock removed the need for `--test-threads=1`
       # on a server backend: this file's tests migrate the same database in
       # parallel, which is exactly what used to collide.
@@ -689,6 +696,12 @@ jobs:
       # administrator on the instance, so the race needs a database with none.
       - name: Prove racing removals keep a MySQL instance administered
         run: "cargo test -p rg-db -j 6 --test integration last_administrator_guard:: -- --ignored --nocapture"
+
+      - name: Prove an account deletion and an organization handover wait on MySQL
+        run: "cargo test -p rg-db -j 6 --test integration org_member_removal_guards:: -- --ignored --nocapture"
+
+      - name: Prove a member leaving and a repository transfer wait on MySQL
+        run: "cargo test -p rg-db -j 6 --test integration namespace_lock_order:: -- --ignored --nocapture"
 
       - name: Prove a parallel rg-db test file migrates MySQL safely
         run: "cargo test -p rg-db -j 6 --test integration password_reset_token_single_use:: -- --nocapture"

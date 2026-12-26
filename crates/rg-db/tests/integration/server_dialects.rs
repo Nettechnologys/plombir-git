@@ -6,10 +6,16 @@
 //! jobs. Without the variable the same assertions run on a throwaway SQLite
 //! file.
 
-use rg_db::entities::repository;
+use rg_db::entities::{
+    commit_status, oauth_account, pipeline, protected_branch, pull_request, release, repository,
+};
+use rg_db::ops::lfs_lock_ops::{self, LockAttempt};
 use rg_db::ops::oci_ops::{self, ManifestInsertOutcome};
-use rg_db::ops::{pipeline_ops, thread_subscription_ops};
-use rg_db::sea_orm::{DatabaseConnection, NotSet, Set};
+use rg_db::ops::{
+    commit_status_ops, oauth_account_ops, package_ops, package_registry_ops, pipeline_ops,
+    protected_branch_ops, pull_request_ops, release_ops, thread_subscription_ops,
+};
+use rg_db::sea_orm::{ActiveModelTrait, DatabaseConnection, NotSet, Set};
 
 struct Fixture {
     db: DatabaseConnection,
@@ -264,4 +270,262 @@ async fn a_job_log_keeps_everything_but_the_nul() {
         Some("one\u{fffd}two\nthree\u{fffd}")
     );
     assert_eq!(slice.total_length, Some(14));
+}
+
+/// Git refs, paths and the ids other systems hand out are compared by their
+/// letters *and* their case. MySQL's default collation folds the case, so a
+/// push to `Feature` found the pull request of `feature`, and a name that
+/// differed only in case could not be stored at all (card_4ca2a54bcbd1).
+///
+/// Every mix-up is collected, so one run names all of them.
+#[tokio::test]
+async fn names_that_differ_in_case_are_different_names_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let (repo_id, user_id) = (fixture.repo_id, fixture.user_id);
+    let now = chrono::Utc::now();
+    let mut mixed: Vec<String> = Vec::new();
+
+    // A pull request belongs to one head branch.
+    pull_request::ActiveModel {
+        repo_id: Set(repo_id),
+        number: Set(1),
+        title: Set("reviewed".to_string()),
+        state: Set("open".to_string()),
+        is_draft: Set(false),
+        auto_merge_enabled: Set(false),
+        author_id: Set(user_id),
+        head_branch: Set("feature".to_string()),
+        base_branch: Set("main".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("open a pull request");
+    let heads = |branch: &'static str| async move {
+        pull_request_ops::list_open_with_head(db, repo_id, branch)
+            .await
+            .expect("find the pull requests of a branch")
+            .len()
+    };
+    assert_eq!(heads("feature").await, 1);
+    if heads("Feature").await != 0 {
+        mixed.push("a push to `Feature` finds the pull request of `feature`".into());
+    }
+
+    // So does a pipeline, and so does its concurrency group.
+    let run = pipeline_ops::create_pipeline(
+        db,
+        repo_id,
+        "3333333333333333333333333333333333333333",
+        "refs/heads/feature",
+        "push",
+        None,
+    )
+    .await
+    .expect("create a pipeline");
+    pipeline::ActiveModel {
+        id: Set(run.id),
+        concurrency_group: Set(Some("deploy".to_string())),
+        ..Default::default()
+    }
+    .update(db)
+    .await
+    .expect("put the pipeline in a group");
+    for (ref_name, expected) in [("refs/heads/feature", 1), ("refs/heads/Feature", 0)] {
+        let found = pipeline_ops::find_active_pipelines_by_ref(db, repo_id, ref_name)
+            .await
+            .expect("find the pipelines of a ref")
+            .len();
+        if found != expected {
+            mixed.push(format!("{found} pipelines on {ref_name}, not {expected}"));
+        }
+    }
+    for (group, expected) in [("deploy", 1), ("Deploy", 0)] {
+        let found = pipeline_ops::find_active_pipelines_by_group(db, repo_id, group)
+            .await
+            .expect("find the pipelines of a group")
+            .len();
+        if found != expected {
+            mixed.push(format!(
+                "{found} pipelines in group {group}, not {expected}"
+            ));
+        }
+    }
+
+    // Two branches can each have a protection rule.
+    for branch in ["stable", "Stable"] {
+        let rule = protected_branch::ActiveModel {
+            repo_id: Set(repo_id),
+            branch_name: Set(branch.to_string()),
+            require_pr: Set(true),
+            require_status_check: Set(false),
+            require_approval: Set(false),
+            allow_force_push: Set(false),
+            require_signed_commits: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        if let Err(error) = protected_branch_ops::create_with_push_grants(db, rule, None).await {
+            mixed.push(format!("protecting {branch}: {error:#}"));
+        }
+    }
+    for branch in ["stable", "Stable", "STABLE"] {
+        let rule = protected_branch_ops::find_by_repo_and_branch(db, repo_id, branch)
+            .await
+            .expect("find the rule of a branch");
+        let found = rule.map(|rule| rule.branch_name);
+        let expected = (branch != "STABLE").then(|| branch.to_string());
+        if found != expected {
+            mixed.push(format!("the rule of {branch} is {found:?}"));
+        }
+    }
+
+    // Two tags can each have a release.
+    for tag in ["v1.0-rc", "v1.0-RC"] {
+        let row = release::ActiveModel {
+            repo_id: Set(repo_id),
+            tag_name: Set(tag.to_string()),
+            target_commitish: Set("main".to_string()),
+            title: Set(tag.to_string()),
+            is_draft: Set(false),
+            is_prerelease: Set(false),
+            author_id: Set(Some(user_id)),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        if let Err(error) = release_ops::create(db, row).await {
+            mixed.push(format!("releasing {tag}: {error:#}"));
+        }
+    }
+
+    // Two files can each be locked.
+    for path in ["art/Logo.psd", "art/logo.psd"] {
+        match lfs_lock_ops::create(db, repo_id, path, None, user_id, now)
+            .await
+            .expect("lock a file")
+        {
+            LockAttempt::Created(_) => {}
+            LockAttempt::Held(lock) => {
+                mixed.push(format!("{path} is held by the lock on {}", lock.path));
+            }
+        }
+    }
+
+    // Two checks can each report on a commit.
+    let sha = "4444444444444444444444444444444444444444";
+    for (context, state) in [("ci/build", "failure"), ("CI/Build", "success")] {
+        let status = commit_status::ActiveModel {
+            repo_id: Set(repo_id),
+            sha: Set(sha.to_string()),
+            state: Set(state.to_string()),
+            context: Set(context.to_string()),
+            description: Set(None),
+            target_url: Set(None),
+            creator_id: Set(Some(user_id)),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        commit_status_ops::create_or_update(db, repo_id, sha, context, status)
+            .await
+            .expect("report a check");
+    }
+    let mut reported: Vec<_> = commit_status_ops::list_by_sha(db, repo_id, sha)
+        .await
+        .expect("list the checks of a commit")
+        .into_iter()
+        .map(|status| (status.context, status.state))
+        .collect();
+    reported.sort();
+    let expected = [("CI/Build", "success"), ("ci/build", "failure")]
+        .map(|(context, state)| (context.to_string(), state.to_string()));
+    if reported != expected {
+        mixed.push(format!("the checks of one commit are {reported:?}"));
+    }
+
+    // Two packages can each have a name.
+    let registry = package_registry_ops::find_or_create(db, repo_id, "npm")
+        .await
+        .expect("create a registry");
+    for name in ["jsonstream", "JSONStream"] {
+        let package = package_ops::find_or_create(db, registry.id, user_id, name, None, None, None)
+            .await
+            .expect("create a package");
+        if package.name != name {
+            mixed.push(format!("publishing {name} landed in {}", package.name));
+        }
+    }
+
+    // An id from another system names one account there.
+    let provider = format!("sso{}", uuid::Uuid::new_v4().simple());
+    oauth_account::ActiveModel {
+        user_id: Set(user_id),
+        provider: Set(provider.clone()),
+        provider_user_id: Set("AbCdEf".to_string()),
+        provider_username: Set("somebody".to_string()),
+        email: Set("somebody@example.com".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("link an external account");
+    for (uid, linked) in [("AbCdEf", true), ("aBcDeF", false)] {
+        let found = oauth_account_ops::find_by_provider_and_uid(db, &provider, uid)
+            .await
+            .expect("find an external account");
+        if found.is_some() != linked {
+            mixed.push(format!("external id {uid} is linked: {}", !linked));
+        }
+    }
+
+    assert!(mixed.is_empty(), "{}", mixed.join("\n"));
+}
+
+/// Cargo and NuGet find a package whatever the case of its name, PyPI whatever
+/// its separators as well. Two first publications under two spellings are
+/// therefore one package, and only the database can hold that against two
+/// servers publishing at once.
+#[tokio::test]
+async fn a_package_name_is_one_package_by_the_rule_of_its_protocol_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let user_id = fixture.user_id;
+    for (package_type, name, again) in [
+        ("cargo", "DemoLib", "demolib"),
+        ("nuget", "Demo.Lib", "demo.lib"),
+        ("pypi", "Demo_Lib", "demo.-lib"),
+    ] {
+        let registry = package_registry_ops::find_or_create(db, fixture.repo_id, package_type)
+            .await
+            .expect("create a registry");
+        let first = package_ops::create(db, registry.id, user_id, name, None, None, None)
+            .await
+            .expect("create a package");
+        // What the loser of a race does: it has read that there is none.
+        match package_ops::create(db, registry.id, user_id, again, None, None, None).await {
+            Ok(second) => panic!("{package_type} has {name} and {} apart", second.name),
+            Err(error) => assert!(rg_db::is_unique_violation(&error), "{error}"),
+        }
+        let found = package_ops::find_or_create(db, registry.id, user_id, again, None, None, None)
+            .await
+            .expect("find the package under its other spelling");
+        assert_eq!((found.id, found.name.as_str()), (first.id, name));
+
+        let race = |name: &'static str| {
+            package_ops::find_or_create(db, registry.id, user_id, name, None, None, None)
+        };
+        let (one, other) = tokio::join!(race("Raced_name"), race("raced_Name"));
+        assert_eq!(
+            one.expect("publish first").id,
+            other.expect("publish at the same time").id,
+            "{package_type}"
+        );
+    }
 }

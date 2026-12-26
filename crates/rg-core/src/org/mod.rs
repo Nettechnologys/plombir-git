@@ -45,6 +45,48 @@ pub async fn report_invalid_visibility(db: &DatabaseConnection) {
     }
 }
 
+/// Whether a member holding `role` may bring a repository into `org` — create
+/// it there, fork or transfer it in, import it.
+///
+/// The one place that decides it, for every door and for the clients the API
+/// tells: a new repository takes a name in the organization's namespace, so it
+/// is a right over the organization and not something membership brings along,
+/// unless an owner has said so for this organization.
+pub fn may_create_repositories(org: &rg_db::entities::organization::Model, role: &str) -> bool {
+    may_reuse_addresses(role) || (org.members_can_create_repos && role == "member")
+}
+
+/// Whether a member holding `role` may give a repository a name that still
+/// leads to another one, left behind by a rename or a transfer.
+///
+/// Whoever follows that address arrives at the new repository from then on
+/// (audit finding F6). That is why `members_can_create_repos` does not reach
+/// this far: it hands out free names.
+pub fn may_reuse_addresses(role: &str) -> bool {
+    matches!(role, "owner" | "admin")
+}
+
+fn check_org_role(role: &str) -> Result<()> {
+    if matches!(role, "owner" | "admin" | "member") {
+        Ok(())
+    } else {
+        Err(crate::error::invalid_request(
+            "role must be 'owner', 'admin', or 'member'",
+        ))
+    }
+}
+
+/// Whether `user_id` is a bot, which no organization may be owned by.
+///
+/// Running an organization asks for a signed-in session and nobody signs in as
+/// a bot, so one owned by a bot can be neither managed nor deleted by anybody
+/// (audit finding F11).
+async fn is_bot(db: &DatabaseConnection, user_id: i64) -> Result<bool> {
+    Ok(rg_db::ops::user_ops::find_by_id(db, user_id)
+        .await?
+        .is_some_and(|user| user.is_bot()))
+}
+
 /// Create a new organization.
 pub async fn create_org(
     db: &DatabaseConnection,
@@ -61,6 +103,13 @@ pub async fn create_org(
 
     // Check visibility
     check_org_visibility(visibility)?;
+
+    if is_bot(db, owner_id).await? {
+        return Err(crate::error::forbidden(
+            "a bot cannot own an organization; create it from a person's account and add the bot \
+             as a member",
+        ));
+    }
 
     // The one answer both the pre-read and a losing insert give, so a caller
     // cannot tell which of the two noticed — and so the response code does not
@@ -98,12 +147,12 @@ pub async fn get_org_by_name(
     org_ops::get_org_by_name(db, name).await
 }
 
-/// List organizations for a user.
-pub async fn list_user_orgs(
+/// The organizations a user is a member of, each with the role they hold in it.
+pub async fn list_user_orgs_with_roles(
     db: &DatabaseConnection,
     user_id: i64,
-) -> Result<Vec<rg_db::entities::organization::Model>> {
-    org_ops::list_user_orgs(db, user_id).await
+) -> Result<Vec<(rg_db::entities::organization::Model, String)>> {
+    org_ops::list_user_orgs_with_roles(db, user_id).await
 }
 
 /// Update an organization.
@@ -113,14 +162,22 @@ pub async fn update_org(
     display_name: Option<&str>,
     description: Option<&str>,
     visibility: Option<&str>,
+    members_can_create_repos: Option<bool>,
 ) -> Result<rg_db::entities::organization::Model> {
     check_org_lengths(display_name, description)?;
     if let Some(visibility) = visibility {
         check_org_visibility(visibility)?;
     }
-    org_ops::update_org(db, id, display_name, description, visibility)
-        .await?
-        .ok_or_else(|| crate::error::not_found("organization"))
+    org_ops::update_org(
+        db,
+        id,
+        display_name,
+        description,
+        visibility,
+        members_can_create_repos,
+    )
+    .await?
+    .ok_or_else(|| crate::error::not_found("organization"))
 }
 
 /// Who is asking for an organization to be deleted.
@@ -411,40 +468,111 @@ async fn release_retirement_claim(db: &DatabaseConnection, id: i64) {
     }
 }
 
+/// The refusal both ways of handing a bot the `owner` role give.
+fn bot_owner_refusal() -> anyhow::Error {
+    crate::error::invalid_request("a bot cannot own an organization; give it another role")
+}
+
+fn last_owner_refusal() -> anyhow::Error {
+    crate::error::conflict(
+        "this is the organization's last owner; give the owner role to another person first",
+    )
+}
+
+fn role_needed_refusal(needed: org_ops::RoleNeeded) -> anyhow::Error {
+    crate::error::forbidden(match needed {
+        org_ops::RoleNeeded::Owner => "only organization owners can do this",
+        org_ops::RoleNeeded::AdminOrOwner => "only organization owners and admins can do this",
+    })
+}
+
 /// Add a member to an organization.
+///
+/// Somebody already in it is a conflict that changes nothing: a role is
+/// changed by [`change_org_member_role`], not by adding the member again.
 pub async fn add_org_member(
     db: &DatabaseConnection,
     org_id: i64,
     user_id: i64,
     role: &str,
 ) -> Result<rg_db::entities::organization_member::Model> {
-    if role != "owner" && role != "admin" && role != "member" {
-        return Err(crate::error::invalid_request(
-            "role must be 'owner', 'admin', or 'member'",
-        ));
+    check_org_role(role)?;
+    if role == "owner" && is_bot(db, user_id).await? {
+        return Err(bot_owner_refusal());
     }
-    let member = org_ops::add_org_member(db, org_id, user_id, role).await?;
+    let member = org_ops::add_org_member(db, org_id, user_id, role)
+        .await
+        .map_err(|error| {
+            if rg_db::is_unique_violation_anyhow(&error) {
+                crate::error::conflict("this user is already a member of the organization")
+            } else {
+                error
+            }
+        })?;
     // Org membership grants access across all org repos — flush perm cache.
     crate::repo::service::invalidate_perm_cache_all(db);
     Ok(member)
 }
 
-/// Remove a member from an organization.
+/// Change a member's role, keeping the membership and the team seats.
+///
+/// `from` is the role the caller saw; one that has changed since is a conflict.
+/// `by` is who asks, and [`org_ops::change_org_member_role`] decides whether
+/// they may. Laying down or taking away the last `owner` role is refused the
+/// way removing that member is.
+pub async fn change_org_member_role(
+    db: &DatabaseConnection,
+    org_id: i64,
+    user_id: i64,
+    from: &str,
+    to: &str,
+    by: i64,
+) -> Result<rg_db::entities::organization_member::Model> {
+    check_org_role(to)?;
+    if to == "owner" && is_bot(db, user_id).await? {
+        return Err(bot_owner_refusal());
+    }
+    let member = match org_ops::change_org_member_role(db, org_id, user_id, from, to, by).await? {
+        org_ops::ChangeOrgMemberRoleOutcome::Changed(member) => member,
+        org_ops::ChangeOrgMemberRoleOutcome::NotMember => {
+            return Err(crate::error::not_found("organization member"));
+        }
+        org_ops::ChangeOrgMemberRoleOutcome::LastOwner => return Err(last_owner_refusal()),
+        org_ops::ChangeOrgMemberRoleOutcome::NotAllowed(needed) => {
+            return Err(role_needed_refusal(needed));
+        }
+        org_ops::ChangeOrgMemberRoleOutcome::Stale => {
+            return Err(crate::error::conflict(
+                "the member's role has just been changed by someone else; look again",
+            ));
+        }
+    };
+    crate::repo::service::invalidate_perm_cache_all(db);
+    Ok(member)
+}
+
+/// Remove a member from an organization, on behalf of `by`: the member, or
+/// somebody whose role lets them.
 ///
 /// The last member holding the `owner` role stays, refused as a conflict: the
 /// organization would be left with nobody who may delete it or give the role
 /// to anyone else. See [`org_ops::remove_org_member`] for what else moves.
-pub async fn remove_org_member(db: &DatabaseConnection, org_id: i64, user_id: i64) -> Result<()> {
-    match org_ops::remove_org_member(db, org_id, user_id).await? {
+pub async fn remove_org_member(
+    db: &DatabaseConnection,
+    org_id: i64,
+    user_id: i64,
+    by: i64,
+) -> Result<()> {
+    match org_ops::remove_org_member(db, org_id, user_id, by).await? {
         org_ops::RemoveOrgMemberOutcome::Removed => {}
         org_ops::RemoveOrgMemberOutcome::NotMember => {
             return Err(crate::error::not_found("organization member"));
         }
         org_ops::RemoveOrgMemberOutcome::LastOwner => {
-            return Err(crate::error::conflict(
-                "this is the organization's last owner; give the owner role to another member \
-                 before removing it",
-            ));
+            return Err(last_owner_refusal());
+        }
+        org_ops::RemoveOrgMemberOutcome::NotAllowed(needed) => {
+            return Err(role_needed_refusal(needed));
         }
     }
     crate::repo::service::invalidate_perm_cache_all(db);
@@ -493,7 +621,17 @@ pub async fn create_team(
         check("name", name, MAX_LINE_CHARS)?;
         check_optional("description", description, MAX_LINE_CHARS)?;
     }
-    org_ops::create_team(db, org_id, name, description, permission).await
+    org_ops::create_team(db, org_id, name, description, permission)
+        .await
+        .map_err(|error| {
+            if rg_db::is_unique_violation_anyhow(&error) {
+                crate::error::conflict(format!(
+                    "the organization already has a team named '{name}'"
+                ))
+            } else {
+                error
+            }
+        })
 }
 
 /// List teams for an organization.
@@ -547,6 +685,9 @@ pub async fn add_team_member(
                     crate::error::invalid_request(
                         "add the user to the organization before adding them to a team",
                     )
+                }
+                None if rg_db::is_unique_violation_anyhow(&error) => {
+                    crate::error::conflict("this user is already a member of the team")
                 }
                 None => error,
             },
@@ -608,8 +749,11 @@ pub async fn notify_membership_change(
         .unwrap_or_else(|| "Someone".to_string());
     let org_name = &org.name;
     let title = match (membership, change) {
-        (Membership::Org { role }, AccessChange::Granted | AccessChange::Changed) => {
+        (Membership::Org { role }, AccessChange::Granted) => {
             format!("{actor} added you to {org_name} as {role}")
+        }
+        (Membership::Org { role }, AccessChange::Changed) => {
+            format!("{actor} changed your role in {org_name} to {role}")
         }
         (Membership::Org { .. }, AccessChange::Revoked) => {
             format!("{actor} removed you from {org_name}")

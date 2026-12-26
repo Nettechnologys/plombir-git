@@ -1069,11 +1069,15 @@ impl PipelineRunner {
 
     /// After a successful pipeline, evaluate auto-merges and the merge queue
     /// for the head commit. These are best-effort side effects: failures are
-    /// logged, never propagated back to the pipeline result.
+    /// logged, never propagated back to the pipeline result. An agent run's
+    /// success is none about its commit and evaluates nothing.
     async fn run_success_followups(&self) -> Result<()> {
         let Some(pipeline) = pipeline_ops::get_pipeline(&self.db, self.pipeline_id).await? else {
             return Ok(());
         };
+        if !rg_core::ci::checks_the_commit(&pipeline.trigger_type) {
+            return Ok(());
+        }
 
         self.post_push_context(&self.storage_root)
             .evaluate_merges_and_spawn_hooks(&self.db, pipeline.repo_id, &pipeline.commit_sha, None)

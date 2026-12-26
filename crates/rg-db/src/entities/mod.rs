@@ -13,6 +13,7 @@ pub mod audit_log;
 pub mod board;
 pub mod board_card;
 pub mod board_column;
+pub mod branch_push;
 pub mod ci_cache_entry;
 pub mod ci_environment;
 pub mod ci_environment_approval;

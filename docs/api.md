@@ -117,8 +117,9 @@ curl -H "Authorization: Bearer ${TOKEN}" "$BASE_URL/api-docs/openapi.json"
 Repository collaborator, organization membership/team, webhook (repository,
 organization and system), mirror, branch/tag protection, CI secret/environment
 writes, repository transfer/deletion and organization deletion require a browser
-login session with fresh sudo proof. A PATCH containing `is_private` (repository)
-or `visibility` (organization) uses the same rule, including a mixed or no-op patch.
+login session with fresh sudo proof. A PATCH containing `is_private` (repository),
+`visibility` or `members_can_create_repos` (organization) uses the same rule,
+including a mixed or no-op patch.
 Admin unlock/account/org/provider/runner deletion and bot deletion are guarded too.
 MFA-enabled accounts must have proved their current factor. Failure is `403` with
 `error.reason = "sudo_required"`; a revoked session is `401 session_revoked`.
@@ -188,5 +189,26 @@ requests at the same time as well. An administrator locked out after failed
 sign-ins still counts. If the only administrator is locked out or cannot sign
 in, run `plombir-git create-admin` on the host to promote or create another.
 
+Where one string names a person (`allowed_push_users`, `allowed_users`,
+`allowed_approvers`, an issue's `assignee`), it is a username, also when it
+consists of digits: `"12345"` is the account called 12345. An id is written
+`"#12345"`, or sent in the field made for it (`allowed_push_user_ids`,
+`allowed_user_ids`, `allowed_approver_ids`, `assignee_id`, `user_id`).
+
 Team membership creation now rejects a user who is not a current organization
 member with `400`; removal from the organization deletes its team grants atomically.
+Adding a user who is already a member of the organization or of the team, and
+creating a team whose name the organization already uses, answer `409` and change
+nothing. `PATCH /orgs/{name}/members/{user_id}` with `{"role": "owner" | "admin" |
+"member"}` changes a role; `DELETE /orgs/{name}/membership` takes the caller out.
+Both ask for the same recent sign-in as the other membership writes, and both
+answer `409` when they would leave the organization without an owner.
+
+`GET /orgs` lists the caller's organizations with `viewer_role` and
+`viewer_can_create_repositories`, and `GET /orgs/{name}` answers a member the same
+two; `POST /repos`, a fork, a transfer or an import into an organization where the
+latter is `false` is refused with `403`. It is `true` for owners and admins, and
+for members once an owner sends `{"members_can_create_repos": true}` to
+`PATCH /orgs/{name}`. Only owners receive that field back; from anybody else a
+patch that contains it is refused whole with `403`. A name that still redirects to
+another repository is refused to a member with `403` even then.
