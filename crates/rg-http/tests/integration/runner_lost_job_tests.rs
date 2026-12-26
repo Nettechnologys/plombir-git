@@ -29,11 +29,11 @@ const ATTEMPT: &str = "x-plombir-git-job-attempt";
 /// How long a test waits for a state the runner has to reach on its own.
 const SETTLE: Duration = Duration::from_secs(30);
 
-struct Seeded {
-    runner_id: i64,
-    token: String,
-    pipeline_id: i64,
-    job_id: i64,
+pub(crate) struct Seeded {
+    pub(crate) runner_id: i64,
+    pub(crate) token: String,
+    pub(crate) pipeline_id: i64,
+    pub(crate) job_id: i64,
 }
 
 /// What a seeded job has besides its script.
@@ -48,7 +48,12 @@ struct Extras {
 }
 
 /// One pending job over a real commit, and a runner registered for it.
-async fn seed(base: &str, db: &rg_db::DatabaseConnection, name: &str, script: &str) -> Seeded {
+pub(crate) async fn seed(
+    base: &str,
+    db: &rg_db::DatabaseConnection,
+    name: &str,
+    script: &str,
+) -> Seeded {
     seed_with(base, db, name, script, Extras::default()).await
 }
 
@@ -144,7 +149,7 @@ impl Seeded {
     }
 
     /// Another pending job of the same repository, for the same runner.
-    async fn next_job(&self, db: &rg_db::DatabaseConnection) -> Self {
+    pub(crate) async fn next_job(&self, db: &rg_db::DatabaseConnection) -> Self {
         let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, self.pipeline_id)
             .await
             .unwrap()
@@ -166,7 +171,7 @@ impl Seeded {
     }
 
     /// Take the job and start it; the attempt it is.
-    async fn begin(&self, base: &str) -> i64 {
+    pub(crate) async fn begin(&self, base: &str) -> i64 {
         let polled = self.poll(base, "none").await.expect("the job");
         assert_eq!(polled["job_id"].as_i64(), Some(self.job_id));
         let attempt = polled["attempt"].as_i64().expect("the attempt");
@@ -197,7 +202,7 @@ impl Seeded {
             .unwrap()
     }
 
-    async fn poll(&self, base: &str, held: &str) -> Option<serde_json::Value> {
+    pub(crate) async fn poll(&self, base: &str, held: &str) -> Option<serde_json::Value> {
         let response = self
             .call(reqwest::Method::GET, base, "jobs/poll?timeout=1", held)
             .await;
@@ -218,7 +223,7 @@ impl Seeded {
     }
 
     /// A report about the job, for the attempt the runner was handed.
-    async fn report(
+    pub(crate) async fn report(
         &self,
         base: &str,
         path: &str,
@@ -236,14 +241,17 @@ impl Seeded {
             .status()
     }
 
-    async fn job(&self, db: &rg_db::DatabaseConnection) -> rg_db::entities::pipeline_job::Model {
+    pub(crate) async fn job(
+        &self,
+        db: &rg_db::DatabaseConnection,
+    ) -> rg_db::entities::pipeline_job::Model {
         rg_db::ops::pipeline_ops::get_job(db, self.job_id)
             .await
             .unwrap()
             .unwrap()
     }
 
-    async fn pipeline_status(&self, db: &rg_db::DatabaseConnection) -> String {
+    pub(crate) async fn pipeline_status(&self, db: &rg_db::DatabaseConnection) -> String {
         rg_db::ops::pipeline_ops::get_pipeline(db, self.pipeline_id)
             .await
             .unwrap()

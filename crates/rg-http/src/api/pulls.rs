@@ -651,6 +651,7 @@ pub async fn update_pr(
 
     match rg_core::pull_request::update_pr(
         &state.db_pools(),
+        &state.repo_root,
         &owner,
         &repo,
         number,

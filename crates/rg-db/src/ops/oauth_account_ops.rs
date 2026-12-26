@@ -4,6 +4,7 @@ use sea_orm::*;
 
 use crate::entities::oauth_account;
 pub use crate::entities::oauth_account::Entity;
+use crate::exact;
 
 /// Find an OAuth account by provider + provider_user_id.
 pub async fn find_by_provider_and_uid(
@@ -12,8 +13,16 @@ pub async fn find_by_provider_and_uid(
     provider_user_id: &str,
 ) -> Result<Option<oauth_account::Model>, DbErr> {
     Entity::find()
-        .filter(oauth_account::Column::Provider.eq(provider))
-        .filter(oauth_account::Column::ProviderUserId.eq(provider_user_id))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            oauth_account::Column::Provider,
+            provider,
+        ))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            oauth_account::Column::ProviderUserId,
+            provider_user_id,
+        ))
         .one(db)
         .await
 }
@@ -31,7 +40,11 @@ pub async fn find_by_user_id(
 
 pub async fn count_by_provider(db: &DatabaseConnection, provider: &str) -> Result<u64, DbErr> {
     Entity::find()
-        .filter(oauth_account::Column::Provider.eq(provider))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            oauth_account::Column::Provider,
+            provider,
+        ))
         .count(db)
         .await
 }

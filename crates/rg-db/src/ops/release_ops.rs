@@ -10,6 +10,7 @@ use crate::entities::release::{
 use crate::entities::release_asset::{
     self, ActiveModel as AssetActiveModel, Entity as AssetEntity, Model as AssetModel,
 };
+use crate::exact;
 
 /// Find a release by ID.
 pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<ReleaseModel>> {
@@ -25,12 +26,20 @@ pub async fn find_by_repo_and_tag(
     repo_id: i64,
     tag_name: &str,
 ) -> Result<Option<ReleaseModel>> {
-    ReleaseEntity::find()
-        .filter(release::Column::RepoId.eq(repo_id))
-        .filter(release::Column::TagName.eq(tag_name))
+    by_tag_query(db.get_database_backend(), repo_id, tag_name)
         .one(db)
         .await
         .context("db: find release by repo and tag")
+}
+
+pub(crate) fn by_tag_query(
+    backend: DbBackend,
+    repo_id: i64,
+    tag_name: &str,
+) -> Select<ReleaseEntity> {
+    ReleaseEntity::find()
+        .filter(release::Column::RepoId.eq(repo_id))
+        .filter(exact::eq(backend, release::Column::TagName, tag_name))
 }
 
 /// The tag every release of a repository is published under — what an import
@@ -184,9 +193,57 @@ pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
     Ok(result.rows_affected > 0)
 }
 
-/// Create a release asset.
+/// An id for the asset `model`, whose bytes have to be stored before its row is
+/// there to be seen.
+///
+/// The row is written and deleted again. What is left of that is the number: no
+/// backend gives it to another row, so a key built from it is this asset's alone.
+pub async fn reserve_asset_id(db: &DatabaseConnection, model: AssetActiveModel) -> Result<i64> {
+    let transaction = db.begin().await.context("db: begin reserve asset id")?;
+    let reserved = model
+        .insert(&transaction)
+        .await
+        .context("db: reserve asset id")?;
+    AssetEntity::delete_by_id(reserved.id)
+        .exec(&transaction)
+        .await
+        .context("db: take back the row of a reserved asset id")?;
+    transaction
+        .commit()
+        .await
+        .context("db: commit reserve asset id")?;
+    Ok(reserved.id)
+}
+
+/// Create a release asset, under the id in `model` if it has one
+/// ([`reserve_asset_id`]). An error that is not [`crate::CommitOutcomeUnknown`]
+/// leaves no row.
 pub async fn create_asset(db: &DatabaseConnection, model: AssetActiveModel) -> Result<AssetModel> {
-    model.insert(db).await.context("db: create asset")
+    let transaction = db.begin().await.context("db: begin create asset")?;
+    let id = match &model.id {
+        ActiveValue::Set(id) => {
+            let id = *id;
+            AssetEntity::insert(model)
+                .exec_without_returning(&transaction)
+                .await
+                .context("db: create asset")?;
+            id
+        }
+        _ => {
+            AssetEntity::insert(model)
+                .exec(&transaction)
+                .await
+                .context("db: create asset")?
+                .last_insert_id
+        }
+    };
+    let created = AssetEntity::find_by_id(id)
+        .one(&transaction)
+        .await
+        .context("db: read the created asset")?
+        .context("db: the created asset cannot be read back")?;
+    crate::commit_transaction(transaction, "db: commit create asset").await?;
+    Ok(created)
 }
 
 /// List assets for a release.

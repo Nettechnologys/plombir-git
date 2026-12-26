@@ -286,18 +286,26 @@ pub async fn find_cache_entry(
 
 /// Check whether one repository's metadata still owns an exact cache archive.
 ///
-/// Startup publication recovery is the only caller. The archive name is
+/// Publication recovery is the only caller. The archive name is
 /// request-private, but it is still scoped by `repo_id` here so this primitive
 /// cannot accidentally turn a path copied from one repository into ownership
 /// proof supplied by another.
+///
+/// The name decides, not the path to it: a row keeps the directory as its
+/// writer spelled it, and that can differ from how the caller spells it.
 pub async fn exists_by_file_path(
     db: &DatabaseConnection,
     repo_id: i64,
     file_path: &str,
 ) -> Result<bool> {
+    let name = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
     let named = Condition::all()
         .add(ci_cache_entry::Column::RepoId.eq(repo_id))
-        .add(ci_cache_entry::Column::FilePath.eq(file_path));
+        .add(
+            Condition::any()
+                .add(ci_cache_entry::Column::FilePath.eq(file_path))
+                .add(ci_cache_entry::Column::FilePath.ends_with(format!("/{name}"))),
+        );
     Ok(crate::find_decided::<ci_cache_entry::Entity>(db, named)
         .await
         .context("db: find CI cache entry by file path")?

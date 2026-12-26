@@ -426,7 +426,7 @@ where
     let ceiling = usize::try_from(size)
         .unwrap_or(usize::MAX)
         .min(LFS_OBJECT_MAX_BYTES);
-    let mut spool = ObjectSpool::create(path, ceiling).await?;
+    let mut spool = ObjectSpool::create(path, ceiling, ctx.repo.id).await?;
     let mut refusal = None;
     loop {
         let packet = match read_packet(reader).await {
@@ -485,9 +485,8 @@ where
         ctx.storage,
         ctx.limits,
         UploadTarget {
+            repo_root: ctx.repo_root,
             repo_id: ctx.repo.id,
-            owner: ctx.owner,
-            repo: ctx.repo_name,
             oid,
         },
         spooled,
@@ -798,6 +797,9 @@ fn refusal_for(error: &anyhow::Error) -> Refusal {
     }
     if let Some(conflict) = error.downcast_ref::<Conflict>() {
         return Refusal::new(409, conflict.message.clone());
+    }
+    if let Some(in_use) = error.downcast_ref::<crate::operation_lock::RepositoryInUse>() {
+        return Refusal::new(503, in_use.to_string());
     }
     if error.downcast_ref::<NotFound>().is_some()
         || matches!(
@@ -1335,6 +1337,13 @@ mod tests {
         };
         let (served, ()) = tokio::join!(serve(server, &ctx), script(client));
         served
+    }
+
+    /// Nothing is wrong with the server, which is what a `500` would say.
+    #[test]
+    fn an_object_for_a_repository_in_use_is_to_be_sent_again() {
+        let in_use = anyhow::Error::from(crate::operation_lock::RepositoryInUse).context("store");
+        assert_eq!(refusal_for(&in_use).code, 503);
     }
 
     #[tokio::test]

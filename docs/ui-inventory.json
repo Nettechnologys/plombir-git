@@ -25141,7 +25141,7 @@
         {
           "tag": "a",
           "label": "←",
-          "line": 173,
+          "line": 174,
           "via": null,
           "href": "/admin",
           "handler": null,
@@ -25151,7 +25151,7 @@
         {
           "tag": "select",
           "label": "",
-          "line": 180,
+          "line": 181,
           "via": null,
           "href": null,
           "handler": "applyFilter",
@@ -25181,7 +25181,7 @@
         {
           "tag": "select",
           "label": ")}",
-          "line": 185,
+          "line": 186,
           "via": null,
           "href": null,
           "handler": "applyFilter",
@@ -25207,7 +25207,7 @@
         {
           "tag": "button",
           "label": "i18n:admin.audit.clear_filters",
-          "line": 192,
+          "line": 193,
           "via": null,
           "href": null,
           "handler": "clearFilters",
@@ -25233,7 +25233,7 @@
         {
           "tag": "button",
           "label": "i18n:admin.audit.fields.details",
-          "line": 248,
+          "line": 249,
           "via": null,
           "href": null,
           "handler": "() => openDetail(log)",
@@ -25263,7 +25263,7 @@
         {
           "tag": "button",
           "label": "i18n:common.prev_arrow",
-          "line": 261,
+          "line": 262,
           "via": null,
           "href": null,
           "handler": "prevPage",
@@ -25289,7 +25289,7 @@
         {
           "tag": "button",
           "label": "i18n:common.next_arrow",
-          "line": 263,
+          "line": 264,
           "via": null,
           "href": null,
           "handler": "nextPage",
@@ -25315,7 +25315,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 321,
+          "line": 322,
           "via": null,
           "href": null,
           "handler": "closeDetail",
@@ -25794,7 +25794,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 147,
+          "line": 152,
           "via": null,
           "href": null,
           "handler": "() => confirmDelete(org)",
@@ -25804,7 +25804,7 @@
         {
           "tag": "button",
           "label": "i18n:common.prev_arrow",
-          "line": 157,
+          "line": 162,
           "via": null,
           "href": null,
           "handler": "prevPage",
@@ -25829,7 +25829,7 @@
         {
           "tag": "button",
           "label": "i18n:common.next_arrow",
-          "line": 159,
+          "line": 164,
           "via": null,
           "href": null,
           "handler": "nextPage",
@@ -25854,7 +25854,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 177,
+          "line": 182,
           "via": null,
           "href": null,
           "handler": "handleDelete",
@@ -25902,7 +25902,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 180,
+          "line": 185,
           "via": null,
           "href": null,
           "handler": "() => showDeleteConfirm = false",

@@ -905,14 +905,7 @@ pub(crate) fn parse_token_expiration(
     let Some(value) = value else {
         return Ok(None);
     };
-    let expires_at = chrono::DateTime::parse_from_rfc3339(value)
-        .map_err(|_| {
-            AppError::bad_request(
-                "expires_at must be an RFC 3339 timestamp with an offset, \
-                 e.g. 2030-01-01T00:00:00Z",
-            )
-        })?
-        .with_timezone(&chrono::Utc);
+    let expires_at = crate::instants::parse("expires_at", value)?;
     // A token shown once and dead from the start is a mistake in the date.
     if expires_at <= chrono::Utc::now() {
         return Err(AppError::bad_request("expires_at is already in the past"));

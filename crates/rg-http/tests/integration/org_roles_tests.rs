@@ -864,6 +864,13 @@ async fn a_right_that_changed_on_the_way_is_not_acted_on() {
             // On one connection: another one of the pool may still remember the
             // trigger dropped here, and refuses to create it a second time.
             let transaction = db.begin().await.expect("take one connection");
+            // The first statement has to write, or SQLite lets another writer
+            // in and then refuses this one. Dropping a trigger that is not
+            // there writes nothing.
+            transaction
+                .execute_unprepared("UPDATE organizations SET id = id WHERE 1 = 0")
+                .await
+                .expect("take the write lock");
             transaction
                 .execute_unprepared("DROP TRIGGER IF EXISTS meanwhile")
                 .await

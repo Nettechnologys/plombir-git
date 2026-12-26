@@ -47,9 +47,15 @@ impl Default for TrustedImportOrigins {
 pub struct ImportApiDestination {
     base_url: String,
     builder: reqwest::ClientBuilder,
+    budget: crate::clone_budget::CloneBudget,
 }
 
 impl ImportApiDestination {
+    /// What all the answers of this API may come to together.
+    pub(crate) fn budget(&self) -> crate::clone_budget::CloneBudget {
+        self.budget
+    }
+
     pub(crate) fn into_parts(self) -> (String, reqwest::ClientBuilder) {
         (self.base_url, self.builder)
     }
@@ -147,6 +153,7 @@ impl TrustedImportOrigins {
         Ok(ImportApiDestination {
             base_url: trimmed.to_owned(),
             builder,
+            budget: self.clone_budget,
         })
     }
 

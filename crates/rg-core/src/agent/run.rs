@@ -488,7 +488,11 @@ pub(super) async fn reserve_in(
             // The same assignment written once already (a retried commit):
             // that run is this one, not a second one.
             if let Some(existing) = agent_run::Entity::find()
-                .filter(agent_run::Column::TriggerKey.eq(trigger_key))
+                .filter(rg_db::exact::eq(
+                    txn.get_database_backend(),
+                    agent_run::Column::TriggerKey,
+                    trigger_key,
+                ))
                 .one(txn)
                 .await
                 .context("db: look up an agent run by its trigger")?

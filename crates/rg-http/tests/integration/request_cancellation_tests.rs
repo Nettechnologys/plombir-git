@@ -21,6 +21,12 @@
 //!
 //! The request is destroyed while the second hold is on, and only then is the
 //! operation let go.
+//!
+//! A comment, an issue or a grant moves no ref, and what follows it — the
+//! webhook, the people it mentions, the row of the audit log — was lost just the
+//! same (card_1087254d08d2). [`Fixture::cut_once_written`] is for those: it takes
+//! the request forward one step at a time and drops it at the first one after
+//! which the database holds what was asked for.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -31,7 +37,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Request};
-use sea_orm::TransactionTrait as _;
+use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _, TransactionTrait as _};
 use tower::ServiceExt as _;
 
 use crate::common::{
@@ -392,6 +398,97 @@ impl Fixture {
         }
     }
 
+    /// Send `request` and hang up as soon as `written` says that what it asks for
+    /// is in the database.
+    async fn cut_once_written(&self, request: Request<Body>, written: impl AsyncFn() -> bool) {
+        let mut response =
+            Box::pin(rg_http::create_router_for_test(self.state.clone()).oneshot(request));
+        let cut = async {
+            loop {
+                // Nobody else polls the request, so it stands still while the
+                // database is looked at.
+                let step =
+                    std::future::poll_fn(|context| Poll::Ready(response.as_mut().poll(context)));
+                if let Poll::Ready(answer) = step.await {
+                    let status = answer.unwrap().status();
+                    assert!(status.is_success(), "the request was refused: {status}");
+                    return;
+                }
+                if written().await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(STEP, cut)
+            .await
+            .expect("the request never wrote what it was asked for");
+        drop(response);
+    }
+
+    /// Why `onlooker` was told of something, of every notification that says so.
+    async fn reasons_the_watcher_was_told(&self) -> Vec<String> {
+        rg_db::ops::notification_ops::list_notifications_paginated(
+            &self.db,
+            self.watcher_id,
+            false,
+            0,
+            100,
+        )
+        .await
+        .expect("list the watcher's notifications")
+        .0
+        .into_iter()
+        .filter_map(|notification| notification.reason)
+        .collect()
+    }
+
+    /// How many rows of the audit log say `action`.
+    async fn audited(&self, action: &str) -> usize {
+        rg_db::entities::audit_log::Entity::find()
+            .filter(rg_db::entities::audit_log::Column::Action.eq(action))
+            .all(&self.db)
+            .await
+            .expect("read the audit log")
+            .len()
+    }
+
+    /// Subscribe a webhook to `event`.
+    async fn webhook_on(&self, event: &str) -> i64 {
+        let repo_id = self.repo_id().await;
+        rg_core::webhook::service::create_webhook(
+            &self.db,
+            repo_id,
+            &rg_core::webhook::service::CreateWebhookRequest {
+                url: "https://hooks.example.invalid/plombir-git".to_string(),
+                content_type: None,
+                secret: None,
+                active: Some(true),
+                events: vec![event.to_string()],
+            },
+            crate::common::TEST_ENCRYPTION_KEY,
+            rg_core::webhook::transport::WebhookTransportPolicy::default(),
+        )
+        .await
+        .expect("register a webhook")
+        .id
+    }
+
+    async fn deliveries(&self, webhook_id: i64) -> usize {
+        rg_core::webhook::service::list_deliveries(&self.db, webhook_id)
+            .await
+            .expect("list webhook deliveries")
+            .len()
+    }
+
+    async fn repo_id(&self) -> i64 {
+        rg_core::repo::service::find_repo_by_owner_name(&self.db, "cutter", "work")
+            .await
+            .expect("look the repository up")
+            .expect("the repository exists")
+            .id
+    }
+
     /// The shutdown drain of `rg_http::run`: whatever is not on the tracker is
     /// what a stop would sever, so it is not waited for here either.
     async fn drain(&self) {
@@ -401,6 +498,17 @@ impl Fixture {
             .await
             .expect("the delivery tracker drains");
         tracker.reopen();
+        // Notifications and most webhooks go through the tracker of the process,
+        // which in the server is the same one. Another test of this binary may
+        // be using it, so it is watched and not closed.
+        let process = rg_core::task_tracker::delivery_tracker();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while !process.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the delivery tracker of the process drains");
     }
 
     /// The pipeline a moved `main` owes, and everything
@@ -791,4 +899,322 @@ async fn an_http_push_outlives_the_client_that_sent_it() {
         0,
         "the finished push left its staged body behind"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mention_in_an_issue_comment_outlives_the_client_that_wrote_it() {
+    let fixture = Fixture::new().await;
+    fixture
+        .done("POST", "issues", serde_json::json!({"title": "cut me"}))
+        .await;
+    fixture.drain().await;
+
+    let request = fixture.api_request(
+        "POST",
+        "issues/1/comments",
+        serde_json::json!({"body": "@onlooker have a look"}),
+    );
+    fixture
+        .cut_once_written(request, async || {
+            !rg_db::entities::issue_comment::Entity::find()
+                .all(&fixture.db)
+                .await
+                .expect("read the comments")
+                .is_empty()
+        })
+        .await;
+    fixture.drain().await;
+
+    assert_eq!(fixture.reasons_the_watcher_was_told().await, ["mention"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_opened_or_changed_issue_owes_outlives_its_client() {
+    let fixture = Fixture::new().await;
+    let title = async || {
+        rg_db::entities::issue::Entity::find()
+            .one(&fixture.db)
+            .await
+            .expect("read the issue")
+            .map(|issue| issue.title)
+    };
+
+    let request = fixture.api_request(
+        "POST",
+        "issues",
+        serde_json::json!({"title": "cut me", "body": "@onlooker have a look"}),
+    );
+    fixture
+        .cut_once_written(request, async || title().await.is_some())
+        .await;
+    fixture.drain().await;
+    assert_eq!(fixture.reasons_the_watcher_was_told().await, ["mention"]);
+
+    // One row per thread: being assigned rewrites the one that is there.
+    let request = fixture.api_request(
+        "PATCH",
+        "issues/1",
+        serde_json::json!({"title": "cut me again", "assignee": "onlooker"}),
+    );
+    fixture
+        .cut_once_written(request, async || {
+            title().await.as_deref() == Some("cut me again")
+        })
+        .await;
+    fixture.drain().await;
+    assert_eq!(fixture.reasons_the_watcher_was_told().await, ["assigned"]);
+}
+
+/// The bot of a pull request is asked for its next round by a line comment too.
+/// It has no profile here, so what it does is refuse — and say so in the audit
+/// log, which is where the test looks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_mentioned_in_a_line_comment_hears_of_it_without_the_client() {
+    let mut fixture = Fixture::new().await;
+    fixture.state.agents_enabled = true;
+    let created = reqwest::Client::new()
+        .post(format!("{}/api/v1/users/bots", fixture.base))
+        .bearer_auth(&fixture.owner_token)
+        .json(&serde_json::json!({"username": "helper", "display_name": "Helper"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201, "{}", created.text().await.unwrap());
+    fixture
+        .done(
+            "POST",
+            "collaborators",
+            serde_json::json!({"username": "helper", "permission": "write"}),
+        )
+        .await;
+    git(
+        &["branch", "agent/helper/1-fix", "feature"],
+        Some(&fixture.bare),
+    );
+    fixture
+        .done(
+            "POST",
+            "pulls",
+            serde_json::json!({"title": "cut me", "head": "agent/helper/1-fix", "base": "main"}),
+        )
+        .await;
+    let bot = rg_db::ops::user_ops::find_by_username(&fixture.db, "helper")
+        .await
+        .expect("look the bot up")
+        .expect("the bot exists");
+    rg_db::entities::pull_request::Entity::update_many()
+        .col_expr(
+            rg_db::entities::pull_request::Column::AuthorId,
+            sea_orm::sea_query::Expr::value(bot.id),
+        )
+        .exec(&fixture.db)
+        .await
+        .expect("make the pull request the bot's");
+    fixture.drain().await;
+
+    let request = fixture.api_request(
+        "POST",
+        "pulls/1/comments",
+        serde_json::json!({
+            "path": "feature.txt", "line": 1, "side": "RIGHT",
+            "body": "@helper this line is wrong",
+        }),
+    );
+    fixture
+        .cut_once_written(request, async || {
+            !rg_db::entities::review_comment::Entity::find()
+                .all(&fixture.db)
+                .await
+                .expect("read the comments")
+                .is_empty()
+        })
+        .await;
+    fixture.drain().await;
+
+    assert_eq!(fixture.audited("agent.run_refused").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_a_pull_request_is_on_its_timeline_whether_or_not_the_client_stays() {
+    let fixture = Fixture::new().await;
+    fixture.open_pull_request().await;
+
+    let request = fixture.api_request("PATCH", "pulls/1", serde_json::json!({"state": "closed"}));
+    fixture
+        .cut_once_written(request, async || {
+            fixture.pull_request().await.state == "closed"
+        })
+        .await;
+    fixture.drain().await;
+
+    let pull_request = fixture.pull_request().await;
+    let events = rg_db::ops::pr_event_ops::list_by_pr(&fixture.db, pull_request.id)
+        .await
+        .expect("read the timeline");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "pull_request_closed"),
+        "{events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wiki_page_is_announced_after_its_author_has_left() {
+    let fixture = Fixture::new().await;
+    let webhook = fixture.webhook_on("wiki.created").await;
+
+    let request = fixture.api_request(
+        "POST",
+        "wiki",
+        serde_json::json!({"title": "Home", "content": "hello"}),
+    );
+    fixture
+        .cut_once_written(request, async || {
+            !rg_db::entities::wiki_page::Entity::find()
+                .all(&fixture.db)
+                .await
+                .expect("read the wiki")
+                .is_empty()
+        })
+        .await;
+    fixture.drain().await;
+
+    assert_eq!(fixture.deliveries(webhook).await, 1);
+}
+
+/// A runner that is restarted right after its last job reported it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_pipeline_is_announced_after_its_runner_has_left() {
+    use rg_db::ops::pipeline_ops;
+
+    let fixture = Fixture::new().await;
+    let webhook = fixture.webhook_on("ci.status").await;
+    let repo_id = fixture.repo_id().await;
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        &fixture.db,
+        repo_id,
+        "leaving",
+        "[]",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("register a runner");
+    let pipeline = pipeline_ops::create_pipeline(
+        &fixture.db,
+        repo_id,
+        &fixture.tip("feature"),
+        "refs/heads/feature",
+        "push",
+        None,
+    )
+    .await
+    .expect("create a pipeline");
+    let stage = pipeline_ops::create_stage(&fixture.db, pipeline.id, "test", 0)
+        .await
+        .expect("create a stage");
+    let job = pipeline_ops::create_job(
+        &fixture.db,
+        stage.id,
+        "test",
+        "true",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("create a job");
+    pipeline_ops::assign_job(&fixture.db, job.id, runner.id)
+        .await
+        .expect("assign the job");
+
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/api/v1/runners/{}/jobs/{}/finish",
+            runner.id, job.id
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {runner_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"status":"success","exit_code":0}"#))
+        .unwrap();
+    fixture
+        .cut_once_written(request, async || {
+            pipeline_ops::get_pipeline(&fixture.db, pipeline.id)
+                .await
+                .expect("read the pipeline")
+                .is_some_and(|pipeline| pipeline.status == "success")
+        })
+        .await;
+    fixture.drain().await;
+
+    assert_eq!(fixture.deliveries(webhook).await, 1);
+}
+
+/// Whoever hangs up in time must not change who may do what, or delete what
+/// somebody wrote, without a trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_audit_log_does_not_depend_on_the_client_staying() {
+    let fixture = Fixture::new().await;
+
+    let request = fixture.api_request(
+        "POST",
+        "collaborators",
+        serde_json::json!({"username": "onlooker", "permission": "write"}),
+    );
+    fixture
+        .cut_once_written(request, async || {
+            !rg_db::entities::repo_collaborator::Entity::find()
+                .all(&fixture.db)
+                .await
+                .expect("read the collaborators")
+                .is_empty()
+        })
+        .await;
+    fixture.drain().await;
+    assert_eq!(fixture.audited("repo.add_collaborator").await, 1);
+
+    // This one names its actor only after the comment is gone.
+    fixture
+        .done("POST", "issues", serde_json::json!({"title": "cut me"}))
+        .await;
+    let comment = fixture
+        .done(
+            "POST",
+            "issues/1/comments",
+            serde_json::json!({"body": "gone in a moment"}),
+        )
+        .await;
+    fixture.drain().await;
+    let request = fixture.api_request(
+        "DELETE",
+        &format!("issues/comments/{}", comment["id"]),
+        serde_json::json!({}),
+    );
+    fixture
+        .cut_once_written(request, async || {
+            rg_db::entities::issue_comment::Entity::find()
+                .all(&fixture.db)
+                .await
+                .expect("read the comments")
+                .is_empty()
+        })
+        .await;
+    fixture.drain().await;
+    let written = rg_db::entities::audit_log::Entity::find()
+        .filter(rg_db::entities::audit_log::Column::Action.eq("issue_comment.delete"))
+        .all(&fixture.db)
+        .await
+        .expect("read the audit log");
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].username.as_deref(), Some("cutter"));
 }

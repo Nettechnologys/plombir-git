@@ -10,12 +10,13 @@ use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use super::pack_end::OnePack;
+use super::push_checks::{commits_named, tip_kinds, Move, PushedHistory, Suspects};
 use super::ClientRefusal;
 use crate::pkt_line::{read_pkt_line, write_flush, write_pkt_line, PktLine};
 use crate::refname::{check_new_refname_length, validate_refname};
 use crate::sideband;
 
-const NULL_SHA1: &str = "0000000000000000000000000000000000000000";
+pub(super) const NULL_SHA1: &str = "0000000000000000000000000000000000000000";
 
 /// The `ng` reason for a push into one of the server's own namespaces — see
 /// [`crate::ref_advertisement::is_server_owned`].
@@ -73,11 +74,11 @@ pub struct RefUpdate {
 
 /// Everything the transport decided about one pusher before the push is read.
 ///
-/// Loaded once per push by the caller — branch and tag protection, the
-/// repository's pull mirror, the LFS locks other people hold — and enforced
-/// here, so HTTP and SSH cannot drift apart. `Default` is "no policy applies",
-/// which a caller may legitimately know; it is not the same as a caller that
-/// never asked (card_6cb7471a52b2).
+/// Loaded by the caller — branch and tag protection, the repository's pull
+/// mirror, the LFS locks other people hold — and enforced here, so HTTP and SSH
+/// cannot drift apart. `Default` is "no policy applies", which a caller may
+/// legitimately know; it is not the same as a caller that never asked
+/// (card_6cb7471a52b2).
 #[derive(Clone, Debug, Default)]
 pub struct PushPolicy {
     /// `(pattern, message)` pairs: an update whose ref matches a pattern (see
@@ -109,20 +110,47 @@ pub struct PushPolicy {
     /// What the caller has to have written down before any ref moves. A push it
     /// fails moves none.
     pub before_publish: Option<std::sync::Arc<dyn BeforePublish>>,
+    /// For a policy loaded long before the push arrives: asked once all of it
+    /// has been read, and what it answers is what the refs are held to.
+    pub reload: Option<std::sync::Arc<dyn ReloadPolicy>>,
 }
+
+/// Decides again what a push may do ([`PushPolicy::reload`]).
+pub trait ReloadPolicy: Send + Sync + std::fmt::Debug {
+    /// The policy that stands now, or why this pusher may push nothing here any
+    /// more, in words for the pusher. An error is the server's failure.
+    fn reload(&self) -> ReloadedPolicy<'_>;
+}
+
+/// What [`ReloadPolicy::reload`] answers.
+pub type ReloadedPolicy<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<std::result::Result<PushPolicy, String>>>
+            + Send
+            + 'a,
+    >,
+>;
 
 /// The caller's own step between the last check of a push and its first ref
 /// write ([`PushPolicy::before_publish`]).
 pub trait BeforePublish: Send + Sync + std::fmt::Debug {
-    /// `updates` are all the updates of the push, each with the verdict the
-    /// checks left it: only the `ok` ones are about to be written, and any of
-    /// those can still fail. An error is the server's failure, not a refusal of
-    /// the push.
+    /// `updates` are all the updates of the push to the repository at
+    /// `repo_path`, each with the verdict the checks left it: only the `ok` ones
+    /// are about to be written, and any of those can still fail. The step may
+    /// refuse one itself, by its status and message. An error is the server's
+    /// failure, not a refusal of the push.
+    ///
+    /// What comes back is dropped once the refs are written, or are known not to
+    /// be: a lock the step judged them under.
     fn before_publish<'a>(
         &'a self,
-        updates: &'a [RefUpdate],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+        repo_path: &'a Path,
+        updates: &'a mut [RefUpdate],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<HeldWhilePublishing>> + Send + 'a>>;
 }
+
+/// What a [`BeforePublish`] step holds until the refs of the push are written.
+pub type HeldWhilePublishing = Option<Box<dyn Send>>;
 
 /// One path locked by another person, as [`PushPolicy::foreign_locks`] carries
 /// it.
@@ -954,13 +982,13 @@ where
     let writes_objects = updates
         .iter()
         .any(|update| update.status == "ok" && update.new_sha != NULL_SHA1);
-    if !writes_objects {
+    let incoming = if !writes_objects {
         // Nothing accepted needs the pack. Read it anyway when one is coming,
         // so the client is never left writing into a socket nobody reads.
         if pack_follows {
             drain_pack(reader).await?;
         }
-        updates = check_and_write_refs(repo_path, updates, policy, None, Some(applied)).await?;
+        None
     } else {
         let quarantine_repo = repo_path.to_path_buf();
         let incoming = tokio::task::spawn_blocking(move || IncomingObjects::new(&quarantine_repo))
@@ -993,11 +1021,25 @@ where
             tracing::warn!(refusal = %reason, "git receive-pack pack refused");
             return Ok(refused_push(updates, report, reason));
         }
-        updates =
-            check_and_write_refs(repo_path, updates, policy, Some(incoming), Some(applied)).await?;
-        if shallow {
-            name_shallow_updates(&mut updates);
-        }
+        Some(incoming)
+    };
+
+    // Everything of the client's has been read: from here on the push takes as
+    // long as the server does.
+    let reloaded = match &policy.reload {
+        Some(source) => match source.reload().await? {
+            Ok(current) => {
+                updates = enforce_ref_rules_off_worker(repo_path, updates, &current).await?;
+                Some(current)
+            }
+            Err(reason) => return Ok(refused_push(updates, report, reason)),
+        },
+        None => None,
+    };
+    let policy = reloaded.as_ref().unwrap_or(policy);
+    updates = check_and_write_refs(repo_path, updates, policy, incoming, Some(applied)).await?;
+    if shallow && writes_objects {
+        name_shallow_updates(&mut updates);
     }
 
     // Point of no return crossed: the refs above are written and the caller's
@@ -1092,28 +1134,40 @@ async fn check_and_write_refs(
         .await;
     }
 
-    if let Some(step) = &policy.before_publish {
-        step.before_publish(&updates)
+    let held = match &policy.before_publish {
+        Some(step) => step
+            .before_publish(repo_path, &mut updates)
             .await
-            .context("the push was not recorded, so none of its refs moved")?;
-    }
+            .context("the push was not recorded, so none of its refs moved")?,
+        None => None,
+    };
 
     publish_ref_updates_with(
         repo_path.to_path_buf(),
         updates,
         incoming,
         applied.cloned(),
+        held,
         || {},
     )
     .await
 }
 
-fn write_ref_updates(repo: &Path, updates: &mut [RefUpdate]) {
-    for update in updates {
-        if update.status != "ok" {
-            continue;
-        }
-        match update_ref(repo, &update.refname, &update.old_sha, &update.new_sha) {
+fn write_ref_updates(repo_path: &Path, updates: &mut [RefUpdate]) {
+    let mut accepted = updates
+        .iter_mut()
+        .filter(|update| update.status == "ok")
+        .peekable();
+    if accepted.peek().is_none() {
+        return;
+    }
+    let repo = crate::repository::open(repo_path).context("failed to open repository");
+    for update in accepted {
+        let written = match &repo {
+            Ok(repo) => update_ref(repo, &update.refname, &update.old_sha, &update.new_sha),
+            Err(error) => Err(anyhow::anyhow!("{error}")),
+        };
+        match written {
             Ok(()) => update.message = "ok".to_string(),
             Err(error) => {
                 update.status = "error".to_string();
@@ -1131,6 +1185,7 @@ async fn publish_ref_updates_with<F>(
     mut updates: Vec<RefUpdate>,
     incoming: Option<IncomingObjects>,
     applied: Option<AppliedRefUpdates>,
+    held: HeldWhilePublishing,
     before: F,
 ) -> Result<Vec<RefUpdate>>
 where
@@ -1146,6 +1201,8 @@ where
         }
 
         write_ref_updates(&repo, &mut updates);
+        // Here, and not where the push waits: that one may be gone by now.
+        drop(held);
         if let Some(applied) = applied {
             applied.record(&updates);
             // On every other way out it goes with the closure that owns it.
@@ -1526,19 +1583,105 @@ fn unsigned_commit_for_required_signature_with_env(
     }
 
     for commit in commits.stdout_str().lines() {
-        let verification = verifier
-            .check_commit(repo_path, commit, env)
-            .and_then(|check| signature_is_cryptographically_valid(&check.status))
-            .map_err(|source| RequiredSignatureError::Verification {
-                commit: commit.to_string(),
-                source,
-            })?;
-        if !verification {
+        if !has_valid_signature(&verifier, repo_path, commit, env)? {
             return Ok(Some(commit.to_string()));
         }
     }
 
     Ok(None)
+}
+
+fn has_valid_signature(
+    verifier: &crate::signatures::SignatureVerifier,
+    repo_path: &Path,
+    commit: &str,
+    env: &[(&str, &str)],
+) -> std::result::Result<bool, RequiredSignatureError> {
+    verifier
+        .check_commit(repo_path, commit, env)
+        .and_then(|check| signature_is_cryptographically_valid(&check.status))
+        .map_err(|source| RequiredSignatureError::Verification {
+            commit: commit.to_string(),
+            source,
+        })
+}
+
+/// The first commit without a valid signature that each of `moves` brings to its
+/// ref, in their order: [`unsigned_commit_for_required_signature_with_env`] for
+/// many refs, with the history read once and no commit verified twice.
+///
+/// An error means that nothing was found out, and every ref is to be asked about
+/// by itself.
+fn unsigned_commits_brought(
+    repo_path: &Path,
+    moves: &[Move<'_>],
+    keys: &[crate::signatures::RegisteredSigningKey],
+    env: &[(&str, &str)],
+) -> Result<Vec<std::result::Result<Option<String>, RequiredSignatureError>>> {
+    let (olds, news) = named_commits(repo_path, moves, env)?;
+    let olds: Vec<Option<&str>> = moves
+        .iter()
+        .zip(&olds)
+        .map(|((old, _), named)| {
+            if *old == NULL_SHA1 {
+                Some(NULL_SHA1)
+            } else {
+                named.as_deref()
+            }
+        })
+        .collect();
+    let known: Vec<Move<'_>> = olds
+        .iter()
+        .zip(&news)
+        .filter_map(|(old, new)| Some(((*old)?, new.as_deref()?)))
+        .collect();
+    let brought = if known.is_empty() {
+        Vec::new()
+    } else {
+        let verifier = crate::signatures::SignatureVerifier::new(keys)?;
+        // Whether a commit is well signed, or why that could not be found out.
+        let mut verdicts: std::collections::HashMap<String, std::result::Result<bool, String>> =
+            std::collections::HashMap::new();
+        PushedHistory::read(repo_path, &known, env)?.first_brought(&known, |commit| {
+            let verdict = verdicts.entry(commit.to_string()).or_insert_with(|| {
+                has_valid_signature(&verifier, repo_path, commit, env).map_err(
+                    |error| match error {
+                        RequiredSignatureError::Verification { source, .. } => {
+                            format!("{source:#}")
+                        }
+                        other => other.to_string(),
+                    },
+                )
+            });
+            match verdict {
+                Ok(true) => None,
+                Ok(false) => Some(Ok(commit.to_string())),
+                Err(error) => Some(Err(RequiredSignatureError::Verification {
+                    commit: commit.to_string(),
+                    source: anyhow::anyhow!("{error}"),
+                })),
+            }
+        })
+    };
+    let mut brought = brought.into_iter();
+    Ok(moves
+        .iter()
+        .zip(olds.iter().zip(&news))
+        .map(|((old, _), named)| match named {
+            (Some(_), Some(_)) => match brought.next() {
+                Some(found) => found.transpose(),
+                None => Err(RequiredSignatureError::Unavailable(
+                    "a move of the push was left without an answer".into(),
+                )),
+            },
+            (None, _) => Err(RequiredSignatureError::Enumeration(anyhow::anyhow!(
+                "the old value {old} names no commit"
+            ))),
+            // The new value is there, or the connectivity check would have
+            // refused it. It is a tree or a blob, and brings no commit.
+            (Some(_), None) => Ok(None),
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1557,16 +1700,49 @@ fn enforce_signed_commit_policies_with_env(
     keys: &[crate::signatures::RegisteredSigningKey],
     env: &[(&str, &str)],
 ) {
-    for update in updates.iter_mut().filter(|update| writes_an_object(update)) {
-        match unsigned_commit_for_required_signature_with_env(
-            repo_path,
-            &update.old_sha,
-            &update.new_sha,
-            &update.refname,
-            patterns,
-            keys,
-            env,
-        ) {
+    let mut ruled: Vec<&mut RefUpdate> = updates
+        .iter_mut()
+        .filter(|update| {
+            writes_an_object(update)
+                && patterns
+                    .iter()
+                    .any(|pattern| ref_matches_rejection_pattern(&update.refname, pattern))
+        })
+        .collect();
+    let together = if ruled.len() < 2 {
+        None
+    } else {
+        let moves: Vec<Move<'_>> = ruled
+            .iter()
+            .map(|update| (update.old_sha.as_str(), update.new_sha.as_str()))
+            .collect();
+        unsigned_commits_brought(repo_path, &moves, keys, env)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "the signatures of a push could not be checked at once"
+                );
+            })
+            .ok()
+    };
+    let answers = together.unwrap_or_else(|| {
+        ruled
+            .iter()
+            .map(|update| {
+                unsigned_commit_for_required_signature_with_env(
+                    repo_path,
+                    &update.old_sha,
+                    &update.new_sha,
+                    &update.refname,
+                    patterns,
+                    keys,
+                    env,
+                )
+            })
+            .collect()
+    });
+    for (update, answer) in ruled.iter_mut().zip(answers) {
+        match answer {
             Ok(Some(commit)) => {
                 update.status = "error".into();
                 update.message =
@@ -1597,16 +1773,24 @@ const INCOMPLETE_PUSH: &str =
 /// the server keeps no `.git/shallow`, so the ref could never be cloned whole.
 const SHALLOW_UPDATE: &str = "shallow update not allowed: the history behind this shallow clone's boundary is not on the server; fetch it (git fetch --unshallow) and push again";
 
+/// The `ng` reason for a ref of a push with so many incomplete ones that they
+/// were not all looked for. It may be a good one.
+const INCOMPLETE_AMONG_MANY: &str =
+    "too many refs of this push are incomplete to tell which; push fewer of them at once";
+
 /// Name the incomplete refs of a push from a shallow clone for what they are.
 ///
 /// The connectivity check sees only that a parent is missing. When the client
 /// said its history is cut short, that missing parent is the boundary's, and
 /// "incomplete objects" would send the pusher hunting for a broken pack.
 fn name_shallow_updates(updates: &mut [RefUpdate]) {
-    for update in updates
-        .iter_mut()
-        .filter(|update| update.status == "error" && update.message == INCOMPLETE_PUSH)
-    {
+    for update in updates.iter_mut().filter(|update| {
+        update.status == "error"
+            && matches!(
+                update.message.as_str(),
+                INCOMPLETE_PUSH | INCOMPLETE_AMONG_MANY
+            )
+    }) {
         update.message = SHALLOW_UPDATE.into();
     }
 }
@@ -1614,10 +1798,6 @@ fn name_shallow_updates(updates: &mut [RefUpdate]) {
 /// The `ng` reason for a ref refused because the connectivity check itself
 /// could not run. Fixed text: the failure chain names server paths.
 const CONNECTIVITY_CHECK_UNAVAILABLE: &str = "connectivity check could not run on the server";
-
-/// How many tips one `rev-list` invocation names, so a mirror push of many refs
-/// stays well inside the argument-length limit.
-const CONNECTIVITY_BATCH: usize = 1_000;
 
 /// Refuse every ref whose new value is missing, the wrong kind of object, or
 /// not fully connected (card_01e62e2fcdcc).
@@ -1634,26 +1814,32 @@ const CONNECTIVITY_BATCH: usize = 1_000;
 /// object kind git allows, but it has to exist and be complete.
 ///
 /// A check that cannot run refuses the ref, as the signature check does.
+///
+/// All refs are asked about together, and only if that fails is it found out
+/// which of them it is.
 fn enforce_connectivity(repo_path: &Path, updates: &mut [RefUpdate], env: &[(&str, &str)]) {
-    let repo = if env.is_empty() {
-        match crate::repository::open(repo_path) {
-            Ok(repo) => Some(repo),
+    let kinds = {
+        let tips: Vec<&str> = updates
+            .iter()
+            .filter(|update| writes_an_object(update))
+            .map(|update| update.new_sha.as_str())
+            .collect();
+        match pushed_tip_kinds(repo_path, &tips, env) {
+            Ok(kinds) => kinds,
             Err(error) => {
-                refuse_unchecked(
-                    updates,
-                    &anyhow::Error::from(error),
-                    "open repository for connectivity check",
-                );
+                refuse_unchecked(updates, &error, "lookup of the pushed tips");
                 return;
             }
         }
-    } else {
-        None
     };
-    for update in updates.iter_mut().filter(|update| writes_an_object(update)) {
+    for (update, kind) in updates
+        .iter_mut()
+        .filter(|update| writes_an_object(update))
+        .zip(kinds)
+    {
         // Three-valued: a missing tip is the pusher's, an object store that
         // cannot answer is ours, and the two must not share a message.
-        match pushed_tip_kind(repo.as_ref(), repo_path, &update.new_sha, env) {
+        match kind {
             Ok(Some(kind)) => {
                 if update.refname.starts_with("refs/heads/") && kind != "commit" {
                     update.status = "error".into();
@@ -1679,69 +1865,77 @@ fn enforce_connectivity(repo_path: &Path, updates: &mut [RefUpdate], env: &[(&st
         }
     }
 
-    let tips: Vec<String> = updates
-        .iter()
-        .filter(|update| writes_an_object(update))
-        .map(|update| update.new_sha.clone())
-        .collect();
-    let mut incomplete: Vec<String> = Vec::new();
-    for batch in tips.chunks(CONNECTIVITY_BATCH) {
-        match tips_connected(repo_path, batch, env) {
-            Ok(true) => {}
-            // One answer for the whole batch; ask tip by tip to name the
-            // refs that are actually broken instead of failing the push.
-            Ok(false) => {
-                for tip in batch {
-                    match tips_connected(repo_path, std::slice::from_ref(tip), env) {
-                        Ok(true) => {}
-                        Ok(false) => incomplete.push(tip.clone()),
-                        Err(error) => {
-                            refuse_unchecked(updates, &error, "per-tip connectivity check");
-                            return;
-                        }
-                    }
-                }
-            }
+    let tips = distinct_tips(updates.iter());
+    if tips.is_empty() {
+        return;
+    }
+    match tips_connected(repo_path, &tips, env) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            refuse_unchecked(updates, &error, "connectivity check");
+            return;
+        }
+    }
+    let mut suspects = Suspects::among(&tips);
+    while let Some(group) = suspects.question() {
+        match tips_connected(repo_path, group, env) {
+            Ok(connected) => suspects.answer(connected),
             Err(error) => {
                 refuse_unchecked(updates, &error, "connectivity check");
                 return;
             }
         }
     }
-    for update in updates.iter_mut().filter(|update| update.status == "ok") {
-        if incomplete.contains(&update.new_sha) {
-            update.status = "error".into();
-            update.message = INCOMPLETE_PUSH.into();
-        }
+    for update in updates.iter_mut().filter(|update| writes_an_object(update)) {
+        let reason = if suspects.failing.contains(update.new_sha.as_str()) {
+            INCOMPLETE_PUSH
+        } else if suspects.unsettled.contains(update.new_sha.as_str()) {
+            INCOMPLETE_AMONG_MANY
+        } else {
+            continue;
+        };
+        update.status = "error".into();
+        update.message = reason.into();
     }
 }
 
-fn pushed_tip_kind(
-    repo: Option<&gix::Repository>,
+/// The new values of those of `updates` that are still accepted, each once.
+fn distinct_tips<'a>(updates: impl Iterator<Item = &'a RefUpdate>) -> Vec<String> {
+    let tips: std::collections::BTreeSet<&String> = updates
+        .filter(|update| writes_an_object(update))
+        .map(|update| &update.new_sha)
+        .collect();
+    tips.into_iter().cloned().collect()
+}
+
+/// What each pushed tip is, in the order of `tips`: a kind, nothing if the
+/// repository does not have it, or why it could not be looked up.
+fn pushed_tip_kinds(
     repo_path: &Path,
-    sha: &str,
+    tips: &[&str],
     env: &[(&str, &str)],
-) -> Result<Option<String>> {
-    if let Some(repo) = repo {
-        let id = gix::ObjectId::from_hex(sha.as_bytes())?;
-        return Ok(repo
-            .try_find_header(id)?
-            .map(|header| header.kind().to_string()));
+) -> Result<Vec<Result<Option<String>>>> {
+    if tips.is_empty() {
+        return Ok(Vec::new());
     }
-    let output = crate::cli_gateway::global_gateway()
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("{error}"))?
-        .run_with_env(&["cat-file", "-t", sha], Some(repo_path), env)?;
-    if output.success() {
-        return Ok(Some(output.stdout_str().trim().to_owned()));
+    if !env.is_empty() {
+        return Ok(tip_kinds(repo_path, tips, env)?
+            .into_iter()
+            .map(Ok)
+            .collect());
     }
-    if output.stderr_str().contains("could not get object info") {
-        return Ok(None);
-    }
-    anyhow::bail!(
-        "git cat-file could not inspect pushed tip: {}",
-        output.stderr_str().trim()
-    )
+    // Nothing is in quarantine, so the repository itself can be asked.
+    let repo = crate::repository::open(repo_path).context("failed to open repository")?;
+    Ok(tips
+        .iter()
+        .map(|tip| {
+            let id = gix::ObjectId::from_hex(tip.as_bytes())?;
+            Ok(repo
+                .try_find_header(id)?
+                .map(|header| header.kind().to_string()))
+        })
+        .collect())
 }
 
 /// `true` when every object reachable from `tips` and not from an existing ref
@@ -1751,13 +1945,22 @@ fn tips_connected(repo_path: &Path, tips: &[String], env: &[(&str, &str)]) -> Re
     // blobs included, and dies on a missing one — git's own `check_connected`
     // runs exactly this. `--verify-objects` would additionally inflate every
     // blob, which costs a second read of the whole push for nothing more.
-    let mut args: Vec<&str> = vec!["rev-list", "--objects", "--quiet"];
-    args.extend(tips.iter().map(String::as_str));
-    args.extend(["--not", "--all"]);
     let output = crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?
-        .run_with_env(&args, Some(repo_path), env)?;
+        .run_with_input(
+            &[
+                "rev-list",
+                "--objects",
+                "--quiet",
+                "--stdin",
+                "--not",
+                "--all",
+            ],
+            Some(repo_path),
+            env,
+            (tips.join("\n") + "\n").as_bytes(),
+        )?;
     Ok(output.success())
 }
 
@@ -1793,17 +1996,25 @@ fn enforce_fast_forward_only(
     patterns: &[(String, String)],
     env: &[(&str, &str)],
 ) {
-    for update in updates.iter_mut().filter(|update| writes_an_object(update)) {
-        if update.old_sha == NULL_SHA1 {
-            continue;
-        }
-        let Some((_, message)) = patterns
+    let mut ruled: Vec<(&mut RefUpdate, &String)> = updates
+        .iter_mut()
+        .filter(|update| writes_an_object(update) && update.old_sha != NULL_SHA1)
+        .filter_map(|update| {
+            let (_, message) = patterns
+                .iter()
+                .find(|(pattern, _)| ref_matches_rejection_pattern(&update.refname, pattern))?;
+            Some((update, message))
+        })
+        .collect();
+    let answers = {
+        let moves: Vec<Move<'_>> = ruled
             .iter()
-            .find(|(pattern, _)| ref_matches_rejection_pattern(&update.refname, pattern))
-        else {
-            continue;
-        };
-        match is_ancestor(repo_path, &update.old_sha, &update.new_sha, env) {
+            .map(|(update, _)| (update.old_sha.as_str(), update.new_sha.as_str()))
+            .collect();
+        fast_forwards(repo_path, &moves, env)
+    };
+    for ((update, message), answer) in ruled.iter_mut().zip(answers) {
+        match answer {
             Ok(true) => {}
             Ok(false) => {
                 update.status = "error".into();
@@ -1820,6 +2031,76 @@ fn enforce_fast_forward_only(
             }
         }
     }
+}
+
+/// Whether each of `moves` only adds to its ref, in their order.
+///
+/// Several are answered from one reading of the history. Should that not work
+/// out, each is asked about by itself: no answer may depend on what else was in
+/// the push.
+fn fast_forwards(repo_path: &Path, moves: &[Move<'_>], env: &[(&str, &str)]) -> Vec<Result<bool>> {
+    let each = |moves: &[Move<'_>]| -> Vec<Result<bool>> {
+        moves
+            .iter()
+            .map(|(old, new)| is_ancestor(repo_path, old, new, env))
+            .collect()
+    };
+    if moves.len() < 2 {
+        return each(moves);
+    }
+    let (olds, news) = match named_commits(repo_path, moves, env) {
+        Ok(named) => named,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "the values of a push could not be looked up at once");
+            return each(moves);
+        }
+    };
+    // The old value is the client's word, and git gives up on a list with one
+    // object it does not know.
+    let known: Vec<Move<'_>> = olds
+        .iter()
+        .zip(&news)
+        .filter_map(|(old, new)| Some((old.as_deref()?, new.as_deref()?)))
+        .collect();
+    let answers: Vec<Result<bool>> = if known.is_empty() {
+        Vec::new()
+    } else {
+        match PushedHistory::read(repo_path, &known, env) {
+            Ok(history) => history.fast_forwards(&known).into_iter().map(Ok).collect(),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "the history of a push could not be read at once");
+                each(&known)
+            }
+        }
+    };
+    let mut answers = answers.into_iter();
+    moves
+        .iter()
+        .zip(olds.iter().zip(&news))
+        .map(|((old, new), named)| match named {
+            (Some(_), Some(_)) => answers
+                .next()
+                .context("a move of the push was left without an answer")?,
+            _ => Err(anyhow::anyhow!("{old} or {new} names no commit")),
+        })
+        .collect()
+}
+
+/// The commits that the old and the new values of `moves` name.
+#[allow(clippy::type_complexity)]
+fn named_commits(
+    repo_path: &Path,
+    moves: &[Move<'_>],
+    env: &[(&str, &str)],
+) -> Result<(Vec<Option<String>>, Vec<Option<String>>)> {
+    let values: Vec<&str> = moves
+        .iter()
+        .map(|(old, _)| *old)
+        .chain(moves.iter().map(|(_, new)| *new))
+        .collect();
+    let mut olds = commits_named(repo_path, &values, env)?;
+    let news = olds.split_off(moves.len());
+    Ok((olds, news))
 }
 
 /// `git merge-base --is-ancestor`: exit 0 is yes, 1 is no, anything else is a
@@ -1849,6 +2130,11 @@ pub(crate) fn is_ancestor(
 /// not run. Fixed text for the reason [`RequiredSignatureError`] gives: the
 /// failure chain names server paths, and goes to the log instead.
 const LFS_LOCK_CHECK_UNAVAILABLE: &str = "LFS lock check could not run on the server";
+
+/// The `ng` reason for a ref of a push with so many refs that change locked
+/// paths that they were not all looked for. It may be a good one.
+const LOCKED_AMONG_MANY: &str =
+    "too many refs of this push change locked paths to tell which; push fewer of them at once";
 
 /// Refuse every ref whose new commits change a path another person has locked
 /// (card_4a40b70a6796).
@@ -1888,24 +2174,56 @@ async fn enforce_foreign_lfs_locks_with_env(
         return;
     }
     let locked = locked_paths(locks);
+    let tips = distinct_tips(updates.iter());
+    let refusals = match foreign_lock_refusals(repo_path, &tips, &locked, env).await {
+        Ok(refusals) => refusals,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "server-side LFS lock check failed");
+            tips.iter()
+                .map(|tip| (tip.as_str(), LFS_LOCK_CHECK_UNAVAILABLE.to_string()))
+                .collect()
+        }
+    };
     for update in updates.iter_mut().filter(|update| writes_an_object(update)) {
-        match first_locked_path_changed_with_env(repo_path, &update.new_sha, &locked, env).await {
-            Ok(None) => {}
-            Ok(Some(lock)) => {
-                update.status = "error".into();
-                update.message = lock.refusal();
-            }
-            Err(error) => {
-                tracing::warn!(
-                    refname = %update.refname,
-                    error = %format!("{error:#}"),
-                    "server-side LFS lock check failed"
-                );
-                update.status = "error".into();
-                update.message = LFS_LOCK_CHECK_UNAVAILABLE.into();
-            }
+        if let Some(refusal) = refusals.get(update.new_sha.as_str()) {
+            update.status = "error".into();
+            update.message = refusal.clone();
         }
     }
+}
+
+/// Why each of `tips` that brings a change to a locked path is refused.
+async fn foreign_lock_refusals<'a>(
+    repo_path: &Path,
+    tips: &'a [String],
+    locked: &std::collections::HashMap<&str, &ForeignLock>,
+    env: &[(&str, &str)],
+) -> Result<std::collections::HashMap<&'a str, String>> {
+    let mut refusals = std::collections::HashMap::new();
+    if tips.is_empty()
+        || first_locked_path_changed_with_env(repo_path, tips, locked, env)
+            .await?
+            .is_none()
+    {
+        return Ok(refusals);
+    }
+    let mut suspects = Suspects::among(tips);
+    while let Some(group) = suspects.question() {
+        let changed = first_locked_path_changed_with_env(repo_path, group, locked, env).await?;
+        suspects.answer(changed.is_none());
+    }
+    for tip in tips {
+        if suspects.failing.contains(tip.as_str()) {
+            let one = std::slice::from_ref(tip);
+            let lock = first_locked_path_changed_with_env(repo_path, one, locked, env)
+                .await?
+                .with_context(|| format!("{tip} was found to change a locked path and does not"))?;
+            refusals.insert(tip.as_str(), lock.refusal());
+        } else if suspects.unsettled.contains(tip.as_str()) {
+            refusals.insert(tip.as_str(), LOCKED_AMONG_MANY.to_string());
+        }
+    }
+    Ok(refusals)
 }
 
 /// `locks` by path, the shape both lock checks match a changed path against.
@@ -1921,7 +2239,7 @@ fn locked_paths(locks: &[ForeignLock]) -> std::collections::HashMap<&str, &Forei
 /// receive-pack enforces (see `enforce_foreign_lfs_locks`).
 ///
 /// For a merge the server makes: the head of a fork pull request lives under a
-/// scratch ref, so its commits count, while a same-repository head is already
+/// ref of the server's own, so its commits count, while a same-repository head is already
 /// on a branch and was checked when it was pushed.
 pub async fn first_foreign_lock_changed(
     repo_path: &Path,
@@ -1931,7 +2249,8 @@ pub async fn first_foreign_lock_changed(
     if locks.is_empty() {
         return Ok(None);
     }
-    first_locked_path_changed_with_env(repo_path, new_sha, &locked_paths(locks), &[]).await
+    let tips = [new_sha.to_string()];
+    first_locked_path_changed_with_env(repo_path, &tips, &locked_paths(locks), &[]).await
 }
 
 /// The first of `locks` whose path `commit` changes against its parent — or,
@@ -1977,8 +2296,8 @@ pub fn foreign_lock_changed_by_commit(
         .find_map(|name| locked.get(name).map(|lock| (*lock).clone())))
 }
 
-/// The first locked path a commit new to the repository changes, with its
-/// lock holder.
+/// The first locked path that a commit reachable from `tips` and new to the
+/// repository changes, with its lock holder.
 ///
 /// `git log --name-only` is streamed rather than collected: a first push of a
 /// large history lists every path of every commit, and only one hit is needed.
@@ -1991,7 +2310,7 @@ pub fn foreign_lock_changed_by_commit(
 /// merge of work already checked still lists nothing.
 async fn first_locked_path_changed_with_env(
     repo_path: &Path,
-    new_sha: &str,
+    tips: &[String],
     locked: &std::collections::HashMap<&str, &ForeignLock>,
     env: &[(&str, &str)],
 ) -> Result<Option<ForeignLock>> {
@@ -2008,7 +2327,7 @@ async fn first_locked_path_changed_with_env(
                 "-c",
                 "-z",
                 "--no-renames",
-                new_sha,
+                "--stdin",
                 "--not",
                 "--branches",
                 "--tags",
@@ -2019,7 +2338,14 @@ async fn first_locked_path_changed_with_env(
         )
         .await
         .context("failed to spawn git log for the LFS lock check")?;
-    drop(child.stdin.take());
+    // Git reads the whole list before it says anything. One that ended early
+    // tells why in its exit status, which is looked at below.
+    let mut stdin = child.stdin.take().context("git log has no stdin")?;
+    let list = tips.join("\n") + "\n";
+    if let Err(error) = stdin.write_all(list.as_bytes()).await {
+        tracing::debug!(%error, "git log did not read all it was asked about");
+    }
+    drop(stdin);
     let stdout = child.stdout.take().context("git log has no stdout")?;
     let mut paths = BufReader::new(stdout);
     let mut path = Vec::new();
@@ -2316,14 +2642,13 @@ where
 
 /// Update a ref to point to a new SHA using the old value from the wire as a
 /// compare-and-swap precondition.
-fn update_ref(repo_path: &Path, refname: &str, old_sha: &str, new_sha: &str) -> Result<()> {
+fn update_ref(repo: &gix::Repository, refname: &str, old_sha: &str, new_sha: &str) -> Result<()> {
     validate_refname(refname).context("invalid receive-pack refname")?;
     validate_wire_object_id(old_sha)?;
     validate_wire_object_id(new_sha)?;
 
-    let repo = crate::repository::open(repo_path).context("failed to open repository")?;
     if new_sha == NULL_SHA1 {
-        return delete_ref(&repo, refname, old_sha);
+        return delete_ref(repo, refname, old_sha);
     }
     let object_id = gix::ObjectId::from_hex(new_sha.as_bytes())
         .map_err(|e| anyhow::anyhow!("invalid SHA: {}", e))?;
@@ -2785,6 +3110,7 @@ mod landed_push_tests {
             }],
             None,
             Some(applied.clone()),
+            None,
             move || {
                 entered_tx.send(()).expect("signal blocking publication");
                 release_rx.recv().expect("release blocking publication");
@@ -2846,6 +3172,7 @@ mod landed_push_tests {
             Vec::new(),
             None,
             Some(applied.clone()),
+            None,
             || panic!("the publication dies"),
         )
         .await;
@@ -2982,20 +3309,21 @@ mod ref_update_cas_tests {
         let dir = tempfile::tempdir().unwrap();
         let repo_path = dir.path().join("cas.git");
         gix::init_bare(&repo_path).unwrap();
+        let repo = crate::repository::open(&repo_path).unwrap();
 
         let first = "1".repeat(40);
         let second = "2".repeat(40);
         let stale = "3".repeat(40);
 
-        update_ref(&repo_path, "refs/heads/main", NULL_SHA1, &first).unwrap();
+        update_ref(&repo, "refs/heads/main", NULL_SHA1, &first).unwrap();
         assert!(
-            update_ref(&repo_path, "refs/heads/main", NULL_SHA1, &stale).is_err(),
+            update_ref(&repo, "refs/heads/main", NULL_SHA1, &stale).is_err(),
             "a second creator must not overwrite the reference"
         );
 
-        update_ref(&repo_path, "refs/heads/main", &first, &second).unwrap();
+        update_ref(&repo, "refs/heads/main", &first, &second).unwrap();
         assert!(
-            update_ref(&repo_path, "refs/heads/main", &first, &stale).is_err(),
+            update_ref(&repo, "refs/heads/main", &first, &stale).is_err(),
             "a stale writer must lose the compare-and-swap"
         );
 
@@ -5194,6 +5522,299 @@ mod push_policy_tests {
         assert_eq!(refused.message, "no rewrites on main");
         assert_eq!(branch(&served.bare, "main"), Some(ahead));
     }
+
+    /// `count` commits beside each other on `parent`, under no ref.
+    fn siblings(repo: &Path, parent: &str, count: usize) -> Vec<String> {
+        let tree = git(repo, &["rev-parse", &format!("{parent}^{{tree}}")]);
+        (0..count)
+            .map(|number| {
+                let message = format!("{number} on {parent}");
+                git(repo, &["commit-tree", &tree, "-p", parent, "-m", &message])
+            })
+            .collect()
+    }
+
+    /// Push `commands` and say what git was started for on the server.
+    async fn push_counting(
+        repo: &Path,
+        commands: &[(String, String, String)],
+        policy: &PushPolicy,
+    ) -> (Vec<RefUpdate>, Vec<String>) {
+        let commands: Vec<(&str, &str, &str)> = commands
+            .iter()
+            .map(|(old, new, name)| (old.as_str(), new.as_str(), name.as_str()))
+            .collect();
+        drop(crate::test_support::usage::take_git_commands(repo));
+        let updates = push(repo, &commands, policy).await;
+        let mut started = crate::test_support::usage::take_git_commands(repo);
+        // Housekeeping has its own clock and may fall into any push.
+        started.retain(|command| !command.split(' ').any(|word| word == "gc"));
+        (updates, started)
+    }
+
+    fn assert_all_landed(updates: &[RefUpdate]) {
+        for update in updates {
+            assert_eq!(
+                update.status, "ok",
+                "{}: {}",
+                update.refname, update.message
+            );
+        }
+    }
+
+    /// card_b66ea260e2d8: git was started once or more for every ref, so 4000
+    /// tags took eleven seconds of nothing but starting it. Every check a push
+    /// can meet is on here, and none of them may count the refs.
+    #[tokio::test]
+    async fn the_processes_of_a_push_do_not_grow_with_the_refs_it_moves() {
+        let every_rule = PushPolicy {
+            fast_forward_only_refs: vec![("refs/heads/*".into(), "no rewrites".into())],
+            ..alice_holds("castle.level")
+        };
+        let signed_only = PushPolicy {
+            require_signed_refs: vec!["refs/heads/*".into()],
+            ..PushPolicy::default()
+        };
+        let mut costs = Vec::new();
+        for count in [3, 40] {
+            let served = Served::new();
+            let repo = served.bare.as_path();
+            let first = siblings(repo, &served.base, count);
+            let name = |kind: &str, number: usize| format!("refs/{kind}/r{number}");
+
+            let tags: Vec<_> = (0..count)
+                .map(|at| (NULL_SHA1.into(), first[at].clone(), name("tags", at)))
+                .collect();
+            let (updates, tagging) = push_counting(repo, &tags, &every_rule).await;
+            assert_all_landed(&updates);
+
+            let created: Vec<_> = (0..count)
+                .map(|at| (NULL_SHA1.into(), first[at].clone(), name("heads", at)))
+                .collect();
+            let (updates, creating) = push_counting(repo, &created, &every_rule).await;
+            assert_all_landed(&updates);
+
+            let moved: Vec<_> = (0..count)
+                .map(|at| {
+                    let next = siblings(repo, &first[at], 1).remove(0);
+                    (first[at].clone(), next, name("heads", at))
+                })
+                .collect();
+            let (updates, moving) = push_counting(repo, &moved, &every_rule).await;
+            assert_all_landed(&updates);
+
+            // One unsigned commit, offered to every branch.
+            let unsigned = siblings(repo, &served.base, 1).remove(0);
+            let offered: Vec<_> = (0..count)
+                .map(|at| (served.base.clone(), unsigned.clone(), name("heads/new", at)))
+                .collect();
+            let (updates, verifying) = push_counting(repo, &offered, &signed_only).await;
+            for update in &updates {
+                assert!(
+                    update.message.contains(&unsigned),
+                    "{}: {}",
+                    update.refname,
+                    update.message
+                );
+            }
+            costs.push([tagging, creating, moving, verifying]);
+        }
+        let (few, many) = (&costs[0], &costs[1]);
+        for (what, few, many) in [
+            ("new tags", &few[0], &many[0]),
+            ("new branches", &few[1], &many[1]),
+            ("moved branches", &few[2], &many[2]),
+            ("unsigned branches", &few[3], &many[3]),
+        ] {
+            assert_eq!(
+                few.len(),
+                many.len(),
+                "{what}: 3 refs started {few:#?}, 40 started {} processes",
+                many.len()
+            );
+        }
+    }
+
+    /// The refs that are broken are still told from those that are not, and what
+    /// that costs is bounded: a push cannot buy a process with every ref.
+    #[tokio::test]
+    async fn broken_refs_are_named_among_many_without_asking_for_each() {
+        let served = Served::new();
+        let repo = served.bare.as_path();
+        let hollow = |number: usize| {
+            write_object(
+                repo,
+                "commit",
+                &format!(
+                    "tree 1111111111111111111111111111111111111111\n\
+                     author a <a@example.invalid> 0 +0000\n\
+                     committer a <a@example.invalid> 0 +0000\n\nhollow {number}\n"
+                ),
+            )
+        };
+        let mut tips = siblings(repo, &served.base, 100);
+        tips[17] = hollow(17);
+        tips[80] = hollow(80);
+        let commands: Vec<_> = tips
+            .iter()
+            .enumerate()
+            .map(|(at, tip)| (NULL_SHA1.into(), tip.clone(), format!("refs/heads/r{at}")))
+            .collect();
+        let (updates, started) = push_counting(repo, &commands, &PushPolicy::default()).await;
+        for (at, update) in updates.iter().enumerate() {
+            if at == 17 || at == 80 {
+                assert_eq!(update.message, super::INCOMPLETE_PUSH, "r{at}");
+            } else {
+                assert_eq!(update.status, "ok", "r{at}: {}", update.message);
+            }
+        }
+        assert!(started.len() < 50, "{} processes", started.len());
+
+        // Nothing but broken ones: none lands, and the price has a ceiling.
+        let commands: Vec<_> = (100..300)
+            .map(|at| (NULL_SHA1.into(), hollow(at), format!("refs/heads/r{at}")))
+            .collect();
+        let (updates, started) = push_counting(repo, &commands, &PushPolicy::default()).await;
+        for update in &updates {
+            assert_eq!(update.status, "error", "{} landed", update.refname);
+            assert!(
+                update.message.contains("incomplete"),
+                "{}: {}",
+                update.refname,
+                update.message
+            );
+        }
+        assert!(started.len() < 100, "{} processes", started.len());
+    }
+
+    /// A locked path is told ref by ref in a push of many as in a push of one.
+    #[tokio::test]
+    async fn a_locked_path_is_found_among_many_refs() {
+        let served = Served::new();
+        let repo = served.bare.as_path();
+        let mut tips = siblings(repo, &served.base, 60);
+        let locked = commit(&served.work, "castle.level", "bob's castle\n");
+        served.deliver_objects(&locked);
+        tips[41] = locked;
+        let commands: Vec<_> = tips
+            .iter()
+            .enumerate()
+            .map(|(at, tip)| (NULL_SHA1.into(), tip.clone(), format!("refs/heads/r{at}")))
+            .collect();
+        let (updates, started) = push_counting(repo, &commands, &alice_holds("castle.level")).await;
+        for (at, update) in updates.iter().enumerate() {
+            if at == 41 {
+                assert_eq!(update.message, "path 'castle.level' is locked by alice");
+            } else {
+                assert_eq!(update.status, "ok", "r{at}: {}", update.message);
+            }
+        }
+        assert!(started.len() < 30, "{} processes", started.len());
+    }
+
+    /// The histories of a push are read together and judged apart. The old value
+    /// of one branch lies in the history of another here, and a branch with no
+    /// history in common with the rest is among them.
+    #[tokio::test]
+    async fn every_branch_of_a_push_is_judged_by_its_own_history() {
+        let served = Served::new();
+        let repo = served.bare.as_path();
+        let base = served.base.clone();
+        let one = siblings(repo, &base, 1).remove(0);
+        let two = siblings(repo, &one, 1).remove(0);
+        let three = siblings(repo, &two, 1).remove(0);
+        let aside = siblings(repo, &base, 2).remove(1);
+        let tree = git(repo, &["rev-parse", &format!("{base}^{{tree}}")]);
+        let alone = git(repo, &["commit-tree", &tree, "-m", "another root"]);
+
+        let moves = [
+            ("far", &base, &three, true),
+            ("near", &two, &three, true),
+            ("back", &three, &one, false),
+            ("aside", &two, &aside, false),
+            ("beside", &base, &aside, true),
+            ("alone", &one, &alone, false),
+        ];
+        for (name, old, ..) in &moves {
+            git(repo, &["update-ref", &format!("refs/heads/{name}"), old]);
+        }
+        let commands: Vec<_> = moves
+            .iter()
+            .map(|(name, old, new, _)| {
+                (
+                    old.to_string(),
+                    new.to_string(),
+                    format!("refs/heads/{name}"),
+                )
+            })
+            .collect();
+        let grow_only = PushPolicy {
+            fast_forward_only_refs: vec![("refs/heads/*".into(), "no rewrites".into())],
+            ..PushPolicy::default()
+        };
+        let (updates, _) = push_counting(repo, &commands, &grow_only).await;
+        for (update, (name, _, _, allowed)) in updates.iter().zip(&moves) {
+            if *allowed {
+                assert_eq!(update.status, "ok", "{name}: {}", update.message);
+            } else {
+                assert_eq!(update.message, "no rewrites", "{name}");
+            }
+        }
+
+        // The same for signatures: going back brings nothing new to sign, going
+        // forward brings the commits in between.
+        git(repo, &["update-ref", "refs/heads/up", &one]);
+        git(repo, &["update-ref", "refs/heads/down", &three]);
+        let signed_only = PushPolicy {
+            require_signed_refs: vec!["refs/heads/*".into()],
+            ..PushPolicy::default()
+        };
+        let commands = [
+            (one.clone(), two.clone(), "refs/heads/up".to_string()),
+            (three.clone(), one.clone(), "refs/heads/down".to_string()),
+        ];
+        let (updates, _) = push_counting(repo, &commands, &signed_only).await;
+        let up = outcome(&updates, "refs/heads/up");
+        assert_eq!(up.status, "error");
+        assert!(up.message.contains(&two), "{}", up.message);
+        let down = outcome(&updates, "refs/heads/down");
+        assert_eq!(down.status, "ok", "{}", down.message);
+    }
+
+    /// An old value the client made up is that ref's trouble only.
+    #[tokio::test]
+    async fn an_old_value_that_does_not_exist_refuses_only_its_own_ref() {
+        let served = Served::new();
+        let repo = served.bare.as_path();
+        let tips = siblings(repo, &served.base, 2);
+        for name in ["a", "b"] {
+            git(
+                repo,
+                &["update-ref", &format!("refs/heads/{name}"), &served.base],
+            );
+        }
+        let updates = push(
+            repo,
+            &[
+                (&served.base, &tips[0], "refs/heads/a"),
+                (&"c".repeat(40), &tips[1], "refs/heads/b"),
+                (&served.base, &tips[1], "refs/heads/main"),
+            ],
+            &PushPolicy {
+                fast_forward_only_refs: vec![("refs/heads/*".into(), "no rewrites".into())],
+                ..PushPolicy::default()
+            },
+        )
+        .await;
+        assert_eq!(outcome(&updates, "refs/heads/a").status, "ok");
+        assert_eq!(outcome(&updates, "refs/heads/main").status, "ok");
+        assert_eq!(
+            outcome(&updates, "refs/heads/b").message,
+            super::FAST_FORWARD_CHECK_UNAVAILABLE
+        );
+        assert_eq!(branch(repo, "b"), Some(served.base.clone()));
+    }
+
     /// card_2060696224ff: `git push origin :feature` deletes the branch — with
     /// no pack, because git sends none when every command is a deletion, so
     /// receive-pack must not wait for one.

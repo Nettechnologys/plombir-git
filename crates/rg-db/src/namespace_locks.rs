@@ -35,7 +35,8 @@
 //! Who follows this: every change of an organization's membership and the end
 //! of an account deletion ([`crate::ops::org_ops`], [`crate::ops::user_ops`]),
 //! both transactions of a repository transfer and the creation of a repository
-//! ([`crate::ops::repo_ops`]).
+//! ([`crate::ops::repo_ops`]), and whoever writes a list of accounts into a
+//! rule or an environment ([`crate::user_grants`]).
 
 use std::collections::{BTreeSet, HashMap};
 

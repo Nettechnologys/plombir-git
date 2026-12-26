@@ -612,6 +612,7 @@ fn resolve_publish_info(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 413, description = "Package artifact exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn publish(
@@ -686,6 +687,7 @@ fn package_multipart_error(
         (status = 409, description = "Distribution already exists", body = serde_json::Value),
         (status = 413, description = "Package artifact exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn pypi_legacy_upload(
@@ -1012,6 +1014,7 @@ async fn persist_package(
     match rg_core::package_registry::service::publish(
         &state.db,
         &storage,
+        &state.repo_root,
         info,
         &state.storage_limits,
     )
@@ -1131,6 +1134,7 @@ async fn record_added_package_files(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 413, description = "Package artifact exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn publish_npm(
@@ -1187,6 +1191,7 @@ pub async fn publish_npm(
         (status = 409, description = "Package version already exists, or the package has changed since its packument was read", body = serde_json::Value),
         (status = 413, description = "Package artifact or packument metadata exceeds its configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn publish_npm_packument(
@@ -1639,7 +1644,9 @@ pub async fn get_version(
          body = serde_json::Value),
         (status = 409, description = "The version is a number shared by native builds of a gem, \
                                      or its files changed meanwhile. The message names the \
-                                     builds, e.g. `1.0.0-x86_64-linux`",
+                                     builds, e.g. `1.0.0-x86_64-linux`. Also while an earlier \
+                                     deletion of it is not finished, or the repository is being \
+                                     moved, deleted or imported into",
          body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
     ),
@@ -1654,7 +1661,7 @@ pub async fn delete_version(
         String,
     )>,
     Query(query): Query<VersionQuery>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     let storage =
@@ -1672,8 +1679,8 @@ pub async fn delete_version(
     match rg_core::package_registry::service::delete_version(
         &state.db,
         &storage,
-        &owner,
-        &name,
+        &state.repo_root,
+        repo.id,
         &pkg_type,
         &pkg_name,
         query.address(&version),
@@ -1959,7 +1966,7 @@ async fn serve_package_file(
                 sha256,
                 ..
             } = file;
-            let idle_secs = state.git_idle_timeout_secs;
+            let idle_secs = state.http_idle_timeout_secs;
             let what = format!("package file {owner}/{name} {pkg_name} {version} {filename}");
             let sent = match source {
                 rg_core::package_registry::storage::PackageFileSource::LocalFile {

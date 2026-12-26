@@ -249,7 +249,7 @@
 
         <div class="form-group small">
           <label for="mirror-interval">{t('settings.mirror.interval_hours')}</label>
-          <input id="mirror-interval" type="number" min="1" step="1" bind:value={intervalHours} disabled={saving} />
+          <input id="mirror-interval" type="number" min="1" max="8760" step="1" bind:value={intervalHours} disabled={saving} />
         </div>
 
         <div class="actions">

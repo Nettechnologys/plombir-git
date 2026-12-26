@@ -18,9 +18,10 @@ use crate::config::{
     ResolvedRunner, RunnerCliArgs, RunnerIdentity,
 };
 use crate::executor::{
-    job_container_name, job_variables, pack_artifact, resolved_artifacts, resolved_cache,
-    run_job_docker, run_job_local,
+    artifact_of, job_container_name, job_variables, pack_artifact, resolved_artifacts,
+    resolved_cache, run_job_docker, run_job_local,
 };
+use crate::job_mark::{retire_job, stop_abandoned_jobs, JobMark};
 use crate::workspace::{
     job_artifact_path, sweep_stale_job_entries, MAX_EXTERNAL_JOB_TIMEOUT_SECS, STALE_JOB_ENTRY_AGE,
 };
@@ -392,9 +393,14 @@ async fn publish_job_artifact(
     runner_id: i64,
     token: &str,
     job: &crate::api::PollJobResponse,
+    taken: Option<(String, Vec<String>)>,
     workspace: &std::path::Path,
 ) -> Option<String> {
-    let (name, paths) = match resolved_artifacts(job) {
+    let artifact = match &taken {
+        Some((name, paths)) => artifact_of(name, paths).map(Some),
+        None => resolved_artifacts(job),
+    };
+    let (name, paths) = match artifact {
         Ok(Some(spec)) => spec,
         Ok(None) => return None,
         Err(error) => {
@@ -560,6 +566,11 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
     );
     let resolved_server = server_url.as_str();
     require_confidential_runner_server(resolved_server, allow_insecure_http)?;
+
+    // First what still runs: a runner that was killed stopped nothing of its job.
+    // It goes before this one takes any work, and before the files under it do.
+    // What could not be stopped now, the loop below tries again.
+    stop_abandoned_jobs().await;
 
     // A job normally retires its checkout and transfer archives on every path
     // this process survives. A previous SIGKILL, OOM kill or container restart
@@ -943,6 +954,9 @@ pub async fn run_jobs_until_shutdown_checking_every(
     shutdown: impl std::future::Future<Output = ()>,
     liveness_interval: std::time::Duration,
 ) {
+    // What killed runners of this machine left at work is stopped before the
+    // first question for a job, and before each one for as long as that fails.
+    let mut nothing_abandoned = false;
     let held = std::sync::Arc::new(HeldJob::default());
     // Heartbeat task (every 30s).
     let heartbeat = tokio::spawn({
@@ -969,6 +983,15 @@ pub async fn run_jobs_until_shutdown_checking_every(
 
     // Main job polling loop
     loop {
+        // Between two jobs, never beside one: a process this runner is starting
+        // has, for a moment, everything open that the runner has.
+        if !nothing_abandoned {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => break,
+                nothing_left = stop_abandoned_jobs() => nothing_abandoned = nothing_left,
+            }
+        }
         // One poll-and-execute cycle as a single future, so a stop request is
         // honoured *inside* a running job and not only between two of them: a
         // ten-minute job would otherwise outlive the container's grace period
@@ -1036,17 +1059,19 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             return;
                         }
                     };
+                    let mut cache_was_there = false;
                     if let Some((key, _)) = &cache {
-                        if let Err(error) = restore_cache(
+                        match restore_cache(
                             client, server, runner_id, claimed, token, key, &workspace,
                         )
                         .await
                         {
-                            tracing::warn!(
+                            Ok(found) => cache_was_there = found,
+                            Err(error) => tracing::warn!(
                                 job_id = job.job_id,
                                 error = %format!("{error:#}"),
                                 "cache restore failed; continuing"
-                            );
+                            ),
                         }
                     }
                     // A containerised job is remembered for the stop path: the docker
@@ -1058,9 +1083,16 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     if let Some(name) = &container_name {
                         remember_live_container(live_container, name.clone());
                     }
+                    // For the runner that comes after this one, should it be
+                    // killed: a mark of its own on the job, and a file every
+                    // process of the job has open.
+                    let mark = JobMark::begin(&workspace, container_name.as_deref()).await;
+                    let processes = mark.as_ref().map(JobMark::processes);
                     // What a job of steps leaves for the jobs that need it,
                     // sent with its finish.
                     let mut job_outputs = std::collections::BTreeMap::new();
+                    // What the job's own actions took between its steps.
+                    let mut taken = rg_process::ci_steps::TakenActions::default();
                     // An agent run's job runs only where its network can be
                     // held to the allowlist: a script in a container
                     // (ADR-0001 D8). Any other shape would run it with an
@@ -1093,6 +1125,14 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 runner_id,
                                 job: claimed,
                                 token,
+                            };
+                            let caches = crate::api::HttpCaches {
+                                client,
+                                server,
+                                runner_id,
+                                job: claimed,
+                                token,
+                                workspace: &workspace,
                             };
                             let tool_cache = crate::workspace::tool_cache_path(&workspace)
                                 .and_then(|path| match std::fs::create_dir_all(&path) {
@@ -1135,12 +1175,16 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 job.secrets.as_ref(),
                                 rg_process::ci_steps::JobSupport {
                                     actions: Some(&archives),
+                                    built_in: &job.actions,
+                                    caches: Some(&caches),
+                                    cache_was_there,
                                     tool_cache: tool_cache.as_deref(),
                                 },
                                 &mut reporter,
                             )
                             .await;
                             job_outputs = run.outputs;
+                            taken = run.taken;
                             (run.exit_code, run.log)
                         } else {
                             // The log is shown while the job runs, masked of
@@ -1185,6 +1229,12 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             ran
                         }
                     };
+                    let execution = rg_process::work_lock::WorkLock::new(processes.clone(), ())
+                        .scope(rg_process::with_file_held_by_children(
+                            processes,
+                            // On the heap: the whole cycle is one future.
+                            Box::pin(execution),
+                        ));
                     let timeout_seconds = resolve_polled_timeout(job.job_id, job.timeout);
                     let bounded = async {
                         match tokio::time::timeout(
@@ -1222,7 +1272,19 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     // last check is still one, and a canceled run's cache is
                     // what the next run would restore. The server refuses those
                     // uploads too; asking first spares packing and sending them.
-                    let declares_output = cache.is_some() || job.artifact_name.is_some();
+                    let mut cache_problem = None;
+                    let cache = match &taken.cache {
+                        Some((key, paths)) => match crate::executor::cache_of(key, paths, &[]) {
+                            Ok(cache) => Some(cache),
+                            Err(error) => {
+                                cache_problem = Some(format!("CI cache was not saved: {error:#}"));
+                                None
+                            }
+                        },
+                        None => cache,
+                    };
+                    let declares_output =
+                        cache.is_some() || job.artifact_name.is_some() || taken.artifact.is_some();
                     let owned = match owned {
                         Some((0, _))
                             if declares_output
@@ -1246,9 +1308,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         // still sent for.
                         held.ended(&JobEnd::failed());
                         finish_job(client, server, runner_id, claimed, token, "failed", -1).await;
-                        if let Err(error) = tokio::fs::remove_dir_all(&workspace).await {
-                            tracing::warn!(job_id = job.job_id, %error, "failed to clean runner workspace");
-                        }
+                        retire_job(job.job_id, &workspace, mark).await;
                         println!(
                             "  ✗ job #{} was canceled on the server — stopped, nothing published",
                             job.job_id
@@ -1258,6 +1318,12 @@ pub async fn run_jobs_until_shutdown_checking_every(
 
                     let mut log = log;
                     if exit_code == 0 {
+                        if let Some(problem) = &cache_problem {
+                            if !log.is_empty() {
+                                log.push('\n');
+                            }
+                            log.push_str(problem);
+                        }
                         if let Some((key, paths)) = &cache {
                             if let Err(error) = save_cache(
                                 client, server, runner_id, claimed, token, key, paths, &workspace,
@@ -1295,9 +1361,16 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         // into the job log rather than only this runner's, because
                         // the person who has to act on a missing artifact is
                         // reading the pipeline, not this process's stderr.
-                        if let Some(notice) =
-                            publish_job_artifact(client, server, runner_id, token, &job, &workspace)
-                                .await
+                        if let Some(notice) = publish_job_artifact(
+                            client,
+                            server,
+                            runner_id,
+                            token,
+                            &job,
+                            taken.artifact,
+                            &workspace,
+                        )
+                        .await
                         {
                             if !log.is_empty() {
                                 log.push('\n');
@@ -1311,9 +1384,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     let status = end.status;
                     end_job(&log, end).await;
 
-                    if let Err(error) = tokio::fs::remove_dir_all(&workspace).await {
-                        tracing::warn!(job_id = job.job_id, %error, "failed to clean runner workspace");
-                    }
+                    retire_job(job.job_id, &workspace, mark).await;
 
                     println!("  ✓ {} (exit={})", status, exit_code);
                 }

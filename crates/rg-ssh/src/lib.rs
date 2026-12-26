@@ -15,11 +15,11 @@ use russh::{Channel, ChannelId, ChannelStream};
 use sea_orm::DatabaseConnection;
 use tokio::io::AsyncWriteExt;
 
-use rg_core::db::DbPools;
+use rg_core::lfs::activity::UploadActivity;
 use rg_git::io_timeout::{is_idle_timeout, IdleTimeout, PeerRest};
 use rg_git::protocol::receive_pack::{
     handle_receive_pack_stream_with_rejections, AppliedRefUpdates, PushPolicy, ReceivePackOutcome,
-    RefUpdate,
+    RefUpdate, ReloadPolicy, ReloadedPolicy,
 };
 use rg_git::protocol::upload_pack::handle_upload_pack_stream;
 use rg_git::protocol::v2::handle_v2_stream;
@@ -75,14 +75,20 @@ enum GitBudgetElapsed {
 /// exchange that follows gets a fresh `secs`. `secs == 0` leaves the exchange
 /// unbounded, as it does for [`with_git_timeout`], but not the wait: see
 /// [`PUSH_WAIT_WITHOUT_BUDGET_SECS`].
+///
+/// The upload may outlast any budget, so the wait is counted from the last byte
+/// that `uploads` brought to the repository (card_31e71050f8de). No `git`
+/// process runs during it.
 async fn with_push_timeout<T>(
     secs: u64,
+    uploads: &UploadActivity,
     spoke: Arc<tokio::sync::Notify>,
     fut: impl std::future::Future<Output = T>,
 ) -> Result<T, GitBudgetElapsed> {
     push_timeout_falling_back_to(
         std::time::Duration::from_secs(PUSH_WAIT_WITHOUT_BUDGET_SECS),
         secs,
+        uploads,
         spoke,
         fut,
     )
@@ -96,8 +102,8 @@ async fn with_push_timeout<T>(
 /// ([`IdleTimeout::idle_after_first_read`]); before it stopped, it was what
 /// ended a silent push when the wall-clock budget was off. With nothing in its
 /// place, a client holding a push channel open in silence would keep its share
-/// of the session limiter and a `git` process for ever. 300 s is the default of
-/// `git_stream_secs`, long enough for an LFS upload from the `pre-push` hook.
+/// of the session limiter for ever. 300 s is the default of `git_stream_secs`.
+/// An LFS upload from the `pre-push` hook extends it, see [`with_push_timeout`].
 const PUSH_WAIT_WITHOUT_BUDGET_SECS: u64 = 300;
 
 /// [`with_push_timeout`] with the wait bound for `secs == 0` given, so a test
@@ -105,6 +111,7 @@ const PUSH_WAIT_WITHOUT_BUDGET_SECS: u64 = 300;
 async fn push_timeout_falling_back_to<T>(
     wait_without_budget: std::time::Duration,
     secs: u64,
+    uploads: &UploadActivity,
     spoke: Arc<tokio::sync::Notify>,
     fut: impl std::future::Future<Output = T>,
 ) -> Result<T, GitBudgetElapsed> {
@@ -118,7 +125,7 @@ async fn push_timeout_falling_back_to<T>(
         biased;
         out = &mut fut => return Ok(out),
         () = spoke.notified() => {}
-        () = tokio::time::sleep(wait) => return Err(GitBudgetElapsed::AwaitingClient),
+        () = uploads.quiet_for(wait) => return Err(GitBudgetElapsed::AwaitingClient),
     }
     if secs == 0 {
         return Ok(fut.await);
@@ -1250,6 +1257,74 @@ impl Drop for SshHandler {
     }
 }
 
+/// What a push into a server under maintenance is told.
+const PUSH_UNDER_MAINTENANCE: &str =
+    "Instance is in maintenance mode. SSH push is disabled; read-only access only.";
+
+/// A push whose channel is open: the questions its `exec` was admitted by, asked
+/// again when all of it has been read (card_d0cf6b7ec459).
+///
+/// Between the two the client runs its `pre-push` hook and sends its pack, which
+/// takes hours when Git LFS uploads from the hook. The HTTP transport asks twice
+/// for the same reason, around the arrival of the body.
+struct OpenPush {
+    shared: Arc<SharedState>,
+    identity: AuthenticatedIdentity,
+    repo_path: String,
+    /// The repository the push was opened on. Its path may come to name another
+    /// one.
+    repo_id: i64,
+}
+
+impl std::fmt::Debug for OpenPush {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenPush")
+            .field("identity", &self.identity)
+            .field("repo_path", &self.repo_path)
+            .field("repo_id", &self.repo_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenPush {
+    async fn policy(&self) -> std::result::Result<PushPolicy, GitServiceError> {
+        let db = &*self.shared.db;
+        let service = "git-receive-pack";
+        let repo =
+            authorize_git_service(db, service, &self.repo_path, Some(&self.identity)).await?;
+        if repo.id != self.repo_id {
+            return Err(GitServiceError::RepositoryNotFound);
+        }
+        if self.shared.instance_settings.get(db).await.maintenance_mode {
+            return Err(GitServiceError::NotOffered(PUSH_UNDER_MAINTENANCE));
+        }
+        load_push_policy(&self.shared, repo.id, self.identity.user_id()).await
+    }
+}
+
+impl ReloadPolicy for OpenPush {
+    fn reload(&self) -> ReloadedPolicy<'_> {
+        Box::pin(async move {
+            match self.policy().await {
+                Ok(policy) => Ok(Ok(policy)),
+                Err(GitServiceError::ServerUnavailable(error)) => {
+                    Err(error.context("the push could not be authorized again"))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error.log_detail(),
+                        class = %error.class(),
+                        identity = ?self.identity,
+                        repo_path = %self.repo_path,
+                        "SSH push refused: what let it in is gone since it began"
+                    );
+                    Ok(Err(error.client_message().to_string()))
+                }
+            }
+        })
+    }
+}
+
 /// Per-push state the `git-receive-pack` branch needs beyond the byte stream:
 /// the policy enforced before the refs move, and the `owner`/`repo` the
 /// post-push hooks are keyed on.
@@ -1260,6 +1335,9 @@ struct ReceivePackContext {
     /// Pusher's user id, or `None` for a deploy key (protection rules treat an
     /// unidentified actor as "not on any allow-list").
     actor_id: Option<i64>,
+    /// The LFS uploads into the repository: the push's own `pre-push` hook
+    /// makes them, and the push is waited for as long as they go on.
+    uploads: Arc<UploadActivity>,
     owner: String,
     repo_name: String,
 }
@@ -1777,15 +1855,13 @@ impl Handler for SshHandler {
         if service == "git-receive-pack" {
             let settings = self.shared.instance_settings.get(db).await;
             if settings.maintenance_mode {
-                let msg =
-                    "Instance is in maintenance mode. SSH push is disabled; read-only access only.";
                 tracing::warn!(
                     identity = ?self.authenticated_identity,
                     %repo_path,
                     "SSH git receive-pack rejected by maintenance mode"
                 );
                 session.channel_success(channel_id)?;
-                session.extended_data(channel_id, 1, format!("{msg}\n"))?;
+                session.extended_data(channel_id, 1, format!("{PUSH_UNDER_MAINTENANCE}\n"))?;
                 session.exit_status_request(channel_id, 1)?;
                 session.close(channel_id)?;
                 return Ok(());
@@ -1794,11 +1870,9 @@ impl Handler for SshHandler {
 
         let receive_pack_context = if service == "git-receive-pack" {
             match load_receive_pack_context(
-                &rg_core::db::Db::new(db.clone(), self.shared.db_write.as_ref().clone()),
+                &self.shared,
                 &repo_path,
-                self.authenticated_identity
-                    .as_ref()
-                    .and_then(AuthenticatedIdentity::user_id),
+                self.authenticated_identity.as_ref(),
             )
             .await
             {
@@ -1900,6 +1974,9 @@ impl Handler for SshHandler {
         let hook_pusher_id = receive_pack_context
             .as_ref()
             .and_then(|context| context.actor_id);
+        let uploads = receive_pack_context
+            .as_ref()
+            .map(|context| context.uploads.clone());
 
         // Tracked, not bare: `exec_request` has to hand the handler back to
         // russh, so this future is detached — and a detached `git-receive-pack`
@@ -1927,11 +2004,10 @@ impl Handler for SshHandler {
             // (card_627912af0312).
             // `stream` stays wrapped throughout; the wrapper forwards
             // `shutdown()` to the channel, so exit-status + close still work.
-            let is_push = service_name == "git-receive-pack";
             let client_spoke = Arc::new(tokio::sync::Notify::new());
             let mut stream: IdleTimeout<ChannelStream<Msg>> =
                 IdleTimeout::from_secs(ch.into_stream(), git_idle_timeout_secs);
-            if is_push {
+            if uploads.is_some() {
                 stream = stream.idle_after_first_read(client_spoke.clone());
             }
 
@@ -1991,8 +2067,8 @@ impl Handler for SshHandler {
                 }
             };
 
-            let session = match if is_push {
-                with_push_timeout(git_stream_timeout_secs, client_spoke, handler_fut).await
+            let session = match if let Some(uploads) = &uploads {
+                with_push_timeout(git_stream_timeout_secs, uploads, client_spoke, handler_fut).await
             } else {
                 with_git_timeout(git_stream_timeout_secs, handler_fut)
                     .await
@@ -2003,7 +2079,7 @@ impl Handler for SshHandler {
                     tracing::warn!(
                         %service_name,
                         timeout_secs = git_stream_timeout_secs,
-                        "git SSH push: client sent no commands within the wall-clock budget — killed git, closing channel"
+                        "git SSH push: client sent no commands and uploaded no LFS objects within the wall-clock budget — closing channel"
                     );
                     Err(anyhow::anyhow!("git operation timed out"))
                 }
@@ -2874,33 +2950,56 @@ impl rg_core::lfs::transfer::TransferGate for OpenTransfer<'_> {
 /// Build the extra receive-pack policy context without letting a failed lookup
 /// tear down the SSH connection as an opaque handler error.
 async fn load_receive_pack_context(
-    db: &rg_core::db::Db,
+    shared: &Arc<SharedState>,
     repo_path: &str,
-    actor_id: Option<i64>,
+    identity: Option<&AuthenticatedIdentity>,
 ) -> std::result::Result<ReceivePackContext, GitServiceError> {
+    let identity = identity.ok_or(GitServiceError::AuthenticationRequired)?;
+    let actor_id = identity.user_id();
     let (owner, repo_name) =
         parse_repo_owner_name(repo_path).map_err(|_| GitServiceError::RepositoryNotFound)?;
-    let repo = rg_core::repo::service::find_repo_by_owner_name(db.read(), &owner, &repo_name)
+    let repo = rg_core::repo::service::find_repo_by_owner_name(&shared.db, &owner, &repo_name)
         .await
         .map_err(GitServiceError::ServerUnavailable)?
         .ok_or(GitServiceError::RepositoryNotFound)?;
-    // A rule whose stored allow-list does not decode refuses the exec as a
-    // server failure: rejecting the ref instead would blame the pusher for a
-    // broken row, and would be flatly wrong for a pusher who is on that list.
-    // No SSH credential carries a token's narrowing, hence `false` and no
-    // write scope.
-    let policy = rg_core::branch_protection::push_rules::load_receive_pack_policy(
-        db, repo.id, actor_id, false, None, None,
-    )
-    .await
-    .map_err(GitServiceError::ServerUnavailable)?;
+    let mut policy = load_push_policy(shared, repo.id, actor_id).await?;
+    policy.reload = Some(Arc::new(OpenPush {
+        shared: shared.clone(),
+        identity: identity.clone(),
+        repo_path: repo_path.to_string(),
+        repo_id: repo.id,
+    }));
 
     Ok(ReceivePackContext {
         policy,
         actor_id,
+        uploads: UploadActivity::of(repo.id),
         owner,
         repo_name,
     })
+}
+
+/// The policy a push of `actor_id` meets at this moment.
+///
+/// A rule whose stored allow-list does not decode refuses the push as a server
+/// failure: rejecting the ref instead would blame the pusher for a broken row,
+/// and would be flatly wrong for a pusher who is on that list. No SSH
+/// credential carries a token's narrowing, hence `false` and no write scope.
+async fn load_push_policy(
+    shared: &SharedState,
+    repo_id: i64,
+    actor_id: Option<i64>,
+) -> std::result::Result<PushPolicy, GitServiceError> {
+    rg_core::branch_protection::push_rules::load_receive_pack_policy(
+        &rg_core::db::Db::new(shared.db.as_ref().clone(), shared.db_write.as_ref().clone()),
+        repo_id,
+        actor_id,
+        false,
+        None,
+        None,
+    )
+    .await
+    .map_err(GitServiceError::ServerUnavailable)
 }
 
 fn deploy_key_allows(
@@ -2951,7 +3050,7 @@ mod tests {
         check_host_key_readable, deploy_key_allows, drain_git_sessions, ensure_host_key,
         parse_exec_command, parse_repo_owner_name, push_timeout_falling_back_to, split_git_session,
         with_git_timeout, with_push_timeout, write_new_host_key, AppliedRefUpdates, ExecCommand,
-        GitBudgetElapsed, GitServiceError, ReceivePackOutcome, RefUpdate,
+        GitBudgetElapsed, GitServiceError, ReceivePackOutcome, RefUpdate, UploadActivity,
     };
     use std::sync::Arc;
     use std::time::Duration;
@@ -3430,7 +3529,7 @@ mod tests {
     async fn a_push_gets_a_fresh_budget_once_its_client_speaks() {
         let spoke = Arc::new(tokio::sync::Notify::new());
         let signal = spoke.clone();
-        let res = with_push_timeout(1, spoke, async move {
+        let res = with_push_timeout(1, &UploadActivity::of(1), spoke, async move {
             tokio::time::sleep(Duration::from_millis(700)).await;
             signal.notify_one();
             tokio::time::sleep(Duration::from_millis(700)).await;
@@ -3444,10 +3543,15 @@ mod tests {
     /// verdict says which wait ran out.
     #[tokio::test]
     async fn a_push_whose_client_never_speaks_elapses_awaiting_it() {
-        let res = with_push_timeout(1, Arc::new(tokio::sync::Notify::new()), async {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            42
-        })
+        let res = with_push_timeout(
+            1,
+            &UploadActivity::of(1),
+            Arc::new(tokio::sync::Notify::new()),
+            async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                42
+            },
+        )
         .await;
         assert_eq!(res, Err(GitBudgetElapsed::AwaitingClient));
     }
@@ -3457,7 +3561,7 @@ mod tests {
     async fn a_push_that_outruns_its_transfer_budget_elapses() {
         let spoke = Arc::new(tokio::sync::Notify::new());
         let signal = spoke.clone();
-        let res = with_push_timeout(1, spoke, async move {
+        let res = with_push_timeout(1, &UploadActivity::of(1), spoke, async move {
             signal.notify_one();
             tokio::time::sleep(Duration::from_secs(30)).await;
             42
@@ -3474,6 +3578,7 @@ mod tests {
         let res = push_timeout_falling_back_to(
             Duration::from_millis(300),
             0,
+            &UploadActivity::of(1),
             Arc::new(tokio::sync::Notify::new()),
             async {
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -3491,11 +3596,17 @@ mod tests {
     async fn with_the_budget_off_the_exchange_after_the_first_command_is_unbounded() {
         let spoke = Arc::new(tokio::sync::Notify::new());
         let signal = spoke.clone();
-        let res = push_timeout_falling_back_to(Duration::from_millis(300), 0, spoke, async move {
-            signal.notify_one();
-            tokio::time::sleep(Duration::from_millis(900)).await;
-            42
-        })
+        let res = push_timeout_falling_back_to(
+            Duration::from_millis(300),
+            0,
+            &UploadActivity::of(1),
+            spoke,
+            async move {
+                signal.notify_one();
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                42
+            },
+        )
         .await;
         assert_eq!(res, Ok(42));
     }

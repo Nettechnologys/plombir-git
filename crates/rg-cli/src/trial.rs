@@ -119,7 +119,7 @@ fn trial_config(data_dir: &Path, jwt_secret: &str) -> anyhow::Result<String> {
          registration = \"closed\"\n",
         repo_root = quoted(path("repos")?),
         host_key = quoted(path("ssh_host_key")?),
-        db_url = quoted(format!("sqlite://{}?mode=rwc", path("plombir-git.db")?)),
+        db_url = quoted(rg_db::sqlite_database_url(&path("plombir-git.db")?)),
         jwt_secret = quoted(jwt_secret.to_owned()),
     ))
 }
@@ -198,6 +198,20 @@ mod tests {
             .as_deref()
             .unwrap()
             .ends_with("a \"quoted\" \\ dir/ssh_host_key"));
+    }
+
+    #[test]
+    fn a_data_directory_with_a_question_mark_or_a_percent_keeps_its_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("what? 100%25");
+        let config = prepare_data_dir(&data).unwrap();
+        let parsed = crate::config::load_config_file(&config).unwrap();
+        let url = parsed.database.url.unwrap();
+        let opened: rg_db::sea_orm::sqlx::sqlite::SqliteConnectOptions = url.parse().unwrap();
+        assert_eq!(
+            opened.get_filename(),
+            data.canonicalize().unwrap().join("plombir-git.db")
+        );
     }
 
     #[test]

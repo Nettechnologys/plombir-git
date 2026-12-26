@@ -30,9 +30,20 @@
 //!   the server that started it, and it is still at work. It inherits the file
 //!   of its pipeline's lock ([`OperationLock::file`]), and the system keeps a
 //!   lock until the last process that has the file open is gone.
+//! - **Some work goes on side by side.** Deleting a release or a package version
+//!   moves bytes *under the name* of a repository, and any number of such
+//!   operations get along with each other, only not with one that takes the name
+//!   away. They [`share`] the lock: together they keep out whoever asks for it
+//!   alone, and the other way round.
 //! - **Nobody waits.** A request that meets a held lock is refused, recovery
-//!   comes back later. An import, which nobody sits in front of, asks again. The order is the account or organization first, then the
-//!   repository.
+//!   comes back later. An import, which nobody sits in front of, asks again. The
+//!   order is the account or organization first, then the repository.
+//! - **But for an upload that has arrived.** Refusing it means sending all of it
+//!   again, and a rename is over in a moment, so it asks for a while before it is
+//!   refused ([`share_for_upload`]). It holds no lock on a repository meanwhile.
+//! - **And for the one that is held for a moment.** [`Subject::Bases`] covers a
+//!   look at the database and one write, and is waited for ([`wait`]). It is
+//!   taken after every other lock and never inside a database transaction.
 //!
 //! # What this rests on
 //!
@@ -55,7 +66,7 @@
 //! same repository. Any other failure to lock is no answer at all, and nothing
 //! begins on it.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::io;
@@ -88,6 +99,10 @@ pub enum Subject {
     Merge(i64),
     /// The embedded runner's execution of one pipeline, with its workspace.
     Pipeline(i64),
+    /// Which branches of one repository open pull requests go into: whoever
+    /// deletes a branch, and whoever opens a pull request, looks at both under
+    /// it ([`wait`]).
+    Bases(i64),
 }
 
 impl Subject {
@@ -99,6 +114,7 @@ impl Subject {
             Self::Organization(id) => format!("organization-{id}.lock"),
             Self::Merge(id) => format!("merge-{id}.lock"),
             Self::Pipeline(id) => format!("pipeline-{id}.lock"),
+            Self::Bases(id) => format!("bases-{id}.lock"),
         };
         repo_root.join(DIRECTORY).join(name)
     }
@@ -107,13 +123,17 @@ impl Subject {
         let refusal = crate::error::conflict(match self {
             Self::Server(_) => "this server is running",
             Self::Repository(_) => {
-                "this repository is being moved, deleted or imported into right now; wait for that \
-                 to finish and try again"
+                "this repository is being moved, deleted or imported into right now, or something \
+                 in it is being deleted; wait for that to finish and try again"
             }
             Self::Account(_) => "this account is being deleted right now",
             Self::Organization(_) => "this organization is being deleted right now",
             Self::Merge(_) => "another merge attempt is already in progress",
             Self::Pipeline(_) => "this pipeline is being executed right now",
+            Self::Bases(_) => {
+                "branches of this repository are being deleted, or pull requests opened, right \
+                 now; try again"
+            }
         });
         refusal.context(Busy)
     }
@@ -130,11 +150,22 @@ pub(crate) fn is_busy(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Busy>().is_some()
 }
 
+/// The refusal of an upload whose repository somebody has to themselves.
+///
+/// Not a [`Conflict`](crate::error::Conflict): package clients take a `409` for a
+/// version that is published already, and some are told to go on then.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "this repository is being renamed, moved, deleted or imported into right now; try again later"
+)]
+pub struct RepositoryInUse;
+
 /// The right to work on one [`Subject`], given back when the last clone goes.
 #[derive(Clone)]
 pub struct OperationLock(Arc<Holding>);
 
 struct Holding {
+    subject: Subject,
     /// Nothing where the file system has no locks.
     file: Option<Arc<File>>,
     /// Given back after the file, or the next one here could meet its lock.
@@ -154,32 +185,52 @@ impl Drop for Holding {
     }
 }
 
-/// The lock files of what this process is working on.
-static AT_WORK: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// How a lock is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sharing {
+    Alone,
+    /// Beside everybody else who holds it like this.
+    Together,
+}
 
-/// One entry of [`AT_WORK`], taken off it when dropped.
+/// The lock files of what this process is working on, each with how many hold it
+/// together. Nobody holds it together with others when that is nothing.
+static AT_WORK: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+/// One holder of an entry of [`AT_WORK`], taken off it when dropped.
 struct AtWork(PathBuf);
 
 impl AtWork {
-    /// Nothing when this process is at work on it already.
-    fn begin(path: PathBuf) -> Option<Self> {
+    /// Nothing when this process is at work on it already, unless both share it.
+    fn begin(path: PathBuf, sharing: Sharing) -> Option<Self> {
         let mut at_work = AT_WORK.lock().unwrap_or_else(PoisonError::into_inner);
-        at_work.insert(path.clone()).then(|| Self(path))
+        let together = match (at_work.get(&path).copied(), sharing) {
+            (None, Sharing::Alone) => 0,
+            (None, Sharing::Together) => 1,
+            (Some(together @ 1..), Sharing::Together) => together + 1,
+            (Some(_), _) => return None,
+        };
+        at_work.insert(path.clone(), together);
+        Some(Self(path))
     }
 }
 
 impl Drop for AtWork {
     fn drop(&mut self) {
-        AT_WORK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.0);
+        let mut at_work = AT_WORK.lock().unwrap_or_else(PoisonError::into_inner);
+        match at_work.get_mut(&self.0) {
+            Some(together) if *together > 1 => *together -= 1,
+            _ => {
+                at_work.remove(&self.0);
+            }
+        }
     }
 }
 
 impl OperationLock {
-    fn new(at_work: AtWork, file: Option<File>) -> Self {
+    fn new(subject: Subject, at_work: AtWork, file: Option<File>) -> Self {
         Self(Arc::new(Holding {
+            subject,
             file: file.map(Arc::new),
             _at_work: at_work,
             _outer: held(),
@@ -207,6 +258,25 @@ impl OperationLock {
 /// task that asked for it.
 pub(crate) fn held() -> Option<OperationLock> {
     HELD.try_with(Clone::clone).ok()
+}
+
+/// The locks the running operation works under, the one it took last first.
+fn all_held() -> impl Iterator<Item = OperationLock> {
+    std::iter::successors(held(), |lock| lock.0._outer.clone())
+}
+
+/// The lock of `subject`, if the running operation works under it.
+pub(crate) fn held_on(subject: Subject) -> Option<OperationLock> {
+    all_held().find(|lock| lock.0.subject == subject)
+}
+
+/// The repository whose lock the running operation works under, provided that
+/// other processes can ask about it.
+pub(crate) fn held_repository() -> Option<i64> {
+    all_held().find_map(|lock| match lock.0.subject {
+        Subject::Repository(id) if lock.0.file.is_some() => Some(id),
+        _ => None,
+    })
 }
 
 /// Whether the running operation holds a lock that other processes can ask about.
@@ -257,9 +327,9 @@ pub(crate) async fn attempt(
     subject: Subject,
 ) -> anyhow::Result<Option<OperationLock>> {
     let path = subject.path(repo_root);
-    let answer = lock_file(path.clone()).await;
+    let answer = lock_file(path.clone(), Sharing::Alone).await;
     match answer.with_context(|| format!("failed to lock {}", path.display()))? {
-        Answer::Locked(at_work, file) => Ok(Some(OperationLock::new(at_work, Some(file)))),
+        Answer::Locked(at_work, file) => Ok(Some(OperationLock::new(subject, at_work, Some(file)))),
         Answer::Busy => Ok(None),
         Answer::Unsupported(_, error) => {
             Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display())))
@@ -270,11 +340,41 @@ pub(crate) async fn attempt(
 /// Take the lock of `subject` for an operation somebody asked for, or refuse it
 /// as a conflict while another one is at work.
 pub async fn take(repo_root: &Path, subject: Subject) -> anyhow::Result<OperationLock> {
+    hold(repo_root, subject, Sharing::Alone)
+        .await?
+        .ok_or_else(|| subject.busy())
+}
+
+/// Hold the lock of `subject` beside others who share it, for an operation
+/// somebody asked for, or refuse it as a conflict while one is at work that has
+/// to be alone.
+pub async fn share(repo_root: &Path, subject: Subject) -> anyhow::Result<OperationLock> {
+    share_if_free(repo_root, subject)
+        .await?
+        .ok_or_else(|| subject.busy())
+}
+
+/// [`share`], for work that comes round again: nothing while somebody is at work
+/// that has to be alone.
+pub async fn share_if_free(
+    repo_root: &Path,
+    subject: Subject,
+) -> anyhow::Result<Option<OperationLock>> {
+    hold(repo_root, subject, Sharing::Together).await
+}
+
+/// The lock of `subject`, or nothing if it is held in a way that excludes
+/// `sharing`. Where there are no file locks the word of this process has to do.
+async fn hold(
+    repo_root: &Path,
+    subject: Subject,
+    sharing: Sharing,
+) -> anyhow::Result<Option<OperationLock>> {
     let path = subject.path(repo_root);
-    let answer = lock_file(path.clone()).await;
+    let answer = lock_file(path.clone(), sharing).await;
     match answer.with_context(|| format!("failed to lock {}", path.display()))? {
-        Answer::Locked(at_work, file) => Ok(OperationLock::new(at_work, Some(file))),
-        Answer::Busy => Err(subject.busy()),
+        Answer::Locked(at_work, file) => Ok(Some(OperationLock::new(subject, at_work, Some(file)))),
+        Answer::Busy => Ok(None),
         Answer::Unsupported(at_work, error) => {
             tracing::warn!(
                 path = %path.display(),
@@ -283,13 +383,54 @@ pub async fn take(repo_root: &Path, subject: Subject) -> anyhow::Result<Operatio
                  it, and no command that moves or deletes repositories, accounts or organizations \
                  beside it. If the server dies during this operation, recovery does not finish it"
             );
-            Ok(OperationLock::new(at_work, None))
+            Ok(Some(OperationLock::new(subject, at_work, None)))
+        }
+    }
+}
+
+/// How long [`wait`] and [`share_for_upload`] ask for a lock.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`take`], for a lock nobody holds longer than one write: asks again until it
+/// is free, and refuses only when it stays taken.
+pub(crate) async fn wait(repo_root: &Path, subject: Subject) -> anyhow::Result<OperationLock> {
+    ask_again(|| take(repo_root, subject)).await
+}
+
+/// [`share`] the lock of a repository for an upload that has arrived. Asks again
+/// for a while, and then refuses it as [`RepositoryInUse`].
+pub(crate) async fn share_for_upload(
+    repo_root: &Path,
+    repo_id: i64,
+) -> anyhow::Result<OperationLock> {
+    let shared = ask_again(|| share(repo_root, Subject::Repository(repo_id))).await;
+    shared.map_err(|error| {
+        if is_busy(&error) {
+            anyhow::Error::new(Busy).context(RepositoryInUse)
+        } else {
+            error
+        }
+    })
+}
+
+/// Ask until the lock is free, or somebody has held it for [`PATIENCE`].
+async fn ask_again<F>(ask: impl Fn() -> F) -> anyhow::Result<OperationLock>
+where
+    F: Future<Output = anyhow::Result<OperationLock>>,
+{
+    let until = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        match ask().await {
+            Err(error) if is_busy(&error) && tokio::time::Instant::now() < until => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            answer => return answer,
         }
     }
 }
 
 /// Rename a file or directory as a step of the running operation.
-pub(crate) async fn rename(from: &Path, to: &Path) -> io::Result<()> {
+pub async fn rename(from: &Path, to: &Path) -> io::Result<()> {
     let (from, to) = (from.to_path_buf(), to.to_path_buf());
     step(move || std::fs::rename(from, to)).await
 }
@@ -301,21 +442,23 @@ pub(crate) async fn remove_dir_all(path: &Path) -> io::Result<()> {
 }
 
 /// Delete a file as a step of the running operation.
-pub(crate) async fn remove_file(path: &Path) -> io::Result<()> {
+pub async fn remove_file(path: &Path) -> io::Result<()> {
     let path = path.to_path_buf();
     step(move || std::fs::remove_file(path)).await
 }
 
 /// Make one change to the file system.
 ///
-/// The thread that makes it holds the operation's lock, and the leases it runs
-/// under, until it is done, whatever becomes of the task that asked for it.
+/// The thread that makes it holds the operation's lock, the leases it runs under
+/// and the work it is a part of ([`crate::storage_work`]) until it is done,
+/// whatever becomes of the task that asked for it.
 async fn step(change: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Result<()> {
     let held = held();
     let leases = crate::lease::current();
+    let work = crate::storage_work::current();
     tokio::task::spawn_blocking(move || {
         let changed = change();
-        drop((held, leases));
+        drop((held, leases, work));
         changed
     })
     .await
@@ -332,14 +475,14 @@ enum Answer {
 }
 
 /// Open the file at `path`, creating it, and lock it without waiting.
-async fn lock_file(path: PathBuf) -> io::Result<Answer> {
+async fn lock_file(path: PathBuf, sharing: Sharing) -> io::Result<Answer> {
     tokio::task::spawn_blocking(move || {
         let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         };
         std::fs::create_dir_all(directory)?;
         // One name for the file, however the repository root was spelled.
-        let Some(at_work) = AtWork::begin(directory.canonicalize()?.join(name)) else {
+        let Some(at_work) = AtWork::begin(directory.canonicalize()?.join(name), sharing) else {
             return Ok(Answer::Busy);
         };
         let file = OpenOptions::new()
@@ -348,7 +491,7 @@ async fn lock_file(path: PathBuf) -> io::Result<Answer> {
             .create(true)
             .truncate(false)
             .open(&path)?;
-        match try_lock(&file, &path) {
+        match try_lock(&file, &path, sharing) {
             Ok(()) => Ok(Answer::Locked(at_work, file)),
             Err(TryLockError::WouldBlock) => Ok(Answer::Busy),
             Err(TryLockError::Error(error)) if locks_are_unsupported(&error) => {
@@ -363,16 +506,23 @@ async fn lock_file(path: PathBuf) -> io::Result<Answer> {
 
 /// Ask the system for the lock on `file`, which was opened at `path`.
 #[cfg(not(all(test, unix)))]
-fn try_lock(file: &File, _path: &Path) -> Result<(), TryLockError> {
-    file.try_lock()
+fn try_lock(file: &File, _path: &Path, sharing: Sharing) -> Result<(), TryLockError> {
+    ask_the_system(file, sharing)
 }
 
 /// The same, unless a test has planned another answer.
 #[cfg(all(test, unix))]
-fn try_lock(file: &File, path: &Path) -> Result<(), TryLockError> {
+fn try_lock(file: &File, path: &Path, sharing: Sharing) -> Result<(), TryLockError> {
     match faults::answer(path) {
         Some(error) => Err(TryLockError::Error(error)),
-        None => file.try_lock(),
+        None => ask_the_system(file, sharing),
+    }
+}
+
+fn ask_the_system(file: &File, sharing: Sharing) -> Result<(), TryLockError> {
+    match sharing {
+        Sharing::Alone => file.try_lock(),
+        Sharing::Together => file.try_lock_shared(),
     }
 }
 
@@ -479,6 +629,39 @@ mod tests {
         assert!(is_known(root.path(), REPOSITORY), "the lock file stays");
     }
 
+    /// Between two processes it is the file that decides, within one the list
+    /// does, and both have to say the same.
+    #[tokio::test]
+    async fn those_who_share_a_lock_keep_out_only_who_wants_it_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let first = share(root.path(), REPOSITORY).await.unwrap();
+        let second = share(root.path(), REPOSITORY).await.unwrap();
+        // As another process would see it.
+        let other = File::open(REPOSITORY.path(root.path())).unwrap();
+        for held in [first, second] {
+            assert!(is_busy(&take(root.path(), REPOSITORY).await.err().unwrap()));
+            assert!(!is_free(root.path(), REPOSITORY).await);
+            assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+            other.try_lock_shared().unwrap();
+            other.unlock().unwrap();
+            drop(held);
+        }
+
+        let alone = take(root.path(), REPOSITORY).await.unwrap();
+        assert!(share_if_free(root.path(), REPOSITORY)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(is_busy(
+            &share(root.path(), REPOSITORY).await.err().unwrap()
+        ));
+        drop(alone);
+        assert!(share_if_free(root.path(), REPOSITORY)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
     #[tokio::test]
     async fn a_part_of_an_operation_holds_the_whole() {
         let root = tempfile::tempdir().unwrap();
@@ -497,6 +680,47 @@ mod tests {
         drop(part);
         assert!(is_free(root.path(), account).await);
         assert!(is_free(root.path(), REPOSITORY).await);
+    }
+
+    #[tokio::test]
+    async fn an_upload_waits_for_a_rename_to_end() {
+        let root = tempfile::tempdir().unwrap();
+        let renaming = take(root.path(), REPOSITORY).await.unwrap();
+        let upload = share_for_upload(root.path(), 12);
+        tokio::pin!(upload);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(100), &mut upload);
+        assert!(early.await.is_err(), "it is not refused at once");
+        drop(renaming);
+        upload.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_is_refused_as_something_to_try_again_and_not_as_a_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let _deleting = take(root.path(), REPOSITORY).await.unwrap();
+        let refused = share_for_upload(root.path(), 12).await.err().unwrap();
+        assert!(is_busy(&refused));
+        assert!(refused.downcast_ref::<RepositoryInUse>().is_some());
+        assert!(refused.downcast_ref::<crate::error::Conflict>().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_operation_finds_every_lock_it_works_under() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(held_on(REPOSITORY).is_none());
+        let repository = take(root.path(), REPOSITORY).await.unwrap();
+        let inside = async {
+            let merge = take(root.path(), Subject::Merge(3)).await.unwrap();
+            let inside = async {
+                assert!(held_on(REPOSITORY).is_some());
+                assert!(held_on(Subject::Merge(3)).is_some());
+                assert!(held_on(Subject::Repository(13)).is_none());
+                assert_eq!(held_repository(), Some(12));
+            };
+            merge.scope(inside).await;
+        };
+        repository.scope(inside).await;
+        assert_eq!(held_repository(), None);
     }
 
     /// The blocking pool is full, so the rename waits in its queue while the

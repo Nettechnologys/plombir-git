@@ -474,9 +474,8 @@ where
 /// Stream `inner` through, hashing every byte, and **fail the transfer** if the
 /// bytes do not hash to `expected`.
 ///
-/// The buffered downloads (release assets, CI artifacts, cache entries) verify
-/// their digest over the complete `Vec` *before* the first byte leaves the
-/// handler, so a corrupted blob is a clean `500` there. A payload served
+/// A payload that is in memory already is verified *before* the first byte leaves
+/// the handler, so a corrupted blob is a clean `500` there. A payload served
 /// straight off the disk cannot do that without buffering it — which is exactly
 /// what the streaming path exists to avoid — so the check moves to where the
 /// bytes are: the digest is computed as they pass, and the verdict lands at
@@ -498,21 +497,11 @@ where
 /// unavoidable without buffering the whole payload; the mismatch is therefore
 /// also logged with `label`, so an operator learns the blob store is rotting
 /// without waiting for a user to report a bad download.
-pub(crate) fn sha256_verified_stream<S>(
-    inner: S,
-    expected: String,
-    label: String,
-) -> impl futures::Stream<Item = std::io::Result<axum::body::Bytes>>
-where
-    S: futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Unpin,
-{
-    sha256_verified_stream_then(inner, expected, label, |_| ())
-}
-
-/// [`sha256_verified_stream`] that tells `verdict` how the check ended, before
-/// the withheld chunk goes out: the length of what matched, or `None` for a
-/// mismatch. A stream that was not read to its end has no verdict.
-pub(crate) fn sha256_verified_stream_then<S, V>(
+///
+/// `verdict` is told how the check ended, before the withheld chunk goes out: the
+/// length of what matched, or `None` for a mismatch. A stream that was not read to
+/// its end has no verdict.
+pub(crate) fn sha256_verified_stream<S, V>(
     inner: S,
     expected: String,
     label: String,
@@ -589,13 +578,10 @@ const FILE_HASH_BUF_BYTES: usize = 128 * 1024;
 /// Hex-encoded SHA-256 of a local file, computed by streaming the file in
 /// bounded [`FILE_HASH_BUF_BYTES`] windows.
 ///
-/// The download paths that verify a stored file's integrity used to read the
-/// whole file into a `Vec` first and only then hash it, so every cache /
-/// artifact download cost the server the archive's own size in heap (see
-/// `card_f357f874d69e`). This is the twin of the upload-side
-/// `stage_cache_archive`, which folds the digest into a bounded reader; both
-/// halves of the round trip now agree that the archive size sets a disk bound,
-/// not a heap one.
+/// Reading the file into a `Vec` to hash it cost the server the archive's own
+/// size in heap (`card_f357f874d69e`). This is what records the digest of an
+/// artifact published from disk; a download checks a file against its digest on
+/// the way out instead (`crate::stored_file`).
 pub(crate) async fn hash_local_file(path: &std::path::Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt as _;
@@ -631,8 +617,8 @@ pub(crate) async fn open_local_file_for_stream(
 /// Stream `file` as the response body under the same idle guard
 /// [`buffered_body_with_idle`] gives an already-buffered one.
 ///
-/// Intended for handlers that have already verified the file's digest with
-/// [`hash_local_file`] and are handing the file itself to the socket — a slow
+/// For a file that has no recorded digest to be checked against; one that has
+/// goes out through `crate::stored_file`. A slow
 /// or stalled client trips the idle window and the producer drops the file
 /// handle immediately, instead of pinning it (and the socket) until the kernel
 /// resets the connection.
@@ -664,8 +650,12 @@ mod tests {
                 .map(|chunk| Ok(axum::body::Bytes::copy_from_slice(chunk)))
                 .collect::<Vec<_>>(),
         );
-        let stream =
-            sha256_verified_stream(inner, expected.to_string(), "test payload".to_string());
+        let stream = sha256_verified_stream(
+            inner,
+            expected.to_string(),
+            "test payload".to_string(),
+            |_| (),
+        );
         let mut delivered = Vec::new();
         let mut failed = false;
         let mut stream = std::pin::pin!(stream);

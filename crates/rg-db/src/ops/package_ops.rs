@@ -1,4 +1,5 @@
 use crate::entities::{package, package::Entity as Package, package_registry};
+use crate::exact;
 use crate::package_name_key::package_name_key;
 use sea_orm::*;
 
@@ -114,7 +115,11 @@ pub async fn find_by_registry_and_name(
 ) -> Result<Option<package::Model>, DbErr> {
     Package::find()
         .filter(package::Column::PackageRegistryId.eq(registry_id))
-        .filter(package::Column::Name.eq(name))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package::Column::Name,
+            name,
+        ))
         .one(db)
         .await
 }
@@ -134,9 +139,13 @@ pub async fn find_every_spelling(
     let mut found: Vec<package::Model> = Package::find()
         .filter(package::Column::PackageRegistryId.eq(registry.id))
         .filter(
-            package::Column::ProtocolNameKey
-                .eq(key.as_str())
-                .or(package::Column::ProtocolNameKey.is_null()),
+            Condition::any()
+                .add(exact::eq(
+                    db.get_database_backend(),
+                    package::Column::ProtocolNameKey,
+                    &key,
+                ))
+                .add(package::Column::ProtocolNameKey.is_null()),
         )
         .all(db)
         .await?;

@@ -121,8 +121,14 @@ fn bare(f: &Fixture) -> PathBuf {
 
 /// Begin to merge the pull request, and go away as soon as `reached` says that
 /// the merge stands at `gate`. Nobody else may have the pull request before the
-/// gate opens, and somebody may afterwards.
-async fn go_away_at(f: &Fixture, mut gate: Gate, mut reached: impl FnMut(&mut Gate) -> bool) {
+/// gate opens, and somebody may afterwards. `alone` looks at what is there when
+/// the thread at the gate is all that is left of the merge.
+async fn go_away_at(
+    f: &Fixture,
+    mut gate: Gate,
+    mut reached: impl FnMut(&mut Gate) -> bool,
+    alone: impl FnOnce(),
+) {
     let merge = tokio::spawn({
         let (db, repo_root) = (f.db.clone(), f.repo_root.clone());
         let (owner, repo, actor) = (f.owner.username.clone(), f.repo.name.clone(), f.owner.id);
@@ -164,6 +170,7 @@ async fn go_away_at(f: &Fixture, mut gate: Gate, mut reached: impl FnMut(&mut Ga
         "{refused:#}"
     );
     assert_eq!(pull_request(f).await.state, "merging");
+    alone();
 
     gate.open();
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -201,7 +208,7 @@ async fn a_merge_nobody_waits_for_keeps_its_lock_while_it_holds_the_head() {
 
     // The reflog is written with the ref locked, right before the ref.
     let gate = Gate::before_writing(bare.join("logs").join(&head));
-    go_away_at(&f, gate, |_| lock.exists()).await;
+    go_away_at(&f, gate, |_| lock.exists(), || ()).await;
 
     let held = std::fs::read_to_string(bare.join(&head)).unwrap();
     assert_eq!(
@@ -218,5 +225,44 @@ async fn a_merge_nobody_waits_for_keeps_its_lock_while_it_fetches_the_fork() {
 
     // Everything that reads the fork's refs reads this.
     let gate = Gate::before_reading(fork.join("packed-refs"));
-    go_away_at(&f, gate, Gate::has_a_reader).await;
+    go_away_at(&f, gate, Gate::has_a_reader, || ()).await;
+}
+
+/// card_0840d1882993: the ref that a fork's head is fetched to is gone with the
+/// merge, wherever the merge was when nobody waited for it any more: not before
+/// another ref keeps the head, and not after the lock of the merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_nobody_waits_for_leaves_no_scratch_ref() {
+    let scratch = |bare: &Path| {
+        rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .unwrap()
+            .run(&["for-each-ref", "refs/forks/"], Some(bare))
+            .unwrap()
+            .stdout_str()
+            .to_string()
+    };
+
+    let f = fixture("scratchhead").await;
+    fork(&f).await;
+    let base = bare(&f);
+    keep_reflogs(&base);
+    let head = format!("refs/plombir/pr/{}/head", pull_request(&f).await.id);
+    let lock = base.join(format!("{head}.lock"));
+    let gate = Gate::before_writing(base.join("logs").join(&head));
+    go_away_at(
+        &f,
+        gate,
+        |_| lock.exists(),
+        || assert_ne!(scratch(&base), "", "no ref keeps the head of the fork"),
+    )
+    .await;
+    assert_eq!(scratch(&base), "", "the lock was given back before");
+
+    let f = fixture("scratchfetch").await;
+    let fork = fork(&f).await;
+    let fork = f.repo_root.join(format!("forkauthor/{}.git", fork.name));
+    let gate = Gate::before_reading(fork.join("packed-refs"));
+    go_away_at(&f, gate, Gate::has_a_reader, || ()).await;
+    assert_eq!(scratch(&bare(&f)), "", "the lock was given back before");
 }

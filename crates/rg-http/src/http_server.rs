@@ -10,6 +10,8 @@
 //! - in the middle of its body: [`IdleBody`];
 //! - while an answer is being sent, by not reading it: [`Connection`].
 //!
+//! How long the last two wait is for the request to say: [`IdleLimits`].
+//!
 //! None of them bounds a request as a whole. The last two are started over by
 //! every byte that moves, and none runs while the server itself is what the
 //! client waits for, so a clone over a slow link, a long `pack-objects` and a
@@ -19,6 +21,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -46,7 +49,8 @@ pub struct HttpConnectionLimits {
     /// how long an unused keep-alive connection is kept.
     pub header_timeout_secs: u64,
     /// Seconds without a byte of a request's body arriving, or without the
-    /// client taking a byte of its answer.
+    /// client taking a byte of its answer. A request of git's own protocol has
+    /// [`crate::HttpServerConfig::git_idle_timeout_secs`] instead.
     pub idle_timeout_secs: u64,
 }
 
@@ -54,9 +58,22 @@ impl HttpConnectionLimits {
     fn header_timeout(&self) -> Option<Duration> {
         (self.header_timeout_secs > 0).then(|| Duration::from_secs(self.header_timeout_secs))
     }
+}
 
-    fn idle_timeout(&self) -> Option<Duration> {
-        (self.idle_timeout_secs > 0).then(|| Duration::from_secs(self.idle_timeout_secs))
+/// Seconds a client may keep still, which depends on what it asked for. Zero is
+/// no bound.
+#[derive(Clone, Copy)]
+struct IdleLimits {
+    git: u64,
+    other: u64,
+}
+
+impl IdleLimits {
+    fn of(self, path: &str) -> u64 {
+        match crate::middleware::transport_of(path) {
+            Some("git") => self.git,
+            _ => self.other,
+        }
     }
 }
 
@@ -70,9 +87,14 @@ pub(crate) async fn serve(
     tls: Option<TlsAcceptor>,
     app: Router,
     limits: HttpConnectionLimits,
+    git_idle_timeout_secs: u64,
     shutdown: watch::Receiver<bool>,
     grace: Duration,
 ) -> Instant {
+    let idle = IdleLimits {
+        git: git_idle_timeout_secs,
+        other: limits.idle_timeout_secs,
+    };
     let places = Arc::new(Semaphore::new(match limits.max_connections {
         0 => Semaphore::MAX_PERMITS,
         max => max as usize,
@@ -96,12 +118,18 @@ pub(crate) async fn serve(
             () = &mut stop => break,
             accepted = accept(&listener) => accepted,
         };
+        let idle_secs = Arc::new(AtomicU64::new(idle.other));
         let connection = Connection {
             socket,
-            patience: Patience::new(limits.idle_timeout()),
+            patience: Patience::new(idle_secs.clone()),
             _place: place,
         };
-        let (tls, app, shutdown) = (tls.clone(), app.clone(), shutdown.clone());
+        let app = Watched {
+            app: app.clone(),
+            idle,
+            idle_secs,
+        };
+        let (tls, shutdown) = (tls.clone(), shutdown.clone());
         let open = open.clone();
         tokio::spawn(async move {
             match tls {
@@ -195,12 +223,21 @@ async fn within<T>(
     }
 }
 
+/// The application, as one connection reaches it.
+struct Watched {
+    app: Router,
+    idle: IdleLimits,
+    /// The limit of the request the connection is at, which its [`Patience`]s
+    /// go by. HTTP/1 answers one before it starts on the next.
+    idle_secs: Arc<AtomicU64>,
+}
+
 /// Answer the requests of one connection until it closes, is upgraded, or
 /// outlasts the shutdown.
 async fn serve_connection<S>(
     stream: S,
     peer: SocketAddr,
-    app: Router,
+    watched: Watched,
     limits: HttpConnectionLimits,
     shutdown: watch::Receiver<bool>,
     grace: Duration,
@@ -210,13 +247,15 @@ async fn serve_connection<S>(
     let service = hyper::service::service_fn(
         move |mut request: axum::http::Request<hyper::body::Incoming>| {
             request.extensions_mut().insert(ConnectInfo(peer));
+            let idle_secs = &watched.idle_secs;
+            idle_secs.store(watched.idle.of(request.uri().path()), Ordering::Relaxed);
             let request = request.map(|body| {
                 Body::new(IdleBody {
                     body,
-                    patience: Patience::new(limits.idle_timeout()),
+                    patience: Patience::new(idle_secs.clone()),
                 })
             });
-            app.clone().oneshot(request)
+            watched.app.clone().oneshot(request)
         },
     );
     let mut http = hyper::server::conn::http1::Builder::new();
@@ -252,14 +291,14 @@ async fn serve_connection<S>(
 /// How long to wait for the client to move, counted from when it was first
 /// found not to.
 struct Patience {
-    limit: Option<Duration>,
+    limit_secs: Arc<AtomicU64>,
     waiting: Option<Pin<Box<Sleep>>>,
 }
 
 impl Patience {
-    fn new(limit: Option<Duration>) -> Self {
+    fn new(limit_secs: Arc<AtomicU64>) -> Self {
         Self {
-            limit,
+            limit_secs,
             waiting: None,
         }
     }
@@ -270,8 +309,9 @@ impl Patience {
             self.waiting = None;
             return Poll::Ready(Ok(moved));
         }
-        let Some(limit) = self.limit else {
-            return Poll::Pending;
+        let limit = match self.limit_secs.load(Ordering::Relaxed) {
+            0 => return Poll::Pending,
+            secs => Duration::from_secs(secs),
         };
         self.waiting
             .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)))
@@ -390,6 +430,10 @@ mod tests {
 
     const IDLE: Duration = Duration::from_secs(60);
 
+    fn patience() -> Patience {
+        Patience::new(Arc::new(AtomicU64::new(IDLE.as_secs())))
+    }
+
     fn body(
         parts: mpsc::Receiver<Result<http_body::Frame<Bytes>, io::Error>>,
     ) -> IdleBody<impl http_body::Body<Data = Bytes, Error = io::Error> + Unpin> {
@@ -397,7 +441,7 @@ mod tests {
             body: http_body_util::StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(
                 parts,
             )),
-            patience: Patience::new(Some(IDLE)),
+            patience: patience(),
         }
     }
 
@@ -431,7 +475,7 @@ mod tests {
         let places = Arc::new(Semaphore::new(1));
         let mut connection = Connection {
             socket: server,
-            patience: Patience::new(Some(IDLE)),
+            patience: patience(),
             _place: places.clone().acquire_owned().await.unwrap(),
         };
         let slow = tokio::spawn(async move {
@@ -453,5 +497,52 @@ mod tests {
         assert_eq!(places.available_permits(), 0);
         drop(connection);
         assert_eq!(places.available_permits(), 1);
+    }
+
+    /// The client of a git request may take its answer as slowly as git allows,
+    /// on a connection that carried another request before it.
+    #[tokio::test]
+    async fn an_answer_waits_for_its_client_as_long_as_its_request_says() {
+        const SIZE: usize = 32 * 1024 * 1024;
+        let app = Router::new()
+            .route("/small", axum::routing::get(|| async { "small" }))
+            .fallback(|| async { vec![0_u8; SIZE] });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = HttpConnectionLimits {
+            max_connections: 0,
+            header_timeout_secs: 0,
+            idle_timeout_secs: 1,
+        };
+        let (_stop, stopped) = watch::channel(false);
+        tokio::spawn(serve(
+            listener,
+            None,
+            app,
+            limits,
+            600,
+            stopped,
+            Duration::ZERO,
+        ));
+
+        let received = |path: &'static str| async move {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let requests = format!(
+                "GET /small HTTP/1.1\r\nHost: a\r\n\r\n\
+                 GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+            );
+            client.write_all(requests.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let mut answer = Vec::new();
+            // The one cut off may end in a reset.
+            let _end = client.read_to_end(&mut answer).await;
+            answer.len()
+        };
+        let (git, other) = tokio::join!(
+            received("/git/alice/repo/git-upload-pack"),
+            received("/api/v1/repos/alice/repo/raw")
+        );
+        assert!(git > SIZE, "git's answer broke off after {git} bytes");
+        assert!(other < SIZE, "a client that kept still was waited for");
     }
 }

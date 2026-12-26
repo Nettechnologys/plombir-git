@@ -33,7 +33,7 @@ export function checkPrivateForkSources(production) {
     const relative = path.relative(process.cwd(), path.resolve(file)).split(path.sep).join('/');
     const fns = functions(source);
     for (const fn of fns) entries.set(`${relative}:${fn.name}`, fn.body);
-    for (const call of source.matchAll(/\b(run_fork_fetch|bring_from_fork|compare_and_swap_open_head_sha|update_open_head_sha|advance_open_head_sha)\s*\(/g)) {
+    for (const call of source.matchAll(/\b(run_fork_fetch|bring_from_fork|move_head|compare_and_swap_open_head_sha|move_open_head_without_consent|update_open_head_sha|advance_open_head_sha)\s*\(/g)) {
       if (/\bfn\s+$/.test(source.slice(0, call.index))) continue;
       const fn = fns.find(f => f.open < call.index && f.end > call.index);
       const key = `${relative}:${fn?.name ?? '<unclassified>'}`;
@@ -41,8 +41,10 @@ export function checkPrivateForkSources(production) {
         ? [`${SERVICE}:compute_diff`, `${SERVICE}:compare_branches`, `${SERVICE}:merge_claimed_pr`, `${HELD}:bring_from_fork`]
         : call[1] === 'bring_from_fork'
           ? [`${SERVICE}:create_pr`, `${HELD}:follow_with`]
-        : call[1] === 'compare_and_swap_open_head_sha'
-          ? [`${SOURCE}:refresh_open_heads`, `${SOURCE}:advance_open_heads`] : [];
+        : call[1] === 'move_head'
+          ? [`${SOURCE}:refresh_open_heads`, `${SOURCE}:advance_open_heads`]
+        : ['compare_and_swap_open_head_sha', 'move_open_head_without_consent'].includes(call[1])
+          ? [`${SOURCE}:move_head`] : [];
       if (!allowed.includes(key)) failures.push(`${key}: unreviewed ${call[1]} source-publication path`);
     }
   }
@@ -69,8 +71,9 @@ export function checkPrivateForkSources(production) {
   requireBefore('crates/rg-core/src/push_hooks.rs:synchronize_open_pr_heads', 'fork_source::refresh_open_heads(');
   requireBefore('crates/rg-core/src/review/service.rs:apply_suggestions', 'fork_source::advance_open_heads(');
   for (const name of ['refresh_open_heads', 'advance_open_heads']) {
-    requireBefore(`${SOURCE}:${name}`, 'cached_is_live(', 'hold(pr)');
-    requireBefore(`${SOURCE}:${name}`, 'held(hold(pr)', 'compare_and_swap_open_head_sha(');
+    requireBefore(`${SOURCE}:${name}`, 'cached_is_live(', 'hold(pr.clone())');
+    // `?`: a head that could not be held never reaches the row.
+    requireBefore(`${SOURCE}:${name}`, 'hold(pr.clone()).await?', 'move_head(');
   }
   requireBefore(`${SOURCE}:cached_is_live`, 'is_live(', 'verdicts.insert(');
   for (const check of ['deleted_at.is_some()', 'is_usable()', 'can_write_repo(']) {

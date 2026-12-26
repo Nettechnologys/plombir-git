@@ -285,6 +285,7 @@ async fn pull_request_transitions_notify_watchers_but_not_the_actor() {
     // be racing a task that is deliberately not awaited.
     rg_core::pull_request::update_pr(
         &db,
+        &repo_root,
         "prowner",
         "prrepo",
         pr.number,

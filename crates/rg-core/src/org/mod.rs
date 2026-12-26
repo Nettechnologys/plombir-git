@@ -5,7 +5,9 @@ use sea_orm::DatabaseConnection;
 
 use rg_db::ops::org_ops;
 
+use crate::audit::{AuditActor, AuditEvent};
 use crate::deletion_recovery::{RecoveryPass, WhenBusy};
+use crate::deletion_request;
 use crate::operation_lock::{self, Subject};
 
 /// An organization's display name and description are one-line fields,
@@ -210,6 +212,10 @@ pub enum OrgDeleteActor {
 ///
 /// A process that dies part-way leaves the claim, and with it the obligation:
 /// `finish_interrupted_org_deletions` takes it up.
+///
+/// `audit` is the line about it in the audit log, which goes in with the
+/// transaction that removes the row, whichever process comes to that
+/// ([`crate::deletion_request`]).
 pub async fn delete_org(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -217,6 +223,7 @@ pub async fn delete_org(
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     id: i64,
     actor: OrgDeleteActor,
+    audit: &AuditEvent,
 ) -> Result<()> {
     let org = org_ops::get_org(db, id)
         .await?
@@ -231,8 +238,38 @@ pub async fn delete_org(
 
     // Held until the organization is gone or open again, whatever happens to the
     // request, so that recovery can tell a deletion under way from a dead one.
-    let lock = operation_lock::take(repo_root, Subject::Organization(id)).await?;
+    let subject = Subject::Organization(id);
+    let lock = operation_lock::take(repo_root, subject).await?;
+    lock.scope(async {
+        // One that is claimed already is a deletion a dead process left. It will
+        // be finished in the name of whoever asked for that one.
+        if !org_ops::org_is_active(db, id).await? {
+            return Err(crate::error::not_found("organization"));
+        }
+        deletion_request::keep(repo_root, subject, audit).await?;
+        claim_and_delete_org(
+            db,
+            repo_root,
+            blob_storage,
+            oci_storage,
+            id,
+            &org.name,
+            audit,
+        )
+        .await
+    })
+    .await
+}
 
+async fn claim_and_delete_org(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    id: i64,
+    org_name: &str,
+    audit: &AuditEvent,
+) -> Result<()> {
     // Close the namespace before inventorying it. Two concurrent deletes both
     // passed their gate; this claim is the one statement only one of them can win, and
     // the loser gets the same 404 as a request for an organization that was
@@ -246,20 +283,22 @@ pub async fn delete_org(
     if !org_ops::begin_org_retirement(db, id).await? {
         return Err(crate::error::not_found("organization"));
     }
-    lock.scope(finish_claimed_org_deletion(
+    finish_claimed_org_deletion(
         db,
         repo_root,
         blob_storage,
         oci_storage,
         id,
-        &org.name,
+        org_name,
+        audit,
         WhenBusy::GiveUp,
-    ))
+    )
     .await
 }
 
 /// Carry the deletion of a claimed organization to one of its two ends: it is
 /// gone with its storage, or it is open again and the error says why.
+#[allow(clippy::too_many_arguments)]
 async fn finish_claimed_org_deletion(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -267,6 +306,7 @@ async fn finish_claimed_org_deletion(
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     id: i64,
     org_name: &str,
+    audit: &AuditEvent,
     when_busy: WhenBusy,
 ) -> Result<()> {
     if let Err(error) =
@@ -278,7 +318,7 @@ async fn finish_claimed_org_deletion(
         // The failure is retryable — the organization and every repository not
         // yet retired are exactly where they were — so the namespace has to
         // reopen with them.
-        release_retirement_claim(db, id).await;
+        release_retirement_claim(db, repo_root, id).await;
         return Err(error);
     }
     crate::repo::service::remove_empty_namespace(repo_root, org_name).await;
@@ -287,12 +327,18 @@ async fn finish_claimed_org_deletion(
     // included: a deletion that retired the storage and then could not remove
     // the row would otherwise leave a marked organization with no repositories
     // left, which no retry could ever claim again and no request could reopen.
-    match org_ops::delete_org(db, id).await {
+    match org_ops::delete_org_with_audit(db, id, &audit.entry()).await {
         // Nothing left to release — the row the marker lived on is gone.
-        Ok(true) => Ok(()),
-        Ok(false) => Err(crate::error::not_found("organization")),
+        Ok(deleted) => {
+            deletion_request::forget(repo_root, Subject::Organization(id)).await;
+            if deleted {
+                Ok(())
+            } else {
+                Err(crate::error::not_found("organization"))
+            }
+        }
         Err(error) => {
-            release_retirement_claim(db, id).await;
+            release_retirement_claim(db, repo_root, id).await;
             Err(error)
         }
     }
@@ -332,6 +378,29 @@ pub(crate) async fn finish_interrupted_org_deletions(
                 continue;
             }
         }
+        let nameless = AuditEvent::new(
+            &AuditActor::none(),
+            "org.delete",
+            Some("org"),
+            Some(org.id),
+            Some(&org.name),
+            None,
+            None,
+        );
+        let audit = match deletion_request::read_after_restart(repo_root, subject, nameless).await {
+            Ok(audit) => audit,
+            Err(error) => {
+                tracing::warn!(
+                    org_id = org.id,
+                    error = %format!("{error:#}"),
+                    "could not find out who asked for an interrupted deletion; it is left claimed \
+                     for a later pass"
+                );
+                pass.give_up_for_now(subject);
+                settled.failed += 1;
+                continue;
+            }
+        };
         let finished = lock
             .scope(finish_claimed_org_deletion(
                 db,
@@ -340,22 +409,12 @@ pub(crate) async fn finish_interrupted_org_deletions(
                 oci_storage,
                 org.id,
                 &org.name,
+                &audit,
                 WhenBusy::KeepTheClaim,
             ))
             .await;
         let Err(error) = finished else {
             settled.finished += 1;
-            crate::audit::record(
-                db,
-                &crate::audit::AuditActor::none(),
-                "org.delete",
-                Some("org"),
-                Some(org.id),
-                Some(&org.name),
-                None,
-                Some(serde_json::json!({ "finished_after_restart": true })),
-            )
-            .await;
             continue;
         };
         if operation_lock::is_busy(&error) {
@@ -458,14 +517,15 @@ async fn retire_org_repositories(
 /// can only be reported: the organization stays visible and readable, but no
 /// repository can be created in it until the marker is cleared by hand or by a
 /// retried deletion that succeeds.
-async fn release_retirement_claim(db: &DatabaseConnection, id: i64) {
-    if let Err(error) = org_ops::abort_org_retirement(db, id).await {
-        tracing::error!(
+async fn release_retirement_claim(db: &DatabaseConnection, repo_root: &std::path::Path, id: i64) {
+    match org_ops::abort_org_retirement(db, id).await {
+        Ok(()) => deletion_request::forget(repo_root, Subject::Organization(id)).await,
+        Err(error) => tracing::error!(
             org_id = id,
             error = %format!("{error:#}"),
             "failed to reopen an organization whose deletion was aborted — no repository can be \
              created in it until its `deleted_at` marker is cleared"
-        );
+        ),
     }
 }
 
@@ -1007,6 +1067,7 @@ mod org_retirement_race_tests {
             &oci_storage_for(&repo_root),
             org_id,
             OrgDeleteActor::Owner(owner_id),
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect_err("a second deletion retired an organization already being retired");
@@ -1061,6 +1122,7 @@ mod org_retirement_race_tests {
             ),
             org_id,
             OrgDeleteActor::Owner(owner_id),
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await;
         assert!(
@@ -1144,6 +1206,7 @@ mod org_retirement_race_tests {
                     &oci_storage_for(&delete_root),
                     org_id,
                     OrgDeleteActor::Owner(owner_id),
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
             };
@@ -1248,6 +1311,7 @@ mod org_retirement_race_tests {
                     &oci_storage_for(&delete_root),
                     org_id,
                     OrgDeleteActor::Owner(owner_id),
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
             };
@@ -1349,6 +1413,7 @@ mod org_retirement_race_tests {
                     &oci_storage_for(&delete_root),
                     org_id,
                     OrgDeleteActor::Owner(owner_id),
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
             };

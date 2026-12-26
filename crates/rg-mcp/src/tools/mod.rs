@@ -484,7 +484,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "owner": { "type": "string", "description": "Repository owner" },
                     "repo":  { "type": "string", "description": "Repository name" },
                     "q":     { "type": "string", "description": "Code search query" },
-                    "ref":   { "type": "string", "description": "Git ref (optional)" },
+                    "ref":   { "type": "string", "description": "The default branch (optional): the only ref the index holds, any other is refused" },
                     "limit": { "type": "number", "description": "Max results (default 20, max 100)" }
                 },
                 "required": ["owner", "repo", "q"]

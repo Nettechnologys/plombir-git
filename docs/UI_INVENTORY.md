@@ -1073,12 +1073,12 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| applyFilter | :180 | `GET /api/v1/admin/audit/logs` | `InstanceAdmin` | rust+web+smoke+browser |
-| )} | :185 | `GET /api/v1/admin/audit/logs` | `InstanceAdmin` | rust+web+smoke |
-| i18n:admin.audit.clear_filters | :192 | `GET /api/v1/admin/audit/logs` | `InstanceAdmin` | rust+web+smoke |
-| i18n:admin.audit.fields.details | :248 | `GET /api/v1/admin/audit/logs/{id}` | `InstanceAdmin` | rust+web+smoke+browser |
-| i18n:common.prev_arrow | :261 | `GET /api/v1/admin/audit/logs` | `InstanceAdmin` | rust+web+smoke |
-| i18n:common.next_arrow | :263 | `GET /api/v1/admin/audit/logs` | `InstanceAdmin` | rust+web+smoke |
+| applyFilter | :181 | `GET /api/v1/admin/audit/logs` | `InstanceAdmin` | rust+web+smoke+browser |
+| )} | :186 | `GET /api/v1/admin/audit/logs` | `InstanceAdmin` | rust+web+smoke |
+| i18n:admin.audit.clear_filters | :193 | `GET /api/v1/admin/audit/logs` | `InstanceAdmin` | rust+web+smoke |
+| i18n:admin.audit.fields.details | :249 | `GET /api/v1/admin/audit/logs/{id}` | `InstanceAdmin` | rust+web+smoke+browser |
+| i18n:common.prev_arrow | :262 | `GET /api/v1/admin/audit/logs` | `InstanceAdmin` | rust+web+smoke |
+| i18n:common.next_arrow | :264 | `GET /api/v1/admin/audit/logs` | `InstanceAdmin` | rust+web+smoke |
 
 ### `/admin/hooks` 🔒
 
@@ -1111,10 +1111,10 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:common.prev_arrow | :157 | `GET /api/v1/admin/orgs` | `InstanceAdmin` | rust+web |
-| i18n:common.next_arrow | :159 | `GET /api/v1/admin/orgs` | `InstanceAdmin` | rust+web |
-| i18n:common.loading | :177 | `DELETE /api/v1/admin/orgs/{name}` | `InstanceAdmin` | rust+web+smoke+browser |
-| i18n:common.loading | :177 | `GET /api/v1/admin/orgs` | `InstanceAdmin` | rust+web+browser |
+| i18n:common.prev_arrow | :162 | `GET /api/v1/admin/orgs` | `InstanceAdmin` | rust+web |
+| i18n:common.next_arrow | :164 | `GET /api/v1/admin/orgs` | `InstanceAdmin` | rust+web |
+| i18n:common.loading | :182 | `DELETE /api/v1/admin/orgs/{name}` | `InstanceAdmin` | rust+web+smoke+browser |
+| i18n:common.loading | :182 | `GET /api/v1/admin/orgs` | `InstanceAdmin` | rust+web+browser |
 
 ### `/admin/runners` 🔒
 

@@ -627,6 +627,10 @@ pub async fn update_release(
         (status = 200, description = "Deleted", body = serde_json::Value),
         (status = 204, description = "No content"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 409, description = "An earlier deletion of it is not finished, another one is \
+                                     under way, or the repository is being moved, deleted or \
+                                     imported into: try again in a minute",
+         body = serde_json::Value),
     ),
 )]
 pub async fn delete_release(
@@ -651,8 +655,6 @@ pub async fn delete_release(
         release.id,
         state.blob_storage.as_ref(),
         &state.repo_root,
-        &owner,
-        &name,
     )
     .await
     {
@@ -740,6 +742,7 @@ pub async fn list_assets(
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 409, description = "The repository is being moved, deleted or imported into", body = serde_json::Value),
         (status = 413, description = "Release asset exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
     ),
@@ -747,7 +750,7 @@ pub async fn list_assets(
 pub async fn upload_asset(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((owner, name, release_id)): Path<(String, String, i64)>,
+    Path((_, _, release_id)): Path<(String, String, i64)>,
     RepoWrite {
         repo,
         actor_id: user_id,
@@ -840,8 +843,7 @@ pub async fn upload_asset(
         &state.db,
         release.id,
         state.blob_storage.as_ref(),
-        &owner,
-        &name,
+        &state.repo_root,
         &filename,
         &content_type,
         user_id,
@@ -953,7 +955,7 @@ pub async fn download_asset(
             Err(error) => return AppError::from(error).into_response(),
         };
 
-        let idle_secs = state.git_idle_timeout_secs;
+        let idle_secs = state.http_idle_timeout_secs;
         let what = format!("release asset {asset_id}");
         let sent = match source {
             rg_core::release::service::AssetSource::LocalFile { path, .. } => {
@@ -1205,6 +1207,10 @@ pub async fn verify_asset_attestation(
         (status = 200, description = "Deleted", body = serde_json::Value),
         (status = 204, description = "No content"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 409, description = "An earlier deletion of it is not finished, another one is \
+                                     under way, or the repository is being moved, deleted or \
+                                     imported into: try again in a minute",
+         body = serde_json::Value),
     ),
 )]
 pub async fn delete_asset(
@@ -1226,8 +1232,6 @@ pub async fn delete_asset(
         asset.id,
         state.blob_storage.as_ref(),
         &state.repo_root,
-        &owner,
-        &name,
     )
     .await
     {

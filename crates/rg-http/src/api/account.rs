@@ -740,6 +740,15 @@ pub async fn delete_account(
         Ok(actor) => actor,
         Err(error) => return error.into_response(),
     };
+    let audit = rg_core::audit::AuditEvent::new(
+        &actor,
+        "user.delete_account",
+        Some("user"),
+        Some(user_id),
+        Some(&user.username),
+        Some(&headers),
+        None,
+    );
     let is_https = crate::public_url::request_is_https(&state, &headers);
     // As long as its repositories take, which is longer than a browser waits:
     // cut half way, the account would stay claimed for good (F41).
@@ -752,20 +761,9 @@ pub async fn delete_account(
                 operation.blob_storage.as_ref(),
                 operation.oci_storage.as_ref(),
                 user_id,
+                &audit,
             )
-            .await?;
-            rg_core::audit::record(
-                &operation.db,
-                &actor,
-                "user.delete_account",
-                Some("user"),
-                Some(user_id),
-                Some(&user.username),
-                Some(&headers),
-                None,
-            )
-            .await;
-            Ok(())
+            .await
         })
         .await;
     match deleted {

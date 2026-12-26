@@ -10,6 +10,10 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
+
+use crate::operation_lock::OperationLock;
+
 const DIRECTORY: &str = "_ci_workspaces";
 
 /// What follows the pipeline in the name of the record of its containers.
@@ -55,6 +59,71 @@ pub fn pipelines_with_containers(storage_root: &Path) -> io::Result<Vec<(i64, i6
     }
     found.sort_unstable();
     Ok(found)
+}
+
+/// Every pipeline with a workspace and no containers written down, as
+/// `(repository, pipeline)`.
+pub fn pipelines_with_a_workspace_alone(storage_root: &Path) -> io::Result<Vec<(i64, i64)>> {
+    let mut found = Vec::new();
+    for repo_id in names_in(&storage_root.join(DIRECTORY))?
+        .iter()
+        .filter_map(|name| number(name))
+    {
+        let at_work = pipelines_at_work(storage_root, repo_id)?;
+        found.extend(
+            at_work
+                .into_iter()
+                .filter(|id| !containers_record(storage_root, repo_id, *id).exists())
+                .map(|id| (repo_id, id)),
+        );
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+/// Delete `workspace` and take it off the list of worktrees of the repository at
+/// `repo_path`. This blocks.
+pub fn remove(repo_path: &Path, workspace: &Path) -> anyhow::Result<()> {
+    let gateway = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let workspace_text = workspace.to_string_lossy();
+    let output = gateway.run(
+        &["worktree", "remove", "--force", &workspace_text],
+        Some(repo_path),
+    )?;
+    if !output.success() && workspace.exists() {
+        std::fs::remove_dir_all(workspace)
+            .with_context(|| format!("failed to remove CI workspace `{}`", workspace.display()))?;
+    }
+    Ok(())
+}
+
+/// [`remove`] for what a killed server left of the finished `pipeline_id`. An
+/// error when somebody may be at work in it. This blocks.
+///
+/// The pipeline's `lock` is held until the workspace is gone. Whoever executes
+/// the pipeline has it, and so has every process of its jobs that did not close
+/// the file; one that did is looked for by where it works.
+pub fn remove_left_over(
+    lock: OperationLock,
+    storage_root: &Path,
+    repo_path: &Path,
+    repo_id: i64,
+    pipeline_id: i64,
+) -> anyhow::Result<()> {
+    let _lock = lock;
+    let workspace = workspace(storage_root, repo_id, pipeline_id);
+    // A container is written down under the lock, so none can come from here on.
+    if containers_record(storage_root, repo_id, pipeline_id).exists() {
+        anyhow::bail!("a container may be at work in `{}`", workspace.display());
+    }
+    let worked_in = rg_process::leftover::is_worked_in(&workspace)
+        .with_context(|| format!("failed to ask who works in `{}`", workspace.display()))?;
+    if worked_in {
+        anyhow::bail!("a process is at work in `{}`", workspace.display());
+    }
+    remove(repo_path, &workspace)
 }
 
 /// The number `name` is, spelled as this module spells it.
@@ -114,6 +183,10 @@ mod tests {
         assert_eq!(
             pipelines_with_containers(root.path()).unwrap(),
             [(1, 10), (1, 11), (2, 9)]
+        );
+        assert_eq!(
+            pipelines_with_a_workspace_alone(root.path()).unwrap(),
+            [(1, 12), (2, 13)]
         );
     }
 }

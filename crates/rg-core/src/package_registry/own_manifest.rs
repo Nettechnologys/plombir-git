@@ -10,6 +10,7 @@
 
 use std::cell::Cell;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use anyhow::Context as _;
@@ -225,7 +226,7 @@ pub(crate) fn read_own_manifest_text(
 /// Reading to the end takes time in proportion to the unpacked size, which a
 /// small upload can make enormous. Packages unpack to a few times their size,
 /// and small ones of repetitive text to some twenty times.
-fn unpacked_budget(artifact: &PackageArtifact) -> u64 {
+pub(crate) fn unpacked_budget(artifact: &PackageArtifact) -> u64 {
     const ALWAYS: u64 = 2 * 1024 * 1024 * 1024;
     artifact.len().saturating_mul(8).max(ALWAYS)
 }
@@ -256,7 +257,28 @@ impl<R: Read> Read for UpTo<R> {
     }
 }
 
-fn from_tar(reader: impl Read, budget: u64, place: Place) -> anyhow::Result<Option<Vec<u8>>> {
+/// Show `visit` the members of a gzipped tarball in turn, with their paths,
+/// until it has seen enough or `budget` bytes are unpacked.
+///
+/// For an archive that is not one package with one manifest; a member's headers
+/// are bound as in [`read_own_manifest`], and `budget` is [`unpacked_budget`].
+pub(crate) fn visit_tar_gz(
+    artifact: &PackageArtifact,
+    budget: u64,
+    mut visit: impl FnMut(&str, &mut dyn Read) -> anyhow::Result<ControlFlow<()>>,
+) -> anyhow::Result<()> {
+    visit_tar(
+        MultiGzDecoder::new(artifact.reader()?),
+        budget,
+        |path, entry| visit(path, entry),
+    )
+}
+
+fn visit_tar<R: Read>(
+    reader: R,
+    budget: u64,
+    mut visit: impl FnMut(&str, &mut tar::Entry<'_, UpTo<R>>) -> anyhow::Result<ControlFlow<()>>,
+) -> anyhow::Result<()> {
     let end = Rc::new(Cell::new(budget.min(MAX_MEMBER_HEADERS)));
     let mut archive = tar::Archive::new(UpTo {
         inner: reader,
@@ -265,7 +287,6 @@ fn from_tar(reader: impl Read, budget: u64, place: Place) -> anyhow::Result<Opti
     });
     // Some clients read on past the marker that ends an archive.
     archive.set_ignore_zeros(true);
-    let mut candidates = Candidates::new();
     for entry in archive.entries().context("the archive cannot be read")? {
         let mut entry = entry.context("the archive cannot be read")?;
         // A sparse file is larger than what the archive holds of it.
@@ -282,8 +303,18 @@ fn from_tar(reader: impl Read, budget: u64, place: Place) -> anyhow::Result<Opti
                 .min(budget),
         );
         let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-        let Some(fit) = place.fit(&path) else {
-            continue;
+        if visit(&path, &mut entry)?.is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn from_tar(reader: impl Read, budget: u64, place: Place) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut candidates = Candidates::new();
+    visit_tar(reader, budget, |path, entry| {
+        let Some(fit) = place.fit(path) else {
+            return Ok(ControlFlow::Continue(()));
         };
         let regular = entry.header().entry_type().is_file();
         let is_first = match fit {
@@ -292,19 +323,20 @@ fn from_tar(reader: impl Read, budget: u64, place: Place) -> anyhow::Result<Opti
             Fit::Rival => false,
         };
         let content = if regular && is_first {
-            read_manifest(&mut entry, place.name())?
+            read_manifest(entry, place.name())?
         } else {
             Vec::new()
         };
         candidates.add(
             fit,
             Candidate {
-                path,
+                path: path.to_owned(),
                 regular,
                 content,
             },
         )?;
-    }
+        Ok(ControlFlow::Continue(()))
+    })?;
     Ok(candidates.only()?.map(|manifest| manifest.content))
 }
 

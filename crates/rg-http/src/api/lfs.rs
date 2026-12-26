@@ -632,6 +632,7 @@ pub async fn batch(
         (status = 200, description = "Updated", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 413, description = "Object above the 10 GiB LFS request-body ceiling", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into; send the object again later", body = serde_json::Value),
     ),
 )]
 pub async fn upload_object(
@@ -694,6 +695,7 @@ pub async fn upload_object(
         body,
         &temp_path,
         rg_core::lfs::service::LFS_OBJECT_MAX_BYTES,
+        repo_id,
     )
     .await
     {
@@ -711,9 +713,8 @@ pub async fn upload_object(
         state.blob_storage.as_ref(),
         &state.storage_limits,
         rg_core::lfs::receive::UploadTarget {
+            repo_root: &state.repo_root,
             repo_id,
-            owner: &owner,
-            repo: &repo,
             oid: &oid,
         },
         spooled,
@@ -809,12 +810,12 @@ pub(crate) async fn lfs_object_response(
             let file = lfs_file(file_path.clone(), oid, compressed);
             let sent = state
                 .checked_files
-                .send(file, asked, state.git_idle_timeout_secs)
+                .send(file, asked, state.http_idle_timeout_secs)
                 .await;
             lfs_download(&file_path, sent)
         }
         Ok(rg_core::lfs::service::LfsObjectSource::Bytes { data, compressed }) => {
-            respond_with_lfs_bytes(data, compressed, oid, asked, state.git_idle_timeout_secs)
+            respond_with_lfs_bytes(data, compressed, oid, asked, state.http_idle_timeout_secs)
         }
         Err(error) => lfs_object_read_error(error).into_response(),
     }
@@ -975,11 +976,12 @@ async fn write_body_to_file(
     body: Body,
     path: &std::path::Path,
     max_bytes: usize,
+    repo_id: i64,
 ) -> anyhow::Result<rg_core::lfs::receive::SpooledObject> {
     use futures::StreamExt;
 
     let mut spool =
-        rg_core::lfs::receive::ObjectSpool::create(path.to_path_buf(), max_bytes).await?;
+        rg_core::lfs::receive::ObjectSpool::create(path.to_path_buf(), max_bytes, repo_id).await?;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
         // Preserve the typed `axum::Error` as the source. Formatting it here
@@ -1021,6 +1023,7 @@ mod staging_path_tests {
             Body::from("payload"),
             &staged,
             rg_core::lfs::service::LFS_OBJECT_MAX_BYTES,
+            1,
         )
         .await
         .expect_err("staging must fail when the LFS root is not a directory");
@@ -1042,7 +1045,7 @@ mod staging_path_tests {
             Ok::<_, std::io::Error>(Bytes::from_static(b"123")),
             Ok::<_, std::io::Error>(Bytes::from_static(b"45")),
         ]));
-        let error = write_body_to_file(body, &path, 4).await.unwrap_err();
+        let error = write_body_to_file(body, &path, 4, 1).await.unwrap_err();
         let response = lfs_body_error(error).into_response();
 
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -1058,7 +1061,7 @@ mod staging_path_tests {
             Err(std::io::Error::other("connection reset")),
         ]));
 
-        let error = write_body_to_file(body, &path, rg_core::lfs::service::LFS_OBJECT_MAX_BYTES)
+        let error = write_body_to_file(body, &path, rg_core::lfs::service::LFS_OBJECT_MAX_BYTES, 1)
             .await
             .unwrap_err();
         let response = lfs_body_error(error).into_response();

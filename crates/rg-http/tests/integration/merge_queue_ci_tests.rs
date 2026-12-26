@@ -478,7 +478,7 @@ async fn a_moved_head_cancels_the_merge_group_pipeline_it_left_behind() {
         fixture.repo_id,
         "feature",
         Some(&moved_head),
-        |_| std::future::ready(Ok(())),
+        |_| std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands)),
     )
     .await
     .unwrap();

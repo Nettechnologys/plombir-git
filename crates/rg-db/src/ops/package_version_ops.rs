@@ -1,4 +1,5 @@
 use crate::entities::{package_version, package_version::Entity as PackageVersion};
+use crate::exact;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
@@ -78,7 +79,11 @@ pub async fn find_by_package_and_protocol_version_key(
 ) -> Result<Option<package_version::Model>, DbErr> {
     PackageVersion::find()
         .filter(package_version::Column::PackageId.eq(package_id))
-        .filter(package_version::Column::ProtocolVersionKey.eq(protocol_version_key))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package_version::Column::ProtocolVersionKey,
+            protocol_version_key,
+        ))
         .one(db)
         .await
 }
@@ -91,7 +96,11 @@ pub async fn find_by_package_and_version(
 ) -> Result<Option<package_version::Model>, DbErr> {
     PackageVersion::find()
         .filter(package_version::Column::PackageId.eq(package_id))
-        .filter(package_version::Column::Version.eq(version))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package_version::Column::Version,
+            version,
+        ))
         .one(db)
         .await
 }
@@ -107,7 +116,11 @@ pub async fn list_by_package_and_versions(
 ) -> Result<Vec<package_version::Model>, DbErr> {
     PackageVersion::find()
         .filter(package_version::Column::PackageId.eq(package_id))
-        .filter(package_version::Column::Version.is_in(numbers))
+        .filter(exact::is_in(
+            db.get_database_backend(),
+            package_version::Column::Version,
+            &numbers,
+        ))
         .order_by_asc(package_version::Column::Id)
         .all(db)
         .await

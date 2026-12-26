@@ -104,6 +104,25 @@ pub async fn rubygems_gem_info(
         Err(e) => return e.into_response(),
     };
     let root = rubygems_root(&base_url, &owner, &name);
+    // The gems whose files could be called what one of this gem's is.
+    let related = installable_gems(&state, &owner, &name, |other| {
+        let starts = |long: &str, short: &str| {
+            long.strip_prefix(short)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        };
+        starts(other, &gem_name) || starts(&gem_name, other)
+    })
+    .await;
+    let related = match related {
+        Ok(gems) => gems,
+        Err(error) => return package_error_response(error),
+    };
+    let holders_of = |filename: &str| {
+        related
+            .iter()
+            .filter(|(_, version, _)| holds_file(version, filename))
+            .count()
+    };
 
     let version_info = versions
         .iter()
@@ -130,8 +149,14 @@ pub async fn rubygems_gem_info(
             // `gems/{file}` under the registry root, because that is the only
             // path a client will ever ask for: `Gem::RemoteFetcher#download`
             // glues it onto the source URL itself. Advertising anything else
-            // here is advertising a URL nothing serves.
-            let gem_uri = format!("{root}/gems/{filename}");
+            // here is advertising a URL nothing serves. Except for a name two
+            // builds have: that path serves neither, and the address of the
+            // build itself is what a reader of this page can follow.
+            let gem_uri = if holders_of(&filename) > 1 {
+                format!("{root}/{}", build_file_path(&gem_name, v, &filename))
+            } else {
+                format!("{root}/gems/{filename}")
+            };
 
             rg_core::package_registry::RubyGemsVersionEntry {
                 id: v.id,
@@ -193,6 +218,52 @@ pub(crate) fn gem_file(
         .iter()
         .find(|f| f.filename.ends_with(".gem"))
         .or_else(|| version.files.first())
+}
+
+fn holds_file(version: &rg_core::package_registry::VersionDetail, filename: &str) -> bool {
+    version.files.iter().any(|file| file.filename == filename)
+}
+
+/// The address of one build's file under the registry root, which names the
+/// build and not the file only.
+fn build_file_path(
+    gem_name: &str,
+    version: &rg_core::package_registry::VersionDetail,
+    filename: &str,
+) -> String {
+    let address = version.address();
+    let path = format!(
+        "{}/{}/{}",
+        encode_path_segment(gem_name),
+        encode_path_segment(address.written),
+        encode_path_segment(filename),
+    );
+    match address.id {
+        Some(id) => format!("{path}?version_id={id}"),
+        None => path,
+    }
+}
+
+/// `asked` names several builds: nothing is sent, and the answer says where
+/// each of them is.
+fn shared_gem_name<'a>(
+    asked: &str,
+    builds: impl Iterator<Item = (&'a str, &'a rg_core::package_registry::VersionDetail)>,
+) -> Response {
+    let addresses: Vec<String> = builds
+        .map(|(gem_name, version)| {
+            let file = gem_file(version).map_or(asked, |file| file.filename.as_str());
+            build_file_path(gem_name, version, file)
+        })
+        .collect();
+    err_text(
+        StatusCode::CONFLICT,
+        &format!(
+            "'{asked}' is the name of several builds; ask for the one you mean by its address \
+             under .../packages/rubygems/: {}",
+            addresses.join(", ")
+        ),
+    )
 }
 
 /// The gemspec facts every RubyGems endpoint needs beside the dependency list.
@@ -387,6 +458,10 @@ pub async fn rubygems_compact_names(
 /// it is fixed, and the file is found by the name it was published under rather
 /// than by splitting `{name}-{version}` back out of it (both halves may contain
 /// dashes, and a platform gem carries a third).
+///
+/// A registry may hold two builds under one name, `1.0.0-java` and `1.0.0` for
+/// `java`, from before a publish refused the second. The one still on offer is
+/// meant then; of two on offer neither is sent (card_0ab05e7331bd).
 pub async fn rubygems_gem_download(
     State(state): State<AppState>,
     Path((owner, name, filename)): Path<(String, String, String)>,
@@ -398,6 +473,7 @@ pub async fn rubygems_gem_download(
         Err(error) => return package_error_response(error),
     };
 
+    let mut builds = Vec::new();
     for pkg in packages {
         // Every gem file starts with its gem's name, so most candidates are
         // ruled out without a query.
@@ -415,28 +491,45 @@ pub async fn rubygems_gem_download(
             Err(error) => return package_error_response(error),
         };
 
-        if let Some(version) = versions
-            .iter()
-            .find(|v| v.files.iter().any(|f| f.filename == filename))
-        {
-            return serve_package_file(
+        builds.extend(
+            versions
+                .into_iter()
+                .filter(|version| holds_file(version, &filename))
+                .map(|version| (pkg.name.clone(), version)),
+        );
+    }
+    if builds
+        .iter()
+        .any(|(_, version)| version.is_install_candidate())
+    {
+        builds.retain(|(_, version)| version.is_install_candidate());
+    }
+
+    match builds.as_slice() {
+        [] => err_text(
+            StatusCode::NOT_FOUND,
+            &format!("gem '{filename}' not found"),
+        ),
+        [(gem_name, version)] => {
+            serve_package_file(
                 &state,
                 &asked,
                 &owner,
                 &name,
                 "rubygems",
-                &pkg.name,
+                gem_name,
                 version.address(),
                 &filename,
             )
-            .await;
+            .await
         }
+        several => shared_gem_name(
+            &filename,
+            several
+                .iter()
+                .map(|(gem_name, version)| (gem_name.as_str(), version)),
+        ),
     }
-
-    err_text(
-        StatusCode::NOT_FOUND,
-        &format!("gem '{filename}' not found"),
-    )
 }
 
 // ── RubyGems Marshal documents ────────────────────────────
@@ -468,16 +561,27 @@ pub async fn rubygems_quick_gemspec(
         Ok(gems) => gems,
         Err(error) => return package_error_response(error),
     };
-    let found = gems.iter().find(|(gem_name, version, platform)| {
+    let mut found = gems.iter().filter(|(gem_name, version, platform)| {
         let stem = match platform.as_str() {
             "ruby" => format!("{gem_name}-{}", version.version),
             platform => format!("{gem_name}-{}-{platform}", version.version),
         };
         file.strip_suffix(".gemspec.rz") == Some(stem.as_str())
     });
-    let Some((gem_name, version, platform)) = found else {
+    let Some((gem_name, version, platform)) = found.next() else {
         return err_text(StatusCode::NOT_FOUND, &format!("'{file}' not found"));
     };
+    let others: Vec<_> = found.collect();
+    if !others.is_empty() {
+        return shared_gem_name(
+            &file,
+            std::iter::once((gem_name.as_str(), version)).chain(
+                others
+                    .iter()
+                    .map(|(gem_name, version, _)| (gem_name.as_str(), version)),
+            ),
+        );
+    }
     match quick_gemspec(gem_name, version, platform) {
         Ok(document) => binary_document(document),
         Err(error) => package_error_response(error),

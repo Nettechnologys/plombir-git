@@ -420,6 +420,15 @@ impl From<anyhow::Error> for AppError {
             return Self::ServiceUnavailable(full_msg);
         }
 
+        // The repository is being renamed, moved, deleted or imported into, and
+        // what was uploaded could not wait for the end of it. Never a `409`:
+        // `twine --skip-existing` and `nuget push --skip-duplicate` read that as
+        // "published already" and go on without the package.
+        if let Some(in_use) = e.downcast_ref::<rg_core::operation_lock::RepositoryInUse>() {
+            tracing::warn!(error = %format!("{e:#}"), "an upload met an operation that has its repository to itself, returning 503");
+            return Self::ServiceUnavailable(in_use.to_string());
+        }
+
         // Every password slot is taken and the queue in front of them is full
         // (`rg_core::auth::password`). No credential was checked — this is the
         // server shedding Argon2 work under a flood, and the request would
@@ -681,6 +690,14 @@ mod tests {
             waited_seconds: 120,
         };
         let err: AppError = anyhow::Error::from(busy).context("store LFS object").into();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A `409` would tell a package client that its version is published already.
+    #[test]
+    fn an_upload_into_a_repository_in_use_maps_to_503() {
+        let in_use = rg_core::operation_lock::RepositoryInUse;
+        let err: AppError = anyhow::Error::from(in_use).context("publish").into();
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 

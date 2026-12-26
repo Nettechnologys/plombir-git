@@ -24,6 +24,7 @@ use std::path::Path;
 
 use sea_orm::DatabaseConnection;
 
+use super::names;
 use super::service::ImportStats;
 
 /// How many names a list of missing objects or refs keeps. The receipt is
@@ -63,6 +64,16 @@ pub struct SourceInventory {
     /// `git ls-remote --heads --tags` of the source, taken with the clone, or
     /// why there is none.
     pub(crate) refs: Option<std::result::Result<String, String>>,
+}
+
+impl SourceInventory {
+    pub(super) fn listed_labels(&self) -> &[String] {
+        self.labels.as_deref().unwrap_or_default()
+    }
+
+    pub(super) fn listed_milestones(&self) -> &[String] {
+        self.milestones.as_deref().unwrap_or_default()
+    }
 }
 
 /// The receipt an import task's API answer carries as `receipt`.
@@ -564,7 +575,8 @@ pub(crate) async fn build(
                 .into_iter()
                 .map(|label| label.name)
                 .collect();
-            objects.push(named("labels", source, &here, str::to_owned));
+            let source = names::as_kept(source, &here);
+            objects.push(named("labels", &source, &here, str::to_owned));
         }
         if let Some(source) = &inventory.milestones {
             let here = rg_db::ops::milestone_ops::list_by_repo(db, repo_id, None)
@@ -572,7 +584,8 @@ pub(crate) async fn build(
                 .into_iter()
                 .map(|milestone| milestone.title)
                 .collect();
-            objects.push(named("milestones", source, &here, str::to_owned));
+            let source = names::as_kept(source, &here);
+            objects.push(named("milestones", &source, &here, str::to_owned));
         }
         let numbered = |numbers: &[i64]| numbers.iter().map(i64::to_string).collect::<Vec<_>>();
         let hash = |number: &str| format!("#{number}");

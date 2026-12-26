@@ -34,6 +34,31 @@ where
     }
 }
 
+/// The audit log's line about the deletion of row `id`, by an account that has
+/// that very id: whoever is deleted may be who asked for it.
+fn deletion_line(resource_type: &str, id: i64) -> rg_db::ops::audit_log_ops::AuditEntry {
+    rg_db::ops::audit_log_ops::AuditEntry::new(rg_db::entities::audit_log::ActiveModel {
+        user_id: Set(Some(id)),
+        action: Set(format!("{resource_type}.delete")),
+        resource_type: Set(Some(resource_type.to_string())),
+        resource_id: Set(Some(id)),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    })
+}
+
+/// How often the audit log says that row `id` was deleted.
+async fn deletion_lines(db: &DatabaseConnection, resource_type: &str, id: i64) -> usize {
+    use rg_db::entities::audit_log::{Column, Entity};
+    Entity::find()
+        .filter(Column::Action.eq(format!("{resource_type}.delete")))
+        .filter(Column::ResourceId.eq(id))
+        .all(db)
+        .await
+        .expect("read the audit log")
+        .len()
+}
+
 /// A repository row in the namespace given by `org_id` (`None` = personal).
 fn namespace_repo(
     owner_id: i64,
@@ -168,9 +193,13 @@ async fn exercise_organization_update_contract(
         .expect("retirement keeps the row until storage is retired");
     assert!(retiring_row.deleted_at.is_some());
     assert_eq!(retiring_row.display_name, None);
-    assert!(rg_db::ops::org_ops::delete_org(db, retiring_org.id)
-        .await
-        .expect("finish deleting the smoke-test organization"));
+    let line = deletion_line("org", retiring_org.id);
+    assert!(
+        rg_db::ops::org_ops::delete_org_with_audit(db, retiring_org.id, &line)
+            .await
+            .expect("finish deleting the smoke-test organization")
+    );
+    assert_eq!(deletion_lines(db, "org", retiring_org.id).await, 1);
     assert!(rg_db::ops::org_ops::update_org(
         db,
         retiring_org.id,
@@ -274,9 +303,13 @@ async fn exercise_admin_user_mutation_contract(db: &DatabaseConnection, suffix: 
         Some("Retiring Admin Patch")
     );
     assert!(!retiring_patch_row.is_admin);
-    assert!(rg_db::ops::user_ops::delete_by_id(db, retiring_patch.id)
-        .await
-        .expect("finish deleting the admin-PATCH account"));
+    let line = deletion_line("user", retiring_patch.id);
+    assert!(
+        rg_db::ops::user_ops::delete_by_id_with_audit(db, retiring_patch.id, &line)
+            .await
+            .expect("finish deleting the admin-PATCH account")
+    );
+    assert_eq!(deletion_lines(db, "user", retiring_patch.id).await, 1);
     assert!(rg_db::ops::user_ops::update_by_id(
         db,
         retiring_patch.id,
@@ -1759,6 +1792,69 @@ async fn exercise_failing_queue_entry_contract(
     assert_eq!(failed.failure_reason.as_deref(), Some("portable"));
 }
 
+/// An entry a pass has claimed is given back to the queue, unless the head was
+/// moved without consent meanwhile: it is canceled then, for the reason of the move.
+async fn exercise_released_queue_entry_contract(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    actor_id: i64,
+) {
+    use rg_db::ops::{
+        merge_queue_ops::{self, Released},
+        pull_request_ops,
+    };
+    let pr = portable_merge_queue_pr(db, repo_id, actor_id, 4).await;
+    let entry = merge_queue_ops::enqueue(db, repo_id, pr.id, actor_id, "merge")
+        .await
+        .expect("enqueue the portable released fixture")
+        .expect("the portable parents remain live");
+    let status = || async {
+        let entry = merge_queue_ops::find_by_pr(db, pr.id)
+            .await
+            .expect("read the portable released entry")
+            .expect("the entry stays");
+        (entry.status, entry.failure_reason)
+    };
+
+    for withdrawn in [false, true] {
+        assert!(merge_queue_ops::claim(db, entry.id, entry.attempt_number)
+            .await
+            .expect("claim the portable entry"));
+        if withdrawn {
+            let moved = pull_request_ops::move_open_head_without_consent(
+                db,
+                pr.id,
+                pr.head_sha.as_deref(),
+                Some(&"b".repeat(40)),
+                "portable",
+            )
+            .await
+            .expect("move the head without consent")
+            .expect("nobody else moved the head");
+            assert!(moved.queue_entry.is_none(), "a running entry was canceled");
+        }
+        let released = merge_queue_ops::release(db, entry.id, entry.attempt_number)
+            .await
+            .expect("release the portable entry");
+        if withdrawn {
+            let Released::Canceled(canceled) = released else {
+                panic!("an entry without consent was {released:?}");
+            };
+            assert_eq!(canceled.failure_reason.as_deref(), Some("portable"));
+            assert_eq!(status().await, ("canceled".to_string(), None));
+        } else {
+            assert!(matches!(released, Released::Queued), "{released:?}");
+            assert_eq!(status().await, ("queued".to_string(), None));
+        }
+    }
+    assert!(matches!(
+        merge_queue_ops::release(db, entry.id, entry.attempt_number)
+            .await
+            .expect("release a finished entry"),
+        Released::NotHeld
+    ));
+}
+
 async fn exercise_auto_merge_attempt_contract(
     db: &DatabaseConnection,
     owner: &rg_db::entities::user::Model,
@@ -1912,6 +2008,7 @@ async fn exercise_merge_queue_parent_delete_contract(
     );
 
     exercise_failing_queue_entry_contract(db, repo_delete_repo_id, actor_id).await;
+    exercise_released_queue_entry_contract(db, repo_delete_repo_id, actor_id).await;
 
     let terminal_pr = portable_merge_queue_pr(db, repo_delete_repo_id, actor_id, 2).await;
     let terminal = rg_db::ops::merge_queue_ops::enqueue(
@@ -2660,23 +2757,42 @@ async fn exercise_release_asset_mutation_contract(
     )
     .await
     .expect("create release for the asset mutation smoke");
+    let model = rg_db::entities::release_asset::ActiveModel {
+        id: NotSet,
+        release_id: Set(release.id),
+        filename: Set("portable.bin".to_string()),
+        size: Set(8),
+        content_type: Set("application/octet-stream".to_string()),
+        download_count: Set(0),
+        uploader_id: Set(Some(actor_id)),
+        created_at: Set(now),
+        sha256: Set(None),
+        attestation: Set(None),
+    };
+    let reserved = rg_db::ops::release_ops::reserve_asset_id(db, model.clone())
+        .await
+        .expect("reserve an id for the file of a release");
+    assert!(
+        rg_db::ops::release_ops::find_asset_by_id(db, reserved)
+            .await
+            .expect("look for the reserved row")
+            .is_none(),
+        "a reserved id lists a file whose bytes are not stored"
+    );
+    let another = rg_db::ops::release_ops::create_asset(db, model.clone())
+        .await
+        .expect("create another asset meanwhile");
+    assert_ne!(another.id, reserved, "a reserved id was given away");
     let asset = rg_db::ops::release_ops::create_asset(
         db,
         rg_db::entities::release_asset::ActiveModel {
-            id: NotSet,
-            release_id: Set(release.id),
-            filename: Set("portable.bin".to_string()),
-            size: Set(8),
-            content_type: Set("application/octet-stream".to_string()),
-            download_count: Set(0),
-            uploader_id: Set(Some(actor_id)),
-            created_at: Set(now),
-            sha256: Set(None),
-            attestation: Set(None),
+            id: Set(reserved),
+            ..model
         },
     )
     .await
     .expect("create release asset for the mutation smoke");
+    assert_eq!(asset.id, reserved);
 
     let envelope = r#"{"payloadType":"application/vnd.in-toto+json"}"#.to_string();
     let signed =
@@ -3271,11 +3387,14 @@ async fn branch_pushes_outlive_accounts_and_go_with_the_repository() {
         message: String::new(),
     };
     for push in admitted {
-        push.before_publish(&[
-            update("ok", &long_ref),
-            update("error", "refs/heads/refused"),
-            update("ok", "refs/tags/v1"),
-        ])
+        push.before_publish(
+            std::path::Path::new("no-branch-is-deleted"),
+            &mut [
+                update("ok", &long_ref),
+                update("error", "refs/heads/refused"),
+                update("ok", "refs/tags/v1"),
+            ],
+        )
         .await
         .expect("record the bot's push");
     }
@@ -3310,13 +3429,15 @@ async fn branch_pushes_outlive_accounts_and_go_with_the_repository() {
         .await
         .expect("erase a repository row");
     assert!(pushes_of(repositories[1]).await.is_empty());
-    rg_db::ops::repo_ops::soft_delete_unless_mirror_syncing(
+    rg_db::ops::repo_ops::soft_delete_with_audit(
         &db,
         repositories[2],
         chrono::Utc::now(),
+        &deletion_line("repo", repositories[2]),
     )
     .await
     .expect("delete a repository");
+    assert_eq!(deletion_lines(&db, "repo", repositories[2]).await, 1);
     assert!(pushes_of(repositories[2]).await.is_empty());
     assert_eq!(pushes_of(repositories[0]).await.len(), 3);
 }
@@ -3650,7 +3771,7 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
         source.id,
         "feature",
         Some(published),
-        |_| std::future::ready(Ok(())),
+        |_| std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands)),
     )
     .await
     .unwrap();
@@ -3670,7 +3791,7 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
     for next in [Some(moved), None, Some(recreated)] {
         let refreshed =
             rg_core::pull_request::refresh_open_heads(&db, source.id, "feature", next, |_| {
-                std::future::ready(Ok(()))
+                std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands))
             })
             .await
             .unwrap();
@@ -3760,7 +3881,7 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
     rg_core::repo::service::invalidate_perm_cache_user(&db, source.id, author.id);
     let resumed =
         rg_core::pull_request::refresh_open_heads(&db, source.id, "feature", Some(winner), |_| {
-            std::future::ready(Ok(()))
+            std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands))
         })
         .await
         .unwrap();
@@ -5098,6 +5219,8 @@ const NARROW_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
 /// from the migration's own list (card_4ca2a54bcbd1).
 const CASE_SENSITIVE_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
     ("agent_runs", &["trigger_key"]),
+    ("branch_pushes", &["ref_name"]),
+    ("ci_environments", &["name"]),
     ("ci_schedule_ticks", &["cron", "workflow"]),
     ("commit_signing_keys", &["fingerprint"]),
     ("commit_statuses", &["context"]),
@@ -5118,6 +5241,7 @@ const CASE_SENSITIVE_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
     ("packages", &["name", "protocol_name_key"]),
     ("passkey_credentials", &["credential_id"]),
     ("pipeline_concurrency_locks", &["group_name"]),
+    ("pipeline_jobs", &["matrix_group"]),
     (
         "pipelines",
         &[
@@ -5133,6 +5257,7 @@ const CASE_SENSITIVE_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
     ("pull_requests", &["base_branch", "head_branch"]),
     ("releases", &["tag_name", "target_commitish"]),
     ("ssh_keys", &["fingerprint"]),
+    ("teams", &["name"]),
     ("webauthn_ceremony_spend", &["ceremony_id"]),
     ("wiki_pages", &["title"]),
 ];
@@ -5191,10 +5316,8 @@ const FOLDED_UNIQUE_MYSQL_COLUMNS: &[&str] = &[
     // boundary.
     "board_columns.name",
     "boards.name",
-    "ci_environments.name",
     "labels.name",
     "milestones.title",
-    "teams.name",
 ];
 
 /// Git, a file tree, a package client and an identity provider all tell
@@ -5821,8 +5944,8 @@ async fn npm_package_changes_are_serialized_and_whole() {
                 PackageArtifact::from_bytes(version.as_bytes()),
             )],
         };
-        let (db, storage) = (&db, &storage);
-        async move { service::publish(db, storage, info, &Default::default()).await }
+        let (db, storage, root) = (&db, &storage, directory.path());
+        async move { service::publish(db, storage, root, info, &Default::default()).await }
     };
     for version in ["1.0.0", "2.0.0"] {
         publish(version).await.expect("publish a version");
@@ -6371,9 +6494,50 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             .expect("ask who waits"),
         std::collections::HashMap::from([(rows[1].id, rows[0].id)])
     );
+    // The first is at work on a runner, which has to stop it before the second
+    // begins (card_61894acf4908).
+    let (runner, _token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        other_repo.id,
+        "deploys",
+        "[]",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("register a runner");
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'running', runner_id = {} WHERE id = {}",
+        runner.id, queue[0].1
+    ))
+    .await
+    .expect("start the first job");
     rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, rows[0].id)
         .await
-        .expect("free the group");
+        .expect("cancel the first");
+    assert_eq!(offered().await, None, "the first is still being stopped");
+    assert_eq!(
+        rg_db::ops::pipeline_concurrency_ops::waits_for(&db, &rows)
+            .await
+            .expect("ask who waits"),
+        std::collections::HashMap::from([(rows[1].id, rows[0].id)])
+    );
+    let stopped = rg_db::ops::pipeline_ops::get_job(&db, queue[0].1)
+        .await
+        .expect("read the first job")
+        .expect("the first job exists");
+    rg_db::ops::pipeline_ops::finish_runner_job(
+        &db,
+        runner.id,
+        &stopped,
+        "failed",
+        Some(-1),
+        None,
+        None,
+    )
+    .await
+    .expect("report the end of the first job");
     assert_eq!(offered().await, Some(queue[1].1), "the second has its turn");
     let tx = db.begin().await.expect("begin a trigger");
     rg_db::ops::pipeline_ops::acquire_pipeline_concurrency_lock(&tx, other_repo.id, "queue")
@@ -6726,7 +6890,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         repo.id,
         "feature",
         Some(refreshed_pr_head),
-        |_| std::future::ready(Ok(())),
+        |_| std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands)),
     )
     .await
     .expect("CAS-refresh the PR head");
@@ -6757,7 +6921,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         "the losing writer must not roll the PR head back"
     );
     let deleted = rg_core::pull_request::refresh_open_heads(&db, repo.id, "feature", None, |_| {
-        std::future::ready(Ok(()))
+        std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands))
     })
     .await
     .expect("clear the PR head for a deleted branch");
@@ -6768,7 +6932,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         repo.id,
         "feature",
         Some(recreated_pr_head),
-        |_| std::future::ready(Ok(())),
+        |_| std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands)),
     )
     .await
     .expect("restore the PR head after branch recreation");

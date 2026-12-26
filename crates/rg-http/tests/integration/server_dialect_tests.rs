@@ -718,6 +718,142 @@ async fn branches_in_two_cases(base: &str, owner: &str) {
     .await;
 }
 
+/// Names no reader can tell apart, and MySQL does not either: the same letter in
+/// one code point and in two, and a character that takes no room.
+const LOOK_ALIKES: [(&str, &str); 2] = [
+    ("\u{e9}tude", "e\u{301}tude"),
+    ("release", "rel\u{200b}ease"),
+];
+
+#[tokio::test]
+async fn a_push_to_a_branch_that_looks_the_same_leaves_the_pull_request_alone() {
+    let (db, dir) = crate::common::setup_test_db().await;
+    look_alike_branches(&db, &dir, "lookalike").await;
+}
+
+/// Whoever could push a branch `e` + U+0301 changed what the pull request of
+/// `é` would merge, and stopped its pipelines (card_68c0134891d0).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_push_to_a_branch_that_looks_the_same_leaves_the_pull_request_alone_on_a_server_database()
+{
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (_base, db, dir) = server_app().await;
+    look_alike_branches(&db, &dir, &unique("lookalike")).await;
+}
+
+async fn look_alike_branches(db: &rg_db::DatabaseConnection, dir: &tempfile::TempDir, owner: &str) {
+    use reqwest::Method;
+    use rg_db::entities::pipeline;
+    use rg_db::sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+    use serde_json::json;
+
+    let base = &ci_app(db, dir.path().join("ci-repos")).await;
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let mut wrong: Vec<String> = Vec::new();
+    for (index, (name, double)) in LOOK_ALIKES.into_iter().enumerate() {
+        let project = format!("looks{index}");
+        let repo_id = create_private_repo(base, &token, &project).await;
+        let repo = format!("{base}/api/v1/repos/{owner}/{project}");
+        // No runner takes the jobs, so every pipeline stays as it was started.
+        commit(
+            &repo,
+            &token,
+            "main",
+            ".github/workflows/ci.yml",
+            "name: CI\non: [push, pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    \
+             steps:\n      - run: echo hello\n",
+        )
+        .await;
+        for branch in [name, double] {
+            send(
+                &format!("{repo}/branches"),
+                &token,
+                json!({ "name": branch, "from": "main" }),
+                201,
+            )
+            .await;
+        }
+        // (id, ref, commit, status), compared here rather than by the database.
+        let pipelines = || async {
+            pipeline::Entity::find()
+                .filter(pipeline::Column::RepoId.eq(repo_id))
+                .order_by_asc(pipeline::Column::Id)
+                .all(db)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|run| (run.id, run.ref_name, run.commit_sha, run.status))
+                .collect::<Vec<_>>()
+        };
+        let started = |ref_name: String, sha: String| async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let runs = pipelines().await;
+                if runs.iter().any(|run| run.1 == ref_name && run.2 == sha) {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "no pipeline of {ref_name:?} at {sha}: {runs:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+
+        let reviewed = commit(&repo, &token, name, "good.txt", "reviewed").await;
+        let pull = send(
+            &format!("{repo}/pulls"),
+            &token,
+            json!({ "title": "reviewed", "head": name, "base": "main" }),
+            201,
+        )
+        .await;
+        let number = pull["number"].as_i64().unwrap();
+        let pull = format!("{repo}/pulls/{number}");
+        let (branch_ref, pull_ref) = (
+            format!("refs/heads/{name}"),
+            format!("refs/pull/{number}/head"),
+        );
+        started(branch_ref.clone(), reviewed.clone()).await;
+        started(pull_ref.clone(), reviewed.clone()).await;
+        let of_the_pull = || async {
+            let mut runs = pipelines().await;
+            runs.retain(|run| run.1 == branch_ref || run.1 == pull_ref);
+            runs
+        };
+        let before = of_the_pull().await;
+
+        // The other branch is pushed to, and then deleted.
+        let evil = commit(&repo, &token, double, "evil.txt", "unreviewed").await;
+        started(format!("refs/heads/{double}"), evil).await;
+        let mut url = reqwest::Url::parse(&format!("{repo}/branches")).unwrap();
+        url.path_segments_mut().unwrap().push(double);
+        let (status, body) = api(Method::DELETE, url.to_string(), &token, None).await;
+        assert!((200..300).contains(&status), "{status} {body}");
+        // What a push sets off outlives its answer.
+        for _ in 0..30 {
+            let head = read(&pull, &token).await["head_sha"].clone();
+            if head != reviewed.as_str() {
+                wrong.push(format!(
+                    "a push to {double:?} moved the pull request of {name:?} to {head}"
+                ));
+                break;
+            }
+            let after = of_the_pull().await;
+            if after != before {
+                wrong.push(format!(
+                    "a push to {double:?} changed the pipelines of {name:?} from {before:?} \
+                     to {after:?}"
+                ));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[tokio::test]
 async fn the_code_index_keeps_files_that_differ_in_case() {
     let (base, _db) = spawn_test_app_with_db().await;
@@ -772,6 +908,201 @@ async fn files_in_two_cases_are_indexed(base: &str, owner: &str) {
     );
 }
 
+#[tokio::test]
+async fn a_far_date_is_kept_and_an_impossible_one_is_refused() {
+    let (base, db) = spawn_test_app_with_db().await;
+    far_dates(&base, &db, "fardates").await;
+}
+
+/// MySQL's `TIMESTAMP` ends in January 2038 and begins in 1970: a token that
+/// expires in 2040 and a milestone due then were a 500 (card_92825dac99b1).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_far_date_is_kept_and_an_impossible_one_is_refused_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, db, _dir) = server_app().await;
+    far_dates(&base, &db, &unique("fardates")).await;
+}
+
+/// The moment an answer names.
+fn moment(value: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
+    value
+        .as_str()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("not a moment: {value}"))
+}
+
+async fn far_dates(base: &str, db: &rg_db::DatabaseConnection, owner: &str) {
+    use reqwest::Method;
+    use serde_json::json;
+
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let repo_id = create_private_repo(base, &token, "dates").await;
+    let api_root = format!("{base}/api/v1");
+    let repo = format!("{api_root}/repos/{owner}/dates");
+    let bot = format!("{owner}-bot");
+    let (status, body) = api(
+        Method::POST,
+        format!("{api_root}/users/bots"),
+        &token,
+        Some(json!({ "username": bot, "display_name": "A bot" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    // Every place that keeps a date the client names, and the date's field.
+    let kept = [
+        (format!("{api_root}/users/tokens"), "name", "expires_at"),
+        (
+            format!("{api_root}/users/bots/{bot}/tokens"),
+            "name",
+            "expires_at",
+        ),
+        (format!("{repo}/milestones"), "title", "due_date"),
+    ];
+
+    for date in [
+        "1960-01-01T00:00:00Z",
+        "2040-01-01T00:00:00Z",
+        "9999-12-31T23:59:59.999999Z",
+    ] {
+        for (url, name, field) in &kept {
+            let sent = json!({ *name: format!("until {date}"), *field: date });
+            let (status, body) = api(Method::POST, url.clone(), &token, Some(sent)).await;
+            if *field == "expires_at" && date.starts_with("1960") {
+                // A token is not made to be dead from the start.
+                assert_eq!(status, 400, "{url} {date}: {body}");
+                continue;
+            }
+            assert_eq!(status, 201, "{url} {date}: {body}");
+            let (status, listed) = api(Method::GET, url.clone(), &token, None).await;
+            assert_eq!(status, 200, "{listed}");
+            let listed = listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == body["id"])
+                .unwrap_or_else(|| panic!("{url} {date}: not listed"));
+            assert_eq!(moment(&listed[*field]), moment(&json!(date)), "{url}");
+        }
+    }
+
+    // A milestone's date is changed as well as given.
+    let (_, milestones) = api(Method::GET, format!("{repo}/milestones"), &token, None).await;
+    let milestone = format!("{repo}/milestones/{}", milestones[0]["id"]);
+    let (status, body) = api(
+        Method::PATCH,
+        milestone.clone(),
+        &token,
+        Some(json!({ "due_date": "2041-02-03T04:05:06Z" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        moment(&body["due_date"]),
+        moment(&json!("2041-02-03T04:05:06Z"))
+    );
+
+    // Outside the years a database keeps: past 9999 in UTC, and before 1000.
+    let mut wrong = Vec::new();
+    for date in ["9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00Z"] {
+        let mut asked = Vec::new();
+        for (url, name, field) in &kept {
+            asked.push((
+                Method::POST,
+                url.clone(),
+                json!({ *name: "impossible", *field: date }),
+            ));
+        }
+        asked.push((
+            Method::PATCH,
+            milestone.clone(),
+            json!({ "due_date": date }),
+        ));
+        for (method, url, sent) in asked {
+            let (status, body) = api(method.clone(), url.clone(), &token, Some(sent)).await;
+            if status != 400 {
+                wrong.push(format!("{method} {url} {date} -> {status} {body}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // What the server counts from now by days a repository sets: in 2028 the
+    // ten years an artifact may be kept end after January 2038.
+    let twenty_years = 20 * 365;
+    let far = moment(&json!("2040-01-01T00:00:00Z"));
+    let entry = rg_db::ops::ci_retention_ops::upsert_cache_entry(
+        db,
+        repo_id,
+        "far",
+        "cache/far",
+        1,
+        None,
+        twenty_years,
+    )
+    .await
+    .unwrap();
+    assert!(entry.expires_at > far, "{}", entry.expires_at);
+    let pipeline = pipeline_ops::create_pipeline(
+        db,
+        repo_id,
+        "1234567890123456789012345678901234567890",
+        "refs/heads/main",
+        "manual",
+        None,
+    )
+    .await
+    .unwrap();
+    let stage = pipeline_ops::create_stage(db, pipeline.id, "build", 0)
+        .await
+        .unwrap();
+    let job = pipeline_ops::create_job(
+        db, stage.id, "build", "true", None, None, None, None, None, None, false, None, None, None,
+    )
+    .await
+    .unwrap();
+    let artifact = rg_db::ops::artifact_ops::create_artifact(
+        db,
+        job.id,
+        "far",
+        "artifacts/far",
+        1,
+        Some("a".repeat(64)),
+        Some(rg_db::ops::ci_retention_ops::expires_after(twenty_years)),
+    )
+    .await
+    .unwrap();
+    assert!(artifact.expires_at.unwrap() > far);
+}
+
+/// The next turn of a mirror is now and its interval, and an interval without
+/// end is not a date: the request was cut off by a panic (card_92825dac99b1).
+#[tokio::test]
+async fn a_mirror_interval_past_a_year_is_refused() {
+    use reqwest::Method;
+    use serde_json::json;
+
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "intervals", "intervals@example.com").await;
+    create_private_repo(&base, &token, "mirrored").await;
+    let repo = format!("{base}/api/v1/repos/intervals/mirrored");
+    for seconds in [13 * 365 * 24 * 60 * 60, i64::MAX] {
+        for kind in ["mirror", "push_mirrors"] {
+            let (status, body) = api(
+                Method::POST,
+                format!("{repo}/{kind}"),
+                &token,
+                Some(json!({
+                    "url": "https://example.com/octocat/hello.git",
+                    "sync_interval_seconds": seconds,
+                })),
+            )
+            .await;
+            assert_eq!(status, 400, "{kind} {seconds}: {body}");
+        }
+    }
+}
+
 /// A package is published to the repository of the very name, on MySQL too, and
 /// its files lie under that name: moving or deleting the repository goes by it
 /// (card_41c9b9bc7f38).
@@ -808,6 +1139,113 @@ async fn a_package_is_stored_under_the_repositorys_own_name() {
         stored.len() == 1 && stored[0].starts_with(&own),
         "{stored:?} is not under {own}"
     );
+}
+
+/// Files published under another spelling before the server went by the
+/// repository's own name are brought home at the start, so that a rename takes
+/// them along and a deletion leaves nothing (card_41c9b9bc7f38).
+#[tokio::test]
+async fn a_file_stored_under_another_spelling_is_brought_home() {
+    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    a_file_is_brought_home(&base, &db, &repo_root, "homeowner").await;
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_file_stored_under_another_spelling_is_brought_home_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, db, dir) = server_app().await;
+    a_file_is_brought_home(&base, &db, &dir.path().join("repos"), &unique("home")).await;
+}
+
+async fn a_file_is_brought_home(
+    base: &str,
+    db: &rg_db::DatabaseConnection,
+    repo_root: &std::path::Path,
+    owner: &str,
+) {
+    use sea_orm::ConnectionTrait as _;
+
+    const BYTES: &str = "the bytes of the tool";
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let repo_id = create_private_repo(base, &token, "MyRepo").await;
+    let client = reqwest::Client::new();
+    let repo = |name: &str| format!("{base}/api/v1/repos/{owner}/{name}");
+    let published = client
+        .post(format!(
+            "{}/packages/generic/publish?name=tool&version=1.0.0",
+            repo("MyRepo")
+        ))
+        .bearer_auth(&token)
+        .header(
+            reqwest::header::CONTENT_DISPOSITION,
+            "attachment; filename=\"tool.bin\"",
+        )
+        .body(BYTES)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(published.status(), 201);
+
+    // As the server wrote it when the request said `myrepo`.
+    let recorded = || async {
+        let paths = rg_db::ops::package_file_ops::list_storage_paths_by_repo(db, repo_id).await;
+        let mut paths = paths.unwrap();
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        paths.remove(0)
+    };
+    let own = recorded().await;
+    let variant = own.replace("/MyRepo/", "/myrepo/");
+    assert_ne!(own, variant);
+    let packages = repo_root.join("packages").join(owner);
+    std::fs::rename(packages.join("MyRepo"), packages.join("myrepo")).unwrap();
+    db.execute(sea_orm::Statement::from_string(
+        db.get_database_backend(),
+        format!("UPDATE package_files SET storage_path = '{variant}' WHERE storage_path = '{own}'"),
+    ))
+    .await
+    .unwrap();
+
+    let storage = rg_core::blob_storage::LocalBlobStorage::new(repo_root);
+    let report =
+        rg_core::package_registry::namespace::repoint_moved_files(db, &storage, repo_root).await;
+    assert_eq!(recorded().await, own, "{report:?}");
+
+    let (status, body) = api(
+        reqwest::Method::PATCH,
+        repo("MyRepo"),
+        &token,
+        Some(serde_json::json!({ "name": "Renamed" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let downloaded = client
+        .get(format!(
+            "{}/packages/generic/tool/1.0.0/tool.bin",
+            repo("Renamed")
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.status(), 200, "the package was lost on the way");
+    assert_eq!(downloaded.text().await.unwrap(), BYTES);
+
+    let (status, body) = api(reqwest::Method::DELETE, repo("Renamed"), &token, None).await;
+    assert!((200..300).contains(&status), "{status} {body}");
+    let mut left = Vec::new();
+    let mut folders = vec![repo_root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if std::fs::read(&path).unwrap() == BYTES.as_bytes() {
+                left.push(path);
+            }
+        }
+    }
+    assert!(left.is_empty(), "deleted, and still there: {left:?}");
 }
 
 // ── Whole journeys ──────────────────────────────────────────────────────────
@@ -1314,4 +1752,80 @@ async fn transfer_brings_everything(base: &str, owner: &str, org: &str) {
     );
     // It is worked in at its new address as it was at the old one.
     commit(&new, &token, "main", "added.txt", "added").await;
+}
+
+/// Two spellings of one NuGet id may both be there from before names had keys.
+/// Their versions are one list to a client, so two publications of a new one at
+/// once, a spelling each, have to end in one version (card_0a21857a8c8e).
+#[tokio::test]
+async fn one_version_is_published_once_through_two_old_spellings() {
+    let (base, db) = spawn_test_app_with_db().await;
+    one_version_through_two_spellings(&base, &db, "speller").await;
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn one_version_is_published_once_through_two_old_spellings_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, db, _dir) = server_app().await;
+    one_version_through_two_spellings(&base, &db, &unique("speller")).await;
+}
+
+async fn one_version_through_two_spellings(
+    base: &str,
+    db: &rg_db::DatabaseConnection,
+    owner: &str,
+) {
+    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let repo_id = create_private_repo(base, &token, "MyRepo").await;
+    let client = reqwest::Client::new();
+    let publish = |id: &'static str, version: &'static str| {
+        let nuspec = format!(
+            "<package><metadata><id>{id}</id><version>{version}</version></metadata></package>"
+        );
+        let request = client
+            .post(format!(
+                "{base}/api/v1/repos/{owner}/MyRepo/packages/nuget/publish"
+            ))
+            .bearer_auth(&token)
+            .header(
+                reqwest::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{id}.{version}.nupkg\""),
+            )
+            .body(crate::package_format_e2e_tests::zip_archive(&[(
+                "package.nuspec",
+                nuspec.as_bytes(),
+            )]));
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(publish("Demo.Lib", "1.0.0").await, 201);
+    assert_eq!(publish("Second", "1.0.0").await, 201);
+    db.execute_unprepared(&format!(
+        "UPDATE packages SET name = 'demo.lib', protocol_name_key = NULL \
+         WHERE name = 'Second' AND package_registry_id IN \
+         (SELECT id FROM package_registry WHERE repo_id = {repo_id})"
+    ))
+    .await
+    .unwrap();
+
+    // Both have looked for the version, and found none, by the time either may
+    // write.
+    let held = db.begin().await.unwrap();
+    held.execute_unprepared("UPDATE packages SET updated_at = updated_at")
+        .await
+        .unwrap();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        held.commit().await.unwrap();
+    };
+    let (one, other, ()) = tokio::join!(
+        publish("Demo.Lib", "2.0.0"),
+        publish("demo.lib", "2.0.0"),
+        release
+    );
+    let mut answers = [one, other];
+    answers.sort_unstable();
+    assert_eq!(answers, [201, 409]);
 }

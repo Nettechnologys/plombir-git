@@ -323,6 +323,20 @@ and `alloc_limit_bytes` of the native indexer. A file above
 `core.bigFileThreshold` (512 MiB) is not affected by it: git sends such a file
 whole and `index-pack` streams it. Only the native indexer holds it in memory.
 
+### Checks on many refs at once
+
+What a push is held to before any ref moves — complete objects, fast-forward rules,
+required signatures, LFS locks — is asked about all of its refs together
+(`protocol/push_checks.rs`), so the number of git processes does not grow with the number
+of refs (card_b66ea260e2d8). Two things still cost more: every new commit under a
+required-signature rule is verified by itself, and a push that fails the completeness or
+the lock check is searched for the refs that are to blame.
+
+That search asks at most 64 times. Up to 33 bad refs are always told apart, and so is one
+among thousands; past that, the refs not settled are refused with *"too many refs of this
+push are incomplete to tell which"* (or *"… change locked paths …"*). Some of them may be
+good: push fewer at once.
+
 ### Report-status response format (critical!)
 
 This is the most error-prone part. The correct format, **verified by capturing real

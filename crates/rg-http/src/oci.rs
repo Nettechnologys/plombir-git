@@ -353,6 +353,14 @@ impl OciDbStatus for anyhow::Error {
             );
             return StatusCode::SERVICE_UNAVAILABLE;
         }
+        // The repository is being renamed, moved, deleted or imported into, and
+        // the upload could not wait for the end of it.
+        if self
+            .downcast_ref::<rg_core::operation_lock::RepositoryInUse>()
+            .is_some()
+        {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
         // `docker login` arrived while every password slot was taken. Nothing
         // was checked; the client should come back, which a `503` says and
         // the `500` below would not.
@@ -1646,130 +1654,139 @@ pub async fn put_manifest(
         return refusal;
     }
 
-    let referenced_blobs = parsed.referenced_blobs();
+    // Everything below goes by the name the repository has, which stays its name
+    // until the manifest and its row are written.
+    let (lock, storage_namespace) = match keep_for_upload(&state, storage_namespace.repo_id).await {
+        Ok(kept) => kept,
+        Err(error) => return oci_not_kept(&error),
+    };
+    let stored = async {
+        let referenced_blobs = parsed.referenced_blobs();
 
-    // Verify all referenced blobs exist
-    for blob_digest in &referenced_blobs {
-        let exists = match state
-            .oci_storage
-            .blob_exists(
-                &storage_namespace.owner,
-                &storage_namespace.repo,
-                blob_digest,
+        // Verify all referenced blobs exist
+        for blob_digest in &referenced_blobs {
+            let exists = match state
+                .oci_storage
+                .blob_exists(
+                    &storage_namespace.owner,
+                    &storage_namespace.repo,
+                    blob_digest,
+                )
+                .await
+            {
+                Ok(exists) => exists,
+                Err(error) => {
+                    return oci_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "UNKNOWN",
+                        &format!("{error:#}"),
+                    );
+                }
+            };
+            if !exists {
+                return oci_err(
+                    StatusCode::BAD_REQUEST,
+                    error_codes::MANIFEST_BLOB_UNKNOWN,
+                    &format!("blob {} not found", blob_digest),
+                );
+            }
+        }
+
+        // The repository's budget, before the manifest is stored. The same digest
+        // pushed again (a re-tag) stores nothing new and is not charged.
+        if state.storage_limits.repo_quota_bytes.is_some() {
+            let refusal = match rg_db::ops::oci_ops::find_manifest_by_digest(
+                &state.db,
+                oci_repo.id,
+                &parsed.digest,
             )
             .await
-        {
-            Ok(exists) => exists,
-            Err(error) => {
+            {
+                Ok(Some(_)) => None,
+                Ok(None) => budget_refusal(&state, oci_repo.repo_id, body.len() as i64).await,
+                Err(error) => Some(oci_internal(
+                    anyhow::Error::new(error)
+                        .context("failed to look the manifest up before the storage budget check"),
+                )),
+            };
+            if let Some(refusal) = refusal {
+                return refusal;
+            }
+        }
+
+        // Store manifest on disk, under a lease on the key it is stored at.
+        //
+        // `store_manifest` deduplicates the same way `finalize_upload` does, and
+        // `published` is decided the same non-atomic way — so two concurrent first
+        // pushes of one manifest digest can hand the loser's rollback a key the
+        // winner's row already points at. The lease is what makes `published` mean
+        // what the rollback below reads it as.
+        let manifest_key = match state.oci_storage.manifest_storage_key(
+            &storage_namespace.owner,
+            &storage_namespace.repo,
+            &parsed.digest,
+        ) {
+            Ok(key) => key,
+            Err(e) => {
                 return oci_err(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "UNKNOWN",
-                    &format!("{error:#}"),
+                    &format!("{e:#}"),
                 );
             }
         };
-        if !exists {
+        // Serialize metadata publication with DELETE and the repository collector.
+        // The earlier storage probe is advisory; claim_referenced_blobs checks the
+        // rows again while this lease is held.
+        let metadata_key = format!("oci/metadata/{}", oci_repo.id);
+        let metadata_lease = match acquire_publication_lease(&state.db, &metadata_key).await {
+            Ok(lease) => lease,
+            Err(e) => return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}")),
+        };
+        if !metadata_lease.exclusive() {
+            release_publication_lease(&state.db, &metadata_lease).await;
             return oci_err(
-                StatusCode::BAD_REQUEST,
-                error_codes::MANIFEST_BLOB_UNKNOWN,
-                &format!("blob {} not found", blob_digest),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNKNOWN",
+                "OCI metadata lease was recovered; retry publication",
             );
         }
-    }
-
-    // The repository's budget, before the manifest is stored. The same digest
-    // pushed again (a re-tag) stores nothing new and is not charged.
-    if state.storage_limits.repo_quota_bytes.is_some() {
-        let refusal = match rg_db::ops::oci_ops::find_manifest_by_digest(
-            &state.db,
-            oci_repo.id,
-            &parsed.digest,
-        )
-        .await
-        {
-            Ok(Some(_)) => None,
-            Ok(None) => budget_refusal(&state, oci_repo.repo_id, body.len() as i64).await,
-            Err(error) => Some(oci_internal(
-                anyhow::Error::new(error)
-                    .context("failed to look the manifest up before the storage budget check"),
-            )),
-        };
-        if let Some(refusal) = refusal {
+        // Under the metadata lease, because DELETE and the collector retire
+        // manifests under the same one: a child checked before it could be gone by
+        // the time the index naming it is published.
+        if let Err(refusal) = check_manifest_descriptors(&state, oci_repo.id, &parsed).await {
+            release_publication_lease(&state.db, &metadata_lease).await;
             return refusal;
         }
-    }
-
-    // Store manifest on disk, under a lease on the key it is stored at.
-    //
-    // `store_manifest` deduplicates the same way `finalize_upload` does, and
-    // `published` is decided the same non-atomic way — so two concurrent first
-    // pushes of one manifest digest can hand the loser's rollback a key the
-    // winner's row already points at. The lease is what makes `published` mean
-    // what the rollback below reads it as.
-    let manifest_key = match state.oci_storage.manifest_storage_key(
-        &storage_namespace.owner,
-        &storage_namespace.repo,
-        &parsed.digest,
-    ) {
-        Ok(key) => key,
-        Err(e) => {
-            return oci_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                &format!("{e:#}"),
-            );
-        }
-    };
-    // Serialize metadata publication with DELETE and the repository collector.
-    // The earlier storage probe is advisory; claim_referenced_blobs checks the
-    // rows again while this lease is held.
-    let metadata_key = format!("oci/metadata/{}", oci_repo.id);
-    let metadata_lease = match acquire_publication_lease(&state.db, &metadata_key).await {
-        Ok(lease) => lease,
-        Err(e) => return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}")),
-    };
-    if !metadata_lease.exclusive() {
+        let lease = match acquire_publication_lease(&state.db, &manifest_key).await {
+            Ok(lease) => lease,
+            Err(e) => {
+                release_publication_lease(&state.db, &metadata_lease).await;
+                return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}"));
+            }
+        };
+        let response = lease
+            .scope(put_manifest_under_lease(
+                &state,
+                &headers,
+                &owner,
+                &repo,
+                &storage_namespace,
+                &rf,
+                &parsed,
+                content_type,
+                &body,
+                oci_repo.id,
+                user_id,
+                &referenced_blobs,
+                &lease,
+            ))
+            .await;
+        release_publication_lease(&state.db, &lease).await;
         release_publication_lease(&state.db, &metadata_lease).await;
-        return oci_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "UNKNOWN",
-            "OCI metadata lease was recovered; retry publication",
-        );
-    }
-    // Under the metadata lease, because DELETE and the collector retire
-    // manifests under the same one: a child checked before it could be gone by
-    // the time the index naming it is published.
-    if let Err(refusal) = check_manifest_descriptors(&state, oci_repo.id, &parsed).await {
-        release_publication_lease(&state.db, &metadata_lease).await;
-        return refusal;
-    }
-    let lease = match acquire_publication_lease(&state.db, &manifest_key).await {
-        Ok(lease) => lease,
-        Err(e) => {
-            release_publication_lease(&state.db, &metadata_lease).await;
-            return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}"));
-        }
+        response
     };
-    let response = lease
-        .scope(put_manifest_under_lease(
-            &state,
-            &headers,
-            &owner,
-            &repo,
-            &storage_namespace,
-            &rf,
-            &parsed,
-            content_type,
-            &body,
-            oci_repo.id,
-            user_id,
-            &referenced_blobs,
-            &lease,
-        ))
-        .await;
-    release_publication_lease(&state.db, &lease).await;
-    release_publication_lease(&state.db, &metadata_lease).await;
-    response
+    lock.scope(stored).await
 }
 
 /// The `Content-Type` a manifest is pushed under has to be the type its body
@@ -2285,7 +2302,7 @@ pub async fn get_blob(
             };
             let sent = state
                 .checked_files
-                .send(file, &asked, state.git_idle_timeout_secs)
+                .send(file, &asked, state.http_idle_timeout_secs)
                 .await;
             match sent {
                 Ok(response) => blob_download(response, &digest),
@@ -2314,7 +2331,7 @@ pub async fn get_blob(
                     digest_hex(&digest).as_deref(),
                     &format!("OCI blob {digest}"),
                     &asked,
-                    state.git_idle_timeout_secs,
+                    state.http_idle_timeout_secs,
                 );
                 match sent {
                     Ok(response) => blob_download(response, &digest),
@@ -2360,41 +2377,57 @@ fn blob_download(mut response: Response, digest: &str) -> Response {
 // ── Upload ───────────────────────────────────────────────────
 
 /// `POST /v2/{owner}/{repo}/blobs/uploads/` — start a blob upload session.
+///
+/// With `mount` and `from` the blob is taken over from another repository, and
+/// where that cannot be done the session is what the client gets instead: the
+/// distribution spec has it upload the layer then (card_e5ccf9ab3c21).
 pub async fn start_upload(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((owner, repo)): Path<(String, String)>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(resp) = require_access(&state, &headers, &owner, &repo, "push").await {
-        return resp;
-    }
-
-    // Check for cross-repo mount
-    if let (Some(mount), Some(from)) = (params.get("mount"), params.get("from")) {
-        return handle_mount(&state, &headers, &owner, &repo, mount, from).await;
-    }
-
-    let (oci_repo, storage_namespace) =
-        match find_or_create_oci_repo(&state.db, &owner, &repo).await {
-            Ok(found) => found,
-            Err(e) => return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}")),
+    let mount = params.get("mount").zip(params.get("from"));
+    if let Err(refusal) = require_access(&state, &headers, &owner, &repo, "push").await {
+        // The source has no challenge of its own, so a client without a token
+        // hears of both here. A name goes into the header only as one.
+        let source = mount.map(|(_, from)| from).filter(|from| {
+            from.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+        });
+        return match source {
+            Some(from) if refusal.status() == StatusCode::UNAUTHORIZED => oci_unauthorized(
+                &state,
+                &headers,
+                &format!("repository:{owner}/{repo}:push repository:{from}:pull"),
+                "authentication required",
+            ),
+            _ => refusal,
         };
+    }
 
-    match state
-        .oci_storage
-        .create_upload(&storage_namespace.owner, &storage_namespace.repo)
-        .await
-    {
-        Ok((uuid, upload_path)) => {
+    if let Some((digest, from)) = mount {
+        if let Some(answer) = handle_mount(&state, &headers, &owner, &repo, digest, from).await {
+            return answer;
+        }
+    }
+
+    let started = async {
+        let (oci_repo, namespace) = find_or_create_oci_repo(&state.db, &owner, &repo).await?;
+        let (lock, namespace) = keep_for_upload(&state, namespace.repo_id).await?;
+        let started = async {
+            let (uuid, upload_path) = state
+                .oci_storage
+                .create_upload(&namespace.owner, &namespace.repo)
+                .await?;
             // Record upload in DB
-            if let Err(e) =
-                rg_db::ops::oci_ops::create_upload(&state.db, oci_repo.id, &uuid, &upload_path)
-                    .await
-            {
-                return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}"));
-            }
-
+            rg_db::ops::oci_ops::create_upload(&state.db, oci_repo.id, &uuid, &upload_path).await?;
+            anyhow::Ok(uuid)
+        };
+        lock.scope(started).await
+    };
+    match started.await {
+        Ok(uuid) => {
             let location = format!("/v2/{owner}/{repo}/blobs/uploads/{uuid}");
             (
                 StatusCode::ACCEPTED,
@@ -2407,15 +2440,14 @@ pub async fn start_upload(
             )
                 .into_response()
         }
-        Err(e) => oci_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "UNKNOWN",
-            &format!("{e:#}"),
-        ),
+        Err(error) => oci_not_kept(&error),
     }
 }
 
-/// Handle cross-repository blob mount.
+/// Mount a blob of another repository. `None` when there is none to mount for
+/// this caller: the source does not have it, is not there, or is closed to
+/// them, and which of these it is stays unsaid. A request that makes no sense
+/// and a failure to find out are answered here.
 async fn handle_mount(
     state: &AppState,
     headers: &HeaderMap,
@@ -2423,40 +2455,43 @@ async fn handle_mount(
     repo: &str,
     mount_digest: &str,
     from: &str,
-) -> Response {
+) -> Option<Response> {
     let (from_owner, from_repo) = match parse_namespace(from) {
         Some(p) => p,
         None => {
-            return oci_err(
+            return Some(oci_err(
                 StatusCode::BAD_REQUEST,
                 error_codes::NAME_INVALID,
                 "invalid mount source",
-            );
+            ));
         }
     };
-
-    if let Err(resp) = require_access(state, headers, from_owner, from_repo, "pull").await {
-        return resp;
-    }
-    if let Err(resp) = require_access(state, headers, owner, repo, "push").await {
-        return resp;
-    }
     if let Some(resp) = blob_digest_refusal(mount_digest) {
-        return resp;
+        return Some(resp);
+    }
+
+    match check_access(state, headers, from_owner, from_repo, "pull").await {
+        Ok((true, _)) => {}
+        Ok((false, _)) => return None,
+        Err(e) => return Some(oci_err(e.status(), "UNKNOWN", &e.to_string())),
     }
 
     // Check source blob exists. A backend that cannot answer is not the same as
     // an answer of "no": `unwrap_or(false)` turned an unreachable blob store
-    // into a 404, which tells the pushing client the source image is missing
-    // layers. `head_blob` and `put_manifest` already keep the two apart.
+    // into a missing layer, and the client would upload one the registry cannot
+    // store. `head_blob` and `put_manifest` already keep the two apart.
     // The source's own spelling; a source repository without an OCI row is
     // still probed, so an unreachable store is not mistaken for a missing blob.
     let source_namespace = match resolve_storage_namespace(&state.db, from_owner, from_repo).await {
         Ok(Some((namespace, _))) => namespace,
-        Ok(None) => {
-            return oci_not_found(error_codes::BLOB_UNKNOWN, "mount source blob not found");
+        Ok(None) => return None,
+        Err(error) => {
+            return Some(oci_err(
+                oci_status_for(&error),
+                "UNKNOWN",
+                &format!("{error:#}"),
+            ))
         }
-        Err(error) => return oci_err(oci_status_for(&error), "UNKNOWN", &format!("{error:#}")),
     };
     match state
         .oci_storage
@@ -2468,10 +2503,8 @@ async fn handle_mount(
         .await
     {
         Ok(true) => {}
-        Ok(false) => {
-            return oci_not_found(error_codes::BLOB_UNKNOWN, "mount source blob not found");
-        }
-        Err(error) => return oci_blob_storage_error(&error),
+        Ok(false) => return None,
+        Err(error) => return Some(oci_blob_storage_error(&error)),
     }
 
     // The row that owns the mounted blob must exist before bytes are copied.
@@ -2480,36 +2513,56 @@ async fn handle_mount(
     let (oci_repo, storage_namespace) = match find_or_create_oci_repo(&state.db, owner, repo).await
     {
         Ok(found) => found,
-        Err(error) => return oci_err(oci_status_for(&error), "UNKNOWN", &format!("{error:#}")),
+        Err(error) => {
+            return Some(oci_err(
+                oci_status_for(&error),
+                "UNKNOWN",
+                &format!("{error:#}"),
+            ))
+        }
     };
 
     // A mount is a write to the destination like an upload is: the blob gets
     // a row of its own there, and on a backend without links its own bytes.
-    if let Some(refusal) =
-        mount_budget_refusal(state, &oci_repo, from_owner, from_repo, mount_digest).await
-    {
-        return refusal;
+    match mount_budget(state, &oci_repo, from_owner, from_repo, mount_digest).await {
+        MountBudget::Fits => {}
+        MountBudget::Refused(refusal) => return Some(refusal),
+        MountBudget::NoSource => return None,
     }
 
     // Copy blob file via hardlink (or fallback to streaming copy) — avoids
     // memory copy. Same publication protocol as a finalized upload: a mount
     // publishes into the destination repository's content-addressed key, so a
     // concurrent push of that digest is racing for the same bytes.
-    match publish_blob(
-        &state.db,
-        &state.oci_storage,
-        oci_repo.id,
-        &storage_namespace.owner,
-        &storage_namespace.repo,
-        mount_digest,
-        BlobSource::Mount {
-            from_owner: &source_namespace.owner,
-            from_repo: &source_namespace.repo,
-        },
-    )
-    .await
-    {
-        Ok(blob) => {
+    let mounted = async {
+        let (lock, destination) = keep_for_upload(state, storage_namespace.repo_id).await?;
+        let mounted = async {
+            let (lock, source) = match keep_for_upload(state, source_namespace.repo_id).await {
+                Ok(kept) => kept,
+                Err(error) if is_gone(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let from = BlobSource::Mount {
+                from_owner: &source.owner,
+                from_repo: &source.repo,
+            };
+            let mounted = publish_blob(
+                &state.db,
+                &state.oci_storage,
+                oci_repo.id,
+                &destination.owner,
+                &destination.repo,
+                mount_digest,
+                from,
+            );
+            lock.scope(mounted).await.map(Some)
+        };
+        lock.scope(mounted).await
+    };
+    Some(match mounted.await {
+        // The source was deleted since it was looked at.
+        Ok(None) => return None,
+        Ok(Some(blob)) => {
             let digest = blob.digest;
             let location = format!("/v2/{owner}/{repo}/blobs/{digest}");
             (
@@ -2526,29 +2579,39 @@ async fn handle_mount(
         // both the registry's fault, but a database outage and a key another
         // push is still holding are retryable and a flat `500` says they are
         // not — ask the error which.
-        Err(e) => oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}")),
-    }
+        Err(error) => oci_not_kept(&error),
+    })
+}
+
+/// What [`mount_budget`] found.
+enum MountBudget {
+    Fits,
+    Refused(Response),
+    /// The source has no blob of that digest it would serve.
+    NoSource,
 }
 
 /// Whether `oci_repo`'s repository has room for the blob a mount would give it.
 ///
 /// A digest the destination already stores adds nothing. Otherwise the blob's
 /// size is the source row's, read before anything is copied; a source with
-/// bytes but no row is a blob no read path serves either, and is answered as
-/// missing rather than mounted at a size nobody recorded.
-async fn mount_budget_refusal(
+/// bytes but no row is a blob no read path serves either, and counts as
+/// no source rather than one mounted at a size nobody recorded.
+async fn mount_budget(
     state: &AppState,
     oci_repo: &rg_db::entities::oci_repository::Model,
     from_owner: &str,
     from_repo: &str,
     digest: &str,
-) -> Option<Response> {
-    state.storage_limits.repo_quota_bytes?;
+) -> MountBudget {
+    if state.storage_limits.repo_quota_bytes.is_none() {
+        return MountBudget::Fits;
+    }
     match rg_db::ops::oci_ops::find_blob(&state.db, oci_repo.id, digest).await {
-        Ok(Some(_)) => return None,
+        Ok(Some(_)) => return MountBudget::Fits,
         Ok(None) => {}
         Err(error) => {
-            return Some(oci_internal(
+            return MountBudget::Refused(oci_internal(
                 anyhow::Error::new(error)
                     .context("failed to look the mounted blob up in its destination"),
             ))
@@ -2556,21 +2619,16 @@ async fn mount_budget_refusal(
     }
     let source = match find_oci_repo(&state.db, from_owner, from_repo).await {
         Ok(Some((source, _))) => source,
-        Ok(None) => {
-            return Some(oci_not_found(
-                error_codes::BLOB_UNKNOWN,
-                "mount source blob not found",
-            ))
-        }
-        Err(error) => return Some(oci_internal(error)),
+        Ok(None) => return MountBudget::NoSource,
+        Err(error) => return MountBudget::Refused(oci_internal(error)),
     };
     match rg_db::ops::oci_ops::find_blob(&state.db, source.id, digest).await {
-        Ok(Some(blob)) => budget_refusal(state, oci_repo.repo_id, blob.size).await,
-        Ok(None) => Some(oci_not_found(
-            error_codes::BLOB_UNKNOWN,
-            "mount source blob not found",
-        )),
-        Err(error) => Some(oci_internal(
+        Ok(Some(blob)) => match budget_refusal(state, oci_repo.repo_id, blob.size).await {
+            Some(refusal) => MountBudget::Refused(refusal),
+            None => MountBudget::Fits,
+        },
+        Ok(None) => MountBudget::NoSource,
+        Err(error) => MountBudget::Refused(oci_internal(
             anyhow::Error::new(error).context("failed to look the mount source blob up"),
         )),
     }
@@ -2717,7 +2775,7 @@ pub async fn chunk_upload(
         state
             .oci_storage
             .upload_file(&storage_namespace.owner, &storage_namespace.repo, &uuid);
-    let _upload_guard = match acquire_upload_file_lock(&file_path).await {
+    let upload_guard = match acquire_upload_file_lock(&file_path).await {
         Ok(guard) => guard,
         Err(error) => {
             return oci_err(
@@ -2856,7 +2914,7 @@ pub async fn chunk_upload(
                             range.start, range.end, staged.written
                         ),
                     );
-                    return refuse_after_append(&file_path, recorded_size, refusal).await;
+                    return refuse_after_append(&upload_guard, recorded_size, refusal).await;
                 }
             }
 
@@ -2869,7 +2927,7 @@ pub async fn chunk_upload(
                 session_budget_refusal(&state, upload.oci_repository_id, total_size - recorded_size)
                     .await
             {
-                return refuse_after_append(&file_path, recorded_size, refusal).await;
+                return refuse_after_append(&upload_guard, recorded_size, refusal).await;
             }
 
             // The `Range` below tells the client where to resume from. Reporting
@@ -2902,7 +2960,7 @@ pub async fn chunk_upload(
                         "UNKNOWN",
                         &format!("failed to record upload progress for session {uuid}: {e}"),
                     );
-                    return refuse_after_append(&file_path, recorded_size, refusal).await;
+                    return refuse_after_append(&upload_guard, recorded_size, refusal).await;
                 }
             }
 
@@ -2999,8 +3057,12 @@ fn upload_file_error(file_path: &std::path::Path, error: &std::io::Error) -> any
 /// faithfully serializes their individual `write_all` calls but still stores
 /// both bodies. An advisory lock on the data file makes the second handler
 /// refresh the session only after the first has acknowledged its bytes.
+///
+/// A rename of the repository moves the file and leaves this open, so it goes on
+/// being the session's when `path` no longer is.
 struct UploadFileLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+    path: std::path::PathBuf,
 }
 
 async fn acquire_upload_file_lock(file_path: &std::path::Path) -> anyhow::Result<UploadFileLock> {
@@ -3014,7 +3076,12 @@ async fn acquire_upload_file_lock(file_path: &std::path::Path) -> anyhow::Result
         .await;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(UploadFileLock { _file: file }),
+            Ok(()) => {
+                return Ok(UploadFileLock {
+                    file,
+                    path: file_path.to_path_buf(),
+                })
+            }
             Err(std::fs::TryLockError::WouldBlock) => {
                 // An async wait keeps a slow first upload from occupying a
                 // Tokio blocking-pool thread per retry.
@@ -3131,7 +3198,7 @@ pub async fn complete_upload(
         state
             .oci_storage
             .upload_file(&storage_namespace.owner, &storage_namespace.repo, &uuid);
-    let _upload_guard = match acquire_upload_file_lock(&file_path).await {
+    let upload_guard = match acquire_upload_file_lock(&file_path).await {
         Ok(guard) => guard,
         Err(error) => {
             return oci_err(
@@ -3277,7 +3344,7 @@ pub async fn complete_upload(
                             range.start, range.end, staged.written, staged.total
                         ),
                     );
-                    return refuse_after_append(&file_path, recorded, refusal).await;
+                    return refuse_after_append(&upload_guard, recorded, refusal).await;
                 }
                 Err(error) => return oci_body_error(error),
             }
@@ -3291,6 +3358,19 @@ pub async fn complete_upload(
             }
         }
     };
+
+    // The repository can have another name since the body began to arrive. The
+    // staging went along, and the blob is stored where both are now.
+    let (lock, storage_namespace) = match keep_for_upload(&state, storage_namespace.repo_id).await {
+        Ok(kept) => kept,
+        Err(error) => {
+            return refuse_after_append(&upload_guard, recorded, oci_not_kept(&error)).await;
+        }
+    };
+    let file_path =
+        state
+            .oci_storage
+            .upload_file(&storage_namespace.owner, &storage_namespace.repo, &uuid);
 
     // The session's own ceiling, against what the file holds rather than what
     // this request appended: a replay PUT writes nothing and must still not
@@ -3307,7 +3387,7 @@ pub async fn complete_upload(
                 }
                 .to_string(),
             );
-            return refuse_after_append(&file_path, recorded, refusal).await;
+            return refuse_after_append(&upload_guard, recorded, refusal).await;
         }
     }
     // The repository's budget, before the row that makes the blob reachable
@@ -3333,7 +3413,7 @@ pub async fn complete_upload(
             )),
         };
         if let Some(refusal) = refusal {
-            return refuse_after_append(&file_path, recorded, refusal).await;
+            return refuse_after_append(&upload_guard, recorded, refusal).await;
         }
     }
 
@@ -3364,7 +3444,7 @@ pub async fn complete_upload(
     // `201 Created` without the row is how a push "succeeds" into a repository
     // whose very next `HEAD .../blobs/` returns 404, so the failure has to
     // reach the client either way.
-    match publish_blob(
+    let published = publish_blob(
         &state.db,
         &state.oci_storage,
         oci_repo_id,
@@ -3372,9 +3452,8 @@ pub async fn complete_upload(
         &storage_namespace.repo,
         &expected_digest,
         BlobSource::Upload { uuid: &uuid },
-    )
-    .await
-    {
+    );
+    match lock.scope(published).await {
         Ok(blob) => {
             let digest = blob.digest;
             // Clean up upload session. The blob is committed at this point, so a
@@ -3460,16 +3539,21 @@ pub async fn complete_upload(
                 &format!("{e:#}"),
             );
             if staged.written > 0 {
-                refuse_after_append(&file_path, recorded, refusal).await
+                refuse_after_append(&upload_guard, recorded, refusal).await
             } else {
                 refusal
             }
         }
-        Err(e) => oci_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "UNKNOWN",
-            &format!("{e:#}"),
-        ),
+        // The same goes for a failure of ours, and more so: this is the one the
+        // client tries again.
+        Err(e) => {
+            let refusal = oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}"));
+            if staged.written > 0 {
+                refuse_after_append(&upload_guard, recorded, refusal).await
+            } else {
+                refusal
+            }
+        }
     }
 }
 
@@ -3711,15 +3795,12 @@ fn oci_internal(error: anyhow::Error) -> Response {
 /// than the refusal, which would describe a staging file that no longer
 /// exists.
 async fn refuse_after_append(
-    file_path: &std::path::Path,
+    staging: &UploadFileLock,
     acknowledged: i64,
     refusal: Response,
 ) -> Response {
     let truncated = async {
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(file_path)
-            .await?;
+        let file = tokio::fs::File::from_std(staging.file.try_clone()?);
         file.set_len(u64::try_from(acknowledged).unwrap_or(0)).await
     }
     .await;
@@ -3731,7 +3812,7 @@ async fn refuse_after_append(
             &format!(
                 "refused an OCI upload but could not cut its staging back to {acknowledged} \
                  byte(s): {:#}",
-                upload_file_error(file_path, &error)
+                upload_file_error(&staging.path, &error)
             ),
         ),
     }
@@ -3751,8 +3832,43 @@ async fn refuse_after_append(
 /// with is matched against the path it was issued for.
 #[derive(Clone, Debug)]
 struct StorageNamespace {
+    repo_id: i64,
     owner: String,
     repo: String,
+}
+
+/// Keep repository `repo_id` where it is while something is stored in it. The
+/// [`StorageNamespace`] a request began with can be another repository's by now.
+async fn keep_for_upload(
+    state: &AppState,
+    repo_id: i64,
+) -> anyhow::Result<(rg_core::operation_lock::OperationLock, StorageNamespace)> {
+    let place =
+        rg_core::repo::service::keep_storage_for_upload(&state.db, &state.repo_root, repo_id)
+            .await?;
+    let namespace = StorageNamespace {
+        repo_id,
+        owner: place.owner,
+        repo: place.name,
+    };
+    Ok((place.lock, namespace))
+}
+
+/// Whether [`keep_for_upload`] found the repository deleted.
+fn is_gone(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rg_core::error::NotFound>()
+        .is_some_and(|missing| missing.resource == "repository")
+}
+
+/// The answer to an upload that [`keep_for_upload`] or what came after it
+/// refused. A repository that was deleted since the request began is no failure
+/// of the registry.
+fn oci_not_kept(error: &anyhow::Error) -> Response {
+    if is_gone(error) {
+        return oci_not_found(error_codes::NAME_UNKNOWN, "repository not found");
+    }
+    oci_err(oci_status_for(error), "UNKNOWN", &format!("{error:#}"))
 }
 
 /// The [`StorageNamespace`] of `owner/repo` when a repository answers there,
@@ -3775,6 +3891,7 @@ async fn resolve_storage_namespace(
     let oci_repo = rg_db::ops::oci_ops::find_repo_by_id(db, repository.id).await?;
     Ok(Some((
         StorageNamespace {
+            repo_id: repository.id,
             owner: canonical_owner,
             repo: repository.name,
         },
@@ -3842,6 +3959,7 @@ async fn find_or_create_oci_repo(
             .ok_or_else(|| anyhow::anyhow!("repository {}/{} not found", owner, repo))?;
 
     let storage = StorageNamespace {
+        repo_id: plombir_git_repo.id,
         owner: canonical_owner,
         repo: plombir_git_repo.name.clone(),
     };
@@ -3960,18 +4078,22 @@ mod upload_body_error_tests {
             error_codes::SIZE_INVALID,
             "no",
         );
-        let response = refuse_after_append(&path, 12, refusal).await;
+        let staging = acquire_upload_file_lock(&path).await.unwrap();
+        let response = refuse_after_append(&staging, 12, refusal).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"acknowledged");
 
-        let missing = root.path().join("gone");
+        let read_only = UploadFileLock {
+            file: std::fs::File::open(&path).unwrap(),
+            path,
+        };
         let refusal = oci_err(
             StatusCode::PAYLOAD_TOO_LARGE,
             error_codes::SIZE_INVALID,
             "no",
         );
         assert_eq!(
-            refuse_after_append(&missing, 0, refusal).await.status(),
+            refuse_after_append(&read_only, 0, refusal).await.status(),
             StatusCode::INTERNAL_SERVER_ERROR,
             "a staging file that cannot be restored is the server's damage, not a 413"
         );

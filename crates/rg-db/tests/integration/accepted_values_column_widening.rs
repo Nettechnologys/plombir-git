@@ -7,13 +7,15 @@
 //! - `sso_providers.client_secret_enc` and `ldap_bind_password_enc` were
 //!   `VARCHAR(1024)` on MySQL and PostgreSQL, shorter than the sealed form of a
 //!   secret the admin API accepted (card_b363c2b4d07d).
+//! - `milestones.due_date` and the expiry dates were `TIMESTAMP` on MySQL, which
+//!   ends in January 2038 (card_92825dac99b1).
 //!
 //! The widening is rerun over a live row, the same `ALTER` an upgrade applies
 //! to an instance that already stores hooks and providers. This file honours
 //! `PLOMBIR_GIT_TEST_DATABASE_URL`; without it the rows go to a throwaway
 //! SQLite, where the migrations are no-ops and only the round trip is proved.
 
-use rg_db::entities::{import_task, mirror, repository, sso_provider, webhook};
+use rg_db::entities::{import_task, milestone, mirror, repository, sso_provider, webhook};
 use rg_db::sea_orm::{
     ActiveModelTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, NotSet,
     Set, Statement,
@@ -202,6 +204,21 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
     .await
     .expect("store an old import row");
 
+    let due = chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap();
+    let existing_milestone = milestone::ActiveModel {
+        id: NotSet,
+        repo_id: Set(repo.id),
+        title: Set("due in 2030".to_string()),
+        description: Set(None),
+        state: Set("open".to_string()),
+        due_date: Set(Some(due)),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&db)
+    .await
+    .expect("store a milestone whose date fits the old column");
+
     let hook = webhook::ActiveModel {
         id: NotSet,
         repo_id: Set(0),
@@ -248,6 +265,17 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
         .up(&manager)
         .await
         .expect("rerun remote address widening over live rows");
+    rg_db::migrations::m20261226_000012_far_dates_mysql::Migration
+        .up(&manager)
+        .await
+        .expect("rerun the date widening over live rows");
+
+    let kept_milestone = milestone::Entity::find_by_id(existing_milestone.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .expect("milestone survived the widening");
+    assert_eq!(kept_milestone.due_date, Some(due));
 
     let kept_mirror = mirror::Entity::find_by_id(existing_mirror.id)
         .one(&db)
@@ -360,6 +388,19 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
     );
 
     for (table, column) in [
+        ("access_tokens", "expires_at"),
+        ("milestones", "due_date"),
+        ("artifacts", "expires_at"),
+        ("ci_cache_entries", "expires_at"),
+    ] {
+        if let Some((declared, _)) = column_type(&db, table, column).await {
+            assert!(
+                declared == "datetime" || declared == "timestamp with time zone",
+                "{table}.{column} is still {declared}"
+            );
+        }
+    }
+    for (table, column) in [
         ("webhooks", "url"),
         ("webhooks", "events"),
         ("sso_providers", "client_secret_enc"),
@@ -378,6 +419,10 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
         }
     }
 
+    milestone::Entity::delete_by_id(kept_milestone.id)
+        .exec(&db)
+        .await
+        .unwrap();
     webhook::Entity::delete_by_id(hook_id)
         .exec(&db)
         .await

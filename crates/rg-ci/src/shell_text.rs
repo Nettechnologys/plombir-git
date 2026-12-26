@@ -17,7 +17,15 @@
 //!
 //! [`write`] follows the shell's quoting far enough to tell these apart. It is
 //! no parser: a script it loses its way in keeps `${NAME}` everywhere, which
-//! is right wherever the shell reads a variable.
+//! is right wherever the shell reads a variable, and says so when it runs
+//! ([`NOT_FOLLOWED`]).
+
+/// What a script prints first when an expression in it may stand where the
+/// shell reads no variable. Without a line of its own, the lines an error
+/// names stay the author's.
+const NOT_FOLLOWED: &str = "echo 'Plombir Git could not follow the quoting of this script: an \
+     expression in single quotes, or in a here-document with a quoted delimiter, is printed as the \
+     name of its variable. Hand its value over in the env: of the step.' >&2; ";
 
 /// What a script is made of.
 #[derive(Debug)]
@@ -67,6 +75,12 @@ struct Commands {
     cases: usize,
     /// The word being written, to know `case`, `esac` and the `#` of a comment.
     word: String,
+    /// Whether that word stands where a command does: elsewhere `case` is a word
+    /// like any other.
+    first: bool,
+    /// Inside `((…))`: how many parentheses are open around it. `<<` is a
+    /// shift there, and `#` a base.
+    arithmetic: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,15 +97,26 @@ impl Commands {
             parentheses: 0,
             cases: 0,
             word: String::new(),
+            first: true,
+            arithmetic: None,
         })
     }
 
-    fn end_word(&mut self) {
+    /// The word ends before `ch`.
+    fn end_word(&mut self, ch: char) {
         match self.word.as_str() {
-            "case" => self.cases += 1,
+            _ if self.arithmetic.is_some() => {}
+            "case" if self.first => self.cases += 1,
             "esac" => self.cases = self.cases.saturating_sub(1),
             _ => {}
         }
+        if !self.word.is_empty() {
+            self.first = matches!(
+                self.word.as_str(),
+                "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "{" | "!" | "time"
+            );
+        }
+        self.first |= matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n');
         self.word.clear();
     }
 }
@@ -128,7 +153,16 @@ pub(crate) fn write(pieces: &[Piece<'_>]) -> String {
         }
     }
     follow(&units, Commands::until(End::Script)).unwrap_or_else(|Lost| {
+        let quotes = units
+            .iter()
+            .any(|unit| matches!(unit, Unit::Char('\'' | '<')));
+        let reads = units
+            .iter()
+            .any(|unit| matches!(unit, Unit::Variable { .. }));
         let mut script = String::new();
+        if quotes && reads {
+            script.push_str(NOT_FOLLOWED);
+        }
         for unit in &units {
             push(&mut script, unit);
         }
@@ -242,8 +276,8 @@ impl Writer<'_> {
             Some(Frame::Commands(commands)) => {
                 let blank = ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '<');
                 if blank || ch == '>' {
-                    commands.end_word();
-                } else if ch == '#' && commands.word.is_empty() {
+                    commands.end_word(ch);
+                } else if ch == '#' && commands.word.is_empty() && commands.arithmetic.is_none() {
                     let in_backticks = commands.end == End::Backtick;
                     self.out.push(ch);
                     while self.at < self.units.len()
@@ -272,18 +306,87 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Whether the `(` at `open` and the one after it open arithmetic. As in
+    /// bash, they do when the two that close them stand side by side, too:
+    /// `((a) && (b))` is a subshell in a subshell.
+    fn opens_arithmetic(&self, open: usize) -> bool {
+        let mut units = self.units[open.min(self.units.len())..].iter();
+        let mut char_after = || match units.next() {
+            Some(Unit::Char(ch)) => Some(Some(*ch)),
+            Some(_) => Some(None),
+            None => None,
+        };
+        if char_after() != Some(Some('(')) || char_after() != Some(Some('(')) {
+            return false;
+        }
+        let mut parentheses = 1;
+        let mut quote = None;
+        while let Some(ch) = char_after() {
+            if ch == Some('\\') && quote != Some('\'') {
+                char_after();
+                continue;
+            }
+            if quote.is_some() {
+                if ch == quote {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                Some('\'' | '"') => quote = ch,
+                Some('(') => parentheses += 1,
+                Some(')') if parentheses == 1 => return char_after() == Some(Some(')')),
+                Some(')') => parentheses -= 1,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether the `<` just read is in a subscript, `a[1 << 2]=x`: between a
+    /// `[` right after a name, or after `$`, and a `]` of the same line.
+    fn in_subscript(&self) -> bool {
+        let on_the_line = |unit: &&Unit<'_>| !matches!(unit, Unit::Char('\n'));
+        let mut before = self.units[..self.at - 1]
+            .iter()
+            .rev()
+            .take_while(on_the_line)
+            .skip_while(|unit| {
+                !matches!(unit, Unit::Char('[' | ']' | ';' | '&' | '|' | '\'' | '"'))
+            });
+        matches!(before.next(), Some(Unit::Char('[')))
+            && matches!(before.next(), Some(Unit::Char(ch)) if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$'))
+            && self.units[self.at..]
+                .iter()
+                .take_while(on_the_line)
+                .any(|unit| matches!(unit, Unit::Char(']')))
+    }
+
     fn command(&mut self, ch: char) -> Result<(), Lost> {
+        let arithmetic = ch == '(' && self.opens_arithmetic(self.at - 1);
+        let shift = ch == '<' && self.peek() == Some('<') && self.in_subscript();
         let Some(Frame::Commands(commands)) = self.frames.last_mut() else {
             return Err(Lost);
         };
         match ch {
-            '(' => commands.parentheses += 1,
-            ')' if commands.parentheses > 0 => commands.parentheses -= 1,
+            '(' => {
+                if arithmetic && commands.arithmetic.is_none() {
+                    commands.arithmetic = Some(commands.parentheses);
+                }
+                commands.parentheses += 1;
+            }
+            ')' if commands.parentheses > 0 => {
+                commands.parentheses -= 1;
+                if commands.arithmetic == Some(commands.parentheses) {
+                    commands.arithmetic = None;
+                }
+            }
             ')' if commands.cases > 0 => {}
             ')' if commands.end == End::Parenthesis => {
                 self.frames.pop();
             }
             ')' => return Err(Lost),
+            '<' if shift || commands.arithmetic.is_some() => {}
             '<' if self.peek() == Some('<') => {
                 self.out.push(ch);
                 self.copy();
@@ -343,8 +446,13 @@ impl Writer<'_> {
                 self.out.push(ch);
                 match self.peek() {
                     Some('(') => {
+                        let arithmetic = self.opens_arithmetic(self.at);
                         self.copy();
-                        self.frames.push(Commands::until(End::Parenthesis));
+                        let mut frame = Commands::until(End::Parenthesis);
+                        if let Frame::Commands(commands) = &mut frame {
+                            commands.arithmetic = arithmetic.then_some(0);
+                        }
+                        self.frames.push(frame);
                     }
                     Some('{') => {
                         self.copy();
@@ -537,7 +645,39 @@ mod tests {
                 "x=$(case a in a) echo '@';; esac)",
                 "x=$(case a in a) echo ''\"${X}\"'';; esac)",
             ),
+            (
+                "x=$(echo case) y=$(ls esac) '@'",
+                "x=$(echo case) y=$(ls esac) ''\"${X}\"''",
+            ),
+            (
+                "f() { case a in a) if ! case b in b) ;; esac; then echo '@'; fi ;; esac; }",
+                "f() { case a in a) if ! case b in b) ;; esac; then echo ''\"${X}\"''; fi ;; esac; }",
+            ),
+            (
+                "echo $(( $(echo case | wc -l) << 2 )) '@'",
+                "echo $(( $(echo case | wc -l) << 2 )) ''\"${X}\"''",
+            ),
             ("cat <<< '@'", "cat <<< ''\"${X}\"''"),
+            ("echo $((1<<2)) '@'", "echo $((1<<2)) ''\"${X}\"''"),
+            ("((a = (1) << 2)) # '@", "((a = (1) << 2)) # '${X}"),
+            (
+                "echo $((2#1 << @)) '@'",
+                "echo $((2#1 << ${X})) ''\"${X}\"''",
+            ),
+            (
+                "((cat <<E\n@ '\nE\n) | cat) && echo '@'",
+                "((cat <<E\n${X} '\nE\n) | cat) && echo ''\"${X}\"''",
+            ),
+            (
+                "$((cat <<E\n@ '\nE\n) | cat) '@'",
+                "$((cat <<E\n${X} '\nE\n) | cat) ''\"${X}\"''",
+            ),
+            ("a[1 << 2]='@'", "a[1 << 2]=''\"${X}\"''"),
+            ("echo $[1<<2] '@'", "echo $[1<<2] ''\"${X}\"''"),
+            (
+                "[ -t 0 ] || cat <<E [a]\n'\nE\necho '@'",
+                "[ -t 0 ] || cat <<E [a]\n'\nE\necho ''\"${X}\"''",
+            ),
             ("echo \"\\@\"", "echo \"\\\\${X}\""),
             (
                 "echo '%' '@'",
@@ -599,16 +739,15 @@ mod tests {
         }
     }
 
-    /// A script the writer cannot follow keeps the reference it always had.
+    /// A script the writer cannot follow keeps the reference it always had, and
+    /// says so where it could be read as text.
     #[test]
     fn a_script_that_cannot_be_followed_keeps_plain_references() {
-        for script in [
-            "echo 'open @",
-            "echo $((1<<2)) '@'",
-            "echo ) '@'",
-            "cat <<'EOF'\n@",
-        ] {
-            assert_eq!(written(script), script.replace('@', "${X}"), "{script}");
+        for script in ["echo 'open @", "echo ) '@'", "cat <<'EOF'\n@"] {
+            let kept = script.replace('@', "${X}");
+            assert_eq!(written(script), format!("{NOT_FOLLOWED}{kept}"), "{script}");
         }
+        assert_eq!(written("echo ) @"), "echo ) ${X}");
+        assert_eq!(written("echo ) 'a'"), "echo ) 'a'");
     }
 }

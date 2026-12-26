@@ -1002,3 +1002,115 @@ async fn a_ref_named_protection_is_deleted_through_the_api_like_any_other() {
     .await;
     assert_eq!(status, 200, "{rules}");
 }
+
+/// card_5364c569f431: a branch that open pull requests go into is deleted by no
+/// door — neither the API, nor a push, nor the deleting half of a rename — and
+/// a pull request is not opened again into a branch that is gone. What a fork
+/// calls its own branches is the fork's business.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_open_pull_requests_go_into_is_deleted_by_no_door() {
+    const OWNER: &str = "basedel_owner";
+    const FORKER: &str = "basedel_forker";
+    const REPO: &str = "basedel";
+    const REFUSAL: &str = "branch 'next' is the base of 1 open pull request(s)";
+    let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (session, _) = register_full(&base, OWNER, "basedel_owner@example.com").await;
+    let (forker, _) = register_full(&base, FORKER, "basedel_forker@example.com").await;
+    let pat = pat_for(&base, &session).await;
+    let repo_id = create_initialised_repo(&base, &session, REPO).await;
+    // Anybody may fork it.
+    rg_db::ops::repo_ops::update_settings(&db, repo_id, None, Some(false))
+        .await
+        .unwrap();
+    let bare = repo_root.join(format!("{OWNER}/{REPO}.git"));
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().to_path_buf();
+    let base_for_git = base.clone();
+    let work = on_machine(move || {
+        let work = checkout(&root_path, &base_for_git, OWNER, &pat, OWNER, REPO);
+        git_ok(
+            &work,
+            OWNER,
+            &["push", "-q", "origin", "HEAD:refs/heads/next"],
+        );
+        commit(&work, OWNER, "topic.txt", "topic\n");
+        git_ok(
+            &work,
+            OWNER,
+            &["push", "-q", "origin", "HEAD:refs/heads/topic"],
+        );
+        work
+    })
+    .await;
+    let repo_api = format!("{base}/api/v1/repos/{OWNER}/{REPO}");
+    let fork_api = format!("{base}/api/v1/repos/{FORKER}/{REPO}");
+    let (status, body) = api(
+        reqwest::Method::POST,
+        format!("{repo_api}/fork"),
+        &forker,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = api(
+        reqwest::Method::POST,
+        format!("{repo_api}/pulls"),
+        &session,
+        Some(serde_json::json!({ "title": "Topic", "head": "topic", "base": "next" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let pull = format!("{repo_api}/pulls/{}", body["number"]);
+
+    let delete_next = |repo: &str, token: &str| {
+        let (url, token) = (format!("{repo}/branches/next"), token.to_string());
+        async move { api(reqwest::Method::DELETE, url, &token, None).await }
+    };
+    let (status, body) = delete_next(&repo_api, &session).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains(REFUSAL), "{body}");
+    // One command each: the branch renamed on the client, and nothing of the
+    // push but the deletion refused.
+    let pushed = on_machine(move || {
+        git(
+            &work,
+            OWNER,
+            &["push", "origin", "origin/next:refs/heads/renamed", ":next"],
+        )
+    })
+    .await;
+    assert!(!pushed.success, "{}", pushed.output);
+    assert!(pushed.output.contains(REFUSAL), "{}", pushed.output);
+    assert!(ref_value(&bare, "refs/heads/next").is_some());
+    assert!(ref_value(&bare, "refs/heads/renamed").is_some());
+    let (status, body) = delete_next(&fork_api, &forker).await;
+    assert_eq!(status, 200, "a fork's branch of the same name: {body}");
+
+    let state = |state: &str| {
+        let (pull, session) = (pull.clone(), session.clone());
+        let change = serde_json::json!({ "state": state });
+        async move { api(reqwest::Method::PATCH, pull, &session, Some(change)).await }
+    };
+    let (status, body) = state("closed").await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = delete_next(&repo_api, &session).await;
+    assert_eq!(status, 200, "nothing open goes into it: {body}");
+    let (status, body) = state("open").await;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body.to_string().contains("base branch 'next' not found"),
+        "{body}"
+    );
+    let (_, body) = api(reqwest::Method::GET, pull.clone(), &session, None).await;
+    assert_eq!(body["state"], "closed", "{body}");
+    let (status, body) = api(
+        reqwest::Method::POST,
+        format!("{repo_api}/branches"),
+        &session,
+        Some(serde_json::json!({ "name": "next", "from": "main" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = state("open").await;
+    assert_eq!(status, 200, "{body}");
+}

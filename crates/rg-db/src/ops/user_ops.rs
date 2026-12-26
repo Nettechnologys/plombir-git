@@ -1,10 +1,11 @@
 //! Database operations for users.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::{Expr, Func};
+use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
 use crate::entities::user::{self, ActiveModel, Entity as UserEntity, Model as User};
+use crate::exact;
 
 /// The change would leave the instance without an open administrator account
 /// (card_e49592b4fd03). Typed, so a caller maps it to a conflict rather than
@@ -279,12 +280,17 @@ pub async fn user_namespace_is_open(db: &DatabaseConnection, id: i64) -> Result<
 /// Every account is stored under [`crate::email_address::email_lookup_key`] of
 /// its address, except those that shared a mailbox before there was one
 /// spelling: they keep the address as they registered it, and an exact match is
-/// preferred so that typing it still finds them.
+/// preferred so that typing it still finds them. An address with another accent
+/// is another address, whatever the column's collation says.
 pub async fn find_by_email(db: &DatabaseConnection, email: &str) -> Result<Option<User>> {
     let typed = email.trim();
     let key = crate::email_address::email_lookup_key(email);
     let mut found = UserEntity::find()
-        .filter(user::Column::Email.is_in([typed, key.as_str()]))
+        .filter(exact::is_in(
+            db.get_database_backend(),
+            user::Column::Email,
+            &[typed.to_owned(), key.clone()],
+        ))
         .order_by_asc(user::Column::Id)
         .all(db)
         .await
@@ -292,10 +298,8 @@ pub async fn find_by_email(db: &DatabaseConnection, email: &str) -> Result<Optio
     let best = found
         .iter()
         .position(|user| user.email == typed)
-        .or_else(|| found.iter().position(|user| user.email == key))
-        // The column's own collation found it: MySQL's may ignore accents.
-        .unwrap_or(0);
-    Ok((!found.is_empty()).then(|| found.swap_remove(best)))
+        .or_else(|| found.iter().position(|user| user.email == key));
+    Ok(best.map(|best| found.swap_remove(best)))
 }
 
 /// Whether an account other than `except` has the mailbox `email` names, in
@@ -321,7 +325,11 @@ pub async fn mailbox_is_taken(
     // column's own collation has a say here: what it calls equal cannot be
     // stored twice.
     let stored = others()
-        .filter(user::Column::Email.is_in([email.trim(), key.as_str()]))
+        .filter(
+            Condition::any()
+                .add(exact::taken_for(user::Column::Email, email.trim()))
+                .add(exact::taken_for(user::Column::Email, &key)),
+        )
         .count(db)
         .await
         .context("db: look for an email address")?;
@@ -343,7 +351,10 @@ pub async fn mailbox_is_taken(
     let candidates: Vec<String> = others()
         .select_only()
         .column(user::Column::Email)
-        .filter(Expr::expr(Func::lower(Expr::col(user::Column::Email))).like(format!("%{around}%")))
+        .filter(exact::may_be_like_in_any_case(
+            user::Column::Email,
+            &format!("%{around}%"),
+        ))
         .into_tuple()
         .all(db)
         .await
@@ -367,11 +378,11 @@ pub async fn find_only_by_email_in_any_case(
     email: &str,
 ) -> Result<Option<User>> {
     let mut found = UserEntity::find()
-        .filter(Expr::expr(Func::lower(Expr::col(user::Column::Email))).eq(email))
-        .limit(2)
+        .filter(exact::may_be_in_any_case(user::Column::Email, email))
         .all(db)
         .await
         .context("db: find user by email in any case")?;
+    found.retain(|user| user.email.to_lowercase() == email);
     Ok(if found.len() == 1 { found.pop() } else { None })
 }
 
@@ -1928,10 +1939,21 @@ pub async fn record_failed_login(
 /// rolls the deletion back instead of committing it next to counters nothing
 /// will ever repair.
 pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    delete_by_id_with_after_read(db, id, || std::future::ready(Ok(()))).await
+    delete_by_id_with_after_read(db, id, None, || std::future::ready(Ok(()))).await
 }
 
-/// The retryable transaction behind [`delete_by_id`].
+/// [`delete_by_id`] together with the line about it in the audit log: both, or
+/// neither. A call that finds no account writes no line.
+pub async fn delete_by_id_with_audit(
+    db: &DatabaseConnection,
+    id: i64,
+    audit: &super::audit_log_ops::AuditEntry,
+) -> Result<bool> {
+    delete_by_id_with_after_read(db, id, Some(audit), || std::future::ready(Ok(()))).await
+}
+
+/// The retryable transaction behind [`delete_by_id`] and
+/// [`delete_by_id_with_audit`].
 ///
 /// `after_read` is a private test seam. Production passes a ready future; the
 /// contention regression commits another connection after this transaction has
@@ -1939,6 +1961,7 @@ pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
 async fn delete_by_id_with_after_read<F, Fut>(
     db: &DatabaseConnection,
     id: i64,
+    audit: Option<&super::audit_log_ops::AuditEntry>,
     after_read: F,
 ) -> Result<bool>
 where
@@ -2003,6 +2026,7 @@ where
             .await?;
         }
         crate::ops::repo_ops::refresh_stars_counts(&transaction, &starred).await?;
+        super::audit_log_ops::insert_with(&transaction, audit).await?;
         transaction
             .commit()
             .await
@@ -2230,7 +2254,11 @@ pub async fn complete_email_change(
             .filter(confirmation::Column::Id.eq(link.id))
             .filter(confirmation::Column::UserId.eq(user_id))
             .filter(confirmation::Column::TokenHash.eq(&link.token_hash))
-            .filter(confirmation::Column::Email.eq(&link.email))
+            .filter(exact::eq(
+                txn.get_database_backend(),
+                confirmation::Column::Email,
+                &link.email,
+            ))
             .filter(confirmation::Column::Purpose.eq(confirmation::PURPOSE_EMAIL_CHANGE))
             .filter(confirmation::Column::ExpiresAt.gt(chrono::Utc::now()))
             .exec(&txn)
@@ -2274,7 +2302,11 @@ async fn write_confirmed_email(
     let current = UserEntity::find_by_id(before.id)
         .filter(user::Column::IsActive.eq(true))
         .filter(user::Column::DeletedAt.is_null())
-        .filter(user::Column::Email.eq(email))
+        .filter(exact::eq(
+            txn.get_database_backend(),
+            user::Column::Email,
+            email,
+        ))
         .one(txn)
         .await?;
     if current.is_some() && before.email != email {
@@ -2308,7 +2340,11 @@ pub async fn mark_email_verified(
         .col_expr(user::Column::EmailVerifiedAt, Expr::value(now))
         .col_expr(user::Column::UpdatedAt, Expr::value(now))
         .filter(user::Column::Id.eq(user_id))
-        .filter(user::Column::Email.eq(email))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            user::Column::Email,
+            email,
+        ))
         .filter(user::Column::IsActive.eq(true))
         .filter(user::Column::DeletedAt.is_null())
         .exec(db)
@@ -2429,7 +2465,7 @@ mod contention_tests {
         let snapshot_taken_ref = &snapshot_taken;
         let resume_delete_ref = &resume_delete;
 
-        let deletion = delete_by_id_with_after_read(&db, user.id, || {
+        let deletion = delete_by_id_with_after_read(&db, user.id, None, || {
             let attempts = attempts_ref;
             let snapshot_taken = snapshot_taken_ref;
             let resume_delete = resume_delete_ref;

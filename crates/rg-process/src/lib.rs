@@ -24,6 +24,7 @@ pub mod egress;
 mod env_flag;
 pub mod image_reference;
 pub mod job_environment;
+pub mod leftover;
 pub mod live_log;
 pub mod log_mask;
 mod retired_environment;
@@ -692,8 +693,30 @@ pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
     disk_budget: Option<&DiskBudget>,
     stdout_sink: Option<StdoutSink>,
 ) -> Result<TimedOutput, ProcessOutputError> {
+    output_in_process_tree_with_input(
+        command,
+        Stdio::null(),
+        timeout,
+        stdout_limit_bytes,
+        stderr_limit_bytes,
+        disk_budget,
+        stdout_sink,
+    )
+}
+
+/// [`output_in_process_tree_with_timeout_limit_and_disk_budget`], with something
+/// to read for the command: a file, which needs nobody to feed it.
+pub fn output_in_process_tree_with_input(
+    command: &mut std::process::Command,
+    stdin: Stdio,
+    timeout: Duration,
+    stdout_limit_bytes: u64,
+    stderr_limit_bytes: u64,
+    disk_budget: Option<&DiskBudget>,
+    stdout_sink: Option<StdoutSink>,
+) -> Result<TimedOutput, ProcessOutputError> {
     command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 

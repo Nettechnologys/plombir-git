@@ -15,6 +15,7 @@ use rg_db::{
 use crate::blob_storage::{BlobKey, BlobStorage};
 use crate::db::DbPools;
 use crate::deletion_recovery::{self, row_deletion, RowDeletion};
+use crate::repo::service::keep_storage_in_place;
 
 /// Refuse release fields the database would not hold the same way on every
 /// backend: the one-line ones are `VARCHAR(255)` on MySQL.
@@ -467,8 +468,12 @@ struct ReleaseDeletionStaging {
 }
 
 impl ReleaseDeletionStaging {
+    #[allow(clippy::too_many_arguments)]
     async fn prepare(
+        db: &DatabaseConnection,
         storage: &dyn BlobStorage,
+        repo_id: i64,
+        row: deletion_recovery::DeletedRow,
         blob: StagedReleaseBlob,
         legacy: Vec<StagedLegacyAsset>,
         deletion_kind: &'static str,
@@ -490,7 +495,16 @@ impl ReleaseDeletionStaging {
                 &asset.staged,
             )?);
         }
-        deletion_recovery::open(storage, deletion_id, deletion_kind, journal).await?;
+        deletion_recovery::open_row_deletion(
+            storage,
+            db,
+            deletion_id,
+            deletion_kind,
+            Some(repo_id),
+            row,
+            journal,
+        )
+        .await?;
 
         let mut staging = Self {
             deletion_id: deletion_id.to_string(),
@@ -499,8 +513,9 @@ impl ReleaseDeletionStaging {
         match storage.move_prefix(&blob.live, &blob.staged).await {
             Ok(true) => staging.blob = Some(blob),
             Ok(false) => {}
+            // It may have moved for all we know, so the entry stays for recovery
+            // or the next deletion to settle.
             Err(error) => {
-                deletion_recovery::close(storage, deletion_id).await;
                 return Err(error).with_context(|| {
                     format!(
                         "failed to stage {deletion_kind} blob prefix {} at {}",
@@ -526,7 +541,7 @@ impl ReleaseDeletionStaging {
             if !exists {
                 continue;
             }
-            if let Err(error) = tokio::fs::rename(&path.live, &path.staged).await {
+            if let Err(error) = crate::operation_lock::rename(&path.live, &path.staged).await {
                 staging.restore(storage, deletion_kind, item_id).await;
                 return Err(crate::platform::fs::path_error(
                     "legacy release asset directory",
@@ -548,20 +563,27 @@ impl ReleaseDeletionStaging {
         Ok(staging)
     }
 
+    /// Put everything back where the surviving row expects it. What does not go
+    /// back stays in the journal, for recovery or the next deletion to settle.
     async fn restore(&self, storage: &dyn BlobStorage, deletion_kind: &'static str, item_id: i64) {
-        self.restore_representations(storage, deletion_kind, item_id)
-            .await;
-        deletion_recovery::close(storage, &self.deletion_id).await;
+        if self
+            .restore_representations(storage, deletion_kind, item_id)
+            .await
+        {
+            deletion_recovery::close(storage, &self.deletion_id).await;
+        }
     }
 
+    /// Whether nothing is left aside.
     async fn restore_representations(
         &self,
         storage: &dyn BlobStorage,
         deletion_kind: &'static str,
         item_id: i64,
-    ) {
+    ) -> bool {
+        let mut complete = true;
         for path in self.legacy.iter().rev() {
-            if let Err(error) = tokio::fs::rename(&path.staged, &path.live).await {
+            if let Err(error) = crate::operation_lock::rename(&path.staged, &path.live).await {
                 tracing::warn!(
                     deletion_kind,
                     item_id,
@@ -569,8 +591,9 @@ impl ReleaseDeletionStaging {
                     staged_at = %path.staged.display(),
                     belongs_at = %path.live.display(),
                     %error,
-                    "failed to restore a legacy release asset after deletion aborted — live metadata may now point at missing bytes until the directory is moved back by hand"
+                    "failed to restore a legacy release asset after deletion aborted — live metadata may point at missing bytes until recovery puts the directory back"
                 );
+                complete &= matches!(tokio::fs::try_exists(&path.staged).await, Ok(false));
             }
         }
         if let Some(blob) = &self.blob {
@@ -583,16 +606,20 @@ impl ReleaseDeletionStaging {
                     live_prefix = %blob.live,
                     "failed to restore release blobs after deletion aborted — the staged prefix disappeared and live metadata may now point at missing bytes"
                 ),
-                Err(error) => tracing::warn!(
-                    deletion_kind,
-                    item_id,
-                    staged_prefix = %blob.staged,
-                    live_prefix = %blob.live,
-                    %error,
-                    "failed to restore release blobs after deletion aborted — live metadata cannot reach them until the prefix is moved back by hand"
-                ),
+                Err(error) => {
+                    tracing::warn!(
+                        deletion_kind,
+                        item_id,
+                        staged_prefix = %blob.staged,
+                        live_prefix = %blob.live,
+                        %error,
+                        "failed to restore release blobs after deletion aborted — live metadata cannot reach them until recovery puts the prefix back"
+                    );
+                    complete = false;
+                }
             }
         }
+        complete
     }
 
     async fn retire(
@@ -618,7 +645,7 @@ impl ReleaseDeletionStaging {
         }
 
         for path in self.legacy {
-            match tokio::fs::remove_dir_all(&path.staged).await {
+            match crate::operation_lock::remove_dir_all(&path.staged).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -628,7 +655,7 @@ impl ReleaseDeletionStaging {
                         asset_id = path.asset_id,
                         staged_at = %path.staged.display(),
                         %error,
-                        "release metadata is deleted, but staged legacy asset bytes remain and must be removed by hand"
+                        "release metadata is deleted, but staged legacy asset bytes remain until recovery removes them"
                     );
                     if cleanup_error.is_none() {
                         cleanup_error = Some(
@@ -653,7 +680,7 @@ impl ReleaseDeletionStaging {
                     staged_prefix = %blob.staged,
                     live_prefix = %blob.live,
                     %error,
-                    "release metadata is deleted and its live blob namespace is free, but staged blobs remain and must be removed by hand"
+                    "release metadata is deleted and its live blob namespace is free, but staged blobs remain until recovery removes them"
                 );
                 if cleanup_error.is_none() {
                     cleanup_error = Some(anyhow::Error::new(error).context(format!(
@@ -731,14 +758,14 @@ fn legacy_asset_staging(
 }
 
 /// Delete a release and every asset representation it owns.
-#[allow(clippy::too_many_arguments)]
+///
+/// The repository stays where it is meanwhile, and a move or deletion of it under
+/// way refuses this one as a conflict ([`keep_storage_in_place`]).
 pub async fn delete_release(
     db: &impl crate::db::DbPools,
     id: i64,
     storage: &dyn BlobStorage,
     repo_root: &Path,
-    owner: &str,
-    repo_name: &str,
 ) -> Result<()> {
     let pools = db.owned();
     let db = pools.read();
@@ -748,189 +775,253 @@ pub async fn delete_release(
         .ok_or_else(|| crate::error::not_found("release"))?;
     let repo_id = release.repo_id;
 
+    let place = keep_storage_in_place(db, repo_root, repo_id).await?;
+    let (owner, repo_name) = (place.owner.as_str(), place.name.as_str());
     let assets = rg_db::ops::release_ops::list_assets(db, release.id).await?;
-    let deletion_id = uuid::Uuid::new_v4().simple().to_string();
-    let staging = ReleaseDeletionStaging::prepare(
-        storage,
-        StagedReleaseBlob {
-            live: release_blob_prefix(owner, repo_name, release.id)?,
-            staged: staged_release_blob_prefix("release", release.id, &deletion_id)?,
-        },
-        legacy_asset_staging(repo_root, owner, repo_name, &assets, &deletion_id),
-        "release",
-        release.id,
-        &deletion_id,
-    )
-    .await?;
+    let deletion = crate::storage_work::recorded(async {
+        let deletion_id = uuid::Uuid::new_v4().simple().to_string();
+        let staging = ReleaseDeletionStaging::prepare(
+            db,
+            storage,
+            repo_id,
+            deletion_recovery::DeletedRow::Release(release.id),
+            StagedReleaseBlob {
+                live: release_blob_prefix(owner, repo_name, release.id)?,
+                staged: staged_release_blob_prefix("release", release.id, &deletion_id)?,
+            },
+            legacy_asset_staging(repo_root, owner, repo_name, &assets, &deletion_id),
+            "release",
+            release.id,
+            &deletion_id,
+        )
+        .await?;
 
-    let deleted = rg_db::ops::release_ops::delete_by_id(db, id).await;
-    match row_deletion::<release::Entity>(db, id, deleted).await {
-        RowDeletion::Deleted(true) => {}
-        // The lookup and this statement are separate, so a concurrent delete can
-        // take the row in between. That request owns the deletion — it fires the
-        // webhook and retires its own staging — so this one must not report a
-        // success it did not perform. The staged blobs are still retired rather
-        // than restored: the release row is gone either way, and putting the
-        // bytes back would leave them with nothing pointing at them.
-        RowDeletion::Deleted(false) => {
-            staging.retire(storage, "release", release.id).await?;
-            return Err(crate::error::not_found("release"));
+        let deleted = rg_db::ops::release_ops::delete_by_id(db, id).await;
+        match row_deletion::<release::Entity>(db, id, deleted).await {
+            RowDeletion::Deleted(true) => {}
+            // The lookup and this statement are separate, so a concurrent delete can
+            // take the row in between. That request owns the deletion — it fires the
+            // webhook and retires its own staging — so this one must not report a
+            // success it did not perform. The staged blobs are still retired rather
+            // than restored: the release row is gone either way, and putting the
+            // bytes back would leave them with nothing pointing at them.
+            RowDeletion::Deleted(false) => {
+                staging.retire(storage, "release", release.id).await?;
+                return Err(crate::error::not_found("release"));
+            }
+            RowDeletion::Refused(error) => {
+                staging.restore(storage, "release", release.id).await;
+                return Err(error).context("failed to delete release metadata");
+            }
+            RowDeletion::Undecided(error) => return Err(error),
         }
-        RowDeletion::Refused(error) => {
-            staging.restore(storage, "release", release.id).await;
-            return Err(error).context("failed to delete release metadata");
-        }
-        RowDeletion::Undecided(error) => return Err(error),
-    }
 
-    // Trigger release.deleted webhook
-    let payload = serde_json::json!({
-        "id": release.id,
-        "repo_id": release.repo_id,
-        "tag_name": release.tag_name,
-        "title": release.title,
+        // Trigger release.deleted webhook
+        let payload = serde_json::json!({
+            "id": release.id,
+            "repo_id": release.repo_id,
+            "tag_name": release.tag_name,
+            "title": release.title,
+        });
+        if let Err(e) =
+            crate::webhook::service::trigger_release_deleted(&pools, repo_id, &payload).await
+        {
+            tracing::warn!(error = %format!("{e:#}"), "failed to trigger release.deleted webhook");
+        }
+
+        staging.retire(storage, "release", release.id).await
     });
-    if let Err(e) =
-        crate::webhook::service::trigger_release_deleted(&pools, repo_id, &payload).await
-    {
-        tracing::warn!(error = %format!("{e:#}"), "failed to trigger release.deleted webhook");
-    }
-
-    staging.retire(storage, "release", release.id).await
-}
-
-/// Roll back the metadata row inserted before the blob was written.
-///
-/// Compensation on an error path: the caller must still see the original
-/// failure, so a failed rollback can only be reported. When it fails the row
-/// survives describing an asset whose bytes were never stored, and every later
-/// download of it answers "blob not found".
-async fn warn_orphan_asset_row(db: &DatabaseConnection, asset: &Asset, cause: &str) {
-    if let Err(cleanup_error) = rg_db::ops::release_ops::delete_asset_by_id(db, asset.id).await {
-        tracing::warn!(
-            asset_id = asset.id,
-            release_id = asset.release_id,
-            filename = %asset.filename,
-            error = %format!("{cleanup_error:#}"),
-            "orphaned release asset row: {cause} and the rollback delete failed too — the row now describes an asset with no bytes behind it"
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn prepare_asset_upload(
-    db: &DatabaseConnection,
-    release_id: i64,
-    owner: &str,
-    repo_name: &str,
-    filename: &str,
-    size: i64,
-    content_type: &str,
-    uploader_id: i64,
-    sha256: String,
-) -> Result<(Asset, BlobKey)> {
-    // Refused before the row exists. The name becomes a path twice — the blob
-    // key, and for a row the blob store cannot answer for, the pre-migration
-    // layout under `repo_root` — and the handler used to check nothing but
-    // non-emptiness, so `/data/encryption_key` was stored as given (security
-    // audit finding #1). Typed as the uploader's mistake: a `400`, not a 5xx.
-    crate::platform::path::validate_upload_filename("release asset", filename)?;
-
-    // Verify release exists and get repo info
-    let _release = get_release(db, release_id).await?;
-
-    // Create DB record first to get asset ID
-    let model = AssetActiveModel {
-        release_id: Set(release_id),
-        filename: Set(filename.to_string()),
-        size: Set(size),
-        content_type: Set(content_type.to_string()),
-        download_count: Set(0),
-        uploader_id: Set(Some(uploader_id)),
-        created_at: Set(Utc::now()),
-        sha256: Set(Some(sha256)),
-        ..Default::default()
-    };
-    let asset = rg_db::ops::release_ops::create_asset(db, model).await?;
-
-    // The key is derived from the row that was just inserted, so a failure here
-    // leaves the same orphan metadata row a failed `put` would — roll it back on
-    // both paths, not only the one that was noticed first.
-    let key = match asset_blob_key(owner, repo_name, &asset) {
-        Ok(key) => key,
-        Err(error) => {
-            warn_orphan_asset_row(db, &asset, "the asset key could not be built").await;
-            return Err(error);
-        }
-    };
-
-    Ok((asset, key))
+    place.lock.scope(deletion).await
 }
 
 /// Upload a release asset from a bounded staging file without materialising
 /// the complete body in application memory.
+///
+/// The row does not say where the bytes are: a download looks under the name the
+/// repository has by then. So they are stored where it is now, which need not be
+/// where the request found it, and it stays there until the row is written
+/// ([`keep_storage_in_place`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_asset_from_file(
     db: &DatabaseConnection,
     release_id: i64,
     storage: &dyn crate::blob_storage::BlobStorage,
-    owner: &str,
-    repo_name: &str,
+    repo_root: &Path,
     filename: &str,
     content_type: &str,
     uploader_id: i64,
     source: &Path,
     size: u64,
 ) -> Result<Asset> {
-    let actual_size = tokio::fs::metadata(source)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to inspect release asset upload {}",
-                source.display()
-            )
-        })?
-        .len();
-    if actual_size != size {
-        anyhow::bail!(
-            "release asset upload size changed before storage: expected {size}, got {actual_size}"
-        );
-    }
-    let recorded_size = i64::try_from(size).context("release asset size exceeds database range")?;
-    let sha256 = hash_release_asset_file(source)
-        .await
-        .context("failed to hash release asset upload")?;
-    let (asset, key) = prepare_asset_upload(
+    let upload = AssetUpload::new(filename, content_type, uploader_id, source, size).await?;
+    let repo_id = get_release(db, release_id).await?.repo_id;
+    let place = keep_storage_in_place(db, repo_root, repo_id).await?;
+    let stored = store_asset(
         db,
+        repo_id,
         release_id,
-        owner,
-        repo_name,
-        filename,
-        recorded_size,
-        content_type,
-        uploader_id,
-        sha256,
-    )
-    .await?;
-
-    if let Err(error) = storage.put_file(&key, source).await {
-        warn_orphan_asset_row(db, &asset, "writing the asset blob failed").await;
-        return Err(error).context("failed to write release asset");
-    }
-
-    Ok(asset)
+        storage,
+        &place.owner,
+        &place.name,
+        upload,
+    );
+    place.lock.scope(stored).await
 }
 
-/// [`upload_asset_from_file`] for a caller that holds a repository rather than
-/// a release `api/releases.rs` resolved for it — the importer, storing the
-/// files of a release it has just created.
+/// A checked file on its way to a release.
+struct AssetUpload<'a> {
+    filename: &'a str,
+    content_type: &'a str,
+    uploader_id: i64,
+    source: &'a Path,
+    size: i64,
+    sha256: String,
+}
+
+impl<'a> AssetUpload<'a> {
+    async fn new(
+        filename: &'a str,
+        content_type: &'a str,
+        uploader_id: i64,
+        source: &'a Path,
+        size: u64,
+    ) -> Result<Self> {
+        let actual_size = tokio::fs::metadata(source)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to inspect release asset upload {}",
+                    source.display()
+                )
+            })?
+            .len();
+        if actual_size != size {
+            anyhow::bail!(
+                "release asset upload size changed before storage: expected {size}, got \
+                 {actual_size}"
+            );
+        }
+        let recorded_size =
+            i64::try_from(size).context("release asset size exceeds database range")?;
+        let sha256 = hash_release_asset_file(source)
+            .await
+            .context("failed to hash release asset upload")?;
+        // Refused before the row exists. The name becomes a path twice — the blob
+        // key, and for a row the blob store cannot answer for, the pre-migration
+        // layout under `repo_root` — and the handler used to check nothing but
+        // non-emptiness, so `/data/encryption_key` was stored as given (security
+        // audit finding #1). Typed as the uploader's mistake: a `400`, not a 5xx.
+        crate::platform::path::validate_upload_filename("release asset", filename)?;
+        Ok(Self {
+            filename,
+            content_type,
+            uploader_id,
+            source,
+            size: recorded_size,
+            sha256,
+        })
+    }
+}
+
+/// Store `upload` and list it. The caller sees to it that repository `repo_id`
+/// stays at `<owner>/<repo_name>` meanwhile.
+async fn store_asset(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    release_id: i64,
+    storage: &dyn BlobStorage,
+    owner: &str,
+    repo_name: &str,
+    upload: AssetUpload<'_>,
+) -> Result<Asset> {
+    let AssetUpload {
+        filename, source, ..
+    } = upload;
+    let model = AssetActiveModel {
+        release_id: Set(release_id),
+        filename: Set(filename.to_string()),
+        size: Set(upload.size),
+        content_type: Set(upload.content_type.to_string()),
+        download_count: Set(0),
+        uploader_id: Set(Some(upload.uploader_id)),
+        created_at: Set(Utc::now()),
+        sha256: Set(Some(upload.sha256)),
+        ..Default::default()
+    };
+    crate::storage_work::recorded(async {
+        // The bytes are named by the id of their row, and still come first: a
+        // listed file is one that can be downloaded.
+        let asset_id = rg_db::ops::release_ops::reserve_asset_id(db, model.clone()).await?;
+        let key = asset_key(owner, repo_name, release_id, asset_id, filename)?;
+        let publication_id = uuid::Uuid::new_v4().simple().to_string();
+        deletion_recovery::open_release_asset_creation(
+            storage,
+            &publication_id,
+            repo_id,
+            asset_id,
+            &key,
+        )
+        .await?;
+        if let Err(error) = storage.put_file(&key, source).await {
+            discard_unrecorded_asset(storage, &key, &publication_id).await;
+            return Err(error).context("failed to write release asset");
+        }
+        let model = AssetActiveModel {
+            id: Set(asset_id),
+            ..model
+        };
+        match rg_db::ops::release_ops::create_asset(db, model).await {
+            Ok(asset) => {
+                deletion_recovery::close(storage, &publication_id).await;
+                Ok(asset)
+            }
+            Err(error)
+                if deletion_recovery::left_for_recovery(
+                    &error,
+                    "release asset",
+                    &publication_id,
+                ) =>
+            {
+                Err(error)
+            }
+            Err(error) => {
+                discard_unrecorded_asset(storage, &key, &publication_id).await;
+                // The release can have been deleted since it was looked up.
+                get_release(db, release_id).await?;
+                Err(error)
+            }
+        }
+    })
+    .await
+}
+
+/// Delete the file of an upload that got no row. What cannot be deleted now
+/// keeps its journal entry, and recovery tries again.
+async fn discard_unrecorded_asset(storage: &dyn BlobStorage, key: &BlobKey, publication_id: &str) {
+    match storage.delete(key).await {
+        Ok(_) => deletion_recovery::close(storage, publication_id).await,
+        Err(error) => tracing::warn!(
+            blob_key = %key,
+            %error,
+            "the file of a release asset that was not recorded could not be deleted; recovery \
+             tries again"
+        ),
+    }
+}
+
+/// [`upload_asset_from_file`] for the importer, storing the files of a release it
+/// has just created. It has the repository to itself for as long as it runs, and
+/// runs this under that lock ([`OperationLock::scope`]): asking for another one
+/// here would refuse it because of itself.
 ///
 /// The release must belong to `repo_id`, and that is checked here, not left to
 /// the caller: an id taken on its own could name any repository's release
 /// (`global_id_anchor_guard`). A release of another repository answers the
 /// same `NotFound` a missing one does.
+///
+/// [`OperationLock::scope`]: crate::operation_lock::OperationLock::scope
 #[allow(clippy::too_many_arguments)]
-pub async fn upload_asset_to_repository_release(
+pub(crate) async fn upload_asset_to_repository_release(
     db: &DatabaseConnection,
     repo_id: i64,
     release_id: i64,
@@ -946,19 +1037,8 @@ pub async fn upload_asset_to_repository_release(
     if get_release(db, release_id).await?.repo_id != repo_id {
         return Err(crate::error::not_found("release"));
     }
-    upload_asset_from_file(
-        db,
-        release_id,
-        storage,
-        owner,
-        repo_name,
-        filename,
-        content_type,
-        uploader_id,
-        source,
-        size,
-    )
-    .await
+    let upload = AssetUpload::new(filename, content_type, uploader_id, source, size).await?;
+    store_asset(db, repo_id, release_id, storage, owner, repo_name, upload).await
 }
 
 async fn hash_release_asset_file(path: &Path) -> Result<String> {
@@ -1070,13 +1150,9 @@ pub async fn resolve_asset_source(
     // Only a row that predates digest tracking can have a legacy copy. Uploads
     // already went through the blob store when the digest column arrived
     // (`m20260723_000002_add_release_asset_sha256`), so every row carrying one
-    // was written there and nowhere else — including the row
-    // `prepare_asset_upload` inserts *before* `put_file` runs. Falling back
-    // for that row would resolve the uploader's name under `repo_root` at the
-    // one moment nothing has yet checked that any bytes exist behind it
-    // (security audit finding #1); refusing it closes that window without a
-    // schema change. The row is there and its bytes are not (yet): a typed
-    // `NotFound`, not a storage-path 5xx.
+    // was written there and nowhere else. Falling back for one whose bytes are
+    // missing would resolve the uploader's name under `repo_root` (security
+    // audit finding #1). A typed `NotFound`, not a storage-path 5xx.
     if asset.sha256.is_some() {
         return Err(crate::error::not_found("release asset"));
     }
@@ -1270,49 +1346,56 @@ pub async fn delete_asset(
     asset_id: i64,
     storage: &dyn crate::blob_storage::BlobStorage,
     repo_root: &Path,
-    owner: &str,
-    repo_name: &str,
 ) -> Result<()> {
     let asset = get_asset(db, asset_id).await?;
-    let deletion_id = uuid::Uuid::new_v4().simple().to_string();
-    let staging = ReleaseDeletionStaging::prepare(
-        storage,
-        StagedReleaseBlob {
-            live: asset_blob_prefix(owner, repo_name, &asset)?,
-            staged: staged_release_blob_prefix("asset", asset.id, &deletion_id)?,
-        },
-        legacy_asset_staging(
-            repo_root,
-            owner,
-            repo_name,
-            std::slice::from_ref(&asset),
+    let repo_id = get_release(db, asset.release_id).await?.repo_id;
+    let place = keep_storage_in_place(db, repo_root, repo_id).await?;
+    let (owner, repo_name) = (place.owner.as_str(), place.name.as_str());
+    let deletion = crate::storage_work::recorded(async {
+        let deletion_id = uuid::Uuid::new_v4().simple().to_string();
+        let staging = ReleaseDeletionStaging::prepare(
+            db,
+            storage,
+            repo_id,
+            deletion_recovery::DeletedRow::ReleaseAsset(asset.id),
+            StagedReleaseBlob {
+                live: asset_blob_prefix(owner, repo_name, &asset)?,
+                staged: staged_release_blob_prefix("asset", asset.id, &deletion_id)?,
+            },
+            legacy_asset_staging(
+                repo_root,
+                owner,
+                repo_name,
+                std::slice::from_ref(&asset),
+                &deletion_id,
+            ),
+            "release asset",
+            asset.id,
             &deletion_id,
-        ),
-        "release asset",
-        asset.id,
-        &deletion_id,
-    )
-    .await?;
+        )
+        .await?;
 
-    let deleted = rg_db::ops::release_ops::delete_asset_by_id(db, asset_id).await;
-    match row_deletion::<release_asset::Entity>(db, asset_id, deleted).await {
-        RowDeletion::Deleted(true) => {}
-        // Same split as `delete_release`: a concurrent delete that took the row
-        // between the lookup and this statement owns the deletion, so this call
-        // reports `not_found` instead of a 204 it did not earn. The staged bytes
-        // are retired anyway — the row they belonged to is gone.
-        RowDeletion::Deleted(false) => {
-            staging.retire(storage, "release asset", asset.id).await?;
-            return Err(crate::error::not_found("release asset"));
+        let deleted = rg_db::ops::release_ops::delete_asset_by_id(db, asset_id).await;
+        match row_deletion::<release_asset::Entity>(db, asset_id, deleted).await {
+            RowDeletion::Deleted(true) => {}
+            // Same split as `delete_release`: a concurrent delete that took the row
+            // between the lookup and this statement owns the deletion, so this call
+            // reports `not_found` instead of a 204 it did not earn. The staged bytes
+            // are retired anyway — the row they belonged to is gone.
+            RowDeletion::Deleted(false) => {
+                staging.retire(storage, "release asset", asset.id).await?;
+                return Err(crate::error::not_found("release asset"));
+            }
+            RowDeletion::Refused(error) => {
+                staging.restore(storage, "release asset", asset.id).await;
+                return Err(error).context("failed to delete release asset metadata");
+            }
+            RowDeletion::Undecided(error) => return Err(error),
         }
-        RowDeletion::Refused(error) => {
-            staging.restore(storage, "release asset", asset.id).await;
-            return Err(error).context("failed to delete release asset metadata");
-        }
-        RowDeletion::Undecided(error) => return Err(error),
-    }
 
-    staging.retire(storage, "release asset", asset.id).await
+        staging.retire(storage, "release asset", asset.id).await
+    });
+    place.lock.scope(deletion).await
 }
 
 /// The historical on-disk root of one repository's release assets.
@@ -1374,15 +1457,29 @@ fn asset_blob_key(
     repo_name: &str,
     asset: &Asset,
 ) -> Result<crate::blob_storage::BlobKey> {
-    let release_id = asset.release_id.to_string();
-    let asset_id = asset.id.to_string();
-    crate::blob_storage::BlobKey::from_segments([
+    asset_key(
+        owner,
+        repo_name,
+        asset.release_id,
+        asset.id,
+        &asset.filename,
+    )
+}
+
+fn asset_key(
+    owner: &str,
+    repo_name: &str,
+    release_id: i64,
+    asset_id: i64,
+    filename: &str,
+) -> Result<BlobKey> {
+    BlobKey::from_segments([
         "releases",
         owner,
         repo_name,
-        &release_id,
-        &asset_id,
-        &asset.filename,
+        &release_id.to_string(),
+        &asset_id.to_string(),
+        filename,
     ])
     .map_err(Into::into)
 }
@@ -1781,9 +1878,8 @@ mod download_source_tests {
     /// Security audit finding #1, the race half. A row that carries a digest
     /// was written through the blob store — digests arrived after that move —
     /// so the pre-migration layout has nothing of it, and the fallback must
-    /// not look there. The row `prepare_asset_upload` inserts before
-    /// `put_file` is exactly such a row; a download that catches it must be
-    /// told the asset is not there, not handed a path under `repo_root`.
+    /// not look there. A download of such a row whose bytes are missing must
+    /// be told the asset is not there, not handed a path under `repo_root`.
     #[tokio::test]
     async fn the_legacy_fallback_is_closed_to_a_row_written_through_the_blob_store() {
         let (dir, db, storage, owner, repo_name, asset) = fixture().await;
@@ -1796,7 +1892,7 @@ mod download_source_tests {
         )
         .await;
         // Bytes where the legacy lookup would find them, and none in the
-        // blob store: the window between the row insert and the blob write.
+        // blob store.
         let legacy =
             asset_file_path(&repo_root, &owner, &repo_name, &fresh).expect("a plain file name");
         tokio::fs::create_dir_all(legacy.parent().unwrap())
@@ -1821,7 +1917,7 @@ mod download_source_tests {
     /// blob exists, and refused as the uploader's mistake.
     #[tokio::test]
     async fn an_upload_whose_name_is_a_path_writes_neither_a_row_nor_a_blob() {
-        let (dir, db, storage, owner, repo_name, asset) = fixture().await;
+        let (dir, db, storage, _, _, asset) = fixture().await;
         let source = dir.path().join("staged-upload");
         tokio::fs::write(&source, b"payload")
             .await
@@ -1840,8 +1936,7 @@ mod download_source_tests {
                 &db,
                 asset.release_id,
                 &storage,
-                &owner,
-                &repo_name,
+                dir.path(),
                 hostile,
                 "application/octet-stream",
                 uploader,

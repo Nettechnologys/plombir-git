@@ -402,6 +402,15 @@ pub async fn delete_org(
         Ok(actor) => actor,
         Err(error) => return AppError::from(error).into_response(),
     };
+    let audit = rg_core::audit::AuditEvent::new(
+        &audit_actor,
+        "org.delete",
+        Some("org"),
+        Some(org.id),
+        Some(&org.name),
+        Some(&headers),
+        Some(serde_json::json!({"name": org.name})),
+    );
     // As long as its repositories take, which is longer than a browser waits:
     // cut half way, the organization would stay claimed for good (F41).
     let operation = state.clone();
@@ -414,21 +423,9 @@ pub async fn delete_org(
                 operation.oci_storage.as_ref(),
                 org.id,
                 rg_core::org::OrgDeleteActor::Owner(actor_id),
+                &audit,
             )
-            .await?;
-            let details = serde_json::json!({"name": org.name});
-            rg_core::audit::record(
-                &operation.db,
-                &audit_actor,
-                "org.delete",
-                Some("org"),
-                Some(org.id),
-                Some(&org.name),
-                Some(&headers),
-                Some(details),
-            )
-            .await;
-            Ok(())
+            .await
         })
         .await;
     match deleted {

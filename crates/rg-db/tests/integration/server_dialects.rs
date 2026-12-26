@@ -7,16 +7,22 @@
 //! file.
 
 use rg_db::entities::{
-    commit_status, oauth_account, protected_branch, pull_request, release, repository,
+    ci_environment, commit_status, notification, oauth_account, protected_branch, pull_request,
+    release, repository, wiki_page,
 };
 use rg_db::ops::lfs_lock_ops::{self, LockAttempt};
 use rg_db::ops::oci_ops::{self, ManifestInsertOutcome};
+use rg_db::ops::sso_provider_ops::{self, SsoProviderInput, SsoProviderUpdate};
 use rg_db::ops::{
-    commit_status_ops, oauth_account_ops, package_ops, package_registry_ops, pipeline_ops,
-    protected_branch_ops, pull_request_ops, release_ops, thread_subscription_ops,
+    branch_push_ops, ci_environment_ops, commit_status_ops, email_confirmation_ops,
+    notification_ops, npm_dist_tag_ops, oauth_account_ops, org_ops, package_file_ops, package_ops,
+    package_registry_ops, package_version_ops, pipeline_matrix_ops, pipeline_ops,
+    protected_branch_ops, pull_request_ops, release_ops, runner_ops, thread_subscription_ops,
+    user_ops, wiki_page_ops,
 };
 use rg_db::sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, NotSet, QueryFilter, Set,
+    TransactionTrait,
 };
 
 struct Fixture {
@@ -507,6 +513,401 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
         }
     }
 
+    assert!(mixed.is_empty(), "{}", mixed.join("\n"));
+}
+
+/// MySQL takes `é` in one code point and in two for the same name, and does not
+/// see a character that takes no room. A lookup of the one must still not answer
+/// with the row of the other, and must not write to it (card_68c0134891d0).
+#[tokio::test]
+async fn a_name_that_only_looks_the_same_is_not_answered_for_another_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let (repo_id, user_id) = (fixture.repo_id, fixture.user_id);
+    let now = chrono::Utc::now();
+    let registry = package_registry_ops::find_or_create(db, repo_id, "npm")
+        .await
+        .expect("create a registry");
+    let mut mixed: Vec<String> = Vec::new();
+    for (name, double) in [
+        ("\u{e9}tude", "e\u{301}tude"),
+        ("release", "rel\u{200b}ease"),
+    ] {
+        let mut same = |what: &str, found: bool| {
+            if found {
+                mixed.push(format!("{what} {double:?} is the one of {name:?}"));
+            }
+        };
+
+        let package = package_ops::create(db, registry.id, user_id, name, None, None, None)
+            .await
+            .expect("create a package");
+        let found = package_ops::find_by_registry_and_name(db, registry.id, double).await;
+        same("package", found.expect("find a package").is_some());
+
+        let version = |number: &'static str| {
+            package_version_ops::create(db, package.id, number, None, None, None, 1, None, None)
+        };
+        let first = version(name).await.expect("create a version");
+        let other = version("2.0.0").await.expect("create another version");
+        let found = package_version_ops::find_by_package_and_version(db, package.id, double).await;
+        same("version", found.expect("find a version").is_some());
+        let listed =
+            package_version_ops::list_by_package_and_versions(db, package.id, vec![double.into()])
+                .await
+                .expect("find versions by their numbers");
+        same("listed version", !listed.is_empty());
+
+        // The tag of the one keeps its version, whatever becomes of the other.
+        npm_dist_tag_ops::upsert(db, package.id, name, first.id)
+            .await
+            .expect("tag a version");
+        let tagged = || async {
+            npm_dist_tag_ops::list_by_package(db, package.id)
+                .await
+                .expect("list the tags")
+                .into_iter()
+                .find(|(tag, _)| tag == name)
+                .map(|(_, version)| version.id)
+        };
+        let transaction = db.begin().await.expect("begin");
+        match npm_dist_tag_ops::upsert(&transaction, package.id, double, other.id)
+            .await
+            .expect("tag another version")
+        {
+            true => transaction.commit().await.expect("commit"),
+            false => transaction.rollback().await.expect("roll back"),
+        }
+        same("moved dist-tag", tagged().await != Some(first.id));
+        npm_dist_tag_ops::delete(db, package.id, double)
+            .await
+            .expect("delete a tag");
+        same("deleted dist-tag", tagged().await.is_none());
+
+        package_file_ops::create(
+            db,
+            first.id,
+            name,
+            1,
+            Default::default(),
+            &format!("a/{name}"),
+        )
+        .await
+        .expect("record a file");
+        let holders = package_file_ops::versions_holding(db, registry.id, double).await;
+        same("file", !holders.expect("find a file").is_empty());
+        let stored = package_file_ops::exists_by_storage_path(db, &format!("a/{double}")).await;
+        same("stored file", stored.expect("find a stored file"));
+
+        let page = wiki_page::ActiveModel {
+            repo_id: Set(repo_id),
+            title: Set(name.to_string()),
+            content: Set("text".to_string()),
+            edit_version: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        wiki_page_ops::create(db, page).await.expect("write a page");
+        let found = wiki_page_ops::find_by_repo_and_title(db, repo_id, double).await;
+        same("page", found.expect("find a page").is_some());
+    }
+    assert!(mixed.is_empty(), "{}", mixed.join("\n"));
+}
+
+/// What a workflow, an organization or a push names: an environment, a matrix
+/// job, a team and a branch. Each is the one that has the very name, on MySQL as
+/// on SQLite and PostgreSQL (W12C-R1).
+#[tokio::test]
+async fn a_name_a_workflow_or_an_organization_chose_is_answered_only_for_itself_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let (repo_id, user_id) = (fixture.repo_id, fixture.user_id);
+    let now = chrono::Utc::now();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let org = org_ops::create_org(
+        db,
+        &format!("org{}", &suffix[..10]),
+        None,
+        None,
+        user_id,
+        "public",
+    )
+    .await
+    .expect("create an organization");
+    let (runner, _) = runner_ops::register_runner(db, repo_id, "dialects", "[]", None, None, None)
+        .await
+        .expect("register a runner");
+    let mut mixed: Vec<String> = Vec::new();
+    for (name, double) in [
+        ("build", "Build"),
+        ("caf\u{e9}", "cafe\u{301}"),
+        ("release", "rel\u{200b}ease"),
+    ] {
+        let mut same = |what: &str, found: bool| {
+            if found {
+                mixed.push(format!("{what} {double:?} is the one of {name:?}"));
+            }
+        };
+
+        let environment = |name: &str| ci_environment::ActiveModel {
+            repo_id: Set(repo_id),
+            name: Set(name.to_string()),
+            protected: Set(false),
+            required_approvals: Set(0),
+            allowed_approver_ids: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        ci_environment_ops::create_with_approvers(db, environment(name), Vec::new())
+            .await
+            .expect("create an environment");
+        let found = ci_environment_ops::find_by_name(db, repo_id, double).await;
+        same("environment", found.expect("find one").is_some());
+
+        org_ops::create_team(db, org.id, name, None, "read")
+            .await
+            .expect("create a team");
+        let found = org_ops::find_team_by_name(db, org.id, double).await;
+        same("team", found.expect("find a team").is_some());
+
+        // Two that differ in case are two names to everybody.
+        if name.eq_ignore_ascii_case(double) {
+            let created =
+                ci_environment_ops::create_with_approvers(db, environment(double), Vec::new());
+            same("new environment", created.await.is_err());
+            let created = org_ops::create_team(db, org.id, double, None, "read").await;
+            same("new team", created.is_err());
+        }
+
+        let sha = "5555555555555555555555555555555555555555";
+        let branch = format!("refs/heads/{name}");
+        branch_push_ops::record(db, repo_id, &branch, sha, Some(user_id), None, None)
+            .await
+            .expect("record a push");
+        let branch = format!("refs/heads/{double}");
+        let found = branch_push_ops::latest_of_branch_at(db, repo_id, &branch, sha).await;
+        same("push of branch", found.expect("find a push").is_some());
+
+        // A mail about the one title does not settle what is owed for the other.
+        let owed = notification::ActiveModel {
+            user_id: Set(user_id),
+            event_type: Set("issue".to_string()),
+            title: Set(name.to_string()),
+            body: Set(Some(name.to_string())),
+            is_read: Set(false),
+            created_at: Set(now),
+            email_pending: Set(true),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("write a notification");
+        for sent in [
+            notification::Model {
+                title: double.to_string(),
+                ..owed.clone()
+            },
+            notification::Model {
+                body: Some(double.to_string()),
+                ..owed.clone()
+            },
+        ] {
+            let cleared = notification_ops::clear_email_pending(db, &[sent]).await;
+            same("mail", cleared.expect("clear what was sent") != 0);
+        }
+
+        // Two matrix jobs of one stage, each one variant at a time.
+        let pipeline =
+            pipeline_ops::create_pipeline(db, repo_id, sha, "refs/heads/main", "push", None)
+                .await
+                .expect("create a pipeline");
+        let stage = pipeline_ops::create_stage(db, pipeline.id, "test", 0)
+            .await
+            .expect("create a stage");
+        let variant = |group: &'static str, n: u32| async move {
+            let title = format!("{group} [n={n}]");
+            let job = pipeline_ops::create_job(
+                db, stage.id, &title, "true", None, None, None, None, None, None, false, None,
+                None, None,
+            )
+            .await
+            .expect("create a job");
+            pipeline_matrix_ops::set_matrix_membership(db, job.id, group, true, Some(1))
+                .await
+                .expect("make it a variant");
+            job.id
+        };
+        let failing = variant(name, 1).await;
+        let waiting = variant(name, 2).await;
+        let others = [variant(double, 1).await, variant(double, 2).await];
+        let job = |id: i64| async move {
+            pipeline_ops::get_job(db, id)
+                .await
+                .expect("read a job")
+                .expect("the job is there")
+        };
+        assert!(pipeline_ops::assign_job(db, failing, runner.id)
+            .await
+            .expect("hand out a variant"));
+        let handed_out = pipeline_ops::assign_job(db, others[0], runner.id).await;
+        same("full matrix", !handed_out.expect("hand out the other"));
+        assert!(pipeline_ops::start_job_if_active(db, failing, None)
+            .await
+            .expect("start a variant"));
+        pipeline_ops::finish_runner_job(
+            db,
+            runner.id,
+            &job(failing).await,
+            "failed",
+            Some(1),
+            None,
+            Some(now.naive_utc()),
+        )
+        .await
+        .expect("fail a variant");
+        assert_eq!(job(waiting).await.status, "canceled", "fail-fast");
+        for other in others {
+            same("canceled matrix", job(other).await.status == "canceled");
+        }
+    }
+    assert!(mixed.is_empty(), "{}", mixed.join("\n"));
+}
+
+/// An address is one whatever its capitals, and nothing else about it is: `á` is
+/// not `a`. MySQL's collation says it is, and an account was found by the address
+/// of somebody else (W12C-R2).
+#[tokio::test]
+async fn an_account_is_not_found_by_an_address_that_only_looks_like_its_own_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let user = user_ops::find_by_id(db, fixture.user_id)
+        .await
+        .expect("read the account")
+        .expect("the account");
+    let mut mixed: Vec<String> = Vec::new();
+
+    let shouted = user_ops::find_by_email(db, &user.email.to_uppercase())
+        .await
+        .expect("look an address up");
+    assert_eq!(shouted.map(|user| user.id), Some(user.id));
+    let shouted = user_ops::find_only_by_email_in_any_case(db, &user.email)
+        .await
+        .expect("look an address up");
+    assert_eq!(shouted.map(|user| user.id), Some(user.id));
+
+    for double in [
+        user.email.replacen('a', "\u{e1}", 1),
+        user.email.replacen('a', "a\u{200b}", 1),
+    ] {
+        let mut same = |what: &str, found: bool| {
+            if found {
+                mixed.push(format!("{what} {double:?} is the one of {:?}", user.email));
+            }
+        };
+        let found = user_ops::find_by_email(db, &double).await;
+        same("account", found.expect("look an address up").is_some());
+        let found = user_ops::find_only_by_email_in_any_case(db, &double).await;
+        same("merger", found.expect("look an address up").is_some());
+        let marked = user_ops::mark_email_verified(db, user.id, &double).await;
+        same("proof", marked.expect("mark an address").is_some());
+    }
+
+    // Two people waiting for the mail that lets them register.
+    let start = chrono::Utc::now() - chrono::Duration::minutes(1);
+    let expires = chrono::Utc::now() + chrono::Duration::hours(1);
+    let waiting = format!("w{}", user.email);
+    let double = waiting.replacen('a', "\u{e1}", 1);
+    let token = |of: &str| format!("{of}{}", uuid::Uuid::new_v4().simple());
+    let first = token("first");
+    let register = |email: String, token: String| async move {
+        email_confirmation_ops::replace_pending_registration(
+            db, &email, "somebody", "hash", &token, expires,
+        )
+        .await
+        .expect("wait for an address")
+    };
+    register(waiting.clone(), first.clone()).await;
+    let mailed = email_confirmation_ops::mailed_since(db, &double, start).await;
+    if mailed.expect("look for a mail") {
+        mixed.push(format!("mail to {waiting:?} is mail to {double:?}"));
+    }
+    register(double.clone(), token("second")).await;
+    let link = email_confirmation_ops::find_live(db, &first).await;
+    if link.expect("look a link up").is_none() {
+        mixed.push(format!("{double:?} took the link of {waiting:?}"));
+    }
+
+    assert!(mixed.is_empty(), "{}", mixed.join("\n"));
+}
+
+/// The links of a provider name it by its slug, and the code compares the two
+/// byte for byte. So does the database, or a provider cannot be renamed from
+/// `Corp` to `corp`, and signs in under a name nobody can unlink (W12C-R2).
+#[tokio::test]
+async fn a_sign_in_provider_is_the_one_of_the_very_slug_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    // A slug has thirty characters.
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    let mut mixed: Vec<String> = Vec::new();
+    for (name, double) in [("Corp", "corp"), ("caf\u{e9}", "cafe\u{301}")] {
+        let (slug, double) = (format!("{name}{suffix}"), format!("{double}{suffix}"));
+        let mut same = |what: &str, found: bool| {
+            if found {
+                mixed.push(format!("{what} {double:?} is the one of {slug:?}"));
+            }
+        };
+        fn named(slug: &str) -> SsoProviderInput<'_> {
+            SsoProviderInput {
+                name: "Corp",
+                slug,
+                provider_type: "oidc",
+                enabled: true,
+                ..Default::default()
+            }
+        }
+        let provider = sso_provider_ops::create(db, named(&slug))
+            .await
+            .expect("create a provider");
+        oauth_account_ops::link(
+            db,
+            fixture.user_id,
+            &slug,
+            "subject",
+            "somebody",
+            "somebody@example.com",
+        )
+        .await
+        .expect("link an account")
+        .expect("the link");
+
+        let found = sso_provider_ops::find_by_slug(db, &double).await;
+        same("provider", found.expect("find a provider").is_some());
+        let found = oauth_account_ops::find_by_provider_and_uid(db, &double, "subject").await;
+        same("link", found.expect("find a link").is_some());
+        let held = oauth_account_ops::count_by_provider(db, &double).await;
+        same("count of links", held.expect("count the links") != 0);
+
+        let renamed = sso_provider_ops::update_settings(db, provider.id, named(&double))
+            .await
+            .expect("rename a provider");
+        let carried = matches!(
+            &renamed,
+            SsoProviderUpdate::Written {
+                moved_identities: 1,
+                ..
+            }
+        );
+        same("new slug", !carried);
+        if carried {
+            let found = oauth_account_ops::find_by_provider_and_uid(db, &double, "subject").await;
+            assert!(found.expect("find a link").is_some(), "{double:?}");
+            let found = oauth_account_ops::find_by_provider_and_uid(db, &slug, "subject").await;
+            same("old link", found.expect("find a link").is_some());
+        }
+    }
     assert!(mixed.is_empty(), "{}", mixed.join("\n"));
 }
 

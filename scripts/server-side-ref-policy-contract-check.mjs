@@ -93,7 +93,8 @@ const CLASSIFIED_MOVERS = new Map(
     ['crates/rg-core/src/mirror/service.rs', 'run_git_remote_update', 'git:remote', 'mirror_private_clone'],
     ['crates/rg-core/src/import/service.rs', 'clone_repo_with_pull_heads', 'git:clone', 'repository_creation'],
     // The source's pull request heads, fetched into the staging clone before
-    // it is installed. Only into the server-private `refs/imported-pulls/`:
+    // it is installed, or by a later import under a name of that source's own
+    // (card_e6384d980656). Only into the server-private `refs/imported-pulls/`:
     // `refs/pull/*` is the pipelines' name and holds no refs (card_03ed757463d4).
     ['crates/rg-core/src/import/service.rs', 'fetch_source_pull_heads', 'git:fetch', 'imported_pull_heads'],
     // A branch of its own, `pr-<n>/<branch>`, for an open pull request imported
@@ -291,7 +292,7 @@ for (const mover of movers) {
       .filter((literal) => /^\+?refs\//.test(literal) && literal.includes(':'));
     const outside = bodyRefspecs.filter(
       (refspec) =>
-        !/^\+refs\/(pull|merge-requests)\/\*\/head:refs\/imported-pulls\/\*\/head$/.test(refspec),
+        !/^\+refs\/(pull|merge-requests)\/\*\/head:refs\/imported-pulls\/(\{name\}\/)?\*\/head$/.test(refspec),
     );
     if (bodyRefspecs.length === 0 || outside.length > 0) {
       failures.push(

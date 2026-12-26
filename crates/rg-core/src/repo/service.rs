@@ -13,11 +13,13 @@ use rg_db::{
 };
 
 use super::templates;
+use crate::audit::AuditEvent;
 use crate::blob_storage::{BlobKey, BlobStorage};
 use crate::branch_protection::server_side::ServerSideCommitPolicy;
 use crate::deletion_recovery::{self, RowDeletion};
-use crate::operation_lock::{self, Subject};
+use crate::operation_lock::{self, OperationLock, Subject};
 use crate::platform::fs::discard_dir;
+use crate::storage_work::StorageWork;
 
 /// Largest file body the JSON contents API may write or inline.
 pub const MAX_BLOB_API_BYTES: u64 = 5 * 1024 * 1024;
@@ -460,6 +462,66 @@ pub async fn repository_identity(
         .context("repository no longer exists")?;
     let owner = repository_namespace_name(db, repository.owner_id, repository.org_id).await?;
     Ok((owner, repository.name))
+}
+
+/// Where a repository keeps what it stores, for as long as this is held.
+pub struct StorageInPlace {
+    /// Shared with others who work on what the repository stores. Whoever wants
+    /// to move or delete the repository is refused.
+    pub lock: OperationLock,
+    pub owner: String,
+    pub name: String,
+}
+
+/// Keep repository `repo_id` where it is, and answer where that is. Refused as a
+/// conflict while it is being moved, deleted or imported into.
+///
+/// For whoever moves or deletes bytes that are stored under `<owner>/<name>`. The
+/// name a request came with can be another repository's by now.
+pub async fn keep_storage_in_place(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+) -> Result<StorageInPlace> {
+    let lock = operation_lock::share(repo_root, Subject::Repository(repo_id)).await?;
+    storage_under(db, repo_id, lock).await
+}
+
+/// [`keep_storage_in_place`] for bytes that have arrived and are about to be
+/// stored. A rename under way is waited for, and what takes longer refuses them
+/// as [`RepositoryInUse`](operation_lock::RepositoryInUse).
+///
+/// Whoever works under the repository's lock already, as an import does, stores
+/// under that one: asking for another would refuse it because of itself.
+pub async fn keep_storage_for_upload(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+) -> Result<StorageInPlace> {
+    let lock = match operation_lock::held_on(Subject::Repository(repo_id)) {
+        Some(lock) => lock,
+        None => operation_lock::share_for_upload(repo_root, repo_id).await?,
+    };
+    storage_under(db, repo_id, lock).await
+}
+
+async fn storage_under(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    lock: OperationLock,
+) -> Result<StorageInPlace> {
+    // The process that held the lock before may have died with the commit of a
+    // rename under way: wait for the address it leaves.
+    let repository = rg_db::read_decided::<rg_db::entities::repository::Entity>(db, repo_id)
+        .await?
+        .filter(|repository| repository.deleted_at.is_none())
+        .ok_or_else(|| crate::error::not_found("repository"))?;
+    let owner = repository_namespace_name(db, repository.owner_id, repository.org_id).await?;
+    Ok(StorageInPlace {
+        lock,
+        owner,
+        name: repository.name,
+    })
 }
 
 /// Find a repository by owner name (user or org) and repo name.
@@ -992,7 +1054,10 @@ pub async fn create_repo_with_opts(
     opts: CreateRepoOptions,
     repo_root: &std::path::Path,
 ) -> Result<rg_db::entities::repository::Model> {
-    create_repo_with_post_commit(db, opts, repo_root, || std::future::ready(())).await
+    crate::storage_work::recorded(create_repo_with_post_commit(db, opts, repo_root, || {
+        std::future::ready(())
+    }))
+    .await
 }
 
 /// Own a repository directory until the async caller has received the finished
@@ -1003,14 +1068,17 @@ struct UncommittedRepositoryStorage {
     path: std::path::PathBuf,
     consequence: String,
     armed: bool,
+    /// Nobody may take the path before the directory is gone from it.
+    _work: Option<StorageWork>,
 }
 
 impl UncommittedRepositoryStorage {
-    fn new(path: std::path::PathBuf, consequence: String) -> Self {
+    fn new(path: std::path::PathBuf, consequence: String, work: Option<StorageWork>) -> Self {
         Self {
             path,
             consequence,
             armed: true,
+            _work: work,
         }
     }
 
@@ -1118,6 +1186,7 @@ mod uncommitted_repository_storage_tests {
                 let pending = UncommittedRepositoryStorage::new(
                     target_for_clone,
                     "the cancelled fork would reserve its repository name forever".to_string(),
+                    None,
                 );
                 entered_tx
                     .send(())
@@ -1209,7 +1278,7 @@ where
     // Create the parent first, then claim the final path with one non-recursive
     // create. `create_dir_all(git_path)` accepted an occupied directory and
     // left gix to turn the ordinary state conflict into an anonymous 500.
-    crate::blocking::run_blocking_git("creating a repository namespace", move || {
+    crate::blocking::change_repository("creating a repository namespace", move || {
         std::fs::create_dir_all(&namespace_dir).map_err(|error| {
             crate::platform::fs::path_error(
                 "repository namespace directory",
@@ -1236,7 +1305,8 @@ where
     let opts_for_init = opts.clone();
     let default_branch_for_init = default_branch.to_string();
     let path_prefix_for_init = path_prefix.clone();
-    let initialized = crate::blocking::run_blocking_git(
+    let work = crate::storage_work::current();
+    let initialized = crate::blocking::change_repository(
         "initializing repository storage",
         move || {
             match std::fs::create_dir(&git_path_for_init) {
@@ -1266,6 +1336,7 @@ where
             let pending = UncommittedRepositoryStorage::new(
                 git_path_for_init.clone(),
                 recreate_blocked_by(&opts_for_init.name),
+                work,
             );
             let init_result = (|| -> Result<()> {
                 gix::create::into(
@@ -1415,7 +1486,7 @@ where
     // a read that starts later", which every supported backend gives.
     if let Err(error) = namespace_still_accepts_repository(
         db,
-        owner_id,
+        repo.owner_id,
         opts.org_id,
         &path_prefix,
         name,
@@ -1561,7 +1632,7 @@ async fn discard_unreferenced_repo_dir_blocking(path: &std::path::Path, conseque
     let path = path.to_path_buf();
     let consequence = consequence.to_string();
     let path_for_log = path.clone();
-    match crate::blocking::run_blocking_git("rolling back repository storage", move || {
+    match crate::blocking::change_repository("rolling back repository storage", move || {
         Ok(discard_unreferenced_repo_dir(&path, &consequence))
     })
     .await
@@ -2779,6 +2850,10 @@ fn mirror_sync_in_flight() -> anyhow::Error {
 ///
 /// All of it runs under the repository's [`operation_lock`], and a repository
 /// that somebody else is moving or deleting is refused as a conflict.
+///
+/// The audit log hears nothing of it: this is for the deletion of an account or
+/// an organization, whose own line says what went. What a person asked for goes
+/// through [`delete_repo_with_audit`].
 pub async fn delete_repo(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -2793,6 +2868,33 @@ pub async fn delete_repo(
         blob_storage,
         oci_storage,
         repo,
+        None,
+    ))
+    .await
+}
+
+/// [`delete_repo`], with `audit` as the line about it in the audit log.
+///
+/// The line is written in the transaction that retires the row. So it is there
+/// exactly when the repository is gone, whatever becomes of this process or of
+/// the cleanup afterwards: an error can also mean that only the cleanup failed
+/// (card_cb354009d3a6).
+pub async fn delete_repo_with_audit(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    repo: &rg_db::entities::repository::Model,
+    audit: &AuditEvent,
+) -> Result<()> {
+    let lock = operation_lock::take(repo_root, Subject::Repository(repo.id)).await?;
+    lock.scope(delete_locked_repository(
+        db,
+        repo_root,
+        blob_storage,
+        oci_storage,
+        repo,
+        Some(audit),
     ))
     .await
 }
@@ -2803,6 +2905,7 @@ async fn delete_locked_repository(
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     asked_for: &rg_db::entities::repository::Model,
+    audit: Option<&AuditEvent>,
 ) -> Result<()> {
     // What an earlier operation left aside is brought home first, so that it is
     // deleted along.
@@ -2862,7 +2965,7 @@ async fn delete_locked_repository(
             .await);
     }
 
-    match retire_repository_row(db, repo.id).await {
+    match retire_repository_row(db, repo.id, audit).await {
         RowDeletion::Deleted(_) => {}
         RowDeletion::Refused(error) => {
             return Err(staged
@@ -3198,14 +3301,19 @@ fn remove_staged_repository_directory(staged_path: &std::path::Path, repo_id: i6
 /// inside this transaction rather than in front of it. See
 /// `soft_delete_unless_mirror_syncing` for why the update comes before the read
 /// there and what each interleaving resolves to.
-async fn retire_repository_row(db: &DatabaseConnection, repo_id: i64) -> RowDeletion {
-    let error = match rg_db::ops::repo_ops::soft_delete_unless_mirror_syncing(
-        db,
-        repo_id,
-        Utc::now() - rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER,
-    )
-    .await
-    {
+async fn retire_repository_row(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    audit: Option<&AuditEvent>,
+) -> RowDeletion {
+    let stale_before = Utc::now() - rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER;
+    let retired = match audit {
+        Some(audit) => {
+            repo_ops::soft_delete_with_audit(db, repo_id, stale_before, &audit.entry()).await
+        }
+        None => repo_ops::soft_delete_unless_mirror_syncing(db, repo_id, stale_before).await,
+    };
+    let error = match retired {
         Ok(rg_db::ops::repo_ops::RepositoryRetirement::Deleted) => {
             return RowDeletion::Deleted(true)
         }
@@ -3410,274 +3518,295 @@ pub async fn fork_repo(
 
     let source_path = repo_root.join(format!("{source_owner}/{repo_name}.git"));
     let target_path = repo_root.join(format!("{destination_namespace}/{repo_name}.git"));
-    let creation_id = uuid::Uuid::new_v4().simple().to_string();
-    let creation_journal = crate::deletion_recovery::journal_at(repo_root);
-    // Before the clone: what is in this list, named by the clone and gone from
-    // the source by the time it is copied, was removed in between.
-    let stored_before_clone = crate::lfs::hold::SeenObjects::stored_by(db, source_repo.id).await?;
-    crate::deletion_recovery::open_repository_creation(
-        &creation_journal,
-        &creation_id,
-        "repository fork",
-        &target_path,
-        user_id,
-        destination_org_id,
-        repo_name,
-    )
-    .await?;
+    crate::storage_work::recorded(async {
+        let creation_id = uuid::Uuid::new_v4().simple().to_string();
+        let creation_journal = crate::deletion_recovery::journal_at(repo_root);
+        // Before the clone: what is in this list, named by the clone and gone from
+        // the source by the time it is copied, was removed in between.
+        let stored_before_clone =
+            crate::lfs::hold::SeenObjects::stored_by(db, source_repo.id).await?;
+        crate::deletion_recovery::open_repository_creation(
+            &creation_journal,
+            &creation_id,
+            "repository fork",
+            &target_path,
+            user_id,
+            destination_org_id,
+            repo_name,
+        )
+        .await?;
 
-    let source_path_for_clone = source_path.clone();
-    let target_path_for_clone = target_path.clone();
-    let repo_name_for_clone = repo_name.to_string();
-    let namespace_for_clone = destination_namespace.clone();
-    let cloned = crate::blocking::run_blocking_git("cloning repository fork", move || {
-        // Claim the path before anything answers for it. The guard below
-        // removes the directory when the clone fails, and an occupied path is
-        // a failed clone: created first, it destroyed the bytes of whoever got
-        // there earlier — another fork or a creation whose row was still to
-        // come. `git clone` accepts the empty directory this leaves it.
-        let claimed = target_path_for_clone
-            .parent()
-            .context("target path has no parent directory")
-            .and_then(|namespace_dir| {
-                std::fs::create_dir_all(namespace_dir)
-                    .with_context(|| format!("failed to create directory: {namespace_dir:?}"))
-            })
-            .and_then(|()| match std::fs::create_dir(&target_path_for_clone) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Err(crate::error::conflict(format!(
+        let source_path_for_clone = source_path.clone();
+        let target_path_for_clone = target_path.clone();
+        let repo_name_for_clone = repo_name.to_string();
+        let namespace_for_clone = destination_namespace.clone();
+        let work = crate::storage_work::current();
+        let cloned = crate::blocking::change_repository("cloning repository fork", move || {
+            // Claim the path before anything answers for it. The guard below
+            // removes the directory when the clone fails, and an occupied path is
+            // a failed clone: created first, it destroyed the bytes of whoever got
+            // there earlier — another fork or a creation whose row was still to
+            // come. `git clone` accepts the empty directory this leaves it.
+            let claimed = target_path_for_clone
+                .parent()
+                .context("target path has no parent directory")
+                .and_then(|namespace_dir| {
+                    std::fs::create_dir_all(namespace_dir)
+                        .with_context(|| format!("failed to create directory: {namespace_dir:?}"))
+                })
+                .and_then(|()| match std::fs::create_dir(&target_path_for_clone) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Err(crate::error::conflict(format!(
                         "repository storage for '{namespace_for_clone}/{repo_name_for_clone}' is \
                          already occupied"
                     )))
+                    }
+                    Err(error) => Err(crate::platform::fs::path_error(
+                        "repository directory",
+                        &target_path_for_clone,
+                        &error,
+                        crate::platform::fs::REPO_ROOT_HINT,
+                    )),
+                });
+            if let Err(error) = claimed {
+                // Nothing was claimed, so the journal entry has nothing to name.
+                return Ok(Err((error, true)));
+            }
+            let pending = UncommittedRepositoryStorage::new(
+                target_path_for_clone.clone(),
+                recreate_blocked_by(&repo_name_for_clone),
+                work,
+            );
+            let clone_result = (|| -> Result<()> {
+                // TODO(gix): Local bare clone - gix doesn't support local bare clone via
+                // prepare_clone_bare. For now, use git CLI for local fork operations.
+                let git = rg_git::cli_gateway::global_gateway()
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+                // The source is a clone *source*, so it goes through the URL form to
+                // avoid Windows path issues. The target is a clone *destination*, which
+                // git reads as a plain filesystem path and never as a URL: handed
+                // `file:///…` it creates a literal `file:` directory under its own
+                // working directory instead of the repository root. Canonicalizing it
+                // is impossible in any case — the clone is what brings it into
+                // existence — so resolve the parent `create_dir_all` just made and
+                // re-append the name.
+                let source_url = path_to_git_url(&source_path_for_clone)
+                    .context("failed to convert source path to git URL")?;
+                let target_dir = path_for_new_entry(&target_path_for_clone)
+                    .context("failed to resolve fork target directory")?;
+                let target_arg = target_dir.to_string_lossy();
+
+                git.run(&["clone", "--bare", &source_url, &target_arg], None)
+                    .context("git clone --bare failed")?
+                    .ensure_success()?;
+                Ok(())
+            })();
+
+            match clone_result {
+                Ok(()) => Ok(Ok(pending)),
+                Err(error) => {
+                    let discarded = pending.discard();
+                    Ok(Err((error, discarded)))
                 }
-                Err(error) => Err(crate::platform::fs::path_error(
-                    "repository directory",
-                    &target_path_for_clone,
-                    &error,
-                    crate::platform::fs::REPO_ROOT_HINT,
-                )),
-            });
-        if let Err(error) = claimed {
-            // Nothing was claimed, so the journal entry has nothing to name.
-            return Ok(Err((error, true)));
-        }
-        let pending = UncommittedRepositoryStorage::new(
-            target_path_for_clone.clone(),
-            recreate_blocked_by(&repo_name_for_clone),
-        );
-        let clone_result = (|| -> Result<()> {
-            // TODO(gix): Local bare clone - gix doesn't support local bare clone via
-            // prepare_clone_bare. For now, use git CLI for local fork operations.
-            let git = rg_git::cli_gateway::global_gateway()
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-
-            // The source is a clone *source*, so it goes through the URL form to
-            // avoid Windows path issues. The target is a clone *destination*, which
-            // git reads as a plain filesystem path and never as a URL: handed
-            // `file:///…` it creates a literal `file:` directory under its own
-            // working directory instead of the repository root. Canonicalizing it
-            // is impossible in any case — the clone is what brings it into
-            // existence — so resolve the parent `create_dir_all` just made and
-            // re-append the name.
-            let source_url = path_to_git_url(&source_path_for_clone)
-                .context("failed to convert source path to git URL")?;
-            let target_dir = path_for_new_entry(&target_path_for_clone)
-                .context("failed to resolve fork target directory")?;
-            let target_arg = target_dir.to_string_lossy();
-
-            git.run(&["clone", "--bare", &source_url, &target_arg], None)
-                .context("git clone --bare failed")?
-                .ensure_success()?;
-            Ok(())
-        })();
-
-        match clone_result {
-            Ok(()) => Ok(Ok(pending)),
-            Err(error) => {
-                let discarded = pending.discard();
-                Ok(Err((error, discarded)))
             }
-        }
-    })
-    .await?;
-    let mut cloned = match cloned {
-        Ok(cloned) => cloned,
-        Err((error, storage_released)) => {
-            if storage_released {
-                crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+        })
+        .await?;
+        let mut cloned = match cloned {
+            Ok(cloned) => cloned,
+            Err((error, storage_released)) => {
+                if storage_released {
+                    crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
-    // The journal and the existing DB rollback own the clone from here. Disarm
-    // before the first DB await so cancellation keeps the same recovery
-    // semantics as repository creation.
-    cloned.disarm();
+        };
+        // The journal and the existing DB rollback own the clone from here. Disarm
+        // before the first DB await so cancellation keeps the same recovery
+        // semantics as repository creation.
+        cloned.disarm();
 
-    // LFS content lives outside Git: the clone above carried the pointer files
-    // and nothing they point at (card_44bf421f18f2). Copied before there is a
-    // row, so that nobody finds the fork, or forks it in turn, while its
-    // objects are still on their way (card_a4d189b0974c). The directory this
-    // request has just made is what keeps the name, and with it the
-    // destination keys, from anybody else. A fork that cannot serve its
-    // source's LFS files is not the fork that was asked for, so a failure ends
-    // it.
-    let copied = match crate::lfs::service::copy_repository_objects(
-        db,
-        blob_storage,
-        repo_root,
-        crate::lfs::service::LfsRepository {
-            id: source_repo.id,
-            owner: source_owner,
-            name: repo_name,
-        },
-        crate::lfs::service::CopyDestination {
-            owner: &destination_namespace,
-            journal: &creation_journal,
-            creation_id: &creation_id,
-        },
-        stored_before_clone,
-        limits,
-    )
-    .await
-    {
-        Ok(copied) => copied,
-        Err(error) => {
-            if discard_unreferenced_repo_dir_blocking(&target_path, &recreate_blocked_by(repo_name))
-                .await
-            {
-                crate::deletion_recovery::close(&creation_journal, &creation_id).await;
-            }
-            return Err(error);
-        }
-    };
-
-    let now = Utc::now();
-    let model = RepoActiveModel {
-        owner_id: Set(user_id),
-        name: Set(repo_name.to_string()),
-        description: Set(source_repo.description.clone()),
-        is_private: Set(source_repo.is_private),
-        default_branch: Set(source_repo.default_branch.clone()),
-        fork_id: Set(None),
-        stars_count: Set(0),
-        forks_count: Set(0),
-        org_id: Set(destination_org_id),
-        origin_repo_id: Set(Some(source_repo.id)),
-        created_at: Set(now),
-        updated_at: Set(now),
-        deleted_at: Set(None),
-        ..Default::default()
-    };
-
-    // The clone is already at the forker's canonical path and this row is what
-    // was supposed to point at it. Without the rollback the retry passes the
-    // database check (still no row) and dies in `git clone` on "destination
-    // path already exists" — for good, since nothing ever removes that
-    // directory.
-    //
-    // And losing the namespace-unique race is the same outcome the free-name
-    // check above reports, reached a moment later — answered in its words, not
-    // as a server fault. Every other write failure stays an error; the clone is
-    // discarded either way.
-    //
-    // Except for a COMMIT nobody confirmed: the row may be there and name all of
-    // this. The journal entry is still open, and the recovery pass that reads it
-    // looks for the row. A request cancelled during the COMMIT ends the same
-    // way, since nothing here is undone by being dropped.
-    let forked = match repo_ops::create_with_lfs_objects(db, model, copied.rows()).await {
-        Ok(forked) => forked,
-        Err(error)
-            if deletion_recovery::left_for_recovery(&error, "repository fork", &creation_id) =>
-        {
-            return Err(error);
-        }
-        Err(error) => {
-            let name_taken = rg_db::is_unique_violation_anyhow(&error);
-            if name_taken {
-                // Whoever has the name has these keys, too, and may be relying
-                // on what is under them: the content is named by its hash, so
-                // it is right for them, and goes when their repository does.
-                tracing::warn!(
-                    path = %target_path.display(),
-                    "a fork lost its name to another repository; the LFS objects it had copied \
-                     were left in place"
-                );
-            } else {
-                copied.discard(blob_storage).await;
-            }
-            if discard_unreferenced_repo_dir_blocking(&target_path, &recreate_blocked_by(repo_name))
-                .await
-            {
-                crate::deletion_recovery::close(&creation_journal, &creation_id).await;
-            }
-            return Err(if name_taken {
-                crate::error::conflict(conflict_message)
-            } else {
-                error
-            });
-        }
-    };
-
-    if let Err(error) =
-        crate::deletion_recovery::mark_committed(&creation_journal, &creation_id).await
-    {
-        tracing::warn!(
-            repo_id = forked.id,
-            path = %target_path.display(),
-            error = %format!("{error:#}"),
-            "repository fork committed, but its recovery entry could not be marked committed"
-        );
-    }
-
-    // The third entrance into a namespace, and the same re-read the other two
-    // make. The account behind `owner_id` and the destination organization can
-    // each be claimed after the gate admitted this request but before its row
-    // commits. Both markers must undo the fork or its bare clone can outlive the
-    // row that names it (card_da1abc6074ac, card_9323f8041cef).
-    if let Err(error) = namespace_still_accepts_repository(
-        db,
-        user_id,
-        destination_org_id,
-        &destination_namespace,
-        repo_name,
-        "not forked",
-    )
-    .await
-    {
-        return Err(undo_committed_fork(
+        // LFS content lives outside Git: the clone above carried the pointer files
+        // and nothing they point at (card_44bf421f18f2). Copied before there is a
+        // row, so that nobody finds the fork, or forks it in turn, while its
+        // objects are still on their way (card_a4d189b0974c). The directory this
+        // request has just made is what keeps the name, and with it the
+        // destination keys, from anybody else. A fork that cannot serve its
+        // source's LFS files is not the fork that was asked for, so a failure ends
+        // it.
+        let copied = match crate::lfs::service::copy_repository_objects(
             db,
-            &forked,
-            copied,
             blob_storage,
-            &target_path,
-            &creation_journal,
-            &creation_id,
-            error,
+            repo_root,
+            crate::lfs::service::LfsRepository {
+                id: source_repo.id,
+                owner: source_owner,
+                name: repo_name,
+            },
+            crate::lfs::service::CopyDestination {
+                owner: &destination_namespace,
+                journal: &creation_journal,
+                creation_id: &creation_id,
+            },
+            stored_before_clone,
+            limits,
         )
-        .await);
-    }
+        .await
+        {
+            Ok(copied) => copied,
+            // The directory keeps the name of what is left, for recovery.
+            Err(error) if deletion_recovery::left_bytes_behind(&error) => return Err(error),
+            Err(error) => {
+                if discard_unreferenced_repo_dir_blocking(
+                    &target_path,
+                    &recreate_blocked_by(repo_name),
+                )
+                .await
+                {
+                    crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+                }
+                return Err(error);
+            }
+        };
 
-    crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+        let now = Utc::now();
+        let model = RepoActiveModel {
+            owner_id: Set(user_id),
+            name: Set(repo_name.to_string()),
+            description: Set(source_repo.description.clone()),
+            is_private: Set(source_repo.is_private),
+            default_branch: Set(source_repo.default_branch.clone()),
+            fork_id: Set(None),
+            stars_count: Set(0),
+            forks_count: Set(0),
+            org_id: Set(destination_org_id),
+            origin_repo_id: Set(Some(source_repo.id)),
+            created_at: Set(now),
+            updated_at: Set(now),
+            deleted_at: Set(None),
+            ..Default::default()
+        };
 
-    // A counter, not the fork: the row and the clone are both in place by now,
-    // so failing the request here would report a fork that actually happened as
-    // a server error — and the retry would be refused as a duplicate.
-    if let Err(error) = repo_ops::update_forks_count(db, source_repo.id).await {
-        tracing::warn!(
-            source_repo_id = source_repo.id,
-            fork_repo_id = forked.id,
-            error = %format!("{error:#}"),
-            "fork count not updated — the source repository now under-reports its forks"
-        );
-    }
+        // The clone is already at the forker's canonical path and this row is what
+        // was supposed to point at it. Without the rollback the retry passes the
+        // database check (still no row) and dies in `git clone` on "destination
+        // path already exists" — for good, since nothing ever removes that
+        // directory.
+        //
+        // And losing the namespace-unique race is the same outcome the free-name
+        // check above reports, reached a moment later — answered in its words, not
+        // as a server fault. Every other write failure stays an error; the clone is
+        // discarded either way.
+        //
+        // Except for a COMMIT nobody confirmed: the row may be there and name all of
+        // this. The journal entry is still open, and the recovery pass that reads it
+        // looks for the row. A request cancelled during the COMMIT ends the same
+        // way, since nothing here is undone by being dropped.
+        let forked = match repo_ops::create_with_lfs_objects(db, model, copied.rows()).await {
+            Ok(forked) => forked,
+            Err(error)
+                if deletion_recovery::left_for_recovery(
+                    &error,
+                    "repository fork",
+                    &creation_id,
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(error) => {
+                let name_taken = rg_db::is_unique_violation_anyhow(&error);
+                let copies_settled = if name_taken {
+                    // Whoever has the name has these keys, too, and may be relying
+                    // on what is under them: the content is named by its hash, so
+                    // it is right for them, and goes when their repository does.
+                    tracing::warn!(
+                        path = %target_path.display(),
+                        "a fork lost its name to another repository; the LFS objects it had copied \
+                         were left in place"
+                    );
+                    true
+                } else {
+                    copied.discard(blob_storage).await
+                };
+                // Until the copies are gone the directory keeps their name.
+                if copies_settled
+                    && discard_unreferenced_repo_dir_blocking(
+                        &target_path,
+                        &recreate_blocked_by(repo_name),
+                    )
+                    .await
+                {
+                    crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+                }
+                return Err(if name_taken {
+                    crate::error::conflict(conflict_message)
+                } else {
+                    error
+                });
+            }
+        };
 
-    Ok(ForkedRepo {
-        repo: forked,
-        owner_name: destination_namespace,
+        if let Err(error) =
+            crate::deletion_recovery::mark_committed(&creation_journal, &creation_id).await
+        {
+            tracing::warn!(
+                repo_id = forked.id,
+                path = %target_path.display(),
+                error = %format!("{error:#}"),
+                "repository fork committed, but its recovery entry could not be marked committed"
+            );
+        }
+
+        // The third entrance into a namespace, and the same re-read the other two
+        // make. The account behind `owner_id` and the destination organization can
+        // each be claimed after the gate admitted this request but before its row
+        // commits. Both markers must undo the fork or its bare clone can outlive the
+        // row that names it (card_da1abc6074ac, card_9323f8041cef).
+        if let Err(error) = namespace_still_accepts_repository(
+            db,
+            forked.owner_id,
+            destination_org_id,
+            &destination_namespace,
+            repo_name,
+            "not forked",
+        )
+        .await
+        {
+            return Err(undo_committed_fork(
+                db,
+                &forked,
+                copied,
+                blob_storage,
+                &target_path,
+                &creation_journal,
+                &creation_id,
+                error,
+            )
+            .await);
+        }
+
+        crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+
+        // A counter, not the fork: the row and the clone are both in place by now,
+        // so failing the request here would report a fork that actually happened as
+        // a server error — and the retry would be refused as a duplicate.
+        if let Err(error) = repo_ops::update_forks_count(db, source_repo.id).await {
+            tracing::warn!(
+                source_repo_id = source_repo.id,
+                fork_repo_id = forked.id,
+                error = %format!("{error:#}"),
+                "fork count not updated — the source repository now under-reports its forks"
+            );
+        }
+
+        Ok(ForkedRepo {
+            repo: forked,
+            owner_name: destination_namespace,
+        })
     })
+    .await
 }
 
 /// Take back a fork whose row has already committed, and return the error that
@@ -3710,8 +3839,10 @@ async fn undo_committed_fork(
         );
         return rollback_error;
     }
-    copied.discard(blob_storage).await;
-    if discard_unreferenced_repo_dir_blocking(target_path, &recreate_blocked_by(&forked.name)).await
+    // Until the copies are gone the directory keeps their name.
+    if copied.discard(blob_storage).await
+        && discard_unreferenced_repo_dir_blocking(target_path, &recreate_blocked_by(&forked.name))
+            .await
     {
         crate::deletion_recovery::close(creation_journal, creation_id).await;
     }
@@ -8098,6 +8229,7 @@ mod repository_deletion_tests {
         crate::package_registry::service::publish(
             &db,
             &package_storage,
+            &repo_root,
             crate::package_registry::PublishInfo {
                 owner: "transfer-source".to_string(),
                 repo: "portable".to_string(),
@@ -8948,6 +9080,7 @@ mod repository_deletion_tests {
             &blob_storage,
             &oci_storage,
             source.id,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect_err("an account deletion consumed a repository being transferred");
@@ -9038,6 +9171,7 @@ mod repository_deletion_tests {
             &oci_storage,
             org.id,
             crate::org::OrgDeleteActor::Owner(owner.id),
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect_err("an organization deletion consumed a repository being transferred");
@@ -9400,9 +9534,16 @@ mod repository_deletion_tests {
             .await
             .expect("age the transfer lease");
 
-        crate::user::service::delete_user(&db, &repo_root, &blob_storage, &oci_storage, source.id)
-            .await
-            .expect("a stale transfer lease must not block the deletion for ever");
+        crate::user::service::delete_user(
+            &db,
+            &repo_root,
+            &blob_storage,
+            &oci_storage,
+            source.id,
+            &crate::audit::AuditEvent::of_a_test(),
+        )
+        .await
+        .expect("a stale transfer lease must not block the deletion for ever");
         assert!(
             user_ops::find_by_id(&db, source.id)
                 .await
@@ -9484,6 +9625,7 @@ mod repository_deletion_tests {
                     &oci_storage_for(&delete_root),
                     destination_id,
                     crate::org::OrgDeleteActor::Owner(destination_owner_id),
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
                 .expect_err("the transfer still holds the repository");
@@ -9523,6 +9665,7 @@ mod repository_deletion_tests {
             &oci_storage,
             destination.id,
             crate::org::OrgDeleteActor::Owner(destination_owner.id),
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect("delete the destination once the transfer is over");

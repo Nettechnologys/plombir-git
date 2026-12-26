@@ -844,6 +844,9 @@ jobs:
       - name: Prove servers and an encryption key rotation keep apart on MySQL
         run: cargo test -p rg-db -j 6 --lib servers_run_side_by_side_and_never_beside_a_rotation -- --ignored --nocapture
 
+      - name: Prove an exact name is found through its index on MySQL
+        run: cargo test -p rg-db -j 6 --lib an_exact_name_is_found_through_the_same_index_on_a_server_database -- --ignored --nocapture
+
       - name: Prove rotate-encryption-key refuses beside a server on MySQL
         run: cargo test -p rg-cli -j 6 rotate_encryption_key_refuses_a_database_a_server_runs_on -- --nocapture
 

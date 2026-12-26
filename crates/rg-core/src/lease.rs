@@ -25,7 +25,7 @@
 //! database to itself.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use anyhow::Context as _;
@@ -75,11 +75,15 @@ impl LeaseHold {
             .take();
     }
 
-    /// Run `work` under this lease, so that its blocking steps hold it too.
-    pub(crate) async fn scope<F: Future>(&self, work: F) -> F::Output {
-        let mut held = current();
-        held.push(self.clone());
-        HELD.scope(held, work).await
+    /// Run `work` under this lease, so that its blocking steps hold it too. On the
+    /// heap, as in [`OperationLock::scope`].
+    pub(crate) fn scope<F: Future>(&self, work: F) -> impl Future<Output = F::Output> + use<'_, F> {
+        let work = Box::pin(work);
+        async move {
+            let mut held = current();
+            held.push(self.clone());
+            HELD.scope(held, work).await
+        }
     }
 }
 
@@ -102,12 +106,21 @@ pub(crate) fn current() -> Vec<LeaseHold> {
 }
 
 /// This server, once it has said that it runs.
-struct Server {
+pub(crate) struct Server {
+    /// Its number, which no other server ever has.
+    pub(crate) number: i64,
+    /// Where its lock file is, and those of the servers beside it.
+    pub(crate) repo_root: PathBuf,
     tokens_begin: String,
     _lock: OperationLock,
 }
 
 static SERVER: OnceLock<Server> = OnceLock::new();
+
+/// This server, or nothing when no other one could find out whether it runs.
+pub(crate) fn this_server() -> Option<&'static Server> {
+    SERVER.get()
+}
 
 /// Let other servers of this database see that this one runs, and what it holds.
 ///
@@ -120,6 +133,8 @@ pub async fn announce_server(repo_root: &Path) {
             // A second call changes nothing: the first server is this process.
             SERVER
                 .set(Server {
+                    number: server,
+                    repo_root: repo_root.to_path_buf(),
                     tokens_begin: tokens_begin(server),
                     _lock: lock,
                 })

@@ -114,6 +114,29 @@ impl rg_process::ci_steps::ActionArchives for ServerActionArchives {
     }
 }
 
+/// The caches of a job's own actions, read from this server's store.
+struct ServerCaches<'a> {
+    runner: &'a PipelineRunner,
+}
+
+impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
+    fn restore<'a>(
+        &'a self,
+        key: &'a str,
+        paths: &'a [String],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let (key, _) =
+                cache_of(key, paths.to_vec(), &[]).map_err(|error| format!("{error:#}"))?;
+            self.runner
+                .restore_cache(&key)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+}
+
 /// Outcome of running one pipeline stage.
 enum StageOutcome {
     /// The stage finished; the bool is whether it failed (a non-`allow_failure`
@@ -845,7 +868,7 @@ impl PipelineRunner {
             let reason = match &ahead {
                 Ok(Ahead::Nothing(_)) => String::new(),
                 Ok(Ahead::Active(id)) => {
-                    format!("pipeline #{id} of its concurrency group has not finished")
+                    format!("pipeline #{id} of its concurrency group is not over")
                 }
                 Ok(Ahead::Unstopped(id, left)) => {
                     format!("pipeline #{id} of its concurrency group has finished, but {left}")
@@ -1785,6 +1808,21 @@ impl PipelineRunner {
                 token_scopes,
             )
             .await?;
+        // The row says what a runner takes that decides no action itself.
+        let settled = job_context.settled_actions.clone().map(|settled| {
+            let (key, paths) = settled.cache.unzip();
+            (
+                key,
+                paths.map(|paths| serde_json::json!(paths).to_string()),
+                settled.artifact.map(|(name, paths)| {
+                    serde_json::json!({ "name": name, "paths": paths }).to_string()
+                }),
+            )
+        });
+        let (cache_key, cache_paths, artifacts) = match &settled {
+            Some((key, paths, artifact)) => (key.as_deref(), paths.as_deref(), artifact.as_deref()),
+            None => (cache_key, cache_paths, artifacts),
+        };
         let cache = cache_spec(cache_key, cache_paths, &job_environment)?;
         // A cache failure never fails the job, so the server log is the only
         // place it would otherwise appear — and the person who has to act on it
@@ -1807,16 +1845,20 @@ impl PipelineRunner {
                 &job_environment,
             ));
         }
+        let mut cache_was_there = false;
         if let Some((key, _)) = &cache {
-            if let Err(error) = self.restore_cache(key).await {
-                tracing::warn!(
-                    job_id,
-                    error = %format!("{error:#}"),
-                    "CI cache restore failed; continuing without cache"
-                );
-                cache_notices.push(format!(
-                    "CI cache restore failed; continuing without cache: {error:#}"
-                ));
+            match self.restore_cache(key).await {
+                Ok(found) => cache_was_there = found,
+                Err(error) => {
+                    tracing::warn!(
+                        job_id,
+                        error = %format!("{error:#}"),
+                        "CI cache restore failed; continuing without cache"
+                    );
+                    cache_notices.push(format!(
+                        "CI cache restore failed; continuing without cache: {error:#}"
+                    ));
+                }
             }
         }
 
@@ -1877,6 +1919,8 @@ impl PipelineRunner {
             tracing::warn!(job_id, "{}", msg);
             return Err(anyhow::anyhow!("{}", msg));
         }
+        // What the job's own actions took between its steps.
+        let taken = std::sync::Mutex::new(rg_process::ci_steps::TakenActions::default());
         let exec_future = async {
             if let Some(steps) = &steps {
                 self.run_job_steps(
@@ -1886,6 +1930,8 @@ impl PipelineRunner {
                     image,
                     &job_environment,
                     &secret_values,
+                    cache_was_there,
+                    &taken,
                 )
                 .await
             } else if let Some(img) = image {
@@ -1970,7 +2016,18 @@ impl PipelineRunner {
         // restores, nor publish an artifact under the name a real run uses.
         // Asked only where it matters — before a success publishes anything.
         let mut publish = matches!(result, Ok((0, _)));
-        if publish && (cache.is_some() || artifacts.is_some()) {
+        let taken = std::mem::take(&mut *taken.lock().unwrap_or_else(|held| held.into_inner()));
+        let cache = match taken.cache {
+            Some((key, paths)) => match cache_of(&key, paths, &[]) {
+                Ok(cache) => Some(cache),
+                Err(error) => {
+                    cache_notices.push(format!("CI cache was not saved: {error:#}"));
+                    None
+                }
+            },
+            None => cache,
+        };
+        if publish && (cache.is_some() || artifacts.is_some() || taken.artifact.is_some()) {
             match pipeline_ops::touch_running_job(&self.db_write, job_id).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -2015,7 +2072,19 @@ impl PipelineRunner {
         // artifact nobody can find is the *point* of the job, so the notice has
         // to reach the person reading the log rather than only the server's.
         if publish {
-            match artifact_spec(artifacts) {
+            let artifact = match taken.artifact {
+                Some((name, paths)) => {
+                    let declared = crate::config::ArtifactsConfig {
+                        name: Some(name),
+                        paths,
+                    };
+                    crate::artifact_spec("", &declared)
+                        .map(Some)
+                        .map_err(|error| anyhow::anyhow!(error))
+                }
+                None => artifact_spec(artifacts),
+            };
+            match artifact {
                 Ok(Some((name, paths))) => {
                     if let Err(error) = self.publish_artifact(job_id, &name, &paths).await {
                         tracing::warn!(
@@ -2059,6 +2128,7 @@ impl PipelineRunner {
     /// The rows are put back to `pending` first: a job that was handed back
     /// or retried runs its steps again, and what the previous run reported is
     /// not this run's.
+    #[allow(clippy::too_many_arguments)]
     async fn run_job_steps(
         &self,
         job_id: i64,
@@ -2067,6 +2137,8 @@ impl PipelineRunner {
         image: Option<&str>,
         job_environment: &[(String, String)],
         secret_values: &[String],
+        cache_was_there: bool,
+        taken: &std::sync::Mutex<rg_process::ci_steps::TakenActions>,
     ) -> Result<(i32, String)> {
         // What the jobs it needs left — they ran in earlier stages, so their
         // rows are settled by now.
@@ -2123,6 +2195,7 @@ impl PipelineRunner {
                 .storage_root()
                 .join(crate::actions::ACTION_ARCHIVES_DIR),
         };
+        let caches = ServerCaches { runner: self };
         let tool_cache = self
             .storage_root()
             .join(TOOL_CACHE_DIR)
@@ -2135,6 +2208,7 @@ impl PipelineRunner {
         // it holds the lock, the ones that run the steps in it may go.
         let held = image.is_none().then(pipeline_lock_file).flatten();
         let workspace = self.workspace_path();
+        let outputs = job_context.outputs_with_env();
         let run = rg_process::ci_steps::run_job_steps(
             steps,
             job_environment,
@@ -2143,18 +2217,22 @@ impl PipelineRunner {
             Some(services),
             &mask,
             &needs,
-            &job_context.outputs,
+            &outputs,
             job_context.secrets.as_ref(),
             rg_process::ci_steps::JobSupport {
                 actions: Some(&archives),
+                built_in: &job_context.actions,
+                caches: Some(&caches),
+                cache_was_there,
                 tool_cache: tool_cache.is_dir().then_some(tool_cache.as_path()),
             },
             &mut reporter,
         );
         let run = rg_process::with_file_held_by_children(held, Box::pin(run)).await;
-        // A job's outputs are what the jobs after it read, and only a job that
-        // succeeded leaves them — the needing jobs never start otherwise.
-        if run.exit_code == 0 && !job_context.outputs.is_empty() {
+        *taken.lock().unwrap_or_else(|held| held.into_inner()) = run.taken;
+        // A job's outputs are what the jobs after it read, however it ended: one
+        // that runs after a failure may ask what the failed job had found out.
+        if !job_context.outputs.is_empty() {
             let outputs =
                 serde_json::to_string(&run.outputs).context("serialize the job's outputs")?;
             rg_db::ops::pipeline_step_ops::record_job_outputs(&self.db_write, job_id, &outputs)
@@ -2644,23 +2722,7 @@ impl PipelineRunner {
     async fn cleanup_workspace(&self) -> Result<()> {
         let repo_path = self.repo_path.clone();
         let workspace = self.workspace_path();
-        run_blocking(move || -> Result<()> {
-            let gateway = rg_git::cli_gateway::global_gateway()
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            let workspace_text = workspace.to_string_lossy().into_owned();
-            let output = gateway.run(
-                &["worktree", "remove", "--force", &workspace_text],
-                Some(&repo_path),
-            )?;
-            if !output.success() && workspace.exists() {
-                std::fs::remove_dir_all(&workspace).with_context(|| {
-                    format!("failed to remove CI workspace `{}`", workspace.display())
-                })?;
-            }
-            Ok(())
-        })
-        .await?
+        run_blocking(move || workspaces::remove(&repo_path, &workspace)).await?
     }
 
     /// Where this repository's cache archives live.
@@ -2674,15 +2736,16 @@ impl PipelineRunner {
     }
 
     /// Restore `key` from this pipeline's ref, or else from the default
-    /// branch — never from another branch (card_b7a25458b98b).
-    async fn restore_cache(&self, key: &str) -> Result<()> {
+    /// branch — never from another branch (card_b7a25458b98b). Whether either
+    /// had one.
+    async fn restore_cache(&self, key: &str) -> Result<bool> {
         let scope = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id).await?;
         for key_hash in scope.restore_hashes(key) {
             if self.restore_cache_entry(&key_hash).await? {
-                break;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Restore the entry stored under `key_hash`; `false` when there is none
@@ -3195,12 +3258,20 @@ fn cache_spec(
     let (Some(key), Some(paths)) = (key, paths) else {
         return Ok(None);
     };
+    let paths = serde_json::from_str(paths).context("invalid stored CI cache paths")?;
+    cache_of(key, paths, environment).map(Some)
+}
+
+/// The cache `key` names in `environment`, with the paths kept under it.
+fn cache_of(
+    key: &str,
+    paths: Vec<String>,
+    environment: &[(String, String)],
+) -> Result<(String, Vec<String>)> {
     let key = rg_process::cache_key::fill_cache_key(key, environment);
     if key.is_empty() || key.len() > 512 {
         anyhow::bail!("CI cache key must contain 1-512 bytes");
     }
-    let paths: Vec<String> =
-        serde_json::from_str(paths).context("invalid stored CI cache paths")?;
     if paths.is_empty() || paths.len() > 64 {
         anyhow::bail!("CI cache requires 1-64 paths");
     }
@@ -3219,7 +3290,7 @@ fn cache_spec(
             anyhow::bail!("CI cache path must stay within the workspace: {path}");
         }
     }
-    Ok(Some((key, paths)))
+    Ok((key, paths))
 }
 
 fn is_reserved_ci_variable(name: &str) -> bool {

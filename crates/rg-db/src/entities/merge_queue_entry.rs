@@ -18,6 +18,8 @@ pub struct Model {
     pub attempt_number: i64,
     /// queued / running / merged / failed / canceled
     pub status: String,
+    /// Why the entry `failed`. In a `running` one, what withdrew the consent to
+    /// merge since it was claimed, as JSON: it does not go back to `queued`.
     pub failure_reason: Option<String>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,

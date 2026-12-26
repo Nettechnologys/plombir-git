@@ -14,12 +14,13 @@
 //!   disarmed environment described at `DISARMED_ENV`
 
 use std::ffi::{OsStr, OsString};
+use std::io::{Seek, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 // ── Errors ──────────────────────────────────────────────────────
 
@@ -192,7 +193,9 @@ pub const DEFAULT_STDERR_LIMIT_BYTES: u64 = 1024 * 1024;
 /// Everything `run_inner` bounds besides time: the two captured pipes, and —
 /// for a command that fills a directory with content somebody else chose —
 /// the bytes it may write there. A `stdout_sink` takes the output instead.
+/// `input` is what the command reads; without it there is nothing to read.
 struct Capture<'a> {
+    input: Option<std::fs::File>,
     stdout_limit_bytes: u64,
     stderr_limit_bytes: u64,
     disk_budget: Option<&'a rg_process::DiskBudget>,
@@ -201,6 +204,7 @@ struct Capture<'a> {
 
 impl Capture<'_> {
     const DEFAULT: Capture<'static> = Capture {
+        input: None,
         stdout_limit_bytes: DEFAULT_STDOUT_LIMIT_BYTES,
         stderr_limit_bytes: DEFAULT_STDERR_LIMIT_BYTES,
         disk_budget: None,
@@ -599,6 +603,33 @@ impl GitCommandGateway {
         self.run_inner(args, repo_path, Some(env), &[], Capture::DEFAULT)
     }
 
+    /// [`Self::run_with_env`], for a command that reads what it is asked about:
+    /// a list of any length, where arguments have a limit.
+    pub(crate) fn run_with_input(
+        &self,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        env: &[(&str, &str)],
+        input: &[u8],
+    ) -> Result<GitOutput> {
+        // A file rather than a pipe: git may answer before it has read all of
+        // it, and then somebody would have to write and read at the same time.
+        let mut file = tempfile::tempfile().context("failed to create the input of git")?;
+        file.write_all(input)
+            .and_then(|()| file.rewind())
+            .context("failed to write the input of git")?;
+        self.run_inner(
+            args,
+            repo_path,
+            Some(env),
+            &[],
+            Capture {
+                input: Some(file),
+                ..Capture::DEFAULT
+            },
+        )
+    }
+
     /// Run with explicit environment overrides after removing selected values
     /// inherited from the server process.
     ///
@@ -670,6 +701,8 @@ impl GitCommandGateway {
         let command_str = full_cmd.join(" ");
 
         let _span = tracing::debug_span!("git_cli", cmd = %command_str).entered();
+        #[cfg(test)]
+        crate::test_support::usage::note_git(repo_path, args);
 
         let mut builder = Command::new("git");
         builder.args(&full_cmd);
@@ -691,8 +724,9 @@ impl GitCommandGateway {
         // ceiling and reports the refusal by variant, not by exit code. The
         // disk budget, when the caller attached one, is the same bound in
         // bytes written to disk.
-        let output = match rg_process::output_in_process_tree_with_timeout_limit_and_disk_budget(
+        let output = match rg_process::output_in_process_tree_with_input(
             &mut builder,
+            capture.input.map_or_else(Stdio::null, Stdio::from),
             self.timeout,
             capture.stdout_limit_bytes,
             capture.stderr_limit_bytes,
@@ -820,6 +854,8 @@ impl GitCommandGateway {
         let command_str = full_cmd.join(" ");
 
         let _span = tracing::debug_span!("git_cli_async", cmd = %command_str).entered();
+        #[cfg(test)]
+        crate::test_support::usage::note_git(repo_path, args);
 
         let mut builder = tokio::process::Command::new("git");
         builder
@@ -1202,7 +1238,7 @@ mod tests {
         let bounded = rust_source::production_function_call_sites(
             source,
             "run_inner",
-            &["output_in_process_tree_with_timeout_limit_and_disk_budget"],
+            &["output_in_process_tree_with_input"],
         );
         assert_eq!(
             bounded.len(),

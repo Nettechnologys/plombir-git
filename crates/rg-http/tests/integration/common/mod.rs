@@ -502,6 +502,7 @@ pub fn build_test_app_state_with(
         job_timeout_secs: rg_core::ci::DEFAULT_JOB_TIMEOUT_SECS,
         git_stream_timeout_secs: 300,
         git_idle_timeout_secs: 30,
+        http_idle_timeout_secs: 60,
         ci_engine: overrides
             .ci_engine
             .unwrap_or_else(|| Arc::new(NoopCiEngine)),

@@ -220,6 +220,13 @@ async fn run() -> anyhow::Result<()> {
             config: _,
         } => commands::cmd_reset_mfa(username, db_url, state_cfg()).await?,
 
+        Commands::SetOrgOwner {
+            org,
+            username,
+            db_url,
+            config: _,
+        } => commands::cmd_set_org_owner(org, username, db_url, state_cfg()).await?,
+
         Commands::DisableMaintenance { db_url, config: _ } => {
             commands::cmd_disable_maintenance(db_url, state_cfg()).await?
         }

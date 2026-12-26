@@ -24,6 +24,7 @@ use super::diff_limits::{
     json_len, DiffCompleteness, DiffLimits, DiffTruncation, PatchReader, DIFF_LIMITS,
 };
 use super::held_commits::{LandedMerge, MergeMarks, MergeOutcome};
+use super::scratch_ref::ScratchRef;
 
 // ── PR CRUD ─────────────────────────────────────────────────────────────
 
@@ -177,6 +178,7 @@ pub async fn create_pr(
     let head_is_external = head_repo_id.is_none()
         && super::external_head::is_external(db, repo_id, &head_branch).await?;
 
+    let base_of_model = base_branch.clone();
     let model = pull_request::ActiveModel {
         id: sea_orm::NotSet,
         repo_id: Set(repo_id),
@@ -215,7 +217,17 @@ pub async fn create_pr(
         original_service: sea_orm::NotSet,
     };
 
-    let pr = match insert_with_repo_number(db, repo_id, model).await {
+    // The base was read before the head was brought over, which takes a while.
+    let base = match hold_base(db, repo_root, repo_id, &base_of_model).await {
+        Ok(base) => base,
+        Err(error) => {
+            head.discard().await;
+            return Err(error);
+        }
+    };
+    let inserted = insert_with_repo_number(db, repo_id, model).await;
+    drop(base);
+    let pr = match inserted {
         Ok(pr) => pr,
         Err(error) => {
             // The database may have committed the row and lost the answer. Then
@@ -729,6 +741,38 @@ pub async fn get_pr(
         .ok_or_else(|| NotFound::new("pull request").into())
 }
 
+/// Make sure that `branch` of `repo_id` is there for a pull request that is
+/// about to be open into it, and keep it there until what comes back is
+/// dropped: after the pull request was written, its being open does.
+///
+/// The other side is a deletion, which looks for open pull requests under the
+/// same lock (card_5364c569f431).
+async fn hold_base(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+    branch: &str,
+) -> Result<OperationLock> {
+    let repo = repo_entity::Entity::find_by_id(repo_id)
+        .one(db)
+        .await?
+        .context("target repository not found")?;
+    let namespace = repository_namespace(db, &repo).await?;
+    let path = repo_root.join(format!("{namespace}/{}.git", repo.name));
+    let lock = operation_lock::wait(repo_root, Subject::Bases(repo_id)).await?;
+    let name = branch.to_owned();
+    let there = crate::blocking::run_blocking_git("read the base of a pull request", move || {
+        crate::repo::service::try_get_branch_sha(&path, &name)
+    })
+    .await?;
+    if there.is_none() {
+        return Err(crate::error::conflict(format!(
+            "base branch '{branch}' not found"
+        )));
+    }
+    Ok(lock)
+}
+
 /// Update PR metadata (title, body, state).
 ///
 /// `delivery_tracker` carries the watch fan-out off this call's critical path —
@@ -736,6 +780,7 @@ pub async fn get_pr(
 #[allow(clippy::too_many_arguments)]
 pub async fn update_pr(
     db: &impl crate::db::DbPools,
+    repo_root: &std::path::Path,
     owner: &str,
     repo_name: &str,
     number: i64,
@@ -813,10 +858,17 @@ pub async fn update_pr(
             )));
         }
     }
+    // Closed, it kept nobody from deleting the branch it goes into.
+    let base = if pr.state == "closed" && state.as_deref() == Some("open") {
+        Some(hold_base(db, repo_root, pr.repo_id, &pr.base_branch).await?)
+    } else {
+        None
+    };
     // What is allowed was judged by the state read above, so it is written only
     // while that is still the state.
     let judged_by = (state.is_some() || is_draft.is_some()).then_some(pr.state.as_str());
     let written = pull_request_ops::change(db, pr.id, judged_by, changes).await?;
+    drop(base);
     let updated = pull_request_ops::find_by_id(db, pr.id)
         .await?
         .ok_or_else(|| NotFound::new("pull request"))?;
@@ -1138,7 +1190,7 @@ pub async fn compute_diff(
 
         let diff = if let Some(head_namespace) = head_namespace {
             let fetch_ref = format!("refs/heads/{}", pr.head_branch);
-            let local_ref = scratch_fork_ref();
+            let scratch = ScratchRef::new(&base_repo_path);
             let legacy_ref = legacy_fork_ref(&head_namespace, &pr.head_branch);
             let diffed = (|| {
                 let git = rg_git::cli_gateway::global_gateway()
@@ -1148,14 +1200,14 @@ pub async fn compute_diff(
                     git,
                     &head_repo_path,
                     &fetch_ref,
-                    &local_ref,
+                    scratch.name(),
                     &base_repo_path,
                 )?
                 .ensure_success()
                 .context("failed to fetch pull request head branch")?;
-                compute_cross_repo_diff(&base_repo_path, &pr.base_branch, &local_ref, &pr)
+                compute_cross_repo_diff(&base_repo_path, &pr.base_branch, scratch.name(), &pr)
             })();
-            discard_fork_ref(&base_repo_path, &local_ref);
+            drop(scratch);
             discard_legacy_fork_ref(&base_repo_path, &legacy_ref);
             diffed?
         } else {
@@ -1711,7 +1763,7 @@ pub async fn compare_branches(
                 &key.head_sha,
             )?
         } else {
-            let local_ref = scratch_fork_ref();
+            let scratch = ScratchRef::new(&base_path);
             let compared = (|| {
                 let git = rg_git::cli_gateway::global_gateway()
                     .as_ref()
@@ -1720,15 +1772,21 @@ pub async fn compare_branches(
                     git,
                     &head_path,
                     &format!("refs/heads/{head_branch}"),
-                    &local_ref,
+                    scratch.name(),
                     &base_path,
                 )?
                 .ensure_success()
                 .context("failed to fetch the head branch to compare")?;
-                compare_in(&base_path, &base, &key.base_sha, &head_branch, &local_ref)
+                compare_in(
+                    &base_path,
+                    &base,
+                    &key.base_sha,
+                    &head_branch,
+                    scratch.name(),
+                )
             })();
             // In the same phase as the fetch, however the comparison went.
-            discard_fork_ref(&base_path, &local_ref);
+            drop(scratch);
             compared?
         };
         if resolve_compared_rev(&base_path, &base)
@@ -5061,79 +5119,99 @@ impl UnconsentedHeadMove {
     }
 }
 
-/// Withdraw the merge consent a person gave `pr` once its head was moved by
-/// someone that consent does not cover ([`UnconsentedHeadMove`]): auto-merge
-/// goes off and a queued entry is cancelled, each with its timeline event.
+/// What follows once the merge consent a person gave `pr` was withdrawn because
+/// its head was moved by someone that consent does not cover
+/// ([`UnconsentedHeadMove`]): the timeline event of each half, and the pipeline
+/// and the ref of the merge group a canceled queue entry had.
 ///
 /// The CI gate already refuses such a head until a person approves it — but
-/// approving a head's CI is not approving its merge, and without this the old
-/// auto-merge would merge the new head the moment its CI is released. GitHub's
-/// rule is the same: "auto-merge is disabled when someone without write access
-/// pushes new changes to the head branch".
+/// approving a head's CI is not approving its merge, and with the consent left
+/// the old auto-merge would merge the new head the moment its CI is released.
+/// GitHub's rule is the same: "auto-merge is disabled when someone without write
+/// access pushes new changes to the head branch".
 ///
-/// Best-effort per half: the push is already accepted, and a half that could
-/// not be written is logged rather than stopping the other.
-pub async fn disarm_merges_after_head_move(
+/// Best-effort: the withdrawal has committed together with the head.
+pub(super) async fn after_consent_withdrawn(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
     pr: &PullRequest,
     cause: UnconsentedHeadMove,
+    withdrawn: pull_request_ops::WithdrawnConsent,
 ) {
-    match pull_request_ops::disarm_auto_merge(db, pr.id).await {
-        Ok(true) => {
-            if let Err(error) = rg_db::ops::pr_event_ops::record(
-                db,
-                pr.repo_id,
-                pr.id,
-                None,
-                "auto_merge_disabled",
-                None,
-                cause.details(),
-            )
-            .await
-            {
-                tracing::error!(
-                    pr_id = pr.id,
-                    error = %format!("{error:#}"),
-                    "auto-merge was disarmed after a head move, but its timeline event could not be recorded"
-                );
-            }
-            tracing::info!(
-                pr_id = pr.id,
-                ?cause,
-                "auto-merge disarmed: the head it was enabled for was moved without consent"
-            );
-        }
-        Ok(false) => {}
-        Err(error) => tracing::error!(
-            pr_id = pr.id,
-            ?cause,
-            error = %format!("{error:#}"),
-            "auto-merge could not be disarmed after a head move"
-        ),
-    }
-    let repository = match rg_db::ops::repo_ops::find_by_id(db, pr.repo_id).await {
-        Ok(Some(repository)) => repository,
-        Ok(None) => return,
-        Err(error) => {
+    if withdrawn.auto_merge {
+        if let Err(error) = rg_db::ops::pr_event_ops::record(
+            db,
+            pr.repo_id,
+            pr.id,
+            None,
+            "auto_merge_disabled",
+            None,
+            cause.details(),
+        )
+        .await
+        {
             tracing::error!(
                 pr_id = pr.id,
                 error = %format!("{error:#}"),
-                "the merge queue entry of a pull request whose head moved could not be checked"
+                "auto-merge was disarmed with a head move, but its timeline event could not be recorded"
             );
-            return;
         }
-    };
-    if let Err(error) =
-        super::merge_queue::cancel_after_head_move(db, repo_root, &repository, pr, cause).await
-    {
-        tracing::error!(
+        tracing::info!(
             pr_id = pr.id,
             ?cause,
-            error = %format!("{error:#}"),
-            "the merge queue entry of a pull request whose head moved could not be cancelled"
+            "auto-merge disarmed: the head it was enabled for was moved without consent"
         );
     }
+    if let Some(entry) = withdrawn.queue_entry {
+        let repository = match rg_db::ops::repo_ops::find_by_id(db, pr.repo_id).await {
+            Ok(repository) => repository,
+            Err(error) => {
+                tracing::warn!(
+                    entry_id = entry.id,
+                    pr_id = pr.id,
+                    repo_id = pr.repo_id,
+                    error = %format!("{error:#}"),
+                    "the ref of a canceled merge group stays: its repository could not be read"
+                );
+                None
+            }
+        };
+        super::merge_queue::after_cancel(
+            db,
+            repo_root,
+            repository.as_ref(),
+            pr,
+            &entry,
+            None,
+            cause.details(),
+        )
+        .await;
+    }
+}
+
+/// Why a move of `pr`'s head withdraws the merge consent given for the old head,
+/// or `None` when it does not. `head_repo_id` is the repository whose branch moved.
+///
+/// - An agent run made the move (card_07ec0cf0c06a).
+/// - A fork pull request (the move landed in a repository other than its base)
+///   moved by an account that cannot write to the base — the fork author
+///   pushing their own branch (card_103cc54294b1). A maintainer who can write
+///   to the base keeps the consent, as on GitHub. A same-repository pull
+///   request is never asked: whoever moved its head wrote to the base itself.
+pub(crate) async fn unconsented_head_move(
+    db: &DatabaseConnection,
+    pr: &PullRequest,
+    head_repo_id: i64,
+    pusher_id: Option<i64>,
+    agent_run_attempt_id: Option<i64>,
+) -> Option<UnconsentedHeadMove> {
+    if let Some(attempt_id) = agent_run_attempt_id {
+        return Some(UnconsentedHeadMove::AgentRun { attempt_id });
+    }
+    if pr.repo_id == head_repo_id || head_mover_keeps_merge_consent(db, pr, pusher_id).await {
+        return None;
+    }
+    Some(UnconsentedHeadMove::WithoutBaseWriteAccess { pusher_id })
 }
 
 /// Whether the account that moved fork pull request `pr`'s head keeps the
@@ -5141,7 +5219,7 @@ pub async fn disarm_merges_after_head_move(
 /// to the base repository does. A permission that cannot be read keeps
 /// nothing — withdrawn consent costs a click, kept consent may merge code
 /// nobody agreed to.
-pub async fn head_mover_keeps_merge_consent(
+async fn head_mover_keeps_merge_consent(
     db: &DatabaseConnection,
     pr: &PullRequest,
     pusher_id: Option<i64>,
@@ -6077,13 +6155,10 @@ async fn merge_claimed_pr(
         let head_repo_path = repo_root.join(format!("{}/{}.git", head_namespace, head_repo.name));
 
         let fetch_ref = format!("refs/heads/{}", pr.head_branch);
-        let local_ref = scratch_fork_ref();
-        let merge_ref = local_ref.clone();
         let legacy_ref = legacy_fork_ref(&head_namespace, &pr.head_branch);
         let expected_head_sha = expected_head_sha.map(str::to_owned);
         let repo_path_for_git = repo_path.clone();
         let pr_for_git = pr.clone();
-        let merge_ref_for_git = merge_ref.clone();
         let (head_sha, lfs_oids) = crate::blocking::change_repository(
             "fetching a fork pull request",
             move || -> Result<(String, Vec<String>)> {
@@ -6094,11 +6169,12 @@ async fn merge_claimed_pr(
                 let git = rg_git::cli_gateway::global_gateway()
                     .as_ref()
                     .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let scratch = ScratchRef::new(&repo_path_for_git);
                 let fetch_output = run_fork_fetch(
                     git,
                     &head_repo_path,
                     &fetch_ref,
-                    &local_ref,
+                    scratch.name(),
                     &repo_path_for_git,
                 )?;
                 if !fetch_output.success() {
@@ -6111,22 +6187,21 @@ async fn merge_claimed_pr(
                 // The fetch brought whatever the fork branch points at now.
                 // Everything below — the pin, the LFS objects, the merge —
                 // is about that one commit, never the branch again.
-                let pinned = (|| {
-                    let head_sha = resolve_ref_sha(&repo_path_for_git, &merge_ref_for_git)?;
-                    require_pinned_head(&pr_for_git, expected_head_sha.as_deref(), &head_sha)?;
-                    let lfs_oids = crate::lfs::pointer::objects_introduced(
-                        &repo_path_for_git,
-                        &head_sha,
-                        &format!("refs/heads/{}", pr_for_git.base_branch),
-                    )?;
-                    Ok((head_sha, lfs_oids))
-                })();
-                // On every failure, not only after a merge: a moved pin is
-                // exactly when the author goes on to rewrite the branch.
-                if pinned.is_err() {
-                    discard_fork_ref(&repo_path_for_git, &merge_ref_for_git);
-                }
-                pinned
+                let head_sha = resolve_ref_sha(&repo_path_for_git, scratch.name())?;
+                require_pinned_head(&pr_for_git, expected_head_sha.as_deref(), &head_sha)?;
+                let lfs_oids = crate::lfs::pointer::objects_introduced(
+                    &repo_path_for_git,
+                    &head_sha,
+                    &format!("refs/heads/{}", pr_for_git.base_branch),
+                )?;
+                super::held_commits::replace_head_blocking(
+                    &repo_path_for_git,
+                    pr_for_git.id,
+                    pr_for_git.head_sha.as_deref(),
+                    &head_sha,
+                )
+                .context("hold the head that is about to be merged")?;
+                Ok((head_sha, lfs_oids))
             },
         )
         .await?;
@@ -6135,23 +6210,12 @@ async fn merge_claimed_pr(
         // pushed, if to any; landing in the base they are new there, and the
         // base's locks are what they answer to now — the same check
         // receive-pack makes of a push carrying them (card_e486e8e09406).
-        if let Err(error) = refuse_locked_paths(&repo_path, &head_sha, &foreign_locks).await {
-            discard_unmerged_fork_ref(repo_path, merge_ref).await;
-            return Err(error);
-        }
-
-        if let Err(error) =
-            super::held_commits::replace_head(&repo_path, pr.id, pr.head_sha.as_deref(), &head_sha)
-                .await
-        {
-            discard_unmerged_fork_ref(repo_path, merge_ref).await;
-            return Err(error).context("hold the head that is about to be merged");
-        }
+        refuse_locked_paths(&repo_path, &head_sha, &foreign_locks).await?;
 
         // Before the merge, not after it: once the base branch moves, its
         // pointers are public, and an object still missing then is a `404` for
         // the next `git lfs pull` rather than a refusal the author can act on.
-        if let Err(error) = adopt_fork_lfs_objects(
+        adopt_fork_lfs_objects(
             db,
             repo_root,
             &pr,
@@ -6168,11 +6232,7 @@ async fn merge_claimed_pr(
             &lfs_oids,
             storage_limits,
         )
-        .await
-        {
-            discard_unmerged_fork_ref(repo_path, merge_ref).await;
-            return Err(error);
-        }
+        .await?;
 
         let repo_path_for_git = repo_path.clone();
         let pr_for_git = pr.clone();
@@ -6185,7 +6245,6 @@ async fn merge_claimed_pr(
                 strategy,
                 &identity,
             );
-            discard_fork_ref(&repo_path_for_git, &merge_ref);
             discard_legacy_fork_ref(&repo_path_for_git, &legacy_ref);
             merged
         })
@@ -7343,8 +7402,8 @@ fn fork_fetch_refspec(fetch_ref: &str, local_ref: &str) -> String {
 /// `--no-tags`, because a refspec with a destination makes git follow tags by
 /// default: every fork tag pointing into the fetched history used to land in
 /// the *base* repository's `refs/tags/*` — past tag protection, past the
-/// post-push hooks, and left behind by `discard_fork_ref`, which removes the
-/// scratch ref only. A diff of a fork pull request published its tags.
+/// post-push hooks, and left behind by [`ScratchRef`], which removes
+/// itself only. A diff of a fork pull request published its tags.
 pub(super) fn run_fork_fetch(
     git: &rg_git::cli_gateway::GitCommandGateway,
     head_repo_path: &std::path::Path,
@@ -7363,18 +7422,6 @@ pub(super) fn run_fork_fetch(
     )
 }
 
-/// A scratch ref for one diff or merge of a fork pull request:
-/// `refs/forks/<uuid>`.
-///
-/// One per operation, not `refs/forks/<namespace>/<branch>` per pull request.
-/// The shared name lived on in the base repository after every diff, went out
-/// in every advertisement with the fork's branch name in it, and let two
-/// operations on the same pull request fetch over — and delete — each other's
-/// ref. Every operation removes its own in the phase that fetched it.
-pub(super) fn scratch_fork_ref() -> String {
-    format!("refs/forks/{}", uuid::Uuid::new_v4().simple())
-}
-
 /// The per-pull-request scratch ref earlier versions left behind.
 fn legacy_fork_ref(head_namespace: &str, head_branch: &str) -> String {
     format!("refs/forks/{head_namespace}/{head_branch}")
@@ -7389,33 +7436,13 @@ fn discard_legacy_fork_ref(repo_path: &std::path::Path, ref_name: &str) {
             .is_ok_and(|reference| reference.is_some())
     });
     if exists {
-        discard_fork_ref(repo_path, ref_name);
-    }
-}
-
-/// Remove a diff's or merge's scratch fork ref, logging rather than failing:
-/// the outcome has been decided by the time this runs, and a leftover is a ref
-/// no client is shown and nothing reads again.
-pub(super) fn discard_fork_ref(repo_path: &std::path::Path, ref_name: &str) {
-    if let Err(error) = gix_delete_ref(repo_path, ref_name) {
-        tracing::warn!(
-            ref_name,
-            error = %format!("{error:#}"),
-            "failed to clean up a pull request's scratch fork ref"
-        );
-    }
-}
-
-/// [`discard_fork_ref`] for a merge that ends before it began, on a thread that
-/// takes the lock of the merge along.
-async fn discard_unmerged_fork_ref(repo_path: std::path::PathBuf, ref_name: String) {
-    let discarded =
-        crate::blocking::change_repository("discarding a scratch fork ref", move || {
-            discard_fork_ref(&repo_path, &ref_name);
-            Ok(())
-        });
-    if let Err(error) = discarded.await {
-        tracing::warn!(error = %format!("{error:#}"), "failed to discard a scratch fork ref");
+        if let Err(error) = gix_delete_ref(repo_path, ref_name) {
+            tracing::warn!(
+                ref_name,
+                error = %format!("{error:#}"),
+                "failed to clean up a pull request's scratch fork ref"
+            );
+        }
     }
 }
 
@@ -9764,7 +9791,7 @@ mod rebase_merge_status_tests {
 #[cfg(test)]
 mod fork_fetch_tests {
     use super::merge_configuration_ownership_tests::{git, init_fixture};
-    use super::{run_fork_fetch, scratch_fork_ref};
+    use super::{run_fork_fetch, ScratchRef};
 
     fn refs_in(repo: &std::path::Path) -> Vec<String> {
         rg_git::cli_gateway::global_gateway()
@@ -9788,12 +9815,12 @@ mod fork_fetch_tests {
         let base = root.path().join("base.git");
         git(root.path(), &["init", "-q", "--bare", "base.git"]);
 
-        let scratch = scratch_fork_ref();
+        let scratch = ScratchRef::new(&base);
         let output = run_fork_fetch(
             rg_git::cli_gateway::global_gateway().as_ref().unwrap(),
             &fork,
             "refs/heads/main",
-            &scratch,
+            scratch.name(),
             &base,
         )
         .unwrap();
@@ -9801,7 +9828,7 @@ mod fork_fetch_tests {
 
         assert_eq!(
             refs_in(&base),
-            vec![scratch],
+            vec![scratch.name()],
             "the fetch wrote more than its scratch ref into the base repository"
         );
     }

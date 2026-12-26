@@ -352,6 +352,14 @@ async fn a_recorded_owner_being_deleted_is_handed_nothing_more() {
     .await
     .unwrap()
     .id;
+    // A new repository names the recorded owner; a row from before that names
+    // whoever created it.
+    repository::Entity::update_many()
+        .col_expr(repository::Column::OwnerId, Expr::value(member))
+        .filter(repository::Column::Id.eq(theirs))
+        .exec(&db)
+        .await
+        .unwrap();
     assert!(user_ops::begin_user_retirement(&db, owned.first)
         .await
         .unwrap());

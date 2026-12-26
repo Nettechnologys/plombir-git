@@ -266,7 +266,8 @@ fired.
 ### `when`
 
 `on_success` (the default) runs the job as part of the pipeline. `manual` holds
-it until someone starts it from the UI or the API. Any other value is refused
+it until someone starts it from the UI or the API, which is possible once the
+stages before it have finished. Any other value is refused
 with a message naming the job and the two accepted values.
 
 ### `if`
@@ -280,7 +281,8 @@ accepted as a synonym.
   variables and `matrix.NAME` for the current matrix variant.
 - Operators: `==`, `!=`, `&&`, `||`, `!`, parentheses; string literals in single
   quotes, a quote inside one doubled (`'it''s'`) as on GitHub, a backslash an
-  ordinary character; `true` / `false`.
+  ordinary character; `true` / `false`. Two texts are compared without regard to
+  case, a text and a boolean as numbers, as on GitHub: `true == 'true'` is false.
 - Functions: `startsWith(a, b)`, `endsWith(a, b)`, `contains(a, b)`, `success()`.
 
 Anything else — an unknown context name, an unsupported function — is refused
@@ -416,6 +418,12 @@ this machine, and one without either is never taken for the same. If the
 containers are gone for good, delete the `.containers` file and the pipeline
 goes on. The containers of a pipeline that was canceled in the meantime are
 removed as well, at the start of the server or within a minute or so.
+
+The workspace of a pipeline that has finished, `_ci_workspaces/<repository
+id>/<pipeline id>`, goes at the next start of the server if the one before was
+killed. It stays while the lock is held, while a process works in it, and while
+its `.containers` file is there. What cannot be deleted, such as files a
+container wrote as root, is one line in the server's log.
 
 On a file system without file locks only one server may run, and a pipeline
 interrupted there is not continued: cancel it and start it again.
@@ -648,6 +656,11 @@ deploy:
   names the pipeline it waits for. One pipeline waits at most: a newer one takes
   the place of the one that waited, which is `canceled` with the reason in the
   log of its jobs.
+- A group is also busy while a registered runner stops a job of a canceled
+  pipeline, or one that `fail-fast` canceled. The runner hears of it within
+  fifteen seconds and reports when the job has stopped. If no report comes, the
+  group is free five minutes after the cancellation: the runner was killed, or
+  is older than this check, and a job it left may still be at work then.
 - The embedded runner also waits until what a canceled pipeline of the group
   started has stopped: a job that is canceled while it runs is stopped within
   half a minute, and one whose server was killed may have left a container or a

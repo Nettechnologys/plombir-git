@@ -101,8 +101,11 @@ impl PublicationLease {
 
     /// Run `work` under this lease. Should it be dropped, the lease is given back
     /// only when the last change it has handed to a blocking thread is made.
-    pub async fn scope<F: std::future::Future>(&self, work: F) -> F::Output {
-        self.hold.scope(work).await
+    pub fn scope<F: std::future::Future>(
+        &self,
+        work: F,
+    ) -> impl std::future::Future<Output = F::Output> + use<'_, F> {
+        self.hold.scope(work)
     }
 }
 
@@ -348,6 +351,27 @@ pub async fn acquire_publication_lease(
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(PUBLICATION_LEASE_POLL_MAX);
     }
+}
+
+/// Let the lease run its full time from now on again, or fail when somebody else
+/// has it.
+///
+/// For work that can take longer than a lease lasts. It asks before every change
+/// it makes, so that none is made on the strength of what it read under a lease
+/// that is another's by now.
+pub async fn renew_publication_lease(
+    db: &DatabaseConnection,
+    lease: &PublicationLease,
+) -> Result<()> {
+    let renewed = rg_db::ops::oci_ops::renew_publication_lease(db, &lease.key, &lease.token)
+        .await
+        .context("db: renew OCI publication lease")?;
+    anyhow::ensure!(
+        renewed,
+        "the lease on {} ran out and was taken over",
+        lease.key
+    );
+    Ok(())
 }
 
 /// Give the lease back. A release that finds nothing to release means the lease

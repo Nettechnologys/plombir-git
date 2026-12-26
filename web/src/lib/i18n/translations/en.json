@@ -1867,6 +1867,8 @@
       "total": "{count} organizations total",
       "delete_confirm": "Delete Organization",
       "delete_warning": "Are you sure you want to delete organization \"{name}\"? All associated data will be lost.",
+      "no_person_owner": "Nobody can manage it",
+      "no_person_owner_hint": "Only bots or blocked accounts own this organization. Give it an owner on the server: plombir-git set-org-owner {name} <username>",
       "columns": {
         "name": "Name",
         "display_name": "Display Name",

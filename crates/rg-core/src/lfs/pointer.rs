@@ -24,6 +24,14 @@ use gix::bstr::ByteSlice;
 /// larger blob is file content even when it starts with a `version` line.
 pub const POINTER_SIZE_LIMIT: u64 = 1024;
 
+/// Which files [`parse`] takes for pointers, as a number. Whoever remembers that
+/// a history was read for its objects remembers this with it, and reads that
+/// history once more when the number has grown (card_9cf91536748a).
+///
+/// Raise it whenever [`parse`] begins to accept a file it refused before. The
+/// first reading, which refused an empty line among other things, had no number.
+pub(crate) const READING: u32 = 2;
+
 /// The `version` values git-lfs accepts. The second and the third are the
 /// pre-release and the alpha name of the same format, still recognised by every
 /// client.

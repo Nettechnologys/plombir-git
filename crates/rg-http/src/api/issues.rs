@@ -1088,16 +1088,7 @@ fn parse_milestone_due_date(
     value: Option<&str>,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, AppError> {
     value
-        .map(|value| {
-            chrono::DateTime::parse_from_rfc3339(value)
-                .map(|date| date.with_timezone(&chrono::Utc))
-                .map_err(|_| {
-                    AppError::bad_request(
-                        "due_date must be an RFC 3339 timestamp with an offset, \
-                         e.g. 2030-01-01T00:00:00Z",
-                    )
-                })
-        })
+        .map(|value| crate::instants::parse("due_date", value))
         .transpose()
 }
 

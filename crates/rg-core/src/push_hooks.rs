@@ -291,6 +291,9 @@ impl PostPushContext {
     /// be written then, or the server stopped before its hooks ran. The rows of
     /// a push that is being followed right now lag as well, so only the ones
     /// that still do after [`HEAD_CATCH_UP_GRACE`] are taken up.
+    ///
+    /// Several servers may do this at once and find the same: what a new head
+    /// owes is started by the one that moves the row to it.
     pub async fn catch_up_pull_request_heads(
         &self,
         db: &DatabaseConnection,
@@ -726,9 +729,12 @@ enum RefMoveOrigin {
     MirrorPass,
     /// A move that was made and announced long ago, whose pull requests never
     /// followed it ([`PostPushContext::catch_up_pull_request_heads`]). They are
-    /// owed everything a push owes them, their pipelines included; the branch
-    /// itself is owed nothing. Who made the move is not known any more, so the
-    /// merge consent given for the old head does not carry over.
+    /// owed everything a push owes them, their pipelines included, by the run
+    /// that moves their row and by no other; the branch itself is owed nothing. It
+    /// is about the commit the lag was found at: one the branch got since is owed by
+    /// the hooks of its push, or by the next look. Who made the move only the record
+    /// of the pushes can tell, and where it does not, the merge consent given for
+    /// the old head does not carry over.
     HeadCatchUp,
 }
 
@@ -748,7 +754,7 @@ enum HeadMover {
     Pusher,
     /// The agent run of [`PostPushParams::origin`].
     AgentRun,
-    /// Nobody knows any more.
+    /// Whoever the record of the pushes names, if it does.
     Unknown,
 }
 
@@ -1273,10 +1279,13 @@ fn refresh_code_index_for_push(
 
 const OPEN_PR_HEAD_REFRESH_ATTEMPTS: usize = 4;
 
+#[derive(Default)]
 struct OpenPrHeadSync {
     open_prs: Vec<rg_db::entities::pull_request::Model>,
     head_sha: Option<String>,
     unheld: HashSet<i64>,
+    /// The rows this run moved, and nobody else.
+    moved: HashSet<i64>,
 }
 
 /// What following a branch did for the pull requests opened from it.
@@ -1296,11 +1305,21 @@ struct SynchronizedPullRequests {
 /// re-reads the Git ref so the newer transition retries when an older transition
 /// happened to win the first write. Conversely, a delayed older hook observes
 /// the newer ref and converges on it instead of retrying its obsolete SHA.
+///
+/// A catch-up is the exception. The hooks of the push that moved the branch on
+/// announce its commit whether or not they find the rows there already, so a
+/// catch-up that brought them to it would have it announced and run twice.
 async fn synchronize_open_pr_heads(
     params: &PostPushParams<'_>,
     target: &HookTarget,
     branch_name: &str,
+    update: &RefUpdate,
+    mover: HeadMover,
 ) -> anyhow::Result<OpenPrHeadSync> {
+    let superseded = |head: &Option<String>| {
+        mover == HeadMover::Unknown && head.as_deref() != Some(update.new_sha.as_str())
+    };
+    let mut moved = HashSet::new();
     for attempt in 1..=OPEN_PR_HEAD_REFRESH_ATTEMPTS {
         let path = target.path.clone();
         let branch = branch_name.to_string();
@@ -1309,6 +1328,9 @@ async fn synchronize_open_pr_heads(
                 crate::repo::service::try_get_branch_sha(&path, &branch)
             })
             .await?;
+        if superseded(&head_before) {
+            return Ok(OpenPrHeadSync::default());
+        }
         let new_head = head_before.as_deref().unwrap_or_default();
         let refreshed = crate::pull_request::fork_source::refresh_open_heads(
             params.db,
@@ -1322,10 +1344,15 @@ async fn synchronize_open_pr_heads(
                     &pr,
                     new_head,
                 )
-                .await
+                .await?;
+                Ok(crate::pull_request::HeadConsent::of(
+                    unconsented_head_move(params, target, &pr, update, mover, new_head).await,
+                    params.repo_root,
+                ))
             },
         )
         .await?;
+        moved.extend(refreshed.moved);
         let path = target.path.clone();
         let branch = branch_name.to_string();
         let head_after =
@@ -1333,6 +1360,9 @@ async fn synchronize_open_pr_heads(
                 crate::repo::service::try_get_branch_sha(&path, &branch)
             })
             .await?;
+        if superseded(&head_after) {
+            return Ok(OpenPrHeadSync::default());
+        }
         let mismatched_rows = refreshed
             .open_prs
             .iter()
@@ -1354,6 +1384,7 @@ async fn synchronize_open_pr_heads(
                 open_prs: refreshed.open_prs,
                 head_sha: head_after,
                 unheld: refreshed.unheld,
+                moved,
             });
         }
 
@@ -1425,13 +1456,15 @@ async fn post_push_branch_maintenance(
 /// requests are still synchronised and evaluated, but the upstream's workflows
 /// are not run on this instance (see [`RefMoveOrigin::MirrorPass`]).
 ///
-/// Before anything evaluates a merge of the new head, the merge consent people
-/// gave a pull request this move synchronised is withdrawn when the move is
-/// one that consent does not cover — see [`unconsented_head_move`] and
-/// [`crate::pull_request::disarm_merges_after_head_move`].
+/// The merge consent people gave a pull request goes together with its old head
+/// when the move is one that consent does not cover — see
+/// [`unconsented_head_move`] and [`crate::pull_request::HeadConsent`].
 ///
 /// `only` narrows it to the pull requests an earlier pass over the same move
 /// left behind; the others have had their webhook and their pipeline.
+///
+/// A move nobody can name the maker of was found by looking, and several may be
+/// looking. Only the run that moved a pull request's row announces it then.
 async fn synchronize_pull_requests(
     params: &PostPushParams<'_>,
     target: &HookTarget,
@@ -1442,13 +1475,23 @@ async fn synchronize_pull_requests(
     only: Option<&HashSet<i64>>,
 ) -> SynchronizedPullRequests {
     let mut outcome = SynchronizedPullRequests::default();
-    match synchronize_open_pr_heads(params, target, branch_name).await {
+    match synchronize_open_pr_heads(params, target, branch_name, update, mover).await {
         Ok(mut synchronized) => {
             if let Some(only) = only {
                 synchronized.open_prs.retain(|pr| only.contains(&pr.id));
                 synchronized.unheld.retain(|pr_id| only.contains(pr_id));
             }
             outcome.unheld = std::mem::take(&mut synchronized.unheld);
+            if mover == HeadMover::Unknown {
+                let moved = &synchronized.moved;
+                if moved.is_empty() {
+                    return outcome;
+                }
+                // Whichever server moved a row withdrew the consent that does not
+                // cover its new head in the same transaction, so the merges can be
+                // evaluated below for every pull request at this head.
+                synchronized.open_prs.retain(|pr| moved.contains(&pr.id));
+            }
             let protocol_head = (!update.new_sha.chars().all(|character| character == '0'))
                 .then_some(update.new_sha.as_str());
             if protocol_head != synchronized.head_sha.as_deref() {
@@ -1499,7 +1542,9 @@ async fn synchronize_pull_requests(
                 // (`advance_open_head_sha`, the applied-suggestion path), and
                 // keying on the row would silently skip exactly those. Repeats
                 // are bounded by the cascade's own `seen` set, which drops a
-                // `(repo, refname, new_sha)` it has already handled.
+                // `(repo, refname, new_sha)` it has already handled. A catch-up
+                // follows no ref move of its own; it has been narrowed to the
+                // rows it changed above.
                 if trigger_pull_request_ci && update.old_sha != update.new_sha {
                     for pr in &synchronized.open_prs {
                         crate::pull_request::trigger_pull_request_ci_best_effort(
@@ -1510,20 +1555,6 @@ async fn synchronize_pull_requests(
                             &params.pipeline_ci(),
                         )
                         .await;
-                    }
-                }
-                if update.old_sha != update.new_sha {
-                    for pr in &synchronized.open_prs {
-                        if let Some(cause) = unconsented_head_move(params, target, pr, mover).await
-                        {
-                            crate::pull_request::disarm_merges_after_head_move(
-                                params.write_pool.unwrap_or(params.db),
-                                params.repo_root,
-                                pr,
-                                cause,
-                            )
-                            .await;
-                        }
                     }
                 }
                 outcome.merged = evaluate_merges_for_head_commit(
@@ -1543,41 +1574,59 @@ async fn synchronize_pull_requests(
     outcome
 }
 
-/// Why moving `pr`'s head withdraws the merge consent given for the old head,
-/// or `None` when it does not.
+/// Why moving `pr`'s head to `new_head`, the commit its branch is at now, withdraws
+/// the merge consent given for the old head, or `None` when it does not.
 ///
-/// - An agent run made the move (card_07ec0cf0c06a).
-/// - Nobody can say who made it.
-/// - A fork pull request (the move landed in a repository other than its base)
-///   moved by an account that cannot write to the base — the fork author
-///   pushing their own branch (card_103cc54294b1). A maintainer who can write
-///   to the base keeps the consent, as on GitHub. A same-repository pull
-///   request is never asked: whoever moved its head wrote to the base itself.
+/// `update` and `mover` are the move this run follows. A run that comes late finds
+/// the branch at the commit of a later push and brings that one to the pull
+/// request; whose it is, the record of the pushes tells. So it does for a catch-up,
+/// which knows of no push.
 async fn unconsented_head_move(
     params: &PostPushParams<'_>,
     target: &HookTarget,
     pr: &rg_db::entities::pull_request::Model,
+    update: &RefUpdate,
     mover: HeadMover,
+    new_head: &str,
 ) -> Option<crate::pull_request::UnconsentedHeadMove> {
-    if let (HeadMover::AgentRun, Some(attempt_id)) = (mover, params.origin.agent_run_attempt_id) {
-        return Some(crate::pull_request::UnconsentedHeadMove::AgentRun { attempt_id });
+    use crate::pull_request::{unconsented_head_move, UnconsentedHeadMove};
+
+    const UNKNOWN: UnconsentedHeadMove =
+        UnconsentedHeadMove::WithoutBaseWriteAccess { pusher_id: None };
+    if mover != HeadMover::Unknown && update.new_sha == new_head {
+        let attempt = (mover == HeadMover::AgentRun)
+            .then_some(params.origin.agent_run_attempt_id)
+            .flatten();
+        return unconsented_head_move(params.db, pr, target.repo_id, params.pusher_id, attempt)
+            .await;
     }
-    if mover == HeadMover::Unknown {
-        return Some(
-            crate::pull_request::UnconsentedHeadMove::WithoutBaseWriteAccess { pusher_id: None },
-        );
-    }
-    if pr.repo_id == target.repo_id {
-        return None;
-    }
-    if crate::pull_request::head_mover_keeps_merge_consent(params.db, pr, params.pusher_id).await {
-        return None;
-    }
-    Some(
-        crate::pull_request::UnconsentedHeadMove::WithoutBaseWriteAccess {
-            pusher_id: params.pusher_id,
-        },
+    match rg_db::ops::branch_push_ops::latest_of_branch_at(
+        params.db,
+        target.repo_id,
+        &update.refname,
+        new_head,
     )
+    .await
+    {
+        Ok(None) if mover == HeadMover::Unknown => Some(UNKNOWN),
+        // What has no record is a merge of this server's or a mirror's pass, and
+        // neither is an agent's.
+        Ok(push) => {
+            let (pusher_id, attempt) = push.map_or((None, None), |push| {
+                (push.pusher_id, push.agent_run_attempt_id)
+            });
+            unconsented_head_move(params.db, pr, target.repo_id, pusher_id, attempt).await
+        }
+        Err(error) => {
+            tracing::error!(
+                pr_id = pr.id,
+                new_head,
+                error = %format!("{error:#}"),
+                "who moved a pull request's head could not be read; withdrawing its merge consent"
+            );
+            Some(UNKNOWN)
+        }
+    }
 }
 
 /// Whether `update` moved a ref under the write prefix of one of the
@@ -2062,7 +2111,7 @@ async fn trigger_push_webhooks(
 mod tests {
     use super::*;
     use crate::test_support::{migrated_memory_database, CapturedLogs};
-    use sea_orm::{NotSet, Set};
+    use sea_orm::{ConnectionTrait as _, EntityTrait as _, NotSet, QueryOrder as _, Set};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
@@ -2259,10 +2308,18 @@ mod tests {
         suffix: &str,
     ) -> (DatabaseConnection, tempfile::TempDir, Arc<HookTarget>) {
         let db = migrated_memory_database().await;
+        let (sandbox, target) = target_in(&db, suffix).await;
+        (db, sandbox, target)
+    }
+
+    async fn target_in(
+        db: &DatabaseConnection,
+        suffix: &str,
+    ) -> (tempfile::TempDir, Arc<HookTarget>) {
         let sandbox = tempfile::tempdir().expect("create deleted-ref sandbox");
         let repo_root = sandbox.path().join("repos");
         let owner = rg_db::ops::user_ops::create_user(
-            &db,
+            db,
             &format!("ref-delete-{suffix}"),
             &format!("ref-delete-{suffix}@example.invalid"),
             "",
@@ -2272,7 +2329,7 @@ mod tests {
         .expect("create repository owner");
         let repo_name = format!("ref-delete-{suffix}");
         let repo = crate::repo::service::create_repo(
-            &db, owner.id, &repo_name, None, false, &repo_root, None,
+            db, owner.id, &repo_name, None, false, &repo_root, None,
         )
         .await
         .expect("create repository");
@@ -2285,7 +2342,7 @@ mod tests {
             path: repo_path,
             default_branch: "main".to_string(),
         });
-        (db, sandbox, target)
+        (sandbox, target)
     }
 
     async fn active_ref_graph(
@@ -2984,6 +3041,475 @@ mod tests {
             "the stale hook must be visible to operators: {}",
             logs.rendered()
         );
+    }
+
+    /// Runs a `pull_request` workflow of one pipeline row for every commit.
+    struct PullRequestCi;
+
+    impl CiTrigger for PullRequestCi {
+        fn has_ci_config(&self, _repo_path: &Path, _commit_sha: &str) -> bool {
+            true
+        }
+
+        fn has_workflow_for_event(&self, _query: crate::ci::WorkflowEventQuery<'_>) -> bool {
+            true
+        }
+
+        fn trigger_pipeline<'a>(
+            &'a self,
+            params: crate::ci::TriggerPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<i64>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+                    params.db,
+                    params.repo_id,
+                    params.commit_sha,
+                    params.ref_name,
+                    params.trigger_type,
+                    params.triggered_by,
+                )
+                .await?;
+                Ok(pipeline.id)
+            })
+        }
+
+        fn resume_pipeline<'a>(
+            &'a self,
+            _params: crate::ci::ResumePipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
+        {
+            unreachable!("the test never resumes a pipeline")
+        }
+    }
+
+    /// Pull requests `1` and `2` are open from `feature`, which is at `tip`
+    /// while their rows are at `recorded`.
+    struct Lag {
+        db: DatabaseConnection,
+        _sandbox: tempfile::TempDir,
+        worktree: tempfile::TempDir,
+        target: Arc<HookTarget>,
+        repo_root: PathBuf,
+        recorded: String,
+        tip: String,
+    }
+
+    impl Lag {
+        async fn new(db: DatabaseConnection) -> Self {
+            use rg_db::entities::{pull_request, webhook};
+            use sea_orm::ActiveModelTrait;
+
+            let (sandbox, target) = target_in(&db, "lag").await;
+            let repo_root = target
+                .path
+                .parent()
+                .and_then(Path::parent)
+                .expect("target path is rooted under owner/repository")
+                .to_path_buf();
+            let worktree = tempfile::tempdir().expect("create worktree");
+            let path = worktree.path().to_str().unwrap();
+            git(&["init", "-q", "-b", "feature", path], None);
+            let mut lag = Self {
+                db,
+                _sandbox: sandbox,
+                worktree,
+                target,
+                repo_root,
+                recorded: String::new(),
+                tip: String::new(),
+            };
+            lag.recorded = lag.push("recorded");
+            lag.tip = lag.push("tip");
+
+            let author = lag.target.personal_owner_id.expect("a personal repository");
+            let now = chrono::Utc::now();
+            for (number, base) in [(1, "main"), (2, "next")] {
+                rg_db::ops::pull_request_ops::create(
+                    &lag.db,
+                    pull_request::ActiveModel {
+                        repo_id: Set(lag.target.repo_id),
+                        number: Set(number),
+                        title: Set(format!("into {base}")),
+                        state: Set("open".to_string()),
+                        is_draft: Set(false),
+                        auto_merge_enabled: Set(true),
+                        auto_merge_strategy: Set(Some("merge".to_string())),
+                        auto_merge_enabled_by_id: Set(Some(author)),
+                        auto_merge_enabled_at: Set(Some(now)),
+                        author_id: Set(author),
+                        head_branch: Set("feature".to_string()),
+                        base_branch: Set(base.to_string()),
+                        head_sha: Set(Some(lag.recorded.clone())),
+                        head_is_external: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("open a pull request");
+            }
+            // Nothing may be delivered there; that it was tried is recorded.
+            webhook::ActiveModel {
+                repo_id: Set(lag.target.repo_id),
+                scope_kind: Set("repo".to_string()),
+                scope_id: Set(lag.target.repo_id),
+                url: Set("http://127.0.0.1:9/".to_string()),
+                content_type: Set("json".to_string()),
+                active: Set(true),
+                events: Set("pull_request.synchronize".to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(&lag.db)
+            .await
+            .expect("configure a webhook");
+            lag
+        }
+
+        /// A new commit on the branch, without the hooks a push would run.
+        fn push(&self, message: &str) -> String {
+            git(
+                &[
+                    "-c",
+                    "user.name=Lag",
+                    "-c",
+                    "user.email=lag@example.invalid",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    message,
+                ],
+                Some(self.worktree.path()),
+            );
+            git(
+                &["push", "-q", self.target.path.to_str().unwrap(), "feature"],
+                Some(self.worktree.path()),
+            );
+            git(&["rev-parse", "HEAD"], Some(self.worktree.path()))
+        }
+
+        fn server(&self) -> PostPushContext {
+            PostPushContext {
+                repo_root: self.repo_root.clone(),
+                docker_enabled: false,
+                external_runners: false,
+                allow_host_runner: false,
+                jwt_secret: None,
+                encryption_key: None,
+                smtp_config: None,
+                ci_engine: Arc::new(PullRequestCi),
+                external_url: None,
+                notifier: None,
+                delivery_tracker: crate::task_tracker::TaskTracker::new(),
+                write_pool: None,
+                storage_limits: Default::default(),
+            }
+        }
+
+        fn catch_up(&self, server: &PostPushContext, from: &str, to: &str) {
+            server.spawn_unpushed_moves(
+                &self.db,
+                self.target.owner.clone(),
+                self.target.name.clone(),
+                vec![branch_move(from, to)],
+                RefMoveOrigin::HeadCatchUp,
+            );
+        }
+
+        /// The hooks of the push that moved the branch.
+        async fn hooks_of_the_push(&self, from: &str, to: &str) {
+            self.server()
+                .run(
+                    &self.db,
+                    &self.target.path,
+                    &self.target.owner,
+                    &self.target.name,
+                    self.target.personal_owner_id,
+                    &[branch_move(from, to)],
+                )
+                .await;
+        }
+
+        async fn heads(&self) -> Vec<Option<String>> {
+            rg_db::entities::pull_request::Entity::find()
+                .order_by_asc(rg_db::entities::pull_request::Column::Number)
+                .all(&self.db)
+                .await
+                .expect("read the pull requests")
+                .into_iter()
+                .map(|pr| pr.head_sha)
+                .collect()
+        }
+
+        /// What the webhook was told, once nothing is on its way any more: the
+        /// number of a pull request and its new head.
+        async fn announced(&self) -> Vec<(i64, String)> {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !crate::task_tracker::delivery_tracker().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the deliveries end");
+            let mut announced: Vec<_> = rg_db::entities::webhook_delivery::Entity::find()
+                .all(&self.db)
+                .await
+                .expect("read the deliveries")
+                .into_iter()
+                .map(|delivery| {
+                    let payload: serde_json::Value =
+                        serde_json::from_str(&delivery.request_payload.expect("a payload"))
+                            .expect("the payload is JSON");
+                    (
+                        payload["pull_request"]["number"].as_i64().unwrap(),
+                        payload["head_sha"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+            announced.sort();
+            announced
+        }
+
+        /// The same of the pipelines of the pull requests.
+        async fn run(&self) -> Vec<(i64, String)> {
+            let mut run: Vec<_> = rg_db::entities::pipeline::Entity::find()
+                .all(&self.db)
+                .await
+                .expect("read the pipelines")
+                .into_iter()
+                .filter_map(|pipeline| {
+                    let number = pipeline
+                        .ref_name
+                        .strip_prefix("refs/pull/")?
+                        .strip_suffix("/head")?
+                        .parse()
+                        .ok()?;
+                    Some((number, pipeline.commit_sha))
+                })
+                .collect();
+            run.sort();
+            run
+        }
+    }
+
+    fn branch_move(from: &str, to: &str) -> RefUpdate {
+        RefUpdate {
+            old_sha: from.to_string(),
+            new_sha: to.to_string(),
+            refname: "refs/heads/feature".to_string(),
+            status: "ok".to_string(),
+            message: String::new(),
+        }
+    }
+
+    fn both_at(head: &str) -> Vec<(i64, String)> {
+        vec![(1, head.to_string()), (2, head.to_string())]
+    }
+
+    /// Every server goes over the pull requests once a day, and two of them may
+    /// find the same lag. What a new head owes is owed once: whoever moved the
+    /// row to it starts that, not whoever noticed.
+    ///
+    /// Two pull requests are open from the branch, and each is a finding of its
+    /// own, so one pass alone comes to the branch twice.
+    #[tokio::test]
+    async fn two_servers_that_find_one_lagging_head_announce_it_once() {
+        use rg_db::entities::{pr_event, pull_request};
+
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let repository = rg_db::ops::repo_ops::find_by_id(&lag.db, lag.target.repo_id)
+            .await
+            .expect("read the repository")
+            .expect("the repository exists");
+        let lagging =
+            crate::pull_request::held_commits::lagging_heads(&lag.db, &lag.repo_root, &repository)
+                .await
+                .expect("look for lagging heads");
+        assert_eq!(lagging.len(), 2, "{lagging:?}");
+
+        let servers = [lag.server(), lag.server()];
+        // Both have waited, looked again and found the same.
+        for server in &servers {
+            for head in &lagging {
+                assert_eq!(head.tip, lag.tip);
+                lag.catch_up(server, &lag.recorded, &head.tip);
+            }
+        }
+        for server in &servers {
+            server.delivery_tracker.close();
+            server.delivery_tracker.wait().await;
+        }
+
+        for pr in pull_request::Entity::find()
+            .all(&lag.db)
+            .await
+            .expect("read")
+        {
+            assert_eq!(pr.head_sha.as_deref(), Some(lag.tip.as_str()));
+            assert_eq!(pr.state, "open");
+            assert!(
+                !pr.auto_merge_enabled,
+                "the consent given for the old head was carried over to the new one"
+            );
+        }
+        assert_eq!(
+            lag.announced().await,
+            both_at(&lag.tip),
+            "a head that moved once was announced more than once"
+        );
+        assert_eq!(
+            lag.run().await,
+            both_at(&lag.tip),
+            "one commit of a pull request was run more than once"
+        );
+        let withdrawn = pr_event::Entity::find()
+            .all(&lag.db)
+            .await
+            .expect("read the timelines")
+            .into_iter()
+            .filter(|event| event.event_type == "auto_merge_disabled")
+            .count();
+        assert_eq!(withdrawn, 2);
+    }
+
+    /// The branch goes on between the look that found the lag and the run that
+    /// closes it. The hooks of that push owe the pull requests its commit; if they
+    /// are lost as well, the next look finds that lag. Whichever it is, the commit
+    /// is announced and run once.
+    #[tokio::test]
+    async fn a_commit_pushed_before_the_catch_up_is_announced_once() {
+        for hooks_are_lost in [false, true] {
+            let lag = Lag::new(migrated_memory_database().await).await;
+            let latest = lag.push("pushed meanwhile");
+            let server = lag.server();
+            lag.catch_up(&server, &lag.recorded, &lag.tip);
+            server.delivery_tracker.close();
+            server.delivery_tracker.wait().await;
+
+            if hooks_are_lost {
+                let next_look = lag.server();
+                if lag.heads().await != [Some(latest.clone()), Some(latest.clone())] {
+                    lag.catch_up(&next_look, &lag.recorded, &latest);
+                }
+                next_look.delivery_tracker.close();
+                next_look.delivery_tracker.wait().await;
+            } else {
+                lag.hooks_of_the_push(&lag.tip, &latest).await;
+            }
+
+            assert_eq!(
+                (lag.announced().await, lag.run().await),
+                (both_at(&latest), both_at(&latest)),
+                "announced and run; hooks lost: {hooks_are_lost}"
+            );
+        }
+    }
+
+    /// The branch goes on after the catch-up has moved the rows, and the hooks of
+    /// that push are done before it looks at the branch again.
+    #[tokio::test]
+    async fn a_commit_pushed_during_the_catch_up_is_announced_once() {
+        // More than one connection: the catch-up is stopped where it stands, and
+        // has one of its own then.
+        let directory = tempfile::tempdir().expect("create a directory for the database");
+        let path = directory.path().join("lag.db");
+        crate::test_support::write_migrated_database(&path).await;
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+            .await
+            .expect("connect to the database");
+        let lag = Lag::new(db).await;
+        // Without a consent to withdraw the rows are the last it writes, so it is not
+        // stopped in the middle of a transaction.
+        lag.db
+            .execute_unprepared("UPDATE pull_requests SET auto_merge_enabled = 0")
+            .await
+            .expect("take the consent back");
+
+        let server = lag.server();
+        let update = [branch_move(&lag.recorded, &lag.tip)];
+        let params = PostPushParams {
+            db: &lag.db,
+            repo_path: &lag.target.path,
+            repo_root: &server.repo_root,
+            owner: &lag.target.owner,
+            repo_name: &lag.target.name,
+            pusher_id: None,
+            origin: PushOrigin::default(),
+            docker_enabled: false,
+            external_runners: false,
+            allow_host_runner: false,
+            jwt_secret: None,
+            encryption_key: None,
+            notifier: None,
+            smtp_config: &server.smtp_config,
+            ci_engine: &*server.ci_engine,
+            external_url: None,
+            delivery_tracker: &server.delivery_tracker,
+            write_pool: None,
+            storage_limits: Default::default(),
+        };
+        let mut catch_up = Box::pin(run_ref_move_hooks(
+            &params,
+            &update,
+            RefMoveOrigin::HeadCatchUp,
+        ));
+        let moved = [Some(lag.tip.clone()), Some(lag.tip.clone())];
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while lag.heads().await != moved {
+                assert!(futures::poll!(&mut catch_up).is_pending());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the catch-up moves the rows");
+
+        let latest = lag.push("pushed meanwhile");
+        lag.hooks_of_the_push(&lag.tip, &latest).await;
+        catch_up.await;
+
+        assert_eq!(
+            (lag.announced().await, lag.run().await),
+            (both_at(&latest), both_at(&latest)),
+            "announced and run"
+        );
+    }
+
+    /// Who pushed what a catch-up finds is asked of the record of the pushes, and
+    /// the consent to merge goes only where that has no answer.
+    #[tokio::test]
+    async fn a_catch_up_keeps_the_consent_a_recorded_push_would_have_kept() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let author = lag.target.personal_owner_id;
+        rg_db::ops::branch_push_ops::record(
+            &lag.db,
+            lag.target.repo_id,
+            "refs/heads/feature",
+            &lag.tip,
+            author,
+            None,
+            None,
+        )
+        .await
+        .expect("record the push");
+        let server = lag.server();
+        lag.catch_up(&server, &lag.recorded, &lag.tip);
+        server.delivery_tracker.close();
+        server.delivery_tracker.wait().await;
+
+        assert_eq!(lag.announced().await, both_at(&lag.tip));
+        let withdrawn = rg_db::entities::pr_event::Entity::find()
+            .all(&lag.db)
+            .await
+            .expect("read the timelines")
+            .into_iter()
+            .filter(|event| event.event_type == "auto_merge_disabled")
+            .count();
+        assert_eq!(withdrawn, 0, "the consent of a maintainer was withdrawn");
     }
 
     /// The hooks run auto-merge, auto-merge moves a branch, and that move is fed

@@ -6784,6 +6784,24 @@ impl GemBuilds {
     }
 
     async fn push_file(&self, gem: Vec<u8>, platform: &str) {
+        let (status, said) = self.try_push(gem).await;
+        assert_eq!(status, StatusCode::CREATED, "push of {platform}: {said}");
+    }
+
+    /// Two builds under one file name, as a registry may still hold them from
+    /// before it refused the second.
+    async fn push_under_a_taken_name(&self, gem: Vec<u8>, taken: &str) {
+        let rename = |from: &str, to: &str| {
+            format!("UPDATE package_files SET filename = '{to}' WHERE filename = '{from}'")
+        };
+        let aside = rename(taken, "aside.gem");
+        self.db.execute_unprepared(&aside).await.unwrap();
+        self.push_file(gem, taken).await;
+        let back = rename("aside.gem", taken);
+        self.db.execute_unprepared(&back).await.unwrap();
+    }
+
+    async fn try_push(&self, gem: Vec<u8>) -> (StatusCode, String) {
         let pushed = self
             .client
             .post(route_url(
@@ -6795,9 +6813,7 @@ impl GemBuilds {
             .send()
             .await
             .unwrap();
-        let status = pushed.status();
-        let said = pushed.text().await.unwrap();
-        assert_eq!(status, StatusCode::CREATED, "push of {platform}: {said}");
+        (pushed.status(), pushed.text().await.unwrap())
     }
 
     /// The download `gem install` makes for one platform.
@@ -6812,6 +6828,20 @@ impl GemBuilds {
             .await
             .unwrap();
         (response.status(), response.bytes().await.unwrap().to_vec())
+    }
+
+    async fn assert_bytes(&self, filename: &str, gem: &[u8], when: &str) {
+        let response = self
+            .client
+            .get(package_url(&self.base, &["rubygems", "gems", filename]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{filename}, {when}");
+        assert!(
+            response.bytes().await.unwrap() == gem,
+            "{filename}, {when}, is another build's file"
+        );
     }
 
     async fn assert_served(&self, platform: &str, when: &str) {
@@ -6981,6 +7011,100 @@ async fn yanking_one_build_of_a_gem_keeps_the_others_on_offer() {
     );
 }
 
+/// A `.gem` of `matrix-multi`; no two of them have the same bytes.
+fn numbered_gem(number: &str, platform: &str) -> Vec<u8> {
+    let metadata =
+        format!("name: matrix-multi\nversion: {number}\nplatform: {platform}\nsummary: {number}\n");
+    tar_archive(&[("metadata.gz", &gzip(metadata.as_bytes()))])
+}
+
+/// `gem` asks for a file by the name it makes out of number and platform, and
+/// two builds can have one: `1.0.0-java`, and `1.0.0` built for `java`. The
+/// first of them used to be sent whichever was meant (card_0ab05e7331bd).
+#[tokio::test]
+async fn a_gem_file_name_never_opens_another_build() {
+    const SHARED: &str = "matrix-multi-1.0.0-java.gem";
+    let gems = GemBuilds::pushed(&[]).await;
+    let (as_number, as_platform) = (
+        numbered_gem("1.0.0-java", "ruby"),
+        numbered_gem("1.0.0", "java"),
+    );
+    gems.push_file(as_number.clone(), "ruby").await;
+
+    // The second build is refused by name, and leaves nothing behind.
+    let (status, said) = gems.try_push(as_platform.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert!(said.contains(SHARED), "{said}");
+    gems.assert_bytes(SHARED, &as_number, "alone").await;
+
+    // A registry that has both from before.
+    gems.push_under_a_taken_name(as_platform.clone(), SHARED)
+        .await;
+    let get = |url: reqwest::Url| {
+        let client = gems.client.clone();
+        async move {
+            let answer = client.get(url).send().await.unwrap();
+            (answer.status(), answer.bytes().await.unwrap().to_vec())
+        }
+    };
+    let native = package_url(&gems.base, &["rubygems", "gems", SHARED]);
+    let quick = package_url(
+        &gems.base,
+        &[
+            "rubygems",
+            "quick",
+            "Marshal.4.8",
+            "matrix-multi-1.0.0-java.gemspec.rz",
+        ],
+    );
+    let shared = [&native, &quick];
+    for url in shared {
+        let (status, said) = get(url.clone()).await;
+        let said = String::from_utf8_lossy(&said);
+        assert_eq!(status, StatusCode::CONFLICT, "{url}: {said}");
+        assert!(said.contains("version_id="), "{url}: {said}");
+    }
+
+    // The gem's page still leads to each of the two.
+    let info = gems.gem_info().await;
+    let listed = info["versions"].as_object().unwrap();
+    assert_eq!(listed.len(), 2, "{info}");
+    for build in listed.values() {
+        let url = build["gem_uri"].as_str().unwrap();
+        let (status, bytes) = get(url.parse().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{url}");
+        let meant = match build["platform"].as_str().unwrap() {
+            "java" => &as_platform,
+            _ => &as_number,
+        };
+        assert!(&bytes == meant, "{url} is another build's file");
+        assert_eq!(build["sha"], hex::encode(sha2::Sha256::digest(&bytes)));
+    }
+
+    // Taking one off the offer leaves the name to the other.
+    let yanked = gems
+        .client
+        .delete(package_url(
+            &gems.base,
+            &["rubygems", "api", "v1", "gems", "yank"],
+        ))
+        .header(reqwest::header::AUTHORIZATION, gems.token.clone())
+        .form(&[
+            ("gem_name", "matrix-multi"),
+            ("version", "1.0.0"),
+            ("platform", "java"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(yanked.status(), StatusCode::OK);
+    gems.assert_bytes(SHARED, &as_number, "the other yanked")
+        .await;
+    assert_eq!(get(quick.clone()).await.0, StatusCode::OK);
+    let info = gems.gem_info().await;
+    assert_eq!(info["versions"]["1.0.0-java"]["gem_uri"], native.as_str());
+}
+
 /// A dash may be part of a gem's number, so `1.0.0-java` is one release as a
 /// number and another as `1.0.0` built for `java`. And a number stored before
 /// numbers were checked can be any text at all, also one that looks like the way
@@ -6995,14 +7119,14 @@ async fn every_address_of_a_gem_build_is_that_builds_own() {
         ("1.0.0", "ruby"),
         ("9.9.9", "ruby"),
     ] {
-        let metadata = format!(
-            "name: matrix-multi\nversion: {number}\nplatform: {platform}\nsummary: {number}\n"
-        );
-        gems.push_file(
-            tar_archive(&[("metadata.gz", &gzip(metadata.as_bytes()))]),
-            platform,
-        )
-        .await;
+        let gem = numbered_gem(number, platform);
+        match (number, platform) {
+            ("1.0.0", "java") => {
+                gems.push_under_a_taken_name(gem, "matrix-multi-1.0.0-java.gem")
+                    .await;
+            }
+            _ => gems.push_file(gem, platform).await,
+        }
     }
     let read = |url: reqwest::Url| {
         let client = gems.client.clone();

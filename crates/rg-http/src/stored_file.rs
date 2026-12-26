@@ -1,5 +1,6 @@
 //! The one way a stored file with a recorded digest is sent: a package, a
-//! release asset, a layer of an image, an LFS object (card_7f8ab4b604e2).
+//! release asset, a layer of an image, an LFS object (card_7f8ab4b604e2), a CI
+//! artifact, a CI cache and an attachment (card_f89ce2864929).
 //!
 //! **The whole file** is hashed as it goes out, and its last piece is held back
 //! until the digest is known (`http_stream::sha256_verified_stream`). Of a
@@ -27,8 +28,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use crate::http_stream::{
-    buffered_body_with_idle, reader_body_with_idle, sha256_verified_stream_then,
-    RESPONSE_CHUNK_BYTES,
+    buffered_body_with_idle, reader_body_with_idle, sha256_verified_stream, RESPONSE_CHUNK_BYTES,
 };
 
 /// How many files are remembered as checked.
@@ -488,10 +488,9 @@ impl CheckedFiles {
             Some(digest) => {
                 let checked = self.clone();
                 let noted = digest.clone();
-                let content =
-                    sha256_verified_stream_then(content, digest, file.what, move |size| {
-                        checked.note(id, &noted, size);
-                    });
+                let content = sha256_verified_stream(content, digest, file.what, move |size| {
+                    checked.note(id, &noted, size);
+                });
                 body_of(content.boxed(), idle_secs)
             }
         };

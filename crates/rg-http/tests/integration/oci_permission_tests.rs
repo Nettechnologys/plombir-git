@@ -204,7 +204,11 @@ async fn every_scope_parameter_is_granted_on_its_own() {
     };
     let mounted = mount("oci_scopes/neighbour").await.unwrap();
     assert_eq!(mounted.status(), 201, "{}", mounted.text().await.unwrap());
-    assert_eq!(mount("oci_stranger/secret").await.unwrap().status(), 401);
+    // Not granted, so not mounted: an ordinary upload begins, and it does not
+    // say why.
+    let refused = mount("oci_stranger/secret").await.unwrap();
+    assert_eq!(refused.status(), 202);
+    assert!(!refused.headers().contains_key("docker-content-digest"));
 
     // Every scope is a permission check, so one request cannot ask for any
     // number of them.

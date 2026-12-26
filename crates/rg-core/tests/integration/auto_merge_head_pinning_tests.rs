@@ -750,7 +750,7 @@ pub(crate) mod fork_auto_merge_approval_tests {
         git(&["push", "-q", "origin", "feature"], Some(path));
         let h1 = rev_parse(path, "HEAD");
         rg_core::pull_request::refresh_open_heads(&f.db, fork.id, "feature", Some(&h1), |_| {
-            std::future::ready(Ok(()))
+            std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands))
         })
         .await
         .unwrap();
@@ -789,7 +789,7 @@ pub(crate) mod fork_auto_merge_approval_tests {
         let h2 = rev_parse(path, "HEAD");
         assert_ne!(h1, h2);
         rg_core::pull_request::refresh_open_heads(&f.db, fork.id, "feature", Some(&h2), |_| {
-            std::future::ready(Ok(()))
+            std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands))
         })
         .await
         .unwrap();
@@ -917,15 +917,22 @@ pub(crate) mod fork_auto_merge_approval_tests {
             .await
             .unwrap());
 
-        rg_core::pull_request::disarm_merges_after_head_move(
+        rg_core::pull_request::refresh_open_heads(
             &f.db,
-            &f.repo_root,
-            &attempt,
-            rg_core::pull_request::UnconsentedHeadMove::WithoutBaseWriteAccess {
-                pusher_id: Some(attempt.author_id),
+            attempt.head_repo_id.unwrap(),
+            "feature",
+            Some(&"1".repeat(40)),
+            |_| {
+                std::future::ready(Ok(rg_core::pull_request::HeadConsent::Withdrawn {
+                    cause: rg_core::pull_request::UnconsentedHeadMove::WithoutBaseWriteAccess {
+                        pusher_id: Some(attempt.author_id),
+                    },
+                    repo_root: &f.repo_root,
+                }))
             },
         )
-        .await;
+        .await
+        .unwrap();
         pull_request_ops::restore_auto_merge(&f.db, &attempt)
             .await
             .unwrap();

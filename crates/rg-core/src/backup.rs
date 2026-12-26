@@ -292,7 +292,25 @@ async fn run_backup_once_with_pruner(
     config: &DbBackupConfig,
     prune: impl FnOnce(&Path, usize, Duration) -> (usize, usize),
 ) -> anyhow::Result<BackupResult> {
-    run_backup_once_with_ops(db, config, snapshot_size, prune).await
+    run_backup_once_with_ops(db, config, sync_to_disk, snapshot_size, prune).await
+}
+
+/// The two things that must reach the disk before an older snapshot goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sync {
+    /// The snapshot at its temporary name: SQLite does not sync the file
+    /// `VACUUM INTO` writes.
+    Contents,
+    /// The final name, which the directory holds.
+    Name,
+}
+
+async fn sync_to_disk(what: Sync, path: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || match what {
+        Sync::Contents => crate::platform::fs::sync_file(&path),
+        Sync::Name => crate::platform::fs::sync_directory_of(&path),
+    })
+    .await?
 }
 
 async fn snapshot_size(path: PathBuf) -> std::io::Result<u64> {
@@ -301,13 +319,16 @@ async fn snapshot_size(path: PathBuf) -> std::io::Result<u64> {
         .map(|metadata| metadata.len())
 }
 
-async fn run_backup_once_with_ops<M, MFut, P>(
+async fn run_backup_once_with_ops<S, SFut, M, MFut, P>(
     db: &DatabaseConnection,
     config: &DbBackupConfig,
+    sync: S,
     measure_snapshot: M,
     prune: P,
 ) -> anyhow::Result<BackupResult>
 where
+    S: Fn(Sync, PathBuf) -> SFut,
+    SFut: Future<Output = std::io::Result<()>>,
     M: FnOnce(PathBuf) -> MFut,
     MFut: Future<Output = std::io::Result<u64>>,
     P: FnOnce(&Path, usize, Duration) -> (usize, usize),
@@ -379,10 +400,24 @@ where
         }
     };
 
+    // Older snapshots are deleted below. While this one is in memory only, a
+    // power loss would leave neither (card_6bfc2c373eca).
+    if let Err(error) = sync(Sync::Contents, temp_path.clone()).await {
+        discard_file_async("partial database backup", &temp_path).await;
+        return Err(backup_path_error(
+            "completed database backup",
+            &temp_path,
+            error,
+        ));
+    }
+
     if let Err(error) = tokio::fs::rename(&temp_path, &path).await {
         discard_file_async("partial database backup", &temp_path).await;
         return Err(backup_path_error("backup file", &path, error));
     }
+    sync(Sync::Name, path.clone())
+        .await
+        .map_err(|error| backup_path_error("backup file", &path, error))?;
 
     let (pruned, prune_failures) = prune(&config.dir, config.keep_last, config.period());
     Ok(BackupResult {
@@ -526,7 +561,7 @@ mod tests {
     use super::{
         ensure_backup_dir, initial_delay, is_scheduled_snapshot, newest_snapshot,
         prune_snapshot_entries, prune_snapshots, run_backup_once, run_backup_once_with_ops,
-        run_backup_once_with_pruner, DbBackupConfig,
+        run_backup_once_with_pruner, snapshot_size, sync_to_disk, DbBackupConfig, Sync,
     };
     use sea_orm::ConnectionTrait;
     use std::sync::{Arc, Mutex};
@@ -865,6 +900,60 @@ mod tests {
         assert_eq!((result.pruned, result.prune_failures), (0, 1));
     }
 
+    /// What is synced, when, and what a failure of it leaves: an older snapshot
+    /// goes only after the new one is on the disk (card_6bfc2c373eca).
+    #[tokio::test]
+    async fn an_older_snapshot_goes_only_after_the_new_one_is_on_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("test.db").display());
+        let db = connect_test_db(&db_url).await;
+        seed_marker_table(&db, "before-backup").await;
+        let config = DbBackupConfig::with_dir(dir.path().join("backups"));
+
+        for (failing, synced, left) in [
+            (None, vec![Sync::Contents, Sync::Name], 1),
+            (Some(Sync::Contents), vec![Sync::Contents], 0),
+            (Some(Sync::Name), vec![Sync::Contents, Sync::Name], 1),
+        ] {
+            let before = std::fs::read_dir(&config.dir).map_or(0, |dir| dir.count());
+            let calls = Mutex::new(Vec::new());
+            let result = run_backup_once_with_ops(
+                &db,
+                &config,
+                |what, path| {
+                    // The name that is synced is on the file by then.
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    assert!(path.is_file(), "{what:?}: {name}");
+                    assert_eq!(is_scheduled_snapshot(&name), what == Sync::Name, "{name}");
+                    calls.lock().unwrap().push(what);
+                    let refused = failing == Some(what);
+                    async move {
+                        if refused {
+                            return Err(std::io::Error::other("synthetic sync failure"));
+                        }
+                        sync_to_disk(what, path).await
+                    }
+                },
+                snapshot_size,
+                |_, _, _| {
+                    assert_eq!(failing, None, "old snapshots go after a failed sync");
+                    assert_eq!(*calls.lock().unwrap(), synced, "rotation came too early");
+                    (0, 0)
+                },
+            )
+            .await;
+
+            assert_eq!(
+                result.is_err(),
+                failing.is_some(),
+                "{failing:?}: {result:?}"
+            );
+            assert_eq!(*calls.lock().unwrap(), synced, "{failing:?}");
+            let after = std::fs::read_dir(&config.dir).unwrap().count();
+            assert_eq!(after - before, left, "{failing:?}");
+        }
+    }
+
     /// A completed temp snapshot is not a successful backup until its size can
     /// be measured. The metadata error must keep its errno and path, and the
     /// unpublished temp file must follow the same cleanup policy as a failed
@@ -882,6 +971,7 @@ mod tests {
         let error = run_backup_once_with_ops(
             &db,
             &config,
+            sync_to_disk,
             move |path| async move {
                 assert!(path.is_file());
                 *captured_path.lock().unwrap() = Some(path);

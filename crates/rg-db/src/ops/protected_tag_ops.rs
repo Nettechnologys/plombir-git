@@ -70,6 +70,11 @@ async fn create_with_push_grants_once(
         .await
         .context("db: begin protected tag grant write")?;
     let result: Result<Model> = async {
+        user_grants::lock_principals(
+            &transaction,
+            allowed_user_ids.as_deref().unwrap_or_default(),
+        )
+        .await?;
         let created = model
             .insert(&transaction)
             .await
@@ -135,6 +140,7 @@ async fn update_with_push_grants_once(
         .begin()
         .await
         .context("db: begin protected tag grant update")?;
+    user_grants::lock_principals(&transaction, &allowed_user_ids).await?;
     Entity::update_many()
         .col_expr(
             protected_tag::Column::UpdatedAt,

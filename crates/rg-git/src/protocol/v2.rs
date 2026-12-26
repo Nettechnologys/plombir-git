@@ -674,7 +674,11 @@ async fn handle_ls_refs<W: AsyncWrite + Unpin>(
     let repo_path = repo_path.to_path_buf();
     let ref_patterns = ref_patterns.to_vec();
     let ref_data = crate::ref_advertisement::run_blocking_ref_read(move || {
-        let advertisement = crate::ref_advertisement::collect_for_clients(&repo_path)
+        // Opened once for the whole answer: a repository may have thousands of
+        // tags to peel.
+        let repo = crate::ref_advertisement::open(&repo_path)
+            .context("failed to collect references for ls-refs")?;
+        let advertisement = crate::ref_advertisement::collect_for_clients_from(&repo, &repo_path)
             .context("failed to collect references for ls-refs")?;
 
         let mut ref_entries: Vec<(String, String, Option<String>)> = Vec::new();
@@ -725,7 +729,7 @@ async fn handle_ls_refs<W: AsyncWrite + Unpin>(
 
             // Append peeled SHA for annotated tags if client requested
             if peel && refname.starts_with("refs/tags/") {
-                let peeled = get_tag_peel(&repo_path, sha)
+                let peeled = get_tag_peel(&repo, sha)
                     .with_context(|| format!("failed to peel advertised tag `{refname}`"))?;
                 // Only append if the peeled SHA differs from the tag object SHA
                 // (i.e., it's actually an annotated tag pointing to a commit)
@@ -1537,9 +1541,7 @@ where
 }
 
 /// Get the peel (dereferenced) SHA of a tag using gix API.
-fn get_tag_peel(repo_path: &Path, sha: &str) -> Result<String> {
-    let repo = crate::repository::open(repo_path)
-        .context("failed to open repository while peeling a tag")?;
+fn get_tag_peel(repo: &gix::Repository, sha: &str) -> Result<String> {
     let object_id = gix::ObjectId::from_hex(sha.as_bytes())
         .context("advertised tag has an invalid object id")?;
 
@@ -1722,6 +1724,54 @@ mod tests {
         assert!(format!("{error:#}").contains("failed to read HEAD"));
     }
 
+    /// card_b66ea260e2d8: the repository was opened again for every tag, which
+    /// was most of the answer's time in one with thousands of them.
+    #[tokio::test]
+    async fn ls_refs_opens_the_repository_once_however_many_tags_it_peels() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = crate::test_support::repository_with_server_private_refs(dir.path());
+        let repo = crate::repository::open(&repo_path).unwrap();
+        let target = repo
+            .find_reference("refs/heads/main")
+            .unwrap()
+            .id()
+            .detach();
+        for number in 0..30 {
+            let tag = gix::objs::Tag {
+                target,
+                target_kind: gix::objs::Kind::Blob,
+                name: format!("annotated-{number}").into(),
+                tagger: None,
+                message: "annotated".into(),
+                signature: None,
+            };
+            let id = repo.write_object(&tag).unwrap().detach();
+            std::fs::write(
+                repo_path.join(format!("refs/tags/annotated-{number}")),
+                format!("{id}\n"),
+            )
+            .unwrap();
+        }
+        crate::test_support::usage::take_openings(&repo_path);
+
+        let mut output = Vec::new();
+        handle_ls_refs(&repo_path, &mut output, &[], true, true, true, &[])
+            .await
+            .unwrap();
+
+        assert_eq!(crate::test_support::usage::take_openings(&repo_path), 1);
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(
+            output.matches(&format!(" peeled:{target}")).count(),
+            30,
+            "{output}"
+        );
+        assert!(
+            crate::test_support::server_private_refs_in(&output).is_empty(),
+            "{output}"
+        );
+    }
+
     #[tokio::test]
     async fn ls_refs_peels_an_annotated_tag_before_writing_the_response() {
         let dir = tempfile::tempdir().unwrap();
@@ -1791,8 +1841,9 @@ mod tests {
         let repo_path = dir.path().join("unborn.git");
         gix::init_bare(&repo_path).unwrap();
 
-        let error =
-            get_tag_peel(&repo_path, "0000000000000000000000000000000000000000").unwrap_err();
+        let repo = crate::repository::open(&repo_path).unwrap();
+
+        let error = get_tag_peel(&repo, "0000000000000000000000000000000000000000").unwrap_err();
 
         assert!(format!("{error:#}").contains("failed to read advertised tag object"));
     }

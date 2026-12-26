@@ -13,6 +13,7 @@ use crate::api::admin::InstanceAdmin;
 use crate::api::auth::SudoUser;
 use crate::api::repo_access::RepoAdmin;
 use crate::error::AppError;
+use crate::stored_file::{Asked, Packing, StoredFile};
 use crate::AppState;
 use utoipa::{IntoParams, ToSchema};
 
@@ -136,6 +137,14 @@ pub struct PollJobResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     egress: Option<rg_core::agent::egress::EgressPolicy>,
+    /// The caches and the artifact whose `if:` the runner answers between the
+    /// steps — `{after, uses, condition, env, matrix, does}`. A runner below
+    /// [`rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL`] does not read it, and runs
+    /// the job as it did before there were any; the job's log says what that
+    /// left undone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    actions: Vec<serde_json::Value>,
 }
 
 /// The job context as `pipeline_jobs.job_context` stores it.
@@ -146,11 +155,115 @@ struct StoredJobContext {
     #[serde(default)]
     outputs: std::collections::BTreeMap<String, String>,
     #[serde(default)]
+    env_outputs: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     services: Vec<serde_json::Value>,
     #[serde(default)]
     secrets: Option<std::collections::BTreeSet<String>>,
     #[serde(default)]
     token_scopes: Option<String>,
+    #[serde(default)]
+    actions: Vec<serde_json::Value>,
+    #[serde(default)]
+    settled_actions: Option<StoredSettledActions>,
+}
+
+/// The cache and the artifact of a job whose runner decides `actions` itself,
+/// each a key or a name, and the paths.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StoredSettledActions {
+    cache: Option<(String, Vec<String>)>,
+    artifact: Option<(String, Vec<String>)>,
+}
+
+impl StoredJobContext {
+    /// Whether one of the actions the job's runner decides on is a cache.
+    fn may_cache(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|action| action["does"].get("cache").is_some())
+    }
+
+    /// What the log of a job says that ran on a runner of `protocol`: where the
+    /// run was not what the workflow says, because such a runner does not know
+    /// how. `None` when it knows, or the job asks for none of it.
+    ///
+    /// Such a job is not kept from the runner. It ran there before the server
+    /// was upgraded, and it runs there as it did: a refusal would stop workflows
+    /// that work. What an older version refused to read at all is another
+    /// matter, and so is what an old runner would give away: see [`lacking`].
+    fn done_otherwise_by(&self, protocol: u32, steps: Option<&str>) -> Option<String> {
+        if protocol >= rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL {
+            return None;
+        }
+        let steps: Vec<serde_json::Value> = stored(steps);
+        let mut done = Vec::new();
+        for action in &self.actions {
+            let uses = action["uses"].as_str().unwrap_or_default();
+            if action["answered_before"] != true {
+                done.push(format!(
+                    "not run: {uses} (if: {}), for this runner cannot decide such an if:",
+                    action["condition"].as_str().unwrap_or_default()
+                ));
+            } else if action["does"].get("decided").is_none() {
+                // The runner went by the job's row, which knows nothing of the
+                // steps.
+                done.push(format!(
+                    "{uses} read the variables of the workflow's own env:, whatever a step \
+                     wrote to $GITHUB_ENV"
+                ));
+            }
+            if let Some(id) = action["id"].as_str() {
+                let read = format!("steps.{id}.");
+                let reads = |text: &serde_json::Value| text.to_string().contains(&read);
+                if steps.iter().any(reads)
+                    || self.outputs.values().any(|output| output.contains(&read))
+                {
+                    done.push(format!(
+                        "{read}* was empty, for this runner does not tell of {uses}"
+                    ));
+                }
+            }
+        }
+        if !self.env_outputs.is_empty() {
+            let names = self.env_outputs.keys().cloned().collect::<Vec<_>>();
+            done.push(format!(
+                "outputs: {} read the variables of the workflow's own env:, whatever a step \
+                 wrote to $GITHUB_ENV",
+                names.join(", ")
+            ));
+        }
+        if !self.outputs.is_empty() || !self.env_outputs.is_empty() {
+            done.push("if the job failed, its outputs: are empty".to_owned());
+        }
+        for step in &steps {
+            let condition = step["condition"].as_str().unwrap_or_default();
+            let differs = rg_core::ci::answered_otherwise_before(condition);
+            if !differs.is_empty() {
+                done.push(format!(
+                    "if: {condition} may have been answered otherwise. On this runner {}",
+                    differs.join("; ")
+                ));
+            }
+        }
+        if done.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "[plombir-git] The runner of this job is older than this server, and did not all of \
+             what the workflow says. Update plombir-git-runner.\n{}",
+            done.iter()
+                .map(|line| format!("[plombir-git] - {line}\n"))
+                .collect::<String>()
+        ))
+    }
+}
+
+/// Whether a job may restore and save a cache: it has one, or its runner may
+/// take one between the steps.
+fn has_a_cache(job: &rg_db::entities::pipeline_job::Model) -> bool {
+    job.cache_key.is_some() || stored::<StoredJobContext>(job.job_context.as_deref()).may_cache()
 }
 
 /// The artifact declaration as `pipeline_jobs.artifacts` stores it.
@@ -775,7 +888,7 @@ pub async fn poll_job(
                     )
                     .await?;
                     let (resp, encrypted_mask, run_token) =
-                        prepare_dispatch(&state, runner_id, job.clone()).await?;
+                        prepare_dispatch(&state, runner_id, protocol, job.clone()).await?;
                     // A runner that cannot hold an agent run's job to its
                     // allowlist would run it with an open network.
                     if resp.egress.is_some() && !confines_egress {
@@ -883,7 +996,9 @@ async fn settle_reached_jobs(state: &AppState, repo_id: i64) {
 }
 
 /// Expand every matrix of `repo_id` whose stage was reached, but those `seen`:
-/// one that could not be expanded is tried once a poll. A failure is the
+/// one that could not be expanded is tried once a poll. Each is carried to its
+/// end, for the poll that found it may be over in the middle, with a pipeline
+/// settled and nobody told. A failure is the
 /// expansion's own to report — the placeholder fails with the reason, or the
 /// error is logged here — and never the poll's: the runner asked for work,
 /// and other jobs may still be there to give it.
@@ -904,18 +1019,24 @@ async fn expand_ready_matrices(
         if !seen.insert(placeholder.id) {
             continue;
         }
-        match state
-            .ci_engine
-            .expand_deferred_matrix(&state.db, &placeholder)
-            .await
-        {
-            Ok(Some(pipeline)) => pipeline_finished(state, &pipeline, true).await,
-            Ok(None) => {}
-            Err(error) => tracing::error!(
-                job_id = placeholder.id,
+        let job_id = placeholder.id;
+        let polled = state.clone();
+        let expanded = state.tracked_ref_operation(async move {
+            let settled = polled
+                .ci_engine
+                .expand_deferred_matrix(&polled.db, &placeholder)
+                .await?;
+            if let Some(pipeline) = settled {
+                pipeline_finished(&polled, &pipeline, true).await;
+            }
+            Ok(())
+        });
+        if let Err(error) = expanded.await {
+            tracing::error!(
+                job_id,
                 error = %format!("{error:#}"),
                 "poll_job: a deferred matrix could not be expanded"
-            ),
+            );
         }
     }
 }
@@ -943,18 +1064,24 @@ async fn decide_ready_conditions(
         if !seen.insert(held.id) {
             continue;
         }
-        match state
-            .ci_engine
-            .decide_deferred_condition(&state.db, &held)
-            .await
-        {
-            Ok(Some(pipeline)) => pipeline_finished(state, &pipeline, true).await,
-            Ok(None) => {}
-            Err(error) => tracing::error!(
-                job_id = held.id,
+        let job_id = held.id;
+        let polled = state.clone();
+        let decided = state.tracked_ref_operation(async move {
+            let settled = polled
+                .ci_engine
+                .decide_deferred_condition(&polled.db, &held)
+                .await?;
+            if let Some(pipeline) = settled {
+                pipeline_finished(&polled, &pipeline, true).await;
+            }
+            Ok(())
+        });
+        if let Err(error) = decided.await {
+            tracing::error!(
+                job_id,
                 error = %format!("{error:#}"),
                 "poll_job: a held job could not be decided"
-            ),
+            );
         }
     }
 }
@@ -1011,6 +1138,11 @@ impl Lacking {
 /// What a runner of `protocol` lacks for `job`, read off the job's row alone,
 /// so a job can be passed over before anything is prepared for it. A column
 /// that cannot be read lacks nothing: [`prepare_dispatch`] refuses the job.
+///
+/// The last protocol a job waits for is [`rg_core::ci::TEXT_OUTPUTS_PROTOCOL`].
+/// What came with [`rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL`] older runners
+/// did in their own way in workflows that ran before it, and still do; the log
+/// of such a job names it ([`StoredJobContext::done_otherwise_by`]).
 fn lacking(job: &rg_db::entities::pipeline_job::Model, protocol: u32) -> Option<Lacking> {
     if protocol >= rg_core::ci::TEXT_OUTPUTS_PROTOCOL {
         return None;
@@ -1760,6 +1892,7 @@ async fn agent_run_variables(
 async fn prepare_dispatch(
     state: &AppState,
     runner_id: i64,
+    protocol: u32,
     job: rg_db::entities::pipeline_job::Model,
 ) -> Result<
     (
@@ -1863,11 +1996,24 @@ async fn prepare_dispatch(
             return Err(AppError::from(error).into_response());
         }
     };
+    let mut outputs = context.outputs;
+    let mut cache = (job.cache_key, cache_paths);
+    let mut artifact = (artifact_name, artifact_paths);
+    if protocol >= rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL {
+        outputs.extend(context.env_outputs);
+        if let Some(settled) = context.settled_actions {
+            cache = settled.cache.unzip();
+            artifact = settled.artifact.unzip();
+        }
+    }
+    let (cache_key, cache_paths) = cache;
+    let (artifact_name, artifact_paths) = artifact;
     let resp = PollJobResponse {
         needs,
-        outputs: context.outputs,
+        outputs,
         services: context.services,
         secrets: context.secrets,
+        actions: context.actions,
         steps,
         job_id: job.id,
         // What the claim makes of it. Were the job claimed and handed back
@@ -1880,7 +2026,7 @@ async fn prepare_dispatch(
         script: job.script.lines().map(|s| s.to_string()).collect(),
         image: job.image,
         variables: Some(serde_json::Value::Object(variables)),
-        cache_key: job.cache_key,
+        cache_key,
         cache_paths,
         artifact_name,
         artifact_paths,
@@ -2107,10 +2253,20 @@ pub async fn upload_log(
             return error.into_response();
         }
     }
-    let body = match sanitized_runner_log(&state, &job, &body).await {
+    let mut body = match sanitized_runner_log(&state, &job, &body).await {
         Ok(body) => body,
         Err(response) => return response,
     };
+    if replace {
+        let context: StoredJobContext = stored(job.job_context.as_deref());
+        let protocol = runner_protocol(&headers);
+        if let Some(notice) = context.done_otherwise_by(protocol, job.steps.as_deref()) {
+            if !body.is_empty() && !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push_str(&notice);
+        }
+    }
 
     // The final log closes the live one first, under its lock, so no live
     // piece is written after it (`live_job_log`).
@@ -2423,7 +2579,7 @@ pub async fn download_action(
             (axum::http::header::CONTENT_TYPE, "application/x-tar"),
             (axum::http::header::CONTENT_LENGTH, content_length.as_str()),
         ],
-        crate::http_stream::file_body_with_idle(file, state.git_idle_timeout_secs),
+        crate::http_stream::file_body_with_idle(file, state.http_idle_timeout_secs),
     )
         .into_response()
 }
@@ -2512,7 +2668,7 @@ pub async fn download_workspace(
         [(axum::http::header::CONTENT_TYPE, "application/x-tar")],
         crate::http_stream::git_child_body_with_idle(
             stream,
-            state.git_idle_timeout_secs,
+            state.http_idle_timeout_secs,
             crate::http_stream::GitStreamSource {
                 job_id: Some(job_id),
                 repo_path,
@@ -2535,6 +2691,8 @@ pub async fn download_workspace(
     ),
     responses(
         (status = 200, description = "Cache archive", content_type = "application/x-tar"),
+        (status = 206, description = "The part of the archive that `Range` asked for", content_type = "application/x-tar"),
+        (status = 416, description = "`Range` begins after the end of the archive"),
         (status = 400, description = "Missing or malformed x-cache-key header", body = serde_json::Value),
         (status = 404, description = "Job has no cache configuration, or no cache entry for this key", body = serde_json::Value),
     ),
@@ -2543,12 +2701,13 @@ pub async fn download_cache(
     State(state): State<AppState>,
     Path((runner_id, job_id)): Path<(i64, i64)>,
     headers: HeaderMap,
+    asked: Asked,
 ) -> impl IntoResponse {
     let (job, repo_id, pipeline_id) = match assigned_job_repo(&state, runner_id, job_id).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
-    if job.cache_key.is_none() {
+    if !has_a_cache(&job) {
         return AppError::not_found("job has no cache configuration").into_response();
     }
     let key = match cache_key_header(&headers) {
@@ -2601,15 +2760,18 @@ pub async fn download_cache(
             AppError::not_found("cache entry not found").into_response()
         };
     };
-    // Integrity: hash the archive off disk so a mismatch is a `500` decided
-    // BEFORE the first byte of body leaves. The previous shape buffered the
-    // whole archive into a `Vec` to hash it (card_f357f874d69e) — the ceiling
-    // the route declares (1 GiB) was also the per-request heap this process
-    // paid, and N parallel restores of one instance were N archives in memory.
-    // Legacy entries carry no recorded digest and are served without the
-    // check, but they still stream off disk rather than into memory.
-    let sha256 = match crate::http_stream::hash_local_file(&path).await {
-        Ok(sha) => sha,
+    let file = StoredFile {
+        path: path.clone(),
+        sha256: entry.sha256.clone(),
+        packing: Packing::None,
+        what: format!("CI cache entry {}", entry.id),
+    };
+    let mut response = match state
+        .checked_files
+        .send(file, &asked, state.http_idle_timeout_secs)
+        .await
+    {
+        Ok(response) => response,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return AppError::not_found("cache entry not found").into_response();
         }
@@ -2617,14 +2779,8 @@ pub async fn download_cache(
             return cache_path_error("CI cache archive", &path, &error).into_response();
         }
     };
-    if let Some(expected) = entry.sha256.as_deref() {
-        if sha256 != expected {
-            return AppError::internal(anyhow::anyhow!(
-                "cache integrity check failed: expected sha256 {expected}, got {sha256}"
-            ))
-            .into_response();
-        }
-    }
+    // Kept for longer also when the archive turns out to be damaged on its way:
+    // a job that ends well publishes a new one in its place.
     let policy = match rg_db::ops::ci_retention_ops::get_policy(&state.db, repo_id).await {
         Ok(policy) => policy,
         Err(error) => return AppError::from(error).into_response(),
@@ -2638,37 +2794,11 @@ pub async fn download_cache(
     {
         return AppError::from(error).into_response();
     }
-    // Second pass: open the file again and hand it to the socket. The archive
-    // is on local disk, so a second `open` is cheap; the round trip is what
-    // buys the memory bound — a mismatched digest above never reaches this
-    // point, so a broken transfer here cannot be read as a valid short one.
-    let (file, size) = match crate::http_stream::open_local_file_for_stream(&path).await {
-        Ok(pair) => pair,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return AppError::not_found("cache entry not found").into_response();
-        }
-        Err(error) => {
-            return cache_path_error("CI cache archive", &path, &error).into_response();
-        }
-    };
-    let content_length = size.to_string();
-    (
-        StatusCode::OK,
-        [
-            (axum::http::header::CONTENT_TYPE, "application/x-tar"),
-            (axum::http::header::CONTENT_LENGTH, content_length.as_str()),
-            (
-                axum::http::HeaderName::from_static("x-checksum-sha256"),
-                sha256.as_str(),
-            ),
-        ],
-        // Stream the archive straight off disk, so the memory bound is the
-        // hashing window rather than the cache size (card_f357f874d69e). The
-        // earlier idle-guard fix (card_16003d99e502) still bites — a slow
-        // client trips the idle window and the file handle is released.
-        crate::http_stream::file_body_with_idle(file, state.git_idle_timeout_secs),
-    )
-        .into_response()
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/x-tar"),
+    );
+    response
 }
 
 /// Retire an expired cache row and its archive.
@@ -2829,7 +2959,7 @@ pub async fn upload_cache(
     if let Err(error) = refuse_settled_job(runner_id, &job) {
         return error.into_response();
     }
-    if job.cache_key.is_none() {
+    if !has_a_cache(&job) {
         return AppError::bad_request("job has no cache configuration").into_response();
     }
     let key = match cache_key_header(&headers) {
@@ -3056,8 +3186,7 @@ fn cache_path_error(what: &str, path: &std::path::Path, error: &std::io::Error) 
 ///
 /// Kept for tests that spot-check the digest recorded by
 /// [`stage_cache_archive`]. The download path never hashes the whole archive
-/// as one buffer — it streams the file through
-/// [`crate::http_stream::hash_local_file`] instead (card_f357f874d69e).
+/// as one buffer: `crate::stored_file` checks it as it goes out.
 #[cfg(test)]
 fn cache_content_hash(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -3163,10 +3292,10 @@ pub async fn finish_job(
         Err(error) => return error.into_response(),
     };
 
-    // What a job that succeeded leaves for the jobs that need it — recorded
+    // What a job leaves for the jobs that need it, however it ended — recorded
     // while it is still `running`, so it is in place before the roll-up below
     // can release the next stage.
-    if reported == rg_core::ci::JobStatus::Success && !req.outputs.is_empty() {
+    if !req.outputs.is_empty() {
         let size = req
             .outputs
             .iter()
@@ -3240,9 +3369,48 @@ pub async fn finish_job(
         .into_response();
     }
 
+    name_what_was_done_otherwise(&state, &job, runner_protocol(&headers)).await;
     after_job_settled(&state, &job, reported.as_str(), transition).await;
 
     (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))).into_response()
+}
+
+/// Put what [`StoredJobContext::done_otherwise_by`] says into the log of a job
+/// that ended without it: [`upload_log`] adds it to the whole log, which a
+/// runner gives up on when the server does not take it, and ends the job.
+async fn name_what_was_done_otherwise(
+    state: &AppState,
+    job: &rg_db::entities::pipeline_job::Model,
+    protocol: u32,
+) {
+    let context: StoredJobContext = stored(job.job_context.as_deref());
+    let Some(notice) = context.done_otherwise_by(protocol, job.steps.as_deref()) else {
+        return;
+    };
+    // The whole log ends with it, and may have come since `job` was read.
+    let length = i64::try_from(notice.chars().count()).unwrap_or(i64::MAX);
+    let read = |from| rg_db::ops::pipeline_ops::get_job_log_slice(&state.db, job.id, from, length);
+    let end = match read(0).await {
+        Ok(Some(log)) => read((log.total_length.unwrap_or_default() - length).max(0)).await,
+        other => other,
+    };
+    let result = match end {
+        Ok(Some(slice)) if slice.content.as_deref() == Some(notice.as_str()) => return,
+        Ok(_) => state
+            .log_write_queue
+            .write(job.id, &notice)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:#}")),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) => crate::ws::push_job_log(&state.notification_hub, job.id, &notice).await,
+        Err(error) => tracing::warn!(
+            job_id = job.id,
+            error = %format!("{error:#}"),
+            "failed to say in a job's log what its older runner did otherwise"
+        ),
+    }
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -3251,7 +3419,7 @@ pub struct FinishJobRequest {
     /// lives in that type, not in a comment here.
     status: String,
     exit_code: i32,
-    /// A job of steps' resolved `outputs:`, on success. Masked here before the
+    /// A job of steps' resolved `outputs:`. Masked here before the
     /// jobs that need it can read them.
     #[serde(default)]
     outputs: std::collections::BTreeMap<String, String>,

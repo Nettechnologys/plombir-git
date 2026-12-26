@@ -159,6 +159,7 @@ probed_entities!(
     repository_transfer_lease,
     review_comment,
     runner,
+    runner_job_stop,
     ssh_key,
     sso_provider,
     team,

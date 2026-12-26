@@ -479,15 +479,6 @@ pub async fn delete_merged_head_branch(
             pr.head_branch
         )));
     }
-    let going_in =
-        rg_db::ops::pull_request_ops::count_open_with_base(db, head_repo.id, &pr.head_branch)
-            .await?;
-    if going_in > 0 {
-        return Err(crate::error::conflict(format!(
-            "branch '{}' is the base of {going_in} open pull request(s)",
-            pr.head_branch
-        )));
-    }
     let owner =
         crate::repo::service::repository_namespace_name(db, head_repo.owner_id, head_repo.org_id)
             .await?;

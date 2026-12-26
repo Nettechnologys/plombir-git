@@ -74,35 +74,7 @@ const IDENTIFIERS: &[(&str, &[&str])] = &[
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if manager.get_database_backend() != DatabaseBackend::MySql {
-            return Ok(());
-        }
-        let db = manager.get_connection();
-        let collation = case_sensitive_collation(db).await?;
-        for (table, columns) in IDENTIFIERS {
-            // A table already rebuilt by an interrupted run is not rebuilt again.
-            let folded = columns_in_another_collation(db, table, collation).await?;
-            if !columns.iter().any(|column| folded.contains(*column)) {
-                continue;
-            }
-            let created = create_table_statement(db, table).await?;
-            let changes = columns
-                .iter()
-                .filter(|column| folded.contains(**column))
-                .map(|column| {
-                    let definition =
-                        with_collation(&created, column, collation).ok_or_else(|| {
-                            DbErr::Custom(format!(
-                                "SHOW CREATE TABLE `{table}` does not describe column `{column}`"
-                            ))
-                        })?;
-                    Ok(format!("MODIFY COLUMN `{column}` {definition}"))
-                })
-                .collect::<Result<Vec<_>, DbErr>>()?;
-            db.execute_unprepared(&format!("ALTER TABLE `{table}` {}", changes.join(", ")))
-                .await?;
-        }
-        Ok(())
+        keep_the_case_of(manager, IDENTIFIERS).await
     }
 
     async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
@@ -110,6 +82,42 @@ impl MigrationTrait for Migration {
         // lets live side by side.
         Ok(())
     }
+}
+
+/// Give the `(table, columns)` of `identifiers` the case-sensitive collation on
+/// MySQL; one statement a table, and none for a table that has it.
+pub(super) async fn keep_the_case_of(
+    manager: &SchemaManager<'_>,
+    identifiers: &[(&str, &[&str])],
+) -> Result<(), DbErr> {
+    if manager.get_database_backend() != DatabaseBackend::MySql {
+        return Ok(());
+    }
+    let db = manager.get_connection();
+    let collation = case_sensitive_collation(db).await?;
+    for (table, columns) in identifiers {
+        // A table already rebuilt by an interrupted run is not rebuilt again.
+        let folded = columns_in_another_collation(db, table, collation).await?;
+        if !columns.iter().any(|column| folded.contains(*column)) {
+            continue;
+        }
+        let created = create_table_statement(db, table).await?;
+        let changes = columns
+            .iter()
+            .filter(|column| folded.contains(**column))
+            .map(|column| {
+                let definition = with_collation(&created, column, collation).ok_or_else(|| {
+                    DbErr::Custom(format!(
+                        "SHOW CREATE TABLE `{table}` does not describe column `{column}`"
+                    ))
+                })?;
+                Ok(format!("MODIFY COLUMN `{column}` {definition}"))
+            })
+            .collect::<Result<Vec<_>, DbErr>>()?;
+        db.execute_unprepared(&format!("ALTER TABLE `{table}` {}", changes.join(", ")))
+            .await?;
+    }
+    Ok(())
 }
 
 /// The collation to compare identifiers in: MySQL's own, or MariaDB's

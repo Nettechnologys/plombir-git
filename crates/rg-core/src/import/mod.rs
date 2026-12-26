@@ -3,8 +3,10 @@
 //! Supports importing repositories and their metadata (issues, PRs,
 //! labels, milestones, releases, wiki) from external platforms.
 
+mod answers;
 pub mod github_client;
 pub mod gitlab_client;
+mod names;
 mod objects;
 mod pull_heads;
 pub mod reattribution;
@@ -76,7 +78,7 @@ pub(crate) async fn refused_answer(platform: &str, response: reqwest::Response) 
     let spent = header("x-ratelimit-remaining") == Some(0);
     let delay = header("retry-after");
     let reset = header("x-ratelimit-reset").filter(|_| spent);
-    let body = response.text().await.unwrap_or_default();
+    let body = answers::beginning_of(response).await;
 
     let over_quota = status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || (status == reqwest::StatusCode::FORBIDDEN
@@ -99,33 +101,6 @@ pub(crate) async fn refused_answer(platform: &str, response: reqwest::Response) 
         anyhow::anyhow!("{platform} API error ({status}): {body}"),
         until,
     )
-}
-
-/// The JSON of a successful `response`.
-///
-/// The error of one that cannot be read says where and why, and leaves out the
-/// value it stopped at: that is the text of somebody's issue as often as not,
-/// and the error goes to the server's log.
-pub(crate) async fn read_answer<T: serde::de::DeserializeOwned>(
-    platform: &str,
-    response: reqwest::Response,
-) -> anyhow::Result<T> {
-    use anyhow::Context as _;
-
-    let body = response
-        .bytes()
-        .await
-        .with_context(|| format!("read the answer of {platform}"))?;
-    serde_json::from_slice(&body).map_err(|error| {
-        let error = error.to_string();
-        let shown = match (error.find('"'), error.rfind('"')) {
-            (Some(from), Some(to)) if from < to => {
-                format!("{}…{}", &error[..from], &error[to + 1..])
-            }
-            _ => error,
-        };
-        anyhow::anyhow!("{platform} sent an answer that is not what its API describes: {shown}")
-    })
 }
 
 /// A raw-socket HTTP server for the pagination tests of both clients.

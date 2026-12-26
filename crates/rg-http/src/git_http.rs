@@ -140,17 +140,19 @@ async fn stage_git_body(
         RequestCoding::Gzip => Some(flate2::write::GzDecoder::new(Vec::new())),
     };
 
+    let stalled = || {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "git request body idle timeout: no data within the idle window".to_string(),
+        )
+    };
+
     loop {
         // Await the next frame, bounded by the idle window when enabled.
         let framed = match idle {
             Some(dur) => match tokio::time::timeout(dur, body.frame()).await {
                 Ok(framed) => framed,
-                Err(_elapsed) => {
-                    return Err((
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "git request body idle timeout: no data within the idle window".to_string(),
-                    ));
-                }
+                Err(_elapsed) => return Err(stalled()),
             },
             None => body.frame().await,
         };
@@ -179,7 +181,8 @@ async fn stage_git_body(
             }
             // Clean end of stream.
             None => break,
-            // Body error: distinguish an upstream size-limit trip (413) from any
+            // Body error: distinguish an upstream size-limit trip (413) and the
+            // listener's own idle bound, the same window as here (504), from any
             // other transport error (400). `axum::Error` *wraps* the underlying
             // cause (e.g. `LengthLimitError` from `RequestBodyLimitLayer`), so we
             // unwrap to its inner boxed error and walk the whole `source()` chain
@@ -191,6 +194,9 @@ async fn stage_git_body(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "git request body exceeds the maximum allowed size".to_string(),
                     ));
+                }
+                if crate::body_limit::is_idle_error(&*inner) {
+                    return Err(stalled());
                 }
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -2117,6 +2123,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT, "idle drip → 504");
+    }
+
+    /// The listener watches the same body, and may be the one to notice.
+    #[tokio::test]
+    async fn a_stall_the_listener_noticed_is_a_504_as_well() {
+        let stalled = Body::from_stream(futures::stream::iter([Err::<Bytes, _>(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "idle for too long"),
+        )]));
+        let body = Body::new(http_body_util::Limited::new(stalled, 1024));
+        let root = tempfile::tempdir().unwrap();
+        let err = stage_git_body(body, super::RequestCoding::Identity, root.path(), 1024, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT, "{}", err.1);
     }
 
     /// Continuous-but-slow chunks (each gap under the idle window) buffer fully:

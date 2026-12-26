@@ -7,10 +7,16 @@
 //! and after `gamma` became `.github` they named one that is no key at all.
 //! Every package answered an error with its bytes in place (F66).
 //!
-//! [`repoint_moved_files`] finds those rows at startup. The rest of the key —
+//! Files published while the server took the names from the request may lie
+//! under another spelling of them: where the database ignores case,
+//! `alice/myrepo` finds `Alice/MyRepo`. A move of the repository leaves those
+//! behind, and its deletion keeps them for good (card_41c9b9bc7f38).
+//!
+//! [`repoint_moved_files`] finds both at startup. The rest of the key —
 //! type, package, version, object id, file name — is what it always was, so the
-//! right key is known exactly, and a row is rewritten only when its bytes are
-//! there. The OCI registry has the same pass of its own
+//! right key is known exactly. Bytes that are still where the row says are
+//! moved to it, unless another row names them too, and a row is rewritten only
+//! when its bytes are there. The OCI registry has the same pass of its own
 //! ([`super::oci::namespace::fold_variant_namespaces`]).
 
 use std::path::Path;
@@ -20,6 +26,7 @@ use sea_orm::DatabaseConnection;
 
 use crate::blob_storage::{BlobKey, BlobStorage};
 use crate::operation_lock::{self, Subject};
+use crate::package_registry::storage::object_root;
 use rg_db::entities::repository::Entity as Repository;
 
 /// What one [`repoint_moved_files`] pass did.
@@ -74,8 +81,8 @@ async fn misplaced_files(
         .collect())
 }
 
-/// Point every package file row an earlier move left behind at its bytes. Run at
-/// startup, before the registry serves a request.
+/// Bring every package file and its row to the namespace of the repository that
+/// owns them. Run at startup, before the registry serves a request.
 ///
 /// Another server may be moving a repository meanwhile, so the rows are written
 /// under the repository's [`operation_lock`], for the address it has by then.
@@ -140,8 +147,9 @@ async fn repoint_repository(
 ) -> anyhow::Result<usize> {
     let mut rows = 0;
     for file in misplaced_files(db, repo_id).await? {
-        let key = BlobKey::new(file.key)?;
-        if storage.exists(&key).await?
+        let key = BlobKey::new(file.key.clone())?;
+        // A stop between the two leaves bytes the next start finds there.
+        if (storage.exists(&key).await? || bring_home(db, storage, &file, &key).await?)
             && rg_db::ops::package_file_ops::replace_storage_path(
                 db,
                 file.id,
@@ -154,6 +162,26 @@ async fn repoint_repository(
         }
     }
     Ok(rows)
+}
+
+/// Move the bytes `file` still names to `key`. Answers whether there were any,
+/// and they are its alone.
+async fn bring_home(
+    db: &DatabaseConnection,
+    storage: &dyn BlobStorage,
+    file: &MisplacedFile,
+    key: &BlobKey,
+) -> anyhow::Result<bool> {
+    // One that is no key, such as `packages/alice/.github`, holds nothing.
+    let Ok(recorded) = BlobKey::new(file.recorded.clone()) else {
+        return Ok(false);
+    };
+    if rg_db::ops::package_file_ops::ids_at_storage_path(db, &file.recorded).await? != [file.id] {
+        return Ok(false);
+    }
+    Ok(storage
+        .move_prefix(&object_root(&recorded), &object_root(key))
+        .await?)
 }
 
 #[cfg(test)]

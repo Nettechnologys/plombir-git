@@ -1,6 +1,7 @@
 //! A stored file goes out as it is read, is checked against its digest on the
 //! way, and is continued from any byte (card_7f8ab4b604e2): a package, a release
-//! asset, a layer of an image and an LFS object alike.
+//! asset, a layer of an image, an LFS object, an artifact of a CI job and a file
+//! attached to an issue alike (card_f89ce2864929).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +16,8 @@ use rg_core::blob_storage::{BlobKey, BlobMetadata, BlobStorage, LocalBlobStorage
 use sha2::Digest as _;
 
 use crate::common::{
-    build_test_app_state_with, register_full, setup_test_db, wait_for_listener, StateOverrides,
+    build_test_app_state_with, register_full, setup_test_db, upload_artifact_metadata,
+    wait_for_listener, StateOverrides,
 };
 
 const OWNER: &str = "resumer";
@@ -76,6 +78,8 @@ struct Fixture {
     base: String,
     token: String,
     repo_root: PathBuf,
+    repo_id: i64,
+    db: rg_db::DatabaseConnection,
     client: reqwest::Client,
     server: tokio::task::JoinHandle<()>,
 }
@@ -113,7 +117,7 @@ impl Fixture {
         let repo_root = dir.path().join("repos");
         std::fs::create_dir_all(&repo_root).unwrap();
         let state = build_test_app_state_with(
-            db,
+            db.clone(),
             repo_root.clone(),
             StateOverrides {
                 blob_storage: Some(storage(&repo_root)),
@@ -140,11 +144,14 @@ impl Fixture {
             .send()
             .await
             .unwrap();
-        assert_eq!(created.status(), 201, "{}", created.text().await.unwrap());
+        assert_eq!(created.status(), 201);
+        let created: serde_json::Value = created.json().await.unwrap();
         Self {
             base,
             token,
             repo_root,
+            repo_id: created["id"].as_i64().unwrap(),
+            db,
             client,
             server,
         }
@@ -267,6 +274,86 @@ impl Fixture {
         }
     }
 
+    async fn artifact(&self, content: Vec<u8>) -> Stored {
+        use rg_db::ops::{pipeline_ops, runner_ops};
+
+        let db = &self.db;
+        let (runner, runner_token) =
+            runner_ops::register_runner(db, self.repo_id, "builder", "", None, None, None)
+                .await
+                .unwrap();
+        let sha = "1234567890123456789012345678901234567890";
+        let pipeline =
+            pipeline_ops::create_pipeline(db, self.repo_id, sha, "refs/heads/main", "manual", None)
+                .await
+                .unwrap();
+        let stage = pipeline_ops::create_stage(db, pipeline.id, "build", 0)
+            .await
+            .unwrap();
+        let job = pipeline_ops::create_job(
+            db, stage.id, "build", "make", None, None, None, None, None, None, false, None, None,
+            None,
+        )
+        .await
+        .unwrap();
+        pipeline_ops::assign_job(db, job.id, runner.id)
+            .await
+            .unwrap();
+        let uploaded = upload_artifact_metadata(
+            &self.base,
+            &self.client,
+            &self.repo_root,
+            runner.id,
+            job.id,
+            &runner_token,
+            "image.bin",
+            &content,
+        )
+        .await;
+        assert_eq!(uploaded.status(), 201, "upload an artifact");
+        let artifact: serde_json::Value = uploaded.json().await.unwrap();
+        Stored {
+            kind: "artifact",
+            url: format!("{}/api/v1/artifacts/{}/download", self.base, artifact["id"]),
+            content,
+        }
+    }
+
+    async fn attachment(&self, content: Vec<u8>) -> Stored {
+        let issue: serde_json::Value = self
+            .sent(
+                "open an issue",
+                self.client
+                    .post(self.api("issues"))
+                    .json(&serde_json::json!({"title": "It breaks", "body": "See the log"})),
+            )
+            .await
+            .json()
+            .await
+            .unwrap();
+        let assets = self.api(&format!("issues/{}/assets", issue["number"]));
+        let file = reqwest::multipart::Part::bytes(content.clone())
+            .file_name("log.txt")
+            .mime_str("text/plain")
+            .unwrap();
+        let attachment: serde_json::Value = self
+            .sent(
+                "attach a file",
+                self.client
+                    .post(&assets)
+                    .multipart(reqwest::multipart::Form::new().part("attachment", file)),
+            )
+            .await
+            .json()
+            .await
+            .unwrap();
+        Stored {
+            kind: "attachment",
+            url: format!("{assets}/{}", attachment["id"]),
+            content,
+        }
+    }
+
     /// One of each, `size` bytes long.
     async fn one_of_each(&self, size: usize) -> Vec<Stored> {
         vec![
@@ -274,6 +361,8 @@ impl Fixture {
             self.asset(content(size, 2)).await,
             self.layer(content(size, 3)).await,
             self.lfs_object(content(size, 4)).await,
+            self.artifact(content(size, 5)).await,
+            self.attachment(content(size, 6)).await,
         ]
     }
 

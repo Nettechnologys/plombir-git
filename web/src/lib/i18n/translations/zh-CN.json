@@ -1867,6 +1867,8 @@
       "total": "{count} 组织总数",
       "delete_confirm": "删除组织",
       "delete_warning": "确定要删除组织 \"{name}\" 吗？所有关联数据将丢失。",
+      "no_person_owner": "无人可管理",
+      "no_person_owner_hint": "此组织的所有者只有机器人或已停用的账户。请在服务器上指定所有者：plombir-git set-org-owner {name} <用户名>",
       "columns": {
         "name": "名称",
         "display_name": "显示名称",

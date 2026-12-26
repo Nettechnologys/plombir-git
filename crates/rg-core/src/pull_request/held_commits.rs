@@ -44,9 +44,8 @@ use sea_orm::DatabaseConnection;
 
 use crate::blocking::change_repository;
 
-use super::service::{
-    discard_fork_ref, repository_namespace, resolve_ref_sha, run_fork_fetch, scratch_fork_ref,
-};
+use super::scratch_ref::ScratchRef;
+use super::service::{repository_namespace, resolve_ref_sha, run_fork_fetch};
 
 const PULL_REQUESTS: &str = "refs/plombir/pr/";
 
@@ -116,10 +115,18 @@ pub(crate) struct PendingCommit {
 impl PendingCommit {
     /// Hold `sha`, a commit of the repository itself.
     pub(super) async fn local(repo_path: &Path, sha: String) -> Result<Self> {
+        let repo_path = repo_path.to_path_buf();
+        change_repository("holding a commit for a pull request", move || {
+            Self::local_blocking(repo_path, sha)
+        })
+        .await
+    }
+
+    fn local_blocking(repo_path: PathBuf, sha: String) -> Result<Self> {
         let refname = format!("refs/plombir/pending/{}", uuid::Uuid::new_v4().simple());
-        keep(repo_path, &refname, &sha).await?;
+        kept_refs::keep_all_blocking(&repo_path, &[(refname.clone(), sha.clone())])?;
         Ok(Self {
-            repo_path: repo_path.to_path_buf(),
+            repo_path,
             refname,
             sha,
         })
@@ -299,37 +306,43 @@ pub(super) async fn bring_from_fork(
     branch: &str,
     sha: Option<&str>,
 ) -> Result<PendingCommit> {
-    let scratch = scratch_fork_ref();
-    let (into, from, fetch_ref, local_ref) = (
+    let (into, from, fetch_ref, sha) = (
         repo_path.to_path_buf(),
         fork_path.to_path_buf(),
         format!("refs/heads/{branch}"),
-        scratch.clone(),
+        sha.map(str::to_string),
     );
-    let tip = change_repository("fetching a fork's head", move || {
+    change_repository("fetching a fork's head", move || {
+        let scratch = ScratchRef::new(&into);
         let git = rg_git::cli_gateway::global_gateway()
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let fetched = run_fork_fetch(git, &from, &fetch_ref, &local_ref, &into)
+        run_fork_fetch(git, &from, &fetch_ref, scratch.name(), &into)
             .and_then(|output| output.ensure_success())
-            .context("failed to fetch pull request head branch")
-            .and_then(|()| resolve_ref_sha(&into, &local_ref));
-        if fetched.is_err() {
-            discard_fork_ref(&into, &local_ref);
-        }
-        fetched
+            .context("failed to fetch pull request head branch")?;
+        let tip = resolve_ref_sha(&into, scratch.name())?;
+        PendingCommit::local_blocking(into, sha.unwrap_or(tip))
     })
-    .await?;
-    let held = PendingCommit::local(repo_path, sha.map_or(tip, str::to_string)).await;
-    let into = repo_path.to_path_buf();
-    let discarded = change_repository("discarding a fork's head", move || {
-        discard_fork_ref(&into, &scratch);
-        Ok(())
-    });
-    if let Err(error) = discarded.await {
-        tracing::warn!(%error, "failed to discard a scratch fork ref");
-    }
-    held
+    .await
+}
+
+/// [`replace_head_blocking`] on a thread that takes the lock of the running
+/// operation along.
+pub(super) async fn replace_head(
+    repo_path: &Path,
+    pr_id: i64,
+    recorded: Option<&str>,
+    sha: &str,
+) -> Result<()> {
+    let (repo_path, recorded, sha) = (
+        repo_path.to_path_buf(),
+        recorded.map(str::to_string),
+        sha.to_string(),
+    );
+    change_repository("keeping the head of a pull request", move || {
+        replace_head_blocking(&repo_path, pr_id, recorded.as_deref(), &sha)
+    })
+    .await
 }
 
 /// Make `sha` the head that pull request `pr_id` keeps, and go on keeping the
@@ -337,15 +350,14 @@ pub(super) async fn bring_from_fork(
 ///
 /// Whether somebody reviewed the old head is not asked: a review of it may be
 /// on its way while the new one arrives.
-pub(super) async fn replace_head(
+pub(super) fn replace_head_blocking(
     repo_path: &Path,
     pr_id: i64,
     recorded: Option<&str>,
     sha: &str,
 ) -> Result<()> {
     let head = head_ref(pr_id);
-    let held = kept_refs::under(repo_path, &head)
-        .await?
+    let held = kept_refs::under_blocking(repo_path, &head)?
         .into_iter()
         .find_map(|(name, held)| (name == head).then_some(held));
     let replaced: BTreeSet<String> = held
@@ -355,19 +367,15 @@ pub(super) async fn replace_head(
         .collect();
     let mut refs = vec![(head.clone(), sha.to_string())];
     if !replaced.is_empty() {
-        for old in kept_refs::present(repo_path, replaced.into_iter().collect()).await? {
+        for old in kept_refs::present_blocking(repo_path, replaced.into_iter().collect())? {
             // An unreadable history is one `sha` cannot be said to contain.
-            if !kept_refs::is_ancestor(repo_path, &old, sha)
-                .await
-                .unwrap_or(false)
-            {
+            if !kept_refs::is_ancestor_blocking(repo_path, &old, sha).unwrap_or(false) {
                 refs.push((reviewed_ref(pr_id, &old), old));
             }
         }
     }
     let with_old_heads = refs.len() > 1;
-    let kept = keep_all(repo_path, refs).await;
-    let Err(error) = kept else {
+    let Err(error) = kept_refs::keep_all_blocking(repo_path, &refs) else {
         return Ok(());
     };
     if !with_old_heads {
@@ -375,7 +383,7 @@ pub(super) async fn replace_head(
     }
     // An old head that git has already taken apart must not keep the pull
     // request from ever getting a new one.
-    keep(repo_path, &head, sha).await?;
+    kept_refs::keep_all_blocking(repo_path, &[(head, sha.to_string())])?;
     tracing::error!(
         pr_id,
         error = %format!("{error:#}"),
@@ -715,17 +723,22 @@ pub(crate) async fn forget(repo_path: &Path, pr_id: i64) {
 }
 
 /// Put every commit the pull requests of `repository` name on a ref of theirs,
-/// and log the ones that could not be.
+/// and log the ones that could not be. Then remove the scratch refs that are left
+/// of an operation whose process died: until then one may be all that holds a head.
 pub async fn reconcile(
     db: &DatabaseConnection,
     repo_root: &Path,
     repository: &Repository,
 ) -> Result<()> {
     let repo_path = path_of(db, repo_root, repository).await?;
-    hold_rows_of(db, repo_root, &repo_path, repository, None)
-        .await?
-        .report(repository);
-    Ok(())
+    let settled = hold_rows_of(db, repo_root, &repo_path, repository, None).await?;
+    settled.report(repository);
+    if !settled.failed.is_empty() {
+        return Ok(());
+    }
+    super::scratch_ref::sweep(&repo_path)
+        .await
+        .context("remove the scratch refs a process has left behind")
 }
 
 /// What one pass over a repository's pull requests found.

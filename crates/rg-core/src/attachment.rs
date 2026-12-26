@@ -3,6 +3,7 @@
 use crate::blob_storage::{BlobKey, BlobStorage};
 use crate::deletion_recovery::{left_for_recovery, row_deletion, RowDeletion};
 use crate::error::{invalid_request, not_found};
+use crate::storage_work::StorageWork;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rg_db::entities::attachment::{ActiveModel, Entity as AttachmentRow, Model as Attachment};
@@ -185,27 +186,31 @@ async fn create_attachment_from_source(
 ) -> Result<Attachment> {
     let prepared = prepare_attachment(db, repo_id, filename, size, limits).await?;
     let sha256 = source.sha256().await?;
-    let publication_id = Uuid::new_v4().simple().to_string();
-    crate::deletion_recovery::open_attachment_creation(storage, &publication_id, &prepared.key)
-        .await?;
+    crate::storage_work::recorded(async {
+        let publication_id = Uuid::new_v4().simple().to_string();
+        crate::deletion_recovery::open_attachment_creation(storage, &publication_id, &prepared.key)
+            .await?;
 
-    if let Err(error) = source.store(storage, &prepared.key).await {
-        cleanup_uncommitted_attachment(storage, &prepared.key, &publication_id, "blob write").await;
-        return Err(error).context("failed to store attachment blob");
-    }
+        if let Err(error) = source.store(storage, &prepared.key).await {
+            cleanup_uncommitted_attachment(storage, &prepared.key, &publication_id, "blob write")
+                .await;
+            return Err(error).context("failed to store attachment blob");
+        }
 
-    persist_attachment(
-        db,
-        storage,
-        repo_id,
-        uploader_id,
-        target,
-        prepared,
-        content_type,
-        Some(sha256),
-        &publication_id,
-        limits,
-    )
+        persist_attachment(
+            db,
+            storage,
+            repo_id,
+            uploader_id,
+            target,
+            prepared,
+            content_type,
+            Some(sha256),
+            &publication_id,
+            limits,
+        )
+        .await
+    })
     .await
 }
 
@@ -336,7 +341,7 @@ async fn persist_attachment(
                         .await;
                         return Err(refusal);
                     }
-                    // The entry stays open, and the next start asks for the row.
+                    // The entry stays open, and recovery asks for the row.
                     RowDeletion::Undecided(error) => return Err(error),
                     RowDeletion::Refused(error) => tracing::warn!(
                         attachment_id = attachment.id,
@@ -429,7 +434,7 @@ async fn over_quota_after_commit(
 ///
 /// The original write/DB error remains the request outcome. A successful
 /// delete proves there is no orphan and lets us close the journal; a failed
-/// delete keeps the durable entry so startup can retry after its age bound.
+/// delete keeps the durable entry for recovery to try again.
 async fn cleanup_uncommitted_attachment(
     storage: &dyn BlobStorage,
     key: &BlobKey,
@@ -443,7 +448,7 @@ async fn cleanup_uncommitted_attachment(
             failed_step,
             error = %cleanup_error,
             "attachment publication failed and cleanup could not prove the blob absent; the \
-             recovery entry remains for startup"
+             recovery entry remains"
         ),
     }
 }
@@ -514,36 +519,39 @@ pub async fn delete_attachment(
 ) -> Result<()> {
     let attachment = get_attachment(db, repo_id, target, attachment_id).await?;
     let key = BlobKey::new(attachment.blob_key)?;
-    let entry = Uuid::new_v4().simple().to_string();
-    crate::deletion_recovery::open_attachment_creation(storage, &entry, &key).await?;
-    let deleted = rg_db::ops::attachment_ops::delete_by_id(db, attachment.id).await;
-    let deleted = match row_deletion::<AttachmentRow>(db, attachment.id, deleted).await {
-        RowDeletion::Deleted(deleted) => deleted,
-        RowDeletion::Refused(error) => {
-            crate::deletion_recovery::close(storage, &entry).await;
-            return Err(error).context("failed to delete attachment metadata");
+    crate::storage_work::recorded(async {
+        let entry = Uuid::new_v4().simple().to_string();
+        crate::deletion_recovery::open_attachment_creation(storage, &entry, &key).await?;
+        let deleted = rg_db::ops::attachment_ops::delete_by_id(db, attachment.id).await;
+        let deleted = match row_deletion::<AttachmentRow>(db, attachment.id, deleted).await {
+            RowDeletion::Deleted(deleted) => deleted,
+            RowDeletion::Refused(error) => {
+                crate::deletion_recovery::close(storage, &entry).await;
+                return Err(error).context("failed to delete attachment metadata");
+            }
+            // The entry stays open, and recovery asks for the row.
+            RowDeletion::Undecided(error) => return Err(error),
+        };
+        match storage.delete(&key).await {
+            Ok(_) => crate::deletion_recovery::close(storage, &entry).await,
+            Err(error) => tracing::warn!(
+                attachment_id,
+                repo_id,
+                blob_key = %key,
+                %error,
+                "the file of a deleted attachment could not be deleted; recovery tries again"
+            ),
         }
-        // The entry stays open, and the next start asks for the row.
-        RowDeletion::Undecided(error) => return Err(error),
-    };
-    match storage.delete(&key).await {
-        Ok(_) => crate::deletion_recovery::close(storage, &entry).await,
-        Err(error) => tracing::warn!(
-            attachment_id,
-            repo_id,
-            blob_key = %key,
-            %error,
-            "the file of a deleted attachment could not be deleted; the next start tries again"
-        ),
-    }
-    // The scope lookup and the delete are separate, so a concurrent request can
-    // take the row in between. That one owns the deletion, and this one must not
-    // answer 204 for it.
-    if deleted {
-        Ok(())
-    } else {
-        Err(not_found("attachment"))
-    }
+        // The scope lookup and the delete are separate, so a concurrent request can
+        // take the row in between. That one owns the deletion, and this one must not
+        // answer 204 for it.
+        if deleted {
+            Ok(())
+        } else {
+            Err(not_found("attachment"))
+        }
+    })
+    .await
 }
 
 /// Attachments that go together with the thread they hang on.
@@ -556,6 +564,8 @@ pub(crate) struct Removal<'a> {
     storage: &'a dyn BlobStorage,
     /// The journal entry of each file by its key.
     declared: std::collections::HashMap<String, String>,
+    /// Keeps recovery from these entries until this is dropped.
+    work: StorageWork,
 }
 
 impl<'a> Removal<'a> {
@@ -569,11 +579,17 @@ impl<'a> Removal<'a> {
         let mut removal = Self {
             storage,
             declared: Default::default(),
+            work: StorageWork::begin(),
         };
         for key in rg_db::ops::attachment_ops::blob_keys(db, these).await? {
             let entry = Uuid::new_v4().simple().to_string();
             let blob = BlobKey::new(key.clone())?;
-            crate::deletion_recovery::open_attachment_creation(storage, &entry, &blob).await?;
+            removal
+                .work
+                .scope(crate::deletion_recovery::open_attachment_creation(
+                    storage, &entry, &blob,
+                ))
+                .await?;
             removal.declared.insert(key, entry);
         }
         Ok(removal)
@@ -591,7 +607,7 @@ impl<'a> Removal<'a> {
         for key in blob_keys {
             let entry = self.declared.remove(&key);
             let deleted = match BlobKey::new(key.clone()) {
-                Ok(blob) => self.storage.delete(&blob).await,
+                Ok(blob) => self.work.scope(self.storage.delete(&blob)).await,
                 Err(error) => Err(error),
             };
             match (deleted, entry) {

@@ -478,6 +478,35 @@ fn report_discard(what: &str, path: &Path, outcome: std::io::Result<()>) {
     }
 }
 
+/// Wait until the contents of the file at `path` are on the disk.
+pub fn sync_file(path: &Path) -> std::io::Result<()> {
+    fs::OpenOptions::new().write(true).open(path)?.sync_all()
+}
+
+/// Make the renames in `path`'s directory survive a power loss.
+pub fn sync_directory_of(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::File::open(directory)?.sync_all()
+    }
+    // A directory cannot be opened as a file elsewhere.
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// [`sync_directory_of`] for call sites already inside an async context.
+pub async fn sync_directory_of_async(path: &Path) -> std::io::Result<()> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || sync_directory_of(&path)).await?
+}
+
 /// Best-effort removal of a temporary file the caller is done with.
 ///
 /// `what` names the thing in operator terms — `"attachment staging file"`,

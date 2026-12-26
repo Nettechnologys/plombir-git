@@ -22,7 +22,8 @@ pub(super) struct SourceRefs {
 
 /// Why a pull request whose source names something else is not imported.
 pub(super) const UNREADABLE: &str =
-    "the source names a target branch or a commit for it that git could not have";
+    "the source names a target branch or a commit for it that git could not have, or a target \
+     branch longer than 255 characters";
 
 impl SourceRefs {
     /// `None` when one of them is not what it is called.
@@ -33,7 +34,7 @@ impl SourceRefs {
             .filter(|sha| !sha.is_empty())
             .unwrap_or(&pr.base.sha);
         Some(Self {
-            base_branch: branch(&pr.base.ref_name)?,
+            base_branch: target_branch(&pr.base.ref_name)?,
             head_sha: commit(Some(&pr.head.sha))?,
             base_sha: commit(Some(base))?,
             merge_commit_sha: commit(pr.merge_commit_sha.as_deref().filter(|_| pr.is_merged()))?,
@@ -49,12 +50,18 @@ impl SourceRefs {
             .or(mr.squash_commit_sha.as_deref())
             .filter(|_| mr.merged_at.is_some());
         Some(Self {
-            base_branch: branch(&mr.target_branch)?,
+            base_branch: target_branch(&mr.target_branch)?,
             head_sha: commit(mr.sha.as_deref())?,
             base_sha: None,
             merge_commit_sha: commit(merged)?,
         })
     }
+}
+
+/// `name`, if git could have a branch of that name and a pull request could be
+/// saved with it: `base_branch` is a `VARCHAR(255)` on MySQL.
+fn target_branch(name: &str) -> Option<String> {
+    branch(name).filter(|name| name.chars().count() <= crate::text_limits::MAX_LINE_CHARS)
 }
 
 /// `name`, if git could have a branch of that name.

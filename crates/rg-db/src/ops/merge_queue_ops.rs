@@ -408,29 +408,75 @@ pub async fn claim(db: &DatabaseConnection, entry_id: i64, attempt_number: i64) 
     Ok(result.rows_affected == 1)
 }
 
-/// Put an entry back that was claimed for a merge which did not take place and
-/// may be tried again. It keeps its place.
-pub async fn release(db: &DatabaseConnection, entry_id: i64, attempt_number: i64) -> Result<bool> {
-    let result = QueueEntity::update_many()
-        .col_expr(
-            merge_queue_entry::Column::Status,
-            sea_orm::sea_query::Expr::value("queued"),
-        )
-        .col_expr(
-            merge_queue_entry::Column::StartedAt,
-            sea_orm::sea_query::Expr::value(Option::<DateTime<Utc>>::None),
-        )
-        .col_expr(
-            merge_queue_entry::Column::UpdatedAt,
-            sea_orm::sea_query::Expr::value(Utc::now()),
-        )
-        .filter(merge_queue_entry::Column::Id.eq(entry_id))
+/// What became of an entry that was claimed for a merge which did not take place.
+#[derive(Debug)]
+pub enum Released {
+    /// It waits again, in its old place.
+    Queued,
+    /// The consent to merge was withdrawn meanwhile, and the entry is canceled.
+    /// This is the row as it was before, with the reason in `failure_reason`; what
+    /// was built for it is the caller's to clean up.
+    Canceled(Box<QueueEntry>),
+    /// Another attempt has the row, or it was finished by somebody else.
+    NotHeld,
+}
+
+/// Give back an entry that was claimed for a merge which did not take place and
+/// may be tried again: to the queue, unless [`withdraw_in_transaction`] came by.
+pub async fn release(
+    db: &DatabaseConnection,
+    entry_id: i64,
+    attempt_number: i64,
+) -> Result<Released> {
+    let held = |update: UpdateMany<QueueEntity>| {
+        update
+            .filter(merge_queue_entry::Column::Id.eq(entry_id))
+            .filter(merge_queue_entry::Column::AttemptNumber.eq(attempt_number))
+            .filter(merge_queue_entry::Column::Status.eq("running"))
+    };
+    let queued = held(
+        QueueEntity::update_many()
+            .col_expr(
+                merge_queue_entry::Column::Status,
+                sea_orm::sea_query::Expr::value("queued"),
+            )
+            .col_expr(
+                merge_queue_entry::Column::StartedAt,
+                sea_orm::sea_query::Expr::value(Option::<DateTime<Utc>>::None),
+            )
+            .col_expr(
+                merge_queue_entry::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now()),
+            ),
+    )
+    .filter(merge_queue_entry::Column::FailureReason.is_null())
+    .exec(db)
+    .await
+    .context("db: release merge-queue entry")?;
+    if queued.rows_affected == 1 {
+        return Ok(Released::Queued);
+    }
+    let Some(withdrawn) = QueueEntity::find_by_id(entry_id)
         .filter(merge_queue_entry::Column::AttemptNumber.eq(attempt_number))
         .filter(merge_queue_entry::Column::Status.eq("running"))
+        .filter(merge_queue_entry::Column::FailureReason.is_not_null())
+        .one(db)
+        .await
+        .context("db: read a merge-queue entry without consent")?
+    else {
+        return Ok(Released::NotHeld);
+    };
+    // The reason goes with the entry to the timeline, as that of any other
+    // canceled one.
+    let canceled = held(finished("canceled", None))
         .exec(db)
         .await
-        .context("db: release merge-queue entry")?;
-    Ok(result.rows_affected == 1)
+        .context("db: cancel a merge-queue entry without consent")?;
+    Ok(if canceled.rows_affected == 1 {
+        Released::Canceled(Box::new(withdrawn))
+    } else {
+        Released::NotHeld
+    })
 }
 
 /// Write to an entry only while it is as a pass over the queue read it: the same
@@ -644,6 +690,42 @@ pub async fn cancel_in_transaction(
     pr_id: i64,
 ) -> Result<Option<QueueEntry>> {
     cancel_with(transaction, pr_id).await
+}
+
+/// Take the consent to merge back from the entry of a pull request, in the
+/// transaction that gives it a head nobody agreed to: a waiting entry is canceled
+/// and returned. One a pass has claimed is left to its merge, which is pinned to
+/// the old head, with `reason` in it: [`release`] does not let it wait again.
+pub(super) async fn withdraw_in_transaction(
+    transaction: &DatabaseTransaction,
+    pr_id: i64,
+    reason: &str,
+) -> Result<Option<QueueEntry>> {
+    // Locks the row and changes nothing: a pass must not claim or release the
+    // entry between the two questions below, or both would miss it.
+    QueueEntity::update_many()
+        .col_expr(
+            merge_queue_entry::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::col(merge_queue_entry::Column::UpdatedAt).into(),
+        )
+        .filter(merge_queue_entry::Column::PrId.eq(pr_id))
+        .exec(transaction)
+        .await
+        .context("db: lock a merge-queue entry")?;
+    if let Some(canceled) = cancel_with(transaction, pr_id).await? {
+        return Ok(Some(canceled));
+    }
+    QueueEntity::update_many()
+        .col_expr(
+            merge_queue_entry::Column::FailureReason,
+            sea_orm::sea_query::Expr::value(reason.to_string()),
+        )
+        .filter(merge_queue_entry::Column::PrId.eq(pr_id))
+        .filter(merge_queue_entry::Column::Status.eq("running"))
+        .exec(transaction)
+        .await
+        .context("db: withdraw the consent of a running merge-queue entry")?;
+    Ok(None)
 }
 
 pub async fn cancel(db: &DatabaseConnection, pr_id: i64) -> Result<Option<QueueEntry>> {

@@ -415,7 +415,9 @@ allow_insecure_http_origins = []
 # disk, in MiB. The clone deadline bounds time, not bytes, and a source that
 # never stops sending would otherwise fill the volume every repository lives
 # on. When the ceiling is crossed the clone is stopped, its partial copy is
-# removed, and the import fails naming this key. 0 removes the ceiling.
+# removed, and the import fails naming this key. The issues, pull requests and
+# other records an import reads from the source's API are held to the same
+# number, counted by themselves. 0 removes both ceilings.
 max_clone_size_mb = 10240
 
 [mirror]
@@ -471,14 +473,17 @@ batch_size = 10
 # An SSH push gets this budget twice: once for the wait between the ref
 # advertisement and the client's first command — the client runs its pre-push
 # hook there, and Git LFS uploads every new object from it — and once more for
-# the exchange that follows. Raise it if LFS pushes upload for longer. With 0
-# the wait for the first command is still bounded, at 300 s.
+# the exchange that follows. The first wait is counted from the last LFS byte
+# that reached the repository through this server, so an upload may take longer.
+# A hook that is silent for longer for another reason needs a higher value.
+# With 0 the wait for the first command is still bounded, at 300 s.
 # git_stream_secs = 300
 # Idle watchdog layered on top of git_stream_secs: the stream is killed when it
 # makes no read/write progress for this long, which is what catches a slow-drip
 # push that would otherwise stay under the wall-clock budget. The SSH push wait
 # for the client's first command is not watched by it, nor is a git-lfs-transfer
-# session waiting for its next request (up to 12 hours). 0 disables it.
+# session waiting for its next request (up to 12 hours). It covers SSH, and
+# clone, fetch and push over HTTP, whatever http_idle_secs says. 0 disables it.
 # git_idle_secs = 30
 # How long the HTTP server waits for a client that has gone quiet; neither
 # bounds a request that is moving, however slowly, and 0 disables either.
@@ -487,7 +492,8 @@ batch_size = 10
 # connections to the server (60 s in nginx).
 # http_header_secs = 75
 # http_idle_secs: for the next part of a request's body, and for the client to
-# take the next part of an answer.
+# take the next part of an answer. Every request but clone, fetch and push, which
+# have git_idle_secs; Git LFS, packages, images and downloads are among them.
 # http_idle_secs = 60
 # Database pool: how long to wait for a connection, and how long an idle one is
 # kept before it is closed.

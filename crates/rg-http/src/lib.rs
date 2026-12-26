@@ -40,12 +40,14 @@ pub mod ws;
 mod agent_scope;
 mod archive_lfs;
 mod body_limit;
+mod carried_out;
 mod content_disposition;
 mod git_http;
 mod handlers;
 mod html_url;
 mod http_server;
 mod http_stream;
+mod instants;
 mod log_redaction;
 mod npm_errors;
 mod nul;
@@ -206,11 +208,14 @@ pub struct AppState {
     /// (upload-pack / receive-pack). On elapse the `git` subprocess is killed
     /// (via `kill_on_drop`) and the handler returns 504. 0 disables the bound.
     pub git_stream_timeout_secs: u64,
-    /// Idle timeout (seconds) while spooling a git **request** body: if no body
-    /// frame arrives within this window the staging step aborts with 504. This
-    /// is the HTTP transport's slow-drip defense, layered on top of the
-    /// wall-clock bound. 0 disables it. Default 30.
+    /// Idle timeout (seconds) of git's own protocol, whose request body is
+    /// given up with a 504 and whose answer is broken off when the client keeps
+    /// still for longer. This is the HTTP transport's slow-drip defense, layered
+    /// on top of the wall-clock bound. 0 disables it. Default 30.
     pub git_idle_timeout_secs: u64,
+    /// The same for the client of any other answer: a file, an archive, an LFS
+    /// object, a package, an image layer. 0 disables it. Default 60.
+    pub http_idle_timeout_secs: u64,
     /// CI engine (M-14: trait object decouples rg-http from rg-ci).
     pub ci_engine: Arc<dyn rg_core::ci::CiTrigger + Send + Sync>,
     /// Whether opt-in Ed25519 provenance attestation of release assets is
@@ -268,13 +273,35 @@ pub struct AppState {
 }
 
 /// The body of [`AppState::tracked_ref_operation`], which holds the contract.
-async fn run_tracked_ref_operation<T, F>(
-    tracker: &rg_core::task_tracker::TaskTracker,
+///
+/// Not an `async fn`, whose future would hold the operation: it is all that a
+/// handler may still have to do, and the future of the handler, which holds this
+/// one, is moved across the stack by every layer it goes through.
+fn run_tracked_ref_operation<'a, T, F>(
+    tracker: &'a rg_core::task_tracker::TaskTracker,
     operation: F,
-) -> Result<T>
+) -> impl std::future::Future<Output = Result<T>> + Send + 'a
 where
     T: Send + 'static,
     F: std::future::Future<Output = Result<T>> + Send + 'static,
+{
+    let operation = Box::pin(operation);
+    async move {
+        spawn_in_request_context(tracker, operation)
+            .await
+            .context("tracked operation task failed")?
+    }
+}
+
+/// Start `operation` as a task of its own on `tracker`, with everything the
+/// request it is started by has published for the code below it.
+fn spawn_in_request_context<F>(
+    tracker: &rg_core::task_tracker::TaskTracker,
+    operation: F,
+) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
 {
     use tracing::Instrument as _;
 
@@ -286,24 +313,36 @@ where
         rg_db::notification::current_metadata(),
         operation,
     );
-    tracker
-        .spawn(
-            async move {
-                match credential {
-                    Some(context) => {
-                        rg_core::auth::credential_context::scope(context, operation).await
-                    }
-                    None => operation.await,
-                }
+    tracker.spawn(
+        async move {
+            match credential {
+                Some(context) => rg_core::auth::credential_context::scope(context, operation).await,
+                None => operation.await,
             }
-            .in_current_span(),
-        )
-        .await
-        .context("tracked operation task failed")?
+        }
+        .in_current_span(),
+    )
 }
 
 #[cfg(test)]
 mod tracked_ref_operation_tests {
+    /// A request holds what it waits for in its own future, and every layer the
+    /// future goes through moves it across the stack.
+    #[test]
+    fn an_operation_is_not_carried_in_the_future_that_waits_for_it() {
+        let tracker = rg_core::task_tracker::TaskTracker::new();
+        let state = [7u8; 64 * 1024];
+        let waiting = super::run_tracked_ref_operation(&tracker, async move {
+            tokio::task::yield_now().await;
+            Ok(state[0])
+        });
+        let size = std::mem::size_of_val(&waiting);
+        assert!(
+            size < 4096,
+            "{size} bytes to wait for an operation of 64 KiB"
+        );
+    }
+
     #[tokio::test]
     async fn tracked_ref_operation_preserves_the_request_credential_for_policy_checks() {
         let tracker = rg_core::task_tracker::TaskTracker::new();
@@ -476,9 +515,12 @@ impl AppState {
     /// change and returns loses nothing by that; one that has more to do after
     /// the change — hand a moved ref to the hooks, mark a merged row, clean up
     /// what the change retired — leaves the first half standing without the
-    /// second, and usually with no retry that would redo it. This is the one
-    /// mechanism for that class: any such handler goes through it, not only
-    /// the ref-moving ones it was first written for.
+    /// second, and usually with no retry that would redo it.
+    ///
+    /// The routes of the API that change something are carried out whole by the
+    /// table they are registered in ([`carried_out`]) and need nothing more for
+    /// that. This is for whatever has no such route around it: git over HTTP, a
+    /// `GET` that finds something to finish, a scheduler.
     ///
     /// **What it gives.**
     /// - `operation` is a task of its own on `delivery_tracker`. The caller
@@ -508,12 +550,15 @@ impl AppState {
     /// nothing resumes it. State that must be repaired after that needs a
     /// recovery pass of its own (`rg_core::deletion_recovery` is one), and
     /// effects outside this process are not exactly-once.
-    pub(crate) async fn tracked_ref_operation<T, F>(&self, operation: F) -> Result<T>
+    pub(crate) fn tracked_ref_operation<'a, T, F>(
+        &'a self,
+        operation: F,
+    ) -> impl std::future::Future<Output = Result<T>> + Send + 'a
     where
         T: Send + 'static,
         F: std::future::Future<Output = Result<T>> + Send + 'static,
     {
-        run_tracked_ref_operation(&self.delivery_tracker, operation).await
+        run_tracked_ref_operation(&self.delivery_tracker, operation)
     }
 
     pub(crate) async fn run_ref_change<F>(
@@ -856,9 +901,7 @@ pub struct HttpServerConfig {
     /// subprocess so it can't hold a connection + process indefinitely. 0
     /// disables the bound (default: 300).
     pub git_stream_timeout_secs: u64,
-    /// Idle timeout (seconds) while spooling a git request body — the HTTP
-    /// slow-drip defense layered on top of `git_stream_timeout_secs`. 0 disables
-    /// it (default: 30).
+    /// See [`AppState::git_idle_timeout_secs`].
     pub git_idle_timeout_secs: u64,
     /// CI engine implementation (M-14: injected from rg-cli, decouples rg-http from rg-ci).
     pub ci_engine: Arc<dyn rg_core::ci::CiTrigger + Send + Sync>,
@@ -1126,6 +1169,7 @@ async fn run_with_listener(
         job_timeout_secs: config.job_timeout_secs,
         git_stream_timeout_secs: config.git_stream_timeout_secs,
         git_idle_timeout_secs: config.git_idle_timeout_secs,
+        http_idle_timeout_secs: config.connection_limits.idle_timeout_secs,
         ci_engine: config.ci_engine,
         attestation_enabled: config.attestation_enabled,
         agents_enabled: config.agents_enabled,
@@ -1233,6 +1277,7 @@ async fn run_with_listener(
         tls,
         app,
         config.connection_limits,
+        config.git_idle_timeout_secs,
         shutdown_rx.clone(),
         shutdown_grace,
     )
@@ -1868,12 +1913,18 @@ async fn recover_stuck_imports(db: &DatabaseConnection, older_than_secs: i64) {
 /// there is no way to tell a pipeline whose runner died from one whose runner
 /// is still working, and re-spawning the second runs somebody's deploy twice.
 ///
-/// A pipeline that has finished may have left containers too: see
-/// [`remove_containers_of_finished_pipelines`].
+/// A pipeline that has finished may have left something too: see
+/// [`remove_containers_of_finished_pipelines`] and
+/// [`remove_workspaces_of_finished_pipelines`].
 pub async fn recover_interrupted_pipelines(
     state: &AppState,
     created_before: chrono::NaiveDateTime,
 ) {
+    resume_interrupted_pipelines(state, created_before).await;
+    remove_workspaces_of_finished_pipelines(state).await;
+}
+
+async fn resume_interrupted_pipelines(state: &AppState, created_before: chrono::NaiveDateTime) {
     if state.external_runners {
         // The producer exists here: a registered runner polls `pending` jobs and
         // will pick these up on its own. Re-spawning an embedded runner beside
@@ -2085,10 +2136,18 @@ async fn remove_containers_of(state: &AppState, repo_id: i64, pipeline_id: i64) 
     if !free {
         return Ok(());
     }
+    let repo_path = path_of_finished(state, repo_id).await?;
+    resume(state, repo_id, pipeline_id, &repo_path)
+        .await
+        .context("start a runner for a finished pipeline")
+}
+
+/// Where the repository of a finished pipeline is.
+async fn path_of_finished(state: &AppState, repo_id: i64) -> Result<std::path::PathBuf> {
     let repo = rg_db::ops::repo_ops::find_by_id(&state.db, repo_id)
         .await
         .context("load the repository of a finished pipeline")?;
-    let repo_path = match &repo {
+    Ok(match &repo {
         Some(repo) => {
             let storage_owner = recovery_storage_owner(state, repo).await?;
             state
@@ -2098,10 +2157,93 @@ async fn remove_containers_of(state: &AppState, repo_id: i64, pipeline_id: i64) 
         // A repository can be deleted once its pipelines are canceled. There is
         // no worktree of it to take off a list, only the directory.
         None => rg_core::ci::workspaces::of_repository(&state.repo_root, repo_id),
+    })
+}
+
+/// Delete the workspaces a killed server left of pipelines that are not going
+/// on.
+///
+/// The recovery reaches a finished pipeline by its containers, and a job on the
+/// host has none. A workspace left behind costs disk space and nothing else, so
+/// this is done once, at the start, one after another, and what could not be
+/// deleted is one line in the log: where containers write as root there can be
+/// many of those, the same ones at every start.
+async fn remove_workspaces_of_finished_pipelines(state: &AppState) {
+    let storage_root = state.repo_root.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        rg_core::ci::workspaces::pipelines_with_a_workspace_alone(&storage_root)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|found| found.context("list the CI workspaces"));
+    let found = match found {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "CI recovery: failed to look for workspaces of finished pipelines"
+            );
+            return;
+        }
     };
-    resume(state, repo_id, pipeline_id, &repo_path)
+    let mut removed = 0usize;
+    let mut left = 0usize;
+    let mut reason = String::new();
+    for (repo_id, pipeline_id) in found {
+        match remove_workspace_of(state, repo_id, pipeline_id).await {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) => {
+                left += 1;
+                if left == 1 {
+                    reason = format!("pipeline {pipeline_id}: {error:#}");
+                }
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            "CI recovery: deleted the workspaces of finished pipelines a killed server had left"
+        );
+    }
+    if left > 0 {
+        tracing::warn!(
+            left,
+            first = %reason,
+            "CI recovery: some workspaces of finished pipelines were not deleted; the next start \
+             tries again"
+        );
+    }
+}
+
+/// Delete the workspace of `pipeline_id`. `false` when the pipeline is not over,
+/// an error when somebody may be at work in the workspace.
+async fn remove_workspace_of(state: &AppState, repo_id: i64, pipeline_id: i64) -> Result<bool> {
+    let over = rg_db::ops::pipeline_ops::get_pipeline(&state.db, pipeline_id)
         .await
-        .context("start a runner for a finished pipeline")
+        .context("read a pipeline that has a workspace")?
+        .is_none_or(|row| rg_db::ops::pipeline_ops::is_finished_pipeline_work(&row.status));
+    if !over || rg_core::ci::embedded_runners::has_embedded_runner(pipeline_id) {
+        return Ok(false);
+    }
+    let lock = rg_core::ci::embedded_runners::take_left_over(&state.repo_root, pipeline_id)
+        .await
+        .context("ask whether somebody is still at work on the pipeline")?
+        .context("somebody is still at work on it")?;
+    let repo_path = path_of_finished(state, repo_id).await?;
+    let storage_root = state.repo_root.clone();
+    tokio::task::spawn_blocking(move || {
+        rg_core::ci::workspaces::remove_left_over(
+            lock,
+            &storage_root,
+            &repo_path,
+            repo_id,
+            pipeline_id,
+        )
+    })
+    .await??;
+    Ok(true)
 }
 
 /// Hand one interrupted pipeline back to the embedded runner. `false` when there

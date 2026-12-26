@@ -2,16 +2,15 @@
 
 use axum::extract::multipart::{Field, MultipartError};
 use axum::extract::{Multipart, Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{body::Body, Json};
+use axum::Json;
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
 use tokio::io::AsyncWriteExt;
-use tokio_util::io::ReaderStream;
 
 use crate::api::repo_access::{self, RepoAuthRead, RepoRead};
 use crate::error::AppError;
+use crate::stored_file::{self, Asked, Packing, StoredFile};
 use crate::AppState;
 use rg_core::attachment::AttachmentTarget;
 use rg_core::platform::fs::discard_file_async;
@@ -94,11 +93,12 @@ pub async fn create_issue_attachment(
     .await
 }
 
-#[utoipa::path(get, path = "/repos/{owner}/{name}/issues/{number}/assets/{attachment_id}", tag = "Attachments", responses((status = 200, body = Vec<u8>)))]
+#[utoipa::path(get, path = "/repos/{owner}/{name}/issues/{number}/assets/{attachment_id}", tag = "Attachments", responses((status = 200, body = Vec<u8>), (status = 206, description = "The part of the file that `Range` asked for", body = Vec<u8>), (status = 416, description = "`Range` begins after the end of the file")))]
 pub async fn get_issue_attachment(
     State(state): State<AppState>,
     Path((owner, repo, number, attachment_id)): Path<(String, String, i64, i64)>,
     RepoRead { repo: repo_model }: RepoRead,
+    asked: Asked,
 ) -> Response {
     download(
         &state,
@@ -108,6 +108,7 @@ pub async fn get_issue_attachment(
         TargetKind::Issue,
         number,
         attachment_id,
+        &asked,
     )
     .await
 }
@@ -186,11 +187,12 @@ pub async fn create_pull_request_attachment(
     .await
 }
 
-#[utoipa::path(get, path = "/repos/{owner}/{name}/pulls/{number}/assets/{attachment_id}", tag = "Attachments", responses((status = 200, body = Vec<u8>)))]
+#[utoipa::path(get, path = "/repos/{owner}/{name}/pulls/{number}/assets/{attachment_id}", tag = "Attachments", responses((status = 200, body = Vec<u8>), (status = 206, description = "The part of the file that `Range` asked for", body = Vec<u8>), (status = 416, description = "`Range` begins after the end of the file")))]
 pub async fn get_pull_request_attachment(
     State(state): State<AppState>,
     Path((owner, repo, number, attachment_id)): Path<(String, String, i64, i64)>,
     RepoRead { repo: repo_model }: RepoRead,
+    asked: Asked,
 ) -> Response {
     download(
         &state,
@@ -200,6 +202,7 @@ pub async fn get_pull_request_attachment(
         TargetKind::PullRequest,
         number,
         attachment_id,
+        &asked,
     )
     .await
 }
@@ -278,11 +281,12 @@ pub async fn create_issue_comment_attachment(
     .await
 }
 
-#[utoipa::path(get, path = "/repos/{owner}/{name}/issues/comments/{comment_id}/assets/{attachment_id}", tag = "Attachments", responses((status = 200, body = Vec<u8>)))]
+#[utoipa::path(get, path = "/repos/{owner}/{name}/issues/comments/{comment_id}/assets/{attachment_id}", tag = "Attachments", responses((status = 200, body = Vec<u8>), (status = 206, description = "The part of the file that `Range` asked for", body = Vec<u8>), (status = 416, description = "`Range` begins after the end of the file")))]
 pub async fn get_issue_comment_attachment(
     State(state): State<AppState>,
     Path((owner, repo, comment_id, attachment_id)): Path<(String, String, i64, i64)>,
     RepoRead { repo: repo_model }: RepoRead,
+    asked: Asked,
 ) -> Response {
     download(
         &state,
@@ -292,6 +296,7 @@ pub async fn get_issue_comment_attachment(
         TargetKind::IssueComment,
         comment_id,
         attachment_id,
+        &asked,
     )
     .await
 }
@@ -370,11 +375,12 @@ pub async fn create_review_comment_attachment(
     .await
 }
 
-#[utoipa::path(get, path = "/repos/{owner}/{name}/pulls/comments/{comment_id}/assets/{attachment_id}", tag = "Attachments", responses((status = 200, body = Vec<u8>)))]
+#[utoipa::path(get, path = "/repos/{owner}/{name}/pulls/comments/{comment_id}/assets/{attachment_id}", tag = "Attachments", responses((status = 200, body = Vec<u8>), (status = 206, description = "The part of the file that `Range` asked for", body = Vec<u8>), (status = 416, description = "`Range` begins after the end of the file")))]
 pub async fn get_review_comment_attachment(
     State(state): State<AppState>,
     Path((owner, repo, comment_id, attachment_id)): Path<(String, String, i64, i64)>,
     RepoRead { repo: repo_model }: RepoRead,
+    asked: Asked,
 ) -> Response {
     download(
         &state,
@@ -384,6 +390,7 @@ pub async fn get_review_comment_attachment(
         TargetKind::ReviewComment,
         comment_id,
         attachment_id,
+        &asked,
     )
     .await
 }
@@ -610,6 +617,7 @@ async fn download(
     kind: TargetKind,
     target_id: i64,
     attachment_id: i64,
+    asked: &Asked,
 ) -> Response {
     let (repo, target) = match resolve(state, repo_model, kind, target_id).await {
         Ok(value) => value,
@@ -618,7 +626,7 @@ async fn download(
     match rg_core::attachment::get_attachment(&state.db, repo.id, target.target, attachment_id)
         .await
     {
-        Ok(attachment) => match stream_attachment(state, &attachment).await {
+        Ok(attachment) => match stream_attachment(state, &attachment, asked).await {
             Ok(response) => response,
             Err(error) => AppError::from(error).into_response(),
         },
@@ -648,51 +656,26 @@ fn download_path_error(path: &std::path::Path, error: &std::io::Error) -> anyhow
 async fn stream_attachment(
     state: &AppState,
     attachment: &rg_db::entities::attachment::Model,
+    asked: &Asked,
 ) -> anyhow::Result<Response> {
     let key = rg_core::blob_storage::BlobKey::new(attachment.blob_key.clone())?;
+    let idle_secs = state.http_idle_timeout_secs;
+    let what = format!("attachment {}", attachment.id);
     let mut response = if let Some(path) = state.blob_storage.local_path(&key) {
-        let file = tokio::fs::File::open(&path)
+        let file = StoredFile {
+            path: path.clone(),
+            sha256: attachment.sha256.clone(),
+            packing: Packing::None,
+            what,
+        };
+        state
+            .checked_files
+            .send(file, asked, idle_secs)
             .await
-            .map_err(|error| download_path_error(&path, &error))?;
-        let stream = ReaderStream::new(file);
-        // The digest recorded at upload is checked against the bytes actually
-        // leaving the disk — a rotted or swapped blob breaks the transfer
-        // instead of being served as a valid file. Legacy attachments (uploaded
-        // before digest tracking) carry no recorded hash and stream unguarded;
-        // that is the only case where the client's `X-Checksum-SHA256` check is
-        // the sole line of defence.
-        match attachment.sha256.as_deref() {
-            Some(expected) => Response::new(Body::from_stream(
-                crate::http_stream::sha256_verified_stream(
-                    stream,
-                    expected.to_owned(),
-                    format!("attachment {}", attachment.id),
-                ),
-            )),
-            None => Response::new(Body::from_stream(stream)),
-        }
+            .map_err(|error| download_path_error(&path, &error))?
     } else {
-        // Remote (non-local) blob backend returns the whole attachment as a
-        // `Vec`; the local-path branch above streams from disk. Serve the buffer
-        // as a backpressure-sensitive, idle-guarded stream so a slow/stalled
-        // client can't pin the attachment-sized `Vec` in server memory until the
-        // kernel resets the dead connection (card_444e03f1ca15).
         let data = state.blob_storage.get(&key).await?;
-        // Whole payload in hand: verify before a single byte goes out, so a
-        // corrupt blob is a clean error response rather than an aborted body.
-        if let Some(expected) = attachment.sha256.as_deref() {
-            let actual = hex::encode(sha2::Sha256::digest(&data));
-            if actual != expected {
-                anyhow::bail!(
-                    "attachment {} integrity check failed: expected sha256 {expected}, got {actual}",
-                    attachment.id
-                );
-            }
-        }
-        Response::new(crate::http_stream::buffered_body_with_idle(
-            data,
-            state.git_idle_timeout_secs,
-        ))
+        stored_file::send_bytes(data, attachment.sha256.as_deref(), &what, asked, idle_secs)?
     };
     rg_db::ops::attachment_ops::increment_download_count(&state.db, attachment.id).await?;
 
@@ -706,20 +689,6 @@ async fn stream_attachment(
         crate::content_disposition::served_upload_type(&attachment.content_type),
         Some(&attachment.filename),
     );
-    if let Ok(value) = HeaderValue::from_str(&attachment.size.to_string()) {
-        response.headers_mut().insert(header::CONTENT_LENGTH, value);
-    }
-    // Expose the upload-time digest so clients can verify the payload
-    // end-to-end as well. The server-side check above happens as the bytes pass,
-    // so it can only abort a transfer already in flight; this header lets the
-    // client reach the same verdict on its own copy.
-    if let Some(sha) = attachment.sha256.as_deref() {
-        if let Ok(value) = HeaderValue::from_str(sha) {
-            response
-                .headers_mut()
-                .insert(header::HeaderName::from_static("x-checksum-sha256"), value);
-        }
-    }
     Ok(response)
 }
 
@@ -872,7 +841,9 @@ fn response(
 #[cfg(test)]
 mod upload_path_error_tests {
     use super::*;
+    use axum::body::Body;
     use axum::extract::FromRequest;
+    use axum::http::header;
     use std::convert::Infallible;
 
     /// The staging path is `repo_root/.tmp/attachments/<uuid>.upload`, built

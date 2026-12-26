@@ -3431,6 +3431,16 @@ const ROUTE_CALL_SIGNED_OFF: &[(&str, RouteCallSignOff, &str)] = &[
         RouteCallSignOff::TestScaffold,
         "a one-route scaffold inside `#[cfg(test)]`, to drive the request-span trace layer",
     ),
+    (
+        "carried_out.rs",
+        RouteCallSignOff::TestScaffold,
+        "a one-route scaffold inside `#[cfg(test)]`, to drive a request whose client goes away",
+    ),
+    (
+        "http_server.rs",
+        RouteCallSignOff::TestScaffold,
+        "a one-route scaffold inside `#[cfg(test)]`, to drive two requests over one connection",
+    ),
 ];
 
 /// `crates/rg-http/src`, the tree both route-call guards walk.

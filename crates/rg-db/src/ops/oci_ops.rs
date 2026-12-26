@@ -6,6 +6,7 @@
 use crate::entities::{
     oci_blob, oci_manifest, oci_publication_lease, oci_repository, oci_tag, oci_upload,
 };
+use crate::exact;
 use chrono::Utc;
 use sea_orm::prelude::DateTimeUtc;
 use sea_orm::sea_query::{Expr, OnConflict};
@@ -192,7 +193,11 @@ async fn find_tag<C: ConnectionTrait>(
     use oci_tag::Entity as Tag;
     Tag::find()
         .filter(oci_tag::Column::OciRepositoryId.eq(oci_repo_id))
-        .filter(oci_tag::Column::Tag.eq(tag))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            oci_tag::Column::Tag,
+            tag,
+        ))
         .one(db)
         .await
 }
@@ -253,7 +258,11 @@ pub async fn delete_tag(
 ) -> Result<bool, DbErr> {
     Ok(oci_tag::Entity::delete_many()
         .filter(oci_tag::Column::OciRepositoryId.eq(oci_repo_id))
-        .filter(oci_tag::Column::Tag.eq(tag))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            oci_tag::Column::Tag,
+            tag,
+        ))
         .exec(db)
         .await?
         .rows_affected
@@ -524,7 +533,11 @@ async fn upsert_tag_manifest_once(
         .col_expr(oci_tag::Column::OciManifestId, Expr::value(manifest.id))
         .col_expr(oci_tag::Column::UpdatedAt, Expr::value(now))
         .filter(oci_tag::Column::OciRepositoryId.eq(oci_repo_id))
-        .filter(oci_tag::Column::Tag.eq(tag))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            oci_tag::Column::Tag,
+            tag,
+        ))
         .exec(&transaction)
         .await
         .map_err(|error| (error.into(), false))?;
@@ -1050,6 +1063,27 @@ pub async fn bid_for_publication_lease(
     }
 
     Ok(PublicationLeaseBid::Busy)
+}
+
+/// Let a publication lease run from now on again. Returns whether this token
+/// still held it: once it was taken over, or given back, there is nothing to
+/// prolong.
+pub async fn renew_publication_lease(
+    db: &DatabaseConnection,
+    storage_key: &str,
+    token: &str,
+) -> Result<bool, DbErr> {
+    use oci_publication_lease::Entity as Lease;
+    let renewed = Lease::update_many()
+        .col_expr(
+            oci_publication_lease::Column::Since,
+            Expr::value(Utc::now()),
+        )
+        .filter(oci_publication_lease::Column::StorageKey.eq(storage_key))
+        .filter(oci_publication_lease::Column::Token.eq(token))
+        .exec(db)
+        .await?;
+    Ok(renewed.rows_affected > 0)
 }
 
 /// Release a publication lease. Returns whether this token still held it —

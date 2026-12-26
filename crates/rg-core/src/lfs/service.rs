@@ -57,6 +57,7 @@ use crate::blob_storage::{BlobKey, BlobStorage};
 use crate::lease::LeaseHold;
 use crate::lfs::hold::{HeldObject, ObjectHold, SeenObjects};
 use crate::platform::fs::discard_file;
+use crate::repo::service::{keep_storage_for_upload, StorageInPlace};
 use rg_db::entities::lfs_object;
 use rg_db::ops::lfs_object_ops;
 
@@ -1347,13 +1348,53 @@ pub async fn object_claims_upload(
 ///
 /// Ownership of `uncompressed_path` transfers here: the caller stages the
 /// upload and this function retires it, whichever way it ends.
-#[allow(clippy::too_many_arguments)]
+///
+/// The row does not say where the bytes are: a download looks under the name the
+/// repository has by then. So they are stored where it is now, and it stays
+/// there until the row is written ([`keep_storage_for_upload`]).
 pub async fn store_object_from_file(
     db: &DatabaseConnection,
     repo_id: i64,
     storage: &dyn BlobStorage,
-    owner: &str,
-    repo: &str,
+    repo_root: &std::path::Path,
+    oid: &str,
+    uncompressed_path: &std::path::Path,
+    original_size: i64,
+) -> Result<()> {
+    let place = match keep_storage_for_upload(db, repo_root, repo_id).await {
+        Ok(place) => place,
+        Err(error) => {
+            discard_file("uncompressed LFS upload", uncompressed_path);
+            return Err(error);
+        }
+    };
+    let spool = spool_in_place(repo_root, &place, uncompressed_path).await;
+    let stored = store_object_in_place(db, repo_id, storage, &place, oid, &spool, original_size);
+    place.lock.scope(stored).await
+}
+
+/// Where the spool that was opened as `path` is now. It lies in the LFS directory
+/// of its repository, and moves with it.
+pub(crate) async fn spool_in_place(
+    repo_root: &std::path::Path,
+    place: &StorageInPlace,
+    path: &std::path::Path,
+) -> PathBuf {
+    let moved = path
+        .file_name()
+        .map(|name| lfs_root(repo_root, &place.owner, &place.name).join(name));
+    match moved {
+        Some(moved) if tokio::fs::try_exists(&moved).await.unwrap_or(false) => moved,
+        _ => path.to_path_buf(),
+    }
+}
+
+/// [`store_object_from_file`] for a caller that holds `place` already.
+pub(crate) async fn store_object_in_place(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    storage: &dyn BlobStorage,
+    place: &StorageInPlace,
     oid: &str,
     uncompressed_path: &std::path::Path,
     original_size: i64,
@@ -1381,8 +1422,8 @@ pub async fn store_object_from_file(
         db,
         repo_id,
         storage,
-        owner,
-        repo,
+        &place.owner,
+        &place.name,
         oid,
         staged,
         original_size,
@@ -1471,17 +1512,16 @@ async fn stream_compress_and_store(
 
 /// Run one complete LFS compression phase without occupying a Tokio worker.
 ///
-/// The operation owns the paths it traverses. Its inner IO error is preserved,
-/// while a panic or cancellation receives enough context to identify the
-/// publication phase that failed.
+/// The operation owns the paths it traverses, and keeps the repository they lie
+/// in where it is until it is done, whether or not anybody waits for it still.
+/// Its inner IO error is preserved, while a panic or cancellation receives
+/// enough context to identify the publication phase that failed.
 async fn run_blocking_lfs_compression<T, F>(operation: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    tokio::task::spawn_blocking(operation)
-        .await
-        .context("LFS compression blocking task failed")?
+    crate::blocking::change_repository("LFS compression", operation).await
 }
 
 /// Commit a staged, already-compressed LFS object under the size it actually
@@ -1653,18 +1693,26 @@ impl CopiedObjects {
             .collect()
     }
 
-    /// Remove the copies of a repository that is not made after all.
-    pub(crate) async fn discard(self, storage: &dyn BlobStorage) {
+    /// Remove the copies of a repository that is not made after all, and answer
+    /// whether none is left.
+    ///
+    /// No row will ever name what is left. It is found by the journal entry of
+    /// that repository, and only while its directory keeps the name from
+    /// everybody else, so both have to stay.
+    pub(crate) async fn discard(self, storage: &dyn BlobStorage) -> bool {
+        let mut all_gone = true;
         for key in &self.keys {
             if let Err(error) = storage.delete(key).await {
                 tracing::warn!(
                     key = %key,
                     %error,
                     "an LFS object copied for a repository that was not made could not be \
-                     removed; it is unreferenced and safe to delete"
+                     removed; recovery tries again"
                 );
+                all_gone = false;
             }
         }
+        all_gone
     }
 }
 
@@ -1695,7 +1743,8 @@ impl CopiedObjects {
 /// before it was cloned, or of what it stores now, that its clean-up has removed
 /// by the time it is to be held, is a conflict: the clone names it, and nobody
 /// has it to give. So are bytes that are missing under a held row. After a
-/// failure nothing is left behind.
+/// failure nothing is left behind, or the error says that something is
+/// ([`crate::deletion_recovery::left_bytes_behind`]).
 ///
 /// `limits` is the budget the copy is held to. What counts is what it receives:
 /// the source may store more than one repository is allowed now, in objects the
@@ -1764,11 +1813,12 @@ pub(crate) async fn copy_repository_objects(
     }
     .await;
     if let Err(error) = result {
-        copied.discard(storage).await;
-        return Err(error.context(format!(
+        let error = error.context(format!(
             "failed to copy the LFS objects of {}/{} to {owner}/{}",
             source.owner, source.name, source.name
-        )));
+        ));
+        let all_gone = copied.discard(storage).await;
+        return Err(crate::deletion_recovery::unless_restored(all_gone, error));
     }
     Ok(copied)
 }
@@ -1869,7 +1919,37 @@ pub struct LfsObjectsAdopted {
 ///
 /// An object the destination already records as uploaded is left alone, which
 /// is the same test its batch API answers downloads by.
+///
+/// Neither repository is moved meanwhile ([`keep_storage_for_upload`]), and the
+/// names `source` and `destination` came with only say which are meant.
 pub async fn adopt_objects(
+    db: &DatabaseConnection,
+    storage: &dyn BlobStorage,
+    repo_root: &std::path::Path,
+    source: LfsRepository<'_>,
+    destination: LfsRepository<'_>,
+    oids: &[String],
+) -> Result<LfsObjectsAdopted> {
+    let base = keep_storage_for_upload(db, repo_root, destination.id).await?;
+    let adoption = async {
+        let fork = keep_storage_for_upload(db, repo_root, source.id).await?;
+        let source = LfsRepository {
+            id: source.id,
+            owner: &fork.owner,
+            name: &fork.name,
+        };
+        let destination = LfsRepository {
+            id: destination.id,
+            owner: &base.owner,
+            name: &base.name,
+        };
+        let adopted = adopt_objects_in_place(db, storage, repo_root, source, destination, oids);
+        fork.lock.scope(adopted).await
+    };
+    base.lock.scope(adoption).await
+}
+
+async fn adopt_objects_in_place(
     db: &DatabaseConnection,
     storage: &dyn BlobStorage,
     repo_root: &std::path::Path,
@@ -1962,7 +2042,8 @@ mod blob_publication_tests {
     use super::{
         compress_data, decompress_data, find_or_register_object, lfs_object_key,
         publish_compressed_object, run_blocking_lfs_compression, store_object,
-        store_object_from_file, PublicationRequest, PublicationSource, StagedLfsPublication,
+        store_object_in_place, PublicationRequest, PublicationSource, StagedLfsPublication,
+        StorageInPlace,
     };
     use crate::blob_storage::{
         BlobKey, BlobMetadata, BlobStorage, LocalBlobStorage, Result as BlobResult,
@@ -2367,6 +2448,72 @@ mod blob_publication_tests {
         hex::encode(<sha2::Sha256 as sha2::Digest>::digest(payload))
     }
 
+    /// The repository of these tests, which have no row for it.
+    async fn in_place(root: &std::path::Path) -> StorageInPlace {
+        let repository = crate::operation_lock::Subject::Repository(1);
+        StorageInPlace {
+            lock: crate::operation_lock::share(root, repository)
+                .await
+                .unwrap(),
+            owner: "owner".to_string(),
+            name: "repo".to_string(),
+        }
+    }
+
+    /// Dropping an upload does not stop the thread that compresses it. Until that
+    /// thread is done, nobody may move or delete the directory it writes to
+    /// (review of card_ba653ce89a35, R2).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_compression_keeps_its_repository_where_it_is() {
+        use crate::operation_lock::{take, Subject};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // Whoever compresses this file waits for the test to be done with it.
+        let spool = root.join("arrived.tmp");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&spool)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success());
+
+        let place = in_place(&root).await;
+        let db = setup_db().await;
+        let upload = tokio::spawn({
+            let (root, spool) = (root.clone(), spool.clone());
+            async move {
+                let storage = LocalBlobStorage::new(root);
+                let oid = oid(b"abandoned");
+                let stored = store_object_in_place(&db, 1, &storage, &place, &oid, &spool, 9);
+                place.lock.scope(stored).await
+            }
+        });
+        let compressing =
+            tokio::task::spawn_blocking(move || std::fs::File::options().write(true).open(&spool));
+        let compressing = tokio::time::timeout(std::time::Duration::from_secs(60), compressing)
+            .await
+            .expect("the compression begins")
+            .unwrap()
+            .unwrap();
+        upload.abort();
+        assert!(upload.await.unwrap_err().is_cancelled());
+
+        let repository = Subject::Repository(1);
+        assert!(
+            take(&root, repository).await.is_err(),
+            "the repository was given away with a thread still writing to it"
+        );
+        drop(compressing);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while take(&root, repository).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("nobody writes to it any more");
+    }
+
     async fn insert_uploaded_object(
         db: &DatabaseConnection,
         repo_id: i64,
@@ -2699,12 +2846,11 @@ mod blob_publication_tests {
 
         let source = dir.path().join("file-retry.upload");
         std::fs::write(&source, file_payload).unwrap();
-        let file_error = store_object_from_file(
+        let file_error = store_object_in_place(
             &db,
             1,
             &storage,
-            "owner",
-            "repo",
+            &in_place(dir.path()).await,
             &file_oid,
             &source,
             file_payload.len() as i64,
@@ -2799,12 +2945,11 @@ mod blob_publication_tests {
         let source = dir.path().join("upload.bin");
         std::fs::write(&source, payload).unwrap();
 
-        store_object_from_file(
+        store_object_in_place(
             &db,
             1,
             &storage,
-            "owner",
-            "repo",
+            &in_place(dir.path()).await,
             &oid,
             &source,
             payload.len() as i64,
@@ -2856,12 +3001,11 @@ mod blob_publication_tests {
         let file_key = lfs_object_key("owner", "repo", &file_oid, true).unwrap();
         let source = dir.path().join("new-file.upload");
         std::fs::write(&source, file_payload).unwrap();
-        store_object_from_file(
+        store_object_in_place(
             &db,
             1,
             &storage,
-            "owner",
-            "repo",
+            &in_place(dir.path()).await,
             &file_oid,
             &source,
             file_payload.len() as i64,
@@ -2930,18 +3074,18 @@ mod blob_publication_tests {
         // lease and its bytes already under the shared key.
         let source = dir.path().join("second.upload");
         std::fs::write(&source, payload).unwrap();
+        let place = in_place(dir.path()).await;
         let second = tokio::spawn({
             let db = db.clone();
             let storage = Arc::clone(&second_storage);
             let oid = oid.clone();
             let source = source.clone();
             async move {
-                store_object_from_file(
+                store_object_in_place(
                     &db,
                     1,
                     storage.as_ref(),
-                    "owner",
-                    "repo",
+                    &place,
                     &oid,
                     &source,
                     payload.len() as i64,

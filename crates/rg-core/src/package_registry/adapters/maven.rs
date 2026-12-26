@@ -26,8 +26,11 @@
 //! Plombir Git serves the directory listing at:
 //!   `GET /api/v1/repos/{owner}/{repo}/packages/maven/{groupId}/{artifactId}/`
 
+use std::ops::ControlFlow;
+
 use crate::package_registry::adapter::{ExtractedMetadata, PackageAdapter};
 use crate::package_registry::artifact::{read_manifest_to_string, PackageArtifact};
+use crate::package_registry::own_manifest::{unpacked_budget, visit_tar_gz};
 
 /// How much of an upload spelled `.pom` may be parsed as one.
 ///
@@ -64,7 +67,7 @@ impl PackageAdapter for MavenAdapter {
             extract_from_filename(filename)
         } else if artifact.starts_with(&[0x1f, 0x8b])? {
             // May be a tar.gz bundle of Maven artifacts — try to find a .pom inside
-            extract_from_tarball(artifact)
+            extract_from_tarball(artifact, unpacked_budget(artifact))
         } else {
             // Try POM XML detection
             let head = artifact.head(200)?;
@@ -345,23 +348,19 @@ fn extract_from_filename(filename: &str) -> Result<ExtractedMetadata, anyhow::Er
 }
 
 /// Extract metadata from a tar.gz bundle (Maven assembly or reactor build).
-fn extract_from_tarball(artifact: &PackageArtifact) -> Result<ExtractedMetadata, anyhow::Error> {
-    let tar = flate2::read::GzDecoder::new(artifact.reader()?);
-    let mut archive = tar::Archive::new(tar);
-
+fn extract_from_tarball(
+    artifact: &PackageArtifact,
+    budget: u64,
+) -> Result<ExtractedMetadata, anyhow::Error> {
     let mut pom_content = None;
-
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.to_path_buf();
-        let path_str = path.to_string_lossy();
-
-        // Look for .pom files
-        if path_str.ends_with(".pom") && !path_str.contains("target/") {
+    visit_tar_gz(artifact, budget, |path, mut entry| {
+        // A `.pom` under `target/` is a build's copy.
+        if path.ends_with(".pom") && !path.contains("target/") {
             pom_content = Some(read_manifest_to_string(&mut entry, "the bundled .pom")?);
-            break;
+            return Ok(ControlFlow::Break(()));
         }
-    }
+        Ok(ControlFlow::Continue(()))
+    })?;
 
     let xml =
         pom_content.ok_or_else(|| anyhow::anyhow!("no .pom file found in Maven tar.gz bundle"))?;
@@ -629,6 +628,104 @@ pub fn build_maven_snapshot_metadata_xml<'a>(
     }
     xml.push_str("    </snapshotVersions>\n  </versioning>\n</metadata>\n");
     Some(xml)
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    use std::io::Write as _;
+
+    use super::{extract_from_tarball, MavenAdapter, PackageAdapter as _};
+    use crate::package_registry::artifact::PackageArtifact;
+
+    const POM: &str = "<project><groupId>org.example</groupId>\
+        <artifactId>bundled</artifactId><version>1.2.3</version></project>";
+
+    fn gzip(tar: &[u8]) -> Vec<u8> {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(tar).unwrap();
+        gzip.finish().unwrap()
+    }
+
+    fn member(path: &str, kind: tar::EntryType, content: &[u8]) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.set_path(path).unwrap();
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(content.len() as u64);
+        header.set_cksum();
+        let mut member = header.as_bytes().to_vec();
+        member.extend_from_slice(content);
+        member.resize(member.len().next_multiple_of(512), 0);
+        member
+    }
+
+    fn coordinates(bundle: Vec<u8>) -> anyhow::Result<String> {
+        let bundle = PackageArtifact::from_bytes(bundle);
+        let metadata = MavenAdapter.extract_metadata("bundled-1.2.3.tar.gz", &bundle)?;
+        Ok(format!("{}@{}", metadata.name, metadata.version))
+    }
+
+    #[test]
+    fn a_bundle_is_described_by_the_first_pom_that_was_not_built() {
+        let file = tar::EntryType::Regular;
+        let mut head = member("demo/target/other.pom", file, b"<project/>");
+        head.extend(member("demo/pom.xml", file, b"<project/>"));
+        head.extend(member("demo/bundled.pom", file, POM.as_bytes()));
+        head.extend(member("demo/later.pom", file, b"<project/>"));
+        assert_eq!(
+            coordinates(gzip(&head)).unwrap(),
+            "org.example:bundled@1.2.3"
+        );
+    }
+
+    /// Nothing but the reader's own bound ends the search through a member that
+    /// unpacks to more than a package its size does.
+    #[test]
+    fn a_bundle_is_not_unpacked_without_end() {
+        let file = tar::EntryType::Regular;
+        let pom = member("bundled.pom", file, POM.as_bytes());
+        let mut tar = member("zeros", file, &vec![0; 1 << 20]);
+        tar.extend(&pom);
+        let whole = tar.len() as u64;
+        // Two gzip streams in a row are one to whoever reads them all.
+        let mut bundle = gzip(&tar[..tar.len() - pom.len()]);
+        bundle.extend(gzip(&pom));
+        let bundle = PackageArtifact::from_bytes(bundle);
+
+        let metadata = extract_from_tarball(&bundle, whole).unwrap();
+        assert_eq!(metadata.name, "org.example:bundled");
+        let refused = extract_from_tarball(&bundle, whole / 2)
+            .expect_err("more was unpacked than the budget allows");
+        assert!(
+            format!("{refused:#}").contains("unpacks to more"),
+            "{refused:#}"
+        );
+    }
+
+    /// The tar reader holds what describes a member in memory, whatever its size.
+    #[test]
+    fn a_bundle_cannot_describe_a_member_in_megabytes() {
+        let bundle = |length: usize| {
+            let name = vec![b'a'; length];
+            let mut tar = member("LongLink", tar::EntryType::GNULongName, &name);
+            tar.extend(member("short", tar::EntryType::Regular, b""));
+            tar.extend(member(
+                "bundled.pom",
+                tar::EntryType::Regular,
+                POM.as_bytes(),
+            ));
+            gzip(&tar)
+        };
+        assert_eq!(
+            coordinates(bundle(300)).unwrap(),
+            "org.example:bundled@1.2.3"
+        );
+        let refused = coordinates(bundle(2 * 1024 * 1024)).expect_err("a name of 2 MiB is held");
+        assert!(
+            format!("{refused:#}").contains("unpacks to more"),
+            "{refused:#}"
+        );
+    }
 }
 
 #[cfg(test)]

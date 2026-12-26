@@ -9,8 +9,10 @@ use rg_db::{
     email_address::canonical_email, entities::user::ActiveModel as UserActiveModel, ops::user_ops,
 };
 
+use crate::audit::{AuditActor, AuditEvent};
 use crate::auth::{jwt, password};
 use crate::deletion_recovery::{RecoveryPass, WhenBusy};
+use crate::deletion_request;
 use crate::operation_lock::{self, Subject};
 use crate::user::provisioning::ProvisioningRefusal;
 
@@ -1208,12 +1210,17 @@ fn last_administrator_is_a_conflict(error: anyhow::Error) -> anyhow::Error {
 ///
 /// A process that dies part-way leaves the claim, and with it the obligation:
 /// `finish_interrupted_user_deletions` takes it up.
+///
+/// `audit` is the line about it in the audit log, which goes in with the
+/// transaction that removes the row, whichever process comes to that
+/// ([`crate::deletion_request`]).
 pub async fn delete_user(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
     blob_storage: &dyn crate::blob_storage::BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     user_id: i64,
+    audit: &AuditEvent,
 ) -> Result<()> {
     // Refused before the claim rather than after it, so the common "you still
     // own an organization" answer never briefly locks an account that is not
@@ -1223,8 +1230,28 @@ pub async fn delete_user(
 
     // Held until the account is gone or open again, whatever happens to the
     // request, so that recovery can tell a deletion under way from a dead one.
-    let lock = operation_lock::take(repo_root, Subject::Account(user_id)).await?;
+    let subject = Subject::Account(user_id);
+    let lock = operation_lock::take(repo_root, subject).await?;
+    lock.scope(async {
+        // One that is claimed already is a deletion a dead process left. It will
+        // be finished in the name of whoever asked for that one.
+        if !user_ops::user_namespace_is_open(db, user_id).await? {
+            return Err(crate::error::not_found("user"));
+        }
+        deletion_request::keep(repo_root, subject, audit).await?;
+        claim_and_delete_user(db, repo_root, blob_storage, oci_storage, user_id, audit).await
+    })
+    .await
+}
 
+async fn claim_and_delete_user(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    user_id: i64,
+    audit: &AuditEvent,
+) -> Result<()> {
     // Close the namespace before inventorying it. Two concurrent deletes both
     // pass the checks above, and this claim is the one statement only one of
     // them can win; the loser gets the same 404 as a request for an account
@@ -1242,14 +1269,15 @@ pub async fn delete_user(
     {
         return Err(crate::error::not_found("user"));
     }
-    lock.scope(finish_claimed_user_deletion(
+    finish_claimed_user_deletion(
         db,
         repo_root,
         blob_storage,
         oci_storage,
         user_id,
+        audit,
         WhenBusy::GiveUp,
-    ))
+    )
     .await
 }
 
@@ -1261,6 +1289,7 @@ async fn finish_claimed_user_deletion(
     blob_storage: &dyn crate::blob_storage::BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     user_id: i64,
+    audit: &AuditEvent,
     when_busy: WhenBusy,
 ) -> Result<()> {
     if let Err(error) =
@@ -1272,7 +1301,7 @@ async fn finish_claimed_user_deletion(
         // The failure is retryable — the account and every repository not yet
         // retired are exactly where they were — so the namespace has to reopen
         // with them.
-        release_user_retirement_claim(db, user_id).await;
+        release_user_retirement_claim(db, repo_root, user_id).await;
         return Err(error);
     }
 
@@ -1297,12 +1326,18 @@ async fn finish_claimed_user_deletion(
             "could not read the name of an account to remove its empty directories"
         ),
     }
-    match user_ops::delete_by_id(db, user_id).await {
+    match user_ops::delete_by_id_with_audit(db, user_id, &audit.entry()).await {
         // Nothing left to release — the row the marker lived on is gone.
-        Ok(true) => Ok(()),
-        Ok(false) => Err(crate::error::not_found("user")),
+        Ok(deleted) => {
+            deletion_request::forget(repo_root, Subject::Account(user_id)).await;
+            if deleted {
+                Ok(())
+            } else {
+                Err(crate::error::not_found("user"))
+            }
+        }
         Err(error) => {
-            release_user_retirement_claim(db, user_id).await;
+            release_user_retirement_claim(db, repo_root, user_id).await;
             Err(what_arrived_late_is_a_conflict(error))
         }
     }
@@ -1367,6 +1402,29 @@ pub(crate) async fn finish_interrupted_user_deletions(
                 continue;
             }
         }
+        let nameless = AuditEvent::new(
+            &AuditActor::none(),
+            "user.delete_account",
+            Some("user"),
+            Some(user.id),
+            Some(&user.username),
+            None,
+            None,
+        );
+        let audit = match deletion_request::read_after_restart(repo_root, subject, nameless).await {
+            Ok(audit) => audit,
+            Err(error) => {
+                tracing::warn!(
+                    user_id = user.id,
+                    error = %format!("{error:#}"),
+                    "could not find out who asked for an interrupted deletion; it is left claimed \
+                     for a later pass"
+                );
+                pass.give_up_for_now(subject);
+                settled.failed += 1;
+                continue;
+            }
+        };
         let finished = lock
             .scope(finish_claimed_user_deletion(
                 db,
@@ -1374,22 +1432,12 @@ pub(crate) async fn finish_interrupted_user_deletions(
                 blob_storage,
                 oci_storage,
                 user.id,
+                &audit,
                 WhenBusy::KeepTheClaim,
             ))
             .await;
         let Err(error) = finished else {
             settled.finished += 1;
-            crate::audit::record(
-                db,
-                &crate::audit::AuditActor::none(),
-                "user.delete_account",
-                Some("user"),
-                Some(user.id),
-                Some(&user.username),
-                None,
-                Some(serde_json::json!({ "finished_after_restart": true })),
-            )
-            .await;
             continue;
         };
         if operation_lock::is_busy(&error) {
@@ -1589,14 +1637,19 @@ async fn refuse_ownerships_this_deletion_may_not_cascade(
 /// can only be reported: the account stays in the database, but nobody can log
 /// in as it and no repository can be created in its namespace until the marker
 /// is cleared by hand or by a retried deletion that succeeds.
-async fn release_user_retirement_claim(db: &DatabaseConnection, user_id: i64) {
-    if let Err(error) = user_ops::abort_user_retirement(db, user_id).await {
-        tracing::error!(
+async fn release_user_retirement_claim(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    user_id: i64,
+) {
+    match user_ops::abort_user_retirement(db, user_id).await {
+        Ok(()) => deletion_request::forget(repo_root, Subject::Account(user_id)).await,
+        Err(error) => tracing::error!(
             user_id,
             error = %format!("{error:#}"),
             "failed to reopen an account whose deletion was aborted — it can neither authenticate \
              nor receive repositories until its `deleted_at` marker is cleared"
-        );
+        ),
     }
 }
 
@@ -2813,6 +2866,7 @@ mod account_retirement_race_tests {
             &blob_storage,
             &oci_storage_for(&repo_root),
             owner_id,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect_err("a second deletion retired an account already being retired");
@@ -2857,6 +2911,7 @@ mod account_retirement_race_tests {
                 Some(repo_root.clone()),
             ),
             owner_id,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await;
         assert!(
@@ -2929,6 +2984,7 @@ mod account_retirement_race_tests {
             &blob_storage,
             &oci_storage_for(&repo_root),
             leaving_id,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect_err("the account was deleted together with an organization's repository");
@@ -2983,6 +3039,7 @@ mod account_retirement_race_tests {
                     &blob_storage,
                     &oci_storage_for(&delete_root),
                     owner_id,
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
             };

@@ -27,12 +27,13 @@ fn parse_time_bound(
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, AppError> {
     value
         .map(|value| {
-            chrono::DateTime::<chrono::Utc>::from_str(value).map_err(|_| {
+            let bound = chrono::DateTime::<chrono::Utc>::from_str(value).map_err(|_| {
                 AppError::bad_request(format!(
                     "{name} must be an ISO 8601 / RFC 3339 timestamp with an offset, \
                      e.g. 2026-08-01T00:00:00Z"
                 ))
-            })
+            })?;
+            crate::instants::within_years(name, bound)
         })
         .transpose()
 }

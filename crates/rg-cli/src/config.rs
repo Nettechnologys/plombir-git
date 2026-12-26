@@ -616,9 +616,9 @@ pub(crate) struct TimeoutConfig {
     /// Idle timeout in seconds for the streaming git transport, layered on top
     /// of `git_stream_secs`. The git stream is killed if it makes no read/write
     /// progress for this long — catching a slow-drip push/fetch that dribbles
-    /// bytes to stay under the wall-clock budget. Applies to SSH (stream
-    /// wrapper) and HTTP (request-body disk staging). 0 disables the idle watchdog
-    /// (default: 30).
+    /// bytes to stay under the wall-clock budget. Applies to all of SSH, and to
+    /// clone, fetch and push over HTTP, in place of `http_idle_secs`. 0 disables
+    /// the idle watchdog (default: 30).
     #[serde(default = "default_git_idle_timeout")]
     pub(crate) git_idle_secs: u64,
     /// Seconds a client has to send the head of an HTTP request, and an unused
@@ -626,7 +626,9 @@ pub(crate) struct TimeoutConfig {
     #[serde(default = "default_http_header_timeout")]
     pub(crate) http_header_secs: u64,
     /// Seconds an HTTP client may send nothing of a request's body, or take
-    /// nothing of its answer. 0 disables the bound (default: 60).
+    /// nothing of its answer. Clone, fetch and push have `git_idle_secs`
+    /// instead; Git LFS over HTTP has this one. 0 disables the bound
+    /// (default: 60).
     #[serde(default = "default_http_idle_timeout")]
     pub(crate) http_idle_secs: u64,
     /// Database connect timeout in seconds (default: 10).

@@ -39,16 +39,18 @@ use std::ffi::{OsStr, OsString};
 use std::time::Duration;
 
 /// Labels every service container and network carries: the job container they
-/// belong to, and the process and boot that started them — what
-/// `sweep_orphans` reads to tell a dead runner's leftovers from a live one's.
+/// belong to, and the process that started them, with the boot and the PID
+/// namespace its number counts in — what `sweep_orphans` reads to tell a dead
+/// runner's leftovers from a live one's.
 pub(crate) const OWNER_LABEL: &str = "plombir-git.service-of";
 const HOST_LABEL: &str = "plombir-git.service-host";
 const BOOT_LABEL: &str = "plombir-git.service-boot";
 const PID_LABEL: &str = "plombir-git.service-pid";
+const PID_NAMESPACE_LABEL: &str = "plombir-git.service-pid-namespace";
 /// The label a job's steps container carries instead of `OWNER_LABEL`, with
 /// its own name: it is not one of its services, and `remove_services_of` must
 /// not take it, but a runner that dies with it running leaves it to the same
-/// sweep. Host, boot and pid are the labels above.
+/// sweep. The labels of its starter are the ones above.
 const STEPS_LABEL: &str = "plombir-git.steps-job";
 /// The label of a container that runs a job's script and goes when it ends. The
 /// sweep takes it only when it never started: such a one nobody else removes.
@@ -453,7 +455,6 @@ pub async fn remove_everything_of(
     if !owners.is_empty() {
         listings.push(by("name=^", owners));
     }
-    let mut found_any = false;
     for check in 0..GONE_CHECKS {
         if check > 0 {
             tokio::time::sleep(GONE_CHECK_INTERVAL).await;
@@ -464,14 +465,12 @@ pub async fn remove_everything_of(
             left.extend(listed.split_whitespace().map(str::to_string));
         }
         if left.is_empty() {
-            if found_any {
-                for owner in owners {
-                    remove_network(program, owner).await;
-                }
+            // It may be all there is: it is created before the first container.
+            for owner in owners {
+                remove_network(program, owner).await;
             }
             return Ok(());
         }
-        found_any = true;
         let mut remove = vec!["rm", "-f"];
         remove.extend(left.iter().map(String::as_str));
         // What it says is not the answer, the next listing is.
@@ -650,10 +649,9 @@ pub(crate) fn service_container_name(owner: &str, key: &str) -> String {
 /// The labels everything started for `owner`'s job carries: what
 /// [`remove_services_of`] and [`sweep_orphans`] find it by.
 pub(crate) fn owner_labels(owner: &str) -> Vec<String> {
-    match Starter::this_process() {
-        Some(starter) => starter.labels(owner),
-        None => vec!["--label".to_string(), format!("{OWNER_LABEL}={owner}")],
-    }
+    let mut labels = vec!["--label".to_string(), format!("{OWNER_LABEL}={owner}")];
+    labels.extend(starter_labels());
+    labels
 }
 
 /// The bridge driver option that leaves an internal network's bridge without
@@ -741,11 +739,13 @@ pub(crate) async fn docker_text(program: &OsStr, args: &[&str]) -> String {
 struct Starter {
     host: String,
     boot: String,
+    /// Where `pid` counts: another container has processes of the same numbers.
+    pid_namespace: String,
     pid: u32,
 }
 
 impl Starter {
-    /// `None` where the three cannot be read — off Linux — and then no sweep
+    /// `None` where one of these cannot be read — off Linux — and then no sweep
     /// runs: a leftover there is better than removing a live job's database.
     fn this_process() -> Option<Self> {
         let read = |path: &str| {
@@ -757,37 +757,83 @@ impl Starter {
         Some(Self {
             host: read("/proc/sys/kernel/hostname")?,
             boot: read("/proc/sys/kernel/random/boot_id")?,
+            pid_namespace: std::fs::read_link("/proc/self/ns/pid")
+                .ok()?
+                .into_os_string()
+                .into_string()
+                .ok()?,
             pid: std::process::id(),
         })
     }
 
     /// Whether the process a leftover's labels name is gone: started on this
-    /// machine, and either in an earlier boot or by a process that no longer
-    /// runs. A label naming another machine — a daemon several hosts share —
-    /// is never this sweep's to judge.
-    fn is_gone(&self, host: &str, boot: &str, pid: &str) -> bool {
-        if host != self.host {
+    /// machine, and either in an earlier boot or by a process of this PID
+    /// namespace that no longer runs. A label naming another machine — a daemon
+    /// several hosts share — is never this sweep's to judge, and neither is a
+    /// process of another namespace, which this one cannot see. A container an
+    /// older version started names no namespace, so until the next boot it stays.
+    fn is_gone(&self, labels: &StarterLabels<'_>) -> bool {
+        if labels.host != self.host {
             return false;
         }
-        if boot != self.boot {
+        if labels.boot != self.boot {
             return true;
         }
-        match pid.parse::<u32>() {
+        if labels.pid_namespace != self.pid_namespace {
+            return false;
+        }
+        match labels.pid.parse::<u32>() {
             Ok(pid) => pid != self.pid && !std::path::Path::new(&format!("/proc/{pid}")).exists(),
             Err(_) => false,
         }
     }
 
-    fn labels(&self, owner: &str) -> Vec<String> {
+    fn labels(&self) -> Vec<String> {
         [
-            (OWNER_LABEL, owner.to_string()),
             (HOST_LABEL, self.host.clone()),
             (BOOT_LABEL, self.boot.clone()),
+            (PID_NAMESPACE_LABEL, self.pid_namespace.clone()),
             (PID_LABEL, self.pid.to_string()),
         ]
         .into_iter()
         .flat_map(|(label, value)| ["--label".to_string(), format!("{label}={value}")])
         .collect()
+    }
+}
+
+/// What the labels of a container or a network say about who started it.
+struct StarterLabels<'a> {
+    host: &'a str,
+    boot: &'a str,
+    pid_namespace: &'a str,
+    pid: &'a str,
+}
+
+/// One line of a sweep listing ([`sweep_format`]).
+struct Listed<'a> {
+    name: &'a str,
+    owner: &'a str,
+    steps: &'a str,
+    starter: StarterLabels<'a>,
+}
+
+impl<'a> Listed<'a> {
+    fn read(line: &'a str) -> Option<Self> {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [name, owner, steps, host, boot, pid_namespace, pid] = fields.as_slice() else {
+            return None;
+        };
+        Some(Self {
+            name,
+            owner,
+            steps,
+            starter: StarterLabels {
+                host,
+                boot,
+                pid_namespace,
+                pid,
+            },
+        })
     }
 }
 
@@ -811,17 +857,7 @@ pub(crate) fn script_container_labels() -> Vec<String> {
 
 /// Who starts a container, as its labels say it.
 fn starter_labels() -> Vec<String> {
-    let Some(starter) = Starter::this_process() else {
-        return Vec::new();
-    };
-    [
-        (HOST_LABEL, starter.host),
-        (BOOT_LABEL, starter.boot),
-        (PID_LABEL, starter.pid.to_string()),
-    ]
-    .into_iter()
-    .flat_map(|(label, value)| ["--label".to_string(), format!("{label}={value}")])
-    .collect()
+    Starter::this_process().map_or_else(Vec::new, |starter| starter.labels())
 }
 
 /// What a dead runner left on this machine, by name.
@@ -834,33 +870,31 @@ struct Leftovers {
 }
 
 /// The `--format` of a sweep listing: name, then `OWNER_LABEL`, `STEPS_LABEL`,
-/// host, boot and pid, tab-separated. `name_field` is `.Names` for
+/// host, boot, PID namespace and pid, tab-separated. `name_field` is `.Names` for
 /// `docker ps` and `.Name` for `docker network ls`, which has no `.Names` and
 /// refuses a template that asks for it.
 fn sweep_format(name_field: &str) -> String {
     format!(
         "{{{{{name_field}}}}}\t{{{{.Label \"{OWNER_LABEL}\"}}}}\t{{{{.Label \"{STEPS_LABEL}\"}}}}\t\
          {{{{.Label \"{HOST_LABEL}\"}}}}\t{{{{.Label \"{BOOT_LABEL}\"}}}}\t\
-         {{{{.Label \"{PID_LABEL}\"}}}}"
+         {{{{.Label \"{PID_NAMESPACE_LABEL}\"}}}}\t{{{{.Label \"{PID_LABEL}\"}}}}"
     )
 }
 
 /// Read sweep listings: what among them a process that is gone started.
 fn leftovers(starter: &Starter, listings: &[String]) -> Leftovers {
     let mut found = Leftovers::default();
-    for line in listings.iter().flat_map(|listing| listing.lines()) {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [_, owner, steps, host, boot, pid] = fields.as_slice() else {
-            continue;
-        };
-        if !starter.is_gone(host, boot, pid) {
-            continue;
+    let listed = listings
+        .iter()
+        .flat_map(|listing| listing.lines())
+        .filter_map(Listed::read)
+        .filter(|listed| starter.is_gone(&listed.starter));
+    for listed in listed {
+        if !listed.owner.is_empty() {
+            found.services_of.insert(listed.owner.to_string());
         }
-        if !owner.is_empty() {
-            found.services_of.insert(owner.to_string());
-        }
-        if !steps.is_empty() {
-            found.steps.insert(steps.to_string());
+        if !listed.steps.is_empty() {
+            found.steps.insert(listed.steps.to_string());
         }
     }
     found
@@ -870,13 +904,9 @@ fn leftovers(starter: &Starter, listings: &[String]) -> Leftovers {
 fn left_unstarted(starter: &Starter, listing: &str) -> Vec<String> {
     listing
         .lines()
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split('\t').collect();
-            let [name, _, _, host, boot, pid] = fields.as_slice() else {
-                return None;
-            };
-            starter.is_gone(host, boot, pid).then(|| name.to_string())
-        })
+        .filter_map(Listed::read)
+        .filter(|listed| starter.is_gone(&listed.starter))
+        .map(|listed| listed.name.to_string())
         .collect()
 }
 
@@ -965,14 +995,7 @@ pub(crate) async fn start_services(
     job_env: &[(String, String)],
     scratch: &std::path::Path,
 ) -> Result<StartedServices, ServicesFailed> {
-    let starter = Starter::this_process();
-    let labels = match &starter {
-        Some(starter) => starter.labels(run.owner),
-        None => vec![
-            "--label".to_string(),
-            format!("{OWNER_LABEL}={}", run.owner),
-        ],
-    };
+    let labels = owner_labels(run.owner);
     let mut started = StartedServices {
         program: run.program.to_os_string(),
         owner: run.owner.to_string(),
@@ -1503,26 +1526,44 @@ mod tests {
         let starter = Starter {
             host: "runner-a".into(),
             boot: "boot-1".into(),
+            pid_namespace: "pid:[1]".into(),
             pid: std::process::id(),
         };
         let me = std::process::id().to_string();
+        let is_gone = |host, boot, pid_namespace, pid| {
+            starter.is_gone(&StarterLabels {
+                host,
+                boot,
+                pid_namespace,
+                pid,
+            })
+        };
+        let (here, dead) = ("pid:[1]", "4294967295");
         assert!(
-            !starter.is_gone("runner-b", "boot-0", "1"),
+            !is_gone("runner-b", "boot-0", here, "1"),
             "another machine's"
         );
         assert!(
-            starter.is_gone("runner-a", "boot-0", &me),
+            is_gone("runner-a", "boot-0", "pid:[2]", &me),
             "an earlier boot's"
         );
         assert!(
-            !starter.is_gone("runner-a", "boot-1", &me),
+            !is_gone("runner-a", "boot-1", here, &me),
             "this process's own"
         );
         assert!(
-            starter.is_gone("runner-a", "boot-1", "4294967295"),
+            is_gone("runner-a", "boot-1", here, dead),
             "a dead process's"
         );
-        assert!(!starter.is_gone("runner-a", "boot-1", "garbage"));
+        assert!(
+            !is_gone("runner-a", "boot-1", "pid:[2]", dead),
+            "a process of another PID namespace"
+        );
+        assert!(
+            !is_gone("runner-a", "boot-1", "", dead),
+            "an older version's, which names no namespace"
+        );
+        assert!(!is_gone("runner-a", "boot-1", here, "garbage"));
     }
 
     #[test]
@@ -1530,20 +1571,21 @@ mod tests {
         let starter = Starter {
             host: "runner-a".into(),
             boot: "boot-1".into(),
+            pid_namespace: "pid:[1]".into(),
             pid: std::process::id(),
         };
         let me = std::process::id().to_string();
         let dead = "4294967295";
         let ps = [
-            format!("job-dead\t\tjob-dead\trunner-a\tboot-1\t{dead}"),
-            format!("job-live\t\tjob-live\trunner-a\tboot-1\t{me}"),
-            format!("job-foreign\t\tjob-foreign\trunner-b\tboot-1\t{dead}"),
-            format!("job-rebooted\t\tjob-rebooted\trunner-a\tboot-0\t{me}"),
-            format!("job-dead-svc-db\tjob-dead\t\trunner-a\tboot-1\t{dead}"),
-            format!("job-live-svc-db\tjob-live\t\trunner-a\tboot-1\t{me}"),
+            format!("job-dead\t\tjob-dead\trunner-a\tboot-1\tpid:[1]\t{dead}"),
+            format!("job-live\t\tjob-live\trunner-a\tboot-1\tpid:[1]\t{me}"),
+            format!("job-foreign\t\tjob-foreign\trunner-b\tboot-1\tpid:[1]\t{dead}"),
+            format!("job-rebooted\t\tjob-rebooted\trunner-a\tboot-0\tpid:[1]\t{me}"),
+            format!("job-dead-svc-db\tjob-dead\t\trunner-a\tboot-1\tpid:[1]\t{dead}"),
+            format!("job-live-svc-db\tjob-live\t\trunner-a\tboot-1\tpid:[1]\t{me}"),
         ]
         .join("\n");
-        let networks = format!("job-gone-net\tjob-gone\t\trunner-a\tboot-0\t{me}");
+        let networks = format!("job-gone-net\tjob-gone\t\trunner-a\tboot-0\tpid:[1]\t{me}");
         let found = leftovers(&starter, &[ps, networks]);
         assert_eq!(
             found.steps.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1564,17 +1606,134 @@ mod tests {
         let starter = Starter {
             host: "runner-a".into(),
             boot: "boot-1".into(),
+            pid_namespace: "pid:[1]".into(),
             pid: std::process::id(),
         };
         let listing = format!(
-            "job-dead\t\t\trunner-a\tboot-1\t4294967295\n\
-             job-live\t\t\trunner-a\tboot-1\t{}\n\
-             job-foreign\t\t\trunner-b\tboot-1\t4294967295\n",
+            "job-dead\t\t\trunner-a\tboot-1\tpid:[1]\t4294967295\n\
+             job-live\t\t\trunner-a\tboot-1\tpid:[1]\t{}\n\
+             job-foreign\t\t\trunner-b\tboot-1\tpid:[1]\t4294967295\n",
             std::process::id()
         );
         assert_eq!(left_unstarted(&starter, &listing), ["job-dead"]);
         // The sweep of what may be running does not know it.
         assert_eq!(leftovers(&starter, &[listing]), Leftovers::default());
+    }
+
+    /// A `docker` whose containers are files of labels, one `label=value` a line.
+    /// It fills in the `--format` of a listing as the daemon does.
+    #[cfg(target_os = "linux")]
+    const LABELLED_CONTAINERS: &str = r#"#!/bin/sh
+containers=$(dirname "$0")/containers
+case "$1 $*" in
+*status=created*) exit 0 ;;
+ps\ *--format*)
+    for format; do :; done
+    for file in "$containers"/*; do
+        awk -v name="$(basename "$file")" -v format="$format" -v labels="$file" 'BEGIN {
+            while ((getline line < labels) > 0) {
+                at = index(line, "=")
+                label[substr(line, 1, at - 1)] = substr(line, at + 1)
+            }
+            gsub(/[{][{][.]Names[}][}]/, name, format)
+            while (match(format, /[{][{][.]Label "[^"]*"[}][}]/)) {
+                key = substr(format, RSTART + 10, RLENGTH - 13)
+                format = substr(format, 1, RSTART - 1) label[key] substr(format, RSTART + RLENGTH)
+            }
+            print format
+        }'
+    done ;;
+rm\ *)
+    for name; do :; done
+    rm -f "$containers/$name" ;;
+esac
+"#;
+
+    /// card_341fd775e5ce: two runners in containers of one name and one boot see
+    /// other processes under the same numbers. The one that starts took the live
+    /// job of the other for left over, because it has no process of that number.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_runner_in_another_pid_namespace_is_not_taken_for_dead() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("docker");
+        std::fs::write(&program, LABELLED_CONTAINERS).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let containers = root.path().join("containers");
+        std::fs::create_dir(&containers).unwrap();
+        // As this process starts them, but for the number of the process: no
+        // process has this one.
+        let labels_of = |name: &str| -> Vec<String> {
+            steps_container_labels(name)
+                .into_iter()
+                .filter(|argument| argument != "--label")
+                .map(|label| match label.split_once('=') {
+                    Some((PID_LABEL, _)) => format!("{PID_LABEL}=4294967295"),
+                    _ => label,
+                })
+                .collect()
+        };
+        std::fs::write(
+            containers.join("job-dead"),
+            labels_of("job-dead").join("\n"),
+        )
+        .unwrap();
+        let namespace = format!("{PID_NAMESPACE_LABEL}=");
+        let mut elsewhere = labels_of("job-elsewhere");
+        elsewhere.retain(|label| !label.starts_with(&namespace));
+        elsewhere.push(format!("{namespace}pid:[1]"));
+        std::fs::write(containers.join("job-elsewhere"), elsewhere.join("\n")).unwrap();
+
+        sweep_orphans(program.as_os_str()).await;
+
+        assert!(
+            containers.join("job-elsewhere").exists(),
+            "the container of a runner in another PID namespace was removed"
+        );
+        assert!(
+            !containers.join("job-dead").exists(),
+            "the container of a dead runner was left"
+        );
+    }
+
+    /// W10C-N3: a runner killed between `docker network create` and its first
+    /// container leaves the network alone, and so does one whose containers were
+    /// gone before anybody looked.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_network_without_containers_goes_with_its_job() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("docker");
+        // One network of `job-1`, kept as a file; no container of any job.
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+network="$(dirname "$0")/network"
+case "$*" in
+"network ls "*"label=plombir-git.service-of=job-1") [ -f "$network" ] && echo 0123456789ab ;;
+"network rm job-1-net") rm "$network" ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let network = root.path().join("network");
+        std::fs::write(&network, "").unwrap();
+
+        let of = |name: &str| [name.to_string()];
+        remove_everything_of(program.as_os_str(), &of("job-2"), &[])
+            .await
+            .unwrap();
+        assert!(network.exists(), "the network of another job was removed");
+        remove_everything_of(program.as_os_str(), &of("job-1"), &[])
+            .await
+            .unwrap();
+        assert!(!network.exists(), "the network of the job was left");
     }
 
     /// W5B-RR3: what a daemon says decides whether it can answer for a
@@ -1603,7 +1762,7 @@ mod tests {
         // `.Names`, which left every orphaned network unlisted.
         assert!(sweep_format(".Name").starts_with("{{.Name}}\t"));
         assert!(sweep_format(".Names").starts_with("{{.Names}}\t"));
-        assert_eq!(sweep_format(".Name").split('\t').count(), 6);
+        assert_eq!(sweep_format(".Name").split('\t').count(), 7);
     }
 
     /// The sweep on a real daemon: a dead process's steps container and its
@@ -1624,6 +1783,7 @@ mod tests {
             let mut labels = vec![
                 format!("{HOST_LABEL}={}", starter.host),
                 format!("{BOOT_LABEL}={}", starter.boot),
+                format!("{PID_NAMESPACE_LABEL}={}", starter.pid_namespace),
                 format!("{PID_LABEL}={pid}"),
             ];
             labels.extend(steps.map(|name| format!("{STEPS_LABEL}={name}")));
@@ -1700,7 +1860,7 @@ mod tests {
         );
         assert!(!labels.contains(OWNER_LABEL), "{labels}");
         if Starter::this_process().is_some() {
-            for label in [HOST_LABEL, BOOT_LABEL, PID_LABEL] {
+            for label in [HOST_LABEL, BOOT_LABEL, PID_NAMESPACE_LABEL, PID_LABEL] {
                 assert!(labels.contains(&format!("--label {label}=")), "{labels}");
             }
         }

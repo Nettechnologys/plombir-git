@@ -1,6 +1,7 @@
 use crate::entities::{
     package, package_file, package_file::Entity as PackageFile, package_registry, package_version,
 };
+use crate::exact;
 use anyhow::Context;
 use sea_orm::*;
 
@@ -52,7 +53,11 @@ pub async fn exists_by_storage_path(
     db: &DatabaseConnection,
     storage_path: &str,
 ) -> anyhow::Result<bool> {
-    let named = Condition::all().add(package_file::Column::StoragePath.eq(storage_path));
+    let named = exact::eq(
+        db.get_database_backend(),
+        package_file::Column::StoragePath,
+        storage_path,
+    );
     Ok(crate::find_decided::<PackageFile>(db, named)
         .await
         .context("db: find package file by storage path")?
@@ -88,6 +93,36 @@ pub async fn list_by_versions(
         );
     }
     Ok(files)
+}
+
+/// The versions of a registry's packages that hold a file called `filename`.
+///
+/// A gem is asked for by its file name alone, whatever package it is in.
+pub async fn versions_holding(
+    db: &impl ConnectionTrait,
+    registry_id: i64,
+    filename: &str,
+) -> Result<Vec<package_version::Model>, DbErr> {
+    let packages = package::Entity::find()
+        .select_only()
+        .column(package::Column::Id)
+        .filter(package::Column::PackageRegistryId.eq(registry_id))
+        .into_query();
+    let holders = PackageFile::find()
+        .select_only()
+        .column(package_file::Column::VersionId)
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package_file::Column::Filename,
+            filename,
+        ))
+        .into_query();
+    package_version::Entity::find()
+        .filter(package_version::Column::PackageId.in_subquery(packages))
+        .filter(package_version::Column::Id.in_subquery(holders))
+        .order_by_asc(package_version::Column::Id)
+        .all(db)
+        .await
 }
 
 /// The versions of every package `repo_id` publishes, as a subquery:
@@ -155,6 +190,24 @@ pub async fn list_storage_paths_with_ids_by_repo(
         .await
 }
 
+/// The files recorded under exactly `storage_path`.
+pub async fn ids_at_storage_path(
+    db: &DatabaseConnection,
+    storage_path: &str,
+) -> Result<Vec<i64>, DbErr> {
+    PackageFile::find()
+        .select_only()
+        .column(package_file::Column::Id)
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package_file::Column::StoragePath,
+            storage_path,
+        ))
+        .into_tuple()
+        .all(db)
+        .await
+}
+
 /// Point a file row at the key its bytes live under, unless the row has come to
 /// name another key than `recorded` in the meantime. Answers whether it did.
 pub async fn replace_storage_path(
@@ -169,7 +222,11 @@ pub async fn replace_storage_path(
             sea_query::Expr::value(storage_path.to_string()),
         )
         .filter(package_file::Column::Id.eq(id))
-        .filter(package_file::Column::StoragePath.eq(recorded))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package_file::Column::StoragePath,
+            recorded,
+        ))
         .exec(db)
         .await?
         .rows_affected

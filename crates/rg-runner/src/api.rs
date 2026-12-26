@@ -143,6 +143,10 @@ pub struct PollJobResponse {
     /// this runner starts beside it (ADR-0001 D8).
     #[serde(default)]
     pub(crate) egress: Option<rg_process::egress::EgressPolicy>,
+    /// The caches and the artifact whose `if:` this runner answers, between the
+    /// steps.
+    #[serde(default)]
+    pub(crate) actions: Vec<rg_process::ci_steps::BuiltInAction>,
 }
 
 impl PollJobResponse {
@@ -704,6 +708,12 @@ async fn upload_log_within(
             .post(&url)
             .about(job, token)
             .header("x-job-log-mode", "replace")
+            // The server adds to the log what a runner of an older protocol
+            // left out of the job.
+            .header(
+                rg_process::ci_steps::RUNNER_PROTOCOL_HEADER,
+                rg_process::ci_steps::RUNNER_PROTOCOL,
+            )
             .timeout(LOG_UPLOAD_TIMEOUT)
             .body(body.clone())
     })
@@ -837,6 +847,41 @@ impl rg_process::ci_steps::ActionArchives for HttpActionArchives<'_> {
         into: &'a std::path::Path,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(self.download(key, into))
+    }
+}
+
+/// The caches of a job's own actions, over the runner API.
+pub(crate) struct HttpCaches<'a> {
+    pub(crate) client: &'a reqwest::Client,
+    pub(crate) server: &'a str,
+    pub(crate) runner_id: i64,
+    pub(crate) job: ClaimedJob,
+    pub(crate) token: &'a str,
+    pub(crate) workspace: &'a std::path::Path,
+}
+
+impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
+    fn restore<'a>(
+        &'a self,
+        key: &'a str,
+        paths: &'a [String],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let (key, _) =
+                crate::executor::cache_of(key, paths, &[]).map_err(|error| format!("{error:#}"))?;
+            restore_cache(
+                self.client,
+                self.server,
+                self.runner_id,
+                self.job,
+                self.token,
+                &key,
+                self.workspace,
+            )
+            .await
+            .map_err(|error| format!("{error:#}"))
+        })
     }
 }
 
@@ -1372,21 +1417,13 @@ pub(crate) struct JobEnd {
 }
 
 impl JobEnd {
-    /// The end of a job that has run. Only one that succeeded leaves outputs:
-    /// the jobs that need it never start otherwise.
+    /// The end of a job that has run. One that failed leaves its outputs too: a
+    /// job that runs after a failure may read them.
     pub(crate) fn of(exit_code: i32, outputs: std::collections::BTreeMap<String, String>) -> Self {
-        if exit_code == 0 {
-            Self {
-                status: "success",
-                exit_code,
-                outputs,
-            }
-        } else {
-            Self {
-                status: "failed",
-                exit_code,
-                outputs: Default::default(),
-            }
+        Self {
+            status: if exit_code == 0 { "success" } else { "failed" },
+            exit_code,
+            outputs,
         }
     }
 
@@ -1485,6 +1522,11 @@ fn finish_request<'a>(
         client
             .post(&url)
             .about(job, token)
+            // As with the log: an older one is told apart by sending none.
+            .header(
+                rg_process::ci_steps::RUNNER_PROTOCOL_HEADER,
+                rg_process::ci_steps::RUNNER_PROTOCOL,
+            )
             .timeout(timeout)
             .json(&payload)
     }

@@ -10,10 +10,14 @@ use std::time::{Duration, Instant};
 /// Longer than any deadline the tests configure, on a loaded machine too.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// Enough for what a test only prepares with: the start of the server, or an
+/// upload that a debug build hashes. No deadline is measured by it.
+const PREPARATION: Duration = Duration::from_secs(120);
+
 struct Server {
     process: Child,
     port: u16,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Drop for Server {
@@ -72,7 +76,7 @@ fn serve(server_table: &str, timeouts_table: &str) -> Server {
         .spawn()
         .expect("start plombir-git serve");
 
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + PREPARATION;
     let port = loop {
         if let Some(port) = published_port(Path::new(&path("addresses"))) {
             break port;
@@ -85,11 +89,7 @@ fn serve(server_table: &str, timeouts_table: &str) -> Server {
         );
         std::thread::sleep(Duration::from_millis(50));
     };
-    let server = Server {
-        process,
-        port,
-        _dir: dir,
-    };
+    let server = Server { process, port, dir };
     while !get(&server, "/readyz").starts_with(b"HTTP/1.1 200") {
         assert!(Instant::now() < deadline, "the server is never ready");
         std::thread::sleep(Duration::from_millis(100));
@@ -130,7 +130,8 @@ fn read_to_end(stream: &mut TcpStream) -> Vec<u8> {
         // It closed with bytes of ours unread.
         Err(error) if error.kind() == ErrorKind::ConnectionReset => said,
         Err(error) => panic!(
-            "the connection is still open after {PATIENCE:?}: {error}; it said {:?}",
+            "the connection is still open after {:?}: {error}; it said {:?}",
+            stream.read_timeout(),
             String::from_utf8_lossy(&said)
         ),
     }
@@ -252,6 +253,122 @@ fn a_client_that_is_only_slow_gets_its_answer() {
     assert!(
         received > (once - 100) * times,
         "{received} bytes of {times} answers of {once}"
+    );
+}
+
+/// Send a whole request and return the whole answer, which has to be a success.
+fn send(server: &Server, method_and_path: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut stream = connect(server);
+    for set in [TcpStream::set_read_timeout, TcpStream::set_write_timeout] {
+        set(&stream, Some(PREPARATION)).expect("time to prepare");
+    }
+    write!(
+        stream,
+        "{method_and_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\
+         Content-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .expect("send the head");
+    stream.write_all(body).expect("send the body");
+    let answer = read_to_end(&mut stream);
+    assert!(
+        answer.starts_with(b"HTTP/1.1 2"),
+        "{method_and_path}: {:?}",
+        String::from_utf8_lossy(&answer)
+    );
+    answer
+}
+
+/// Make `founder/hello`, the first repository of the server's first account, and
+/// return the header that signs it in: neither the API nor git takes a password.
+fn found_a_repository(server: &Server) -> String {
+    let token = std::fs::read_to_string(server.dir.path().join("setup_token"))
+        .expect("read the setup token");
+    let answer = send(
+        server,
+        "POST /api/v1/users/register",
+        "Content-Type: application/json\r\n",
+        format!(
+            r#"{{"username":"founder","email":"founder@example.com","password":"Zq8$trialPass","setup_token":"{}"}}"#,
+            token.trim()
+        )
+        .as_bytes(),
+    );
+    let answer = String::from_utf8(answer).expect("a text answer");
+    let (_, body) = answer
+        .split_once("\r\n\r\n")
+        .expect("an answer with a body");
+    let account: serde_json::Value = serde_json::from_str(body).expect("a JSON answer");
+    let signed_in = format!(
+        "Authorization: Bearer {}\r\n",
+        account["token"].as_str().expect("a token")
+    );
+    send(
+        server,
+        "POST /api/v1/repos",
+        &format!("Content-Type: application/json\r\n{signed_in}"),
+        br#"{"name":"hello"}"#,
+    );
+    signed_in
+}
+
+/// `git_idle_secs` is the bound of a push, also where it is the longer one.
+#[test]
+fn a_push_that_goes_quiet_has_the_time_git_idle_secs_gives_it() {
+    let server = serve("", "http_idle_secs = 2\ngit_idle_secs = 6");
+    let signed_in = found_a_repository(&server);
+
+    let mut push = connect(&server);
+    write!(
+        push,
+        "POST /git/founder/hello/git-receive-pack HTTP/1.1\r\nHost: localhost\r\n\
+         Connection: close\r\n{signed_in}\
+         Content-Type: application/x-git-receive-pack-request\r\n\
+         Content-Length: 1000\r\n\r\n0000"
+    )
+    .unwrap();
+    let asked = Instant::now();
+    let answer = read_to_end(&mut push);
+    assert!(
+        answer.starts_with(b"HTTP/1.1 504"),
+        "after {:?}: {:?}",
+        asked.elapsed(),
+        String::from_utf8_lossy(&answer)
+    );
+    assert!(asked.elapsed() > Duration::from_secs(5));
+}
+
+/// ... and of nothing that is not git's.
+#[test]
+fn a_download_has_the_time_http_idle_secs_gives_it() {
+    let server = serve("", "http_idle_secs = 600\ngit_idle_secs = 1");
+    let signed_in = found_a_repository(&server);
+    let file = "/api/v1/repos/founder/hello/packages/generic";
+    // More than the buffers between the two hold.
+    let size = 32 * 1024 * 1024;
+    send(
+        &server,
+        &format!("POST {file}/publish?name=widget&version=1.0.0"),
+        &format!("Content-Disposition: attachment; filename=\"widget.bin\"\r\n{signed_in}"),
+        &vec![b'p'; size],
+    );
+
+    let mut download = connect(&server);
+    write!(
+        download,
+        "GET {file}/widget/1.0.0/widget.bin HTTP/1.1\r\nHost: localhost\r\n\
+         Connection: close\r\n{signed_in}\r\n"
+    )
+    .unwrap();
+    let mut start = [0; 1024];
+    download.read_exact(&mut start).unwrap();
+    assert!(start.starts_with(b"HTTP/1.1 200"));
+    std::thread::sleep(Duration::from_secs(4));
+    let rest = read_to_end(&mut download);
+    assert!(
+        rest.len() > size - start.len(),
+        "the download broke off after {} bytes of {size}",
+        rest.len()
     );
 }
 

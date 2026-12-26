@@ -616,6 +616,14 @@ alike, as on GitHub: `contains(github.ref_name, 'Release')` is true for
 `plombir-git-runner` from before this rule still tells `Release` from `release`
 in `contains`, `startsWith` and `endsWith`: upgrade the runners together with
 the server, or a step may answer such a condition differently from its job.
+
+Two values of different types are compared as numbers, as on GitHub: `true` is 1,
+`false` and an empty text are 0, and a text that is no number equals nothing. An
+output and a variable are text, so `steps.a.outputs.changed == true` is never
+true — write `== 'true'` — and `inputs.deploy == 'true'` is not either for a
+`boolean` input. A `matrix.NAME` is compared as whichever type it is compared
+with, and alone it is false when it is `false`.
+
 Contexts are `github.ref`, `github.ref_name`, `github.event_name`, `github.sha`,
 `github.repository`, `github.repository_owner`, `github.event.schedule`,
 `github.head_ref`, `github.base_ref`, `env.NAME`, `inputs.NAME` and
@@ -661,13 +669,20 @@ jobs:
 the workflow's, the container's or the job's own `env:`, by its value —
 `${{ github.ref_name }}`, an input or a `matrix.*` value in it included. A
 variable that takes `secrets.*`, `needs.*` or `steps.*` has no value before the
-job starts, and a job whose `if:` reads one is refused, naming both. The `if:`
-of `actions/cache` and `actions/upload-artifact` is read the same way, for each
-variant of a matrix by itself, and may read `matrix.NAME` too:
-`if: matrix.os == 'linux'` caches in that variant alone, and so does
-`if: env.PLATFORM == 'linux'` with `PLATFORM: ${{ matrix.os }}` in the job's
-`env:`. Of several caches in a job, the last whose `if:` holds is the one it
-has.
+job starts, and a job whose `if:` reads one is refused, naming both.
+
+**The `if:` of `actions/cache` and `actions/upload-artifact`** reads what a
+step's does, and `matrix.NAME` too: `if: matrix.os == 'linux'` caches in that
+variant alone, and so does `if: env.PLATFORM == 'linux'` with
+`PLATFORM: ${{ matrix.os }}` in the job's `env:`. One that reads `needs.*`,
+`steps.*` or, with a step before it, `env.*` is decided where the action stands,
+after the steps before it: the cache is restored there, and an action whose `if:`
+is false is named in the job's log. The same goes for one whose `with:` reads
+`env.*` (see [Built-in actions](#built-in-actions)). Any other is decided before
+the job starts, and its cache is restored before the first step. Only `secrets.*`
+is refused. Of several caches in a job, the last whose `if:` holds is the one it
+has. `plombir-git-runner` decides these conditions from runner protocol 10; for
+an older one see [External runners](#external-runners-of-an-older-version).
 
 A **job**'s `if:` is evaluated once and may also read `matrix.NAME`. A job
 without `needs:` is decided when the pipeline is built: nothing ran before it,
@@ -861,6 +876,29 @@ the queue; `426` is its answer only when there is none anywhere behind the first
 An agent run's job is the exception: a runner that cannot
 start its egress proxy is answered `426` as soon as it is that job's turn.
 
+#### External runners of an older version
+
+Update `plombir-git-runner` together with the server. A runner below protocol 8
+is not handed a job that puts an output into `env:` or `working-directory`: it
+would read a `${NAME}` in the output as a variable of the job. Every other job
+of steps goes to runners of protocols 7, 8 and 9 as it did before the server was
+upgraded, and runs there as it did. That is not always what the workflow says,
+and the job's log then names what was different:
+
+- `actions/cache` and `actions/upload-artifact` whose `if:` waits for `needs.*`,
+  `steps.*` or a variable the workflow does not declare are not run;
+- one whose `if:` or `with:` reads `env.*` takes the workflow's own `env:`,
+  whatever a step wrote to `$GITHUB_ENV`, and so do the job's `outputs:`;
+- `steps.<id>.*` of either action is empty, `cache-hit` included;
+- the `outputs:` of a job that failed are empty;
+- the `if:` of a step may be answered otherwise: `contains`, `startsWith` and
+  `endsWith` tell upper case from lower case there, `==` and `!=` take `true` and
+  `'true'` for equal, and tell a letter beyond a–z from its capital.
+
+The last is named for every `if:` whose answer could differ, whether it did or
+not: `startsWith(github.ref, 'refs/tags/v')` is, `env.DEPLOY == 'true'` and
+`contains(github.ref_name, '.')` are not.
+
 ## Outputs
 
 A step with an `id:` leaves values for the steps after it, and a job leaves
@@ -902,7 +940,10 @@ They are read in a step's `run:`, `env:`, `working-directory` and `if:`.
 which is set when the job starts;
 `steps.*` is not — a job variable exists before the first step runs. A job's
 `outputs:` reads `steps.*`, `needs.*` and `env.*`, and is resolved after its
-last step.
+last step: `env.NAME` there is what the variable holds by then, one a step wrote
+to `$GITHUB_ENV` included. A `plombir-git-runner` below protocol 10 reads only
+what the workflow's `env:` maps say
+([External runners](#external-runners-of-an-older-version)).
 
 **A name that resolves to nothing is refused when the workflow is read, not
 read as the empty string.** `steps.<id>` has to be a step of the same job that
@@ -920,8 +961,12 @@ read them, so a secret a step echoed into one arrives as `***`.
 that contains it fails the file, and a step that prints one at run time fails
 naming it, rather than leaving an output that was never set.
 
+A job that failed leaves its `outputs` as well, with what its steps had written
+until then, as on GitHub: a job with `if: failure()` or `always()` reads them.
+
 A matrix job's `outputs` are those of the variant that finished last with
-success, and its `result` is `failure` if any variant failed — GitHub's rule.
+success — of the last that left any when none succeeded — and its `result` is
+`failure` if any variant failed.
 `needs.*` is not available in a job's `runs-on`, `container.image` or
 `environment`: those are decided when the pipeline is built, before any job ran.
 
@@ -967,6 +1012,51 @@ implements itself.
 
 These three are never loaded from a repository, whatever the version after
 the `@`.
+
+The `key`, `name` and `path` of a cache and of an artifact read `env.NAME` as it
+is where the action stands, with what the steps before it wrote to
+`$GITHUB_ENV`:
+
+```yaml
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "WEEK=$(date +%V)" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: modules-${{ env.WEEK }}
+      - run: npm ci
+```
+
+With an `id:`, each leaves `steps.<id>.outcome` and `steps.<id>.conclusion` —
+`success`, or `skipped` when its `if:` was false or a step before it had
+failed. `actions/cache` also leaves `cache-hit`: `true` when there was a cache
+under its `key`, and empty, as on GitHub, when there was none. It is how a
+workflow installs only what no cache brought:
+
+```yaml
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - id: modules
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: modules-1
+      - if: steps.modules.outputs.cache-hit != 'true'
+        run: npm ci
+      - run: npm test
+```
+
+Of several caches in a job only the one it has is restored, so the others leave
+`cache-hit` empty. A `plombir-git-runner` below protocol 10 leaves it empty
+always, and such a step runs every time; the job's log says so
+([External runners](#external-runners-of-an-older-version)).
 
 ### Composite actions
 
@@ -1311,7 +1401,9 @@ and in a here-document with a quoted delimiter (`<<'EOF'`) a shell reads no
 variable, so the script is stored with the quotes closed around the reference,
 or with the document open and everything else in it escaped. Inside `bash -c
 '…'` the value becomes part of the inner script and is run as code, as on
-GitHub: pass it through `env:`.
+GitHub: pass it through `env:`. A script whose quoting cannot be followed keeps
+its references, and prints a line at its start saying that one in quotes stays
+the name of its variable.
 
 A step whose `shell:` is another language — `python`, `pwsh`, or a command line
 of your own that ends in one, such as `node {0}` — reads no `${NAME}` at all.
@@ -1825,8 +1917,8 @@ until the one before it has finished, and its page names the pipeline it waits
 for. As on GitHub, one run waits at most: a newer one takes the place of the one
 that waited, which is `canceled` with the reason in the log of its jobs. The name
 of a group is compared without regard to case. A run that stopped at an approval
-still holds its group. With the embedded runner, a run also waits until the jobs
-of a canceled one have really stopped, and says so in its log
+still holds its group. A run also waits until the jobs of a canceled one have
+really stopped, on a registered runner for five minutes at most
 ([details](ci.md#concurrency)). GitHub's `queue:` is not supported and is refused by name,
 and `cancel-in-progress` is `true` or `false`, not an expression.
 

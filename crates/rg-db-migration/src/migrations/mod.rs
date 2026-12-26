@@ -200,9 +200,12 @@ pub mod m20261226_000008_suggestions_name_their_commit;
 pub mod m20261226_000009_merge_queue_failing_since;
 pub mod m20261226_000010_failed_jobs_one_status;
 pub mod m20261226_000011_pipeline_job_attempts;
+pub mod m20261226_000012_far_dates_mysql;
 pub mod m20261226_000013_withheld_pushes_and_concurrency_keys;
 pub mod m20261226_000014_lookup_indexes;
 pub mod m20261226_000015_queue_of_a_repository;
+pub mod m20261226_000016_runner_job_stops;
+pub mod m20261226_000017_workflow_names_keep_their_case_mysql;
 #[cfg(test)]
 mod occupied_names_tests;
 mod resumable;
@@ -528,9 +531,12 @@ impl MigratorTrait for Migrator {
             Box::new(m20261226_000009_merge_queue_failing_since::Migration),
             Box::new(m20261226_000010_failed_jobs_one_status::Migration),
             Box::new(m20261226_000011_pipeline_job_attempts::Migration),
+            Box::new(m20261226_000012_far_dates_mysql::Migration),
             Box::new(m20261226_000013_withheld_pushes_and_concurrency_keys::Migration),
             Box::new(m20261226_000014_lookup_indexes::Migration),
             Box::new(m20261226_000015_queue_of_a_repository::Migration),
+            Box::new(m20261226_000016_runner_job_stops::Migration),
+            Box::new(m20261226_000017_workflow_names_keep_their_case_mysql::Migration),
         ]
     }
 }

@@ -729,6 +729,7 @@ fn build_v2_routes(state: &AppState, token_rl: &Wrap<'_>) -> (Router<AppState>, 
     let manifest_limit = Wrap::body_limit(oci::MANIFEST_MAX_BYTES);
 
     let (router, facts) = RouteTable::new("")
+        .carried_out_on(state)
         // API version check
         // The spec's version check: answers `401` with a
         // `WWW-Authenticate` challenge to an anonymous client, which is how a
@@ -1270,6 +1271,7 @@ pub(crate) fn build_all_routes(
 
     // ── REST API routes ────────────────────────────────────────────────────
     let (api_v1, api_facts) = RouteTable::new("/api/v1")
+        .carried_out_on(state)
         // ── Instance ───────────────────────────────────────────────────────
         // Public on purpose: the banner announces maintenance to the people it
         // will affect, and behind the admin gate it reached none of them

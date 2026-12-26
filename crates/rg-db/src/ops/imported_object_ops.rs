@@ -8,6 +8,7 @@ use sea_orm::*;
 
 use crate::entities::imported_object::{self, ActiveModel, Entity, Model as ImportedObject};
 use crate::entities::{issue, pull_request, release};
+use crate::exact;
 
 /// The kinds of object an import keeps a record of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +106,11 @@ pub async fn find(
 ) -> Result<Option<ImportedObject>> {
     Entity::find()
         .filter(source.objects(kind))
-        .filter(imported_object::Column::SourceId.eq(source_id))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            imported_object::Column::SourceId,
+            source_id,
+        ))
         .one(db)
         .await
         .context("db: find an imported object")
@@ -125,7 +130,11 @@ pub async fn begin(
     Entity::update_many()
         .col_expr(imported_object::Column::Complete, Expr::value(false))
         .filter(source.objects(kind))
-        .filter(imported_object::Column::SourceId.eq(source_id))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            imported_object::Column::SourceId,
+            source_id,
+        ))
         .exec(db)
         .await
         .context("db: take up an imported object")?;
@@ -200,7 +209,11 @@ pub async fn forget_unwritten(
 ) -> Result<()> {
     Entity::delete_many()
         .filter(source.objects(ObjectKind::PullRequest))
-        .filter(imported_object::Column::SourceId.eq(source_id))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            imported_object::Column::SourceId,
+            source_id,
+        ))
         .filter(imported_object::Column::LocalId.is_null())
         .exec(db)
         .await
@@ -217,7 +230,11 @@ pub async fn is_claimed_branch(
 ) -> Result<bool> {
     let claims = Entity::find()
         .filter(imported_object::Column::RepoId.eq(repo_id))
-        .filter(imported_object::Column::Branch.eq(branch))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            imported_object::Column::Branch,
+            branch,
+        ))
         .filter(imported_object::Column::LocalId.is_null())
         .count(db)
         .await

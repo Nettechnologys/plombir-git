@@ -558,7 +558,8 @@ Several servers can share one PostgreSQL or MySQL database under two conditions:
   alone, and finish an operation once its lock is free, which is when the server
   that ran it has died. Each server also holds a file of its own there while it
   runs. Once that lock is free, the mirrors, LFS uploads and registry pushes it
-  was working on are free within a minute as well.
+  was working on are free within a minute as well, and what its unfinished
+  uploads left on the disk is removed.
 
 Servers on one host with a local disk meet both. On NFS or SMB, check the second
 one: a lock that was granted does not prove it. NFS mounted with `nolock` or
@@ -592,6 +593,11 @@ there, on SQLite either:
   again by hand, as described under **Upgrading** below, and delete it once more.
 - A pull request whose merge was interrupted stays `merging` until somebody
   merges, closes or opens it.
+- What an interrupted upload, repository creation or fork left on the disk is
+  removed at the next start, and so is an interrupted deletion of a release, an
+  artifact, a cache or a package version undone or finished. On PostgreSQL and
+  MySQL this waits for a start at least an hour later. Elsewhere it takes a
+  running server a minute.
 - On PostgreSQL and MySQL, what a server was working on when it was killed stays
   locked for a while: a mirror for six hours, a push mirror for one, an LFS object
   or a registry blob for 15 minutes.
@@ -744,7 +750,7 @@ happen to be there. If the command says the record cannot be used, follow
 If you deploy with a config file, pass `--config /app/plombir-git.toml` instead of
 `--db-url`: every DB-touching subcommand (`migrate`, `rebuild-fts`, `backup-db`,
 `restore-db`, `rotate-instance-key`, `revoke-instance-key`, `instance-key-status`,
-`rotate-encryption-key`, `create-admin`,
+`rotate-encryption-key`, `create-admin`, `set-org-owner`,
 `import`, `index-repo`, `reset-mfa`, `disable-maintenance`, `package list`,
 `package check`) reads `[database].url` from it, so the admin
 command and the server cannot end up pointed at two different databases.

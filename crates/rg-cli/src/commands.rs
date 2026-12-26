@@ -531,6 +531,80 @@ pub(crate) async fn reset_mfa_of(
     Ok(reset)
 }
 
+/// `plombir-git set-org-owner <org> <username>` — give an organization a person
+/// who can manage it.
+///
+/// Every change of a membership asks for an owner who is signed in, so one
+/// whose owners are bots or blocked accounts could only be helped by editing
+/// the database (card_2c68bc8dbffa).
+pub(crate) async fn cmd_set_org_owner(
+    org: String,
+    username: String,
+    db_url: Option<String>,
+    cfg: Option<&config::ConfigFile>,
+) -> anyhow::Result<()> {
+    init_cli_logging();
+    let db_url = config::resolve_db_url(db_url, cfg);
+    let db = dbconn::connect_online(
+        &db_url,
+        "plombir-git set-org-owner",
+        dbconn::OnlineAccess::SameWorkAsALiveHandler,
+    )
+    .await?;
+    set_org_owner_of(&db, &org, &username).await?;
+    println!("`{username}` is an owner of the organization `{org}`.");
+    Ok(())
+}
+
+/// The work of [`cmd_set_org_owner`] on an open database.
+pub(crate) async fn set_org_owner_of(
+    db: &rg_db::DatabaseConnection,
+    org: &str,
+    username: &str,
+) -> anyhow::Result<()> {
+    use rg_db::ops::org_ops::AssignOrgOwnerOutcome;
+
+    let user = rg_db::ops::user_ops::find_by_username(db, username)
+        .await
+        .context("look the account up")?
+        .ok_or_else(|| anyhow::anyhow!("no account named `{username}`"))?;
+    let organization = rg_db::ops::org_ops::find_active_org_by_name(db, org)
+        .await
+        .context("look the organization up")?
+        .ok_or_else(|| anyhow::anyhow!("no organization named `{org}`"))?;
+    let was = match rg_db::ops::org_ops::assign_org_owner(db, organization.id, user.id).await? {
+        AssignOrgOwnerOutcome::Assigned { was } => was,
+        AssignOrgOwnerOutcome::AlreadyOwner => {
+            anyhow::bail!("`{username}` already is an owner of `{org}`")
+        }
+        AssignOrgOwnerOutcome::NoOrganization => anyhow::bail!("no organization named `{org}`"),
+        AssignOrgOwnerOutcome::NoAccount => anyhow::bail!("no account named `{username}`"),
+        AssignOrgOwnerOutcome::Bot => {
+            anyhow::bail!("`{username}` is a bot; an organization is managed by a person")
+        }
+        AssignOrgOwnerOutcome::Inactive => {
+            anyhow::bail!("`{username}` is blocked and could not sign in to manage `{org}`")
+        }
+    };
+    rg_core::audit::record(
+        db,
+        &rg_core::audit::AuditActor::none(),
+        "admin.set_org_owner",
+        Some("org"),
+        Some(organization.id),
+        Some(&organization.name),
+        None,
+        Some(serde_json::json!({
+            "user_id": user.id,
+            "username": user.username,
+            "previous_role": was,
+            "via": "cli",
+        })),
+    )
+    .await;
+    Ok(())
+}
+
 /// `plombir-git disable-maintenance` — end maintenance mode without a session.
 ///
 /// The mode is turned off by an administrator who is signed in. When none can
@@ -1670,6 +1744,102 @@ mod tests {
             .unwrap();
         assert_eq!(untouched.session_version, after.session_version);
         assert!(super::reset_mfa_of(&db, "nobody").await.is_err());
+    }
+
+    /// card_2c68bc8dbffa: an organization only a bot owned gets a person, who
+    /// can then do what an owner does, taking the bot's role away included. The
+    /// journal says the shell did it.
+    #[tokio::test]
+    async fn set_org_owner_gives_an_organization_a_person_to_manage_it() {
+        use rg_db::ops::{org_ops, user_ops};
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("owner.db").display()
+        );
+        let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+            .await
+            .unwrap();
+        rg_db::run_migrations(&db).await.unwrap();
+        let mut people = Vec::new();
+        for name in ["alice", "blocked"] {
+            people.push(
+                user_ops::create_user(&db, name, &format!("{name}@example.com"), "x", name)
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        let (alice, blocked) = (people[0], people[1]);
+        user_ops::update_by_id(&db, blocked, None, None, None, Some(false))
+            .await
+            .unwrap()
+            .unwrap();
+        let bot = user_ops::create_bot(&db, alice, "team-bot", "team-bot@example.com", None)
+            .await
+            .unwrap()
+            .id;
+        let org = org_ops::create_org(&db, "team", None, None, bot, "public")
+            .await
+            .unwrap()
+            .id;
+
+        for (org, username, why) in [
+            ("team", "team-bot", "is a bot"),
+            ("team", "blocked", "is blocked"),
+            ("team", "nobody", "no account named"),
+            ("nowhere", "alice", "no organization named"),
+        ] {
+            let error = super::set_org_owner_of(&db, org, username)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(why), "{error:#}");
+        }
+        assert!(org_ops::with_person_owner(&db, &[org])
+            .await
+            .unwrap()
+            .is_empty());
+
+        super::set_org_owner_of(&db, "team", "alice").await.unwrap();
+        assert!(org_ops::with_person_owner(&db, &[org])
+            .await
+            .unwrap()
+            .contains(&org));
+        let error = super::set_org_owner_of(&db, "team", "alice")
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("already"), "{error:#}");
+        let (rows, _) =
+            rg_db::ops::audit_log_ops::list_paginated(&db, 0, 10, None, None, None, None, None)
+                .await
+                .unwrap();
+        let entries: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "admin.set_org_owner")
+            .collect();
+        assert_eq!(entries.len(), 1, "one appointment, and no refusal");
+        assert_eq!(entries[0].user_id, None, "a shell has no account to name");
+        let details = entries[0].details.as_deref().unwrap_or_default();
+        assert!(
+            details.contains("\"username\":\"alice\"") && details.contains("\"via\":\"cli\""),
+            "{details}"
+        );
+
+        assert_eq!(
+            org_ops::remove_org_member(&db, org, bot, alice)
+                .await
+                .unwrap(),
+            org_ops::RemoveOrgMemberOutcome::Removed
+        );
+        let row = org_ops::get_org_by_name(&db, "team")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.owner_id, alice,
+            "the organization names who answers for it"
+        );
     }
 
     /// card_87f5f7b8ea29: the host-side switch does what the settings page does

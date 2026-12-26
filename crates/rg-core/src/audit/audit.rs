@@ -37,6 +37,7 @@
 use sea_orm::{DatabaseConnection, EntityTrait, NotSet, Set};
 
 use rg_db::entities::audit_log;
+use rg_db::ops::audit_log_ops::AuditEntry;
 
 /// Who performed an audited action.
 ///
@@ -205,6 +206,94 @@ fn with_clipped_texts(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// One line of the audit log before it is written: who does what, from where,
+/// and with which credential.
+///
+/// For a change that writes its own line in its own transaction, and that may be
+/// finished by another process than the one that was asked for it. It is
+/// therefore complete once it is built, in the request, and it can be stored.
+///
+/// What it says is cut to what the columns hold ([`clipped`]), here and not at the
+/// call sites, so no caller can lose its row to a long name.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuditEvent {
+    user_id: Option<i64>,
+    username: Option<String>,
+    action: String,
+    resource_type: Option<String>,
+    resource_id: Option<i64>,
+    resource_name: Option<String>,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+    details: Option<serde_json::Value>,
+}
+
+impl AuditEvent {
+    pub fn new(
+        actor: &AuditActor,
+        action: &str,
+        resource_type: Option<&str>,
+        resource_id: Option<i64>,
+        resource_name: Option<&str>,
+        headers: Option<&http::HeaderMap>,
+        details: Option<serde_json::Value>,
+    ) -> Self {
+        let (ip_address, user_agent) = headers.map(extract_ip_and_ua).unwrap_or((None, None));
+        Self {
+            user_id: actor.id,
+            username: actor.name.clone(),
+            action: action.to_string(),
+            resource_type: resource_type.map(str::to_string),
+            resource_id,
+            resource_name: resource_name.map(|name| clipped(name, RESOURCE_NAME_MAX_CHARS)),
+            ip_address,
+            user_agent,
+            details: with_credential(
+                details.map(bounded_details),
+                crate::auth::credential_context::current(),
+            ),
+        }
+    }
+
+    /// For a test of a deletion that is not about its line.
+    #[cfg(test)]
+    pub(crate) fn of_a_test() -> Self {
+        Self::new(&AuditActor::none(), "test", None, None, None, None, None)
+    }
+
+    /// The same event, brought about by a start of the server after the process
+    /// that was asked for it had died.
+    pub(crate) fn finished_after_restart(mut self) -> Self {
+        self.details = Some(with_field(
+            self.details,
+            "finished_after_restart",
+            true.into(),
+        ));
+        self
+    }
+
+    /// The line as of now, for a transaction to write.
+    pub(crate) fn entry(&self) -> AuditEntry {
+        AuditEntry::new(self.row())
+    }
+
+    fn row(&self) -> audit_log::ActiveModel {
+        audit_log::ActiveModel {
+            id: NotSet,
+            user_id: Set(self.user_id),
+            username: Set(self.username.clone()),
+            action: Set(self.action.clone()),
+            resource_type: Set(self.resource_type.clone()),
+            resource_id: Set(self.resource_id),
+            resource_name: Set(self.resource_name.clone()),
+            ip_address: Set(self.ip_address.clone()),
+            user_agent: Set(self.user_agent.clone()),
+            details: Set(self.details.as_ref().map(ToString::to_string)),
+            created_at: Set(chrono::Utc::now()),
+        }
+    }
+}
+
 /// Record an audit event. Never fails the caller.
 ///
 /// What the row says is cut to what its columns hold ([`clipped`]), here and
@@ -214,6 +303,8 @@ fn with_clipped_texts(value: serde_json::Value) -> serde_json::Value {
 /// make the journal a liability rather than a record. The warning below is
 /// therefore the *only* trace such an event leaves, so it names what the event
 /// was about rather than merely that a write failed.
+///
+/// A deletion does not go through here: see [`AuditEvent`].
 #[tracing::instrument(skip(db, headers, details, resource_name), fields(action = %action))]
 #[allow(clippy::too_many_arguments)]
 pub async fn record(
@@ -226,34 +317,23 @@ pub async fn record(
     headers: Option<&http::HeaderMap>,
     details: Option<serde_json::Value>,
 ) {
-    let (ip_address, user_agent) = headers.map(extract_ip_and_ua).unwrap_or((None, None));
-    let resource_name = resource_name.map(|name| clipped(name, RESOURCE_NAME_MAX_CHARS));
-    let details = with_credential(
-        details.map(bounded_details),
-        crate::auth::credential_context::current(),
+    let event = AuditEvent::new(
+        actor,
+        action,
+        resource_type,
+        resource_id,
+        resource_name,
+        headers,
+        details,
     );
 
-    let entry = audit_log::ActiveModel {
-        id: NotSet,
-        user_id: Set(actor.id),
-        username: Set(actor.name.clone()),
-        action: Set(action.to_string()),
-        resource_type: Set(resource_type.map(str::to_string)),
-        resource_id: Set(resource_id),
-        resource_name: Set(resource_name.clone()),
-        ip_address: Set(ip_address),
-        user_agent: Set(user_agent),
-        details: Set(details.map(|value| value.to_string())),
-        created_at: Set(chrono::Utc::now()),
-    };
-
-    if let Err(error) = audit_log::Entity::insert(entry).exec(db).await {
+    if let Err(error) = audit_log::Entity::insert(event.row()).exec(db).await {
         tracing::warn!(
             %action,
             user_id = ?actor.id,
             resource_type = ?resource_type,
             resource_id = ?resource_id,
-            resource_name = ?resource_name,
+            resource_name = ?event.resource_name,
             error = %format!("{error:#}"),
             "audit event not written — this action leaves no trace in the audit log"
         );
@@ -282,6 +362,19 @@ fn with_credential(
     if let Some(tool) = credential.mcp_tool {
         stamp.insert("mcp_tool".to_string(), tool.into());
     }
+    Some(with_field(
+        details,
+        "credential",
+        serde_json::Value::Object(stamp),
+    ))
+}
+
+/// `details` with one more field.
+fn with_field(
+    details: Option<serde_json::Value>,
+    name: &str,
+    value: serde_json::Value,
+) -> serde_json::Value {
     let mut object = match details {
         Some(serde_json::Value::Object(object)) => object,
         None => serde_json::Map::new(),
@@ -291,8 +384,8 @@ fn with_credential(
             object
         }
     };
-    object.insert("credential".to_string(), serde_json::Value::Object(stamp));
-    Some(serde_json::Value::Object(object))
+    object.insert(name.to_string(), value);
+    serde_json::Value::Object(object)
 }
 
 /// The request header under which the HTTP server hands the resolved client

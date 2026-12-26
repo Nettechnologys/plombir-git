@@ -93,8 +93,17 @@ pub const TEXT_OUTPUTS_PROTOCOL: u32 = 8;
 /// as before, and its jobs live and die with the runner.
 pub const HELD_JOBS_PROTOCOL: u32 = 9;
 
+/// The protocol in which a runner decides the `if:` of a job's
+/// [`BuiltInAction`]s, tells the steps after one how it ended, reads `env.*` in
+/// the job's `outputs:`, leaves them of a job that failed, and compares a boolean
+/// with a text as GitHub does. It decides nothing about which jobs a runner is
+/// handed, either: every workflow that asks for this ran on one below it before,
+/// and runs there as it did. The server names in the job's log what was not as
+/// the workflow says. The runner sends its protocol with that log.
+pub const BUILT_IN_CONDITIONS_PROTOCOL: u32 = 10;
+
 /// What this build's runner speaks, and sends with every poll.
-pub const RUNNER_PROTOCOL: u32 = HELD_JOBS_PROTOCOL;
+pub const RUNNER_PROTOCOL: u32 = BUILT_IN_CONDITIONS_PROTOCOL;
 
 /// Where a containerised job's workspace is mounted.
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
@@ -215,11 +224,97 @@ pub trait ActionArchives: Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
+/// An `actions/cache` or an `actions/upload-artifact` whose `if:` reads what
+/// only a runner has — `needs.*`, `steps.*`, what a step wrote to
+/// `$GITHUB_ENV` — and so is answered where the action stands, between two
+/// steps. So is one whose `with:` reads a variable a step may have written.
+/// One that can be answered before the job starts is a field of the job,
+/// and is listed here ([`BuiltIn::Decided`]) when it has an `id:`, for what
+/// `steps.<id>` says of it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuiltInAction {
+    /// How many of the job's steps come before it.
+    pub after: usize,
+    /// The `id:` the steps after it read it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// `actions/cache@v4`, for the log.
+    pub uses: String,
+    pub condition: String,
+    /// The variables of the action's own `env:` its condition reads, as a
+    /// step's are written.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// The coordinates of the job's matrix variant, for `matrix.*`.
+    #[serde(default)]
+    pub matrix: BTreeMap<String, String>,
+    pub does: BuiltIn,
+    /// The job's row has the answer as it was before any step ran, for a runner
+    /// that knows of no such actions ([`JobContext::settled_actions`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answered_before: bool,
+}
+
+/// What a [`BuiltInAction`] has the runner do.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BuiltIn {
+    /// Restore the cache now, and save it after the job. The key is a template
+    /// over the job's environment ([`crate::cache_key`]) with `${{ env.NAME }}`
+    /// in it, and each path one as [`Self::Artifact`] has.
+    Cache { key: String, paths: Vec<String> },
+    /// Publish the artifact after the job. Its name and its paths are written as
+    /// a step's `env:` is, with `${{ env.NAME }}` in them.
+    Artifact { name: String, paths: Vec<String> },
+    /// Nothing: whether it is `taken` was known before the job started. `cache`
+    /// when it is the one the job was handed with
+    /// ([`JobSupport::cache_was_there`]).
+    Decided { taken: bool, cache: bool },
+}
+
+/// Where a runner restores the cache of a [`BuiltInAction`] from.
+pub trait BuiltInCaches: Sync {
+    /// Unpack the cache kept under `key` into the workspace; whether there was
+    /// one.
+    fn restore<'a>(
+        &'a self,
+        key: &'a str,
+        paths: &'a [String],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>;
+}
+
+/// The cache and the artifact of a job that no step can change: each a key or a
+/// name, and the paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SettledActions {
+    pub cache: Option<(String, Vec<String>)>,
+    pub artifact: Option<(String, Vec<String>)>,
+}
+
+/// The cache and the artifact a job's [`BuiltInAction`]s took, for its runner
+/// to save and to publish instead of those the job was handed with. Nothing in
+/// them is left to fill in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TakenActions {
+    /// Its key and its paths.
+    pub cache: Option<(String, Vec<String>)>,
+    /// Its name and its paths.
+    pub artifact: Option<(String, Vec<String>)>,
+}
+
 /// What a job of steps may need besides its steps: where the files of its
-/// JavaScript actions come from, and the runner's tool cache.
+/// JavaScript actions come from, the runner's tool cache, and the actions the
+/// runner does itself between the steps.
 #[derive(Clone, Copy, Default)]
 pub struct JobSupport<'a> {
     pub actions: Option<&'a dyn ActionArchives>,
+    /// [`JobContext::actions`].
+    pub built_in: &'a [BuiltInAction],
+    pub caches: Option<&'a dyn BuiltInCaches>,
+    /// Whether the cache the job was handed with was found under its key.
+    pub cache_was_there: bool,
     /// `RUNNER_TOOL_CACHE`: a directory that outlives the job, on this runner,
     /// so `setup-node` and its kind download a toolchain once. Mounted into a
     /// container job at [`CONTAINER_TOOL_CACHE`].
@@ -417,6 +512,7 @@ pub struct StepsResult {
     /// when the job declared none — or when they could not be produced, in
     /// which case the job failed saying why.
     pub outputs: BTreeMap<String, String>,
+    pub taken: TakenActions,
 }
 
 /// One job a job `needs:`, as its steps see it: `needs.<id>.result` and
@@ -514,6 +610,37 @@ struct StepState {
     outputs: BTreeMap<String, String>,
 }
 
+/// `text` with each `${{ … }}` that has a `value` replaced by it, once: what it
+/// became is not read again. Every other one stays as it is written.
+fn replace_expressions(text: &str, value: impl Fn(&str) -> Option<String>) -> String {
+    fill_in(text, value, str::to_owned)
+}
+
+/// [`replace_expressions`], with what stands between the expressions given to
+/// `literal`: a value goes in as it is, whatever it spells.
+fn fill_in(
+    text: &str,
+    value: impl Fn(&str) -> Option<String>,
+    literal: impl Fn(&str) -> String,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("${{") {
+        let after = &rest[open + 3..];
+        let Some(close) = after.find("}}") else {
+            break;
+        };
+        out.push_str(&literal(&rest[..open]));
+        match value(after[..close].trim()) {
+            Some(value) => out.push_str(&value),
+            None => out.push_str(&rest[open..open + 3 + close + 2]),
+        }
+        rest = &after[close + 2..];
+    }
+    out.push_str(&literal(rest));
+    out
+}
+
 /// What the runtime contexts answer at one moment of a job.
 struct RuntimeContext<'a> {
     steps: &'a HashMap<String, StepState>,
@@ -568,25 +695,9 @@ impl RuntimeContext<'_> {
     }
 
     fn resolve_as(&self, text: &str, shown: impl Fn(String) -> String) -> String {
-        if !text.contains("${{") {
-            return text.to_string();
-        }
-        let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        while let Some(open) = rest.find("${{") {
-            let after = &rest[open + 3..];
-            let Some(close) = after.find("}}") else {
-                break;
-            };
-            out.push_str(&rest[..open]);
-            match RuntimeKey::parse(after[..close].trim()) {
-                Some(key) => out.push_str(&shown(self.value(&key))),
-                None => out.push_str(&rest[open..open + 3 + close + 2]),
-            }
-            rest = &after[close + 2..];
-        }
-        out.push_str(rest);
-        out
+        replace_expressions(text, |key| {
+            RuntimeKey::parse(key).map(|key| shown(self.value(&key)))
+        })
     }
 
     /// The runtime keys a step condition reads, by their spelling.
@@ -960,12 +1071,16 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
     // Values a step asked to be masked (`::add-mask::`), hidden from that
     // step's log on, beside the secrets `run.mask` already hides.
     let mut added: Vec<String> = Vec::new();
+    let mut built_in = BuiltInRun::default();
     if let Err(error) = std::fs::write(run.temp.join(EVENT_FILE), b"{}") {
         tracing::warn!(%error, "could not write the job's event file");
     }
 
     for (index, declared) in run.steps.iter().enumerate() {
         let number = index + 1;
+        built_in
+            .reach(run, index, &mut states, &carried_env, &carried_path, status)
+            .await;
         let runtime = RuntimeContext {
             steps: &states,
             needs: run.needs,
@@ -1003,7 +1118,15 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
                     exit_code = -1;
                 }
                 remember(&mut states, step, &result);
-                tell_if_last(run, number, &states, &added, exit_code, reporter);
+                tell_if_last(
+                    run,
+                    number,
+                    &states,
+                    &carried_env,
+                    &added,
+                    exit_code,
+                    reporter,
+                );
                 reporter.finished(&result).await;
                 results.push(result);
                 continue;
@@ -1022,7 +1145,15 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
                 outputs: BTreeMap::new(),
             };
             remember(&mut states, step, &result);
-            tell_if_last(run, number, &states, &added, exit_code, reporter);
+            tell_if_last(
+                run,
+                number,
+                &states,
+                &carried_env,
+                &added,
+                exit_code,
+                reporter,
+            );
             reporter.finished(&result).await;
             results.push(result);
             continue;
@@ -1136,13 +1267,34 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             outputs,
         };
         remember(&mut states, step, &result);
-        tell_if_last(run, number, &states, &added, exit_code, reporter);
+        tell_if_last(
+            run,
+            number,
+            &states,
+            &carried_env,
+            &added,
+            exit_code,
+            reporter,
+        );
         reporter.finished(&result).await;
         results.push(result);
     }
 
+    built_in
+        .reach(
+            run,
+            run.steps.len(),
+            &mut states,
+            &carried_env,
+            &carried_path,
+            status,
+        )
+        .await;
     let mut log = combined_log(&results, run.steps.len());
-    let end = steps_end(run, &states, &added, exit_code);
+    for notice in &built_in.notices {
+        push_line(&mut log, &mask_values(&(run.mask)(notice), &added));
+    }
+    let end = steps_end(run, &states, &carried_env, &added, exit_code);
     if let Some(notice) = &end.notice {
         push_line(&mut log, notice);
     }
@@ -1151,7 +1303,209 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         log,
         steps: results,
         outputs: end.outputs,
+        taken: built_in.taken,
     }
+}
+
+/// The job's [`BuiltInAction`]s, as far as its steps have got.
+#[derive(Default)]
+struct BuiltInRun {
+    taken: TakenActions,
+    /// What the job's log says of them, a line each.
+    notices: Vec<String>,
+}
+
+impl BuiltInRun {
+    /// Decide the actions that stand after the first `done` steps, by what a
+    /// step in their place would read, and keep in `states` what the steps after
+    /// them read of them. The last one taken is the job's.
+    async fn reach(
+        &mut self,
+        run: &StepRun<'_>,
+        done: usize,
+        states: &mut HashMap<String, StepState>,
+        carried_env: &[(String, String)],
+        carried_path: &[String],
+        status: StepStatus,
+    ) {
+        let here = run
+            .support
+            .built_in
+            .iter()
+            .filter(|action| action.after == done);
+        for action in here {
+            let mut outputs = BTreeMap::new();
+            let runtime = RuntimeContext {
+                steps: states,
+                needs: run.needs,
+            };
+            let environment = action_environment(run, action, &runtime, carried_env, carried_path);
+            let taken = match &action.does {
+                BuiltIn::Decided { taken, .. } => *taken && !status.failed,
+                _ => self.takes(action, &runtime, &environment.env, status),
+            };
+            // What `with:` reads: the variables a step in this place has of its
+            // job and of the steps before it, and the action's own.
+            let known = environment
+                .env
+                .iter()
+                .filter(|(name, _)| {
+                    environment.placeholders.contains_key(name) || action.env.contains_key(name)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let value = |key: &str| match RuntimeKey::parse(key) {
+                Some(key) => Some(runtime.value(&key)),
+                None => {
+                    let name = key.strip_prefix("env.")?;
+                    let found = known.iter().find(|(known, _)| known == name);
+                    Some(found.map(|(_, value)| value.clone()).unwrap_or_default())
+                }
+            };
+            let filled = |template: &str| {
+                fill_in(template, value, |text| {
+                    expand_placeholders(text, &environment.placeholders)
+                })
+            };
+            // One a line, also in the variable a path is read from.
+            let paths_of = |templates: &[String]| {
+                templates
+                    .iter()
+                    .flat_map(|path| {
+                        let path = filled(path);
+                        path.lines()
+                            .map(|path| path.trim().to_owned())
+                            .filter(|path| !path.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut found = false;
+            match &action.does {
+                _ if !taken => {}
+                BuiltIn::Cache { key, paths } => {
+                    let key = fill_in(key, value, |text| {
+                        crate::cache_key::fill_cache_key(text, &known)
+                    });
+                    let paths = paths_of(paths);
+                    let restored = match run.support.caches {
+                        Some(caches) => caches.restore(&key, &paths).await,
+                        None => Ok(false),
+                    };
+                    found = restored.unwrap_or_else(|reason| {
+                        self.notices.push(format!(
+                            "[plombir-git-runner] {}: the cache was not restored: {reason}",
+                            action.uses
+                        ));
+                        false
+                    });
+                    self.taken.cache = Some((key, paths));
+                }
+                BuiltIn::Artifact { name, paths } => {
+                    self.taken.artifact = Some((filled(name), paths_of(paths)));
+                }
+                BuiltIn::Decided { cache, .. } => found = *cache && run.support.cache_was_there,
+            }
+            let Some(id) = &action.id else {
+                continue;
+            };
+            // GitHub's action leaves none when there was no cache, and `false`
+            // only for one found by `restore-keys`.
+            if found {
+                outputs.insert("cache-hit".to_owned(), "true".to_owned());
+            }
+            let outcome = if taken {
+                StepOutcome::Success
+            } else {
+                StepOutcome::Skipped
+            };
+            states.insert(
+                id.clone(),
+                StepState {
+                    outcome,
+                    conclusion: outcome,
+                    outputs,
+                },
+            );
+        }
+    }
+
+    /// Whether the `if:` of `action` holds where it stands; why it does not goes
+    /// to the job's log.
+    fn takes(
+        &mut self,
+        action: &BuiltInAction,
+        runtime: &RuntimeContext<'_>,
+        environment: &[(String, String)],
+        status: StepStatus,
+    ) -> bool {
+        let BuiltInAction {
+            uses, condition, ..
+        } = action;
+        let mut context = step_condition_context(environment);
+        context.extend(runtime.condition_entries());
+        for (name, value) in &action.matrix {
+            context.insert(format!("matrix.{name}"), value.clone());
+        }
+        let why = match evaluate_step_condition(condition, &context, status) {
+            Ok(true) => return true,
+            Ok(false) if status.failed => "was skipped: a step before it failed".to_owned(),
+            Ok(false) => format!("was skipped: its if: {condition} is false"),
+            Err(error) => {
+                format!("did not run: its if: {condition} could not be read: {error:#}")
+            }
+        };
+        self.notices
+            .push(format!("[plombir-git-runner] {uses} {why}"));
+        false
+    }
+}
+
+/// The variables a step in the place of `action` would find. The server runs
+/// the action, not the workflow's code, so it reads every secret of the job.
+fn action_environment(
+    run: &StepRun<'_>,
+    action: &BuiltInAction,
+    runtime: &RuntimeContext<'_>,
+    carried_env: &[(String, String)],
+    carried_path: &[String],
+) -> StepEnvironment {
+    let mut step = StepSpec {
+        name: action.uses.clone(),
+        id: None,
+        run: String::new(),
+        shell: None,
+        working_directory: None,
+        env: BTreeMap::new(),
+        continue_on_error: false,
+        timeout_minutes: None,
+        condition: Some(action.condition.clone()),
+        secrets: run.secrets.cloned().unwrap_or_default(),
+        action: None,
+    };
+    let of_the_step = |step: &StepSpec| {
+        step_environment(run, step, carried_env, carried_path, action.after + 1, &[])
+    };
+    let environment = of_the_step(&step);
+    if action.env.is_empty() {
+        return environment;
+    }
+    // The action's own `env:` reads the job's.
+    let given = environment.env.into_iter().collect::<BTreeMap<_, _>>();
+    for (name, value) in &action.env {
+        let value = replace_expressions(value, |key| {
+            let value = match RuntimeKey::parse(key) {
+                Some(key) => runtime.value(&key),
+                None => given
+                    .get(key.strip_prefix("env.")?)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            Some(seal_placeholders(&value))
+        });
+        step.env.insert(name.clone(), value);
+    }
+    of_the_step(&step)
 }
 
 /// How a job is decided once every step has ended.
@@ -1167,6 +1521,7 @@ struct StepsEnd {
 fn steps_end(
     run: &StepRun<'_>,
     states: &HashMap<String, StepState>,
+    carried_env: &[(String, String)],
     added: &[String],
     exit_code: i32,
 ) -> StepsEnd {
@@ -1174,10 +1529,34 @@ fn steps_end(
         steps: states,
         needs: run.needs,
     };
+    // `env.*` is what a step after the last one would find.
+    let step = StepSpec {
+        name: String::new(),
+        id: None,
+        run: String::new(),
+        shell: None,
+        working_directory: None,
+        env: BTreeMap::new(),
+        continue_on_error: false,
+        timeout_minutes: None,
+        condition: None,
+        secrets: BTreeSet::new(),
+        action: None,
+    };
+    let env = step_environment(run, &step, carried_env, &[], run.steps.len() + 1, &[]).env;
+    let env = env.into_iter().collect::<BTreeMap<_, _>>();
     let mut outputs = BTreeMap::new();
     let mut total = 0usize;
     for (name, template) in run.outputs {
-        let value = mask_values(&(run.mask)(&runtime.resolve(template)), added);
+        let resolved = replace_expressions(template, |key| match RuntimeKey::parse(key) {
+            Some(key) => Some(runtime.value(&key)),
+            None => Some(
+                env.get(key.strip_prefix("env.")?)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        });
+        let value = mask_values(&(run.mask)(&resolved), added);
         total += name.len() + value.len();
         if total > MAX_JOB_OUTPUT_BYTES {
             return StepsEnd {
@@ -1203,12 +1582,13 @@ fn tell_if_last(
     run: &StepRun<'_>,
     number: usize,
     states: &HashMap<String, StepState>,
+    carried_env: &[(String, String)],
     added: &[String],
     exit_code: i32,
     reporter: &mut impl StepReporter,
 ) {
     if number == run.steps.len() {
-        let end = steps_end(run, states, added, exit_code);
+        let end = steps_end(run, states, carried_env, added, exit_code);
         reporter.job_ended(end.exit_code, &end.outputs);
     }
 }
@@ -1965,6 +2345,7 @@ pub struct JobRun {
     pub exit_code: i32,
     pub log: String,
     pub outputs: BTreeMap<String, String>,
+    pub taken: TakenActions,
 }
 
 /// The job-level half of a job of steps: what it needs and what it outputs.
@@ -1975,9 +2356,16 @@ pub struct JobContext {
     /// job it is in the pipeline.
     #[serde(default)]
     pub needs: BTreeMap<String, String>,
-    /// The job's `outputs:`: name → template over `steps.*` / `needs.*`.
+    /// The job's `outputs:`: name → template over `steps.*` / `needs.*`, with
+    /// `env.*` as the workflow declares it.
     #[serde(default)]
     pub outputs: BTreeMap<String, String>,
+    /// Those of them that read `env.*`, with it left for the runner: only it has
+    /// what a step wrote to `$GITHUB_ENV`, or a branch by its name. A runner
+    /// below [`BUILT_IN_CONDITIONS_PROTOCOL`] would take such a template for the
+    /// text of the output, and gets [`Self::outputs`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_outputs: BTreeMap<String, String>,
     /// The job's `services:`, started before its first step
     /// ([`crate::ci_services`]). Absent from a job that declares none, so a row
     /// written before services existed reads the same.
@@ -1996,6 +2384,25 @@ pub struct JobContext {
     /// token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_scopes: Option<String>,
+    /// The caches and the artifact whose `if:` the runner answers, in the order
+    /// they stand in. Absent from a job that has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<BuiltInAction>,
+    /// The job's cache and artifact beside [`Self::actions`], for the runner that
+    /// decides those. Absent when they are the ones of the job's row, which are
+    /// those of a runner that decides none: with [`BuiltInAction::answered_before`]
+    /// among the actions the two differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_actions: Option<SettledActions>,
+}
+
+impl JobContext {
+    /// The job's `outputs:` as a runner that reads `env.*` in them takes them.
+    pub fn outputs_with_env(&self) -> BTreeMap<String, String> {
+        let mut outputs = self.outputs.clone();
+        outputs.extend(self.env_outputs.clone());
+        outputs
+    }
 }
 
 ///
@@ -2083,6 +2490,7 @@ pub async fn run_job_steps(
             exit_code: result.exit_code,
             log: format!("{}{}", mask(&services_log), result.log),
             outputs: result.outputs,
+            taken: result.taken,
         };
     };
 
@@ -2116,6 +2524,7 @@ pub async fn run_job_steps(
                 exit_code: failed.exit_code,
                 log: mask(&format!("{services_log}{user_notice}{}", failed.log)),
                 outputs: BTreeMap::new(),
+                taken: TakenActions::default(),
             };
         }
     };
@@ -2158,6 +2567,7 @@ pub async fn run_job_steps(
         exit_code: result.exit_code,
         log,
         outputs: result.outputs,
+        taken: result.taken,
     }
 }
 
@@ -2166,6 +2576,7 @@ fn failed_job(exit_code: i32, log: String) -> JobRun {
         exit_code,
         log,
         outputs: BTreeMap::new(),
+        taken: TakenActions::default(),
     }
 }
 
@@ -2424,6 +2835,7 @@ mod tests {
                 support: JobSupport {
                     actions: Some(&archives),
                     tool_cache: Some(&tool_cache),
+                    ..Default::default()
                 },
             },
             &mut Recorder::default(),
@@ -2538,7 +2950,7 @@ mod tests {
                 secrets: None,
                 support: JobSupport {
                     actions: Some(&archives),
-                    tool_cache: None,
+                    ..Default::default()
                 },
             },
             &mut Recorder::default(),

@@ -229,6 +229,14 @@ async fn schedule_repository(
             min_interval,
         )
         .await?;
+        if claim == TickClaim::SameNameToTheDatabase {
+            tracing::warn!(
+                repo_id = repository.id,
+                workflow = %entry.workflow,
+                "a schedule does not run: the database cannot tell its workflow from another one \
+                 of the repository"
+            );
+        }
         if claim != TickClaim::Claimed {
             continue;
         }

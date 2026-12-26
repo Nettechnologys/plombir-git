@@ -963,13 +963,28 @@ pub async fn apply_suggestions(
     // card_e324a9281789 was written to deliver; a locked database must not be
     // able to withdraw it while answering the author `5xx: not applied`.
     let new_head = commit_sha.as_str();
+    // Asked inside the request that applies the suggestion, as its hooks do.
+    let origin = crate::push_hooks::PushOrigin::of_current_credential();
     if let Err(error) = crate::pull_request::fork_source::advance_open_heads(
         db,
         source_repo.id,
         &pr.head_branch,
         head_sha,
         &commit_sha,
-        |pr| async move { held_commits::follow_with(db, repo_root, &pr, new_head).await },
+        |pr| async move {
+            held_commits::follow_with(db, repo_root, &pr, new_head).await?;
+            Ok(crate::pull_request::HeadConsent::of(
+                crate::pull_request::unconsented_head_move(
+                    db,
+                    &pr,
+                    source_repo.id,
+                    Some(actor.id),
+                    origin.agent_run_attempt_id,
+                )
+                .await,
+                repo_root,
+            ))
+        },
     )
     .await
     {

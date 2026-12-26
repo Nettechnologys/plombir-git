@@ -118,7 +118,26 @@ refused, and it does not change what the server knows about the runner.
 
 A job that ended this way is not started again by itself, because nobody knows
 how far it got. Retry it by hand once you do. What its processes or its container
-were doing on the runner's machine is not undone, and may still be going on.
+did on the runner's machine is not undone.
+
+Killed with `kill -9`, a runner stops nothing of its job. The next runner that
+starts on the machine does, before it asks for work: it kills the processes of
+the job, removes its container and services, and deletes its workspace. It finds
+them by the files in `plombir-git-runner/jobs` under `TMPDIR`, so both runners
+need the same `TMPDIR` and the same user. A job of a runner that is alive is
+never touched, even in the same directory. Until the next runner starts, the job
+goes on.
+
+When something cannot be stopped, for example because Docker does not answer, the
+runner says so in its log, takes work all the same and tries again before each
+question for a job. If the container is gone for good, delete the job's
+`.job.lock` file. Three things are not found:
+
+- a process that dropped both the files and the `HOME` it was given by its job;
+- processes of a job on a system other than Linux: the runner only sees that
+  some are left (on Windows none are, they end with the runner);
+- anything on a file system without file locks. The runner warns about it when
+  the job starts.
 
 An older runner works with a newer server as before, except that a job it had
 started also ends as `failed` when it stops answering, where it used to go back

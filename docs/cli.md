@@ -26,6 +26,7 @@ Beyond `serve`, the `plombir-git` binary offers:
 | `package` | Manage the package registry (`package list` requires a stopped server on file-backed SQLite; `package check` finds [versions with wrong metadata](#versions-with-wrong-metadata)) |
 | `list-tombstones` | Report the bytes interrupted deletions left in the storage root (reports only — moves, removes and creates nothing) |
 | `reset-mfa <username>` | Take every second factor (authenticator, backup codes, passkeys) off an account whose owner is locked out, and sign its sessions out — for when no other administrator can use `POST /admin/users/{id}/mfa/reset` |
+| `set-org-owner <organization> <username>` | Make a person an owner of an organization that only bots or blocked accounts own, so that somebody can manage it; the server keeps running |
 | `disable-maintenance` | Turn [maintenance mode](install.md#maintenance-mode) off when no administrator can sign in; the server keeps running and notices within 10 seconds |
 
 `create-repo` creates only a bare Git directory, with **no database row**. Use
@@ -44,7 +45,7 @@ Every subcommand that touches the database or the repository directory
 (`migrate`, `rebuild-fts`, `backup-db`, `restore-db`, `rotate-instance-key`,
 `revoke-instance-key`, `instance-key-status`,
 `rotate-encryption-key`, `create-admin`, `create-repo`, `import`, `index-repo`,
-`list-tombstones`, `reset-mfa`, `disable-maintenance`, `package list`, `package check`)
+`list-tombstones`, `reset-mfa`, `set-org-owner`, `disable-maintenance`, `package list`, `package check`)
 takes the same `--config` as `serve` and resolves `--db-url` / `--repo-root` as
 **CLI arg > config file > built-in default**. On a config-file deployment, pass
 `--config` rather than repeating the URL: with neither,

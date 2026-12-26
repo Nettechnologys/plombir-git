@@ -190,6 +190,8 @@ async fn maven_metadata_of_a_snapshot_names_its_newest_build() {
 
     let old = "lib-1.1.0-20261226.101010-1";
     let new = "lib-1.1.0-20261226.111111-2";
+    // Built once: an archive says when it was made.
+    let newest = jar("new");
     for (name, body) in [
         (
             format!("{old}.pom"),
@@ -197,7 +199,7 @@ async fn maven_metadata_of_a_snapshot_names_its_newest_build() {
         ),
         (format!("{old}.jar"), jar("old")),
         (format!("{old}-sources.jar"), jar("old sources")),
-        (format!("{new}.jar"), jar("new")),
+        (format!("{new}.jar"), newest.clone()),
         (format!("{new}.jar.asc"), b"signature".to_vec()),
         (
             format!("{new}.pom"),
@@ -235,7 +237,7 @@ async fn maven_metadata_of_a_snapshot_names_its_newest_build() {
     }
     assert_eq!(
         get(&base, &format!("{directory}/{new}.jar")).await,
-        (StatusCode::OK, jar("new"))
+        (StatusCode::OK, newest)
     );
     let (_, list) = get(&base, "com/example/lib/maven-metadata.xml").await;
     let list = String::from_utf8(list).unwrap();

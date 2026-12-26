@@ -816,6 +816,31 @@ pub(crate) enum Commands {
         config: Option<String>,
     },
 
+    /// Give an organization a person for an owner
+    ///
+    /// For an organization nobody can manage any more, because its owners are
+    /// bots or blocked accounts: only an owner who is signed in can appoint
+    /// another. The account becomes an owner, as a new member if it was none;
+    /// whoever held the role keeps it, and the new owner can take it away. The
+    /// owners are told and the action is journalled. The server keeps running.
+    SetOrgOwner {
+        /// The organization's name
+        org: String,
+
+        /// The username of the person who becomes its owner
+        username: String,
+
+        /// Database URL (sqlite://, postgres://, or mysql://)
+        /// [config: [database].url] [default: sqlite://./plombir-git.db?mode=rwc]
+        #[arg(long)]
+        db_url: Option<String>,
+
+        /// Path to TOML configuration file; a flag passed on the command line
+        /// wins over the corresponding config key
+        #[arg(long)]
+        config: Option<String>,
+    },
+
     /// Turn maintenance mode off from the host
     ///
     /// For an instance nobody can sign in to: the same change an administrator
@@ -877,6 +902,7 @@ impl Commands {
             | Self::Import { config, .. }
             | Self::IndexRepo { config, .. }
             | Self::ResetMfa { config, .. }
+            | Self::SetOrgOwner { config, .. }
             | Self::DisableMaintenance { config, .. } => StateCreationContract::ServerOwned {
                 config: config.as_deref(),
             },
@@ -1162,6 +1188,7 @@ const AFTER: &str = "after";
             | Commands::InstanceKeyStatus { db_url, config, .. }
             | Commands::RotateEncryptionKey { db_url, config, .. }
             | Commands::ResetMfa { db_url, config, .. }
+            | Commands::SetOrgOwner { db_url, config, .. }
             | Commands::DisableMaintenance { db_url, config } => {
                 (db_url.as_deref(), None, config.as_deref())
             }
@@ -1242,6 +1269,7 @@ const AFTER: &str = "after";
         &["plombir-git", "index-repo", "alice/site"],
         &["plombir-git", "list-tombstones"],
         &["plombir-git", "reset-mfa", "alice"],
+        &["plombir-git", "set-org-owner", "team", "alice"],
         &["plombir-git", "disable-maintenance"],
         &["plombir-git", "package", "list", "alice", "site", "cargo"],
         &["plombir-git", "package", "check"],

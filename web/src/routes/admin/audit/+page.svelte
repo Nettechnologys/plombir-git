@@ -42,6 +42,7 @@
     { value: 'org.delete', label: 'org.delete' },
     { value: 'org.add_member', label: 'org.add_member' },
     { value: 'org.change_member_role', label: 'org.change_member_role' },
+    { value: 'admin.set_org_owner', label: 'admin.set_org_owner' },
     { value: 'org.remove_member', label: 'org.remove_member' },
     { value: 'org.leave', label: 'org.leave' },
     { value: 'team.create', label: 'team.create' },

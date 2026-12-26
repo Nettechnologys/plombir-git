@@ -5,6 +5,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
 use crate::entities::pull_request::{self, ActiveModel, Entity as PrEntity, Model as PullRequest};
+use crate::exact;
 
 /// Find a PR by database ID.
 pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<PullRequest>> {
@@ -144,7 +145,7 @@ pub async fn names_head_branch(
     repo_id: i64,
     head_branch: &str,
 ) -> Result<bool> {
-    let named = with_head_branch(repo_id, head_branch)
+    let named = with_head_branch(db.get_database_backend(), repo_id, head_branch)
         .count(db)
         .await
         .context("db: look up the pull requests of a branch")?;
@@ -158,7 +159,7 @@ pub async fn has_external_with_head(
     repo_id: i64,
     head_branch: &str,
 ) -> Result<bool> {
-    let external = with_head_branch(repo_id, head_branch)
+    let external = with_head_branch(db.get_database_backend(), repo_id, head_branch)
         .filter(pull_request::Column::HeadIsExternal.eq(true))
         .count(db)
         .await
@@ -174,7 +175,7 @@ pub async fn list_ci_approved_with_head(
     head_branch: &str,
     head_sha: &str,
 ) -> Result<Vec<PullRequest>> {
-    with_head_branch(repo_id, head_branch)
+    with_head_branch(db.get_database_backend(), repo_id, head_branch)
         .filter(pull_request::Column::CiApprovedSha.eq(head_sha))
         .all(db)
         .await
@@ -182,10 +183,18 @@ pub async fn list_ci_approved_with_head(
 }
 
 /// The pull requests of `repo_id` whose head is its own branch `head_branch`.
-pub(super) fn with_head_branch(repo_id: i64, head_branch: &str) -> Select<PrEntity> {
+pub(super) fn with_head_branch(
+    backend: DbBackend,
+    repo_id: i64,
+    head_branch: &str,
+) -> Select<PrEntity> {
     PrEntity::find()
         .filter(pull_request::Column::RepoId.eq(repo_id))
-        .filter(pull_request::Column::HeadBranch.eq(head_branch))
+        .filter(exact::eq(
+            backend,
+            pull_request::Column::HeadBranch,
+            head_branch,
+        ))
         .filter(pull_request::Column::HeadRepoId.is_null())
 }
 
@@ -233,7 +242,7 @@ pub async fn update_in_transaction(
 ///
 /// Conditional on that state, so two writers that both decide to disarm the
 /// same pull request record one `auto_merge_disabled` between them.
-pub async fn disarm_auto_merge(db: &DatabaseConnection, pr_id: i64) -> Result<bool> {
+pub async fn disarm_auto_merge(db: &impl ConnectionTrait, pr_id: i64) -> Result<bool> {
     let result = PrEntity::update_many()
         .col_expr(pull_request::Column::AutoMergeEnabled, Expr::value(false))
         .col_expr(
@@ -439,13 +448,25 @@ pub async fn list_open_with_head(
     source_repo_id: i64,
     head_branch: &str,
 ) -> Result<Vec<PullRequest>> {
-    PrEntity::find()
-        .filter(head_repository_condition(source_repo_id))
-        .filter(pull_request::Column::HeadBranch.eq(head_branch))
-        .filter(pull_request::Column::State.eq("open"))
+    open_with_head_query(db.get_database_backend(), source_repo_id, head_branch)
         .all(db)
         .await
         .context("db: find PRs for source branch")
+}
+
+pub(crate) fn open_with_head_query(
+    backend: DbBackend,
+    source_repo_id: i64,
+    head_branch: &str,
+) -> Select<PrEntity> {
+    PrEntity::find()
+        .filter(head_repository_condition(source_repo_id))
+        .filter(exact::eq(
+            backend,
+            pull_request::Column::HeadBranch,
+            head_branch,
+        ))
+        .filter(pull_request::Column::State.eq("open"))
 }
 
 /// Open PRs whose head is a branch of this source repository whose name starts
@@ -457,7 +478,10 @@ pub async fn list_open_with_head_under(
 ) -> Result<Vec<PullRequest>> {
     let open = PrEntity::find()
         .filter(head_repository_condition(source_repo_id))
-        .filter(pull_request::Column::HeadBranch.starts_with(branch_prefix))
+        .filter(exact::may_start_with(
+            pull_request::Column::HeadBranch,
+            branch_prefix,
+        ))
         .filter(pull_request::Column::State.eq("open"))
         .all(db)
         .await
@@ -509,6 +533,9 @@ pub struct OpenHeadShaRefresh {
     /// Pull requests left at the head they had because the new one could not be
     /// put on a ref that keeps it. Not among `open_prs`.
     pub unheld: std::collections::HashSet<i64>,
+    /// The rows this very call moved. A row somebody else moved in the meantime
+    /// is not among them, although it is at the same head.
+    pub moved: std::collections::HashSet<i64>,
 }
 
 /// Replace one open PR head only while it still has the observed value.
@@ -517,9 +544,67 @@ pub struct OpenHeadShaRefresh {
 /// caller can re-read its authoritative branch ref instead of overwriting the
 /// concurrent winner or disguising the race as a database error.
 ///
-/// The merge queue forgets with it that it failed on the old head.
+/// The merge queue forgets with it that it failed on the old head. The consent to
+/// merge stays: it is for the caller to know that it covers the new head too, and
+/// to take [`move_open_head_without_consent`] where it does not.
 pub async fn compare_and_swap_open_head_sha(
     db: &DatabaseConnection,
+    pr_id: i64,
+    expected_head: Option<&str>,
+    head_sha: Option<&str>,
+) -> Result<bool> {
+    let transaction = db.begin().await.context("db: begin a PR head move")?;
+    let moved = swap_open_head(&transaction, pr_id, expected_head, head_sha).await?;
+    transaction
+        .commit()
+        .await
+        .context("db: commit a PR head move")?;
+    Ok(moved)
+}
+
+/// The consent to merge that went together with the head it was given for.
+#[derive(Debug)]
+pub struct WithdrawnConsent {
+    /// Auto-merge was on, or an attempt of it was running.
+    pub auto_merge: bool,
+    /// The attempt that was waiting in the merge queue. What was built for it is
+    /// the caller's to clean up.
+    pub queue_entry: Option<crate::entities::merge_queue_entry::Model>,
+}
+
+/// [`compare_and_swap_open_head_sha`] for a head that nobody agreed to merge:
+/// auto-merge goes off and a waiting queue entry is canceled in the transaction
+/// that moves the head, so no reader finds the old consent beside the new head,
+/// and a consent that cannot be withdrawn leaves the head where it was. An entry
+/// whose merge is under way is canceled with `reason` if that merge does not take
+/// place ([`super::merge_queue_ops::release`]).
+///
+/// `None` is a lost compare-and-swap.
+pub async fn move_open_head_without_consent(
+    db: &DatabaseConnection,
+    pr_id: i64,
+    expected_head: Option<&str>,
+    head_sha: Option<&str>,
+    reason: &str,
+) -> Result<Option<WithdrawnConsent>> {
+    let transaction = db.begin().await.context("db: begin a PR head move")?;
+    if !swap_open_head(&transaction, pr_id, expected_head, head_sha).await? {
+        return Ok(None);
+    }
+    let withdrawn = WithdrawnConsent {
+        auto_merge: disarm_auto_merge(&transaction, pr_id).await?,
+        queue_entry: super::merge_queue_ops::withdraw_in_transaction(&transaction, pr_id, reason)
+            .await?,
+    };
+    transaction
+        .commit()
+        .await
+        .context("db: commit a PR head move")?;
+    Ok(Some(withdrawn))
+}
+
+async fn swap_open_head(
+    transaction: &DatabaseTransaction,
     pr_id: i64,
     expected_head: Option<&str>,
     head_sha: Option<&str>,
@@ -528,7 +613,6 @@ pub async fn compare_and_swap_open_head_sha(
         Some(expected) => pull_request::Column::HeadSha.eq(expected),
         None => pull_request::Column::HeadSha.is_null(),
     };
-    let transaction = db.begin().await.context("db: begin a PR head move")?;
     let result = PrEntity::update_many()
         .col_expr(
             pull_request::Column::HeadSha,
@@ -541,19 +625,15 @@ pub async fn compare_and_swap_open_head_sha(
         .filter(pull_request::Column::Id.eq(pr_id))
         .filter(pull_request::Column::State.eq("open"))
         .filter(expected_head)
-        .exec(&transaction)
+        .exec(transaction)
         .await
         .context("db: compare-and-swap PR head SHA")?;
     let moved = result.rows_affected == 1;
     if moved {
         // What the merge queue could not do with the old head says nothing about
         // the new one.
-        super::merge_queue_ops::forget_failures_of_old_head(&transaction, pr_id).await?;
+        super::merge_queue_ops::forget_failures_of_old_head(transaction, pr_id).await?;
     }
-    transaction
-        .commit()
-        .await
-        .context("db: commit a PR head move")?;
     Ok(moved)
 }
 
@@ -588,10 +668,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let prs = PrEntity::find()
-        .filter(head_repository_condition(source_repo_id))
-        .filter(pull_request::Column::HeadBranch.eq(head_branch))
-        .filter(pull_request::Column::State.eq("open"))
+    let prs = open_with_head_query(db.get_database_backend(), source_repo_id, head_branch)
         .all(db)
         .await
         .context("db: find PRs for pushed branch")?;
@@ -601,12 +678,15 @@ where
     after_read().await?;
 
     let mut stale_rows = 0;
+    let mut moved = std::collections::HashSet::new();
     for pr in prs {
         if pr.head_sha.as_deref() == head_sha {
             continue;
         }
 
-        if !compare_and_swap_open_head_sha(db, pr.id, pr.head_sha.as_deref(), head_sha).await? {
+        if compare_and_swap_open_head_sha(db, pr.id, pr.head_sha.as_deref(), head_sha).await? {
+            moved.insert(pr.id);
+        } else {
             stale_rows += 1;
         }
     }
@@ -614,10 +694,7 @@ where
     // Return a fresh snapshot for pull_request CI. In particular, a writer
     // that lost its CAS must hand the caller the winner's SHA, never the stale
     // model it selected before the race.
-    let open_prs = PrEntity::find()
-        .filter(head_repository_condition(source_repo_id))
-        .filter(pull_request::Column::HeadBranch.eq(head_branch))
-        .filter(pull_request::Column::State.eq("open"))
+    let open_prs = open_with_head_query(db.get_database_backend(), source_repo_id, head_branch)
         .all(db)
         .await
         .context("db: reload PRs after head SHA refresh")?;
@@ -626,6 +703,7 @@ where
         open_prs,
         stale_rows,
         unheld: Default::default(),
+        moved,
     })
 }
 
@@ -642,7 +720,11 @@ pub async fn count_open_with_base(
 ) -> Result<u64> {
     PrEntity::find()
         .filter(pull_request::Column::RepoId.eq(repo_id))
-        .filter(pull_request::Column::BaseBranch.eq(base_branch))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            pull_request::Column::BaseBranch,
+            base_branch,
+        ))
         .filter(pull_request::Column::State.is_in(UNFINISHED))
         .count(db)
         .await
@@ -659,7 +741,11 @@ pub async fn count_open_with_head(
 ) -> Result<u64> {
     PrEntity::find()
         .filter(head_repository_condition(source_repo_id))
-        .filter(pull_request::Column::HeadBranch.eq(head_branch))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            pull_request::Column::HeadBranch,
+            head_branch,
+        ))
         .filter(pull_request::Column::State.is_in(UNFINISHED))
         .count(db)
         .await

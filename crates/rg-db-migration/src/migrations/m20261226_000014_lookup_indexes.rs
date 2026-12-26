@@ -27,7 +27,7 @@
 use sea_orm::DatabaseBackend;
 use sea_orm_migration::prelude::*;
 
-use super::resumable::create_index_if_absent;
+use super::resumable::{create_index_if_absent, has_this_index};
 
 pub struct Migration;
 
@@ -79,6 +79,11 @@ fn indexes(backend: DatabaseBackend) -> Vec<(&'static str, &'static str, IndexCr
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        // All of them are looked for before the first one is made: a refusal
+        // leaves the database as it was.
+        for (table, name, index) in indexes(manager.get_database_backend()) {
+            has_this_index(manager, table, name, &index).await?;
+        }
         for (table, name, index) in indexes(manager.get_database_backend()) {
             create_index_if_absent(manager, Alias::new(table), name, index).await?;
         }

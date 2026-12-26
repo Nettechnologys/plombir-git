@@ -10,8 +10,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use anyhow::{bail, Context, Result};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use thiserror::Error;
 
@@ -221,9 +221,29 @@ async fn insert_relational(
     Ok(())
 }
 
+/// Lock the accounts an allow-list is about to name, as the first thing
+/// `transaction` does.
+///
+/// Accounts come before the repository ([`crate::namespace_locks`]), and the
+/// rule or environment that carries the list hangs on the repository: writing
+/// it first left the transaction holding what a transfer or an account
+/// deletion wants next, while it waited for an account they had
+/// (card_3c856909f343). Whether the accounts may be listed is for [`replace`]
+/// to say.
+///
+/// SQLite locks no rows and has to be written to before it is read, so there
+/// is nothing to do there.
+pub(crate) async fn lock_principals(transaction: &DatabaseTransaction, ids: &[i64]) -> Result<()> {
+    if transaction.get_database_backend() != DatabaseBackend::Sqlite {
+        crate::namespace_locks::lock_accounts(transaction, ids.iter().copied()).await?;
+    }
+    Ok(())
+}
+
 /// Atomically replace one allow-list's JSON mirror and normalized FK rows.
 ///
-/// Callers must own the transaction through commit. Writing the mirror before
+/// Callers must own the transaction through commit, and call
+/// [`lock_principals`] before they write anything in it. Writing the mirror before
 /// validation is intentional: it obtains SQLite's database writer lock. An
 /// invalid principal rolls the mirror back with the rest of the transaction.
 pub async fn replace(

@@ -23,39 +23,72 @@ use std::collections::HashMap;
 enum Value {
     Bool(bool),
     String(String),
+    /// A matrix value, whose type is not kept: `true` may be the boolean or the
+    /// text, and is read as whichever the condition asks for.
+    Untyped(String),
 }
 impl Value {
     fn truthy(&self) -> bool {
         match self {
             Self::Bool(value) => *value,
             Self::String(value) => !value.is_empty(),
+            Self::Untyped(value) => !value.is_empty() && value != "false",
         }
     }
     fn text(&self) -> String {
         match self {
             Self::Bool(value) => value.to_string(),
-            Self::String(value) => value.clone(),
+            Self::String(value) | Self::Untyped(value) => value.clone(),
+        }
+    }
+    /// As GitHub casts it to compare it with a value of another type; `NaN`,
+    /// which equals nothing, for a text that is no number.
+    fn number(&self) -> f64 {
+        let text = match self {
+            Self::Bool(value) => return f64::from(*value),
+            Self::String(value) | Self::Untyped(value) => value.trim(),
+        };
+        let in_base =
+            |digits: &str, base| u32::from_str_radix(digits, base).map_or(f64::NAN, f64::from);
+        if text.is_empty() {
+            0.0
+        } else if let Some(digits) = text.strip_prefix("0x") {
+            in_base(digits, 16)
+        } else if let Some(digits) = text.strip_prefix("0o") {
+            in_base(digits, 8)
+        } else if text.contains(|ch: char| ch.is_ascii_alphabetic() && !matches!(ch, 'e' | 'E')) {
+            // `inf` and `nan` are numbers to Rust alone.
+            f64::NAN
+        } else {
+            text.parse().unwrap_or(f64::NAN)
         }
     }
 }
 
 /// `text` as GitHub compares it: case is ignored in any alphabet, letter by
-/// letter — a letter whose capital is several (`ß`) is only itself.
+/// letter — a letter whose capital is several (`ß`) is only itself, and so is
+/// one beyond ASCII whose capital is not (`ı`).
 fn without_case(text: &str) -> String {
     text.chars()
         .map(|ch| {
             let mut upper = ch.to_uppercase();
             match (upper.next(), upper.next()) {
-                (Some(single), None) => single,
+                (Some(single), None) if ch.is_ascii() || !single.is_ascii() => single,
                 _ => ch,
             }
         })
         .collect()
 }
 
-/// `==` of two values.
+/// `==` of two values: texts as texts, and two of different types as numbers,
+/// so that `true == 'true'` is false.
 fn same(left: &Value, right: &Value) -> bool {
-    left == right || without_case(&left.text()) == without_case(&right.text())
+    match (left, right) {
+        (Value::Bool(_), Value::String(_)) | (Value::String(_), Value::Bool(_)) => {
+            left.number() == right.number()
+        }
+        _ => without_case(&left.text()) == without_case(&right.text()),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -241,6 +274,159 @@ pub fn runs_after_failure(input: &str) -> bool {
     status_functions(input)
         .iter()
         .any(|function| function != "success")
+}
+
+/// Why a runner below [`crate::ci_steps::BUILT_IN_CONDITIONS_PROTOCOL`] may
+/// answer the `if:` of a step otherwise than [`evaluate_step_condition`] does.
+///
+/// Empty only for a condition both answer the same whatever its names hold: a
+/// comparison this cannot tell the types of counts as one that differs. A line
+/// too many costs a glance at the log, and one too few a deploy nobody expected.
+pub fn answered_otherwise_before(input: &str) -> Vec<&'static str> {
+    // Neither asks an absent one, and one that is no condition stops the job on
+    // either.
+    let tokens = unwrap_expression(input).and_then(tokenize);
+    let Some(tokens) = tokens.ok().filter(|tokens| tokens[..] != [Token::End]) else {
+        return Vec::new();
+    };
+    let mut reader = Differences {
+        tokens: &tokens,
+        position: 0,
+        depth: 0,
+        found: Default::default(),
+    };
+    if reader.either().is_none() || reader.peek() != &Token::End {
+        return vec!["it may be read in another way"];
+    }
+    reader.found.into_iter().collect()
+}
+
+/// What a part of a condition may be, and what it says where that is known.
+#[derive(Default)]
+struct Kind<'a> {
+    boolean: bool,
+    text: bool,
+    literal: Option<&'a str>,
+}
+impl Kind<'_> {
+    fn boolean() -> Self {
+        Self {
+            boolean: true,
+            ..Self::default()
+        }
+    }
+    /// Whether it is a text none of whose characters is `is_a_letter`.
+    fn is_without(&self, is_a_letter: fn(char) -> bool) -> bool {
+        self.literal
+            .is_some_and(|text| !text.chars().any(is_a_letter))
+    }
+}
+
+/// Reads a condition for what its parts are, not for what they say, and keeps
+/// where an older evaluator differs. `None` for what it does not know.
+struct Differences<'a> {
+    tokens: &'a [Token],
+    position: usize,
+    depth: usize,
+    found: std::collections::BTreeSet<&'static str>,
+}
+impl<'a> Differences<'a> {
+    fn peek(&self) -> &'a Token {
+        self.tokens.get(self.position).unwrap_or(&Token::End)
+    }
+    fn take(&mut self) -> &'a Token {
+        let token = self.peek();
+        self.position += 1;
+        token
+    }
+    /// `&&` and `||` alike give one of their operands.
+    fn either(&mut self) -> Option<Kind<'a>> {
+        let mut kind = self.comparison()?;
+        while matches!(self.peek(), Token::And | Token::Or) {
+            self.take();
+            let other = self.comparison()?;
+            kind = Kind {
+                boolean: kind.boolean || other.boolean,
+                text: kind.text || other.text,
+                literal: None,
+            };
+        }
+        Some(kind)
+    }
+    fn comparison(&mut self) -> Option<Kind<'a>> {
+        let left = self.operand()?;
+        if !matches!(self.peek(), Token::Eq | Token::Ne) {
+            return Some(left);
+        }
+        self.take();
+        let right = self.operand()?;
+        if left.boolean && right.text || left.text && right.boolean {
+            self.found.insert(
+                "true and false are compared with a text by their spelling, so that true equals \
+                 'true' and false does not equal ''",
+            );
+        }
+        // Beside a text without such letters, one with them is never equal.
+        let foreign = |ch: char| !ch.is_ascii() && ch.is_alphabetic();
+        if left.text && right.text && !left.is_without(foreign) && !right.is_without(foreign) {
+            self.found
+                .insert("== and != tell a letter beyond a-z from its capital");
+        }
+        Some(Kind::boolean())
+    }
+    fn operand(&mut self) -> Option<Kind<'a>> {
+        if self.depth >= MAX_NESTING {
+            return None;
+        }
+        self.depth += 1;
+        let kind = match self.take() {
+            Token::Not => self.operand().map(|_| Kind::boolean()),
+            Token::Bool(_) => Some(Kind::boolean()),
+            Token::String(text) => Some(Kind {
+                text: true,
+                literal: Some(text),
+                ..Kind::default()
+            }),
+            Token::LParen => self
+                .either()
+                .filter(|_| matches!(self.take(), Token::RParen)),
+            Token::Ident(name) if self.peek() == &Token::LParen => self.function(name),
+            Token::Ident(name) => {
+                let of_the_matrix = name.starts_with("matrix.");
+                if of_the_matrix {
+                    self.found
+                        .insert("a matrix value that is false counts as true");
+                }
+                Some(Kind {
+                    boolean: of_the_matrix,
+                    text: true,
+                    literal: None,
+                })
+            }
+            _ => None,
+        };
+        self.depth -= 1;
+        kind
+    }
+    fn function(&mut self, name: &str) -> Option<Kind<'a>> {
+        self.take();
+        let name = name.to_ascii_lowercase();
+        if matches!(name.as_str(), "startswith" | "endswith" | "contains") {
+            let text = self.either()?;
+            if !matches!(self.take(), Token::Comma) {
+                return None;
+            }
+            let part = self.either()?;
+            if !text.is_without(char::is_alphabetic) && !part.is_without(char::is_alphabetic) {
+                self.found.insert(
+                    "contains(), startsWith() and endsWith() tell upper case from lower case",
+                );
+            }
+        } else if !STATUS_FUNCTIONS.contains(&name.as_str()) {
+            return None;
+        }
+        matches!(self.take(), Token::RParen).then(Kind::boolean)
+    }
 }
 
 /// Whether a condition reads `needs.*`, outside its quoted strings — whether it
@@ -604,7 +790,11 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
             }
             Token::Ident(name) if self.peek() == &Token::LParen => self.parse_function(&name),
             Token::Ident(name) => (self.resolver)(&name)
-                .map(Value::String)
+                .map(if name.starts_with("matrix.") {
+                    Value::Untyped
+                } else {
+                    Value::String
+                })
                 .with_context(|| format!("unsupported or unavailable condition context '{name}'")),
             token => bail!("unexpected token in condition: {token:?}"),
         }
@@ -752,6 +942,57 @@ mod tests {
     /// card_9430b5af79cd: GitHub's `contains`, `startsWith` and `endsWith` are
     /// "not case sensitive", and it "ignores case when comparing strings" — in
     /// any alphabet.
+    /// W10E-N3: two values of one type are compared as they are, two of
+    /// different types as numbers — GitHub's rule. `true == 'true'` is `1 == NaN`.
+    #[test]
+    fn values_of_different_types_are_compared_as_numbers() {
+        let context = HashMap::from([
+            ("env.EMPTY".to_owned(), String::new()),
+            ("env.OFF".to_owned(), "false".to_owned()),
+            ("steps.s.outputs.on".to_owned(), "true".to_owned()),
+            ("matrix.on".to_owned(), "true".to_owned()),
+            ("matrix.off".to_owned(), "false".to_owned()),
+            ("matrix.os".to_owned(), "linux".to_owned()),
+        ]);
+        for (condition, expected) in [
+            ("true == 'true'", false),
+            ("'true' == true", false),
+            ("true != 'true'", true),
+            ("steps.s.outputs.on == true", false),
+            ("steps.s.outputs.on == 'TRUE'", true),
+            ("true == '1'", true),
+            ("true == ' 1.0 '", true),
+            ("true == '1e0'", true),
+            ("true == '0x1'", true),
+            ("true == '0o1'", true),
+            ("true == 'inf'", false),
+            ("false == ''", true),
+            ("false == '0'", true),
+            ("false == 'false'", false),
+            ("env.EMPTY == false", true),
+            ("env.OFF == false", false),
+            ("env.OFF", true),
+            ("contains('abc', 'b') == 'true'", false),
+            ("contains('abc', 'b') == true", true),
+            // A matrix keeps no type here: `[true, false]` reads as it does on
+            // GitHub, and so does `['true', 'false']` where it is compared.
+            ("matrix.on == true", true),
+            ("matrix.on == 'true'", true),
+            ("matrix.off == false", true),
+            ("matrix.off != true", true),
+            ("matrix.on", true),
+            ("matrix.off", false),
+            ("!matrix.off", true),
+            ("matrix.os", true),
+        ] {
+            assert_eq!(
+                evaluate_condition(condition, &context).unwrap(),
+                expected,
+                "{condition}"
+            );
+        }
+    }
+
     #[test]
     fn string_functions_ignore_case_as_comparisons_do() {
         let context = HashMap::from([
@@ -941,6 +1182,80 @@ mod tests {
             );
         }
         assert!(validate_condition("always() && needs.a.result == ''").is_err());
+    }
+
+    #[test]
+    fn what_an_older_runner_may_answer_otherwise_is_named() {
+        const FUNCTIONS: &str = "contains(), startsWith() and endsWith()";
+        const BOOLEANS: &str = "true and false are compared with a text";
+        const LETTERS: &str = "== and != tell a letter beyond a-z";
+        const MATRIX: &str = "a matrix value that is false counts as true";
+        const UNREAD: &str = "it may be read in another way";
+        let deep = format!("{}true", "!".repeat(1 << 20));
+        for (condition, expected) in [
+            ("env.DEPLOY == true", &[BOOLEANS][..]),
+            ("(env.DEPLOY) == true", &[BOOLEANS]),
+            ("false != env.DEPLOY", &[BOOLEANS]),
+            ("!env.SKIP == 'true'", &[BOOLEANS]),
+            ("!!env.SKIP != ('false')", &[BOOLEANS]),
+            ("always() == 'true'", &[BOOLEANS]),
+            ("'true' == (env.A == 'x')", &[BOOLEANS]),
+            ("(env.A && always()) == 'true'", &[BOOLEANS]),
+            ("(env.A && always()) == true", &[BOOLEANS]),
+            (
+                "env.A == 'x' && (env.B == 'y' || env.C == true)",
+                &[BOOLEANS],
+            ),
+            ("matrix.on == 'true'", &[MATRIX, BOOLEANS]),
+            ("matrix.on", &[MATRIX]),
+            ("!matrix.on && success()", &[MATRIX]),
+            ("env.DEPLOY == 'true'", &[]),
+            ("${{ env.DEPLOY == 'x == true' }}", &[]),
+            ("(env.A == 'x') == true", &[]),
+            ("!(env.A == 'x') != !env.B", &[]),
+            ("success() || env.DEPLOY != ''", &[]),
+            ("env.CITY == 'évry'", &[LETTERS]),
+            ("env.ARROW == '→'", &[]),
+            ("env.A == env.B", &[LETTERS]),
+            ("(env.A || 'x') == env.B", &[LETTERS]),
+            ("startsWith(github.ref, 'refs/tags/v')", &[FUNCTIONS]),
+            ("!ENDSWITH('Release', env.A)", &[FUNCTIONS]),
+            ("contains(env.A, always())", &[FUNCTIONS]),
+            ("contains(env.A == 'x', '1.')", &[]),
+            ("contains(github.ref_name, '.') && failure()", &[]),
+            (
+                "contains(github.ref, 'v') == 'true'",
+                &[FUNCTIONS, BOOLEANS],
+            ),
+            ("hashFiles('x') == ''", &[UNREAD]),
+            ("env.A == 'x' == true", &[UNREAD]),
+            ("contains(env.A)", &[UNREAD]),
+            ("(env.A", &[UNREAD]),
+            ("== true", &[UNREAD]),
+            (deep.as_str(), &[UNREAD]),
+            ("'never closed", &[]),
+            ("", &[]),
+        ] {
+            let found = answered_otherwise_before(condition);
+            assert!(
+                found.len() == expected.len()
+                    && found
+                        .iter()
+                        .zip(expected)
+                        .all(|(found, start)| found.starts_with(start)),
+                "{}: {found:?}",
+                &condition[..condition.len().min(60)]
+            );
+        }
+    }
+
+    /// `ı` has a capital of ASCII, and no text of ASCII equals one with it.
+    #[test]
+    fn a_text_of_ascii_equals_no_other_letters() {
+        for (left, right, equal) in [("maın", "MAIN", false), ("évry", "ÉVRY", true)] {
+            let text = |text: &str| Value::String(text.to_owned());
+            assert_eq!(same(&text(left), &text(right)), equal, "{left}");
+        }
     }
 
     #[test]

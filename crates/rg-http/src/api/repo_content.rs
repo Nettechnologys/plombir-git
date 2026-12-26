@@ -921,7 +921,7 @@ pub async fn get_raw(
                 let length = data.len();
                 let mut response = (
                     StatusCode::OK,
-                    crate::http_stream::buffered_body_with_idle(data, state.git_idle_timeout_secs),
+                    crate::http_stream::buffered_body_with_idle(data, state.http_idle_timeout_secs),
                 )
                     .into_response();
                 if let Ok(value) = axum::http::HeaderValue::from_str(&length.to_string()) {
@@ -989,7 +989,7 @@ async fn stream_large_blob(
         crate::http_stream::split_git_child(child).context("git cat-file has no output")?;
     let body = crate::http_stream::git_child_body_with_idle(
         stream,
-        state.git_idle_timeout_secs,
+        state.http_idle_timeout_secs,
         crate::http_stream::GitStreamSource {
             job_id: None,
             repo_path,
@@ -2674,7 +2674,7 @@ pub async fn create_branch(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "A token kept off protected branches", body = serde_json::Value),
         (status = 404, description = "No such branch", body = serde_json::Value),
-        (status = 409, description = "Default or protected branch, or it moved meanwhile", body = serde_json::Value),
+        (status = 409, description = "Default or protected branch, one open pull requests go into, or it moved meanwhile", body = serde_json::Value),
     ),
 )]
 pub async fn delete_branch(

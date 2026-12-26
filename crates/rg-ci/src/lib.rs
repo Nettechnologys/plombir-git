@@ -1576,7 +1576,8 @@ async fn create_variant_jobs(
     } = *rows;
     let written_for_all = job_config;
     for variant in variants {
-        let of_the_variant = with_actions_of_variant(rows, written_for_all, &variant)?;
+        let (of_the_variant, mut built_in_actions) =
+            with_actions_of_variant(rows, written_for_all, &variant)?;
         let job_config = of_the_variant.as_ref().unwrap_or(written_for_all);
         let fields = resolve_action_job_fields(
             job_name,
@@ -1640,52 +1641,17 @@ async fn create_variant_jobs(
         } else {
             Some(serde_json::to_string(&variables)?)
         };
-        let cache_key = job_config
-            .cache
-            .as_ref()
-            .map(|cache| data.cache_key(&cache.key));
-        // A path that was a template is this variant's (`out-linux`); both
-        // runners check it stays inside the workspace before they touch it.
-        let cache_paths_json = job_config
-            .cache
-            .as_ref()
-            .map(|cache| serde_json::to_string(fields.cache_paths.as_ref().unwrap_or(&cache.paths)))
+        let cache = cache_of_variant(job_config, &fields, &data);
+        let cache_key = cache.as_ref().map(|(key, _)| key.clone());
+        let cache_paths_json = cache
+            .map(|(_, paths)| serde_json::to_string(&paths))
             .transpose()?;
-        // Resolved per variant, so a matrix job's artifacts are named
-        // after the variant that produced them rather than all landing
-        // under one name where each run overwrites the last.
-        let artifacts_json = match job_config.artifacts.as_ref() {
-            Some(artifacts) => {
-                let rendered;
-                let artifacts = if fields.artifact_name.is_some() || fields.artifact_paths.is_some()
-                {
-                    rendered = config::ArtifactsConfig {
-                        name: fields
-                            .artifact_name
-                            .clone()
-                            .or_else(|| artifacts.name.clone()),
-                        paths: fields
-                            .artifact_paths
-                            .clone()
-                            .unwrap_or_else(|| artifacts.paths.clone()),
-                    };
-                    &rendered
-                } else {
-                    artifacts
-                };
-                let (name, paths) = artifact_spec(&variant.name, artifacts).map_err(|error| {
-                    rg_core::error::invalid_request(format!(
-                        "job '{}' has an unusable artifacts block: {error}",
-                        variant.name
-                    ))
-                })?;
-                Some(serde_json::to_string(&serde_json::json!({
-                    "name": name,
-                    "paths": paths,
-                }))?)
-            }
-            None => None,
-        };
+        let artifacts_json = built_in_actions
+            .artifact_of_the_row(job_config, &fields, &variant)?
+            .map(|(name, paths)| {
+                serde_json::to_string(&serde_json::json!({ "name": name, "paths": paths }))
+            })
+            .transpose()?;
         let job = rg_db::ops::pipeline_ops::create_job(
             tx,
             stage_id,
@@ -1726,10 +1692,12 @@ async fn create_variant_jobs(
         // before a runner takes it. Written in the graph's
         // transaction: a job is never published without them.
         if let Some(context) = &job_config.job_context {
+            let mut context = data.context(context);
+            built_in_actions.store_in(&mut context, rows, job_config, &variant)?;
             rg_db::ops::pipeline_step_ops::set_job_context(
                 tx,
                 job.id,
-                &serde_json::to_string(&data.context(context)).context("serialize job context")?,
+                &serde_json::to_string(&context).context("serialize job context")?,
             )
             .await?;
         }
@@ -3454,25 +3422,272 @@ fn variable_values(
     with_texts_filled_in(&variant.name, &written, known, |_| true)
 }
 
+/// The key and the paths of the job's cache for this variant. A path that was
+/// a template is the variant's (`out-linux`); both runners check it stays inside
+/// the workspace before they touch it.
+fn cache_of_variant(
+    job_config: &config::JobConfig,
+    fields: &ResolvedActionJobFields,
+    data: &JobData,
+) -> Option<(String, Vec<String>)> {
+    let cache = job_config.cache.as_ref()?;
+    let paths = fields.cache_paths.as_ref().unwrap_or(&cache.paths);
+    Some((data.cache_key(&cache.key), paths.clone()))
+}
+
+/// The name and the paths of the job's artifact for this variant: resolved per
+/// variant, so a matrix job's artifacts are named after the variant that
+/// produced them rather than all landing under one name where each run
+/// overwrites the last.
+fn artifact_of_variant(
+    job_config: &config::JobConfig,
+    fields: &ResolvedActionJobFields,
+    variant: &MatrixVariant,
+) -> Result<Option<(String, Vec<String>)>> {
+    let Some(artifacts) = &job_config.artifacts else {
+        return Ok(None);
+    };
+    let artifacts = config::ArtifactsConfig {
+        name: fields
+            .artifact_name
+            .clone()
+            .or_else(|| artifacts.name.clone()),
+        paths: fields
+            .artifact_paths
+            .clone()
+            .unwrap_or_else(|| artifacts.paths.clone()),
+    };
+    artifact_spec(&variant.name, &artifacts)
+        .map(Some)
+        .map_err(|error| {
+            rg_core::error::invalid_request(format!(
+                "job '{}' has an unusable artifacts block: {error}",
+                variant.name
+            ))
+        })
+}
+
+/// `action`, which the runner decides, as it is stored with this variant of the
+/// job.
+fn built_in_action(
+    rows: &JobRowContext<'_>,
+    job_config: &config::JobConfig,
+    variant: &MatrixVariant,
+    action: config::VariantAction,
+) -> Result<rg_process::ci_steps::BuiltInAction> {
+    let read = action
+        .at_run_time
+        .clone()
+        .context("the runner decides no such action")?;
+    let is_cache = action.cache.is_some();
+    if action.artifacts.is_some() {
+        // What no step can change is refused now, as for any other artifact.
+        let mut job = job_config.clone();
+        take_action(&mut job, &action);
+        let settled = |text: &String| !text.contains("${{");
+        if let Some(artifacts) = &mut job.artifacts {
+            let templates = job.action_templates.get_or_insert_default();
+            if !settled(&read.name) {
+                artifacts.name = Some("artifact".into());
+                templates.artifact_name = None;
+            }
+            if !read.paths.iter().all(settled) {
+                artifacts.paths = vec!["artifact".into()];
+                templates.artifact_paths = None;
+            }
+        }
+        let fields = resolve_action_job_fields(
+            &variant.name,
+            &job,
+            variant,
+            rows.ref_name,
+            rows.trigger_type,
+            rows.commit_sha,
+            rows.repository,
+        )?;
+        artifact_of_variant(&job, &fields, variant)?;
+    }
+    let job = config::JobConfig {
+        cache: action.cache,
+        ..job_config.clone()
+    };
+    let data = JobData::of(rows, &job, variant)?;
+    let paths = read.paths.iter().map(|path| data.fill(path)).collect();
+    let does = if is_cache {
+        rg_process::ci_steps::BuiltIn::Cache {
+            key: data.cache_key(&read.name),
+            paths,
+        }
+    } else {
+        rg_process::ci_steps::BuiltIn::Artifact {
+            name: data.fill(&read.name),
+            paths,
+        }
+    };
+    let config::ActionPlace { after, id, uses } = action.place;
+    Ok(rg_process::ci_steps::BuiltInAction {
+        after,
+        id,
+        uses,
+        condition: action.condition,
+        env: read
+            .env
+            .into_iter()
+            .map(|(name, value)| (name, data.fill(&value)))
+            .collect(),
+        matrix: variant.coordinates.clone(),
+        does,
+        answered_before: read.answered_before,
+    })
+}
+
+/// What the runner is told of the built-in actions of one variant.
+#[derive(Debug, Default)]
+struct ActionsOfVariant {
+    /// The ones it decides itself.
+    at_run_time: Vec<config::VariantAction>,
+    /// The others, for what `steps.<id>` says of them. In the order they stand
+    /// in as far as the caches go: one every variant takes leaves out those
+    /// before it.
+    decided: Vec<config::DecidedAction>,
+    /// The job with the cache and the artifact no step can change; `None` when
+    /// it is the job as its row has it.
+    settled: Option<config::JobConfig>,
+}
+
+impl ActionsOfVariant {
+    /// The artifact of the job's row, which is `job_config`'s. Without what a
+    /// step was to write, a name may be none. That is no mistake of the workflow:
+    /// a runner that goes by the row publishes nothing, and the job's log says so.
+    fn artifact_of_the_row(
+        &mut self,
+        job_config: &config::JobConfig,
+        fields: &ResolvedActionJobFields,
+        variant: &MatrixVariant,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let artifact = artifact_of_variant(job_config, fields, variant);
+        if artifact.is_ok() || self.settled.is_none() {
+            return artifact;
+        }
+        for action in &mut self.at_run_time {
+            if let (Some(_), Some(read)) = (&action.artifacts, &mut action.at_run_time) {
+                read.answered_before = false;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fill in what the context of the job says of its built-in actions.
+    fn store_in(
+        mut self,
+        context: &mut rg_process::ci_steps::JobContext,
+        rows: &JobRowContext<'_>,
+        job_config: &config::JobConfig,
+        variant: &MatrixVariant,
+    ) -> Result<()> {
+        if let Some(job) = self.settled.take() {
+            let fields = resolve_action_job_fields(
+                &variant.name,
+                &job,
+                variant,
+                rows.ref_name,
+                rows.trigger_type,
+                rows.commit_sha,
+                rows.repository,
+            )?;
+            context.settled_actions = Some(rg_process::ci_steps::SettledActions {
+                cache: cache_of_variant(&job, &fields, &JobData::of(rows, &job, variant)?),
+                artifact: artifact_of_variant(&job, &fields, variant)?,
+            });
+        }
+        context.actions = self.stored(rows, job_config, variant)?;
+        Ok(())
+    }
+
+    /// [`JobContext::actions`](rg_process::ci_steps::JobContext::actions). The
+    /// decided ones come first: an `if:` of the others may read them, and never
+    /// the other way round.
+    fn stored(
+        self,
+        rows: &JobRowContext<'_>,
+        job_config: &config::JobConfig,
+        variant: &MatrixVariant,
+    ) -> Result<Vec<rg_process::ci_steps::BuiltInAction>> {
+        let of_the_job = self
+            .decided
+            .iter()
+            .rposition(|action| action.taken && action.cache);
+        let decided = self
+            .decided
+            .into_iter()
+            .enumerate()
+            .filter(|(_, action)| action.place.id.is_some())
+            .map(|(n, action)| {
+                Ok(rg_process::ci_steps::BuiltInAction {
+                    after: action.place.after,
+                    id: action.place.id,
+                    uses: action.place.uses,
+                    condition: String::new(),
+                    env: Default::default(),
+                    matrix: Default::default(),
+                    does: rg_process::ci_steps::BuiltIn::Decided {
+                        taken: action.taken,
+                        cache: of_the_job == Some(n),
+                    },
+                    answered_before: true,
+                })
+            });
+        let at_run_time = self
+            .at_run_time
+            .into_iter()
+            .map(|action| built_in_action(rows, job_config, variant, action));
+        decided.chain(at_run_time).collect()
+    }
+}
+
+/// Make the cache or the artifact of `action` the one `job` has.
+fn take_action(job: &mut config::JobConfig, action: &config::VariantAction) {
+    let templates = job.action_templates.get_or_insert_default();
+    if let Some(cache) = &action.cache {
+        job.cache = Some(cache.clone());
+        templates.cache_paths = action.cache_paths.clone();
+    }
+    if let Some(artifacts) = &action.artifacts {
+        job.artifacts = Some(artifacts.clone());
+        templates.artifact_name = action.artifact_name.clone();
+        templates.artifact_paths = action.artifact_paths.clone();
+    }
+}
+
 /// The job as this variant has it: with the cache and the artifact whose `if:`
-/// holds for it. `None` when no built-in action of the job asks about a variant.
+/// holds for it before any step ran. `None` when no built-in action of the job
+/// asks about a variant.
+/// Beside it, what the runner is told of the job's built-in actions.
 fn with_actions_of_variant(
     rows: &JobRowContext<'_>,
     job_config: &config::JobConfig,
     variant: &MatrixVariant,
-) -> Result<Option<config::JobConfig>> {
-    let actions = job_config
-        .action_templates
-        .as_ref()
-        .map(|templates| templates.variant_actions.as_slice())
-        .unwrap_or_default();
+) -> Result<(Option<config::JobConfig>, ActionsOfVariant)> {
+    let mut of_the_runner = ActionsOfVariant::default();
+    let Some(templates) = &job_config.action_templates else {
+        return Ok((None, of_the_runner));
+    };
+    let actions = &templates.variant_actions;
+    of_the_runner.decided = templates.decided_actions.clone();
     if actions.is_empty() {
-        return Ok(None);
+        return Ok((None, of_the_runner));
     }
+    let at_run_time = &mut of_the_runner.at_run_time;
     let values = variable_values(rows, variant)?;
     let mut chosen = job_config.clone();
-    let mut templates = chosen.action_templates.take().unwrap_or_default();
+    let mut before = job_config.clone();
     for action in actions {
+        if let Some(read) = &action.at_run_time {
+            at_run_time.push(action.clone());
+            if !read.answered_before {
+                continue;
+            }
+        }
         let env = action
             .env
             .iter()
@@ -3491,21 +3706,35 @@ fn with_actions_of_variant(
                     variant.name, action.condition
                 ))
             })?;
-        if !holds {
+        if holds {
+            take_action(&mut before, action);
+        }
+        if action.at_run_time.is_some() {
             continue;
         }
-        if let Some(cache) = &action.cache {
-            chosen.cache = Some(cache.clone());
-            templates.cache_paths = action.cache_paths.clone();
-        }
-        if let Some(artifacts) = &action.artifacts {
-            chosen.artifacts = Some(artifacts.clone());
-            templates.artifact_name = action.artifact_name.clone();
-            templates.artifact_paths = action.artifact_paths.clone();
+        of_the_runner.decided.push(config::DecidedAction {
+            place: action.place.clone(),
+            taken: holds,
+            cache: action.cache.is_some(),
+        });
+        if holds {
+            // The last one is the job's, whoever decides those before it.
+            at_run_time.retain(|earlier| {
+                !(action.cache.is_some() && earlier.cache.is_some()
+                    || action.artifacts.is_some() && earlier.artifacts.is_some())
+            });
+            take_action(&mut chosen, action);
         }
     }
-    chosen.action_templates = Some(templates);
-    Ok(Some(chosen))
+    if at_run_time
+        .iter()
+        .filter_map(|action| action.at_run_time.as_ref())
+        .any(|read| read.answered_before)
+    {
+        of_the_runner.settled = Some(chosen);
+        return Ok((Some(before), of_the_runner));
+    }
+    Ok((Some(chosen), of_the_runner))
 }
 
 /// The variables of the run a `github.*` expression is translated to, by name,
@@ -6735,6 +6964,178 @@ mod matrix_tests {
             jobs[0].environment_id.is_some(),
             "the gate is read back off this id — a job carrying only the name cannot be approved"
         );
+    }
+
+    /// A stage that builds and a stage that only a person can start, by a manual
+    /// job or by an approval: `(what the second stage waits as, the file)`.
+    const GATED_SECOND_STAGES: [(&str, &[u8]); 2] = [
+        (
+            "manual",
+            b"stages: [build, deploy]\ncompile:\n  stage: build\n  script: [echo one]\nship:\n  stage: deploy\n  when: manual\n  script: [echo two]\n",
+        ),
+        (
+            "waiting_approval",
+            b"stages: [build, deploy]\ncompile:\n  stage: build\n  script: [echo one]\nship:\n  stage: deploy\n  environment: production\n  script: [echo two]\n",
+        ),
+    ];
+
+    /// The pipeline of `config`, with its database, its repository and where that is.
+    async fn gated_pipeline(
+        config: &'static [u8],
+        database_name: &str,
+    ) -> (tempfile::TempDir, rg_db::DatabaseConnection, i64, i64) {
+        let (temp, sha, db, user, repo) = concurrency_fixture(config, database_name).await;
+        seed_environment(&db, repo.id, "production").await;
+        let pipeline_id = trigger_pipeline(
+            concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push"),
+            &CiNotifications::default(),
+        )
+        .await
+        .expect("a pipeline with a gate is one this engine can build");
+        (temp, db, repo.id, pipeline_id)
+    }
+
+    async fn pipeline_status(db: &rg_db::DatabaseConnection, pipeline_id: i64) -> String {
+        rg_db::ops::pipeline_ops::get_pipeline(db, pipeline_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+    }
+
+    /// Have a registered runner take the next job, if there is one, and run it.
+    async fn run_next_job(db: &rg_db::DatabaseConnection, repo_id: i64) -> Option<String> {
+        use rg_db::ops::{pipeline_ops, runner_ops};
+
+        let job = pipeline_ops::find_pending_job_matching_labels(db, repo_id, &[])
+            .await
+            .unwrap()?;
+        let (runner, _token) =
+            runner_ops::register_runner(db, repo_id, &job.name, "", None, None, None)
+                .await
+                .unwrap();
+        assert!(pipeline_ops::assign_job(db, job.id, runner.id)
+            .await
+            .unwrap());
+        let job = pipeline_ops::get_job(db, job.id).await.unwrap().unwrap();
+        let now = chrono::Utc::now().naive_utc();
+        assert!(pipeline_ops::start_runner_job(db, &job, now).await.unwrap());
+        let job = pipeline_ops::get_job(db, job.id).await.unwrap().unwrap();
+        let ended = pipeline_ops::finish_runner_job(
+            db,
+            runner.id,
+            &job,
+            "success",
+            Some(0),
+            None,
+            Some(now),
+        )
+        .await
+        .unwrap();
+        assert!(ended.job_settled);
+        Some(job.name)
+    }
+
+    /// card_9eba3d1911dc: the whole pipeline took the state of a gate in a later
+    /// stage as soon as it was created, and no runner is offered a job of a
+    /// pipeline that waits for a person.
+    #[tokio::test]
+    async fn a_gate_of_a_later_stage_holds_a_polling_runner_once_it_is_reached() {
+        use rg_db::ops::pipeline_ops;
+
+        for (gate, config) in GATED_SECOND_STAGES {
+            let (_temp, db, repo_id, pipeline_id) = gated_pipeline(config, "polled-gate.db").await;
+            assert_eq!(pipeline_status(&db, pipeline_id).await, "pending", "{gate}");
+            assert_eq!(
+                run_next_job(&db, repo_id).await.as_deref(),
+                Some("compile"),
+                "{gate}: the first stage is not offered"
+            );
+
+            // Nobody else comes to say that the pipeline waits for a person.
+            assert_eq!(pipeline_status(&db, pipeline_id).await, gate);
+            assert_eq!(run_next_job(&db, repo_id).await, None, "{gate}");
+
+            let ship = pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|job| job.name == "ship")
+                .unwrap();
+            assert_eq!(ship.status, gate);
+            if gate == "manual" {
+                assert!(pipeline_ops::play_manual_job_and_resume_pipeline_chain(
+                    &db,
+                    pipeline_id,
+                    ship.stage_id,
+                    ship.id,
+                )
+                .await
+                .unwrap());
+            } else {
+                assert!(
+                    pipeline_ops::release_approved_job_and_resume_approval_chain(
+                        &db,
+                        pipeline_id,
+                        ship.stage_id,
+                        ship.id,
+                    )
+                    .await
+                    .unwrap()
+                    .resumed_pipeline
+                );
+            }
+            assert_eq!(run_next_job(&db, repo_id).await.as_deref(), Some("ship"));
+            assert_eq!(pipeline_status(&db, pipeline_id).await, "success");
+        }
+    }
+
+    /// The same for the runner in the server, which goes on with no pipeline that
+    /// waits for a person either.
+    #[tokio::test]
+    async fn a_gate_of_a_later_stage_holds_the_embedded_runner_once_it_is_reached() {
+        for (gate, config) in GATED_SECOND_STAGES {
+            let (temp, db, _repo_id, pipeline_id) =
+                gated_pipeline(config, "embedded-gate.db").await;
+            let storage = tempfile::tempdir().unwrap();
+            let mut runner = PipelineRunner::new_local_only(
+                db.clone(),
+                storage.path(),
+                temp.path(),
+                pipeline_id,
+            );
+            runner.set_allow_host_runner(true);
+            runner.run().await.unwrap();
+
+            let mut jobs: Vec<_> =
+                rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|job| (job.name, job.status))
+                    .collect();
+            jobs.sort();
+            assert_eq!(
+                jobs,
+                [
+                    ("compile".to_string(), "success".to_string()),
+                    ("ship".to_string(), gate.to_string())
+                ],
+                "the first stage did not run"
+            );
+            assert_eq!(pipeline_status(&db, pipeline_id).await, gate);
+        }
+    }
+
+    /// Nothing runs ahead of such a gate, so no end of a job would announce it.
+    #[tokio::test]
+    async fn a_gate_behind_a_stage_with_nothing_to_run_is_announced_at_once() {
+        let (_temp, db, _repo_id, pipeline_id) = gated_pipeline(
+            b"stages: [build, deploy]\ncompile:\n  stage: build\n  if: github.ref_name == 'other'\n  script: [echo one]\nship:\n  stage: deploy\n  when: manual\n  script: [echo two]\n",
+            "gate-behind-nothing.db",
+        )
+        .await;
+        assert_eq!(pipeline_status(&db, pipeline_id).await, "manual");
     }
 
     /// card_61e4278d15e3: two producers rendezvous at the old empty-group
@@ -16504,6 +16905,175 @@ jobs:
         }
     }
 
+    /// card_b6b1efe7bf6e: `<<` between the parentheses of an arithmetic
+    /// expression is a shift. Read as a here-document, it lost the rest of the
+    /// script, and an expression in single quotes was printed as
+    /// `${CI_REF_NAME}`.
+    #[tokio::test]
+    async fn an_expression_after_an_arithmetic_shift_is_its_value() {
+        const WORKFLOW: &str = r#"on: push
+jobs:
+  a:
+    steps:
+      - run: |
+          echo $((1<<2)) 'plain [${{ github.ref_name }}]'
+          x=$(echo "$((1 << (1+1)))" '[${{ github.ref_name }}]'); echo "substituted $x"
+          case $((1<<2)) in 4) echo 'case [${{ github.ref_name }}]' ;; esac
+          y=1; (( y <<= 3 )); echo "$y" 'command [${{ github.ref_name }}]'
+          for ((i = 1; i < 1<<2; i <<= 1)); do echo "$i" 'loop [${{ github.ref_name }}]'; done
+          echo "$(( $(echo 1)<<3 )) quoted" 'nested [${{ github.ref_name }}]'
+          echo $((echo sub) | cat) 'subshell [${{ github.ref_name }}]'
+          ((echo a) && echo 'group [${{ github.ref_name }}]')
+          a[1<<2]=x; b[1 << 2]=y; echo "${a[4]}${b[4]}" 'subscript [${{ github.ref_name }}]'
+          echo $(( $(printf '1)' | tr -d ')') << 2 )) 'single [${{ github.ref_name }}]'
+          echo $(( $(printf "1)\")" | tr -d '")') << 2 )) 'double [${{ github.ref_name }}]'
+          echo $(( $(echo case | wc -l) << 2 )) 'word [${{ github.ref_name }}]'
+          cat <<'EOF'
+          $((1<<2)) document [${{ github.ref_name }}]
+          EOF
+"#;
+        let (jobs, _status, _db, _temp) = run_pipeline_on(WORKFLOW, "push", None).await;
+        let job = &jobs["build/a"];
+        let log = job.log.clone().unwrap_or_default();
+        assert_eq!(job.status, "success", "{log}");
+        for line in [
+            "4 plain [main]",
+            "substituted 4 [main]",
+            "case [main]",
+            "8 command [main]",
+            "1 loop [main]",
+            "2 loop [main]",
+            "8 quoted nested [main]",
+            "sub subshell [main]",
+            "group [main]",
+            "xy subscript [main]",
+            "4 single [main]",
+            "4 double [main]",
+            "4 word [main]",
+            "$((1<<2)) document [main]",
+        ] {
+            assert!(
+                log.lines().any(|printed| printed == line),
+                "no {line:?}: {log}"
+            );
+        }
+    }
+
+    /// W10E-N1, N2: a cache and an artifact that read a variable of the job after
+    /// a step are the runner's to fill in. A runner that cannot is told what the
+    /// variables said before any step ran, which is what it was told of old; a
+    /// name that is none by then is no mistake of the workflow.
+    #[tokio::test]
+    async fn an_older_runner_is_told_what_the_variables_said_before_the_steps() {
+        const WORKFLOW: &str = r#"on: push
+jobs:
+  told:
+    env: { STAMP: before, WANTED: "yes" }
+    steps:
+      - run: ./write-variables.sh || true
+      - uses: actions/cache@v4
+        if: env.WANTED == 'yes'
+        with: { path: "${{ env.STAMP }}/out", key: "k-${{ env.STAMP }}-${{ github.ref_name }}" }
+      - uses: actions/upload-artifact@v4
+        if: env.WANTED == 'no'
+        with: { path: out, name: a }
+  unnamed:
+    env: { OUT: out }
+    steps:
+      - run: "true"
+      - uses: actions/cache@v4
+        with: { path: "${{ env.OUT }}", key: k }
+      - uses: actions/upload-artifact@v4
+        with: { path: out, name: "${{ env.WRITTEN }}" }
+  both:
+    env: { STAMP: before }
+    steps:
+      - uses: actions/cache@v4
+        with: { path: out, key: settled }
+      - run: "true"
+      - uses: actions/cache@v4
+        with: { path: out, key: "k-${{ env.STAMP }}" }
+  static:
+    env: { STAMP: before }
+    steps:
+      - uses: actions/cache@v4
+        with: { path: out, key: "k-${{ env.STAMP }}" }
+      - run: "true"
+      - uses: actions/upload-artifact@v4
+        env: { OWN: mine }
+        with: { path: out, name: "${{ env.OWN }}" }
+"#;
+        let (jobs, _status, _db, _temp) = run_pipeline_on(WORKFLOW, "push", None).await;
+        let context = |job: &str| {
+            let stored = jobs[job].job_context.as_deref().unwrap();
+            serde_json::from_str::<rg_process::ci_steps::JobContext>(stored).unwrap()
+        };
+        // The row is what such a runner takes; the rest of the key it fills in.
+        let row = &jobs["build/told"];
+        assert_eq!(row.cache_key.as_deref(), Some("k-before-${CI_REF_NAME}"));
+        assert_eq!(row.cache_paths.as_deref(), Some(r#"["before/out"]"#));
+        assert_eq!(row.artifacts, None);
+        let told = context("build/told");
+        assert_eq!(told.actions.len(), 2);
+        assert!(told.actions.iter().all(|action| action.answered_before));
+        // Any other finds both among the actions, and nothing beside them.
+        assert_eq!(told.settled_actions, Some(Default::default()));
+
+        let unnamed = context("build/unnamed");
+        assert_eq!(jobs["build/unnamed"].cache_key.as_deref(), Some("k"));
+        assert_eq!(jobs["build/unnamed"].artifacts, None);
+        assert!(unnamed.actions[0].answered_before);
+        assert!(!unnamed.actions[1].answered_before);
+
+        // Beside a cache a step may change, the settled one is the job's still.
+        assert_eq!(jobs["build/both"].cache_key.as_deref(), Some("k-before"));
+        assert_eq!(
+            context("build/both").settled_actions.unwrap().cache,
+            Some(("settled".to_owned(), vec!["out".to_owned()]))
+        );
+
+        // Nothing here is left to a step, and any runner takes the job as it is.
+        let settled = context("build/static");
+        assert_eq!(settled.actions, []);
+        assert_eq!(settled.settled_actions, None);
+        assert_eq!(jobs["build/static"].cache_key.as_deref(), Some("k-before"));
+        let artifacts = jobs["build/static"].artifacts.as_deref().unwrap();
+        assert!(artifacts.contains("\"mine\""), "{artifacts}");
+    }
+
+    /// Left to the runner for its path, an artifact is still refused for a name
+    /// no step can mend.
+    #[tokio::test]
+    async fn a_name_no_artifact_may_have_is_refused_before_the_job_runs() {
+        const WORKFLOW: &str = "on: push\njobs:\n  a:\n    steps:\n      - run: echo ok\n      - uses: actions/upload-artifact@v4\n        with: { path: \"${{ env.OUT }}\", name: not a name }\n";
+        let error = publish_pipeline_on(WORKFLOW, &[], "push", None)
+            .await
+            .map(|_| ())
+            .expect_err("no artifact has such a name");
+        assert!(format!("{error:#}").contains("not a name"), "{error:#}");
+    }
+
+    /// A script the engine loses its way in still runs, and its log says that
+    /// an expression in quotes may have stayed the name of its variable.
+    #[tokio::test]
+    async fn a_script_that_cannot_be_followed_says_so() {
+        const WORKFLOW: &str = r#"on: push
+jobs:
+  a:
+    steps:
+      - run: |
+          echo 'quoted [${{ github.ref_name }}]'
+          cat <<EOF
+          open [${{ github.ref_name }}]
+"#;
+        let (jobs, _status, _db, _temp) = run_pipeline_on(WORKFLOW, "push", None).await;
+        let job = &jobs["build/a"];
+        let log = job.log.clone().unwrap_or_default();
+        assert_eq!(job.status, "success", "{log}");
+        assert!(log.contains("open [main]"), "{log}");
+        assert!(log.contains("could not follow the quoting"), "{log}");
+    }
+
     /// A secret in single quotes arrives as well, and its value is read by no
     /// shell again: a `'` or a `$(…)` in it is text.
     #[tokio::test]
@@ -19254,6 +19824,9 @@ mod javascript_action_tests {
             None,
             rg_process::ci_steps::JobSupport {
                 actions: Some(&archives),
+                built_in: &[],
+                caches: None,
+                cache_was_there: false,
                 tool_cache: Some(&tool_cache),
             },
             &mut rg_process::ci_steps::Silent,

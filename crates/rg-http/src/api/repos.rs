@@ -791,42 +791,36 @@ pub async fn delete_repo_handler(
         Err(error) => return AppError::from(error).into_response(),
     };
 
-    // From the first rename to the audit entry this is one operation, and a
+    let audit = rg_core::audit::AuditEvent::new(
+        &audit_actor,
+        "repo.delete",
+        Some("repo"),
+        Some(repo.id),
+        Some(&format!("{owner}/{name}")),
+        Some(&headers),
+        Some(serde_json::json!({ "owner": owner, "name": name })),
+    );
+
+    // From the first rename to the last cleanup this is one operation, and a
     // client that hangs up in between must not leave the row and the bytes
     // telling two stories (F49).
     let operation = state.clone();
     let deleted = state
         .tracked_ref_operation(async move {
-            rg_core::repo::service::delete_repo(
+            rg_core::repo::service::delete_repo_with_audit(
                 &operation.db,
                 &operation.repo_root,
                 operation.blob_storage.as_ref(),
                 operation.oci_storage.as_ref(),
                 &repo,
+                &audit,
             )
-            .await?;
-            let resource_name = format!("{owner}/{name}");
-            let details = serde_json::json!({
-                "owner": owner,
-                "name": name
-            });
-            rg_core::audit::record(
-                &operation.db,
-                &audit_actor,
-                "repo.delete",
-                Some("repo"),
-                Some(repo.id),
-                Some(&resource_name),
-                Some(&headers),
-                Some(details),
-            )
-            .await;
-            Ok(())
+            .await
         })
         .await;
 
     match deleted {
-        // The deletion is counted by `rg_core::repo::service::delete_repo`
+        // The deletion is counted by `rg_core::repo::service`
         // itself — organization and account retirement reach it without a
         // handler — so recording it again here would double-count this path.
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))).into_response(),

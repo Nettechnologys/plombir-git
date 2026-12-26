@@ -5,6 +5,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
 use crate::entities::wiki_page::{self, ActiveModel, Entity as WikiEntity, Model as WikiPage};
+use crate::exact;
 
 /// Find a wiki page by (repo_id, title).
 pub async fn find_by_repo_and_title<C>(
@@ -17,7 +18,11 @@ where
 {
     WikiEntity::find()
         .filter(wiki_page::Column::RepoId.eq(repo_id))
-        .filter(wiki_page::Column::Title.eq(title))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            wiki_page::Column::Title,
+            title,
+        ))
         .one(db)
         .await
         .context("db: find wiki page by repo and title")

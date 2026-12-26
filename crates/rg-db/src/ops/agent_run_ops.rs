@@ -56,21 +56,22 @@ pub async fn has_pull_request_from(
             .filter(column.is_not_null())
             .into_query()
     };
-    let named = super::pull_request_ops::with_head_branch(repository_id, head_branch)
-        .filter(
-            Condition::any()
-                .add(
-                    pull_request::Column::Id
-                        .in_subquery(named_by(agent_run::Column::ResultPullRequestId)),
-                )
-                .add(
-                    pull_request::Column::Id
-                        .in_subquery(named_by(agent_run::Column::PullRequestId)),
-                ),
-        )
-        .count(db)
-        .await
-        .context("db: look up the agent runs' pull requests of a branch")?;
+    let named = super::pull_request_ops::with_head_branch(
+        db.get_database_backend(),
+        repository_id,
+        head_branch,
+    )
+    .filter(
+        Condition::any()
+            .add(
+                pull_request::Column::Id
+                    .in_subquery(named_by(agent_run::Column::ResultPullRequestId)),
+            )
+            .add(pull_request::Column::Id.in_subquery(named_by(agent_run::Column::PullRequestId))),
+    )
+    .count(db)
+    .await
+    .context("db: look up the agent runs' pull requests of a branch")?;
     Ok(named > 0)
 }
 

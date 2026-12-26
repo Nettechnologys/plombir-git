@@ -134,7 +134,9 @@ pub struct NeededJob {
 ///
 /// A matrix job is every row named `<name> [<coordinates>]`: its result is a
 /// failure if any variant failed, and its outputs are those of the variant
-/// that finished last with success — GitHub's own rule.
+/// that finished last with success — GitHub's own rule — or, when none
+/// succeeded, of the last that left any. A job that failed still says what its
+/// steps had written, to the jobs that run after a failure.
 pub async fn needs_context(
     db: &impl ConnectionTrait,
     pipeline_id: i64,
@@ -153,6 +155,7 @@ pub async fn needs_context(
             .iter()
             .rev()
             .find(|job| job.status == "success")
+            .or_else(|| variants.iter().rev().find(|job| job.outputs.is_some()))
             .and_then(|job| job.outputs.as_deref())
             .map(serde_json::from_str::<std::collections::BTreeMap<String, String>>)
             .transpose()

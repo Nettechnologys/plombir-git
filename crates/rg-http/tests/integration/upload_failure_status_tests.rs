@@ -204,6 +204,7 @@ async fn oci_blob_read_separates_a_missing_blob_from_an_unreachable_store() {
 
 /// The same split on the cross-repo mount, where the existence check used to be
 /// `unwrap_or(false)` — an error and an honest "no" collapsed into one answer.
+/// The honest "no" opens an ordinary upload (card_e5ccf9ab3c21).
 #[tokio::test]
 async fn blob_mount_separates_a_missing_source_from_an_unreachable_store() {
     let (base, repo_root, _oci_root) = spawn_test_app_with_oci_root().await;
@@ -221,8 +222,8 @@ async fn blob_mount_separates_a_missing_source_from_an_unreachable_store() {
     let missing = client.post(&url).bearer_auth(&token).send().await.unwrap();
     assert_eq!(
         missing.status(),
-        404,
-        "a mount source that does not have the blob is still BLOB_UNKNOWN"
+        202,
+        "the client has the layer, and is told to upload it"
     );
 
     // 2. The store cannot say whether it has it.

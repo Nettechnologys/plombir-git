@@ -60,6 +60,11 @@ pub(crate) async fn cmd_reset_mfa(db_url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) async fn cmd_set_org_owner(db_url: &str) -> anyhow::Result<()> {
+    let _db = dbconn::connect_online(db_url, "plombir-git set-org-owner", dbconn::OnlineAccess::SameWorkAsALiveHandler).await?;
+    Ok(())
+}
+
 pub(crate) async fn cmd_package_check(db_url: &str) -> anyhow::Result<()> {
     let _db = dbconn::connect_online(db_url, "plombir-git package check", dbconn::OnlineAccess::NoWriteLockOnTheSource).await?;
     Ok(())

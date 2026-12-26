@@ -9,6 +9,8 @@ use crate::entities::{
     job_log_chunk, pipeline, pipeline_concurrency_lock, pipeline_job, pipeline_job_step,
     pipeline_stage,
 };
+use crate::exact;
+use crate::ops::pipeline_concurrency_ops;
 
 // ── Pipeline ops ─────────────────────────────────────────────────
 
@@ -1284,7 +1286,11 @@ pub async fn find_latest_by_repo_and_commit(
         .filter(pipeline::Column::CommitSha.eq(commit_sha))
         .filter(pipeline::Column::TriggerType.ne(AGENT_RUN_TRIGGER));
     let query = match selector {
-        PipelineSelector::OnRef(ref_name) => query.filter(pipeline::Column::RefName.eq(ref_name)),
+        PipelineSelector::OnRef(ref_name) => query.filter(exact::eq(
+            db.get_database_backend(),
+            pipeline::Column::RefName,
+            ref_name,
+        )),
         PipelineSelector::NotTriggeredBy(trigger_type) => {
             query.filter(pipeline::Column::TriggerType.ne(trigger_type))
         }
@@ -1341,6 +1347,10 @@ pub async fn check_stage_jobs(db: &impl ConnectionTrait, stage_id: i64) -> Resul
 
 /// If every non-manual job in a stage has finished and a manual job remains,
 /// expose the persisted gate on both the stage and pipeline.
+///
+/// Not before the stages ahead of it have finished: a pipeline that waits for a
+/// person is given to no runner, and what is ahead would never run. The end of
+/// the last job ahead comes back for the gate ([`pause_at_reached_gate`]).
 pub async fn try_pause_stage_at_manual(db: &impl ConnectionTrait, stage_id: i64) -> Result<bool> {
     let jobs = list_jobs_by_stage(db, stage_id).await?;
     let gate_status = if jobs.iter().any(|job| job.status == "waiting_approval") {
@@ -1363,11 +1373,35 @@ pub async fn try_pause_stage_at_manual(db: &impl ConnectionTrait, stage_id: i64)
     let stage = get_stage_by_id(db, stage_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("stage {} not found", stage_id))?;
-    if !settle_stage_if_active(db, stage_id, gate_status, None, None).await? {
+    let reached = list_stages_by_pipeline(db, stage.pipeline_id)
+        .await?
+        .iter()
+        .filter(|ahead| ahead.stage_order < stage.stage_order)
+        .all(|ahead| is_finished_pipeline_work(&ahead.status));
+    if !reached || !settle_stage_if_active(db, stage_id, gate_status, None, None).await? {
         return Ok(false);
     }
     settle_pipeline_if_active(db, stage.pipeline_id, gate_status, None, None).await?;
     Ok(true)
+}
+
+/// After a stage has ended and its pipeline has not: when all that is left of
+/// the stage that comes next waits for a person, say so on it and on the
+/// pipeline. A registered runner takes one job at a time and walks no stages,
+/// so nobody else would. The runner in the server does it as it gets there.
+pub(crate) async fn pause_at_reached_gate(
+    db: &impl ConnectionTrait,
+    pipeline_id: i64,
+) -> Result<()> {
+    let next = list_stages_by_pipeline(db, pipeline_id)
+        .await?
+        .into_iter()
+        .filter(|stage| is_active_pipeline_work(&stage.status))
+        .min_by_key(|stage| stage.stage_order);
+    if let Some(next) = next {
+        try_pause_stage_at_manual(db, next.id).await?;
+    }
+    Ok(())
 }
 
 /// After a job finishes, update stage status if all jobs in the stage are done.
@@ -1806,7 +1840,7 @@ pub(crate) fn active_pending_jobs_query(repo_id: i64) -> Select<pipeline_job::En
             "canceled",
         ]))
         .filter(stage_is_reached())
-        .filter(crate::ops::pipeline_concurrency_ops::has_its_turn())
+        .filter(pipeline_concurrency_ops::has_its_turn())
         .order_by_asc(pipeline_job::Column::Id)
 }
 
@@ -3177,7 +3211,11 @@ pub async fn push_pipeline_exists(
     Ok(pipeline::Entity::find()
         .filter(pipeline::Column::RepoId.eq(repo_id))
         .filter(pipeline::Column::CommitSha.eq(commit_sha))
-        .filter(pipeline::Column::RefName.eq(ref_name))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            pipeline::Column::RefName,
+            ref_name,
+        ))
         .filter(pipeline::Column::TriggerType.eq("push"))
         .one(db)
         .await
@@ -3191,9 +3229,20 @@ pub async fn find_active_pipelines_by_ref(
     repo_id: i64,
     ref_name: &str,
 ) -> Result<Vec<pipeline::Model>> {
+    active_on_ref_query(db.get_database_backend(), repo_id, ref_name)
+        .all(db)
+        .await
+        .context("db: find active pipelines by ref")
+}
+
+pub(crate) fn active_on_ref_query(
+    backend: DbBackend,
+    repo_id: i64,
+    ref_name: &str,
+) -> Select<pipeline::Entity> {
     pipeline::Entity::find()
         .filter(pipeline::Column::RepoId.eq(repo_id))
-        .filter(pipeline::Column::RefName.eq(ref_name))
+        .filter(exact::eq(backend, pipeline::Column::RefName, ref_name))
         .filter(pipeline::Column::Status.is_in([
             "pending",
             "running",
@@ -3201,9 +3250,6 @@ pub async fn find_active_pipelines_by_ref(
             "waiting_approval",
         ]))
         .order_by_asc(pipeline::Column::Id)
-        .all(db)
-        .await
-        .context("db: find active pipelines by ref")
 }
 
 /// Cancel a pipeline and its active stages/jobs atomically.
@@ -3352,9 +3398,9 @@ async fn settle_pipeline_chain_in_transaction(
         .one(db)
         .await
         .context("db: lock the pipeline to settle")?;
-    if !pipeline.is_some_and(|pipeline| is_active_pipeline_work(&pipeline.status)) {
+    let Some(pipeline) = pipeline.filter(|row| is_active_pipeline_work(&row.status)) else {
         return Ok(false);
-    }
+    };
     let stages: Vec<i64> = pipeline_stage::Entity::find()
         .select_only()
         .column(pipeline_stage::Column::Id)
@@ -3365,10 +3411,11 @@ async fn settle_pipeline_chain_in_transaction(
         .all(db)
         .await
         .context("db: lock the stages of the pipeline to settle")?;
-    let jobs: Vec<(i64, String)> = pipeline_job::Entity::find()
+    let jobs: Vec<(i64, String, Option<i64>)> = pipeline_job::Entity::find()
         .select_only()
         .column(pipeline_job::Column::Id)
         .column(pipeline_job::Column::Status)
+        .column(pipeline_job::Column::RunnerId)
         .filter(pipeline_job::Column::StageId.is_in(stages.iter().copied()))
         .order_by_asc(pipeline_job::Column::Id)
         .lock_exclusive()
@@ -3376,10 +3423,15 @@ async fn settle_pipeline_chain_in_transaction(
         .all(db)
         .await
         .context("db: lock the jobs of the pipeline to settle")?;
+    let to_stop: Vec<i64> = jobs
+        .iter()
+        .filter(|(_, status, runner_id)| pipeline_concurrency_ops::is_at_work(status, *runner_id))
+        .map(|(id, _, _)| *id)
+        .collect();
     let active_jobs: Vec<i64> = jobs
         .into_iter()
-        .filter(|(_, status)| is_active_pipeline_work(status))
-        .map(|(id, _)| id)
+        .filter(|(_, status, _)| is_active_pipeline_work(status))
+        .map(|(id, _, _)| id)
         .collect();
 
     let now = chrono::Utc::now().naive_utc();
@@ -3395,6 +3447,7 @@ async fn settle_pipeline_chain_in_transaction(
         .exec(db)
         .await
         .context("db: settle the jobs of a pipeline")?;
+    pipeline_concurrency_ops::await_stop(db, &pipeline, &to_stop).await?;
     super::pipeline_step_ops::end_open_steps(db, &active_jobs, now).await?;
     if let Some(log) = log {
         // As in `settle_job_if_active`: what the interrupted attempts of a job
@@ -3659,6 +3712,9 @@ async fn lock_same_attempt(
 /// else: the report may come from a process the server has given up on, whose
 /// registration is offline by now or at another job.
 ///
+/// A report about a job the server has ended meanwhile says that the runner has
+/// stopped it, and the job no longer keeps its concurrency group busy.
+///
 /// Nothing is written when the job is no longer the attempt `job` was read at.
 pub async fn finish_runner_job(
     db: &DatabaseConnection,
@@ -3681,9 +3737,11 @@ pub async fn finish_runner_job(
             let Some(current) = lock_same_attempt(&tx, job).await? else {
                 return Ok(FinishRunnerJobTransition::default());
             };
-            let ended_otherwise =
-                !is_active_pipeline_work(&current.status) && current.exit_code != exit_code;
-            let transition = if ended_otherwise {
+            let ended_before = !is_active_pipeline_work(&current.status);
+            if ended_before {
+                pipeline_concurrency_ops::has_stopped(&tx, current.id).await?;
+            }
+            let transition = if ended_before && current.exit_code != exit_code {
                 FinishRunnerJobTransition::default()
             } else {
                 settle_and_roll_up(&tx, &current, status, exit_code, log, finished_at).await?
@@ -3850,6 +3908,8 @@ async fn settle_and_roll_up(
             .ok_or_else(|| missing("the pipeline"))?;
         transition.pipeline_completed_now = before.status != after.status;
         transition.completed_pipeline = Some(after);
+    } else {
+        pause_at_reached_gate(tx, pipeline_id).await?;
     }
     Ok(transition)
 }

@@ -345,9 +345,9 @@ pub const BUILTIN_CI_VARIABLES: [&str; 16] = rg_process::job_environment::RUNNER
 /// The runner protocol of the step model, for the HTTP layer that hands jobs
 /// out — see [`rg_process::ci_steps::STEPS_PROTOCOL`].
 pub use rg_process::ci_steps::{
-    takes_an_output, COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER, EGRESS_PROTOCOL,
-    JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER, SCOPED_SECRETS_PROTOCOL,
-    SERVICES_PROTOCOL, STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
+    takes_an_output, BUILT_IN_CONDITIONS_PROTOCOL, COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER,
+    EGRESS_PROTOCOL, JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER,
+    SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL, STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
 };
 
 /// How an external runner names its jobs and their attempts, for the HTTP layer
@@ -385,7 +385,7 @@ pub fn is_builtin_ci_variable(name: &str) -> bool {
 
 /// `github.ref_name` of a ref — `CI_REF_NAME` in its jobs. See
 /// [`rg_process::ci_condition::ref_name_short`].
-pub use rg_process::ci_condition::ref_name_short;
+pub use rg_process::ci_condition::{answered_otherwise_before, ref_name_short};
 
 /// `github.head_ref` and `github.base_ref` of a run — `CI_HEAD_REF` and
 /// `CI_BASE_REF` in its jobs: the branch a pull request comes from and the one

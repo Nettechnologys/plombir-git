@@ -156,11 +156,11 @@ pub async fn list_orphans(
         (status = 200, description = "`{deleted, kept}` — every object asked for, removed or kept with the reason", body = serde_json::Value),
         (status = 400, description = "Malformed request", body = serde_json::Value),
         (status = 403, description = "Not a repository administrator", body = serde_json::Value),
+        (status = 409, description = "The repository is being moved, deleted or imported into right now", body = serde_json::Value),
     ),
 )]
 pub async fn prune(
     State(state): State<AppState>,
-    Path((owner, name)): Path<(String, String)>,
     RepoAdmin { repo, .. }: RepoAdmin,
     Json(request): Json<PruneRequest>,
 ) -> impl IntoResponse {
@@ -175,36 +175,36 @@ pub async fn prune(
     {
         return AppError::bad_request(format!("`{bad}` is not an LFS object id")).into_response();
     }
-    let path = match repo_path(&state, &owner, &name) {
+    // The objects are found by the name the repository has now, not by the one in
+    // the URL, and it keeps that name until they are removed.
+    let place = rg_core::repo::service::keep_storage_in_place(&state.db, &state.repo_root, repo.id);
+    let place = match place.await {
+        Ok(place) => place,
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    let path = match repo_path(&state, &place.owner, &place.name) {
         Ok(path) => path,
         Err(error) => return error.into_response(),
     };
-    // The store keys are spelled from the repository's own namespace, not
-    // from however the URL spelled it.
-    let (namespace, repo_name) =
-        match rg_core::repo::service::repository_identity(&state.db, repo.id).await {
-            Ok(identity) => identity,
-            Err(error) => return AppError::from(error).into_response(),
-        };
     // Tracked: it leases the objects before it removes them, and a client that
     // hangs up must not leave them leased.
     let owned_state = state.clone();
     let pruned = state
         .tracked_ref_operation(async move {
-            gc::prune(
+            let removal = gc::prune(
                 &owned_state.db,
                 owned_state.blob_storage.as_ref(),
                 &owned_state.repo_root,
                 rg_core::lfs::service::LfsRepository {
                     id: repo.id,
-                    owner: &namespace,
-                    name: &repo_name,
+                    owner: &place.owner,
+                    name: &place.name,
                 },
                 &path,
                 &request.oids,
                 chrono::Utc::now(),
-            )
-            .await
+            );
+            place.lock.scope(removal).await
         })
         .await;
     match pruned {

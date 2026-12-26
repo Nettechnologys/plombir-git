@@ -30,6 +30,8 @@ export interface AdminOrg {
   /** `null` when the owner id resolves to no account; the column falls back to the number. */
   owner_username: string | null;
   owner_display_name: string | null;
+  /** `false` when only bots or blocked accounts hold the `owner` role, so nobody can manage it. */
+  has_person_owner: boolean;
   visibility: string;
   created_at: string;
   updated_at: string;

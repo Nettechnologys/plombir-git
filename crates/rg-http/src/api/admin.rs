@@ -570,6 +570,15 @@ pub async fn delete_user(
         Ok(actor) => actor,
         Err(error) => return AppError::from(error).into_response(),
     };
+    let audit = rg_core::audit::AuditEvent::new(
+        &audit_actor,
+        "admin.delete_user",
+        Some("user"),
+        Some(user_id),
+        None,
+        Some(&headers),
+        Some(serde_json::json!({"deleted_user_id": user_id})),
+    );
     // The account's repositories are deleted with it, so this needs the same
     // three storage handles a routed repository deletion does — the row alone
     // is not what the account owns. And with many of them it takes longer than
@@ -583,21 +592,9 @@ pub async fn delete_user(
                 operation.blob_storage.as_ref(),
                 operation.oci_storage.as_ref(),
                 user_id,
+                &audit,
             )
-            .await?;
-            let details = serde_json::json!({"deleted_user_id": user_id});
-            rg_core::audit::record(
-                &operation.db,
-                &audit_actor,
-                "admin.delete_user",
-                Some("user"),
-                Some(user_id),
-                None,
-                Some(&headers),
-                Some(details),
-            )
-            .await;
-            Ok(())
+            .await
         })
         .await;
     match deleted {
@@ -633,9 +630,14 @@ pub async fn list_orgs(
                 Ok(owners) => owners,
                 Err(e) => return AppError::from(e).into_response(),
             };
+            let ids: Vec<i64> = orgs.iter().map(|org| org.id).collect();
+            let managed = match rg_db::ops::org_ops::with_person_owner(&state.db, &ids).await {
+                Ok(managed) => managed,
+                Err(e) => return AppError::from(e).into_response(),
+            };
             let resp: Vec<_> = orgs
                 .iter()
-                .map(|org| org_response(org, owners.get(&org.owner_id)))
+                .map(|org| org_response(org, owners.get(&org.owner_id), managed.contains(&org.id)))
                 .collect();
             let page = PaginatedResponse::new(resp, &params, total as u64);
             (StatusCode::OK, Json(serde_json::to_value(page).unwrap())).into_response()
@@ -668,9 +670,17 @@ pub async fn get_org(
                 Ok(owner) => owner,
                 Err(e) => return AppError::from(e).into_response(),
             };
+            let managed = match rg_db::ops::org_ops::with_person_owner(&state.db, &[org.id]).await {
+                Ok(managed) => managed.contains(&org.id),
+                Err(e) => return AppError::from(e).into_response(),
+            };
             (
                 StatusCode::OK,
-                Json(serde_json::json!(org_response(&org, owner.as_ref()))),
+                Json(serde_json::json!(org_response(
+                    &org,
+                    owner.as_ref(),
+                    managed
+                ))),
             )
                 .into_response()
         }
@@ -714,6 +724,15 @@ pub async fn delete_org(
         Ok(None) => return AppError::not_found("organization not found").into_response(),
         Err(e) => return AppError::from(e).into_response(),
     };
+    let audit = rg_core::audit::AuditEvent::new(
+        &audit_actor,
+        "admin.delete_org",
+        Some("org"),
+        Some(org.id),
+        Some(&org.name),
+        Some(&headers),
+        Some(serde_json::json!({"org_name": org.name})),
+    );
     let operation = state.clone();
     let deleted = state
         .tracked_ref_operation(async move {
@@ -730,21 +749,9 @@ pub async fn delete_org(
                 operation.oci_storage.as_ref(),
                 org.id,
                 rg_core::org::OrgDeleteActor::InstanceAdmin,
+                &audit,
             )
-            .await?;
-            let details = serde_json::json!({"org_name": org.name});
-            rg_core::audit::record(
-                &operation.db,
-                &audit_actor,
-                "admin.delete_org",
-                Some("org"),
-                Some(org.id),
-                Some(&org.name),
-                Some(&headers),
-                Some(details),
-            )
-            .await;
-            Ok(())
+            .await
         })
         .await;
     match deleted {
@@ -1755,9 +1762,14 @@ pub async fn update_settings(
 /// by hand (card_c6f108d0a896). `None` when the id resolves to nothing, which
 /// the page renders as the number — an organization whose owner row is gone
 /// still has to appear in the list.
+///
+/// `has_person_owner` is `false` for an organization nobody can manage: its
+/// owners are bots or blocked accounts, and `plombir-git set-org-owner` is what
+/// gives it one (card_2c68bc8dbffa).
 fn org_response(
     org: &rg_db::entities::organization::Model,
     owner: Option<&rg_db::entities::user::Model>,
+    has_person_owner: bool,
 ) -> serde_json::Value {
     serde_json::json!({
         "id": org.id,
@@ -1767,6 +1779,7 @@ fn org_response(
         "owner_id": org.owner_id,
         "owner_username": owner.map(|user| user.username.clone()),
         "owner_display_name": owner.and_then(|user| user.display_name.clone()),
+        "has_person_owner": has_person_owner,
         "visibility": org.visibility,
         "created_at": org.created_at.to_string(),
         "updated_at": org.updated_at.to_string(),

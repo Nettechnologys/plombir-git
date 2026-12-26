@@ -239,10 +239,21 @@ answer is a `400` that names the field:
   `Content-Type` it is sent with. Its name may not, and neither may the
   description or another field read out of a package.
 
+### A request whose client goes away
+
+A `POST`, `PUT`, `PATCH` or `DELETE` that has arrived whole is carried out to its
+end, also when the client closes the connection before the answer: the comment is
+saved and the people it names are told, the bot it calls is started, the webhooks go
+out and the audit log has its row. So a request that ended without an answer may have
+been carried out; look before sending it again.
+
+A request the client did not finish sending is cut short. A runner that stops waiting
+for work is not given a job.
+
 ### Downloading a stored file
 
-A package file, a release asset, a layer of an OCI image and an LFS object are
-sent the same way:
+A package file, a release asset, a layer of an OCI image, an LFS object, an
+artifact or a cache of a CI job and an attachment are sent the same way:
 
 - the digest recorded at upload comes in `ETag` and `X-Checksum-Sha256`, and the
   file is checked against it while it is sent. If the file on disk is damaged,
@@ -254,8 +265,8 @@ sent the same way:
   Before the first part of a file goes out, the server reads the whole file once
   to check it; after that it remembers the file until it changes or the server
   restarts;
-- a package or an asset uploaded before digests were recorded is sent whole and
-  without these headers.
+- a file uploaded before digests were recorded is sent whole and without these
+  headers.
 
 ### Reports from an external CI
 

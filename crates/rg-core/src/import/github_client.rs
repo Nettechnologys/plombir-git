@@ -15,6 +15,8 @@ use anyhow::{Context, Result};
 use reqwest::{header, Client};
 use serde::{Deserialize, Serialize};
 
+use super::answers::{Answers, PagedApi, Pages, Place};
+
 /// GitHub API client.
 /// Which server answers: the calls and response shapes are shared, the
 /// spelling of a few of them is not.
@@ -69,6 +71,7 @@ pub struct GitHubClient {
     client: Client,
     base_url: String,
     dialect: ApiDialect,
+    answers: Answers,
     #[allow(dead_code)]
     token: String,
 }
@@ -429,6 +432,7 @@ impl GitHubClient {
         destination: super::trust::ImportApiDestination,
         dialect: ApiDialect,
     ) -> Result<Self> {
+        let answers = Answers::new(dialect.platform(), destination.budget());
         let (base_url, builder) = destination.into_parts();
         let mut headers = header::HeaderMap::new();
         // Gitea documents `token …` for an access token; GitHub `Bearer …`.
@@ -481,6 +485,7 @@ impl GitHubClient {
             client,
             base_url,
             dialect,
+            answers,
             token,
         })
     }
@@ -503,62 +508,55 @@ impl GitHubClient {
     pub async fn get_repo(&self, owner: &str, repo: &str) -> Result<GitHubRepo> {
         let url = format!("{}/repos/{}/{}", self.base_url, owner, repo);
         let resp = self.client.get(&url).send().await.context("get repo")?;
-        self.handle_response(resp).await
+        Ok(self.answers.read(resp).await?.0)
     }
 
     /// List all labels for a repository.
     pub async fn list_labels(&self, owner: &str, repo: &str) -> Result<Vec<GitHubLabel>> {
-        self.paginate_all(&format!(
+        self.pages(format!(
             "{}/repos/{}/{}/labels?{}",
             self.base_url,
             owner,
             repo,
             self.dialect.page_size()
         ))
+        .all()
         .await
     }
 
     /// List milestones for a repository.
     pub async fn list_milestones(&self, owner: &str, repo: &str) -> Result<Vec<GitHubMilestone>> {
-        self.paginate_all(&format!(
+        self.pages(format!(
             "{}/repos/{}/{}/milestones?state=all&{}",
             self.base_url,
             owner,
             repo,
             self.dialect.page_size()
         ))
+        .all()
         .await
     }
 
-    /// List all issues (excluding pull requests) for a repository.
-    pub async fn list_issues(&self, owner: &str, repo: &str) -> Result<Vec<GitHubIssue>> {
-        // GitHub's /issues endpoint returns both issues and PRs.
-        // We filter out PRs on our side since PRs are fetched separately.
-        //
+    /// The issues of a repository. On GitHub the pull requests are among them,
+    /// each with its `pull_request` field set.
+    pub fn list_issues(&self, owner: &str, repo: &str) -> Pages<'_, GitHubIssue> {
         // Oldest first, said out loud: GitHub's default is newest first. The
         // import writes each issue under its own number either way, but the
         // order it writes them in is the order the progress line counts and
         // the local ids follow.
-        let raw: Vec<GitHubIssue> = self
-            .paginate_all(&format!(
-                "{}/repos/{}/{}/issues?state=all&type=issues{}&{}",
-                self.base_url,
-                owner,
-                repo,
-                self.dialect.oldest_first(),
-                self.dialect.page_size()
-            ))
-            .await?;
-        // Filter out pull requests (they have a pull_request field)
-        Ok(raw
-            .into_iter()
-            .filter(|i| i.pull_request.is_none())
-            .collect())
+        self.pages(format!(
+            "{}/repos/{}/{}/issues?state=all&type=issues{}&{}",
+            self.base_url,
+            owner,
+            repo,
+            self.dialect.oldest_first(),
+            self.dialect.page_size()
+        ))
     }
 
     /// List pull requests for a repository.
-    pub async fn list_pull_requests(&self, owner: &str, repo: &str) -> Result<Vec<GitHubPR>> {
-        self.paginate_all(&format!(
+    pub fn list_pull_requests(&self, owner: &str, repo: &str) -> Pages<'_, GitHubPR> {
+        self.pages(format!(
             "{}/repos/{}/{}/pulls?state=all{}&{}",
             self.base_url,
             owner,
@@ -566,7 +564,6 @@ impl GitHubClient {
             self.dialect.oldest_first(),
             self.dialect.page_size()
         ))
-        .await
     }
 
     /// List comments for an issue.
@@ -576,7 +573,7 @@ impl GitHubClient {
         repo: &str,
         issue_number: i64,
     ) -> Result<Vec<GitHubComment>> {
-        self.paginate_all(&format!(
+        self.pages(format!(
             "{}/repos/{}/{}/issues/{}/comments?{}",
             self.base_url,
             owner,
@@ -584,6 +581,7 @@ impl GitHubClient {
             issue_number,
             self.dialect.page_size()
         ))
+        .all()
         .await
     }
 
@@ -594,7 +592,7 @@ impl GitHubClient {
         repo: &str,
         pr_number: i64,
     ) -> Result<Vec<GitHubReview>> {
-        self.paginate_all(&format!(
+        self.pages(format!(
             "{}/repos/{}/{}/pulls/{}/reviews?{}",
             self.base_url,
             owner,
@@ -602,6 +600,7 @@ impl GitHubClient {
             pr_number,
             self.dialect.page_size()
         ))
+        .all()
         .await
     }
 
@@ -621,7 +620,7 @@ impl GitHubClient {
     ) -> Result<Vec<GitHubReviewComment>> {
         match self.dialect {
             ApiDialect::GitHub => {
-                self.paginate_all(&format!(
+                self.pages(format!(
                     "{}/repos/{}/{}/pulls/{}/comments?{}{}",
                     self.base_url,
                     owner,
@@ -630,6 +629,7 @@ impl GitHubClient {
                     self.dialect.page_size(),
                     self.dialect.oldest_first()
                 ))
+                .all()
                 .await
             }
             ApiDialect::Gitea => {
@@ -639,7 +639,7 @@ impl GitHubClient {
                     .filter(|review| !matches!(review.state.as_str(), "PENDING" | "REQUEST_REVIEW"))
                 {
                     let mut listed: Vec<GitHubReviewComment> = self
-                        .paginate_all(&format!(
+                        .pages(format!(
                             "{}/repos/{}/{}/pulls/{}/reviews/{}/comments?{}",
                             self.base_url,
                             owner,
@@ -648,6 +648,7 @@ impl GitHubClient {
                             review.id,
                             self.dialect.page_size()
                         ))
+                        .all()
                         .await?;
                     for comment in &mut listed {
                         comment.pull_request_review_id.get_or_insert(review.id);
@@ -662,79 +663,64 @@ impl GitHubClient {
 
     /// List releases for a repository.
     pub async fn list_releases(&self, owner: &str, repo: &str) -> Result<Vec<GitHubRelease>> {
-        self.paginate_all(&format!(
+        self.pages(format!(
             "{}/repos/{}/{}/releases?{}",
             self.base_url,
             owner,
             repo,
             self.dialect.page_size()
         ))
+        .all()
         .await
     }
 
     // ── helpers ─────────────────────────────────────────────────────────
 
-    /// Handle a response, returning the parsed body or an error.
-    async fn handle_response<T: serde::de::DeserializeOwned>(
-        &self,
-        resp: reqwest::Response,
-    ) -> Result<T> {
-        let platform = self.dialect.platform();
-        if resp.status().is_success() {
-            super::read_answer(platform, resp).await
-        } else {
-            Err(super::refused_answer(platform, resp).await)
-        }
+    /// The list whose first page is at `first`.
+    fn pages<T: serde::de::DeserializeOwned>(&self, first: String) -> Pages<'_, T> {
+        Pages::new(self, first)
+    }
+}
+
+/// The next page is the one `Link` names. Gitea sends no `Link` on some of its
+/// lists — labels, milestones, reviews — and only says how many items there
+/// are, so there the pages are counted up to that total. It counts items it
+/// does not show, such as another person's draft review, so an empty page ends
+/// the list as well.
+impl PagedApi for GitHubClient {
+    fn http(&self) -> &Client {
+        &self.client
     }
 
-    /// Fetch all pages of a paginated GitHub API endpoint.
-    ///
-    /// The next page is the one `Link` names. Gitea sends no `Link` on some of
-    /// its lists — labels, milestones, reviews — and only says how many items
-    /// there are, so there the pages are counted up to that total. It counts
-    /// items it does not show, such as another person's draft review, so an
-    /// empty page ends the list as well.
-    async fn paginate_all<T: serde::de::DeserializeOwned>(
-        &self,
-        initial_url: &str,
-    ) -> Result<Vec<T>> {
-        let mut results = Vec::new();
-        let mut url = initial_url.to_string();
-        let mut read = std::collections::HashSet::new();
+    fn answers(&self) -> &Answers {
+        &self.answers
+    }
 
-        loop {
-            let resp = self.client.get(&url).send().await?;
-
-            // Extract the headers BEFORE consuming resp
-            let paging = resp.status().is_success().then(|| {
-                let link_header = link_header_from(resp.headers(), &url)?;
-                let total = total_count_from(resp.headers(), &url)?
-                    .filter(|_| !resp.headers().contains_key(header::LINK));
-                anyhow::Ok((next_page_url(&self.base_url, &link_header)?, total))
-            });
-            let (next_url, total) = paging.transpose()?.unwrap_or_default();
-
-            let page: Vec<T> = self.handle_response(resp).await?;
-            let is_empty = page.is_empty();
-            results.extend(page);
-            read.insert(url);
-
-            url = match (next_url, total) {
-                (Some(next_url), _) => next_url,
-                (None, Some(total)) if !is_empty && results.len() < total => {
-                    format!("{initial_url}&page={}", read.len() + 1)
+    fn next_page(&self, headers: &header::HeaderMap, place: &Place<'_>) -> Result<Option<String>> {
+        let link_header = link_header_from(headers, place.url)?;
+        let total =
+            total_count_from(headers, place.url)?.filter(|_| !headers.contains_key(header::LINK));
+        Ok(
+            match (next_page_url(&self.base_url, &link_header)?, total) {
+                (Some(next), _) => Some(next),
+                (None, Some(total)) if !place.empty && place.items < total => {
+                    Some(format!("{}&page={}", place.first, place.pages + 1))
                 }
-                _ => break,
-            };
-            if read.contains(&url) {
-                anyhow::bail!(
-                    "{} named {url} as the next page, and it was already read",
-                    self.dialect.platform()
-                );
-            }
-        }
+                _ => None,
+            },
+        )
+    }
 
-        Ok(results)
+    /// Gitea counts the items, GitHub names the last page of 100.
+    fn at_most(&self, headers: &header::HeaderMap) -> Option<usize> {
+        let text = |name| headers.get(name)?.to_str().ok();
+        if let Some(total) = text("x-total-count") {
+            return total.trim().parse().ok();
+        }
+        let last = link_to(text("link")?, "last")?;
+        let last = reqwest::Url::parse(&last).ok()?;
+        let page = last.query_pairs().find(|(name, _)| name == "page")?.1;
+        page.parse::<usize>().ok()?.checked_mul(100)
     }
 }
 
@@ -748,8 +734,8 @@ fn next_page_url(api_base_url: &str, link_header: &str) -> Result<Option<String>
     if !link_header.contains("rel=\"next\"") {
         return Ok(None);
     }
-    let next_url = extract_next_link(link_header)
-        .ok_or_else(|| anyhow::anyhow!("next page link not found"))?;
+    let next_url =
+        link_to(link_header, "next").ok_or_else(|| anyhow::anyhow!("next page link not found"))?;
     super::trust::require_same_origin(api_base_url, &next_url)
         .context("GitHub pagination link changed credential origin")?;
     Ok(Some(next_url))
@@ -789,14 +775,15 @@ fn total_count_from(headers: &reqwest::header::HeaderMap, url: &str) -> Result<O
         })
 }
 
-/// Extract the `rel="next"` URL from a GitHub Link header.
-fn extract_next_link(link_header: &str) -> Option<String> {
+/// The URL a GitHub `Link` header gives for `rel`.
+fn link_to(link_header: &str, rel: &str) -> Option<String> {
+    let rel = format!("rel=\"{rel}\"");
     for part in link_header.split(',') {
         let trimmed = part.trim();
-        if trimmed.contains("rel=\"next\"") {
+        if trimmed.contains(&rel) {
             if let Some(start) = trimmed.find('<') {
                 if let Some(end) = trimmed.find('>') {
-                    return Some(trimmed[start + 1..end].to_string());
+                    return trimmed.get(start + 1..end).map(str::to_string);
                 }
             }
         }
@@ -1177,6 +1164,7 @@ mod gitea_tests {
         .expect("build client");
         let issues = client
             .list_issues("team", "widgets")
+            .all()
             .await
             .expect("Gitea's issue list imports");
 
@@ -1367,6 +1355,7 @@ mod source_answer_tests {
 
         let issues = github(&origin)
             .list_issues("octo", "widgets")
+            .all()
             .await
             .expect("an issue on a milestone does not fail the list");
 
@@ -1480,6 +1469,82 @@ mod source_answer_tests {
             .expect_err("a page that follows itself is not followed");
         assert!(format!("{error:#}").contains("already read"), "{error:#}");
         assert_eq!(server.await.expect("server").len(), 1);
+    }
+
+    /// Every page is short and leads to one that was not read yet. The list ends
+    /// where this server says, and not as if it were whole (card_7f29a61972e6).
+    #[tokio::test]
+    async fn a_list_that_never_ends_is_refused() {
+        for (pages, bytes, reason) in [(3, u64::MAX, "3 pages"), (usize::MAX, 0, "in memory")] {
+            let (listener, origin) = bound().await;
+            let page = |number: usize| {
+                let next = format!("Link: <{origin}/{number}>; rel=\"next\"\r\n");
+                respond(next.as_bytes(), RELEASE)
+            };
+            let server = tokio::spawn(serve(listener, (2..=5).map(page).collect()));
+            let mut client = github(&origin);
+            client.answers.limits.list_pages = pages;
+            client.answers.limits.list_bytes = bytes;
+
+            let error = client
+                .list_releases("octo", "widgets")
+                .await
+                .expect_err("a list cut short is not the list");
+            let shown = crate::error::client_facing_message(&error).unwrap_or_default();
+            assert!(shown.contains(reason), "{shown:?}: {error:#}");
+            server.abort();
+        }
+    }
+
+    /// The answers of one import are counted together, and the ceiling is the
+    /// operator's.
+    #[tokio::test]
+    async fn everything_an_import_reads_has_one_ceiling() {
+        let (listener, origin) = bound().await;
+        let long = format!("[{}]", " ".repeat(700 * 1024));
+        let server = tokio::spawn(serve(
+            listener,
+            vec![respond(b"", &long), respond(b"", &long)],
+        ));
+        let mut client = github(&origin);
+        let budget = crate::clone_budget::CloneBudget::from_mb("[imports].max_clone_size_mb", 1);
+        client.answers = Answers::new("GitHub", budget);
+
+        client
+            .list_labels("octo", "widgets")
+            .await
+            .expect("under a mebibyte");
+        let error = client
+            .list_releases("octo", "widgets")
+            .await
+            .expect_err("over it together");
+        let shown = crate::error::client_facing_message(&error).unwrap_or_default();
+        assert!(shown.contains("`[imports].max_clone_size_mb`"), "{shown:?}");
+        assert_eq!(server.await.expect("server").len(), 2);
+    }
+
+    /// The progress line says how long a list can be where the source does.
+    #[tokio::test]
+    async fn a_list_says_how_long_it_can_be() {
+        let last = |origin: &str| {
+            format!(
+                "Link: <{origin}/x?page=2&per_page=100>; rel=\"next\", \
+                 <{origin}/x?page=7&per_page=100>; rel=\"last\"\r\n"
+            )
+        };
+        for (headers, at_most) in [
+            (last("http://source.invalid"), Some(700)),
+            ("X-Total-Count: 60\r\n".to_string(), Some(60)),
+            (String::new(), None),
+        ] {
+            let (listener, origin) = bound().await;
+            let headers = headers.replace("http://source.invalid", &origin);
+            let _server = tokio::spawn(serve(listener, vec![respond(headers.as_bytes(), "[]")]));
+            let client = github(&origin);
+            let mut pages = client.list_issues("octo", "widgets");
+            pages.read_next().await.expect("a page");
+            assert_eq!(pages.at_most(), at_most, "{headers}");
+        }
     }
 
     /// GitHub says the quota is spent with `403` (or `429`): the primary one

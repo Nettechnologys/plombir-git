@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use sea_orm::{NotSet, Set, TransactionTrait};
 
-use crate::committed_blob;
+use crate::committed_blob::CommittedFiles;
 use crate::db::DbPools;
 use rg_db::entities::pr_reviewer_request;
 use rg_db::entities::repository::Model as Repository;
@@ -557,41 +557,37 @@ fn owners_for_paths_with_lines(rules: &[CodeownerRule], paths: &[String]) -> Vec
 
 /// Load CODEOWNERS from the base branch using the standard location priority.
 pub fn load_codeowners(repo_path: &Path, base_branch: &str) -> Result<Option<ParsedCodeowners>> {
-    let git = rg_git::cli_gateway::global_gateway()
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
     // Pinned before the first candidate is looked at, not resolved afresh per
     // read: the candidates are tried in order and the winner is then read, so a
     // branch that moves in between would answer the size from one tree and the
     // bytes from another — which is the whole of what the ceiling below is
     // supposed to bound.
-    let Some(commit) = committed_blob::verified_branch_commit(git, repo_path, base_branch)
+    let Some(mut files) = CommittedFiles::of_branch(repo_path, base_branch)
         .with_context(|| format!("look up CODEOWNERS candidate on `{base_branch}`"))?
     else {
         return Ok(None);
     };
     for candidate in CODEOWNERS_PATHS.iter().copied() {
-        let Some(size) = committed_blob::blob_size(git, repo_path, &commit, candidate)
+        let Some((blob, size)) = files
+            .find(candidate)
             .with_context(|| format!("look up CODEOWNERS candidate `{candidate}`"))?
         else {
             continue;
         };
         // Spent before the memory it bounds, and that ordering is the fix:
-        // `cat-file blob` has no cap of its own, and neither has the gateway
-        // that collects its output, so a file measured only once it is in hand
-        // has already cost every byte the ceiling was declared to save.
+        // reading a blob has no cap of its own, so a file measured only once it
+        // is in hand has already cost every byte the ceiling was declared to
+        // save.
         if size > MAX_CODEOWNERS_SIZE {
             anyhow::bail!(
                 "CODEOWNERS candidate `{candidate}` is larger than {MAX_CODEOWNERS_SIZE} bytes"
             );
         }
 
-        let object = format!("{commit}:{candidate}");
-        let output = git.run(&["cat-file", "blob", &object], Some(repo_path))?;
-        output
-            .ensure_success()
+        let contents = files
+            .read(blob)
             .with_context(|| format!("read CODEOWNERS candidate `{candidate}`"))?;
-        let contents = output.stdout_str();
+        let contents = String::from_utf8_lossy(&contents);
         return Ok(Some(if GITEA_DIALECT_PATHS.contains(&candidate) {
             parse_gitea_codeowners(&contents)
         } else {
@@ -1760,6 +1756,21 @@ mod tests {
         );
     }
 
+    /// card_b66ea260e2d8: every place the file may lie in cost a process, on
+    /// every pull request opened.
+    #[test]
+    fn a_policy_is_found_without_starting_git() {
+        let (_dir, bare) = bare_repository(Some((".gitea/CODEOWNERS", ".*\\.rs @rust\n")));
+        // The version check of the shared gateway belongs to whoever is first.
+        assert!(rg_git::cli_gateway::global_gateway().is_ok());
+
+        let (policy, started) =
+            crate::test_support::git_commands_of(|| load_codeowners(&bare, "main").unwrap());
+
+        assert!(policy.is_some());
+        assert!(started.is_empty(), "{started:#?}");
+    }
+
     /// card_a96a2878c38c: a repository that moved here from Gitea keeps its
     /// file in `.gitea/`, and that file alone is the policy — read as the
     /// regular expressions it was written in (card_a2c33f464bfd).
@@ -2318,11 +2329,10 @@ mod tests {
     }
 
     /// The ordering is the whole of the fix above, and the test before it
-    /// cannot see it: a ceiling spent after `git cat-file blob` has collected
-    /// the blob refuses the same file with the same message, having first paid
-    /// the memory it was declared to save. `cat-file` has no cap of its own and
-    /// neither has the gateway that collects its output, so the order is
-    /// asserted where it lives.
+    /// cannot see it: a ceiling spent after the blob has been read refuses the
+    /// same file with the same message, having first paid the memory it was
+    /// declared to save. Reading has no cap of its own, so the order is asserted
+    /// where it lives.
     #[test]
     fn the_codeowners_ceiling_is_spent_before_the_blob_is_read() {
         let code = rust_source::production_rust_code_only(include_str!("codeowners.rs"));
@@ -2340,15 +2350,15 @@ mod tests {
             "`load_codeowners` no longer names `MAX_CODEOWNERS_SIZE`: nothing bounds the blob it \
              is about to read into memory",
         );
-        // The anchor is the call, not the `cat-file` literal: literals are
-        // blanked in this view, and so is the comment above the check.
-        let read = body.find("git.run(").expect(
-            "`load_codeowners` no longer runs git directly — the anchor this ordering is \
-             asserted against has moved, so the assertion below proves nothing",
+        // The anchor is the call, not the words around it: comments and literals
+        // are blanked in this view.
+        let read = body.find(".read(blob)").expect(
+            "`load_codeowners` no longer reads the blob — the anchor this ordering is asserted \
+             against has moved, so the assertion below proves nothing",
         );
         assert!(
             ceiling < read,
-            "`load_codeowners` compares against `MAX_CODEOWNERS_SIZE` only after `git.run` has \
+            "`load_codeowners` compares against `MAX_CODEOWNERS_SIZE` only after the read has \
              collected the blob: a 5 GiB file committed at a CODEOWNERS path is then materialised \
              in full and refused afterwards"
         );

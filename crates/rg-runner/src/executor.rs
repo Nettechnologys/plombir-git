@@ -11,6 +11,16 @@ pub(crate) fn resolved_cache(
     let (Some(template), Some(paths)) = (&job.cache_key, &job.cache_paths) else {
         return Ok(None);
     };
+    cache_of(template, paths, variables).map(Some)
+}
+
+/// The cache `template` names with the job's `variables`, and the paths kept
+/// under it.
+pub(crate) fn cache_of(
+    template: &str,
+    paths: &[String],
+    variables: &[(String, String)],
+) -> Result<(String, Vec<String>)> {
     let key = rg_process::cache_key::fill_cache_key(template, variables);
     if key.is_empty() || key.len() > 512 {
         anyhow::bail!("cache key must contain 1-512 bytes");
@@ -33,7 +43,7 @@ pub(crate) fn resolved_cache(
             anyhow::bail!("cache path must stay within workspace: {path}");
         }
     }
-    Ok(Some((key, paths.clone())))
+    Ok((key, paths.to_vec()))
 }
 
 /// The artifact this job publishes, checked against what the server will
@@ -47,6 +57,11 @@ pub(crate) fn resolved_artifacts(job: &PollJobResponse) -> Result<Option<(String
     let (Some(name), Some(paths)) = (&job.artifact_name, &job.artifact_paths) else {
         return Ok(None);
     };
+    artifact_of(name, paths).map(Some)
+}
+
+/// [`resolved_artifacts`] of an artifact on its own.
+pub(crate) fn artifact_of(name: &str, paths: &[String]) -> Result<(String, Vec<String>)> {
     if name.is_empty() || name.len() > 100 {
         anyhow::bail!("artifact name must contain 1-100 characters");
     }
@@ -74,7 +89,7 @@ pub(crate) fn resolved_artifacts(job: &PollJobResponse) -> Result<Option<(String
             anyhow::bail!("artifact path must stay within workspace: {path}");
         }
     }
-    Ok(Some((name.clone(), paths.clone())))
+    Ok((name.to_owned(), paths.to_vec()))
 }
 
 /// Pack the declared paths, resolved inside `workspace`, into a `tar` at
@@ -166,9 +181,24 @@ pub(crate) async fn run_job_local(
 /// job interrupted mid-flight. The last two spelt the name out inline.
 pub(crate) fn job_container_name(job_id: i64) -> String {
     format!(
-        "plombir-git-runner-job-{job_id}-{}",
+        "{JOB_CONTAINER_PREFIX}{job_id}-{}",
         uuid::Uuid::new_v4().simple()
     )
+}
+
+const JOB_CONTAINER_PREFIX: &str = "plombir-git-runner-job-";
+
+/// Whether `name` is one [`job_container_name`] gives.
+pub(crate) fn is_job_container_name(name: &str) -> bool {
+    name.strip_prefix(JOB_CONTAINER_PREFIX)
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(job_id, nonce)| {
+            job_id
+                .parse::<i64>()
+                .is_ok_and(|parsed| parsed.to_string() == job_id)
+                && uuid::Uuid::try_parse(nonce)
+                    .is_ok_and(|parsed| parsed.simple().to_string() == nonce)
+        })
 }
 
 /// Execute a job script inside a Docker container — behind the egress proxy
@@ -775,6 +805,7 @@ mod tests {
             services: Vec::new(),
             secrets: None,
             egress: None,
+            actions: Vec::new(),
         };
         let cache = resolved_cache(&job, &[("CI_SHA".into(), "abc".into())])
             .unwrap()

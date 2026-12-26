@@ -27,8 +27,8 @@ pub(crate) async fn witnessed<F: Future>(
 /// Dropping the task that asked does not stop the thread, so the thread takes
 /// along the lock the operation works under
 /// ([`OperationLock::scope`](crate::operation_lock::OperationLock::scope)), the
-/// leases it runs under and whatever waits for the task to be over
-/// ([`witnessed`]).
+/// leases it runs under, the work it is a part of ([`crate::storage_work`]) and
+/// whatever waits for the task to be over ([`witnessed`]).
 pub(crate) async fn change_repository<T, F>(what: &'static str, operation: F) -> Result<T>
 where
     T: Send + 'static,
@@ -36,11 +36,12 @@ where
 {
     let lock = crate::operation_lock::held();
     let leases = crate::lease::current();
+    let work = crate::storage_work::current();
     let witness = UNTIL_DONE.try_with(Clone::clone).ok();
     run_blocking_git(what, move || {
         let changed = operation();
         // In this order: whoever waited for the end finds the lock free.
-        drop((lock, leases));
+        drop((lock, leases, work));
         drop(witness);
         changed
     })
@@ -352,6 +353,7 @@ mod tests {
                 ],
             ),
             (merge_queue, "cleanup_merge_group_ref", 2, &["run"]),
+            (merge_queue, "base_tip", 1, &["run"]),
             (
                 merge_queue,
                 "retire_losing_merge_group_pipeline",
@@ -361,14 +363,14 @@ mod tests {
             (
                 merge_queue,
                 "ensure_merge_group_ci",
-                4,
+                3,
                 &["run", "run_with_env", "merge_group_tree", "publish"],
             ),
         ] {
             let boundaries = rust_source::production_function_call_sites(
                 source,
                 function,
-                &["run_blocking_git"],
+                &["run_blocking_git", "change_repository"],
             );
             assert_eq!(
                 boundaries.len(),
@@ -403,7 +405,7 @@ mod tests {
         let fork_boundary = rust_source::production_function_call_sites(
             repositories,
             "fork_repo",
-            &["run_blocking_git"],
+            &["run_blocking_git", "change_repository"],
         );
         assert_eq!(
             fork_journal.len(),

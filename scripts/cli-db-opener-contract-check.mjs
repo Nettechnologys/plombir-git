@@ -62,7 +62,7 @@ const GATEWAY = 'crates/rg-cli/src/dbconn.rs';
 const ONLINE_POOL_COMMANDS = [
   {
     file: 'crates/rg-cli/src/commands.rs',
-    sites: 6,
+    sites: 7,
     commands: [
       'plombir-git rotate-instance-key',
       'plombir-git revoke-instance-key',
@@ -70,10 +70,11 @@ const ONLINE_POOL_COMMANDS = [
       'plombir-git create-admin',
       'plombir-git index-repo',
       'plombir-git reset-mfa',
+      'plombir-git set-org-owner',
       'plombir-git package check',
       'plombir-git disable-maintenance',
     ],
-    why: 'the instance-key commands share one opener and write a few key rows in one short transaction; create-admin writes a single row (the administrator account, which has to land while the server is up so the operator can sign in); package check only reads; the others run exactly what `POST /repos/{owner}/{repo}/ai/index`, `POST /admin/users/{id}/mfa/reset` and `PATCH /admin/settings` run on request',
+    why: 'the instance-key commands share one opener and write a few key rows in one short transaction; create-admin writes a single row (the administrator account, which has to land while the server is up so the operator can sign in); package check only reads; set-org-owner changes one membership in the transaction the members endpoints use; the others run exactly what `POST /repos/{owner}/{repo}/ai/index`, `POST /admin/users/{id}/mfa/reset` and `PATCH /admin/settings` run on request',
   },
   {
     file: 'crates/rg-cli/src/admin.rs',

@@ -21,7 +21,8 @@ use sea_orm::{
 
 use crate::entities::pipeline_stage;
 use crate::entities::{pipeline, pipeline_job};
-use crate::ops::pipeline_ops;
+use crate::exact;
+use crate::ops::{pipeline_concurrency_ops, pipeline_ops};
 
 /// Mark a job as a variant of the matrix job `group`, with that job's
 /// strategy. Written with the graph.
@@ -200,10 +201,14 @@ pub(crate) async fn roll_up(
     if pipeline_ops::try_update_stage(tx, stage.id)
         .await?
         .is_none()
-        || pipeline_ops::try_update_pipeline(tx, stage.pipeline_id)
-            .await?
-            .is_none()
     {
+        return Ok(None);
+    }
+    if pipeline_ops::try_update_pipeline(tx, stage.pipeline_id)
+        .await?
+        .is_none()
+    {
+        pipeline_ops::pause_at_reached_gate(tx, stage.pipeline_id).await?;
         return Ok(None);
     }
     pipeline_ops::get_pipeline(tx, stage.pipeline_id).await
@@ -303,7 +308,11 @@ pub(crate) async fn cancel_fail_fast_siblings(
     };
     let siblings = pipeline_job::Entity::find()
         .filter(pipeline_job::Column::StageId.eq(failed.stage_id))
-        .filter(pipeline_job::Column::MatrixGroup.eq(group))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            pipeline_job::Column::MatrixGroup,
+            group,
+        ))
         .filter(pipeline_job::Column::Id.ne(failed.id))
         .filter(pipeline_job::Column::Status.is_in(pipeline_ops::ACTIVE_WORK_STATUSES))
         .all(db)
@@ -314,6 +323,21 @@ pub(crate) async fn cancel_fail_fast_siblings(
         "Canceled: `{}` failed, and the matrix job's strategy.fail-fast is on.\n",
         failed.name
     );
+    let to_stop: Vec<i64> = siblings
+        .iter()
+        .filter(|job| pipeline_concurrency_ops::is_at_work(&job.status, job.runner_id))
+        .map(|job| job.id)
+        .collect();
+    if !to_stop.is_empty() {
+        let stage = pipeline_ops::get_stage_by_id(db, failed.stage_id).await?;
+        let pipeline_id = stage
+            .context("db: the stage of a failed job is gone")?
+            .pipeline_id;
+        let pipeline = pipeline_ops::get_pipeline(db, pipeline_id)
+            .await?
+            .context("db: the pipeline of a failed job is gone")?;
+        pipeline_concurrency_ops::await_stop(db, &pipeline, &to_stop).await?;
+    }
     for sibling in &siblings {
         pipeline_ops::update_job_result(
             db,
@@ -342,7 +366,11 @@ pub(crate) async fn below_max_parallel(
     };
     let in_flight = pipeline_job::Entity::find()
         .filter(pipeline_job::Column::StageId.eq(stage_id))
-        .filter(pipeline_job::Column::MatrixGroup.eq(group))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            pipeline_job::Column::MatrixGroup,
+            group,
+        ))
         .filter(pipeline_job::Column::Status.is_in(["assigned", "running"]))
         .count(db)
         .await

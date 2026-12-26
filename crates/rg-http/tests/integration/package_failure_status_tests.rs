@@ -314,14 +314,16 @@ async fn package_yank_deleted_after_the_scoped_read_is_404_and_publishes_no_audi
         StatusCode::NOT_FOUND,
         "a DELETE after the scoped read must stay a typed missing package version"
     );
+    // The trigger works inside the transaction of the PATCH, so what it deleted
+    // came back with the refusal: as it was, not yanked.
     assert!(
-        rg_db::ops::package_version_ops::find_by_id(&fixture.db, version_id)
+        !rg_db::ops::package_version_ops::find_by_id(&fixture.db, version_id)
             .await
             .expect("look for the package version after the race")
-            .is_none_or(|version| !version.is_yanked),
-        "the refused PATCH must leave nothing of itself"
+            .expect("the refused PATCH left the version as it was")
+            .is_yanked,
+        "a refused PATCH must not yank the version"
     );
-
     let transaction = fixture.db.begin().await.expect("take one connection");
     transaction
         .execute_unprepared("DROP TRIGGER delete_package_version_before_yank")

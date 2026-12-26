@@ -7,6 +7,7 @@ use sea_orm::*;
 use crate::entities::commit_status::{
     self, ActiveModel, Entity as CommitStatusEntity, Model as CommitStatus,
 };
+use crate::exact;
 
 fn required_value<T>(value: ActiveValue<T>, column: &'static str) -> Result<T>
 where
@@ -88,7 +89,7 @@ async fn find_by_key(
     let found = CommitStatusEntity::find()
         .filter(commit_status::Column::RepoId.eq(repo_id))
         .filter(commit_status::Column::Sha.eq(sha))
-        .filter(commit_status::Column::Context.eq(context))
+        .filter(exact::taken_for(commit_status::Column::Context, context))
         .one(db)
         .await
         .context("db: find existing commit status")?;
@@ -131,7 +132,11 @@ pub async fn update_existing(
         .filter(commit_status::Column::Id.eq(id))
         .filter(commit_status::Column::RepoId.eq(repo_id))
         .filter(commit_status::Column::Sha.eq(sha.clone()))
-        .filter(commit_status::Column::Context.eq(context.clone()))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            commit_status::Column::Context,
+            &context,
+        ))
         .exec(db)
         .await
         .context("db: update commit status")?;
@@ -150,7 +155,11 @@ pub async fn update_existing(
         .filter(commit_status::Column::Id.eq(id))
         .filter(commit_status::Column::RepoId.eq(repo_id))
         .filter(commit_status::Column::Sha.eq(sha))
-        .filter(commit_status::Column::Context.eq(context))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            commit_status::Column::Context,
+            &context,
+        ))
         .one(db)
         .await
         .context("db: find updated commit status")

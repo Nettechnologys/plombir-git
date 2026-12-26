@@ -8,7 +8,10 @@
 
 use std::time::Duration;
 
-use rg_db::entities::{notification_delivery, organization, repository, user};
+use rg_db::entities::{
+    ci_environment, notification_delivery, organization, protected_branch, protected_tag,
+    repository, user,
+};
 use rg_db::ops::org_ops::{self, RemoveOrgMemberOutcome};
 use rg_db::ops::repo_ops::{self, MovedKeyPrefix, TransferLeaseBid, TransferOwnerOutcome};
 use rg_db::ops::user_ops;
@@ -411,6 +414,196 @@ async fn an_owner_leaving_does_not_refuse_a_change_of_visibility_on_a_server() {
     assert_eq!(told, 1, "the owner who stays is told once");
 }
 
+/// Whether nobody holds the row `query` finds.
+async fn is_free<E: EntityTrait>(
+    db: &DatabaseConnection,
+    query: rg_db::sea_orm::Select<E>,
+) -> bool {
+    let looking = db.begin().await.unwrap();
+    let found = tokio::time::timeout(PROMPT, query.lock_exclusive().one(&looking)).await;
+    let free = match found {
+        Ok(found) => {
+            assert!(found.expect("lock the row").is_some(), "the row is there");
+            true
+        }
+        Err(_) => false,
+    };
+    if free {
+        looking.rollback().await.unwrap();
+    } else {
+        // A statement cut short leaves the connection in the middle of it.
+        drop(looking);
+    }
+    free
+}
+
+/// card_3c856909f343. Whoever writes an allow-list waits for an account on it
+/// with neither the repository nor the rule in hand.
+///
+/// A new rule names its repository and locked it that way before it came for
+/// the accounts, while a transfer has the accounts when it comes for the
+/// repository. A rule that is changed was locked itself, and the end of an
+/// account deletion comes for the rules with the account in hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn an_allow_list_takes_its_accounts_before_the_repository_on_a_server() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    assert!(
+        !url.starts_with("sqlite"),
+        "SQLite has one writer and no order to keep"
+    );
+    let (db, _temp, suffix) = setup().await;
+
+    for (kind, prefix) in [("branch", "nlk"), ("tag", "nll"), ("environment", "nlm")] {
+        let fixture = Fixture::create(&db, prefix, &suffix).await;
+        let (repo, listed) = (fixture.repo, fixture.older);
+        let mut rule = None;
+        for change in ["create", "update"] {
+            let holder = db.begin().await.unwrap();
+            user::Entity::find_by_id(listed)
+                .lock_exclusive()
+                .one(&holder)
+                .await
+                .unwrap();
+            let (writing_db, known) = (db.clone(), rule);
+            let writing =
+                tokio::spawn(
+                    async move { write_rule(&writing_db, kind, known, repo, listed).await },
+                );
+            tokio::time::sleep(SETTLED).await;
+            assert!(
+                !writing.is_finished(),
+                "baseline: to {change} a {kind} rule waits for the account it lists"
+            );
+            assert!(
+                is_free(&db, repository::Entity::find_by_id(repo)).await,
+                "to {change} a {kind} rule holds the repository while it waits for an account"
+            );
+            if let Some(id) = rule {
+                let free = match kind {
+                    "branch" => is_free(&db, protected_branch::Entity::find_by_id(id)).await,
+                    "tag" => is_free(&db, protected_tag::Entity::find_by_id(id)).await,
+                    _ => is_free(&db, ci_environment::Entity::find_by_id(id)).await,
+                };
+                assert!(
+                    free,
+                    "to {change} a {kind} rule holds it while it waits for an account"
+                );
+            }
+            holder.rollback().await.unwrap();
+            rule = Some(writing.await.unwrap());
+        }
+    }
+}
+
+/// Write the `kind` of rule that lists one account: the one `known`, or a new
+/// one. Returns its id.
+async fn write_rule(
+    db: &DatabaseConnection,
+    kind: &str,
+    known: Option<i64>,
+    repo_id: i64,
+    listed: i64,
+) -> i64 {
+    use rg_db::ops::{ci_environment_ops, protected_branch_ops, protected_tag_ops};
+
+    let now = chrono::Utc::now();
+    match (kind, known) {
+        ("branch", None) => {
+            let rule = protected_branch::ActiveModel {
+                repo_id: Set(repo_id),
+                branch_name: Set("main".to_string()),
+                require_pr: Set(true),
+                require_status_check: Set(false),
+                required_status_checks: Set(None),
+                require_approval: Set(false),
+                required_approvals: Set(None),
+                allow_force_push: Set(false),
+                require_signed_commits: Set(false),
+                allowed_push_user_ids: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+            protected_branch_ops::create_with_push_grants(db, rule, Some(vec![listed]))
+                .await
+                .expect("create a branch rule")
+                .id
+        }
+        ("branch", Some(id)) => {
+            let rule = protected_branch::Entity::find_by_id(id)
+                .one(db)
+                .await
+                .unwrap()
+                .unwrap();
+            protected_branch_ops::update_with_push_grants(db, rule, Some(vec![listed]))
+                .await
+                .expect("update a branch rule")
+                .expect("the rule is there")
+                .id
+        }
+        ("tag", None) => {
+            let rule = protected_tag::ActiveModel {
+                repo_id: Set(repo_id),
+                pattern: Set("v*".to_string()),
+                allowed_user_ids: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+            protected_tag_ops::create_with_push_grants(db, rule, Some(vec![listed]))
+                .await
+                .expect("create a tag rule")
+                .id
+        }
+        ("tag", Some(id)) => {
+            let rule = protected_tag::Entity::find_by_id(id)
+                .one(db)
+                .await
+                .unwrap()
+                .unwrap();
+            protected_tag_ops::update_with_push_grants(db, rule, vec![listed])
+                .await
+                .expect("update a tag rule")
+                .expect("the rule is there")
+                .id
+        }
+        (_, None) => {
+            let environment = ci_environment::ActiveModel {
+                repo_id: Set(repo_id),
+                name: Set("production".to_string()),
+                protected: Set(true),
+                required_approvals: Set(1),
+                allowed_approver_ids: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+            ci_environment_ops::create_with_approvers(db, environment, vec![listed])
+                .await
+                .expect("create an environment")
+                .id
+        }
+        (_, Some(id)) => {
+            ci_environment_ops::update_with_approvers(
+                db,
+                id,
+                repo_id,
+                "production".to_string(),
+                true,
+                1,
+                now,
+                vec![listed],
+            )
+            .await
+            .expect("update an environment")
+            .expect("the environment is there")
+            .id
+        }
+    }
+}
+
 /// The owner a transfer read for the organization it goes to has left by the
 /// time the transfer is recorded. The organization is there, and the row names
 /// who answers for it now.
@@ -495,6 +688,55 @@ async fn a_transfer_into_an_organization_outlives_its_former_owner() {
             if (moved.owner_id, moved.org_id) == (fixture.older, Some(fixture.org))),
         "{outcome:?}"
     );
+}
+
+/// card_8f62efb07651: the same for a repository that is created. Its row was
+/// put together before the recorded owner left the organization, and named that
+/// account for good: the handover is over, and an account that a repository
+/// names is not deleted.
+#[tokio::test]
+async fn a_repository_created_in_an_organization_names_its_current_owner() {
+    let (db, _temp, suffix) = setup().await;
+    for (prefix, deleted) in [("nli", false), ("nlj", true)] {
+        let fixture = Fixture::create(&db, prefix, &suffix).await;
+        assert_eq!(
+            org_ops::remove_org_member(&db, fixture.org, fixture.recorded, fixture.recorded)
+                .await
+                .unwrap(),
+            RemoveOrgMemberOutcome::Removed
+        );
+        let delete = || async {
+            user_ops::begin_user_retirement(&db, fixture.recorded)
+                .await
+                .unwrap()
+                && user_ops::delete_by_id(&db, fixture.recorded)
+                    .await
+                    .expect("nothing is the account's")
+        };
+        if deleted {
+            assert!(delete().await);
+        }
+
+        let created = repo(
+            &db,
+            fixture.recorded,
+            Some(fixture.org),
+            &format!("{prefix}late{suffix}"),
+        )
+        .await;
+        let stored = repository::Entity::find_by_id(created)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (stored.owner_id, stored.org_id),
+            (fixture.older, Some(fixture.org))
+        );
+        if !deleted {
+            assert!(delete().await);
+        }
+    }
 }
 
 /// The namespace an organization's repository leaves is the organization. The

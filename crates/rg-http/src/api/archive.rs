@@ -297,7 +297,7 @@ pub async fn download_archive(
     }
     let body = crate::http_stream::git_child_body_with_idle(
         stream,
-        idle_secs,
+        state.http_idle_timeout_secs,
         crate::http_stream::GitStreamSource {
             job_id: None,
             repo_path,

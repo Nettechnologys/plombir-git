@@ -17,8 +17,8 @@
 | Webhooks | Registration, delivery, HMAC-SHA256 signatures, delivery history | [Webhook API](../crates/rg-http/src/api/webhooks.rs) |
 | Notifications | In-app, per-event email (SMTP) and Telegram, security alerts, and real-time WebSocket delivery | [Notification delivery](../crates/rg-core/src/notification/thread.rs) |
 | Registries | Package registry and OCI container registry; a package name is one package by the rule of its protocol — NuGet ids and crates whatever their case, PyPI projects whatever their case and separators — and two spellings from before that rule are both kept, listed apart and offered to clients together. The stock clients publish and install: `mvn deploy` and `gradle publish` with module metadata, signatures, SBOMs and snapshots, `dotnet nuget push` with an API key, `gem push`, `install` and `yank`, `npm publish`, `deprecate` and `unpublish`, `twine upload`; Composer packages need no version in `composer.json` | [Package API](../crates/rg-http/src/api/packages/mod.rs) |
-| Search | Global search of repositories, issues, wiki, PRs, users and indexed code; repository code search in the browser and AI API (build a code index explicitly before the first search) | [Search API](../crates/rg-http/src/api/search.rs) |
-| Import | Pull repositories, issues, PRs, labels, milestones, release records and wiki from GitHub / GitLab / Gitea / Forgejo; issues and PRs keep their source numbers; an import the source cut off — its request quota was spent — says when to start it again, and started again into the same repository goes on where it stopped: each issue, PR and release is recorded with the server and repository it came from, so another source's object of the same number is a conflict and not "already here"; an issue or PR is written with everything on it or not at all, and one that was refused is named and tried again by the next import; imports into one repository take turns; every PR head commit is kept even when its branch is gone; an open PR from a fork is opened here from a branch of its own, `pr-<number>/<branch>`, never from this repository's branch of the same name, and CI of that branch waits for a writer to approve the exact commit, as a fork's does; one whose commit the source did not give is closed here and named in the receipt; a feature the source repository has turned off is named there too; a PR's comments on lines of the diff come over under the review they were written in, on the line, side and commit the source placed them; who an issue or PR was assigned to, and whose review it asked for, is kept as the source's logins beside it; a GitHub, Gitea or Forgejo release brings its files, each stored under the SHA-256 of what arrived (checked against the one GitHub lists) and paid for out of the repository's `[limits]` and the import's clone budget, and a file that could not be brought is named in the task's stats with the reason — a GitLab release's links are not fetched; imported release authorship belongs to the importing account; the repository an import creates is private unless the request says otherwise; a finished import answers a `receipt` (`GET /api/v1/imports/{id}`) that sets the source's listing beside what the repository holds — branches and tags by SHA, the default branch by its head commit, issues, PRs, labels, milestones, releases, comments, reviews and LFS objects — names what is missing, and lists what no import can bring (secret values, branch protection, webhooks, reactions) | [Import service](../crates/rg-core/src/import/service.rs) |
+| Search | Global search of repositories, issues, wiki, PRs, users and indexed code; repository code search in the browser and AI API (build a code index explicitly before the first search; the AI API searches the default branch and refuses any other `ref`) | [Search API](../crates/rg-http/src/api/search.rs) |
+| Import | Pull repositories, issues, PRs, labels, milestones, release records and wiki from GitHub / GitLab / Gitea / Forgejo; issues and PRs keep their source numbers; an import the source cut off — its request quota was spent — says when to start it again, and started again into the same repository goes on where it stopped: each issue, PR and release is recorded with the server and repository it came from, so another source's object of the same number is a conflict and not "already here"; an issue or PR is written with everything on it or not at all, and one that was refused is named and tried again by the next import; issues and PRs are saved page by page as the source lists them, and an answer over 64 MiB, a list over 10 000 pages or more records than `[imports].max_clone_size_mb` end the import with that reason, what arrived being kept; imports into one repository take turns; every PR head commit is kept even when its branch is gone, and an import that finds the repository cloned already fetches the heads of PRs opened or pushed to since, and the LFS objects they point at, without moving a branch that is here; an open PR from a fork is opened here from a branch of its own, `pr-<number>/<branch>`, never from this repository's branch of the same name, and CI of that branch waits for a writer to approve the exact commit, as a fork's does; one whose commit the source did not give is closed here and named in the receipt; a feature the source repository has turned off is named there too; a title, label or milestone longer than 255 characters is shortened, the whole title opening the text below it, and named in the task's stats, while a label or milestone that would then have the name of another one is left out; a PR's comments on lines of the diff come over under the review they were written in, on the line, side and commit the source placed them; who an issue or PR was assigned to, and whose review it asked for, is kept as the source's logins beside it; a GitHub, Gitea or Forgejo release brings its files, each stored under the SHA-256 of what arrived (checked against the one GitHub lists) and paid for out of the repository's `[limits]` and the import's clone budget, and a file that could not be brought is named in the task's stats with the reason — a GitLab release's links are not fetched; imported release authorship belongs to the importing account; the repository an import creates is private unless the request says otherwise; a finished import answers a `receipt` (`GET /api/v1/imports/{id}`) that sets the source's listing beside what the repository holds — branches and tags by SHA, the default branch by its head commit, issues, PRs, labels, milestones, releases, comments, reviews and LFS objects — names what is missing, and lists what no import can bring (secret values, branch protection, webhooks, reactions) | [Import service](../crates/rg-core/src/import/service.rs) |
 | Operations | TLS/HTTPS, TOML config, rate limiting, log rotation, unified pagination, registered GPG/SSH commit-signature verification, audit log, health checks | [Server startup](../crates/rg-cli/src/serve.rs) |
 | AI agents | Model Context Protocol built into the server (`POST /api/v1/mcp`) and as a stdio binary (`plombir-git-mcp`); bot accounts, narrowed tokens, per-bot rate limits and audit ([details](mcp.md#mcp-over-http-and-agent-accounts)) | [MCP API](../crates/rg-http/src/api/mcp.rs) |
 | Releases | Release assets with optional in-toto / DSSE attestations signed by the instance key | [Release API](../crates/rg-http/src/api/releases.rs) |
@@ -27,7 +27,9 @@
 Databases: SQLite, PostgreSQL, and MySQL are all supported and selected at
 runtime from the scheme of `--db-url` / `[database].url` — no feature rebuild
 required. MySQL has to be 8.0 or newer: branch, tag, file and package names are
-told apart by case, which takes a collation older servers do not have.
+told apart by case, which takes a collation older servers do not have. On MySQL
+the second of two names that only look the same, `é` in one code point and in two,
+is refused where a name has to be the only one of its kind.
 
 Commit signatures are checked against public keys registered at **Settings →
 Commit Signing Keys** (or `GET/POST/DELETE /api/v1/users/signing-keys`). GPG
@@ -120,7 +122,8 @@ head, enqueue the pull request again.
 A pull request that cannot be merged does not hold up the ones behind it. Its
 entry fails, with the reason in the timeline, if there is no base branch, no head
 commit, no history in common with the base branch, or if the fork does not have
-the head commit any more. After any other error the entry keeps its place, the next
+the head commit any more. A missing branch or commit is noticed before any
+approval or check is waited for. After any other error the entry keeps its place, the next
 one is taken, and the failed one is tried again with every pass. Without any other
 occasion there is a pass about every ten minutes. If the entry does nothing but
 fail for an hour, it is given up. A push to the pull request or a new enqueue
@@ -136,7 +139,10 @@ fork head has been approved. Approving a head's CI is not agreeing to merge
 it: when someone without write access to the base repository — the fork's
 author, typically — pushes a new head, auto-merge is turned off and a
 merge-queue entry is cancelled, each with a timeline event whose reason is
-`push_without_write_access`. A push by a maintainer who can write to the base
+`push_without_write_access`. Both happen in the write that gives the pull request
+its new head; if they cannot be recorded, the pull request stays at the head you
+agreed to, and nothing merges. An entry the queue is merging at that moment
+merges the head you agreed to or is cancelled as well. A push by a maintainer who can write to the base
 keeps both. Re-enable auto-merge or enqueue again once you have looked at the
 new head. If the request to enable auto-merge returns an
 error, its attempt is cleared. A failed background attempt can retry, but cannot
@@ -331,7 +337,9 @@ can neither leave, be removed, nor be given a lower role, and a bot is not count
 as an owner: a bot cannot create an organization or hold the `owner` role in one,
 because managing an organization asks for a signed-in session. An organization a
 bot already owned before this rule has nobody to manage it unless a person holds
-the `owner` role too; an instance administrator can still delete it.
+the `owner` role too, and neither has one whose only owner is blocked. **Admin →
+Organizations** marks such an organization, and `plombir-git set-org-owner <organization>
+<username>` on the server gives it an owner; an instance administrator can also delete it.
 
 A deploy key, a webhook, a mirror and a bot keep working after the person who set
 them up is gone. Removing a collaborator or an organization member therefore shows
@@ -358,6 +366,26 @@ ownership; old/new owners and collaborators receive security notices according t
 their settings. Revoking repository access cannot retract copies already made,
 including private forks and local clones. A private fork creates a security notice
 for the source owner; it grants no continuing access to new source changes.
+
+A repository is not renamed, transferred or deleted while a release, a release
+file, a package version or unused LFS objects of it are being removed, while an
+uploaded release file is being stored, or while the hourly clean-up goes through
+its container images: the request answers `409` and can be repeated once that is
+done. A release file that is still arriving is in nobody's way, and is stored
+under the name the repository has once it is there. The other way round, such a
+removal or upload answers `409` while the repository is being moved, deleted or
+imported into, and the clean-up passes over it until its next round. A removal or
+upload that failed and could not clean up at once is settled before the repository
+moves.
+
+The same holds for LFS objects, package versions and container images. One that is
+still arriving does not keep the repository from being renamed or transferred, and
+is stored under the name the repository has once all of it is there; while it is
+being stored, a rename, transfer or deletion answers `409`. An upload that arrives
+while the repository is being moved, deleted or imported into waits up to ten
+seconds for that to end, and then answers `503`: it can be repeated as it is. It
+is not a `409`, because `twine --skip-existing` and `nuget push --skip-duplicate`
+take that for a version that is already published.
 
 ## Tech stack
 
@@ -447,12 +475,14 @@ Nothing the server runs deletes a commit, whether something holds it or not:
 its `git gc` repacks and never prunes. The refs are what lets a repository be
 pruned one day without its pull requests losing anything.
 
-A pull request is given a new head only once the head is on its ref. If that
-fails, the push stands and the pull request stays at the head it had; the server
+A pull request is given a new head only once the head is on its ref, and together
+with it loses the consent to merge that does not cover it. If either fails, the
+push stands and the pull request stays at the head it had; the server
 tries again within seconds, with every later push to the branch, and once a day.
-When it succeeds that late, nobody can say any more who pushed, so auto-merge is
-switched off and a merge-queue entry cancelled, as after a push by somebody who
-may not write to the base repository.
+What the head owes its watchers, a webhook and a pipeline, it gets then, once.
+When it succeeds that late, the record of the pushes says whose the head is. If it
+does not, auto-merge is switched off and a merge-queue entry cancelled, as after a
+push by somebody who may not write to the base repository.
 
 A merge puts the tip it is made onto, the head it is made from and the commit it
 becomes on their refs before it moves the base branch; if it cannot, it fails and
@@ -472,6 +502,13 @@ and within ten minutes it is `merged` again, without new events or webhooks.
 comes from it or goes into it, and the answer to the merge says which
 (`head_branch_kept`). So of two pull requests on top of each other, the upper one
 stays usable after the lower one is merged.
+
+A branch that open pull requests of its repository go into cannot be deleted in any
+other way either: the branches page and `DELETE …/branches/{branch}` answer HTTP 409,
+and `git push` refuses that one deletion, also when it is half of a rename. Merge or
+close the pull requests first. A closed pull request whose base branch is gone cannot
+be opened again until the branch is back. A pull mirror is the exception: its branches
+come and go with the original.
 
 In one case the server cannot tell: it stopped at the very moment it moved the
 base branch, and the branch does not contain the merge now. An interrupted merge
@@ -504,7 +541,8 @@ Pull requests older than these refs get theirs from a pass that runs an hour
 after the server starts and then once a day. It puts every commit that pull
 requests name on a ref, fetching the head of a pull request from a fork where
 that is still possible, and logs the pull requests whose commits are gone or
-could not be held.
+could not be held. It also removes the
+scratch refs of an operation whose process died a day ago or more.
 
 Deleting a pull request deletes its refs. One that is being merged is not deleted:
 the request returns HTTP 409, and nothing of the pull request is lost, its

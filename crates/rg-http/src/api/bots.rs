@@ -410,6 +410,15 @@ pub async fn delete_bot(
         Ok(bot) => bot,
         Err(error) => return error.into_response(),
     };
+    let audit = rg_core::audit::AuditEvent::new(
+        &actor,
+        "user.delete_bot",
+        Some("user"),
+        Some(bot.id),
+        Some(&bot.username),
+        Some(&headers),
+        None,
+    );
     // Not the request's to give up half way: see the account's own deletion.
     let operation = state.clone();
     let deleted = state
@@ -420,20 +429,9 @@ pub async fn delete_bot(
                 operation.blob_storage.as_ref(),
                 operation.oci_storage.as_ref(),
                 bot.id,
+                &audit,
             )
-            .await?;
-            rg_core::audit::record(
-                &operation.db,
-                &actor,
-                "user.delete_bot",
-                Some("user"),
-                Some(bot.id),
-                Some(&bot.username),
-                Some(&headers),
-                None,
-            )
-            .await;
-            Ok(())
+            .await
         })
         .await;
     match deleted {

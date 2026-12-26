@@ -564,6 +564,322 @@ async fn a_number_taken_by_another_issue_is_named() {
     );
 }
 
+/// Pull requests go on at the source while an import waits to be started again.
+/// The clone is not repeated, so the commits of those opened or pushed to since
+/// come over by themselves: a pull request that is open there is open here and
+/// shows its own change, and no branch that is here already moves
+/// (card_e6384d980656).
+#[tokio::test]
+async fn an_import_started_again_brings_the_heads_that_are_new_since_the_clone() {
+    for platform in ["github", "gitlab"] {
+        let source = Source::start().await;
+        let kept = |number: i64| match platform {
+            "gitlab" => format!("refs/merge-requests/{number}/head"),
+            _ => format!("refs/pull/{number}/head"),
+        };
+        source.commit("first.txt", "first\n", &kept(7));
+        let old_tip = source.commit("old.txt", "old\n", "refs/heads/feature");
+        let issues = match platform {
+            "gitlab" => format!("{GITLAB}/issues"),
+            _ => format!("{GITHUB}/issues"),
+        };
+        let spent = ("429 Too Many Requests", String::new(), "{}".to_string());
+        source.answer(&issues, spent);
+        let target = Target::new().await;
+        target
+            .import(&source, platform)
+            .await
+            .expect_err("cut off after the clone");
+
+        // Pushed to since, opened since from a new branch, and opened since
+        // from a branch the clone brought at an older commit.
+        let updated = source.commit("theirs.txt", "theirs\n", &kept(7));
+        let opened = source.commit("topic.txt", "topic\n", &kept(8));
+        let moved = source.commit("moved.txt", "moved\n", &kept(9));
+        source.list(&issues, serde_json::json!([]));
+        if platform == "gitlab" {
+            let merge_request = |iid: i64, project: i64, branch: &str, sha: &str| {
+                serde_json::json!({
+                    "id": 10 * iid, "iid": iid, "title": "a change", "description": null,
+                    "state": "opened", "merged_at": null, "author": null,
+                    "source_branch": branch, "target_branch": "main",
+                    "source_project_id": project, "target_project_id": 1, "labels": [],
+                    "milestone": null, "created_at": "2024-01-05T00:00:00Z",
+                    "updated_at": "2024-01-06T00:00:00Z", "closed_at": null, "sha": sha
+                })
+            };
+            for iid in [7, 8, 9] {
+                source.list(
+                    &format!("{GITLAB}/merge_requests/{iid}/approvals"),
+                    serde_json::json!({"approved_by": []}),
+                );
+            }
+            source.list(
+                &format!("{GITLAB}/merge_requests"),
+                serde_json::json!([
+                    merge_request(7, 2, "feature", &updated),
+                    merge_request(8, 1, "topic", &opened),
+                    merge_request(9, 1, "feature", &moved)
+                ]),
+            );
+        } else {
+            let own = |number: i64, branch: &str, head: &str| {
+                let mut pull_request = a_fork_pull_request(number, "open", &source.main(), head);
+                pull_request["head"]["label"] = format!("team:{branch}").into();
+                pull_request["head"]["ref"] = branch.into();
+                pull_request["head"]["repo"] = a_repository(1, "team");
+                pull_request
+            };
+            source.list(
+                &format!("{GITHUB}/pulls"),
+                serde_json::json!([
+                    a_fork_pull_request(7, "open", &source.main(), &updated),
+                    own(8, "topic", &opened),
+                    own(9, "feature", &moved)
+                ]),
+            );
+        }
+        let stats = target.import(&source, platform).await.expect("the rest");
+
+        assert_eq!(stats.completion_stage(), "Import completed", "{stats:?}");
+        for (number, head, file) in [
+            (7, &updated, "theirs.txt"),
+            (8, &opened, "topic.txt"),
+            (9, &moved, "moved.txt"),
+        ] {
+            let imported = target.pull_request(number).await;
+            assert_eq!(imported.state, "open", "{platform} #{number}");
+            assert_eq!(imported.head_sha.as_ref(), Some(head), "{platform}");
+            assert_eq!(
+                target.branch(&imported.head_branch).as_ref(),
+                Some(head),
+                "{platform} #{number} is open from `{}`",
+                imported.head_branch
+            );
+            assert_eq!(
+                target.changed(number).await.expect("its diff"),
+                [file],
+                "{platform} #{number}"
+            );
+        }
+        assert_eq!(target.branch("feature"), Some(old_tip), "{platform}");
+    }
+}
+
+/// Every source numbers its pull requests from one. The heads another source
+/// brought stay what they were, and the pull request of this one gets its own
+/// commit (card_e6384d980656).
+#[tokio::test]
+async fn heads_of_another_source_do_not_replace_the_ones_that_are_here() {
+    let first = Source::start().await;
+    first.commit("first.txt", "first\n", "refs/pull/7/head");
+    let target = Target::new().await;
+    target.import(&first, "github").await.expect("the clone");
+    let kept = || {
+        git(
+            &target.bare(),
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/imported-pulls/",
+            ],
+        )
+    };
+    let before = kept();
+    assert_eq!(before.lines().count(), 1, "{before}");
+
+    let other = Source::start().await;
+    let head = other.commit("other.txt", "other\n", "refs/pull/7/head");
+    other.list(
+        &format!("{GITHUB}/pulls"),
+        serde_json::json!([a_fork_pull_request(7, "open", &other.main(), &head)]),
+    );
+    target.import(&other, "github").await.expect("the import");
+
+    let after = kept();
+    assert!(
+        after.lines().any(|line| line == before),
+        "the head of another source was replaced: {before} became {after}"
+    );
+    let imported = target.pull_request(7).await;
+    assert_eq!(imported.state, "open");
+    assert_eq!(imported.head_sha.as_ref(), Some(&head));
+    assert_eq!(target.branch(&imported.head_branch), Some(head));
+}
+
+/// A head that is new since the clone can name LFS objects. They are stored in
+/// the repository the import keeps to itself, which must not refuse them because
+/// of the import (review of card_ba653ce89a35, R1).
+#[tokio::test]
+async fn a_head_that_is_new_since_the_clone_brings_its_lfs_objects() {
+    use sha2::Digest as _;
+
+    let source = Source::start().await;
+    let target = Target::new().await;
+    target.import(&source, "github").await.expect("the clone");
+
+    let texture = b"a texture of the pull request";
+    let oid = hex::encode(sha2::Sha256::digest(texture));
+    std::fs::write(source.directory.path().join("texture"), texture).unwrap();
+    let object = serde_json::json!({
+        "oid": oid, "size": texture.len(),
+        "actions": {"download": {"href": format!("{}/texture", source.origin)}}
+    });
+    source.answer(
+        "/team/widgets.git/info/lfs/objects/batch",
+        (
+            "200 OK",
+            "Content-Type: application/vnd.git-lfs+json\r\n".to_string(),
+            serde_json::json!({"transfer": "basic", "objects": [object]}).to_string(),
+        ),
+    );
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n",
+        texture.len()
+    );
+    let head = source.commit("texture.bin", &pointer, "refs/pull/7/head");
+    source.list(
+        &format!("{GITHUB}/pulls"),
+        serde_json::json!([a_fork_pull_request(7, "open", &source.main(), &head)]),
+    );
+    let stats = target.import(&source, "github").await.expect("the rest");
+
+    assert!(stats.lfs_objects_failed.is_empty(), "{stats:?}");
+    assert_eq!(stats.lfs_objects_imported, 1, "{stats:?}");
+    assert_eq!(target.pull_request(7).await.head_sha, Some(head));
+}
+
+/// A long list is not gathered whole before the first object of it is saved: a
+/// quota that ends between two pages costs the pages that were not read and no
+/// more (card_7f29a61972e6).
+#[tokio::test]
+async fn what_a_page_of_a_list_brought_is_kept_when_the_next_one_is_refused() {
+    let source = Source::start().await;
+    let first = source.commit("first.txt", "first\n", "refs/pull/3/head");
+    let second = source.commit("second.txt", "second\n", "refs/pull/4/head");
+    let page = |list: &str, body: serde_json::Value| {
+        let next = format!("Link: <{}{list}-2>; rel=\"next\"\r\n", source.origin);
+        source.answer(list, ("200 OK", next, body.to_string()));
+    };
+    let spent = (
+        "429 Too Many Requests",
+        String::new(),
+        r#"{"message":"rate limited"}"#.to_string(),
+    );
+    let (issues, pulls) = (format!("{GITHUB}/issues"), format!("{GITHUB}/pulls"));
+    page(&issues, serde_json::json!([an_issue(1, 0)]));
+    source.answer(&format!("{issues}-2"), spent.clone());
+    page(
+        &pulls,
+        serde_json::json!([a_merged_pull_request(3, &first)]),
+    );
+    source.answer(&format!("{pulls}-2"), spent);
+    let target = Target::new().await;
+    let numbers = || async {
+        let issues = issue::Entity::find().all(&target.db).await.unwrap();
+        let pulls = pull_request::Entity::find().all(&target.db).await.unwrap();
+        let mut numbers: Vec<i64> = issues.iter().map(|issue| issue.number).collect();
+        numbers.extend(pulls.iter().map(|pull_request| pull_request.number));
+        numbers.sort();
+        numbers
+    };
+
+    target
+        .import(&source, "github")
+        .await
+        .expect_err("half of the issues are not here");
+    assert_eq!(numbers().await, [1], "the first page of issues is lost");
+
+    source.list(&format!("{issues}-2"), serde_json::json!([an_issue(2, 0)]));
+    target
+        .import(&source, "github")
+        .await
+        .expect_err("half of the pull requests are not here");
+    assert_eq!(numbers().await, [1, 2, 3]);
+
+    source.list(
+        &format!("{pulls}-2"),
+        serde_json::json!([a_merged_pull_request(4, &second)]),
+    );
+    let stats = target.import(&source, "github").await.expect("the rest");
+    assert_eq!(stats.completion_stage(), "Import completed", "{stats:?}");
+    assert_eq!((stats.issues_already_here, stats.prs_already_here), (2, 1));
+    assert_eq!(numbers().await, [1, 2, 3, 4]);
+}
+
+/// A source may list pull requests whose commits it does not give. It is asked
+/// for all of its heads, and a fetch that brings none of the missing ones is
+/// not repeated for every page of the list.
+#[tokio::test]
+async fn a_source_without_the_heads_is_not_asked_on_every_page() {
+    let source = Source::start().await;
+    let brought = source.commit("theirs.txt", "theirs\n", "refs/pull/7/head");
+    let target = Target::new().await;
+    target.import(&source, "github").await.expect("the clone");
+
+    let later = source.commit("later.txt", "later\n", "refs/pull/8/head");
+    let pulls = format!("{GITHUB}/pulls");
+    let missing = "9".repeat(40);
+    let pages = [
+        vec![(7, &brought)],
+        vec![(8, &later), (20, &missing)],
+        vec![(21, &missing)],
+        vec![(22, &missing)],
+        vec![(23, &missing)],
+    ];
+    for (index, page) in pages.iter().enumerate() {
+        let address = |index: usize| match index {
+            0 => pulls.clone(),
+            _ => format!("{pulls}-{index}"),
+        };
+        let next = match index + 1 {
+            last if last == pages.len() => String::new(),
+            next => format!(
+                "Link: <{}{}>; rel=\"next\"\r\n",
+                source.origin,
+                address(next)
+            ),
+        };
+        let body: Vec<_> = page
+            .iter()
+            .map(|(number, head)| a_fork_pull_request(*number, "open", &source.main(), head))
+            .collect();
+        source.answer(
+            &address(index),
+            ("200 OK", next, serde_json::json!(body).to_string()),
+        );
+    }
+    source.take_asked();
+    let stats = target.import(&source, "github").await.expect("the import");
+
+    assert_eq!(target.pull_request(8).await.state, "open");
+    assert_eq!(stats.prs_without_head.len(), 4, "{stats:?}");
+    let asked = source.take_asked();
+    let fetches = asked.iter().filter(|path| path.ends_with("/info/refs"));
+    // One brought the head of number 8, and one brought nothing.
+    assert_eq!(fetches.count(), 2, "{asked:?}");
+}
+
+/// How much one answer holds is the source's to say, and it is not this
+/// server's memory to give. The import stops, and its owner is told why
+/// (card_7f29a61972e6).
+#[tokio::test]
+async fn an_answer_without_end_does_not_fill_the_memory() {
+    let source = Source::start().await;
+    let endless = format!("[{}]", " ".repeat(65 * 1024 * 1024));
+    source.answer(
+        &format!("{GITHUB}/labels"),
+        ("200 OK", String::new(), endless),
+    );
+    let target = Target::new().await;
+    let error = target
+        .import(&source, "github")
+        .await
+        .expect_err("65 MiB in one answer");
+    let shown = rg_core::error::client_facing_message(&error).unwrap_or_default();
+    assert!(shown.contains("64 MiB"), "{shown:?}: {error:#}");
+}
+
 /// Another repository can hold an object of the same number, tag and date: a
 /// fork, a mirror, or a copy on another server. It is not what was imported
 /// before, and its files do not belong on that release (card_e0da85bcaa76).
@@ -758,6 +1074,115 @@ async fn a_branch_somebody_made_is_not_the_imports() {
         git(&target.bare(), &["for-each-ref", "refs/heads/"]),
         branches
     );
+}
+
+/// A tag and a branch are kept in 255 characters, and git lets a source have
+/// longer ones. What is named by such a one is left out by name, with the
+/// reason, and the rest comes.
+#[tokio::test]
+async fn a_name_too_long_to_keep_is_said_to_be_too_long() {
+    let long = ["part"; 60].join("/");
+    let release = |tag: &str| {
+        serde_json::json!({
+            "tag_name": tag, "name": "a release", "description": null,
+            "created_at": "2024-01-05T00:00:00Z", "released_at": null, "author": null,
+            "assets": {"count": 0, "sources": [], "links": []}
+        })
+    };
+    let source = Source::start().await;
+    source.list(
+        &format!("{GITLAB}/releases"),
+        serde_json::json!([release(&long), release("v1")]),
+    );
+    let target = Target::new().await;
+    let stats = target.import(&source, "gitlab").await.expect("the import");
+    assert_eq!(stats.releases_imported, 1, "{stats:?}");
+    let refused = &stats.releases_failed;
+    assert_eq!(refused.len(), 1, "{stats:?}");
+    assert_eq!(refused[0].tag_name, long);
+    assert!(
+        refused[0].reason.contains("255 characters"),
+        "{}",
+        refused[0].reason
+    );
+
+    let source = Source::start().await;
+    let head = source.commit("theirs.txt", "theirs\n", "refs/pull/7/head");
+    source.commit("more.txt", "more\n", "refs/pull/8/head");
+    let mut onto_it = a_fork_pull_request(7, "open", &source.main(), &head);
+    onto_it["base"]["ref"] = long.clone().into();
+    let mut from_it = a_fork_pull_request(8, "open", &source.main(), &head);
+    from_it["head"]["ref"] = long.into();
+    source.list(
+        &format!("{GITHUB}/pulls"),
+        serde_json::json!([onto_it, from_it]),
+    );
+    let target = Target::new().await;
+    let stats = target.import(&source, "github").await.expect("the import");
+    assert_eq!(target.pull_request(8).await.head_branch, "pr-8/head");
+    let refused = &stats.prs_failed;
+    assert_eq!(refused.len(), 1, "{stats:?}");
+    assert!(
+        refused[0].reason.contains("255 characters"),
+        "{}",
+        refused[0].reason
+    );
+}
+
+/// GitHub and Gitea give a release nobody named an empty name, and GitLab
+/// none. It is called by its tag there, and here.
+#[tokio::test]
+async fn a_release_without_a_name_is_called_by_its_tag() {
+    let source = Source::start().await;
+    source.list(
+        &format!("{GITHUB}/releases"),
+        serde_json::json!([{
+            "id": 10, "tag_name": "v1", "name": "", "body": null, "draft": false,
+            "prerelease": false, "created_at": "2024-01-05T00:00:00Z",
+            "published_at": null, "assets": [], "author": null
+        }]),
+    );
+    let target = Target::new().await;
+    let stats = target.import(&source, "github").await.expect("the import");
+    assert_eq!(stats.releases_imported, 1, "{stats:?}");
+    let release =
+        rg_db::ops::release_ops::find_by_repo_and_tag(&target.db, target.repo_id().await, "v1")
+            .await
+            .unwrap()
+            .expect("the release");
+    assert_eq!(release.title, "v1");
+}
+
+/// A title that is too long is cut, and the notes begin with the whole of it,
+/// unless that makes them longer than notes may be.
+#[tokio::test]
+async fn a_release_with_a_title_too_long_is_not_lost() {
+    let source = Source::start().await;
+    let long = "t".repeat(300);
+    let release = |id: i64, notes: String| {
+        serde_json::json!({
+            "id": id, "tag_name": format!("v{id}"), "name": long, "body": notes, "draft": false,
+            "prerelease": false, "created_at": "2024-01-05T00:00:00Z",
+            "published_at": null, "assets": [], "author": null
+        })
+    };
+    let full = "n".repeat(65_536);
+    source.list(
+        &format!("{GITHUB}/releases"),
+        serde_json::json!([release(1, "notes".into()), release(2, full.clone())]),
+    );
+    let target = Target::new().await;
+    let stats = target.import(&source, "github").await.expect("the import");
+    assert_eq!(stats.releases_imported, 2, "{stats:?}");
+    let repo_id = target.repo_id().await;
+    for (tag, notes) in [("v1", format!("{long}\n\nnotes")), ("v2", full)] {
+        let release = rg_db::ops::release_ops::find_by_repo_and_tag(&target.db, repo_id, tag)
+            .await
+            .unwrap()
+            .expect("the release");
+        assert_eq!(release.title, format!("{}…", "t".repeat(254)));
+        assert_eq!(release.body, Some(notes), "{tag}");
+    }
 }
 
 /// Two imports into one repository take turns, so the second one finds what the
@@ -1036,7 +1461,7 @@ async fn ci_of_an_imported_fork_waits_for_an_approval_of_the_commit() {
         target.repo_id().await,
         &pr.head_branch,
         Some(&next),
-        |_| std::future::ready(Ok(())),
+        |_| std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands)),
     )
     .await
     .expect("a push to the branch");
@@ -1149,7 +1574,7 @@ async fn a_fork_pull_request_is_not_taken_for_the_branch_of_its_name() {
             target.repo_id().await,
             "feature",
             Some(&ours),
-            |_| std::future::ready(Ok(())),
+            |_| std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands)),
         )
         .await
         .expect("a push to `feature`");

@@ -568,6 +568,12 @@ pub async fn create(db: &DatabaseConnection, model: RepoActiveModel) -> Result<R
 /// as `(oid, size)`. Nobody can find the repository without all of them, so
 /// nobody can fork it, or pull from it, half filled (card_a4d189b0974c).
 ///
+/// `owner_id` of a repository in an organization is the owner the organization
+/// names when the row is written, whatever the caller put there: that account
+/// may have left, and its repositories been handed over, since the caller
+/// looked (card_8f62efb07651). Whoever goes on with the repository takes the
+/// owner from the row that is returned.
+///
 /// An error that is not [`crate::CommitOutcomeUnknown`] leaves no row.
 pub async fn create_with_lfs_objects(
     db: &DatabaseConnection,
@@ -582,7 +588,7 @@ pub async fn create_with_lfs_objects(
 
 async fn create_once(
     db: &DatabaseConnection,
-    model: RepoActiveModel,
+    mut model: RepoActiveModel,
     objects: Vec<(String, i64)>,
 ) -> Result<Repo> {
     let address = match (&model.owner_id, &model.org_id, &model.name) {
@@ -599,7 +605,15 @@ async fn create_once(
         _ => None,
     };
     let transaction = db.begin().await.context("db: begin create repo")?;
-    // The row first: it takes the owner's account through its foreign key, and
+    // The organization before the account it names, so that a handover is either
+    // over and seen here or finds this row.
+    if let ActiveValue::Set(Some(org_id)) = model.org_id {
+        super::org_ops::lock_org(&transaction, org_id).await?;
+        if let Some(org) = super::org_ops::recorded_owner(&transaction, org_id).await? {
+            model.owner_id = Set(org);
+        }
+    }
+    // The row next: it takes the owner's account through its foreign key, and
     // a transfer to the same address holds that account when it comes for the
     // redirect ([`crate::namespace_locks`]).
     let repo = model
@@ -812,7 +826,21 @@ pub async fn soft_delete_unless_mirror_syncing(
     stale_before: DateTimeUtc,
 ) -> Result<RepositoryRetirement> {
     crate::contention::retry_transaction("retire a repository", || {
-        soft_delete_unless_mirror_syncing_once(db, id, stale_before)
+        soft_delete_unless_mirror_syncing_once(db, id, stale_before, None)
+    })
+    .await
+}
+
+/// [`soft_delete_unless_mirror_syncing`] together with the line about it in the
+/// audit log: both, or neither. A deletion that is refused writes no line.
+pub async fn soft_delete_with_audit(
+    db: &DatabaseConnection,
+    id: i64,
+    stale_before: DateTimeUtc,
+    audit: &super::audit_log_ops::AuditEntry,
+) -> Result<RepositoryRetirement> {
+    crate::contention::retry_transaction("retire a repository", || {
+        soft_delete_unless_mirror_syncing_once(db, id, stale_before, Some(audit))
     })
     .await
 }
@@ -821,6 +849,7 @@ async fn soft_delete_unless_mirror_syncing_once(
     db: &DatabaseConnection,
     id: i64,
     stale_before: DateTimeUtc,
+    audit: Option<&super::audit_log_ops::AuditEntry>,
 ) -> Result<RepositoryRetirement> {
     let transaction = db
         .begin()
@@ -926,6 +955,7 @@ async fn soft_delete_unless_mirror_syncing_once(
         &[],
     )
     .await?;
+    super::audit_log_ops::insert_with(&transaction, audit).await?;
     transaction
         .commit()
         .await
