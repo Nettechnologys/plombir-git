@@ -1,7 +1,7 @@
 //! Database operations for CI/CD pipelines.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::sea_query::{Alias, Expr, Func, OnConflict, SimpleExpr};
 use sea_orm::*;
 
 use crate::entities::{
@@ -984,6 +984,23 @@ pub struct JobLogSlice {
     pub total_length: Option<i64>,
 }
 
+/// `limit` characters of the stored base from the zero-based `offset`.
+///
+/// Built from sea-query's own nodes, so each backend gets its own bind marker:
+/// a `?` in a custom expression reaches PostgreSQL as written, a syntax error.
+/// The positions are bound as `i32` because PostgreSQL's `substr` takes
+/// `integer` and has no `bigint` overload. No backend lets this
+/// column hold `i32::MAX` characters, so a position clamped to it still reads
+/// past the end.
+fn job_log_base_slice(offset: i64, limit: i64) -> SimpleExpr {
+    let position = |value: i64| Expr::value(i32::try_from(value).unwrap_or(i32::MAX));
+    Func::cust(Alias::new("substr"))
+        .arg(Expr::col(pipeline_job::Column::Log))
+        .arg(position(offset.saturating_add(1)))
+        .arg(position(limit))
+        .into()
+}
+
 /// Offset and limit count Unicode characters. Fetch the legacy base by SQL
 /// substring and only the append-only chunks overlapping the requested range.
 pub async fn get_job_log_slice(
@@ -1013,10 +1030,7 @@ pub async fn get_job_log_slice(
     let Some(base) = pipeline_job::Entity::find_by_id(job_id)
         .select_only()
         .column(pipeline_job::Column::StageId)
-        .column_as(
-            Expr::cust_with_values("substr(log, ?, ?)", [offset + 1, limit]),
-            "content",
-        )
+        .column_as(job_log_base_slice(offset, limit), "content")
         .column_as(Expr::col(pipeline_job::Column::LogLength), "total_length")
         .into_model::<BaseSlice>()
         .one(&tx)

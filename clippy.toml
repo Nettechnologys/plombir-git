@@ -2,6 +2,10 @@
 # and size budgets and the YAML 1.2 scalar rules. A direct parser call elsewhere
 # would bypass all of them, so the parser's entry points are disallowed here and
 # allowed in that one module.
+#
+# A sea-query custom expression with values reads the backend's own bind marker:
+# `?` on SQLite and MySQL, `$1` on PostgreSQL. No single string works on all
+# three, and the SQLite tests cannot tell.
 disallowed-methods = [
     { path = "serde_saphyr::from_str", reason = "use rg_core::yaml::from_str" },
     { path = "serde_saphyr::from_str_with_options", reason = "use rg_core::yaml::from_str" },
@@ -14,4 +18,7 @@ disallowed-methods = [
     { path = "serde_saphyr::read", reason = "use rg_core::yaml::from_str" },
     { path = "serde_saphyr::read_with_options", reason = "use rg_core::yaml::from_str" },
     { path = "serde_saphyr::to_string", reason = "use rg_core::yaml::to_string" },
+    { path = "sea_query::Expr::cust_with_values", reason = "its bind marker is backend-specific; build the expression with Func::cust and Expr::value" },
+    { path = "sea_query::Expr::cust_with_expr", reason = "its bind marker is backend-specific; build the expression with Func::cust and Expr::value" },
+    { path = "sea_query::Expr::cust_with_exprs", reason = "its bind marker is backend-specific; build the expression with Func::cust and Expr::value" },
 ]

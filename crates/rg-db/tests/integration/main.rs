@@ -37,6 +37,7 @@ mod passkey_counter_compare_and_swap;
 mod password_reset_token_single_use;
 mod repositories_namespace_rebuild;
 mod runner_retirement_convergence;
+mod server_dialects;
 mod server_migration_serialization;
 mod totp_step_single_use;
 mod unique_conflict_classification;
