@@ -20,6 +20,7 @@ import {
 import {
 	change,
 	check,
+	click,
 	element,
 	input,
 	renderComponent,
@@ -247,7 +248,7 @@ describe('a pipeline waiting for its concurrency group', () => {
 			routePipelines.list.mockResolvedValue({ data: [pipeline], pagination: { total_pages: 1 } });
 			routePipelines.get.mockResolvedValue({ pipeline, stages: [] });
 			rendered = await renderComponent(PipelinesPage);
-			rendered.container.querySelector<HTMLElement>('.pipeline-msg')?.click();
+			await click(element(rendered.container, '.pipeline-item'));
 			await vi.waitFor(() =>
 				expect(rendered?.container.querySelector('.detail-info')).not.toBeNull(),
 			);
