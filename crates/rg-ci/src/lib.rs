@@ -1646,7 +1646,7 @@ async fn create_variant_jobs(
                 .unwrap_or(DEFAULT_ALLOW_FAILURE),
             job_config.timeout_seconds,
             job_when(job_config),
-            job_config.condition.as_deref(),
+            shown_condition(job_config).as_deref(),
         )
         .await?;
         if let Some(display_name) = &fields.display_name {
@@ -1718,32 +1718,44 @@ async fn create_variant_jobs(
             )),
             None => None,
         };
+        // The job's own `if:` and that of every call it came through, each
+        // answered now or kept for when the jobs it asks about have finished.
+        let needs = condition_needs(job_config);
         let condition_context =
-            || job_condition_context(rows, &variant.variables, &variant.coordinates);
-        // A condition that reads what a needed job left, or how the needed
-        // jobs ended, has no answer yet; any other is answered now, as it
-        // always was.
-        let deferred_condition = job_config.condition.as_deref().filter(|condition| {
-            condition::reads_needs(condition) || !condition::status_functions(condition).is_empty()
-        });
-        let should_run = match job_config.condition.as_deref() {
-            Some(condition) if deferred_condition.is_none() => {
-                condition::evaluate_condition(condition, &condition_context())?
-            }
-            _ => true,
-        };
-        let needs = job_needs(job_config);
-        if should_run && !needs.is_empty() {
+            job_condition_context(rows, &variant.variables, &variant.coordinates);
+        let own =
+            condition_when_written(job_config.condition.as_deref(), &needs, &condition_context)?;
+        let call_context = job_condition_context(rows, &Default::default(), &Default::default());
+        let mut should_run = own != Some(false);
+        let mut calls = Vec::with_capacity(job_config.calls.len());
+        for call in &job_config.calls {
+            let answer =
+                condition_when_written(call.condition.as_deref(), &call.needs, &call_context)?;
+            should_run &= answer != Some(false);
+            calls.push(config::CallGate {
+                condition: call.condition.clone().filter(|_| answer.is_none()),
+                ..call.clone()
+            });
+        }
+        let waits =
+            !job_needs(job_config).is_empty() || calls.iter().any(|call| !call.needs.is_empty());
+        if should_run && waits {
             // Held until its stage is reached: then it runs, or is skipped
             // because its condition is false or a job it needs was skipped.
             // Its environment is attached only if it runs, so a job that is
             // skipped never asks anyone for an approval.
+            let condition = job_config.condition.clone().filter(|_| own.is_none());
+            let reads_context =
+                condition.is_some() || calls.iter().any(|call| call.condition.is_some());
             let held = HeldJob {
-                condition: deferred_condition.map(str::to_owned),
+                condition,
                 needs,
-                context: deferred_condition
-                    .map(|_| condition_context().into_iter().collect())
-                    .unwrap_or_default(),
+                calls,
+                context: if reads_context {
+                    condition_context.into_iter().collect()
+                } else {
+                    Default::default()
+                },
                 environment: environment.as_ref().map(|(name, _)| (*name).to_owned()),
             };
             rg_db::ops::pipeline_condition_ops::set_deferred_condition(
@@ -1788,6 +1800,11 @@ struct DeferredMatrixJob {
     action_templates: Option<config::ActionJobTemplates>,
     steps: Option<Vec<rg_process::ci_steps::StepSpec>>,
     job_context: Option<rg_process::ci_steps::JobContext>,
+    /// Absent from a row written before a call's `if:` was read.
+    #[serde(default)]
+    calls: Vec<config::CallGate>,
+    #[serde(default)]
+    needs_of_caller: bool,
     matrix: matrix::MatrixSpec,
     strategy: Option<matrix::MatrixStrategy>,
 }
@@ -1799,6 +1816,8 @@ impl DeferredMatrixJob {
             action_templates: job_config.action_templates.clone(),
             steps: job_config.steps.clone(),
             job_context: job_config.job_context.clone(),
+            calls: job_config.calls.clone(),
+            needs_of_caller: job_config.needs_of_caller,
             matrix: spec.clone(),
             strategy: job_config.matrix_strategy,
         }
@@ -1809,6 +1828,8 @@ impl DeferredMatrixJob {
             action_templates: self.action_templates,
             steps: self.steps,
             job_context: self.job_context,
+            calls: self.calls,
+            needs_of_caller: self.needs_of_caller,
             actions_matrix: Some(self.matrix),
             matrix_strategy: self.strategy,
             ..self.config
@@ -1840,7 +1861,7 @@ async fn create_deferred_matrix_job(
         job_config.allow_failure.unwrap_or(DEFAULT_ALLOW_FAILURE),
         job_config.timeout_seconds,
         None,
-        job_config.condition.as_deref(),
+        shown_condition(job_config).as_deref(),
     )
     .await?;
     let stored = serde_json::to_string(&DeferredMatrixJob::of(job_config, spec))
@@ -1973,32 +1994,105 @@ async fn fail_deferred_matrix(
     rg_db::ops::pipeline_matrix_ops::fail_deferred_job(db, placeholder, &log).await
 }
 
-/// The `when_condition` a job's row is written with: its own `when:`, or —
-/// for a job whose `if:` may be true after a job it needs failed —
-/// [`rg_db::ops::pipeline_ops::RUNS_AFTER_FAILURE_WHEN`], which keeps it from
-/// being skipped with the rest of the stages after a failed one. Only a job
-/// that lists `needs:` may name a status function other than `success()`, so
-/// only one that is held gets it.
-fn job_when(job_config: &config::JobConfig) -> Option<&str> {
-    if job_config
+/// Every `if:` that decides a job: those of the calls it came through,
+/// outermost first, then its own.
+fn job_conditions(job_config: &config::JobConfig) -> impl Iterator<Item = &str> + '_ {
+    job_config
+        .calls
+        .iter()
+        .filter_map(|call| call.condition.as_deref())
+        .chain(job_config.condition.as_deref())
+}
+
+/// The condition a job's row shows: its own, joined to those of the calls it
+/// came through. Shown, never evaluated — each is read in its own scope.
+fn shown_condition(job_config: &config::JobConfig) -> Option<String> {
+    let conditions = job_conditions(job_config).collect::<Vec<_>>();
+    match conditions.as_slice() {
+        [] => None,
+        [only] => Some((*only).to_owned()),
+        several => Some(
+            several
+                .iter()
+                .map(|condition| format!("({condition})"))
+                .collect::<Vec<_>>()
+                .join(" && "),
+        ),
+    }
+}
+
+/// Answer an `if:` as its job's row is written, or `None` when only the jobs
+/// it needs can: it reads what they leave or asks how they ended.
+///
+/// Every condition decided with the graph is decided here, so nothing but
+/// `needs` can put one off. Without `needs` nobody failed, which is the answer
+/// of every status function (card_9f2355c9bdf0).
+fn condition_when_written(
+    condition: Option<&str>,
+    needs: &std::collections::BTreeMap<String, String>,
+    context: &std::collections::HashMap<String, String>,
+) -> Result<Option<bool>> {
+    let Some(condition) = condition else {
+        return Ok(Some(true));
+    };
+    if !needs.is_empty()
+        && (condition::reads_needs(condition) || !condition::status_functions(condition).is_empty())
+    {
+        return Ok(None);
+    }
+    condition::evaluate_condition(condition, context).map(Some)
+}
+
+/// The `if:` that may be true after a job it asks about failed: the job's own,
+/// or that of a call it came through. One that needs nothing in its own file
+/// asks about nobody, and is answered with the graph.
+fn condition_after_failure(job_config: &config::JobConfig) -> Option<&str> {
+    let own = job_config
         .condition
         .as_deref()
-        .is_some_and(condition::runs_after_failure)
-    {
+        .filter(|_| !condition_needs(job_config).is_empty());
+    job_config
+        .calls
+        .iter()
+        .filter(|call| !call.needs.is_empty())
+        .filter_map(|call| call.condition.as_deref())
+        .chain(own)
+        .find(|condition| condition::runs_after_failure(condition))
+}
+
+/// The `when_condition` a job's row is written with: its own `when:`, or —
+/// for a job with a [`condition_after_failure`] —
+/// [`rg_db::ops::pipeline_ops::RUNS_AFTER_FAILURE_WHEN`], which keeps it from
+/// being skipped with the rest of the stages after a failed one.
+fn job_when(job_config: &config::JobConfig) -> Option<&str> {
+    if condition_after_failure(job_config).is_some() {
         Some(rg_db::ops::pipeline_ops::RUNS_AFTER_FAILURE_WHEN)
     } else {
         job_config.when.as_deref()
     }
 }
 
-/// The `needs:` of a job of steps: alias in its expressions → job name in the
-/// pipeline. Empty for a native job and for one that needs nothing.
+/// The jobs a job of steps waits for: alias in its expressions → job name in
+/// the pipeline. Empty for a native job and for one that needs nothing.
+///
+/// Not what its `if:` speaks of: that is [`condition_needs`].
 fn job_needs(job_config: &config::JobConfig) -> std::collections::BTreeMap<String, String> {
     job_config
         .job_context
         .as_ref()
         .map(|context| context.needs.clone())
         .unwrap_or_default()
+}
+
+/// The jobs a job's own `if:` asks about, whether it says `success()` or
+/// leaves it unsaid: those it needs in the file it is written in. A root of a
+/// called workflow needs none there, and only waits for its caller's.
+fn condition_needs(job_config: &config::JobConfig) -> std::collections::BTreeMap<String, String> {
+    if job_config.needs_of_caller {
+        Default::default()
+    } else {
+        job_needs(job_config)
+    }
 }
 
 /// What decides whether a job that lists `needs:` runs, once they have
@@ -2010,8 +2104,14 @@ struct HeldJob {
     /// The job's `if:` when it reads what a needed job left; `None` when it
     /// has none, or one already answered when the graph was written.
     condition: Option<String>,
+    /// [`condition_needs`], not everything the job waits for.
     needs: std::collections::BTreeMap<String, String>,
-    /// What `condition` reads besides `needs.*` — `github.*`, `env.*`,
+    /// The calls of reusable workflows the job came through, each with its
+    /// `if:` when that is still to be answered. Absent from a row written
+    /// before a call's `if:` was read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    calls: Vec<config::CallGate>,
+    /// What the conditions read besides `needs.*` — `github.*`, `env.*`,
     /// `matrix.*` — as they were for this job when the graph was written.
     context: std::collections::BTreeMap<String, String>,
     /// The environment the job names, attached only once it may run.
@@ -2036,9 +2136,140 @@ fn skipped_need(
         .cloned()
 }
 
+/// One of the conditions a held job waits for: its own, or that of a call it
+/// came through, read by the names and the `needs:` of the job that wrote it.
+struct ConditionScope<'a> {
+    condition: Option<&'a str>,
+    needs: &'a std::collections::BTreeMap<String, String>,
+    /// The calling job whose condition this is; `None` for the job's own.
+    call: Option<&'a str>,
+    /// The call the condition's workflow was brought by. Its status functions
+    /// speak of the jobs of that workflow: what ran before the call was the
+    /// call's to judge.
+    within: Option<&'a str>,
+}
+
+/// What a [`ConditionScope`] says, with the log line of a job it stops.
+enum ScopeVerdict {
+    Run,
+    Skip(String),
+    Fail(String),
+}
+
+impl HeldJob {
+    /// Every condition that has to hold, from the outermost call inwards.
+    fn scopes(&self) -> Vec<ConditionScope<'_>> {
+        let mut within = None;
+        let mut scopes = Vec::with_capacity(self.calls.len() + 1);
+        for call in &self.calls {
+            scopes.push(ConditionScope {
+                condition: call.condition.as_deref(),
+                needs: &call.needs,
+                call: Some(call.job.as_str()),
+                within,
+            });
+            within = Some(call.job.as_str());
+        }
+        scopes.push(ConditionScope {
+            condition: self.condition.as_deref(),
+            needs: &self.needs,
+            call: None,
+            within,
+        });
+        scopes
+    }
+}
+
+/// Answer one condition of a held job, now that the jobs it asks about have
+/// finished.
+async fn decide_scope(
+    db: &sea_orm::DatabaseConnection,
+    pipeline_id: i64,
+    scope: &ConditionScope<'_>,
+    context: &std::collections::BTreeMap<String, String>,
+) -> Result<ScopeVerdict> {
+    let needed = rg_db::ops::pipeline_step_ops::needs_context(db, pipeline_id, scope.needs).await?;
+    // A condition that names a status function decides for itself how the
+    // jobs it needs ended — `failure()` runs after one failed, `always()`
+    // after one was skipped — as on GitHub. Any other is `success() && …`.
+    let names_status = scope
+        .condition
+        .is_some_and(|condition| !condition::status_functions(condition).is_empty());
+    let implied = !names_status;
+    // For a plain job the stage answers for a failure: it is not reached after
+    // one. A call that runs after a failure takes its jobs past that, so there
+    // each `success()` left unsaid is asked outright.
+    let through_a_call = scope.call.is_some() || scope.within.is_some();
+    let ancestors = if names_status || (implied && through_a_call) {
+        let mut ancestors =
+            rg_db::ops::pipeline_step_ops::ancestor_results(db, pipeline_id, scope.needs).await?;
+        if let Some(call) = scope.within {
+            let brought = format!("{call}/");
+            ancestors.retain(|name, _| name.starts_with(&brought));
+        }
+        ancestors
+    } else {
+        Default::default()
+    };
+    let (who, whose) = match scope.call {
+        Some(call) => (
+            format!("`{call}`, the job that calls this workflow,"),
+            format!(" of `{call}`, the job that calls this workflow,"),
+        ),
+        None => ("this one".to_owned(), String::new()),
+    };
+    if implied {
+        if let Some(alias) = skipped_need(scope.needs, &needed) {
+            return Ok(ScopeVerdict::Skip(format!(
+                "Skipped: `{alias}`, a job {who} needs, was skipped.\n"
+            )));
+        }
+        if let Some((name, result)) = ancestors
+            .iter()
+            .find(|(_, result)| matches!(result.as_str(), "failure" | "cancelled"))
+        {
+            return Ok(ScopeVerdict::Skip(format!(
+                "Skipped: `{name}`, a job {who} needs, ended in {result}.\n"
+            )));
+        }
+    }
+    let Some(condition) = scope.condition else {
+        return Ok(ScopeVerdict::Run);
+    };
+    // A call's condition reads the event and nothing of the job it brings.
+    let mut context = context
+        .iter()
+        .filter(|(name, _)| scope.call.is_none() || name.starts_with("github."))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+    for (alias, needed_job) in &needed {
+        context.insert(format!("needs.{alias}.result"), needed_job.result.clone());
+        for (name, value) in &needed_job.outputs {
+            context.insert(format!("needs.{alias}.outputs.{name}"), value.clone());
+        }
+    }
+    let decided = if names_status {
+        let status = condition::JobStatus {
+            any_failed: ancestors.values().any(|result| result == "failure"),
+            all_succeeded: ancestors.values().all(|result| result == "success"),
+        };
+        condition::evaluate_job_condition(condition, &context, status)
+    } else {
+        condition::evaluate_condition(condition, &context)
+    };
+    Ok(match decided {
+        Ok(true) => ScopeVerdict::Run,
+        Ok(false) => ScopeVerdict::Skip(format!("Skipped: `if: {condition}`{whose} is false.\n")),
+        Err(error) => ScopeVerdict::Fail(format!(
+            "`if: {condition}`{whose} could not be evaluated: {error:#}\n"
+        )),
+    })
+}
+
 /// Decide a job held until the jobs it needs have finished, now that its stage
-/// is reached: skip it when one of them was skipped or its `if:` is false, and
-/// otherwise release it to run, attaching its environment.
+/// is reached: skip it when one of them was skipped, or when its `if:` or that
+/// of a call it came through is false, and otherwise release it to run,
+/// attaching its environment.
 ///
 /// A condition with no answer, or an environment that is gone, is the
 /// workflow's to fix: the job fails with the reason in its log, rather than the
@@ -2061,54 +2292,13 @@ pub async fn decide_deferred_condition(
     let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, stage.pipeline_id)
         .await?
         .with_context(|| format!("pipeline {} of a held job is gone", stage.pipeline_id))?;
-    let needed = rg_db::ops::pipeline_step_ops::needs_context(db, pipeline.id, &held.needs).await?;
-    // A condition that names a status function decides for itself how the
-    // jobs it needs ended — `failure()` runs after one failed, `always()`
-    // after one was skipped — as on GitHub. Any other is `success() && …`.
-    let status = match held.condition.as_deref() {
-        Some(condition) if !condition::status_functions(condition).is_empty() => {
-            let ancestors =
-                rg_db::ops::pipeline_step_ops::ancestor_results(db, pipeline.id, &held.needs)
-                    .await?;
-            Some(condition::JobStatus {
-                any_failed: ancestors.values().any(|result| result == "failure"),
-                all_succeeded: ancestors.values().all(|result| result == "success"),
-            })
-        }
-        _ => None,
-    };
-    if status.is_none() {
-        if let Some(alias) = skipped_need(&held.needs, &needed) {
-            let log = format!("Skipped: `{alias}`, a job this one needs, was skipped.\n");
-            return pipeline_condition_ops::settle_held_job(db, job, "skipped", &log).await;
-        }
-    }
-    if let Some(condition) = held.condition.as_deref() {
-        let mut context = held
-            .context
-            .into_iter()
-            .collect::<std::collections::HashMap<_, _>>();
-        for (alias, needed_job) in &needed {
-            context.insert(format!("needs.{alias}.result"), needed_job.result.clone());
-            for (name, value) in &needed_job.outputs {
-                context.insert(format!("needs.{alias}.outputs.{name}"), value.clone());
-            }
-        }
-        let decided = match status {
-            Some(status) => condition::evaluate_job_condition(condition, &context, status),
-            None => condition::evaluate_condition(condition, &context),
+    for scope in held.scopes() {
+        let (settled, log) = match decide_scope(db, pipeline.id, &scope, &held.context).await? {
+            ScopeVerdict::Run => continue,
+            ScopeVerdict::Skip(log) => ("skipped", log),
+            ScopeVerdict::Fail(log) => ("failed", log),
         };
-        match decided {
-            Ok(true) => {}
-            Ok(false) => {
-                let log = format!("Skipped: `if: {condition}` is false.\n");
-                return pipeline_condition_ops::settle_held_job(db, job, "skipped", &log).await;
-            }
-            Err(error) => {
-                let log = format!("`if: {condition}` could not be evaluated: {error:#}\n");
-                return pipeline_condition_ops::settle_held_job(db, job, "failed", &log).await;
-            }
-        }
+        return pipeline_condition_ops::settle_held_job(db, job, settled, &log).await;
     }
     let environment = held.environment.as_deref();
     let released = pipeline_condition_ops::release_deferred_job(db, job, |tx| async move {
@@ -2594,7 +2784,7 @@ fn validate_execution_semantics(config: &CiConfig) -> Result<()> {
             // client-facing render would drop.
             // A job that needs others is decided once they have finished,
             // and may read what they left (see `hold_job`).
-            let validated = if job_needs(job).is_empty() {
+            let validated = if condition_needs(job).is_empty() {
                 crate::condition::validate_condition(condition)
             } else {
                 crate::condition::validate_job_condition(condition)
@@ -2604,14 +2794,23 @@ fn validate_execution_semantics(config: &CiConfig) -> Result<()> {
                     "job '{name}' has an unsupported if condition: {error:#}"
                 )));
             }
-            // A matrix read from a needed job's outputs is expanded only once
-            // that job succeeded; after a failure it has no variants to run.
-            if condition::runs_after_failure(condition)
-                && job
-                    .actions_matrix
-                    .as_ref()
-                    .is_some_and(|spec| !spec.needs_outputs().is_empty())
-            {
+            // A native job waits for whole stages, and is skipped after a
+            // failed one whatever its condition says.
+            if job.steps.is_none() && condition::runs_after_failure(condition) {
+                return Err(rg_core::error::invalid_request(format!(
+                    "job '{name}' has an unsupported if condition: {condition}: of the status \
+                     functions only success() is available to a job of a native pipeline"
+                )));
+            }
+        }
+        // A matrix read from a needed job's outputs is expanded only once
+        // that job succeeded; after a failure it has no variants to run.
+        if job
+            .actions_matrix
+            .as_ref()
+            .is_some_and(|spec| !spec.needs_outputs().is_empty())
+        {
+            if let Some(condition) = condition_after_failure(job) {
                 return Err(rg_core::error::invalid_request(format!(
                     "job '{name}' has an unsupported if condition: {condition} asks it to run \
                      after a job it needs failed, and its matrix is read from the outputs of a \
@@ -3878,6 +4077,12 @@ fn try_read_gitea_workflows(
                     *needed = format!("{wf_prefix}/{needed}");
                 }
             }
+            for call in &mut job.calls {
+                call.job = format!("{wf_prefix}/{}", call.job);
+                for needed in call.needs.values_mut() {
+                    *needed = format!("{wf_prefix}/{needed}");
+                }
+            }
             // Prefix stage names too
             if let Some(ref stage) = job.stage {
                 job.stage = Some(format!("{}/{}", wf_prefix, stage));
@@ -4617,6 +4822,8 @@ mod matrix_tests {
             action_templates: None,
             steps: None,
             job_context: None,
+            calls: Vec::new(),
+            needs_of_caller: false,
             actions_matrix: None,
             matrix_strategy: None,
         }
@@ -5329,6 +5536,39 @@ mod matrix_tests {
             jobs,
             vec!["build".to_string(), "check".to_string()],
             "every job the author committed must reach the pipeline, or the run proves nothing"
+        );
+    }
+
+    /// card_9f2355c9bdf0 (F3): the native format has no `needs`, so every
+    /// condition is decided when the pipeline is written — one that names
+    /// `success()` too. It used to be set aside for good, and the job ran.
+    #[tokio::test]
+    async fn a_native_condition_with_success_is_decided_with_the_pipeline() {
+        let (temp, sha, db, user, repo) = concurrency_fixture(
+            b"gated:\n  if: success() && github.ref == 'refs/heads/never'\n  script: [echo deploy]\nopen:\n  if: success() && github.ref == 'refs/heads/main'\n  script: [echo open]\n",
+            "native-success-condition.db",
+        )
+        .await;
+        let pipeline_id = trigger_pipeline_with_barrier(
+            concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push"),
+            &CiNotifications::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|job| (job.name, job.status))
+            .collect::<Vec<_>>();
+        jobs.sort();
+        assert_eq!(
+            jobs,
+            [
+                ("gated".to_string(), "skipped".to_string()),
+                ("open".to_string(), "pending".to_string()),
+            ]
         );
     }
 
@@ -13795,6 +14035,578 @@ jobs:
                 );
             }
             assert_eq!(status, pipeline, "build={build} test={test}");
+        }
+    }
+
+    /// card_9f2355c9bdf0 (F3): `success()` in the `if:` of a job that needs no
+    /// other is true and nothing more — the rest of the condition still
+    /// decides. The condition used to be set aside for a moment that never
+    /// comes for such a job, which then ran on every branch.
+    #[tokio::test]
+    async fn a_status_function_without_needs_does_not_set_the_condition_aside() {
+        let (jobs, status, _db, _temp) = run_pipeline_on(
+            "on: push\njobs:\n  gated:\n    if: success() && github.ref == 'refs/heads/never'\n    steps:\n      - run: echo DEPLOYED\n  wrapped:\n    if: ${{ success() && github.ref == 'refs/heads/never' }}\n    steps:\n      - run: echo DEPLOYED\n  open:\n    if: success() && github.ref == 'refs/heads/main'\n    steps:\n      - run: echo open\n",
+            "push",
+            None,
+        )
+        .await;
+        for (name, expected) in [
+            ("build/gated", "skipped"),
+            ("build/wrapped", "skipped"),
+            ("build/open", "success"),
+        ] {
+            assert_eq!(jobs[name].status, expected, "{name}: {:?}", jobs[name].log);
+        }
+        assert_eq!(status, "success");
+    }
+
+    const GATED_CALLED: &str = "on: workflow_call\njobs:\n  ship:\n    steps:\n      - run: echo DEPLOYED\n  own:\n    if: github.ref == 'refs/heads/main'\n    steps:\n      - run: echo own\n  shut:\n    if: github.ref == 'refs/heads/never'\n    steps:\n      - run: echo shut\n  cleanup:\n    needs: ship\n    if: always()\n    steps:\n      - run: echo cleanup\n";
+
+    /// card_9f2355c9bdf0 (F4): the `if:` of a job that calls a reusable
+    /// workflow decides every job the call brings — the one with a condition
+    /// of its own, and the `always()` one after a skipped sibling — through
+    /// the embedded runner. True, it leaves each to its own condition.
+    #[tokio::test]
+    async fn a_calling_jobs_condition_decides_every_job_it_brings() {
+        for (branch, ship, own, cleanup) in [
+            ("never", "skipped", "skipped", "skipped"),
+            ("main", "success", "success", "success"),
+        ] {
+            for condition in [
+                format!("github.ref == 'refs/heads/{branch}'"),
+                format!("success() && github.ref == 'refs/heads/{branch}'"),
+            ] {
+                let caller = format!(
+                    "on: push\njobs:\n  deploy:\n    if: {condition}\n    uses: ./.gitea/workflows/called.yml\n"
+                );
+                let (jobs, pipeline, _db, _temp) = run_workflows_for(
+                    &[("build.yml", &caller), ("called.yml", GATED_CALLED)],
+                    TestEvent::on("push", None),
+                )
+                .await;
+                for (name, expected) in [
+                    ("build/deploy/ship", ship),
+                    ("build/deploy/own", own),
+                    ("build/deploy/shut", "skipped"),
+                    ("build/deploy/cleanup", cleanup),
+                ] {
+                    assert_eq!(
+                        jobs[name].status, expected,
+                        "{condition}: {name}: {:?}",
+                        jobs[name].log
+                    );
+                }
+                assert_eq!(pipeline.status, "success", "{condition}");
+            }
+        }
+    }
+
+    /// A call whose own `needs:` did not succeed brings nothing, even a job
+    /// that says `always()`: the call itself was skipped. `always()` on the
+    /// call runs it after the failure, and each condition reads the jobs of
+    /// the file it is written in — `needs.probe` is the caller's.
+    #[tokio::test]
+    async fn a_call_runs_only_when_the_calling_job_would() {
+        let called = "on: workflow_call\njobs:\n  ship:\n    steps:\n      - run: echo DEPLOYED\n  cleanup:\n    needs: ship\n    if: always()\n    steps:\n      - run: echo cleanup\n";
+        let caller = "on: push\njobs:\n  probe:\n    outputs:\n      deploy: ${{ steps.p.outputs.deploy }}\n    steps:\n      - id: p\n        run: echo deploy=yes >> \"$GITHUB_OUTPUT\"; exit EXIT\n  deploy:\n    needs: probe\nIF    uses: ./.gitea/workflows/called.yml\n";
+        for (exit, condition, expected, verdict) in [
+            ("0", "", "success", "success"),
+            ("1", "", "skipped", "failed"),
+            ("1", "    if: always()\n", "success", "failed"),
+            ("1", "    if: failure()\n", "success", "failed"),
+            ("0", "    if: failure()\n", "skipped", "success"),
+            (
+                "0",
+                "    if: needs.probe.outputs.deploy == 'yes'\n",
+                "success",
+                "success",
+            ),
+            (
+                "0",
+                "    if: needs.probe.outputs.deploy == 'no'\n",
+                "skipped",
+                "success",
+            ),
+        ] {
+            let caller = caller.replace("EXIT", exit).replace("IF", condition);
+            let (jobs, pipeline, _db, _temp) = run_workflows_for(
+                &[("build.yml", &caller), ("called.yml", called)],
+                TestEvent::on("push", None),
+            )
+            .await;
+            for name in ["build/deploy/ship", "build/deploy/cleanup"] {
+                assert_eq!(
+                    jobs[name].status, expected,
+                    "exit {exit} {condition:?}: {name}: {:?}",
+                    jobs[name].log
+                );
+            }
+            assert_eq!(pipeline.status, verdict, "exit {exit} {condition:?}");
+        }
+    }
+
+    /// A call inside a called workflow: each call on the way decides, and a
+    /// false one anywhere on it skips the job.
+    #[tokio::test]
+    async fn every_call_on_the_way_to_a_job_decides_it() {
+        let inner = "on: workflow_call\njobs:\n  ship:\n    steps:\n      - run: echo DEPLOYED\n";
+        for (outer_ref, middle_ref, expected) in [
+            ("main", "main", "success"),
+            ("never", "main", "skipped"),
+            ("main", "never", "skipped"),
+        ] {
+            let outer = format!(
+                "on: push\njobs:\n  a:\n    if: github.ref_name == '{outer_ref}'\n    uses: ./.gitea/workflows/middle.yml\n"
+            );
+            let middle = format!(
+                "on: workflow_call\njobs:\n  b:\n    if: github.ref_name == '{middle_ref}'\n    uses: ./.gitea/workflows/inner.yml\n"
+            );
+            let (jobs, _pipeline, _db, _temp) = run_workflows_for(
+                &[
+                    ("build.yml", &outer),
+                    ("middle.yml", &middle),
+                    ("inner.yml", inner),
+                ],
+                TestEvent::on("push", None),
+            )
+            .await;
+            let ship = &jobs["build/a/b/ship"];
+            assert_eq!(
+                ship.status, expected,
+                "{outer_ref}/{middle_ref}: {:?}",
+                ship.log
+            );
+        }
+    }
+
+    /// The external-runner path: a job of a call whose `if:` is false is never
+    /// handed to a polling runner — neither one decided when the graph is
+    /// written nor one held for the job the call needs.
+    #[tokio::test]
+    async fn a_polling_runner_never_gets_a_job_of_a_false_call() {
+        let called = "on: workflow_call\njobs:\n  ship:\n    steps:\n      - run: echo DEPLOYED\n";
+        let caller = "on: push\njobs:\n  probe:\n    steps:\n      - run: echo probe\n  now:\n    if: github.ref == 'refs/heads/never'\n    uses: ./.gitea/workflows/called.yml\n  held:\n    needs: probe\n    if: needs.probe.result == 'failure'\n    uses: ./.gitea/workflows/called.yml\n";
+        let (db, pipeline_id, repo_id, _temp) = publish_workflows_for(
+            &[("build.yml", caller), ("called.yml", called)],
+            &[],
+            TestEvent::on("push", None),
+        )
+        .await
+        .unwrap();
+        let pick = || async {
+            match rg_db::ops::pipeline_ops::find_pending_job_for_runner(&db, repo_id, &[], true)
+                .await
+                .unwrap()
+            {
+                rg_db::ops::pipeline_ops::PendingPick::Job(job) => Some(job),
+                _ => None,
+            }
+        };
+        let probe = pick().await.expect("probe is there to hand out");
+        assert_eq!(probe.name, "build/probe");
+        assert!(
+            rg_db::ops::pipeline_ops::start_job_if_active(&db, probe.id, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(pick().await.map(|job| job.name), None);
+        rg_db::ops::pipeline_ops::finish_embedded_job(
+            &db,
+            pipeline_id,
+            probe.stage_id,
+            probe.id,
+            "success",
+            Some(0),
+            None,
+            Some(chrono::Utc::now().naive_utc()),
+        )
+        .await
+        .unwrap();
+        for held in rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(&db, repo_id)
+            .await
+            .unwrap()
+        {
+            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
+                .await
+                .unwrap();
+        }
+        assert_eq!(pick().await.map(|job| job.name), None);
+        for job in rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap()
+        {
+            let expected = if job.name == "build/probe" {
+                "success"
+            } else {
+                "skipped"
+            };
+            assert_eq!(job.status, expected, "{}: {:?}", job.name, job.log);
+        }
+    }
+
+    /// Inside a call that runs after a failure, what failed before it is the
+    /// call's to have judged: a called job waits for its own workflow's jobs,
+    /// and their status functions speak of those alone. The row shows every
+    /// condition that decided it.
+    #[tokio::test]
+    async fn what_failed_before_a_call_is_no_failure_inside_it() {
+        let called = "on: workflow_call\njobs:\n  ship:\n    steps:\n      - run: echo ship\n  after:\n    needs: ship\n    steps:\n      - run: echo after\n  notify:\n    needs: ship\n    if: failure()\n    steps:\n      - run: echo notify\n  broken:\n    needs: ship\n    steps:\n      - run: exit 1\n  last:\n    needs: broken\n    steps:\n      - run: echo last\n";
+        let caller = "on: push\njobs:\n  probe:\n    steps:\n      - run: exit 1\n  deploy:\n    needs: probe\n    if: always()\n    uses: ./.gitea/workflows/called.yml\n";
+        let (jobs, pipeline, _db, _temp) = run_workflows_for(
+            &[("build.yml", caller), ("called.yml", called)],
+            TestEvent::on("push", None),
+        )
+        .await;
+        for (name, status, shown) in [
+            ("ship", "success", "always()"),
+            ("after", "success", "always()"),
+            ("notify", "skipped", "(always()) && (failure())"),
+            ("broken", "failed", "always()"),
+            ("last", "skipped", "always()"),
+        ] {
+            let job = &jobs[&format!("build/deploy/{name}")];
+            assert_eq!(job.status, status, "{name}: {:?}", job.log);
+            assert_eq!(job.if_condition.as_deref(), Some(shown), "{name}");
+        }
+        assert_eq!(pipeline.status, "failed");
+    }
+
+    /// Review B1: a root of a called workflow waits for what its caller needs,
+    /// but its own `if:` is the called file's, where it needs nothing. So an
+    /// explicit `success()` answers as no `if:` at all does — true — however
+    /// the caller's jobs ended, through one call and through two.
+    #[tokio::test]
+    async fn a_root_of_a_call_reads_nothing_of_what_its_caller_needs() {
+        let called = "on: workflow_call\njobs:\n  plain:\n    steps:\n      - run: echo plain\n  asked:\n    if: success()\n    steps:\n      - run: echo asked\n  wrapped:\n    if: ${{ success() && github.ref_name == 'main' }}\n    steps:\n      - run: echo wrapped\n";
+        let probe = "  probe:\n    steps:\n      - run: exit 1\n";
+        let after = "    needs: probe\n    if: always()\n";
+        let call = |job: &str, needs: &str, file: &str| {
+            format!("  {job}:\n{needs}    uses: ./.gitea/workflows/{file}.yml\n")
+        };
+        for (at, caller, middle) in [
+            (
+                "build/deploy",
+                format!("{probe}{}", call("deploy", after, "called")),
+                call("unused", "", "called"),
+            ),
+            (
+                "build/a/b",
+                format!("{probe}{}", call("a", after, "middle")),
+                call("b", "", "called"),
+            ),
+            (
+                "build/a/b",
+                call("a", "", "middle"),
+                format!("{probe}{}", call("b", after, "called")),
+            ),
+        ] {
+            let caller = format!("on: push\njobs:\n{caller}");
+            let middle = format!("on: workflow_call\njobs:\n{middle}");
+            let (jobs, pipeline, _db, _temp) = run_workflows_for(
+                &[
+                    ("build.yml", &caller),
+                    ("middle.yml", &middle),
+                    ("called.yml", called),
+                ],
+                TestEvent::on("push", None),
+            )
+            .await;
+            for name in ["plain", "asked", "wrapped"] {
+                let job = &jobs[&format!("{at}/{name}")];
+                assert_eq!(job.status, "success", "{caller}: {name}: {:?}", job.log);
+            }
+            assert_eq!(pipeline.status, "failed", "{caller}");
+        }
+    }
+
+    /// card_93a30b544980: a job that needs nothing in its own file has nobody
+    /// before it to have failed, so there `always()` and `!cancelled()` are true
+    /// like `success()`, and `failure()` and `cancelled()` false, as on GitHub.
+    /// One answer for a job of the pushed file and for a root of a called one,
+    /// whatever the call waits for and however that ended.
+    #[tokio::test]
+    async fn the_status_functions_of_a_job_that_needs_nothing_have_an_answer() {
+        let roots = "  always:\n    if: always()\n    steps:\n      - run: echo\n  live:\n    if: ${{ !cancelled() && github.ref_name == 'main' }}\n    steps:\n      - run: echo\n  failed:\n    if: failure()\n    steps:\n      - run: echo\n  canceled:\n    if: cancelled()\n    steps:\n      - run: echo\n";
+        let probe = "  probe:\n    steps:\n      - run: exit 1\n";
+        let call = |gate: &str, file: &str| {
+            format!("{probe}  a:\n{gate}    uses: ./.gitea/workflows/{file}.yml\n")
+        };
+        let called = format!("on: workflow_call\njobs:\n{roots}");
+        let middle = "on: workflow_call\njobs:\n  b:\n    uses: ./.gitea/workflows/called.yml\n";
+        let (always, plain) = ("    needs: probe\n    if: always()\n", "    needs: probe\n");
+        for (caller, at, runs) in [
+            (format!("{probe}{roots}"), "build", true),
+            (call("", "called"), "build/a", true),
+            (call("    if: always()\n", "called"), "build/a", true),
+            (call(always, "called"), "build/a", true),
+            (call(always, "middle"), "build/a/b", true),
+            // The call itself asks for its `probe` to have succeeded.
+            (call(plain, "called"), "build/a", false),
+        ] {
+            let caller = format!("on: push\njobs:\n{caller}");
+            let (jobs, _pipeline, _db, _temp) = run_workflows_for(
+                &[
+                    ("build.yml", &caller),
+                    ("middle.yml", middle),
+                    ("called.yml", &called),
+                ],
+                TestEvent::on("push", None),
+            )
+            .await;
+            for (name, holds) in [
+                ("always", true),
+                ("live", true),
+                ("failed", false),
+                ("canceled", false),
+            ] {
+                let job = &jobs[&format!("{at}/{name}")];
+                let expected = if runs && holds { "success" } else { "skipped" };
+                assert_eq!(job.status, expected, "{caller}: {name}: {:?}", job.log);
+                // Only the call's own `if:` may take a job past a failure.
+                assert_eq!(
+                    job.when_condition == rg_db::ops::pipeline_ops::RUNS_AFTER_FAILURE_WHEN,
+                    caller.contains(always),
+                    "{caller}: {name}"
+                );
+            }
+        }
+    }
+
+    /// `needs.*` has no answer in such a job, so it is refused there by name,
+    /// whether or not the call has something to wait for.
+    #[tokio::test]
+    async fn a_root_of_a_call_cannot_ask_how_its_callers_jobs_ended() {
+        let bare = "on: push\njobs:\n  probe:\n    steps:\n      - run: exit 1\n  a:\n    uses: ./.gitea/workflows/middle.yml\n";
+        let waiting = bare.replace("  a:\n", "  a:\n    needs: probe\n    if: always()\n");
+        for condition in [
+            "needs.probe.result == 'failure'",
+            "always() && needs.probe.outputs.x == ''",
+        ] {
+            let root =
+                format!("  ship:\n    if: {condition}\n    steps:\n      - run: echo DEPLOYED\n");
+            let called = format!("on: workflow_call\njobs:\n{root}");
+            let nested =
+                "on: workflow_call\njobs:\n  b:\n    uses: ./.gitea/workflows/called.yml\n";
+            for caller in [bare, waiting.as_str()] {
+                for (middle, job) in [(called.as_str(), "a/ship"), (nested, "a/b/ship")] {
+                    let error = publish_workflows_for(
+                        &[
+                            ("build.yml", caller),
+                            ("middle.yml", middle),
+                            ("called.yml", &called),
+                        ],
+                        &[],
+                        TestEvent::on("push", None),
+                    )
+                    .await
+                    .map(|_| ())
+                    .expect_err(condition);
+                    let message = format!("{error:#}");
+                    assert!(
+                        message.contains(job) && message.contains(condition),
+                        "{condition}: {message}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A key written with nothing under it asks for nothing, and a call that
+    /// has one runs like a call without it.
+    #[tokio::test]
+    async fn an_empty_key_on_a_calling_job_is_no_key() {
+        let (jobs, _pipeline, _db, _temp) = run_workflows_for(
+            &[
+                (
+                    "build.yml",
+                    "on: push\njobs:\n  deploy:\n    env: {}\n    services: {}\n    outputs: {}\n    steps: []\n    uses: ./.gitea/workflows/called.yml\n",
+                ),
+                (
+                    "called.yml",
+                    "on: workflow_call\njobs:\n  ship:\n    steps:\n      - run: echo\n",
+                ),
+            ],
+            TestEvent::on("push", None),
+        )
+        .await;
+        assert_eq!(jobs["build/deploy/ship"].status, "success");
+    }
+
+    /// Review N2: GitHub runs a matrix of calls, so the refusal says what this
+    /// engine cannot do, not that the key means nothing there.
+    #[tokio::test]
+    async fn a_matrix_of_calls_is_refused_as_not_supported() {
+        let error = publish_workflows_for(
+            &[
+                (
+                    "build.yml",
+                    "on: push\njobs:\n  deploy:\n    strategy:\n      matrix:\n        os: [a, b]\n    uses: ./.gitea/workflows/called.yml\n",
+                ),
+                (
+                    "called.yml",
+                    "on: workflow_call\njobs:\n  ship:\n    steps:\n      - run: echo\n",
+                ),
+            ],
+            &[],
+            TestEvent::on("push", None),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("a matrix of calls");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("jobs.deploy.strategy:")
+                && message.contains("Plombir Git does not support"),
+            "{message}"
+        );
+    }
+
+    /// A matrix read from a sibling's outputs cannot run after a failure, and
+    /// a call that may is refused like a job that says so itself.
+    #[tokio::test]
+    async fn a_call_after_a_failure_brings_no_matrix_read_from_outputs() {
+        let called = "on: workflow_call\njobs:\n  setup:\n    outputs:\n      os: ${{ steps.s.outputs.os }}\n    steps:\n      - id: s\n        run: echo 'os=[\"a\"]' >> \"$GITHUB_OUTPUT\"\n  build:\n    needs: setup\n    strategy:\n      matrix:\n        os: ${{ fromJSON(needs.setup.outputs.os) }}\n    steps:\n      - run: echo\n";
+        let caller = "on: push\njobs:\n  probe:\n    steps:\n      - run: echo\n  deploy:\n    needs: probe\n    if: always()\n    uses: ./.gitea/workflows/called.yml\n";
+        let error = publish_workflows_for(
+            &[("build.yml", caller), ("called.yml", called)],
+            &[],
+            TestEvent::on("push", None),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("a matrix nobody can expand after a failure");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("deploy/build") && message.contains("always()"),
+            "{message}"
+        );
+    }
+
+    /// A row a server wrote before calls were read is still decided.
+    #[test]
+    fn a_job_held_before_calls_were_read_is_still_readable() {
+        let held: HeldJob = serde_json::from_str(
+            r#"{"condition":"failure()","needs":{"a":"w/a"},"context":{},"environment":null}"#,
+        )
+        .unwrap();
+        let scopes = held.scopes();
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes[0].condition, Some("failure()"));
+        assert!(scopes[0].call.is_none() && scopes[0].within.is_none());
+    }
+
+    /// A key of a calling job that no called job can take over is refused by
+    /// its name, as the workflow's mistake — `environment:` there would
+    /// otherwise deploy past the approval it names.
+    #[tokio::test]
+    async fn a_calling_jobs_key_that_cannot_be_carried_is_refused_by_name() {
+        let called = "on: workflow_call\njobs:\n  ship:\n    steps:\n      - run: echo\n";
+        for (key, yaml) in [
+            ("runs-on", "    runs-on: ubuntu-latest\n"),
+            ("steps", "    steps:\n      - run: echo\n"),
+            ("defaults", "    defaults:\n      run:\n        shell: sh\n"),
+            ("container", "    container:\n      image: alpine\n"),
+            (
+                "services",
+                "    services:\n      db:\n        image: postgres\n",
+            ),
+            ("env", "    env:\n      A: b\n"),
+            ("timeout-minutes", "    timeout-minutes: 5\n"),
+            ("continue-on-error", "    continue-on-error: true\n"),
+            ("environment", "    environment: production\n"),
+            (
+                "strategy",
+                "    strategy:\n      matrix:\n        os: [a, b]\n",
+            ),
+            ("outputs", "    outputs:\n      a: b\n"),
+        ] {
+            let caller = format!(
+                "on: push\njobs:\n  deploy:\n{yaml}    uses: ./.gitea/workflows/called.yml\n"
+            );
+            let error = publish_workflows_for(
+                &[("build.yml", &caller), ("called.yml", called)],
+                &[],
+                TestEvent::on("push", None),
+            )
+            .await
+            .map(|_| ())
+            .expect_err(key);
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("build.yml")
+                    && message.contains(&format!("jobs.deploy.{key}:"))
+                    && message.contains("calls a reusable workflow"),
+                "{key}: {message}"
+            );
+            assert!(
+                error
+                    .downcast_ref::<rg_core::error::InvalidRequest>()
+                    .is_some(),
+                "the workflow's mistake, not the server's: {message}"
+            );
+        }
+    }
+
+    /// A workflow with inputs of its own still calls another one: the inputs
+    /// are not an `env:` its author wrote on the calling job. Its `if:` reads
+    /// them typed, and so does `with:`.
+    #[tokio::test]
+    async fn a_workflow_with_inputs_calls_another_one() {
+        let called = "on:\n  workflow_call:\n    inputs:\n      target:\n        type: string\njobs:\n  ship:\n    steps:\n      - run: echo \"to=[${{ inputs.target }}]\"\n";
+        let caller = "on:\n  workflow_dispatch:\n    inputs:\n      go:\n        type: boolean\n      target:\n        type: string\njobs:\n  deploy:\n    if: inputs.go\n    uses: ./.gitea/workflows/called.yml\n    with:\n      target: ${{ inputs.target }}\n";
+        for (go, status) in [("true", "success"), ("false", "skipped")] {
+            let (jobs, _pipeline, _db, _temp) = run_workflows_for(
+                &[("build.yml", caller), ("called.yml", called)],
+                TestEvent::on(
+                    rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    Some(&[("go", go), ("target", "staging")]),
+                ),
+            )
+            .await;
+            let ship = &jobs["build/deploy/ship"];
+            assert_eq!(ship.status, status, "go={go}: {:?}", ship.log);
+            if go == "true" {
+                let log = ship.log.clone().unwrap_or_default();
+                assert!(log.contains("to=[staging]"), "{log}");
+            }
+        }
+    }
+
+    /// The condition of a calling job is judged like any other: a name it
+    /// cannot read is refused, never read as "run". `env.*` and `matrix.*`
+    /// would be the called job's, not the caller's.
+    #[tokio::test]
+    async fn a_calling_jobs_condition_that_cannot_be_read_is_refused() {
+        let called = "on: workflow_call\njobs:\n  ship:\n    env:\n      GO: yes\n    steps:\n      - run: echo\n";
+        for (condition, expected) in [
+            ("secrets.TOKEN != ''", "secrets.TOKEN"),
+            ("env.GO == 'yes'", "env.GO"),
+            ("matrix.os == ''", "matrix.os"),
+            ("needs.nope.result == 'success'", "needs.nope.result"),
+            ("github.ref ==", "github.ref =="),
+        ] {
+            let caller = format!(
+                "on: push\njobs:\n  deploy:\n    if: {condition}\n    uses: ./.gitea/workflows/called.yml\n"
+            );
+            let error = publish_workflows_for(
+                &[("build.yml", &caller), ("called.yml", called)],
+                &[],
+                TestEvent::on("push", None),
+            )
+            .await
+            .map(|_| ())
+            .expect_err(condition);
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("deploy") && message.contains(expected),
+                "{condition}: {message}"
+            );
+            assert!(
+                error
+                    .downcast_ref::<rg_core::error::InvalidRequest>()
+                    .is_some(),
+                "the workflow's mistake, not the server's: {message}"
+            );
         }
     }
 

@@ -3,10 +3,10 @@
 //! Two scopes read the same grammar. A **job** condition is evaluated once:
 //! against the event when the pipeline graph is written, or — for a job that
 //! lists `needs:` — once its stage is reached, when it may also read what the
-//! needed jobs left. A job that needs none has only `success()`, always true:
-//! nothing ran before it. For one that lists `needs:` the status functions
-//! answer for the jobs it needs and the jobs those need ([`JobStatus`]), so
-//! `if: failure()` runs it after one of them failed. A **step** condition is
+//! needed jobs left. The status functions answer for the jobs it needs and the
+//! jobs those need ([`JobStatus`]), so `if: failure()` runs it after one of
+//! them failed; for a job that needs none nobody failed
+//! ([`JobStatus::NOTHING_NEEDED`]). A **step** condition is
 //! evaluated by the runner between two steps, so the status functions answer
 //! for the steps that ran before it — `success()`, `failure()`, `always()`,
 //! `cancelled()`. In either scope a condition that names none of them means
@@ -102,8 +102,8 @@ pub struct StepStatus {
     pub cancelled: bool,
 }
 
-/// What the status functions of the condition of a job that lists `needs:`
-/// answer, once those jobs have finished.
+/// What the status functions of a job's condition answer, once the jobs it
+/// needs have finished.
 ///
 /// They speak for every job it needs and every job those need in turn, as on
 /// GitHub: `notify: needs: test, if: failure()` runs when `build`, which `test`
@@ -116,6 +116,15 @@ pub struct JobStatus {
     pub any_failed: bool,
     /// Every one of them succeeded — none failed, was canceled or skipped.
     pub all_succeeded: bool,
+}
+
+impl JobStatus {
+    /// Of a job that needs no other: as on GitHub, `success()` and `always()`
+    /// are true there, `failure()` and `cancelled()` false.
+    pub const NOTHING_NEEDED: Self = Self {
+        any_failed: false,
+        all_succeeded: true,
+    };
 }
 
 /// Whose status the status functions of a condition answer for.
@@ -145,19 +154,20 @@ fn valid_matrix_key(key: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
 }
 
+/// Accept the condition of a job that needs no other, or name what it cannot
+/// read.
 pub fn validate_condition(input: &str) -> Result<()> {
     evaluate_with(
         input,
         |name| known_context_name(name).then(String::new),
-        None,
+        Some(Status::Job(JobStatus::NOTHING_NEEDED)),
     )
     .map(|_| ())
 }
 
 /// [`validate_condition`] for a job that lists `needs:`: it may read what the
 /// needed jobs left — `needs.<job>.outputs.<name>` and `needs.<job>.result` —
-/// because such a job is decided only once they have finished, and the status
-/// functions answer for them ([`JobStatus`]). Not `steps.*`: a job's `if:` is
+/// because such a job is decided only once they have finished. Not `steps.*`: a job's `if:` is
 /// read before any of its steps run. Whether each one names a job this one
 /// needs is the workflow reader's question.
 ///
@@ -287,8 +297,10 @@ pub fn evaluate_text(input: &str, context: &HashMap<String, String>) -> Result<S
     Ok(result.text())
 }
 
+/// Evaluate a condition that waits for no job: that of a job that needs none,
+/// or one that calls no status function.
 pub fn evaluate_condition(input: &str, context: &HashMap<String, String>) -> Result<bool> {
-    evaluate_with(input, |name| lookup(context, name), None).map(|outcome| outcome.value)
+    evaluate_job_condition(input, context, JobStatus::NOTHING_NEEDED)
 }
 
 /// Evaluate a step condition between two steps.
@@ -314,7 +326,7 @@ pub fn evaluate_step_condition(
     })
 }
 
-/// Evaluate the condition of a job that lists `needs:`, once they finished.
+/// Evaluate the condition of a job once the jobs it needs have finished.
 ///
 /// One that names no status function is read as `success() && <condition>`,
 /// as a step condition is.
@@ -592,15 +604,11 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
                 bail!("{name}() does not accept arguments");
             }
             let Some(status) = self.status else {
-                // The condition of a job that needs no other job: nothing ran
-                // before it, so only `success()` has an answer, and it is yes.
+                // An expression that is no condition: it has nobody's status.
                 if lower == "success" {
                     return Ok(Value::Bool(true));
                 }
-                bail!(
-                    "{name}() has no meaning in the condition of a job that lists no `needs:`: \
-                     in a job condition it answers for the jobs it needs"
-                );
+                bail!("{name}() has a meaning only in an `if:`");
             };
             self.named_status = true;
             return Ok(Value::Bool(match (lower.as_str(), status) {
@@ -772,9 +780,9 @@ mod tests {
     fn rejects_unknown_context_functions_and_syntax() {
         assert!(validate_condition("secrets.TOKEN == 'x'").is_err());
         assert!(validate_condition("hashFiles('**')").is_err());
-        assert!(validate_condition("always()").is_err());
-        assert!(validate_condition("failure()").is_err());
+        assert!(validate_condition("always(1)").is_err());
         assert!(validate_condition("github.ref ==").is_err());
+        assert!(evaluate_text("always()", &HashMap::new()).is_err());
     }
 
     /// A job that lists `needs:` may read what they left, and nothing a step
@@ -864,9 +872,31 @@ mod tests {
         ] {
             assert!(validate_job_condition(refused).is_err(), "{refused}");
         }
-        // A job that needs none still has only `success()`.
-        assert!(validate_condition("failure()").is_err());
-        assert!(validate_condition("success()").is_ok());
+    }
+
+    /// card_93a30b544980: nobody ran before a job that needs no other, so
+    /// nobody failed — and `needs.*` names nobody.
+    #[test]
+    fn job_status_functions_have_an_answer_where_nothing_is_needed() {
+        let context = HashMap::from([("github.ref".into(), "refs/heads/main".into())]);
+        for (condition, expected) in [
+            ("success()", true),
+            ("always()", true),
+            ("!cancelled()", true),
+            ("${{ always() && github.ref == 'refs/heads/main' }}", true),
+            ("always() && github.ref == 'refs/heads/dev'", false),
+            ("failure()", false),
+            ("cancelled()", false),
+            ("failure() || github.ref == 'refs/heads/main'", true),
+        ] {
+            validate_condition(condition).unwrap_or_else(|error| panic!("{condition}: {error}"));
+            assert_eq!(
+                evaluate_condition(condition, &context).unwrap(),
+                expected,
+                "{condition}"
+            );
+        }
+        assert!(validate_condition("always() && needs.a.result == ''").is_err());
     }
 
     #[test]

@@ -713,6 +713,94 @@ pub struct GiteaJob {
     /// a job nobody read that way: its own and its workflow's decide.
     #[serde(skip)]
     pub(crate) token_permissions: Option<crate::permissions::Permissions>,
+
+    /// Never in a workflow: the calls a job came through, outermost first —
+    /// for a job a reusable workflow brought (`expand_reusable_jobs`). It runs
+    /// only when every one of them would.
+    #[serde(skip)]
+    pub(crate) calls: Vec<ReusableCall>,
+
+    /// Never in a workflow: `needs` are those of the job that calls the
+    /// workflow this one is a root of, not its own.
+    #[serde(skip)]
+    pub(crate) needs_of_caller: bool,
+}
+
+/// What a job that calls a reusable workflow says about whether the call is
+/// made: its `if:` and the jobs it waits for. Kept beside each job the call
+/// brings rather than written into that job's own `if:`, because the two are
+/// read in different files: `needs.*` and the status functions of the caller's
+/// condition speak of the caller's `needs:`.
+#[derive(Debug, Clone)]
+pub(crate) struct ReusableCall {
+    /// The calling job, by its name in the flattened workflow.
+    pub(crate) job: String,
+    pub(crate) condition: Option<String>,
+    pub(crate) needs: Vec<String>,
+}
+
+impl ReusableCall {
+    /// The call one level further in: every job of the called workflow is
+    /// named `<caller>/<job>` once it is flattened into the caller's.
+    fn nested_in(mut self, caller: &str) -> Self {
+        self.job = format!("{caller}/{}", self.job);
+        for needed in &mut self.needs {
+            *needed = format!("{caller}/{needed}");
+        }
+        self
+    }
+}
+
+/// The keys of a job that calls a reusable workflow which the call has no way
+/// to honour, in the order a workflow lists them. Each is refused by name:
+/// the call is flattened into the called workflow's jobs, so one left unread
+/// would vanish — an `environment:` with the approval it asks for, a
+/// `strategy:` with every run but one.
+///
+/// Destructured exhaustively, so a key added to [`GiteaJob`] does not compile
+/// until it is either carried by `expand_reusable_jobs` or refused here.
+fn keys_a_call_cannot_carry(job: &GiteaJob) -> Vec<&'static str> {
+    let GiteaJob {
+        // Carried: read by `expand_reusable_jobs`.
+        name: _,
+        uses: _,
+        with: _,
+        secrets: _,
+        needs: _,
+        condition: _,
+        permissions: _,
+        // Never in a workflow.
+        token_permissions: _,
+        calls: _,
+        needs_of_caller: _,
+        runs_on,
+        steps,
+        defaults,
+        container,
+        services,
+        env,
+        timeout_minutes,
+        continue_on_error,
+        environment,
+        strategy,
+        outputs,
+    } = job;
+    [
+        ("runs-on", runs_on.is_some()),
+        ("environment", environment.is_some()),
+        ("strategy", strategy.is_some()),
+        ("env", !env.is_empty()),
+        ("timeout-minutes", timeout_minutes.is_some()),
+        ("continue-on-error", continue_on_error.is_some()),
+        ("container", container.is_some()),
+        ("services", !services.is_empty()),
+        ("defaults", defaults.is_some()),
+        ("outputs", !outputs.is_empty()),
+        ("steps", !steps.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(key, written)| written.then_some(key))
+    .collect()
 }
 
 /// The two `runs-on` forms Plombir Git can preserve without weakening runner
@@ -1014,12 +1102,6 @@ pub struct GiteaServiceCredentials {
 fn unsupported_service_declarations(workflow: &GiteaWorkflow) -> Vec<String> {
     let mut problems = Vec::new();
     for (job_name, job) in &workflow.jobs {
-        if job.uses.is_some() && !job.services.is_empty() {
-            problems.push(format!(
-                "{job_name}: services on a job that calls a reusable workflow; declare them on \
-                 the called workflow's jobs"
-            ));
-        }
         for (key, service) in &job.services {
             let site = format!("{job_name}: services.{key}");
             if !rg_process::ci_services::valid_service_key(key) {
@@ -1473,10 +1555,10 @@ fn unsupported_run_expression_sites(workflow: &GiteaWorkflow) -> Vec<String> {
     unsupported
 }
 
-/// The `steps.*` / `needs.*` names a condition reads, outside its quoted
-/// strings. A condition is an expression of its own rather than text with
-/// `${{ }}` in it, so the names are read off its identifiers.
-fn runtime_names_in_condition(condition: &str) -> Vec<String> {
+/// The names a condition reads, outside its quoted strings. A condition is an
+/// expression of its own rather than text with `${{ }}` in it, so the names
+/// are read off its identifiers.
+fn names_in_condition(condition: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut current = String::new();
     let mut quote = None;
@@ -1501,9 +1583,66 @@ fn runtime_names_in_condition(condition: &str) -> Vec<String> {
         names.push(current);
     }
     names
+}
+
+/// The `steps.*` / `needs.*` names among [`names_in_condition`].
+fn runtime_names_in_condition(condition: &str) -> Vec<String> {
+    names_in_condition(condition)
         .into_iter()
         .filter(|name| rg_process::ci_steps::RuntimeKey::parse(name).is_some())
         .collect()
+}
+
+/// What is wrong with the `if:` of the jobs that call a reusable workflow, once
+/// each is flattened into the jobs it brings.
+///
+/// It is judged as the condition of any other job is, against the caller's own
+/// `needs:`. Only `env.*` and `matrix.*` are refused besides: a call has
+/// neither, as on GitHub, and here they would be read off the called job.
+fn unsupported_call_conditions(workflow: &GiteaWorkflow) -> Vec<String> {
+    let mut problems = BTreeSet::new();
+    for call in workflow.jobs.values().flat_map(|job| &job.calls) {
+        let Some(condition) = call.condition.as_deref() else {
+            continue;
+        };
+        let job_name = &call.job;
+        if let Err(error) = validate_condition_of_job(condition, !call.needs.is_empty()) {
+            problems.insert(format!(
+                "{job_name}: unsupported job condition {condition}: {error:#}"
+            ));
+            continue;
+        }
+        let needs = aliased_needs(job_name, &call.needs);
+        for name in names_in_condition(condition) {
+            if name.starts_with("env.") || name.starts_with("matrix.") {
+                problems.insert(format!(
+                    "{job_name}: unsupported job condition {condition}: `{name}` has no value in \
+                     the condition of a job that calls a reusable workflow"
+                ));
+            } else if let Some(
+                rg_process::ci_steps::RuntimeKey::NeedsOutput { job, .. }
+                | rg_process::ci_steps::RuntimeKey::NeedsResult(job),
+            ) = rg_process::ci_steps::RuntimeKey::parse(&name)
+            {
+                if !needs.contains_key(&job) {
+                    problems.insert(format!(
+                        "{job_name}: if expression `{name}`: `{job}` is not a job this job needs"
+                    ));
+                }
+            }
+        }
+    }
+    problems.into_iter().collect()
+}
+
+/// Judge the `if:` of a job: one that lists `needs:` is decided once they have
+/// finished and may read what they left, any other when the graph is written.
+fn validate_condition_of_job(condition: &str, has_needs: bool) -> Result<()> {
+    if has_needs {
+        crate::condition::validate_job_condition(condition)
+    } else {
+        crate::condition::validate_condition(condition)
+    }
 }
 
 /// The id each `needs:` entry of `job` is named by in its own expressions →
@@ -1514,12 +1653,16 @@ fn runtime_names_in_condition(condition: &str) -> Vec<String> {
 /// spells the sibling `needs.sibling`. The prefix is the caller's, so it is
 /// taken off again for the alias.
 fn needs_aliases(job_name: &str, job: &GiteaJob) -> std::collections::BTreeMap<String, String> {
+    aliased_needs(job_name, job.needs.as_deref().unwrap_or_default())
+}
+
+/// [`needs_aliases`] for a `needs:` list on its own — a job's or a call's.
+fn aliased_needs(job_name: &str, needs: &[String]) -> std::collections::BTreeMap<String, String> {
     let prefix = job_name
         .rsplit_once('/')
         .map(|(prefix, _)| format!("{prefix}/"));
-    job.needs
+    needs
         .iter()
-        .flatten()
         .map(|dependency| {
             let alias = prefix
                 .as_deref()
@@ -2215,7 +2358,10 @@ impl GiteaWorkflow {
     }
 
     fn install_inputs(&mut self, inputs: HashMap<String, GiteaInputValue>) {
-        for job in self.jobs.values_mut() {
+        // A job that calls a reusable workflow has no process to give them to:
+        // its `with:` reads them typed, from `resolved_inputs`. An `env:` found
+        // on one is its author's, and refused (`keys_a_call_cannot_carry`).
+        for job in self.jobs.values_mut().filter(|job| job.uses.is_none()) {
             for (name, value) in &inputs {
                 job.env
                     .insert(input_environment_name(name), value.as_string());
@@ -2638,13 +2784,21 @@ impl GiteaWorkflow {
                 .condition
                 .as_deref()
                 .filter(|condition| {
-                    if job.needs.iter().flatten().next().is_some() {
-                        crate::condition::validate_job_condition(condition).is_err()
-                    } else {
-                        !supported_condition(condition, true)
-                    }
+                    // A root of a called workflow needs nothing in the file
+                    // its condition is written in, whatever its call waits for.
+                    let has_needs =
+                        !job.needs_of_caller && job.needs.iter().flatten().next().is_some();
+                    validate_condition_of_job(condition, has_needs).is_err()
                 })
-                .map(|condition| format!("{job_name}: unsupported job condition {condition}"));
+                .map(|condition| {
+                    let why = if job.needs_of_caller {
+                        " (it has no `needs:` of its own; how the jobs its caller needs ended is \
+                         for the `if:` of the job that calls the workflow)"
+                    } else {
+                        ""
+                    };
+                    format!("{job_name}: unsupported job condition {condition}{why}")
+                });
             let step_conditions = job.steps.iter().filter_map(move |step| {
                 step.condition
                     .as_deref()
@@ -2775,6 +2929,7 @@ impl GiteaWorkflow {
         unsupported.extend(unsupported_run_expression_sites(self));
         unsupported.extend(unsupported_job_field_expression_sites(self));
         unsupported.extend(unresolvable_runtime_references(self));
+        unsupported.extend(unsupported_call_conditions(self));
 
         if unsupported.is_empty() {
             Ok(())
@@ -2986,7 +3141,7 @@ impl GiteaWorkflow {
                 cache,
                 artifacts,
                 steps,
-            } = self.build_job_script(name, job, ctx);
+            } = self.build_job_script(job, ctx);
             // What the job's steps read of the jobs it needs, and what it
             // leaves for the jobs that need it.
             let job_context = rg_process::ci_steps::JobContext {
@@ -3143,6 +3298,16 @@ impl GiteaWorkflow {
                     action_templates,
                     steps: Some(steps),
                     job_context: Some(job_context),
+                    calls: job
+                        .calls
+                        .iter()
+                        .map(|call| crate::config::CallGate {
+                            job: call.job.clone(),
+                            condition: call.condition.clone(),
+                            needs: aliased_needs(&call.job, &call.needs),
+                        })
+                        .collect(),
+                    needs_of_caller: job.needs_of_caller,
                     actions_matrix: job
                         .strategy
                         .as_ref()
@@ -3232,12 +3397,7 @@ impl GiteaWorkflow {
     /// translates each step (`uses: checkout` → implicit, `uses: cache` →
     /// `CacheConfig`, `uses: upload-artifact` → `ArtifactsConfig`, other
     /// `uses:` → hard failure, `run:` → exported env + command).
-    fn build_job_script(
-        &self,
-        job_name: &str,
-        job: &GiteaJob,
-        ctx: &WorkflowContext,
-    ) -> JobTranslation {
+    fn build_job_script(&self, job: &GiteaJob, ctx: &WorkflowContext) -> JobTranslation {
         // GitHub's default bash invocation is fail-fast; preserving this
         // prevents a later successful step from masking an earlier failure.
         let mut script: Vec<String> = vec!["set -e".into()];
@@ -3791,6 +3951,37 @@ fn expand_reusable_jobs(
                 anyhow::bail!("reusable workflow '{name}' supports only `secrets: inherit`; named secret remapping is not supported");
             }
         }
+        let refused = keys_a_call_cannot_carry(original);
+        if !refused.is_empty() {
+            // GitHub runs the call once per variant; the other keys it refuses
+            // on a calling job as well.
+            let not_supported = refused.contains(&"strategy").then(|| {
+                format!(
+                    "jobs.{name}.strategy: Plombir Git does not support a matrix on a job that \
+                     calls a reusable workflow; write one calling job per variant"
+                )
+            });
+            let misplaced = refused
+                .iter()
+                .filter(|key| **key != "strategy")
+                .map(|key| format!("jobs.{name}.{key}:"))
+                .collect::<Vec<_>>();
+            let misplaced = (!misplaced.is_empty()).then(|| {
+                format!(
+                    "{} a job that calls a reusable workflow has no steps or runner of its own \
+                     to apply this to; set it on the called workflow's jobs",
+                    misplaced.join(" ")
+                )
+            });
+            anyhow::bail!(
+                "{}",
+                misplaced
+                    .into_iter()
+                    .chain(not_supported)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
         let source = sources
             .get(target)
             .ok_or_else(|| anyhow::anyhow!("local reusable workflow not found: {uses}"))?;
@@ -3890,7 +4081,15 @@ fn expand_reusable_jobs(
             });
             if roots.contains(&child_name) {
                 child.needs = original.needs.clone();
+                child.needs_of_caller = original.needs.iter().flatten().next().is_some();
             }
+            child.calls = std::iter::once(ReusableCall {
+                job: name.clone(),
+                condition: original.condition.clone(),
+                needs: original.needs.clone().unwrap_or_default(),
+            })
+            .chain(child.calls.into_iter().map(|call| call.nested_in(name)))
+            .collect();
             if let Some(caller_name) = &original.name {
                 let shown = child.name.take().unwrap_or_else(|| child_name.clone());
                 child.name = Some(format!("{caller_name} / {shown}"));
@@ -3906,19 +4105,26 @@ fn expand_reusable_jobs(
         );
     }
 
+    // A `needs:` on a calling job waits for the last jobs its call brings.
+    let rewrite = |needs: Vec<String>| {
+        let mut rewritten = Vec::new();
+        for dependency in needs {
+            if let Some(leaves) = expansion.get(&dependency) {
+                rewritten.extend(leaves.clone());
+            } else {
+                rewritten.push(dependency);
+            }
+        }
+        rewritten.sort();
+        rewritten.dedup();
+        rewritten
+    };
     for job in jobs.values_mut() {
         if let Some(needs) = job.needs.take() {
-            let mut rewritten = Vec::new();
-            for dependency in needs {
-                if let Some(leaves) = expansion.get(&dependency) {
-                    rewritten.extend(leaves.clone());
-                } else {
-                    rewritten.push(dependency);
-                }
-            }
-            rewritten.sort();
-            rewritten.dedup();
-            job.needs = (!rewritten.is_empty()).then_some(rewritten);
+            job.needs = Some(rewrite(needs)).filter(|needs| !needs.is_empty());
+        }
+        for call in &mut job.calls {
+            call.needs = rewrite(std::mem::take(&mut call.needs));
         }
     }
     Ok(jobs)
@@ -4732,11 +4938,6 @@ fn unsupported_step_condition(step: &GiteaStep, condition: &str) -> Option<Strin
     })
 }
 
-fn supported_condition(condition: &str, allow_matrix: bool) -> bool {
-    crate::condition::validate_condition(condition).is_ok()
-        && (allow_matrix || !condition.contains("matrix."))
-}
-
 pub(crate) fn actions_condition_context(
     ctx: &WorkflowContext,
     variables: &HashMap<String, String>,
@@ -4977,6 +5178,11 @@ impl GiteaWorkflow {
             }
             if let Some(job_condition) = &mut job.condition {
                 condition(job_condition).map_err(at)?;
+            }
+            for call in &mut job.calls {
+                if let Some(call_condition) = &mut call.condition {
+                    condition(call_condition).map_err(at)?;
+                }
             }
             if let Some(name) = &mut job.name {
                 text(name).map_err(at)?;
@@ -5424,11 +5630,19 @@ impl GiteaWorkflow {
         jobs.sort_by_key(|(name, _)| *name);
         for (job_name, job) in jobs {
             let at = |error: String| format!("jobs.{job_name}: {error}");
-            let conditions = job.condition.iter_mut().chain(
-                job.steps
-                    .iter_mut()
-                    .filter_map(|step| step.condition.as_mut()),
-            );
+            let conditions = job
+                .condition
+                .iter_mut()
+                .chain(
+                    job.steps
+                        .iter_mut()
+                        .filter_map(|step| step.condition.as_mut()),
+                )
+                .chain(
+                    job.calls
+                        .iter_mut()
+                        .filter_map(|call| call.condition.as_mut()),
+                );
             for condition in conditions {
                 *condition =
                     context_in_condition(condition, "github.event.inputs.", literal).map_err(at)?;

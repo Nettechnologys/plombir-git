@@ -560,10 +560,11 @@ runs first, and every other job runs one stage after the deepest job it needs.
 The same small expression language the native format uses, documented under
 [`if` in the pipeline reference](ci.md#if): `==`, `!=`, `&&`, `||`, `!`,
 parentheses, single-quoted strings (a quote inside one doubled: `'it''s'`), and
-`startsWith` / `endsWith` / `contains` / `success()`. Contexts are `github.ref`,
-`github.ref_name`, `github.event_name`, `github.sha`, `github.repository`,
-`github.repository_owner`, `github.event.schedule`, `github.head_ref`,
-`github.base_ref`, `env.NAME`, `inputs.NAME` and `github.event.inputs.NAME`.
+`startsWith` / `endsWith` / `contains`; the status functions are described below.
+Contexts are `github.ref`, `github.ref_name`, `github.event_name`, `github.sha`,
+`github.repository`, `github.repository_owner`, `github.event.schedule`,
+`github.head_ref`, `github.base_ref`, `env.NAME`, `inputs.NAME` and
+`github.event.inputs.NAME`.
 
 **`github.head_ref` / `github.base_ref`** are the branches of a `pull_request`
 run, by short name: the one the pull request comes from and the one it targets,
@@ -602,12 +603,12 @@ jobs:
 ```
 
 A **job**'s `if:` is evaluated once and may also read `matrix.NAME`. A job
-without `needs:` is decided when the pipeline is built, and `success()` is the
-only status function it has — always true, since nothing ran before it. A job
-with `needs:` is decided when its stage is reached, after the jobs it needs have
-finished, so its `if:` may also read what they left —
-`needs.<job>.outputs.<name>` and `needs.<job>.result` ([Outputs](#outputs)) —
-which is the paths-filter pattern:
+without `needs:` is decided when the pipeline is built: nothing ran before it,
+so `success()`, `always()` and `!cancelled()` are true, `failure()` and
+`cancelled()` false, and `needs.*` is refused. A job with `needs:` is decided
+when its stage is reached, after the jobs it needs have finished, so its `if:`
+may also read what they left — `needs.<job>.outputs.<name>` and
+`needs.<job>.result` ([Outputs](#outputs)) — which is the paths-filter pattern:
 
 ```yaml
 name: CI
@@ -636,6 +637,9 @@ is every job that needs a skipped job — as on GitHub, unless its condition nam
 a status function. Neither fails the pipeline. A job that needs others is never
 handed to a runner before it is decided, and its `environment` is attached only
 once it is to run, so a skipped deploy never asks anyone for an approval.
+
+The `if:` of a job that calls a [reusable workflow](#reusable-workflows) decides
+every job the call brings, before their own conditions are read.
 
 **Status functions** in the `if:` of a job with `needs:` answer for the jobs it
 needs and every job those need in turn, as on GitHub — the notify-and-clean-up
@@ -668,14 +672,15 @@ jobs:
   skipped because of it: `notify: needs: test` runs when `build`, which `test`
   needs, failed.
 - `always()` — whatever they did; `!cancelled()` reads the same.
-- `cancelled()` on its own is **refused**: a canceled pipeline runs nothing more,
-  so a job waiting for it would never run. For the same reason `always()` and
-  `!cancelled()` run after a failure, and not after a cancellation.
+- `cancelled()` on its own is **refused** in a job with `needs:`: a canceled
+  pipeline runs nothing more, so a job waiting for it would never run. For the
+  same reason `always()` and `!cancelled()` run after a failure, and not after a
+  cancellation.
 
-A job whose `if:` names `always()`, `failure()` or `!cancelled()` is the one job
-a failure does not skip: every other job in the stages after a failed one is
-`skipped` as before, and this one is decided once those stages have finished —
-its row carries `when_condition: always`. The pipeline stays `failed` however
+A job with `needs:` whose `if:` names `always()`, `failure()` or `!cancelled()`
+is the one job a failure does not skip: every other job in the stages after a
+failed one is `skipped` as before, and this one is decided once those stages
+have finished — its row carries `when_condition: always`. The pipeline stays `failed` however
 green the clean-up is. Its matrix may not be read from a needed job's outputs
 ([A matrix from a needed job's outputs](#a-matrix-from-a-needed-jobs-outputs)):
 a failed job leaves none, and such a job is refused.
@@ -1441,7 +1446,7 @@ start services is never handed such a job.
 |-----|-------------------|
 | `volumes` | A bind mount is a way into the runner's filesystem, and a named volume outlives the job. |
 | `options` other than the health-check flags | Any other `docker run` flag — `--privileged`, `--network`, `-v`, `--cap-add` — could undo the sandbox, the reason `container.options` is refused. |
-| `services` on a job that calls a reusable workflow | The called workflow's jobs carry their own `services:`. |
+| `services` on a job that calls a reusable workflow | The called workflow's jobs carry their own `services:`. Refused by name like every other key [a call cannot carry](#reusable-workflows). |
 | `${{ steps.* }}` or `${{ needs.* }}` in a service's `image`, `env` or `credentials` | A service starts before the job's first step; the runner fills these in between steps, never into a container that is already running. |
 
 ## Matrix
@@ -1706,6 +1711,32 @@ The rules:
 - Called jobs are flattened into the caller as `<caller job>/<called job>`, and a
   `needs:` on the calling job becomes a dependency of the called workflow's root
   jobs.
+- The calling job's [`if:`](#if) decides the whole call: while it is false, every
+  job of the called workflow is `skipped`, one that says `always()` included. It
+  is read in the caller's own file — `needs.*` and the status functions speak of
+  the caller's `needs:`, `inputs.*` of the caller's inputs — and, as for any job,
+  one without a status function means `success() && <condition>`. Through nested
+  calls every `if:` on the way has to hold. `env.*` and `matrix.*` have no value
+  there and are refused by name. A called job's row shows the conditions joined:
+  `(<caller's>) && (<its own>)`.
+- A called job's own `if:` is read in the called file, and its status functions
+  speak of that file's jobs alone. A job without `needs:` there needs nothing,
+  even while it waits for the caller's `needs:`: the status functions answer as
+  for any job without `needs:`, and `needs.*` is refused. To run after a failure
+  in the caller's file, put the condition on the calling job.
+- `needs: <calling job>` waits for the jobs the call brings, but
+  `needs.<calling job>.result` and its outputs are not available: the name is
+  refused.
+- A calling job takes `uses`, `with`, `secrets`, `name`, `needs`, `if` and
+  `permissions`. `runs-on`, `environment`, `env`, `timeout-minutes`,
+  `continue-on-error`, `container`, `services`, `defaults`, `outputs` and `steps`
+  are refused as `jobs.<job>.<key>`: the call has no steps or runner of its own to
+  apply them to, and dropping one would drop, for one, the approval an
+  `environment:` asks for. Set them on the called workflow's jobs. An empty
+  `env: {}`, `services: {}`, `outputs: {}` or `steps: []` asks for nothing and
+  passes.
+- `strategy` on a calling job is refused too: a matrix of calls, which GitHub
+  runs, is not supported here. Write one calling job per variant.
 
 ## When a workflow is refused
 
