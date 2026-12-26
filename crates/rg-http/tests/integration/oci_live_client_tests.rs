@@ -64,18 +64,31 @@ fn docker_ok(config: &Path, args: &[&str]) -> DockerRun {
     run
 }
 
-/// The smallest image a daemon will hold: an empty filesystem imported from an
-/// empty tar. Pushing it exercises the whole protocol — config blob, layer
-/// blob, manifest — without pulling anything from the internet.
+/// The smallest image a daemon will hold: one small file. Pushing it exercises
+/// the whole protocol — config blob, layer blob, manifest — without pulling
+/// anything from the internet.
+///
+/// The file differs from image to image, and so does the layer. Docker notes on
+/// a layer where it has been pushed to, by host without the port, and writes
+/// the note back whole. These tests run at once against servers of one host:
+/// over a layer they shared, one would write over what another had just noted,
+/// and that other's next push would find no repository to mount from.
 fn tiny_image(config: &Path, tag: &str) {
-    let empty_tar = tempfile::NamedTempFile::new().expect("create the empty layer tar");
-    // 1024 zero bytes is a valid empty tar archive (two 512-byte end blocks).
-    std::fs::write(empty_tar.path(), [0u8; 1024]).expect("write the empty layer tar");
+    let layer = tempfile::NamedTempFile::new().expect("create the layer tar");
+    let content = uuid::Uuid::new_v4().to_string();
+    let mut header = tar::Header::new_gnu();
+    header.set_size(content.len() as u64);
+    header.set_mode(0o644);
+    let mut archive = tar::Builder::new(layer.as_file());
+    archive
+        .append_data(&mut header, "id", content.as_bytes())
+        .expect("write the layer's file");
+    archive.finish().expect("write the layer tar");
     docker_ok(
         config,
         &[
             "import",
-            empty_tar.path().to_str().expect("UTF-8 tar path"),
+            layer.path().to_str().expect("UTF-8 tar path"),
             tag,
         ],
     );
