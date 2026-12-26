@@ -32,30 +32,209 @@ pub fn ref_value(repo_path: &Path, refname: &str) -> Result<Option<String>> {
     Ok(reference.target().try_id().map(|id| id.to_string()))
 }
 
-/// The commit `revision` names — a branch, a tag, or an object id — or a
-/// typed [`crate::error::InvalidRequest`] naming what did not resolve.
+/// The commit `revision` names, as [`resolve_client_ref`] reads it, or a typed
+/// [`crate::error::InvalidRequest`] naming what did not resolve.
+///
+/// A ref created at the answer shows it to everybody, so it has to be a commit
+/// that the repository shows its clients already, by the rule every read by id
+/// follows. The heads of forks, merge groups and what a force push left behind
+/// are in the object database as well; however one of them is spelled, it is
+/// refused in the words of a commit that is not there.
 pub fn resolve_commit(repo_path: &Path, revision: &str) -> Result<String> {
-    if revision.is_empty() || revision.starts_with('-') || revision.contains("..") {
-        return Err(crate::error::invalid_request(format!(
-            "'{revision}' is not a branch, tag or commit in this repository"
-        )));
-    }
-    let repo = rg_git::repository::open(repo_path)
-        .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
     let unresolved = || {
         crate::error::invalid_request(format!(
             "'{revision}' is not a branch, tag or commit in this repository"
         ))
     };
-    let Ok(object) = repo.rev_parse_single(revision) else {
-        return Err(unresolved());
+    let repo = rg_git::repository::open(repo_path)
+        .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
+    let id = match resolve_client_ref(&repo, revision, repo_path) {
+        Ok(id) => id,
+        Err(error)
+            if error.is::<crate::error::NotFound>()
+                || error.is::<crate::error::InvalidRequest>() =>
+        {
+            return Err(unresolved())
+        }
+        Err(error) => return Err(error),
     };
-    let object = object.object().context("failed to read the named object")?;
-    let commit = match object.peel_to_commit() {
-        Ok(commit) => commit.id.to_string(),
-        Err(_) => return Err(unresolved()),
-    };
+    let object = id.object().context("failed to read the named object")?;
+    let commit = object
+        .peel_to_commit()
+        .map_err(|_| unresolved())?
+        .id
+        .to_string();
     Ok(commit)
+}
+
+/// The object a client's name for a commit stands for: `HEAD`, a branch, a tag,
+/// a full ref name outside the server's own namespaces, or the id of a commit,
+/// full or abbreviated, that the repository shows its clients.
+///
+/// The one reading of such a name: the content endpoints take it, and so does
+/// whatever starts a ref ([`resolve_commit`]). Git's own reading takes
+/// expressions as well — `<id>~1`, `:/text`, `ref@{1}` — which start from any
+/// object there is and so say of a hidden one that it exists; and it has one
+/// error for an absent name and a broken store.
+pub fn resolve_client_ref<'repo>(
+    repo: &'repo gix::Repository,
+    git_ref: &str,
+    repo_path: &Path,
+) -> Result<gix::Id<'repo>> {
+    use gix::prelude::ObjectIdExt as _;
+
+    if git_ref == "HEAD" {
+        let head = repo.head().with_context(|| {
+            format!(
+                "reading HEAD before resolving ref in {}",
+                repo_path.display()
+            )
+        })?;
+
+        return head
+            .try_into_peeled_id()
+            .with_context(|| format!("resolving HEAD in {}", repo_path.display()))?
+            .ok_or_else(|| anyhow::Error::new(crate::error::NotFound::new("ref")));
+    }
+
+    // A spelling Git's own ref grammar rejects is a deterministic client
+    // mistake, not a storage failure. `try_find_reference` refuses `main^`,
+    // `@{-1}`, `refs/heads/-x` and `a..b` too, but only as an anonymous gix
+    // validation error, which `AppError::from` could report to the caller as
+    // nothing but a 500 — the one answer that invites a retry of a request that
+    // can never succeed.
+    //
+    // A commit SHA, full or abbreviated, needs no exception here: hex digits
+    // spell a legal branch name, so a SHA passes this gate and is resolved
+    // against the object database further down.
+    let malformed = if git_ref.starts_with("refs/") {
+        rg_git::refname::validate_refname(git_ref).is_err()
+    } else {
+        rg_git::refname::validate_branch_name(git_ref).is_err()
+    };
+    if malformed {
+        // Fixed text: the rejected ref is caller-chosen and reaches the client
+        // verbatim in the response body, the same reason
+        // `validate_repo_file_path` does not echo its input.
+        return Err(crate::error::invalid_request("invalid ref name"));
+    }
+
+    // The namespaces the server writes for itself — a fork pull request's
+    // scratch head, the merge queue's groups, an import's pull request heads —
+    // are no ref a client is shown, and fetch refuses them; read here by full
+    // name they were the same objects through a second door
+    // (card_7443e2b0ba2c). Answered as an absent ref, so the refusal does not
+    // say that one exists.
+    if rg_git::ref_advertisement::is_server_owned(git_ref) {
+        return Err(anyhow::Error::new(crate::error::NotFound::new("ref")));
+    }
+
+    // A full commit id is the commit, whatever a branch is called: permanent
+    // links are made of it (card_843fb75f436b).
+    if let Ok(id) = gix::ObjectId::from_hex(git_ref.as_bytes()) {
+        if repo.has_object(id) {
+            match visible_commit_by_id(id.attach(repo), git_ref, repo_path) {
+                Err(error) if error.is::<crate::error::NotFound>() => {}
+                commit => return commit,
+            }
+        }
+    }
+
+    // The API documents branch, tag, and fully qualified ref names. The
+    // `Option` from this lookup is the one honest "the client named no such
+    // ref" outcome; malformed ref data and I/O errors remain server failures.
+    let ref_names = if git_ref.starts_with("refs/") {
+        vec![git_ref.to_owned()]
+    } else {
+        vec![
+            format!("refs/heads/{git_ref}"),
+            format!("refs/tags/{git_ref}"),
+        ]
+    };
+    for ref_name in ref_names {
+        let Some(mut reference) = repo
+            .try_find_reference(ref_name.as_str())
+            .with_context(|| format!("looking up ref '{}' in {}", ref_name, repo_path.display()))?
+        else {
+            continue;
+        };
+
+        return reference
+            .peel_to_id()
+            .with_context(|| format!("resolving ref '{}' in {}", ref_name, repo_path.display()));
+    }
+
+    // A commit SHA — full or abbreviated — is also a documented ref form. It
+    // has no reference namespace to look up, so it is resolved against the
+    // object database, and an abbreviation only after the named-ref branch
+    // above has ruled out a real reference of the same spelling. `lookup_prefix` is what keeps the
+    // boundary honest here too: its `None` is "no object has this id", while an
+    // object database that cannot be scanned is an `Err`. Routed through
+    // `rev_parse_single` both came back as `404 ref not found`.
+    if let Ok(prefix) = gix::hash::Prefix::from_hex(git_ref) {
+        let resolution = repo.objects.lookup_prefix(prefix, None).with_context(|| {
+            format!(
+                "looking up ref '{}' in the object database of {}",
+                git_ref,
+                repo_path.display()
+            )
+        })?;
+        let id = match resolution {
+            None => return Err(anyhow::Error::new(crate::error::NotFound::new("ref"))),
+            Some(Ok(id)) => id.attach(repo),
+            // An ambiguous SHA prefix is a malformed request, not an absent ref
+            // and not a storage failure.
+            Some(Err(())) => return Err(crate::error::invalid_request("ref SHA is ambiguous")),
+        };
+        return visible_commit_by_id(id, git_ref, repo_path);
+    }
+
+    Err(anyhow::Error::new(crate::error::NotFound::new("ref")))
+}
+
+/// `id`, a commit (or a tag of one) the client named by its id, when the
+/// client may read it: when it is reachable from a ref the repository shows
+/// clients, as a fetch requires (card_7443e2b0ba2c). The object database holds
+/// more than that — a fork pull request's head is fetched into the base
+/// repository to diff or merge it — and a token confined to this repository
+/// must not read another one's code through it.
+///
+/// A tree or blob is no documented ref form and is refused outright: what
+/// carries one is the commit a client should name instead. Every refusal is
+/// the absent ref's `404`, so it does not tell that the object exists.
+fn visible_commit_by_id<'repo>(
+    id: gix::Id<'repo>,
+    git_ref: &str,
+    repo_path: &Path,
+) -> Result<gix::Id<'repo>> {
+    let not_found = || anyhow::Error::new(crate::error::NotFound::new("ref"));
+    let object = id.object().with_context(|| {
+        format!(
+            "reading ref '{git_ref}' from the object database of {}",
+            repo_path.display()
+        )
+    })?;
+    let commit = match object.kind {
+        gix::object::Kind::Commit => id.detach(),
+        gix::object::Kind::Tag => match object.peel_to_kind(gix::object::Kind::Commit) {
+            Ok(commit) => commit.id,
+            Err(_) => return Err(not_found()),
+        },
+        gix::object::Kind::Tree | gix::object::Kind::Blob => return Err(not_found()),
+    };
+    let visible =
+        rg_git::ref_advertisement::commit_visible_to_clients(repo_path, &commit.to_string())
+            .with_context(|| {
+                format!(
+                    "checking that ref '{git_ref}' is reachable in {}",
+                    repo_path.display()
+                )
+            })?;
+    if visible {
+        Ok(id)
+    } else {
+        Err(not_found())
+    }
 }
 
 /// Keep a complete ref read on the blocking pool, including repository open
@@ -265,7 +444,7 @@ async fn delete_named_ref(
 /// Removed only while it still names `merged_sha`, the commit the merge took:
 /// a push that landed on the branch after the merge must not be thrown away
 /// with it. Kept, with the reason as a [`crate::error::Conflict`], when another
-/// open pull request still reads the branch, when the person may not write to
+/// open pull request still reads the branch or goes into it, when the person may not write to
 /// the repository it lives in (a fork they do not own), or when a push rule
 /// refuses the deletion — the same rules as `git push origin :<branch>`.
 ///
@@ -297,6 +476,15 @@ pub async fn delete_merged_head_branch(
     if still_open > 0 {
         return Err(crate::error::conflict(format!(
             "branch '{}' is the head of {still_open} other open pull request(s)",
+            pr.head_branch
+        )));
+    }
+    let going_in =
+        rg_db::ops::pull_request_ops::count_open_with_base(db, head_repo.id, &pr.head_branch)
+            .await?;
+    if going_in > 0 {
+        return Err(crate::error::conflict(format!(
+            "branch '{}' is the base of {going_in} open pull request(s)",
             pr.head_branch
         )));
     }

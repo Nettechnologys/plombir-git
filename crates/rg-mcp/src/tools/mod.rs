@@ -103,7 +103,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
         },
         {
             "name": "get_pr_diff",
-            "description": "Get the unified diff of a pull request.",
+            "description": "Get the unified diff of a pull request. If `truncated` is true, files (`files_complete` is false) or patches (`patch_omitted` says why) were left out: read those from a clone.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -143,7 +143,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
         // ── Write: content ─────────────────────────────────
         {
             "name": "write_file",
-            "description": "Create or update a file and commit it to a branch. A branch that does not exist yet is created from the repository's default branch, so this is also how a change starts its own branch. Updating an existing file needs its current blob `sha` (from read_file).",
+            "description": "Create or update a file and commit it to a branch. To start a new branch with this commit, name it in `branch` and say in `from` what it starts from; a branch that does not exist is refused without `from`. Updating an existing file needs its current blob `sha` (from read_file).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -153,6 +153,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "content": { "type": "string", "description": "The whole new file content (UTF-8 text)" },
                     "message": { "type": "string", "description": "Commit message" },
                     "branch":  { "type": "string", "description": "Branch to commit to. Defaults to the default branch." },
+                    "from":    { "type": "string", "description": "Creates `branch` and starts it here: a branch, tag or commit id, e.g. the default branch. Leave out for a branch that exists." },
                     "sha":     { "type": "string", "description": "Blob SHA of the file being replaced; omit to create a new file" }
                 },
                 "required": ["owner", "repo", "path", "content", "message"]
@@ -1210,7 +1211,7 @@ fn tool_write_file(state: &AppState, args: &Value) -> String {
         Ok(path) => path,
         Err(e) => return e,
     };
-    let body = body_from(args, &["branch", "content", "message", "sha"]);
+    let body = body_from(args, &["branch", "from", "content", "message", "sha"]);
     let client = crate::client::ApiClient::new(state);
     run(async move { client.post_raw(&api_path, &body).await })
 }

@@ -15,6 +15,28 @@ use crate::error::AppError;
 use crate::pagination::{PaginatedResponse, PaginationParams};
 use crate::AppState;
 
+/// Every path a pull request changes, those too that its diff does not list.
+async fn changed_paths_of(
+    state: &AppState,
+    repo_path: &std::path::Path,
+    owner: &str,
+    repo: &str,
+    number: i64,
+) -> anyhow::Result<Vec<String>> {
+    let diff =
+        rg_core::pull_request::compute_diff(&state.db, &state.repo_root, owner, repo, number)
+            .await?;
+    if !diff.completeness.files_complete {
+        return rg_core::pull_request::changed_paths(repo_path, &diff.base_sha, &diff.head_sha)
+            .await;
+    }
+    Ok(diff
+        .files_changed
+        .into_iter()
+        .map(|file| file.path)
+        .collect())
+}
+
 /// Run the post-push hooks for the base-branch move a merge just made.
 ///
 /// The seam itself lives on [`AppState::spawn_merge_push_hooks`] — every
@@ -61,6 +83,12 @@ pub struct PullRequestResponse {
     /// request itself, left out of listings.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub agent_written: bool,
+    /// Its merge was interrupted and nobody can tell whether it took place, so it
+    /// stays `merging` until a person closes or opens it
+    /// (`rg_core::pull_request::merge_is_undecided`). Answered on the pull
+    /// request itself, left out of listings.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub merge_undecided: bool,
 }
 
 async fn prs_with_authors(
@@ -83,6 +111,7 @@ async fn prs_with_authors(
             original_assignees: Vec::new(),
             original_reviewers: Vec::new(),
             agent_written: false,
+            merge_undecided: false,
         });
     }
     Ok(responses)
@@ -253,7 +282,7 @@ pub async fn list_prs(
         ("number" = i64, Path, description = "number"),
     ),
     responses(
-        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 200, description = "The pull request. `state` is `merging` while a merge is under way; `merge_undecided` is `true` when one was interrupted and the server cannot tell whether it took place, so that somebody has to set the state", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
@@ -271,6 +300,25 @@ pub async fn get_pr(
                     Ok(held) => held,
                     Err(error) => return AppError::from(error).into_response(),
                 };
+            let merge_undecided = match rg_core::pull_request::merge_is_undecided(
+                &state.db,
+                &state.repo_root,
+                &repository,
+                &pr,
+            )
+            .await
+            {
+                Ok(undecided) => undecided,
+                // The pull request can be shown all the same.
+                Err(error) => {
+                    tracing::warn!(
+                        pr_id = pr.id,
+                        error = %format!("{error:#}"),
+                        "could not tell whether an interrupted merge waits for a person"
+                    );
+                    false
+                }
+            };
             // An agent run reads the pull request's text only when it is the
             // run's own or its author can write — a fork author's description
             // is a stranger's (card_f913f12a2bce).
@@ -312,6 +360,7 @@ pub async fn get_pr(
             // it knew, only a fork's head had the button, and an agent's pull
             // request waited for an approval nobody could give from the UI.
             pr.agent_written = agent_written;
+            pr.merge_undecided = merge_undecided;
             (StatusCode::OK, Json(pr)).into_response()
         }
         // `AppError::from`, not `not_found`: only a `rg_core::error::NotFound`
@@ -395,22 +444,9 @@ pub async fn create_pr(
                     state.spawn_pull_request_ci(pr.clone(), Some(user_id));
                     // CODEOWNERS is advisory: a malformed/missing file or an
                     // unavailable diff must not prevent PR creation.
-                    match rg_core::pull_request::compute_diff(
-                        &state.db,
-                        &state.repo_root,
-                        &owner,
-                        &repo,
-                        pr.number,
-                    )
-                    .await
-                    {
-                        Ok(diff) => {
-                            let paths = diff
-                                .files_changed
-                                .into_iter()
-                                .map(|file| file.path)
-                                .collect::<Vec<_>>();
-                            let repo_path = state.repo_root.join(format!("{owner}/{repo}.git"));
+                    let repo_path = state.repo_root.join(format!("{owner}/{repo}.git"));
+                    match changed_paths_of(&state, &repo_path, &owner, &repo, pr.number).await {
+                        Ok(paths) => {
                             match rg_core::review::codeowners::request_codeowners(
                                 &state.db_pools(),
                                 &repo_path,
@@ -500,17 +536,27 @@ pub async fn delete_pr(
     Path((owner, name, number)): Path<(String, String, i64)>,
     repo_access::RepoAdmin { repo, actor_id }: repo_access::RepoAdmin,
 ) -> impl IntoResponse {
+    use rg_core::issue::moderation::PullRequestRemoval;
+
     match rg_core::issue::moderation::delete_pull_request(
-        &state.db,
+        &state.db_pools(),
         state.blob_storage.as_ref(),
         &state.repo_root,
         &repo,
         number,
         actor_id,
+        Some(&state.delivery_tracker),
     )
     .await
     {
-        Ok(pr) => {
+        Ok(PullRequestRemoval::Merged(merged)) => {
+            spawn_hooks_for_merge(&state, actor_id, merged.base_ref_update);
+            AppError::conflict(
+                "this pull request was merged already; the server had not recorded it yet",
+            )
+            .into_response()
+        }
+        Ok(PullRequestRemoval::Deleted(pr)) => {
             let actor =
                 rg_core::audit::AuditActor::resolve_after_the_fact(&state.db, actor_id).await;
             rg_core::audit::record(
@@ -528,6 +574,7 @@ pub async fn delete_pr(
                 })),
             )
             .await;
+            state.wake_merge_queue(repo).await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => AppError::from(e).into_response(),
@@ -623,6 +670,10 @@ pub async fn update_pr(
             if existing.state != "open" && pr.state == "open" {
                 state.spawn_pull_request_ci(pr.clone(), Some(actor_id));
             }
+            // It may stand in the merge queue, which takes neither.
+            if pr.state != "open" || pr.is_draft {
+                state.wake_merge_queue(repo_model).await;
+            }
             (StatusCode::OK, Json(pr)).into_response()
         }
         // A rejected title or an unparseable state → 400 from the service's
@@ -643,7 +694,7 @@ pub async fn update_pr(
         ("number" = i64, Path, description = "number"),
     ),
     responses(
-        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 200, description = "The changes between `base_sha` and `head_sha`. `truncated` says that a file or a patch was left out, `truncation_reason` why, and `files_complete` whether every changed file is listed; a file without its patch has `patch: null` and the reason in `patch_omitted`", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
@@ -721,7 +772,7 @@ pub struct CompareQuery {
         CompareQuery,
     ),
     responses(
-        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 200, description = "The commits `head` adds, `total_commits` of them, and the changes with the same limits as `GET /pulls/{number}/diff`: see `truncated`, `truncation_reason`, `files_complete` and `patch_omitted` there", body = serde_json::Value),
         (status = 400, description = "A branch, tag or commit does not exist, or the head is not a readable fork", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "The token may not read the head repository", body = serde_json::Value),
@@ -1288,7 +1339,7 @@ pub async fn list_merge_queue(
         description = "`strategy` (`merge`, `squash` or `rebase`). Optional: `head_sha`, the full id of the head commit you have seen. Send it: if somebody pushes after you looked, the answer is `409` instead of a merge of commits nobody read. Without it the head at the time of the request is taken"),
     params(("owner" = String, Path), ("name" = String, Path), ("number" = i64, Path)),
     responses(
-        (status = 200, body = serde_json::Value),
+        (status = 200, description = "The pull request was enqueued. `entry` is its place in the queue after this pass: `queued`, `merged` or `failed`. `process.waiting_reason` says what the queue waits for", body = serde_json::Value),
         (status = 400, description = "Bad request, or `head_sha` is not a full commit id", body = serde_json::Value),
         (status = 403, body = serde_json::Value),
         (status = 404, description = "The pull request or repository disappeared while it was being enqueued", body = serde_json::Value),
@@ -1362,7 +1413,7 @@ pub async fn enqueue_merge_queue(
             )
             .await?;
             let rg_core::pull_request::merge_queue::MergeQueueRun {
-                done: process,
+                done: mut process,
                 error,
             } = rg_core::pull_request::merge_queue::process_repository_with_ci(
                 &state.db,
@@ -1374,15 +1425,38 @@ pub async fn enqueue_merge_queue(
             // The branches the pass moved owe the hooks just like any other
             // merge does (card_73a1ec5b32f3).
             //
-            // Before the error, not after it: a pass that failed on the third
-            // entry still merged the first two, and those merges are on the base
-            // branch whatever this request answers about the third
+            // Whether or not the pass broke: one that failed on the third entry
+            // still merged the first two, and those merges are on the base branch
             // (card_94dbd5fd4bce).
             state.spawn_merge_push_hooks(Some(actor_id), process.merged_ref_updates.clone());
-            match error {
-                Some(error) => Err(error),
-                None => Ok((entry, process)),
+            // The pull request is in the queue, which is what was asked for. What
+            // broke the pass is most often another entry's, and is tried again.
+            if let Some(error) = error {
+                tracing::warn!(
+                    repo_id = repository.id,
+                    pr_id = pr.id,
+                    error = %format!("{error:#}"),
+                    "merge queue evaluation failed"
+                );
+                if !process.merged.contains(&pr.id) && !process.failed.contains(&pr.id) {
+                    process.waiting_reason.get_or_insert_with(|| {
+                        "the server could not process the merge queue; it tries again by itself"
+                            .to_string()
+                    });
+                }
             }
+            let entry = match rg_db::ops::merge_queue_ops::find_by_pr(&state.db, pr.id).await {
+                Ok(current) => current.unwrap_or(entry),
+                Err(error) => {
+                    tracing::warn!(
+                        pr_id = pr.id,
+                        error = %format!("{error:#}"),
+                        "could not read a merge queue entry again"
+                    );
+                    entry
+                }
+            };
+            Ok((entry, process))
         })
         .await;
     match queued {
@@ -1427,7 +1501,10 @@ pub async fn cancel_merge_queue(
     )
     .await
     {
-        Ok(CancelOutcome::Canceled) => StatusCode::NO_CONTENT.into_response(),
+        Ok(CancelOutcome::Canceled) => {
+            state.wake_merge_queue(repository).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(CancelOutcome::NotQueued) => {
             AppError::not_found("pull request is not queued").into_response()
         }

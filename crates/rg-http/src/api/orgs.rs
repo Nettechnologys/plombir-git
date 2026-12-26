@@ -6,6 +6,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use crate::api::agent_runs::withdrawn_answer;
 use crate::api::auth::AuthUser;
 use crate::api::user_ref::{accounts_by_id, UserRef};
 use crate::error::AppError;
@@ -601,6 +602,8 @@ pub async fn add_org_member(
     request_body(content = serde_json::Value, description = "`{ \"role\": \"owner\" | \"admin\" | \"member\" }`"),
     responses(
         (status = 200, description = "The member with the role they hold now", body = serde_json::Value),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 400, description = "Unknown role, or a bot offered the owner role", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Only an owner gives or takes the owner role", body = serde_json::Value),
@@ -644,8 +647,9 @@ pub async fn change_org_member_role(
             None
         }
     };
+    let mut runs = rg_core::left_access::RunsEnded::Now;
     if previous != member.role {
-        rg_core::left_access::end_runs(&state.db_pools(), &[user_id], actor_id).await;
+        runs = rg_core::left_access::end_runs(&state.db_pools(), &[user_id], actor_id).await;
         rg_core::audit::record(
             &state.db,
             &audit_actor,
@@ -674,16 +678,18 @@ pub async fn change_org_member_role(
             rg_core::collaborator::service::AccessChange::Changed,
         );
     }
-    Json(OrgMemberResponse {
-        id: member.id,
-        org_id: member.org_id,
-        user_id: member.user_id,
-        username: named.as_ref().map(|user| user.username.clone()),
-        display_name: named.and_then(|user| user.display_name),
-        role: member.role,
-        created_at: member.created_at.to_string(),
-    })
-    .into_response()
+    withdrawn_answer(
+        runs,
+        serde_json::json!(OrgMemberResponse {
+            id: member.id,
+            org_id: member.org_id,
+            user_id: member.user_id,
+            username: named.as_ref().map(|user| user.username.clone()),
+            display_name: named.and_then(|user| user.display_name),
+            role: member.role,
+            created_at: member.created_at.to_string(),
+        }),
+    )
 }
 
 /// DELETE /api/v1/orgs/:name/membership
@@ -699,6 +705,8 @@ pub async fn change_org_member_role(
     ),
     responses(
         (status = 200, description = "The caller left the organization", body = serde_json::Value),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Fresh authentication required", body = serde_json::Value),
         (status = 404, description = "No such organization, or the caller is not a member of it", body = serde_json::Value),
@@ -717,7 +725,7 @@ pub async fn leave_org(
     };
     match rg_core::org::remove_org_member(&state.db, org.id, user_id, user_id).await {
         Ok(()) => {
-            rg_core::left_access::end_runs(&state.db_pools(), &[user_id], user_id).await;
+            let runs = rg_core::left_access::end_runs(&state.db_pools(), &[user_id], user_id).await;
             rg_core::audit::record(
                 &state.db,
                 &audit_actor,
@@ -730,7 +738,7 @@ pub async fn leave_org(
             )
             .await;
             state.notification_hub.access_changed();
-            Json(serde_json::json!({"left": true})).into_response()
+            withdrawn_answer(runs, serde_json::json!({"left": true}))
         }
         Err(error) => AppError::from(error).into_response(),
     }
@@ -788,6 +796,8 @@ pub async fn org_member_leftovers(
     responses(
         (status = 200, description = "Removed; with `revoke_left_access`, `revoked` lists what \
           was taken away", body = serde_json::Value),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 204, description = "No content"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
@@ -829,7 +839,7 @@ pub async fn remove_org_member(
         Ok(revoked) => {
             state.notification_hub.access_changed();
             let people = rg_core::left_access::who_lost_access(user_id, revoked.as_deref());
-            rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
+            let runs = rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
             let details = serde_json::json!({
                 "org_name": org.name,
                 "removed_user_id": user_id,
@@ -856,12 +866,13 @@ pub async fn remove_org_member(
                 actor_id,
                 rg_core::collaborator::service::AccessChange::Revoked,
             );
-            match revoked {
-                Some(revoked) => {
-                    Json(serde_json::json!({ "removed": true, "revoked": revoked })).into_response()
-                }
-                None => Json(serde_json::json!({"removed": true})).into_response(),
-            }
+            withdrawn_answer(
+                runs,
+                match revoked {
+                    Some(revoked) => serde_json::json!({ "removed": true, "revoked": revoked }),
+                    None => serde_json::json!({ "removed": true }),
+                },
+            )
         }
         Err(e) => AppError::from(e).into_response(),
     }
@@ -1028,6 +1039,8 @@ pub async fn get_team(
     ),
     responses(
         (status = 200, description = "Deleted", body = serde_json::Value),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 204, description = "No content"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
@@ -1064,7 +1077,7 @@ pub async fn delete_team(
     match rg_core::org::delete_team(&state.db, team.id).await {
         Ok(()) => {
             let people: Vec<i64> = members.iter().map(|member| member.user_id).collect();
-            rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
+            let runs = rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
             for member in &members {
                 announce_membership_change(
                     &state,
@@ -1090,7 +1103,7 @@ pub async fn delete_team(
                 })),
             )
             .await;
-            Json(serde_json::json!({"deleted": true})).into_response()
+            withdrawn_answer(runs, serde_json::json!({"deleted": true}))
         }
         // Only the typed `NotFound` the service raises for an absent team may
         // become a `404` here; a failed delete is ours and stays a 5xx (its
@@ -1256,6 +1269,8 @@ pub async fn add_team_member(
     ),
     responses(
         (status = 200, description = "Deleted", body = serde_json::Value),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 204, description = "No content"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
@@ -1285,7 +1300,8 @@ pub async fn remove_team_member(
 
     match rg_core::org::remove_team_member(&state.db, team.id, user_id).await {
         Ok(()) => {
-            rg_core::left_access::end_runs(&state.db_pools(), &[user_id], actor_id).await;
+            let runs =
+                rg_core::left_access::end_runs(&state.db_pools(), &[user_id], actor_id).await;
             rg_core::audit::record(
                 &state.db,
                 &audit_actor,
@@ -1310,7 +1326,7 @@ pub async fn remove_team_member(
                 actor_id,
                 rg_core::collaborator::service::AccessChange::Revoked,
             );
-            Json(serde_json::json!({"removed": true})).into_response()
+            withdrawn_answer(runs, serde_json::json!({"removed": true}))
         }
         Err(e) => AppError::from(e).into_response(),
     }
@@ -1452,6 +1468,20 @@ async fn require_org_admin(
         // A failed membership lookup is ours, not a refusal: answering `403`
         // would tell the caller they lack a permission we never managed to read.
         Err(e) => Err(AppError::from(e)),
+    }
+}
+
+/// Whether `viewer` may see that `org` exists — [`require_org_visible`] as a
+/// question, for a route that answers for users and organizations alike.
+pub(crate) async fn may_see_org(
+    db: &sea_orm::DatabaseConnection,
+    org: &rg_db::entities::organization::Model,
+    viewer: Option<i64>,
+) -> Result<bool, AppError> {
+    match require_org_visible(db, org, viewer).await {
+        Ok(()) => Ok(true),
+        Err(AppError::NotFound(_)) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

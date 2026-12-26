@@ -868,3 +868,212 @@ async fn the_verdict_names_the_head_its_approvals_were_counted_for() {
     }
     mover.abort();
 }
+
+/// Report `state` for `context` on the fixture's head, as an external CI does.
+async fn report(
+    db: &sea_orm::DatabaseConnection,
+    repo_id: i64,
+    who: i64,
+    context: &str,
+    state: &str,
+) {
+    rg_core::repo::service::create_commit_status(
+        db,
+        repo_id,
+        &"a".repeat(40),
+        state,
+        context,
+        None,
+        None,
+        who,
+    )
+    .await
+    .expect("report a status");
+}
+
+/// F34 (card_b0b511d5de99): a check the rule names may be reported from
+/// outside. A repository whose CI runs elsewhere has no pipeline at all.
+#[tokio::test]
+async fn named_checks_reported_from_outside_need_no_pipeline() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (db, repo_id, pr_id, owner) = setup(directory.path()).await;
+    let check = || {
+        rg_core::branch_protection::service::check_merge_allowed(
+            &db,
+            directory.path(),
+            repo_id,
+            "main",
+            pr_id,
+        )
+    };
+
+    report(&db, repo_id, owner, "build", "success").await;
+    report(&db, repo_id, owner, "test", "pending").await;
+    // Names are compared to the letter.
+    report(&db, repo_id, owner, "Test", "success").await;
+    let error = check().await.expect_err("`test` has not passed");
+    assert!(format!("{error}").contains("[\"test\"]"), "{error:#}");
+
+    report(&db, repo_id, owner, "test", "success").await;
+    let verdict = check().await.expect("every named check was reported green");
+    assert_eq!(verdict.judged_head_sha, Some("a".repeat(40)));
+
+    // A rule that names nothing asks for a green pipeline of this server.
+    set_checks(&db, repo_id, "NULL").await;
+    let error = check().await.expect_err("no pipeline ran");
+    assert!(
+        format!("{error}").contains("no CI pipeline has run"),
+        "{error:#}"
+    );
+}
+
+/// A rule saved before names were checked may name one nobody can report any
+/// more: with a character that cannot be seen, or an accent composed the other
+/// way. It asks for the check that reads the same, and its other fields can
+/// still be changed.
+#[tokio::test]
+async fn a_rule_with_a_name_that_cannot_be_reported_does_not_lock_the_branch() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (db, repo_id, pr_id, owner) = setup(directory.path()).await;
+    let check = || {
+        rg_core::branch_protection::service::check_merge_allowed(
+            &db,
+            directory.path(),
+            repo_id,
+            "main",
+            pr_id,
+        )
+    };
+    set_checks(&db, repo_id, "'[\"build\u{200b}\", \"cafe\u{301} \"]'").await;
+
+    report(&db, repo_id, owner, "build", "success").await;
+    report(&db, repo_id, owner, "caf\u{e9}", "failure").await;
+    check().await.expect_err("one of the two is red");
+    report(&db, repo_id, owner, "caf\u{e9}", "success").await;
+    check().await.expect("both were reported green");
+
+    // A job of this server is found the same way.
+    finished_pipeline(
+        &db,
+        repo_id,
+        PULL_REQUEST_REF,
+        "pull_request",
+        "success",
+        &[("build", "skipped"), ("caf\u{e9}", "success")],
+    )
+    .await;
+    check().await.expect_err("the job did not pass");
+
+    let rule = rg_db::ops::protected_branch_ops::list_by_repo(&db, repo_id)
+        .await
+        .expect("read the rules")
+        .remove(0);
+    let save = |checks: Vec<String>| {
+        rg_core::branch_protection::service::update_protection_for_repo(
+            &db,
+            "gatekeeper",
+            "gated",
+            rule.id,
+            None,
+            None,
+            Some(checks),
+            None,
+            None,
+            Some(false),
+            None,
+            None,
+        )
+    };
+    let stored = vec!["build\u{200b}".to_string(), "cafe\u{301} ".to_string()];
+    let saved = save(stored.clone())
+        .await
+        .expect("the settings page sends the whole rule");
+    assert!(!saved.allow_force_push);
+    let mut more = stored;
+    more.push("lint\u{200b}".to_string());
+    let error = save(more).await.expect_err("a new name is checked");
+    assert!(error
+        .downcast_ref::<rg_core::error::InvalidRequest>()
+        .is_some());
+}
+
+/// A report does not stand in for a job this server ran, and does not outweigh
+/// a red pipeline. GitHub: "If a check and a commit status have the same name,
+/// both must pass when that name is required."
+#[tokio::test]
+async fn a_report_from_outside_does_not_overrule_a_job() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (db, repo_id, pr_id, owner) = setup(directory.path()).await;
+    let check = || {
+        rg_core::branch_protection::service::check_merge_allowed(
+            &db,
+            directory.path(),
+            repo_id,
+            "main",
+            pr_id,
+        )
+    };
+    report(&db, repo_id, owner, "build", "success").await;
+    report(&db, repo_id, owner, "test", "success").await;
+
+    // `test` is a job of the branch's run only, then of the pull request's.
+    finished_pipeline(
+        &db,
+        repo_id,
+        PULL_REQUEST_REF,
+        "pull_request",
+        "success",
+        &[("build", "success")],
+    )
+    .await;
+    finished_pipeline(
+        &db,
+        repo_id,
+        BRANCH_REF,
+        "push",
+        "success",
+        &[("test", "failed")],
+    )
+    .await;
+    let error = check().await.expect_err("the branch's job `test` failed");
+    assert!(format!("{error}").contains("[\"test\"]"), "{error:#}");
+    finished_pipeline(
+        &db,
+        repo_id,
+        PULL_REQUEST_REF,
+        "pull_request",
+        "success",
+        &[("build", "success"), ("test", "failed")],
+    )
+    .await;
+    let error = check()
+        .await
+        .expect_err("the pull request's job `test` failed");
+    assert!(format!("{error}").contains("[\"test\"]"), "{error:#}");
+
+    finished_pipeline(
+        &db,
+        repo_id,
+        PULL_REQUEST_REF,
+        "pull_request",
+        "failed",
+        GREEN,
+    )
+    .await;
+    let error = check().await.expect_err("the pipeline is red");
+    assert!(format!("{error}").contains("is failed"), "{error:#}");
+
+    finished_pipeline(
+        &db,
+        repo_id,
+        PULL_REQUEST_REF,
+        "pull_request",
+        "success",
+        GREEN,
+    )
+    .await;
+    check().await.expect("jobs and reports are green");
+    report(&db, repo_id, owner, "build", "failure").await;
+    let error = check().await.expect_err("the report on `build` is red");
+    assert!(format!("{error}").contains("[\"build\"]"), "{error:#}");
+}

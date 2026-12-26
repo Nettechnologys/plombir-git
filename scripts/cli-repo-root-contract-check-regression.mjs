@@ -104,6 +104,12 @@ pub(crate) async fn cmd_index_repo() -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) async fn cmd_package_check(repo_root: Option<String>) -> anyhow::Result<()> {
+    let repo_root = PathBuf::from(config::resolve_repo_root(repo_root, cfg.as_ref()));
+    repo_root::check_repo_root_presence(&db, &repo_root, "plombir-git package check", repo_root::MissingRepoRoot::Refuse).await?;
+    Ok(())
+}
+
 pub(crate) async fn cmd_migrate() -> anyhow::Result<()> {
     let repo_root = std::path::PathBuf::from(config::resolve_repo_root(None, cfg));
     dbconn::connect_offline_migration(&db_url, "plombir-git migrate", dbconn::MissingDatabase::CreateForANewInstance { repo_root: &repo_root }).await?;
@@ -220,6 +226,12 @@ pub(crate) async fn cmd_index_repo() -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) async fn cmd_package_check(repo_root: Option<String>) -> anyhow::Result<()> {
+    let repo_root = PathBuf::from(config::resolve_repo_root(repo_root, cfg.as_ref()));
+    repo_root::check_repo_root_presence(&db, &repo_root, "plombir-git package check", repo_root::MissingRepoRoot::Refuse).await?;
+    Ok(())
+}
+
 pub(crate) async fn cmd_list_tombstones(repo_root: Option<String>) -> anyhow::Result<()> {
     let repo_root = PathBuf::from(config::resolve_repo_root(repo_root, cfg.as_ref()));
     rg_core::deletion_inventory::inventory(&repo_root).await?;
@@ -228,7 +240,7 @@ pub(crate) async fn cmd_list_tombstones(repo_root: Option<String>) -> anyhow::Re
 `,
       );
     },
-    contains: 'at 1 site(s), REPO_ROOT_DECIDERS says 2',
+    contains: 'at 2 site(s), REPO_ROOT_DECIDERS says 3',
   },
   {
     name: 'a file the inventory never heard of starts creating directories',

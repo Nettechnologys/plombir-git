@@ -105,18 +105,24 @@ pub async fn origin_of_retired(db: &DatabaseConnection, id: i64) -> Result<Optio
         .and_then(|repo| repo.origin_repo_id))
 }
 
-/// The live repositories among `ids`, in one query. An id that matches
-/// nothing, or a soft-deleted repository, is simply absent.
-pub async fn find_by_ids(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<Repo>> {
+/// The repositories among `ids` that are not deleted and that `viewer_id` may
+/// read, in no particular order — for a listing of rows that outlive the
+/// reader's access to what they name.
+pub async fn find_by_ids_visible_to(
+    db: &DatabaseConnection,
+    ids: &[i64],
+    viewer_id: Option<i64>,
+) -> Result<Vec<Repo>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     RepoEntity::find()
         .filter(repository::Column::Id.is_in(ids.iter().copied()))
         .filter(repository::Column::DeletedAt.is_null())
+        .filter(visible_to(viewer_id))
         .all(db)
         .await
-        .context("db: find repos by id")
+        .context("db: find visible repos by id")
 }
 
 /// Find a repo in a user's **personal** namespace — `owner_id` *and* no

@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::*;
 
 use crate::entities::merge_queue_entry::{self, Entity as QueueEntity, Model as QueueEntry};
+use crate::entities::pull_request::{self, Entity as PullRequestEntity};
 
 async fn find_by_pr_with<C>(db: &C, pr_id: i64) -> Result<Option<QueueEntry>>
 where
@@ -178,6 +179,10 @@ where
                     merge_queue_entry::Column::MergeGroupPipelineId,
                     sea_orm::sea_query::Expr::value(Option::<i64>::None),
                 )
+                .col_expr(
+                    merge_queue_entry::Column::FailingSince,
+                    sea_orm::sea_query::Expr::value(Option::<DateTime<Utc>>::None),
+                )
                 .filter(merge_queue_entry::Column::Id.eq(id))
                 .filter(merge_queue_entry::Column::RepoId.eq(repo_id))
                 .filter(merge_queue_entry::Column::PrId.eq(pr_id))
@@ -266,6 +271,7 @@ where
         merge_group_base_sha: Set(None),
         merge_group_head_sha: Set(None),
         merge_group_pipeline_id: Set(None),
+        failing_since: Set(None),
     }
     .insert(db)
     .await;
@@ -372,12 +378,18 @@ pub async fn clear_merge_group(
     Ok(result.rows_affected == 1)
 }
 
+/// Take a queued entry for its merge. It got that far, so it does not count as
+/// failing any more.
 pub async fn claim(db: &DatabaseConnection, entry_id: i64, attempt_number: i64) -> Result<bool> {
     let now = Utc::now();
     let result = QueueEntity::update_many()
         .col_expr(
             merge_queue_entry::Column::Status,
             sea_orm::sea_query::Expr::value("running"),
+        )
+        .col_expr(
+            merge_queue_entry::Column::FailingSince,
+            sea_orm::sea_query::Expr::value(Option::<DateTime<Utc>>::None),
         )
         .col_expr(
             merge_queue_entry::Column::StartedAt,
@@ -396,15 +408,163 @@ pub async fn claim(db: &DatabaseConnection, entry_id: i64, attempt_number: i64) 
     Ok(result.rows_affected == 1)
 }
 
-pub async fn finish(
-    db: &DatabaseConnection,
-    entry_id: i64,
-    attempt_number: i64,
-    status: &str,
-    failure_reason: Option<String>,
-) -> Result<bool> {
-    let now = Utc::now();
+/// Put an entry back that was claimed for a merge which did not take place and
+/// may be tried again. It keeps its place.
+pub async fn release(db: &DatabaseConnection, entry_id: i64, attempt_number: i64) -> Result<bool> {
     let result = QueueEntity::update_many()
+        .col_expr(
+            merge_queue_entry::Column::Status,
+            sea_orm::sea_query::Expr::value("queued"),
+        )
+        .col_expr(
+            merge_queue_entry::Column::StartedAt,
+            sea_orm::sea_query::Expr::value(Option::<DateTime<Utc>>::None),
+        )
+        .col_expr(
+            merge_queue_entry::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(Utc::now()),
+        )
+        .filter(merge_queue_entry::Column::Id.eq(entry_id))
+        .filter(merge_queue_entry::Column::AttemptNumber.eq(attempt_number))
+        .filter(merge_queue_entry::Column::Status.eq("running"))
+        .exec(db)
+        .await
+        .context("db: release merge-queue entry")?;
+    Ok(result.rows_affected == 1)
+}
+
+/// Write to an entry only while it is as a pass over the queue read it: the same
+/// attempt, still queued, failing since the same moment, and its pull request at
+/// the same head. A pass that was overtaken knows nothing about what came after.
+async fn update_as_read(
+    db: &DatabaseConnection,
+    read: &QueueEntry,
+    head_sha: Option<&str>,
+    update: UpdateMany<QueueEntity>,
+) -> Result<bool> {
+    let txn = db.begin().await?;
+    // A head moves with the row of its pull request locked. This takes the same
+    // lock, first in the transaction, and changes nothing. A backend may count
+    // that as no row, so the head is asked about below.
+    PullRequestEntity::update_many()
+        .col_expr(
+            pull_request::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::col(pull_request::Column::UpdatedAt).into(),
+        )
+        .filter(pull_request::Column::Id.eq(read.pr_id))
+        .exec(&txn)
+        .await?;
+    let at_that_head = PullRequestEntity::find()
+        .select_only()
+        .column(pull_request::Column::Id)
+        .filter(pull_request::Column::Id.eq(read.pr_id))
+        .filter(match head_sha {
+            Some(head_sha) => pull_request::Column::HeadSha.eq(head_sha),
+            None => pull_request::Column::HeadSha.is_null(),
+        })
+        .into_query();
+    let result = update
+        .filter(merge_queue_entry::Column::Id.eq(read.id))
+        .filter(merge_queue_entry::Column::AttemptNumber.eq(read.attempt_number))
+        .filter(merge_queue_entry::Column::Status.eq("queued"))
+        .filter(match read.failing_since {
+            Some(since) => merge_queue_entry::Column::FailingSince.eq(since),
+            None => merge_queue_entry::Column::FailingSince.is_null(),
+        })
+        .filter(merge_queue_entry::Column::PrId.in_subquery(at_that_head))
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
+    Ok(result.rows_affected == 1)
+}
+
+fn failing_since(since: Option<DateTime<Utc>>) -> UpdateMany<QueueEntity> {
+    QueueEntity::update_many().col_expr(
+        merge_queue_entry::Column::FailingSince,
+        sea_orm::sea_query::Expr::value(since),
+    )
+}
+
+/// Remember since when processing the entry fails, if it is as it was `read` and
+/// did not fail before.
+pub async fn note_failure(
+    db: &DatabaseConnection,
+    read: &QueueEntry,
+    head_sha: Option<&str>,
+) -> Result<bool> {
+    if read.failing_since.is_some() {
+        return Ok(false);
+    }
+    update_as_read(db, read, head_sha, failing_since(Some(Utc::now())))
+        .await
+        .context("db: note a failing merge-queue entry")
+}
+
+/// Forget that processing the entry failed, if it is as it was `read`.
+pub async fn forget_failure(
+    db: &DatabaseConnection,
+    read: &QueueEntry,
+    head_sha: Option<&str>,
+) -> Result<bool> {
+    if read.failing_since.is_none() {
+        return Ok(false);
+    }
+    update_as_read(db, read, head_sha, failing_since(None))
+        .await
+        .context("db: forget the failures of a merge-queue entry")
+}
+
+/// Fail the entry for good, if it is as it was `read`. The pipeline has to be the
+/// same too: the caller cancels the one that it read.
+pub async fn give_up(
+    db: &DatabaseConnection,
+    read: &QueueEntry,
+    head_sha: Option<&str>,
+    failure_reason: &str,
+) -> Result<bool> {
+    let update = finished("failed", Some(failure_reason.to_string())).filter(
+        match read.merge_group_pipeline_id {
+            Some(pipeline_id) => merge_queue_entry::Column::MergeGroupPipelineId.eq(pipeline_id),
+            None => merge_queue_entry::Column::MergeGroupPipelineId.is_null(),
+        },
+    );
+    update_as_read(db, read, head_sha, update)
+        .await
+        .context("db: give up a merge-queue entry")
+}
+
+/// Forget what failed on the old head of a pull request, in the transaction that
+/// moves it.
+pub(super) async fn forget_failures_of_old_head(
+    transaction: &DatabaseTransaction,
+    pr_id: i64,
+) -> Result<()> {
+    failing_since(None)
+        .filter(merge_queue_entry::Column::PrId.eq(pr_id))
+        .filter(merge_queue_entry::Column::FailingSince.is_not_null())
+        .exec(transaction)
+        .await
+        .context("db: forget what failed on the old head")?;
+    Ok(())
+}
+
+/// The repositories in whose queue somebody waits.
+pub async fn repositories_in_use(db: &DatabaseConnection) -> Result<Vec<i64>> {
+    QueueEntity::find()
+        .select_only()
+        .column(merge_queue_entry::Column::RepoId)
+        .distinct()
+        .filter(merge_queue_entry::Column::Status.is_in(["queued", "running"]))
+        .order_by_asc(merge_queue_entry::Column::RepoId)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list the repositories with a merge queue")
+}
+
+fn finished(status: &str, failure_reason: Option<String>) -> UpdateMany<QueueEntity> {
+    let now = Utc::now();
+    QueueEntity::update_many()
         .col_expr(
             merge_queue_entry::Column::Status,
             sea_orm::sea_query::Expr::value(status.to_string()),
@@ -421,6 +581,16 @@ pub async fn finish(
             merge_queue_entry::Column::FinishedAt,
             sea_orm::sea_query::Expr::value(Some(now)),
         )
+}
+
+pub async fn finish(
+    db: &DatabaseConnection,
+    entry_id: i64,
+    attempt_number: i64,
+    status: &str,
+    failure_reason: Option<String>,
+) -> Result<bool> {
+    let result = finished(status, failure_reason)
         .filter(merge_queue_entry::Column::Id.eq(entry_id))
         .filter(merge_queue_entry::Column::AttemptNumber.eq(attempt_number))
         .filter(merge_queue_entry::Column::Status.is_in(["queued", "running"]))

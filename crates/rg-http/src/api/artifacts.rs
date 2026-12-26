@@ -80,6 +80,12 @@ impl RepoAnchor for Artifact {
             .await
             .map_err(AppError::from)?
             .ok_or_else(|| broken_chain(artifact_id, "repository", pipeline.repo_id))?;
+        // Deleted, its rows not swept yet: every address naming it answers that
+        // it is gone, and this one names it without saying so (audit finding
+        // F15).
+        if repo.deleted_at.is_some() {
+            return Err(Self::masked());
+        }
         Ok((artifact, repo))
     }
 
@@ -137,7 +143,6 @@ pub struct ArtifactResponse {
     id: i64,
     job_id: i64,
     name: String,
-    file_path: String,
     size: i64,
     created_at: String,
     expires_at: Option<String>,
@@ -181,6 +186,7 @@ pub struct UploadArtifactResponse {
     params(
         ("id" = i64, Path, description = "Runner ID"),
         ("job_id" = i64, Path, description = "Job ID, which must be assigned to this runner"),
+        ("x-plombir-git-job-attempt" = Option<i64>, Header, description = "The attempt the poll handed out (runner protocol 9); another one answers 404"),
     ),
     request_body(
         content = String,
@@ -198,9 +204,12 @@ pub struct UploadArtifactResponse {
 pub async fn stage_artifact(
     State(state): State<AppState>,
     Path((runner_id, job_id)): Path<(i64, i64)>,
+    headers: HeaderMap,
     body: axum::body::Body,
 ) -> impl IntoResponse {
-    if let Err(error) = crate::api::runners::assigned_active_job(&state, runner_id, job_id).await {
+    let still_its_job =
+        || crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers);
+    if let Err(error) = still_its_job().await {
         return error.into_response();
     }
 
@@ -208,6 +217,12 @@ pub async fn stage_artifact(
 
     match stage_archive_file(body, &directory, ARTIFACT_ARCHIVE_MAX_BYTES).await {
         Ok(path) => {
+            // A gigabyte takes its time. The job may have been canceled since,
+            // or handed back and started again.
+            if let Err(error) = still_its_job().await {
+                discard_staged_file(&path).await;
+                return error.into_response();
+            }
             let file_path = path.to_string_lossy().into_owned();
             (
                 StatusCode::CREATED,
@@ -410,6 +425,7 @@ async fn discard_stale_staging(directory: &FsPath) {
     params(
         ("id" = i64, Path, description = "Runner ID"),
         ("job_id" = i64, Path, description = "Job ID"),
+        ("x-plombir-git-job-attempt" = Option<i64>, Header, description = "The attempt the poll handed out (runner protocol 9); another one answers 404"),
     ),
     request_body(
         content = UploadArtifactRequest,
@@ -426,6 +442,7 @@ async fn discard_stale_staging(directory: &FsPath) {
 pub async fn upload_artifact(
     State(state): State<AppState>,
     Path((runner_id, job_id)): Path<(i64, i64)>,
+    headers: HeaderMap,
     Json(request): Json<UploadArtifactRequest>,
 ) -> impl IntoResponse {
     // Verify job belongs to this runner. The same helper the runner routes use,
@@ -434,10 +451,11 @@ pub async fn upload_artifact(
     // apart.
     // A canceled job's output is not published under the name a real run uses
     // (card_a0377b61860e) — see `assigned_active_job`.
-    let job = match crate::api::runners::assigned_active_job(&state, runner_id, job_id).await {
-        Ok(job) => job,
-        Err(error) => return error.into_response(),
-    };
+    let job =
+        match crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers).await {
+            Ok(job) => job,
+            Err(error) => return error.into_response(),
+        };
 
     let repo_id = match repo_id_for_job(&state, &job).await {
         Ok(repo_id) => repo_id,
@@ -516,7 +534,6 @@ pub async fn list_pipeline_artifacts(
                     id: a.id,
                     job_id: a.job_id,
                     name: a.name,
-                    file_path: a.file_path,
                     size: a.size,
                     created_at: a.created_at.to_string(),
                     expires_at: a.expires_at.map(|t| t.to_string()),
@@ -556,7 +573,6 @@ pub async fn get_artifact(
             id: artifact.id,
             job_id: artifact.job_id,
             name: artifact.name,
-            file_path: artifact.file_path,
             size: artifact.size,
             created_at: artifact.created_at.to_string(),
             expires_at: artifact.expires_at.map(|t| t.to_string()),

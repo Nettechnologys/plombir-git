@@ -9,7 +9,7 @@
 use crate::common::source_scan;
 use crate::common::{create_repo, register_full, spawn_test_app_with_db};
 use reqwest::StatusCode;
-use sea_orm::{ConnectionTrait, Statement};
+use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
 
 const OWNER: &str = "package-failure-owner";
 const REPO: &str = "package-failure-repo";
@@ -127,8 +127,14 @@ fn assert_sanitized_server_error(label: &str, status: StatusCode, body: &str) {
             label
         )
     });
+    // npm prints `error` as it is, so on its addresses it is the message itself.
+    let message = if label.contains("npm") {
+        &json["error"]
+    } else {
+        &json["error"]["message"]
+    };
     assert_eq!(
-        json["error"]["message"], "Internal server error",
+        message, "Internal server error",
         "{}: internal database detail reached the client: {body}",
         label
     );
@@ -251,6 +257,9 @@ async fn set_yanked(fixture: &Fixture, package_name: &str, yank: bool) -> reqwes
 /// real UPDATE statement, after the service's scoped read. The losing PATCH and
 /// a later request that never observes the row must both be 404, with no audit
 /// event claiming that either mutation succeeded.
+///
+/// The PATCH is one transaction, so refusing it takes the trigger's deletion
+/// back too; the later request is asked after a deletion of its own.
 #[tokio::test]
 async fn package_yank_deleted_after_the_scoped_read_is_404_and_publishes_no_audit() {
     let fixture = fixture(FailureShape::Raw404).await;
@@ -309,9 +318,22 @@ async fn package_yank_deleted_after_the_scoped_read_is_404_and_publishes_no_audi
         rg_db::ops::package_version_ops::find_by_id(&fixture.db, version_id)
             .await
             .expect("look for the package version after the race")
-            .is_none(),
-        "the losing PATCH must not recreate the deleted package version"
+            .is_none_or(|version| !version.is_yanked),
+        "the refused PATCH must leave nothing of itself"
     );
+
+    let transaction = fixture.db.begin().await.expect("take one connection");
+    transaction
+        .execute_unprepared("DROP TRIGGER delete_package_version_before_yank")
+        .await
+        .expect("remove the competing delete");
+    assert_eq!(
+        rg_db::ops::package_version_ops::delete_by_id(&transaction, version_id)
+            .await
+            .expect("delete the package version"),
+        1
+    );
+    transaction.commit().await.expect("keep the deletion");
 
     let already_absent = set_yanked(&fixture, case.package_name, false).await;
     assert_eq!(

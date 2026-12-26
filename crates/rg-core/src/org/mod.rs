@@ -281,6 +281,7 @@ async fn finish_claimed_org_deletion(
         release_retirement_claim(db, id).await;
         return Err(error);
     }
+    crate::repo::service::remove_empty_namespace(repo_root, org_name).await;
 
     // The claim outlives every failure until the row it marks is gone, this one
     // included: a deletion that retired the storage and then could not remove

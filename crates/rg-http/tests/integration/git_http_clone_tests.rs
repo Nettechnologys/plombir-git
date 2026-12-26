@@ -472,3 +472,253 @@ async fn a_gzipped_upload_pack_request_is_read_decoded() {
         "an ls-refs answer ends in a flush: {body:?}"
     );
 }
+
+/// A repository served over live HTTP, and the working tree its history comes
+/// from. Pushes go straight to the bare repository: what is under test is what
+/// a client is sent afterwards.
+struct ShallowServer {
+    url: String,
+    bare: std::path::PathBuf,
+    seed: std::path::PathBuf,
+    scratch: tempfile::TempDir,
+    server: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl ShallowServer {
+    async fn start(owner: &str) -> Self {
+        let (db, dir) = setup_test_db().await;
+        let repo_root = dir.path().join("repos");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        let email = format!("{owner}@example.com");
+        let user = rg_db::ops::user_ops::create_user(&db, owner, &email, "", "Shallow")
+            .await
+            .unwrap();
+        rg_core::repo::service::create_repo(&db, user.id, "deep", None, false, &repo_root, None)
+            .await
+            .unwrap();
+        let bare = repo_root.join(owner).join("deep.git");
+        git(&["symbolic-ref", "HEAD", "refs/heads/main"], Some(&bare));
+
+        let scratch = tempfile::tempdir().unwrap();
+        let seed = scratch.path().join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        git(&["init", "-q", "--initial-branch=main"], Some(&seed));
+        git(&["config", "user.name", "Seed"], Some(&seed));
+        git(&["config", "user.email", &email], Some(&seed));
+
+        let app = rg_http::create_router_for_test(build_test_app_state(db, repo_root));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        wait_for_listener(&addr).await;
+        Self {
+            url: format!("http://{addr}/{owner}/deep.git"),
+            bare,
+            seed,
+            scratch,
+            server,
+            _dir: dir,
+        }
+    }
+
+    fn commit_all(&self, message: &str) -> String {
+        git(&["add", "-A"], Some(&self.seed));
+        git(&["commit", "-q", "-m", message], Some(&self.seed));
+        git(&["rev-parse", "HEAD"], Some(&self.seed))
+    }
+
+    fn push(&self) {
+        let bare = self.bare.to_string_lossy();
+        git(&["push", "-q", "--all", &bare], Some(&self.seed));
+    }
+
+    /// Stock git, pinned to one protocol version.
+    fn client(&self, version: &str, args: &[&str], cwd: Option<&Path>) -> String {
+        let protocol = format!("protocol.version={version}");
+        // Every fetch keeps the pack it was sent, so a test can count it.
+        let mut full = vec!["-c", protocol.as_str(), "-c", "fetch.unpackLimit=1"];
+        full.extend_from_slice(args);
+        git(&full, cwd)
+    }
+
+    fn shallow_clone(&self, version: &str, extra: &[&str]) -> std::path::PathBuf {
+        let clone = self.scratch.path().join(format!("clone-v{version}"));
+        let target = clone.to_string_lossy();
+        let mut args = vec!["clone", "-q", "--depth", "1"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&[&self.url, &target]);
+        self.client(version, &args, None);
+        assert!(clone.join(".git/shallow").is_file(), "not a shallow clone");
+        clone
+    }
+}
+
+impl Drop for ShallowServer {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+/// card_80b5f1376c21: a shallow clone — a deploy directory, a CI checkout —
+/// stopped updating once the server had packed its repository. The clone's
+/// boundary never reached `pack-objects`, so with a bitmap the server left out
+/// a file it believed the client had from behind that boundary, and every
+/// `git pull` died with `missing blob object`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shallow_clone_pulls_after_the_server_repacks() {
+    let server = ShallowServer::start("shallow-gc").await;
+    let old = (0..2000).map(|n| format!("{n}\n")).collect::<String>();
+    std::fs::write(server.seed.join("old.txt"), &old).unwrap();
+    server.commit_all("add the file");
+    std::fs::remove_file(server.seed.join("old.txt")).unwrap();
+    std::fs::write(server.seed.join("kept.txt"), "one\n").unwrap();
+    server.commit_all("remove the file");
+    std::fs::write(server.seed.join("kept.txt"), "two\n").unwrap();
+    server.commit_all("go on");
+    server.push();
+
+    let clones = ["0", "2"].map(|version| (version, server.shallow_clone(version, &[])));
+
+    // The new commit brings back what only the history behind the boundary has.
+    std::fs::write(server.seed.join("old.txt"), &old).unwrap();
+    let tip = server.commit_all("bring the file back");
+    server.push();
+    git(&["gc", "-q"], Some(&server.bare));
+    let packed_with_bitmap = std::fs::read_dir(server.bare.join("objects/pack"))
+        .unwrap()
+        .any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "bitmap")
+        });
+    assert!(packed_with_bitmap, "the defect needs a reachability bitmap");
+
+    for (version, clone) in &clones {
+        server.client(version, &["pull", "-q", "--ff-only"], Some(clone));
+        assert_eq!(git(&["rev-parse", "HEAD"], Some(clone)), tip, "v{version}");
+        assert_eq!(
+            std::fs::read_to_string(clone.join("old.txt")).unwrap(),
+            old,
+            "v{version}"
+        );
+        git(&["fsck"], Some(clone));
+        assert_eq!(
+            git(&["rev-list", "--count", "HEAD"], Some(clone)),
+            "2",
+            "the pull keeps the clone shallow over v{version}"
+        );
+    }
+}
+
+/// A fetch that asks for a depth is sent what is new and nothing it already
+/// has, and it moves no boundary of a branch it did not ask for. The server
+/// used to ignore the client's `have` lines here and send the whole snapshot
+/// again, and answered `unshallow` for every boundary outside the new ones: the
+/// client then looked for parents it had never been sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shallow_fetch_sends_only_what_is_new_and_keeps_other_boundaries() {
+    let server = ShallowServer::start("shallow-delta").await;
+    for n in 0..60 {
+        std::fs::write(server.seed.join(format!("file-{n}.txt")), format!("{n}\n")).unwrap();
+    }
+    server.commit_all("snapshot");
+    for n in 0..4 {
+        std::fs::write(server.seed.join("file-1.txt"), format!("earlier {n}\n")).unwrap();
+        server.commit_all("earlier");
+    }
+    std::fs::write(server.seed.join("file-0.txt"), "second\n").unwrap();
+    server.commit_all("second");
+    git(&["branch", "other"], Some(&server.seed));
+    std::fs::write(server.seed.join("file-0.txt"), "third\n").unwrap();
+    server.commit_all("third");
+    server.push();
+
+    let clones = ["0", "2"].map(|version| {
+        (
+            version,
+            server.shallow_clone(version, &["--no-single-branch"]),
+        )
+    });
+    std::fs::write(server.seed.join("file-0.txt"), "fourth\n").unwrap();
+    let tip = server.commit_all("fourth");
+    server.push();
+
+    for (version, clone) in &clones {
+        let before = packs_in(clone);
+        server.client(
+            version,
+            &["fetch", "-q", "--depth", "1", "origin", "main"],
+            Some(clone),
+        );
+        assert_eq!(git(&["rev-parse", "FETCH_HEAD"], Some(clone)), tip);
+        let sent = packs_in(clone)
+            .difference(&before)
+            .map(|pack| pack_object_count(pack))
+            .sum::<u32>();
+        assert!(
+            (1..10).contains(&sent),
+            "a one-line commit took {sent} objects over v{version}"
+        );
+        // The clone's own `main` and `origin/other` still end at their old
+        // boundaries, and nothing points behind them.
+        git(&["fsck"], Some(clone));
+        assert_eq!(git(&["rev-list", "--count", "HEAD"], Some(clone)), "1");
+
+        server.client(version, &["fetch", "-q", "--deepen", "1"], Some(clone));
+        git(&["fsck"], Some(clone));
+
+        server.client(version, &["fetch", "-q", "--unshallow"], Some(clone));
+        git(&["fsck"], Some(clone));
+        assert!(!clone.join(".git/shallow").exists(), "v{version}");
+        assert_eq!(
+            git(&["rev-list", "--count", "origin/main"], Some(clone)),
+            "8",
+            "v{version}"
+        );
+    }
+}
+
+/// The everyday use of a shallow clone of two branches: a pull asks for no
+/// depth, and a deepening of one branch has nothing to say about the boundary of
+/// the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shallow_clone_of_two_branches_pulls_and_deepens() {
+    let server = ShallowServer::start("shallow-two").await;
+    let write = |text: &str| {
+        std::fs::write(server.seed.join("file.txt"), text).unwrap();
+        server.commit_all(text)
+    };
+    for n in 0..4 {
+        write(&format!("base {n}\n"));
+    }
+    git(&["checkout", "-q", "-b", "other"], Some(&server.seed));
+    write("other\n");
+    git(&["checkout", "-q", "main"], Some(&server.seed));
+    write("main\n");
+    server.push();
+    let clones = ["0", "2"].map(|version| {
+        (
+            version,
+            server.shallow_clone(version, &["--no-single-branch"]),
+        )
+    });
+    let tip = write("main goes on\n");
+    server.push();
+
+    for (version, clone) in &clones {
+        server.client(version, &["pull", "-q", "--ff-only"], Some(clone));
+        assert_eq!(git(&["rev-parse", "HEAD"], Some(clone)), tip, "v{version}");
+        server.client(
+            version,
+            &["fetch", "-q", "--deepen", "1", "origin", "main"],
+            Some(clone),
+        );
+        git(&["fsck"], Some(clone));
+        let commits = |of: &str| git(&["rev-list", "--count", of], Some(clone));
+        assert_eq!(commits("HEAD"), "3", "v{version}");
+        assert_eq!(commits("origin/other"), "1", "v{version}");
+    }
+}

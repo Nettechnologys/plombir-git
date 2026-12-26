@@ -193,7 +193,11 @@ pub fn spawn_db_backup_with_shutdown(
     // overdue: the process is still opening listeners and installing the metrics
     // observers this task reports through, and a `VACUUM INTO` of the whole
     // database is not what a server should be doing while it comes up.
-    let first_delay = initial_delay(&config.dir, period).max(STARTUP_GRACE);
+    let last_snapshot = newest_snapshot(&config.dir);
+    let first_delay = initial_delay(last_snapshot, period).max(STARTUP_GRACE);
+    // A restart does not make the last backup any older: whoever watches its age
+    // is told the one on disk, not "none since this start".
+    crate::metrics_hook::set_db_backup_schedule(last_snapshot);
     tracing::info!(
         next_snapshot_in_secs = first_delay.as_secs(),
         "Scheduled database backup armed"
@@ -253,25 +257,26 @@ pub fn spawn_db_backup_with_shutdown(
 /// restarted more often than that never backs up at all. So the delay is derived
 /// from the newest snapshot already on disk: due now if there is none or it has
 /// aged past the interval, otherwise the remainder of the interval.
-fn initial_delay(dir: &Path, period: Duration) -> Duration {
-    match newest_snapshot_age(dir) {
+fn initial_delay(last_snapshot: Option<SystemTime>, period: Duration) -> Duration {
+    match last_snapshot.and_then(|written| SystemTime::now().duration_since(written).ok()) {
         Some(age) if age < period => period - age,
         _ => Duration::ZERO,
     }
 }
 
-/// Age of the most recent snapshot in `dir`, or `None` when there is none (or
-/// the filesystem will not say — an unreadable mtime is treated as "no usable
-/// snapshot", which errs towards taking a backup rather than skipping one).
-fn newest_snapshot_age(dir: &Path) -> Option<Duration> {
+/// When the most recent snapshot in `dir` was written, or `None` when there is
+/// none (or the filesystem will not say — an unreadable mtime, or one in the
+/// future, is treated as "no usable snapshot", which errs towards taking a
+/// backup rather than skipping one).
+fn newest_snapshot(dir: &Path) -> Option<SystemTime> {
     let now = SystemTime::now();
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
         .filter(|entry| is_scheduled_snapshot(&entry.file_name().to_string_lossy()))
         .filter_map(|entry| entry.metadata().ok()?.modified().ok())
-        .filter_map(|modified| now.duration_since(modified).ok())
-        .min()
+        .filter(|written| *written <= now)
+        .max()
 }
 
 /// Take one snapshot and rotate old ones.
@@ -519,9 +524,9 @@ fn temporary_path(dir: &Path, snapshot_id: uuid::Uuid) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_backup_dir, initial_delay, is_scheduled_snapshot, prune_snapshot_entries,
-        prune_snapshots, run_backup_once, run_backup_once_with_ops, run_backup_once_with_pruner,
-        DbBackupConfig,
+        ensure_backup_dir, initial_delay, is_scheduled_snapshot, newest_snapshot,
+        prune_snapshot_entries, prune_snapshots, run_backup_once, run_backup_once_with_ops,
+        run_backup_once_with_pruner, DbBackupConfig,
     };
     use sea_orm::ConnectionTrait;
     use std::sync::{Arc, Mutex};
@@ -919,7 +924,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let period = Duration::from_secs(24 * 3_600);
 
-        assert_eq!(initial_delay(dir.path(), period), Duration::ZERO);
+        assert_eq!(
+            initial_delay(newest_snapshot(dir.path()), period),
+            Duration::ZERO
+        );
 
         std::fs::write(
             dir.path().join(format!(
@@ -929,7 +937,7 @@ mod tests {
             b"x",
         )
         .unwrap();
-        let delay = initial_delay(dir.path(), period);
+        let delay = initial_delay(newest_snapshot(dir.path()), period);
         assert!(delay > Duration::ZERO, "{delay:?}");
         assert!(delay <= period, "{delay:?}");
     }

@@ -902,6 +902,20 @@ async fn a_ref_named_protection_is_deleted_through_the_api_like_any_other() {
     let pat = pat_for(&base, &session).await;
     create_initialised_repo(&base, &session, REPO).await;
     let bare = repo_root.join(format!("{OWNER}/{REPO}.git"));
+    let repo_api = format!("{base}/api/v1/repos/{OWNER}/{REPO}");
+
+    // Created through the API, like any other branch, and before the tag: a new
+    // branch may not take the name of one.
+    let (status, body) = api(
+        reqwest::Method::POST,
+        format!("{repo_api}/branches"),
+        &session,
+        Some(serde_json::json!({ "name": "protection", "from": "main" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert!(ref_value(&bare, "refs/heads/protection").is_some());
+
     let root = tempfile::tempdir().unwrap();
     let root_path = root.path().to_path_buf();
     let base_for_git = base.clone();
@@ -916,18 +930,6 @@ async fn a_ref_named_protection_is_deleted_through_the_api_like_any_other() {
         );
     })
     .await;
-    let repo_api = format!("{base}/api/v1/repos/{OWNER}/{REPO}");
-
-    // Created through the API, like any other branch.
-    let (status, body) = api(
-        reqwest::Method::POST,
-        format!("{repo_api}/branches"),
-        &session,
-        Some(serde_json::json!({ "name": "protection", "from": "main" })),
-    )
-    .await;
-    assert_eq!(status, 201, "{body}");
-    assert!(ref_value(&bare, "refs/heads/protection").is_some());
 
     // A rule covering it is honoured by the deletion, as for any branch …
     let (status, rule) = api(

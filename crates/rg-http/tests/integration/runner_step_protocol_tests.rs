@@ -8,7 +8,9 @@
 
 use axum::http::StatusCode;
 
-use crate::common::{register_full, spawn_test_app_with_db};
+use crate::common::{
+    register_full, spawn_test_app_with_db, spawn_test_app_with_overrides, StateOverrides,
+};
 
 struct Seeded {
     owner: String,
@@ -372,6 +374,138 @@ async fn step_reports_land_while_the_job_runs_masked_and_show_on_the_job_page() 
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
 
+/// card_b83c129ccf81: a job that ended leaves no step running or waiting,
+/// however it ended. The step it was stopped in is `cancelled` and has an end,
+/// those it never got to are `skipped`, and what a step reported stays. In the
+/// database as on the page: a step left `running` there had no end at all.
+///
+/// The rows an older server left are shown the same way.
+#[tokio::test]
+async fn a_job_that_ended_leaves_no_step_open() {
+    use rg_db::ops::{pipeline_ops, pipeline_step_ops};
+
+    let (base, db) = spawn_test_app_with_db().await;
+    for ending in ["canceled", "lost", "finished", "never-run", "older"] {
+        let seeded = seed(&base, &db, ending).await;
+        let job_id = job(
+            &db,
+            seeded.stage_id,
+            "build",
+            &["Compile", "Test", "Pack", "Ship"],
+        )
+        .await;
+        let now = chrono::Utc::now().naive_utc();
+        if ending == "never-run" {
+            pipeline_ops::update_job_result(&db, job_id, "skipped", None, None, None, Some(now))
+                .await
+                .unwrap();
+        } else {
+            let answer = poll(&base, &seeded, Some("2")).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{ending}");
+            let client = reqwest::Client::new();
+            let done =
+                serde_json::json!({ "status": "success", "conclusion": "success", "exit_code": 0 });
+            let running = serde_json::json!({ "status": "running" });
+            for (path, body) in [
+                ("start", serde_json::json!({})),
+                ("steps/1", running.clone()),
+                ("steps/1", done),
+                ("steps/2", running),
+            ] {
+                let answer = client
+                    .post(format!(
+                        "{base}/api/v1/runners/{}/jobs/{job_id}/{path}",
+                        seeded.runner_id
+                    ))
+                    .bearer_auth(&seeded.runner_token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(answer.status(), StatusCode::OK, "{ending}: {path}");
+            }
+        }
+        let read = pipeline_ops::get_job(&db, job_id).await.unwrap().unwrap();
+        match ending {
+            "canceled" => {
+                assert!(pipeline_ops::cancel_pipeline_chain(&db, seeded.pipeline_id)
+                    .await
+                    .unwrap());
+            }
+            "lost" => {
+                assert!(pipeline_ops::fail_lost_job(&db, &read, "lost\n")
+                    .await
+                    .unwrap()
+                    .is_some());
+            }
+            "finished" => {
+                let finished = pipeline_ops::finish_runner_job(
+                    &db,
+                    seeded.runner_id,
+                    &read,
+                    "failed",
+                    Some(1),
+                    None,
+                    Some(now),
+                )
+                .await
+                .unwrap();
+                assert!(finished.job_settled);
+            }
+            // What a server before this one wrote: the job, and not its steps.
+            "older" => {
+                use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+                let mut ended = read.into_active_model();
+                ended.status = Set("canceled".to_string());
+                ended.finished_at = Set(Some(now));
+                ended.update(&db).await.unwrap();
+            }
+            _ => {}
+        }
+
+        let stopped = if ending == "never-run" {
+            ["skipped", "skipped", "skipped", "skipped"]
+        } else {
+            ["success", "cancelled", "skipped", "skipped"]
+        };
+        if ending != "older" {
+            let rows = pipeline_step_ops::list_step_summaries(&db, &[job_id])
+                .await
+                .unwrap();
+            for (row, expected) in rows.iter().zip(stopped) {
+                assert_eq!(row.status, expected, "{ending}: {rows:?}");
+                assert_eq!(
+                    row.started_at.is_some(),
+                    row.finished_at.is_some(),
+                    "{ending}: a step has an end exactly when it began: {rows:?}"
+                );
+            }
+        }
+        let shown = reqwest::Client::new()
+            .get(format!(
+                "{base}/api/v1/repos/{0}/{0}/pipelines/{1}",
+                seeded.owner, seeded.pipeline_id
+            ))
+            .bearer_auth(&seeded.owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let steps = shown["stages"][0]["jobs"][0]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 4, "{ending}: {shown}");
+        for (step, expected) in steps.iter().zip(stopped) {
+            assert_eq!(step["status"], expected, "{ending}: {shown}");
+            assert_eq!(
+                step["started_at"].is_string(),
+                step["finished_at"].is_string(),
+                "{ending}: {shown}"
+            );
+        }
+    }
+}
+
 /// The whole loop with the real runner: it polls with the steps protocol,
 /// runs each step in its own process, carries `$GITHUB_ENV` across, lets a
 /// step fail under `continue-on-error`, and reports every step — so the job
@@ -634,6 +768,148 @@ async fn a_finished_job_leaves_its_outputs_masked_and_bounded() {
         "an output is masked like a log: {}",
         outputs["token"]
     );
+}
+
+/// An engine that skips every held job it is asked about, as the real one does
+/// with a job that depends on a failed one.
+struct SkippingEngine;
+
+impl rg_core::ci::CiTrigger for SkippingEngine {
+    fn has_ci_config(&self, _repo_path: &std::path::Path, _commit_sha: &str) -> bool {
+        false
+    }
+
+    fn has_workflow_for_event(&self, _query: rg_core::ci::WorkflowEventQuery<'_>) -> bool {
+        false
+    }
+
+    fn decide_deferred_condition<'a>(
+        &'a self,
+        db: &'a rg_db::DatabaseConnection,
+        job: &'a rg_db::entities::pipeline_job::Model,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = anyhow::Result<Option<rg_db::entities::pipeline::Model>>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(rg_db::ops::pipeline_condition_ops::settle_held_job(
+            db,
+            job,
+            "skipped",
+            "Skipped\n",
+        ))
+    }
+
+    fn trigger_pipeline<'a>(
+        &'a self,
+        _params: rg_core::ci::TriggerPipelineParams<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<i64>> + Send + 'a>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn resume_pipeline<'a>(
+        &'a self,
+        _params: rg_core::ci::ResumePipelineParams<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// card_e023d09c6342: the end of the last job that could run ends the pipeline.
+/// What is left waits only to be skipped, one stage after another, and a runner
+/// that stops after its job never asks again. The page shows those stages as
+/// skipped, not as passed.
+#[tokio::test]
+async fn the_last_finish_skips_what_depended_on_the_failure() {
+    use rg_db::ops::{pipeline_condition_ops, pipeline_ops};
+
+    let (base, db) = spawn_test_app_with_overrides(StateOverrides {
+        ci_engine: Some(std::sync::Arc::new(SkippingEngine)),
+        ..StateOverrides::default()
+    })
+    .await;
+    let seeded = seed(&base, &db, "chain").await;
+    let broken = job(&db, seeded.stage_id, "broken", &["Break"]).await;
+    let mut waiting = Vec::new();
+    for (order, name) in [(1, "after"), (2, "last")] {
+        let stage = pipeline_ops::create_stage(&db, seeded.pipeline_id, name, order)
+            .await
+            .unwrap();
+        let held = pipeline_ops::create_job(
+            &db,
+            stage.id,
+            name,
+            "echo",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(pipeline_ops::RUNS_AFTER_FAILURE_WHEN),
+            None,
+        )
+        .await
+        .unwrap();
+        pipeline_condition_ops::set_deferred_condition(&db, held.id, "{}")
+            .await
+            .unwrap();
+        waiting.push(held.id);
+    }
+
+    assert_eq!(
+        poll(&base, &seeded, Some("2")).await.status(),
+        StatusCode::OK
+    );
+    let client = reqwest::Client::new();
+    let runner = |path: &str| {
+        client
+            .post(format!(
+                "{base}/api/v1/runners/{}/jobs/{broken}/{path}",
+                seeded.runner_id
+            ))
+            .bearer_auth(&seeded.runner_token)
+    };
+    assert_eq!(
+        runner("start").send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let finished = runner("finish")
+        .json(&serde_json::json!({ "status": "failed", "exit_code": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finished.status(), StatusCode::OK);
+
+    for id in waiting {
+        let held = pipeline_ops::get_job(&db, id).await.unwrap().unwrap();
+        assert_eq!(held.status, "skipped", "{}: {:?}", held.name, held.log);
+    }
+    let shown = client
+        .get(format!(
+            "{base}/api/v1/repos/{0}/{0}/pipelines/{1}",
+            seeded.owner, seeded.pipeline_id
+        ))
+        .bearer_auth(&seeded.owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(shown["pipeline"]["status"], "failed", "{shown}");
+    let stages = shown["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|stage| stage["stage"]["status"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(stages, ["failed", "skipped", "skipped"]);
 }
 
 /// The card's acceptance through the real external runner: job A writes
@@ -972,7 +1248,7 @@ async fn the_external_runner_reads_a_working_directory_from_the_jobs_variables()
             .unwrap_or_default();
         assert!(log.contains(&format!("in=[{dir}]")), "{dir}: {log}");
     }
-    assert_eq!(finished[2].status, "failure", "{:?}", finished[2].log);
+    assert_eq!(finished[2].status, "failed", "{:?}", finished[2].log);
     let log = rg_db::ops::pipeline_step_ops::find_job_step(&db, ids[2], 1)
         .await
         .unwrap()

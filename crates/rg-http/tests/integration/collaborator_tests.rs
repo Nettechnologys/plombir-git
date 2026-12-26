@@ -58,6 +58,7 @@ async fn add_collaborator_accepts_a_username_and_refuses_an_email() {
             "{}/api/v1/repos/collab_owner/collab_repo/collaborators",
             base
         ))
+        .bearer_auth(&owner_token)
         .send()
         .await
         .unwrap();

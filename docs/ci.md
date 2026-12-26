@@ -207,7 +207,7 @@ The value must be an image reference, `[registry[:port]/]path[:tag][@digest]`
 (an IPv6 registry is written in brackets, digests are `sha256:`, `sha384:` or
 `sha512:`). Anything else — `--privileged`, `-v/:/host` — is refused when the
 pipeline is created, with the job and the rule in the error, and the runners
-refuse it again before `docker run`.
+refuse it again before they create a container.
 
 **Rootful and rootless Docker are both supported.** The container runs with
 `--cap-drop ALL`, so it can write to the mounted workspace only as the
@@ -375,6 +375,56 @@ arrives at the end. An external runner sends the live log as numbered pieces
 (`x-job-log-seq`), so a piece it sends again after a lost answer is written
 once.
 
+### A job that is interrupted
+
+A job whose server is stopped or killed in the middle runs again from the
+start, on the same job page. What it had printed stays: the job's log keeps the
+text of the interrupted attempt where it was, followed by the logs of its steps
+and a line that says the attempt was interrupted, and the next attempt writes
+after that. All interrupted attempts of one job keep at most 8 MiB together,
+headings included. A log that reaches the limit ends with a line that says so,
+and nothing of a later interrupted attempt is added to it.
+
+The embedded runner never runs a job beside itself. It works on a pipeline
+under a file lock, `<repository root>/.locks/pipeline-<id>.lock`, and whatever
+works in the pipeline's workspace keeps that lock: the processes of a job that
+runs on the host, the `git` that checks the sources out, and the Docker client
+that starts a container. So after `kill -9` of the server the next one leaves
+the pipeline alone while any of them is still working, and goes on with it within
+a minute or so of its end. The server's log says that a pipeline is still being
+executed. To have it sooner, find who holds the lock and end those processes:
+
+```sh
+fuser -v <repository root>/.locks/pipeline-<id>.lock
+```
+
+A daemon that a job started and left running holds the lock too, for as long as
+it lives. Do not delete the lock file: a lock belongs to the file, and the next
+server would lock a new one beside the job that is still working.
+
+A container belongs to the Docker daemon and outlives the server too. Its ID is
+written to `_ci_workspaces/<repository id>/<pipeline id>.containers` under the
+repository root before it starts; if that cannot be done, or the daemon does not
+say who it is, the container is not started and the job fails with the reason.
+The next server removes the containers it finds there before it touches the
+workspace. When it cannot show that they are gone, the pipeline waits and its
+first waiting job says so in its log. That is so when Docker does not answer, and
+when the containers were started by another daemon: a server on another host with
+the same storage, for one. A daemon is told by its ID; one that has none, such as
+Podman, by the address in the Docker context or `DOCKER_HOST` and the name of
+this machine, and one without either is never taken for the same. If the
+containers are gone for good, delete the `.containers` file and the pipeline
+goes on. The containers of a pipeline that was canceled in the meantime are
+removed as well, at the start of the server or within a minute or so.
+
+On a file system without file locks only one server may run, and a pipeline
+interrupted there is not continued: cancel it and start it again.
+
+A job on an external runner outlives a restart of the server. When the runner
+itself is killed in the middle, the job ends as `failed` with the reason in its
+log and is not run again by itself: see
+[When a runner loses a job](runner.md#when-a-runner-loses-a-job).
+
 ## Secrets and workload identity
 
 Secrets are configured per repository under **Settings → CI secrets**. Each one
@@ -502,7 +552,10 @@ build:
 
 - `key` may reference the job's environment as `$NAME` or `${NAME}`, which is
   how you get one cache per branch (`cargo-${CI_REF}`) instead of one shared by
-  every ref. After substitution it must be 1–512 bytes.
+  every ref. Both spellings give the same key. `$NAME` reads the longest name it
+  can, as in a shell, so write `${NAME}` before a letter, a digit or `_`. A name
+  the job does not have stays as written, and a value is not searched for
+  references of its own. After substitution the key must be 1–512 bytes.
 - `paths` takes 1–64 entries. Each must stay inside the workspace: an absolute
   path or one containing `..` is refused.
 - A cache miss, a failed restore or a failed save **never** fails the job — the
@@ -595,6 +648,12 @@ deploy:
   names the pipeline it waits for. One pipeline waits at most: a newer one takes
   the place of the one that waited, which is `canceled` with the reason in the
   log of its jobs.
+- The embedded runner also waits until what a canceled pipeline of the group
+  started has stopped: a job that is canceled while it runs is stopped within
+  half a minute, and one whose server was killed may have left a container or a
+  process behind. Containers it stops itself. The first waiting job says in its
+  log what it waits for; [A job that is interrupted](#a-job-that-is-interrupted)
+  says what to do about it.
 - A pipeline that stopped at a `manual` job or an approval still holds its group.
   Run the job, or cancel the pipeline, to let the next one start.
 

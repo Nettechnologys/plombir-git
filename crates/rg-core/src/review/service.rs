@@ -880,8 +880,11 @@ pub async fn apply_suggestions(
                 }
                 let content_output = git.run(&["show", &object], Some(&repo_path))?;
                 content_output.ensure_success()?;
-                let content = String::from_utf8(content_output.stdout)
-                    .context("suggestions cannot be applied to a non-UTF-8 file")?;
+                let content = String::from_utf8(content_output.stdout).map_err(|_| {
+                    crate::error::invalid_request(format!(
+                        "suggestions cannot be applied to {path}: the file is not UTF-8 text"
+                    ))
+                })?;
                 let sha_output = git.run(&["rev-parse", &object], Some(&repo_path))?;
                 sha_output.ensure_success()?;
                 let blob_sha = sha_output.stdout_str().trim().to_string();

@@ -958,6 +958,10 @@ pub(super) async fn check_launch(
 /// queued only for an attempt that has not finished
 /// ([`rg_db::ops::agent_run_ops::link_attempt_pipeline`]), so one that is not
 /// seen here will not come after.
+///
+/// The run is locked first and its pipelines' jobs last, which is the order a
+/// hand-out of the job takes them in too
+/// ([`rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot`]).
 pub async fn end_run_in(
     db: &impl ConnectionTrait,
     run_id: i64,
@@ -1281,47 +1285,68 @@ async fn stop_withdrawn(
 /// may not go on without the access they had. For whoever takes access away, `by`,
 /// once that has committed; [`recover`] asks the same question, so a run is
 /// stopped even if this call never ran.
+///
+/// A run that could not be stopped does not keep the others going, and is an
+/// error once all have been tried: whoever asks must not say that they ended.
 pub async fn end_runs_without_access(
     db: &impl crate::db::DbPools,
     user_id: i64,
     by: Option<i64>,
-) -> Result<usize> {
+) -> Result<()> {
     let pools = db.owned();
-    let read = pools.read();
-    let mut stopped = 0;
-    for run in rg_db::ops::agent_run_ops::active_runs(read).await? {
+    let mut failed = None;
+    for run in rg_db::ops::agent_run_ops::active_runs(pools.read()).await? {
         if run.triggered_by != user_id && run.bot_id != user_id {
             continue;
         }
-        let bot = rg_db::ops::user_ops::find_by_id(read, run.bot_id).await?;
-        let saved = match &bot {
-            Some(bot) => profile::get(read, bot).await?,
-            None => None,
-        };
-        if let Some(reason) = withdrawn(read, &run, bot.as_ref(), saved.as_ref()).await? {
-            stopped += usize::from(stop_withdrawn(&pools, run.id, &reason, by).await?);
+        if let Err(error) = end_without_access(&pools, &run, by).await {
+            failed = Some(error.context(format!("agent run {} goes on", run.id)));
         }
     }
-    Ok(stopped)
+    failed.map_or(Ok(()), Err)
+}
+
+async fn end_without_access(
+    pools: &crate::db::Db,
+    run: &agent_run::Model,
+    by: Option<i64>,
+) -> Result<()> {
+    let read = pools.read();
+    let bot = rg_db::ops::user_ops::find_by_id(read, run.bot_id).await?;
+    let saved = match &bot {
+        Some(bot) => profile::get(read, bot).await?,
+        None => None,
+    };
+    if let Some(reason) = withdrawn(read, run, bot.as_ref(), saved.as_ref()).await? {
+        stop_withdrawn(pools, run.id, &reason, by).await?;
+    }
+    Ok(())
 }
 
 /// End every active run of `bot` that its profile, as saved now, no longer
 /// allows: the profile was deleted or switched off, or its repository was
 /// taken off the list. Called after the profile is written; [`recover`] asks
-/// the same question, so a run is stopped even if this call never ran.
+/// the same question, so a run is stopped even if this call never ran. An error
+/// says that one goes on, as in [`end_runs_without_access`].
 pub async fn end_runs_withdrawn_by_profile(
     db: &impl crate::db::DbPools,
     bot: &user::Model,
-) -> Result<usize> {
+) -> Result<()> {
     let pools = db.owned();
     let saved = profile::get(pools.read(), bot).await?;
-    let mut stopped = 0;
+    let mut failed = None;
     for run in rg_db::ops::agent_run_ops::active_runs_of_bot(pools.read(), bot.id).await? {
-        if let Some(reason) = withdrawn(pools.read(), &run, Some(bot), saved.as_ref()).await? {
-            stopped += usize::from(stop_withdrawn(&pools, run.id, &reason, None).await?);
+        let ended = async {
+            if let Some(reason) = withdrawn(pools.read(), &run, Some(bot), saved.as_ref()).await? {
+                stop_withdrawn(&pools, run.id, &reason, None).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        if let Err(error) = ended.await {
+            failed = Some(error.context(format!("agent run {} goes on", run.id)));
         }
     }
-    Ok(stopped)
+    failed.map_or(Ok(()), Err)
 }
 
 // ── Cancelling a run ───────────────────────────────────────────────────────

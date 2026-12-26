@@ -8,9 +8,10 @@ use rg_process::client_policy::{
 };
 
 use crate::api::{
-    deregister_runner, download_workspace, finish_job, finish_job_with_outputs, job_liveness,
-    poll_job, publish_artifact, register_runner, report_step, restore_cache, save_cache,
-    send_heartbeat, stage_artifact, start_job, upload_log, JobLiveness, JobStart,
+    confirm_start, deregister_runner, download_workspace, finish_job, job_liveness, poll_job,
+    publish_artifact, register_runner, report_end, report_end_before_exit, report_step,
+    restore_cache, save_cache, send_heartbeat, stage_artifact, upload_log, ClaimedJob, JobEnd,
+    JobLiveness,
 };
 use crate::config::{
     config_not_persisted_warning, load_config, resolve_auth_token, resolve_runner, save_config,
@@ -419,10 +420,18 @@ async fn publish_job_artifact(
 
     let outcome = match packed {
         Ok(Ok(())) => {
-            match stage_artifact(client, server, runner_id, job.job_id, token, &archive).await {
+            match stage_artifact(client, server, runner_id, job.claimed(), token, &archive).await {
                 Ok(staged) => {
-                    publish_artifact(client, server, runner_id, job.job_id, token, &name, &staged)
-                        .await
+                    publish_artifact(
+                        client,
+                        server,
+                        runner_id,
+                        job.claimed(),
+                        token,
+                        &name,
+                        &staged,
+                    )
+                    .await
                 }
                 Err(error) => Err(error),
             }
@@ -649,8 +658,9 @@ struct HttpStepReporter<'a> {
     client: &'a reqwest::Client,
     server: &'a str,
     runner_id: i64,
-    job_id: i64,
+    job: ClaimedJob,
     token: &'a str,
+    held: &'a HeldJob,
 }
 
 impl rg_process::ci_steps::StepReporter for HttpStepReporter<'_> {
@@ -659,7 +669,7 @@ impl rg_process::ci_steps::StepReporter for HttpStepReporter<'_> {
             self.client,
             self.server,
             self.runner_id,
-            self.job_id,
+            self.job,
             self.token,
             number,
             &serde_json::json!({ "status": "running" }),
@@ -672,7 +682,7 @@ impl rg_process::ci_steps::StepReporter for HttpStepReporter<'_> {
             self.client,
             self.server,
             self.runner_id,
-            self.job_id,
+            self.job,
             self.token,
             result.number,
             &serde_json::json!({
@@ -683,6 +693,10 @@ impl rg_process::ci_steps::StepReporter for HttpStepReporter<'_> {
             }),
         )
         .await;
+    }
+
+    fn job_ended(&mut self, exit_code: i32, outputs: &std::collections::BTreeMap<String, String>) {
+        self.held.ended(&JobEnd::of(exit_code, outputs.clone()));
     }
 }
 
@@ -696,7 +710,7 @@ const CONTAINER_REMOVAL_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 /// Force-remove the container a job ran in.
 ///
-/// `docker run` here is not `-d`, but the container is still not this process's
+/// The Docker client is attached to it, but the container is still not this process's
 /// child: killing the docker *client* leaves the container running, so it has to
 /// be removed by name. Never fails the caller — there is nothing left to abort —
 /// but the failure is named, because what it leaves behind is a container that
@@ -746,6 +760,39 @@ fn forget_live_container(slot: &LiveContainer) -> Option<String> {
     slot.lock()
         .expect("the live-container slot is not poisoned")
         .take()
+}
+
+/// The job the poll loop is at: what the heartbeat beside it names, and what the
+/// stop path hands back or, once the job has ended, reports.
+#[derive(Default)]
+struct HeldJob(std::sync::Mutex<Option<(ClaimedJob, Option<JobEnd>)>>);
+
+impl HeldJob {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<(ClaimedJob, Option<JobEnd>)>> {
+        self.0.lock().expect("the held-job slot is not poisoned")
+    }
+
+    fn take_on(&self, job: ClaimedJob) {
+        *self.slot() = Some((job, None));
+    }
+
+    /// The job's own work is over and `end` is what became of it: from here on a
+    /// stop reports that, and does not hand the job back to be run again. Said as
+    /// soon as it is known, ahead of anything that waits on the server or on
+    /// Docker; said again, it replaces what was said before.
+    fn ended(&self, end: &JobEnd) {
+        if let Some((_, slot)) = &mut *self.slot() {
+            *slot = Some(end.clone());
+        }
+    }
+
+    fn current(&self) -> Option<ClaimedJob> {
+        self.slot().as_ref().map(|(job, _)| *job)
+    }
+
+    fn release(&self) -> Option<(ClaimedJob, Option<JobEnd>)> {
+        self.slot().take()
+    }
 }
 
 /// Resolve when this process is interrupted from a terminal.
@@ -861,6 +908,9 @@ where
 /// just left; the interrupted container is removed next, while its job id is
 /// still known here; the deregistration goes last, because it is what returns
 /// the job to the pool and any other runner may pick it up the moment it lands.
+///
+/// Only a job this runner interrupted is returned. One that had ended, and whose
+/// end the server had not taken yet, is reported once more instead: it has run.
 pub async fn run_jobs_until_shutdown(
     client: reqwest::Client,
     server: String,
@@ -893,24 +943,28 @@ pub async fn run_jobs_until_shutdown_checking_every(
     shutdown: impl std::future::Future<Output = ()>,
     liveness_interval: std::time::Duration,
 ) {
+    let held = std::sync::Arc::new(HeldJob::default());
     // Heartbeat task (every 30s).
     let heartbeat = tokio::spawn({
+        let held = held.clone();
         let client = client.clone();
         let server = server.clone();
         let token = token.clone();
         async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                send_heartbeat(&client, &server, runner_id, &token).await;
+                send_heartbeat(&client, &server, runner_id, &token, held.current()).await;
             }
         }
     });
 
     let live_container = LiveContainer::default();
+    let client = &client;
     let server = server.as_str();
     let token = token.as_str();
     let live_container = &live_container;
     let job_limits = &job_limits;
+    let held = &*held;
     let mut shutdown = std::pin::pin!(shutdown);
 
     // Main job polling loop
@@ -922,8 +976,10 @@ pub async fn run_jobs_until_shutdown_checking_every(
         // avoid. Dropping the cycle cancels the job — `run_job_local` kills its
         // shell on drop, and the docker branch is cleaned up below.
         let cycle = async {
-            match poll_job(&client, server, runner_id, token).await {
+            match poll_job(client, server, runner_id, token).await {
                 Ok(Some(job)) => {
+                    let claimed = job.claimed();
+                    held.take_on(claimed);
                     println!(
                         "→ Job #{}: {} (image={})",
                         job.job_id,
@@ -931,33 +987,36 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         job.image.as_deref().unwrap_or("local")
                     );
 
-                    // Start — and stop right here if the server says the job is
-                    // no longer this runner's: canceled between the poll and
-                    // now, usually. Nothing was downloaded and the runner was
-                    // never marked busy, so there is nothing to undo.
-                    if start_job(&client, server, runner_id, job.job_id, token).await
-                        == JobStart::Refused
-                    {
+                    // The last two things said about a job.
+                    let end_job = |log: &str, end: JobEnd| {
+                        let log = log.to_string();
+                        async move {
+                            held.ended(&end);
+                            upload_log(client, server, runner_id, claimed, token, &log).await;
+                            report_end(client, server, runner_id, claimed, token, &end).await;
+                        }
+                    };
+
+                    // Start — and stop right here unless the server says it is
+                    // this runner's to run. Refused, it was canceled between the
+                    // poll and now, usually; unconfirmed, it may go to another
+                    // runner. Nothing was downloaded, so there is nothing to
+                    // undo here, and what the server has of it, it settles once
+                    // this runner no longer names the job.
+                    if !confirm_start(client, server, runner_id, claimed, token).await {
                         println!(
-                            "  ✗ job #{} is no longer active on the server — skipped",
+                            "  ✗ the server did not confirm the start of job #{} — skipped",
                             job.job_id
                         );
                         return;
                     }
 
                     let workspace =
-                        match download_workspace(&client, server, runner_id, job.job_id, token)
-                            .await
-                        {
+                        match download_workspace(client, server, runner_id, claimed, token).await {
                             Ok(workspace) => workspace,
                             Err(error) => {
                                 let log = format!("Failed to prepare job workspace: {error}");
-                                upload_log(&client, server, runner_id, job.job_id, token, &log)
-                                    .await;
-                                finish_job(
-                                    &client, server, runner_id, job.job_id, token, "failure", -1,
-                                )
-                                .await;
+                                end_job(&log, JobEnd::failed()).await;
                                 return;
                             }
                         };
@@ -970,11 +1029,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         Ok(cache) => cache,
                         Err(error) => {
                             let log = format!("Invalid cache configuration: {error}");
-                            upload_log(&client, server, runner_id, job.job_id, token, &log).await;
-                            finish_job(
-                                &client, server, runner_id, job.job_id, token, "failure", -1,
-                            )
-                            .await;
+                            end_job(&log, JobEnd::failed()).await;
                             if let Err(error) = tokio::fs::remove_dir_all(&workspace).await {
                                 tracing::warn!(job_id = job.job_id, %error, "failed to clean runner workspace");
                             }
@@ -983,7 +1038,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     };
                     if let Some((key, _)) = &cache {
                         if let Err(error) = restore_cache(
-                            &client, server, runner_id, job.job_id, token, key, &workspace,
+                            client, server, runner_id, claimed, token, key, &workspace,
                         )
                         .await
                         {
@@ -994,8 +1049,8 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             );
                         }
                     }
-                    // A containerised job is remembered for the stop path: `docker run`
-                    // is not `-d`, but dropping this process's docker client does not
+                    // A containerised job is remembered for the stop path: the docker
+                    // client is attached, but dropping it does not
                     // stop what it started, so an interrupted container has to be
                     // removed by name.
                     let container_name = (job.image.is_some() || !job.services.is_empty())
@@ -1025,17 +1080,18 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             let mask =
                                 |log: &str| mask_polled_job_token(log, job.variables.as_ref());
                             let mut reporter = HttpStepReporter {
-                                client: &client,
+                                client,
                                 server,
                                 runner_id,
-                                job_id: job.job_id,
+                                job: claimed,
                                 token,
+                                held,
                             };
                             let archives = crate::api::HttpActionArchives {
-                                client: &client,
+                                client,
                                 server,
                                 runner_id,
-                                job_id: job.job_id,
+                                job: claimed,
                                 token,
                             };
                             let tool_cache = crate::workspace::tool_cache_path(&workspace)
@@ -1098,10 +1154,10 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     .collect::<Vec<_>>(),
                             );
                             let mut sink = crate::api::LiveLogUpload::new(
-                                &client, server, runner_id, job.job_id, token,
+                                client, server, runner_id, claimed, token,
                             );
                             let run = async {
-                                if let Some(img) = &job.image {
+                                let (exit_code, log) = if let Some(img) = &job.image {
                                     run_job_docker(
                                         img,
                                         &script_str,
@@ -1117,7 +1173,10 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     .await
                                 } else {
                                     run_job_local(&script_str, &variables, &workspace, live).await
-                                }
+                                };
+                                // The end of the live view still has to be sent.
+                                held.ended(&JobEnd::of(exit_code, Default::default()));
+                                (exit_code, log)
                             };
                             let (ran, ()) = tokio::join!(
                                 run,
@@ -1136,6 +1195,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         {
                             Ok(result) => result,
                             Err(_) => {
+                                held.ended(&JobEnd::failed());
                                 if let Some(name) = &container_name {
                                     remove_job_container(name).await;
                                 }
@@ -1144,10 +1204,17 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         }
                     };
                     let owned = while_job_is_owned(bounded, liveness_interval, || {
-                        job_liveness(&client, server, runner_id, job.job_id, token)
+                        job_liveness(client, server, runner_id, claimed, token)
                     })
                     .await;
 
+                    // It has run, whatever becomes of its cache and its artifact.
+                    let end = owned
+                        .as_ref()
+                        .map(|(exit_code, _)| JobEnd::of(*exit_code, job_outputs));
+                    if let Some(end) = &end {
+                        held.ended(end);
+                    }
                     forget_live_container(live_container);
 
                     // A finished script is asked once more before anything it
@@ -1159,7 +1226,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     let owned = match owned {
                         Some((0, _))
                             if declares_output
-                                && job_liveness(&client, server, runner_id, job.job_id, token)
+                                && job_liveness(client, server, runner_id, claimed, token)
                                     .await
                                     == JobLiveness::Disowned =>
                         {
@@ -1167,7 +1234,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         }
                         owned => owned,
                     };
-                    let Some((exit_code, log)) = owned else {
+                    let (Some((exit_code, log)), Some(end)) = (owned, end) else {
                         // Dropping the execution killed a local job's process
                         // tree; a container is daemon-owned and goes by name.
                         if let Some(name) = &container_name {
@@ -1177,8 +1244,8 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         // is answered `409` — and the same transaction puts
                         // this runner back to `online`, which is what it is
                         // still sent for.
-                        finish_job(&client, server, runner_id, job.job_id, token, "failure", -1)
-                            .await;
+                        held.ended(&JobEnd::failed());
+                        finish_job(client, server, runner_id, claimed, token, "failed", -1).await;
                         if let Err(error) = tokio::fs::remove_dir_all(&workspace).await {
                             tracing::warn!(job_id = job.job_id, %error, "failed to clean runner workspace");
                         }
@@ -1193,8 +1260,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     if exit_code == 0 {
                         if let Some((key, paths)) = &cache {
                             if let Err(error) = save_cache(
-                                &client, server, runner_id, job.job_id, token, key, paths,
-                                &workspace,
+                                client, server, runner_id, claimed, token, key, paths, &workspace,
                             )
                             .await
                             {
@@ -1229,10 +1295,9 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         // into the job log rather than only this runner's, because
                         // the person who has to act on a missing artifact is
                         // reading the pipeline, not this process's stderr.
-                        if let Some(notice) = publish_job_artifact(
-                            &client, server, runner_id, token, &job, &workspace,
-                        )
-                        .await
+                        if let Some(notice) =
+                            publish_job_artifact(client, server, runner_id, token, &job, &workspace)
+                                .await
                         {
                             if !log.is_empty() {
                                 log.push('\n');
@@ -1241,28 +1306,10 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         }
                     }
 
-                    // Upload log
+                    // Upload the log, then finish.
                     let log = mask_polled_job_token(&log, job.variables.as_ref());
-                    upload_log(&client, server, runner_id, job.job_id, token, &log).await;
-
-                    // Finish
-                    let status = if exit_code == 0 { "success" } else { "failure" };
-                    // Only a job that succeeded leaves outputs: the jobs that
-                    // need it never start otherwise.
-                    if exit_code != 0 {
-                        job_outputs.clear();
-                    }
-                    finish_job_with_outputs(
-                        &client,
-                        server,
-                        runner_id,
-                        job.job_id,
-                        token,
-                        status,
-                        exit_code,
-                        &job_outputs,
-                    )
-                    .await;
+                    let status = end.status;
+                    end_job(&log, end).await;
 
                     if let Err(error) = tokio::fs::remove_dir_all(&workspace).await {
                         tracing::warn!(job_id = job.job_id, %error, "failed to clean runner workspace");
@@ -1290,7 +1337,10 @@ pub async fn run_jobs_until_shutdown_checking_every(
             // cycle is not passed over in favour of starting one more job.
             biased;
             () = &mut shutdown => break,
-            () = cycle => {}
+            () = cycle => {
+                // Over, or given up on: either way not this runner's any more.
+                held.release();
+            }
         }
     }
 
@@ -1299,7 +1349,15 @@ pub async fn run_jobs_until_shutdown_checking_every(
         remove_job_container(&container_name).await;
     }
     println!("Runner {runner_id} stopping — handing its work back to the server");
-    deregister_runner(&client, server, runner_id, token).await;
+    let interrupted = match held.release() {
+        Some((job, Some(end))) => {
+            report_end_before_exit(client, server, runner_id, job, token, &end).await;
+            None
+        }
+        Some((job, None)) => Some(job),
+        None => None,
+    };
+    deregister_runner(client, server, runner_id, token, interrupted).await;
 }
 
 #[cfg(test)]

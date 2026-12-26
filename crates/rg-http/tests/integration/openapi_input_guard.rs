@@ -77,7 +77,7 @@ async fn handler_inputs_reach_the_published_openapi_document() {
     );
 
     for (method, path, expected) in [
-        ("get", "/admin/users", &["page", "per_page"][..]),
+        ("get", "/admin/users", &["page", "per_page", "q"][..]),
         ("get", "/admin/orgs", &["page", "per_page"][..]),
         (
             "get",

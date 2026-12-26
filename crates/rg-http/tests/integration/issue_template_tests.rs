@@ -326,3 +326,116 @@ async fn missing_repository_storage_is_a_server_error_for_all_template_reads() {
         );
     }
 }
+
+/// card_f31698df8e92: a template's labels belong to the repository, which put
+/// them in its own default branch, not to whoever fills the template in. The
+/// form used to send them as the reporter's choice, so the people templates are
+/// written for — those without write access — could not file an issue at all.
+#[tokio::test]
+async fn an_outsider_files_an_issue_from_a_template_with_labels() {
+    let base = spawn_test_app().await;
+    let client = reqwest::Client::new();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let owner = format!("lblowner{}", &suffix[..8]);
+    let outsider = format!("lbloutsider{}", &suffix[..8]);
+    let repo = format!("labelled{}", &suffix[..8]);
+    let owner_token = register_user(&base, &owner, &format!("{owner}@example.com"), PASSWORD).await;
+    let outsider_token = register_user(
+        &base,
+        &outsider,
+        &format!("{outsider}@example.com"),
+        PASSWORD,
+    )
+    .await;
+    create_repo(&base, &owner_token, &repo).await;
+    let api = format!("{base}/api/v1/repos/{owner}/{repo}");
+    let created = client
+        .post(format!("{api}/labels"))
+        .bearer_auth(&owner_token)
+        .json(&json!({"name": "bug", "color": "#d73a4a"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(created.status().is_success(), "{}", created.status());
+
+    let template = ".gitea/ISSUE_TEMPLATE/bug.md";
+    for (path, content) in [
+        // `triage` is a label nobody created in this repository.
+        (
+            template,
+            "---\nname: Bug report\nlabels: [triage, bug, bug]\n---\n## Steps\n",
+        ),
+        ("notes.md", "---\nname: Notes\nlabels: [bug]\n---\n"),
+    ] {
+        put_file(&client, &base, &owner_token, &owner, &repo, path, content).await;
+    }
+
+    let file = |token: &str, body: Value| {
+        client
+            .post(format!("{api}/issues"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+    };
+    let labels_of = |number: i64| {
+        let request = client.get(format!("{api}/issues/{number}/labels")).send();
+        async move {
+            let labels: Vec<Value> = request.await.unwrap().json().await.unwrap();
+            labels
+                .iter()
+                .map(|label| label["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let response = file(
+        &outsider_token,
+        json!({"title": "It crashes", "template": template}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let issue: Value = response.json().await.unwrap();
+    assert_eq!(labels_of(issue["number"].as_i64().unwrap()).await, ["bug"]);
+
+    // The template opens no other door: a label of the reporter's own choosing
+    // is still a writer's to set, with a template or without.
+    let response = file(
+        &outsider_token,
+        json!({"title": "Mine", "template": template, "labels": ["bug"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Only a template is a template, whatever else the repository holds.
+    for other in [
+        "notes.md",
+        ".gitea/ISSUE_TEMPLATE/missing.md",
+        ".gitea/ISSUE_TEMPLATE/../../notes.md",
+        ".gitea/ISSUE_TEMPLATE/\0.md",
+        "",
+    ] {
+        let response = file(&outsider_token, json!({"title": "No", "template": other}))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{other:?}"
+        );
+    }
+
+    // A writer's own choice, an empty one included, is the last word.
+    let response = file(
+        &owner_token,
+        json!({"title": "Triaged", "template": template, "labels": []}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let issue: Value = response.json().await.unwrap();
+    assert!(labels_of(issue["number"].as_i64().unwrap())
+        .await
+        .is_empty());
+}

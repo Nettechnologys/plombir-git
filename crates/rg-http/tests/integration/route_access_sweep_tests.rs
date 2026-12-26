@@ -226,6 +226,11 @@ const FALLS_OVER: &[(&str, &str)] = &[];
 /// entries run in the order listed, after every other route in the pass.
 const RUN_LAST: &[(&str, &str)] = &[
     (
+        "DELETE /api/v1/repos/{owner}/{name}/pulls/{number}",
+        "wakes the merge queue, and a pass drops the seeded entry, which has no commits to merge, \
+         before the route that cancels it is asked",
+    ),
+    (
         "DELETE /api/v1/repos/{owner}/{name}/issues/comments/{comment_id}",
         "deletes the seeded issue comment the comment-attachment routes address",
     ),
@@ -324,10 +329,10 @@ const HOSTILE_QUERY: &str = "?page=zz&per_page=zz&page_size=zz&limit=zz&offset=z
 
 /// Why the protocol-specific package routes cannot be seeded, written once.
 ///
-/// Twenty entries of [`VACUOUS_ALLOW`] share it, and they shared a paragraph
+/// The protocol entries of [`VACUOUS_ALLOW`] share it, and they shared a paragraph
 /// before that too — one that had gone false ("no package is published in
 /// either repository") the moment the fixture started publishing a generic one.
-/// A single constant is what makes correcting it one edit instead of twenty.
+/// A single constant is what makes correcting it one edit instead of one per entry.
 const PACKAGE_PROTOCOL: &str = "the fixture publishes to the *generic* registry, which is the one \
      whose upload is a plain byte body. This is a protocol route, and each protocol — npm, PyPI, \
      Maven, Cargo, RubyGems, NuGet, Composer, Helm — reads its own index out of an artifact in \
@@ -445,6 +450,12 @@ const VACUOUS_ALLOW: &[(&str, &str)] = &[
          the gate. The owner's cell is real",
     ),
     (
+        "POST /api/v1/users/bots/{bot}/agent-runs/{id}/cancel",
+        "no agent run is seeded, for the reason given for the repository's cancel route below. \
+         Past the gate the bot must be the caller's and the run the bot's; agent_run_launch_tests \
+         (`the_bots_owner_cancels_a_run_in_a_repository_closed_to_them`) drives it with a real run",
+    ),
+    (
         "POST /api/v1/repos/{owner}/{name}/agent-runs/{id}/cancel",
         "no agent run is seeded: one starts only with `[agents] enabled`, Docker or runners and an \
          `external_url`, none of which this instance has. Past the gate the run is found inside \
@@ -485,14 +496,6 @@ const VACUOUS_ALLOW: &[(&str, &str)] = &[
         PACKAGE_PROTOCOL,
     ),
     (
-        "GET /api/v1/repos/{owner}/{name}/packages/composer/packages.json",
-        PACKAGE_PROTOCOL,
-    ),
-    (
-        "GET /api/v1/repos/{owner}/{name}/packages/helm/index.yaml",
-        PACKAGE_PROTOCOL,
-    ),
-    (
         "GET /api/v1/repos/{owner}/{name}/packages/maven/{m1}/{m2}/{m3}/{m4}",
         PACKAGE_PROTOCOL,
     ),
@@ -526,6 +529,18 @@ const VACUOUS_ALLOW: &[(&str, &str)] = &[
     ),
     (
         "GET /api/v1/repos/{owner}/{name}/packages/npm/-/package/{pkg_name}/dist-tags",
+        PACKAGE_PROTOCOL,
+    ),
+    (
+        "DELETE /api/v1/repos/{owner}/{name}/packages/npm/{pkg_name}/-rev/{revision}",
+        PACKAGE_PROTOCOL,
+    ),
+    (
+        "DELETE /api/v1/repos/{owner}/{name}/packages/npm/{pkg_name}/{version}/{file}/-rev/{revision}",
+        PACKAGE_PROTOCOL,
+    ),
+    (
+        "DELETE /api/v1/repos/{owner}/{name}/packages/nuget/publish/{id}/{version}",
         PACKAGE_PROTOCOL,
     ),
     (
@@ -570,6 +585,10 @@ const VACUOUS_ALLOW: &[(&str, &str)] = &[
     ),
     (
         "GET /api/v1/repos/{owner}/{name}/packages/rubygems/gems/{filename}",
+        PACKAGE_PROTOCOL,
+    ),
+    (
+        "GET /api/v1/repos/{owner}/{name}/packages/rubygems/quick/Marshal.4.8/{file}",
         PACKAGE_PROTOCOL,
     ),
     (
@@ -1649,7 +1668,6 @@ async fn seed_repo_rows(
     // `protection` is a legal ref name the rule collections' literal segment
     // shadows; `DELETE /branches/protection` and `DELETE /tags/protection`
     // delete the ref by that name (card_c9749ef51139), so it has to exist.
-    release("protection").await;
     for branch in [doomed_branch.as_str(), "protection"] {
         json_of(created("doomed branch")(
             fx.client
@@ -1662,6 +1680,8 @@ async fn seed_repo_rows(
         ))
         .await;
     }
+    // After the branch: a new branch may not take the name of a tag.
+    release("protection").await;
     let asset = json_of(created("release asset")(
         fx.client
             .post(format!("{prefix}/releases/{release_id}/assets"))

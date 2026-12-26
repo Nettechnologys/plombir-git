@@ -129,13 +129,92 @@ impl AuditActor {
     }
 }
 
+/// Width of `audit_log.resource_name`, in characters.
+const RESOURCE_NAME_MAX_CHARS: usize = 255;
+
+/// Most bytes one row's details may take. MySQL's `TEXT` holds 65,535 and
+/// refuses the insert past that, so the ceiling stays well below it.
+const DETAILS_MAX_BYTES: usize = 32 * 1024;
+
+/// What a text inside oversized details is cut to.
+const DETAILS_TEXT_MAX_CHARS: usize = 512;
+
+/// `text` as an audit column takes it: at most `max_chars` characters, ending
+/// in `…` when it was cut, and no NUL, which PostgreSQL refuses in any text.
+///
+/// Much of what an audit row names is the caller's own words — a path, a tool,
+/// a repository that does not exist. The insert is fire-and-forget, so a text
+/// its column refuses loses the record of an action that did happen
+/// (card_e574bdc1b5c0).
+pub fn clipped(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars().map(|c| if c == '\0' { '\u{fffd}' } else { c });
+    let mut kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        kept.pop();
+        kept.push('…');
+    }
+    kept
+}
+
+/// `details` within [`DETAILS_MAX_BYTES`], still an object a reader can parse.
+///
+/// Details that fit are stored as they are. Others lose the length of their
+/// texts first; if the sheer number of entries is what makes them large, the
+/// short top-level fields stay — they say what the row is about — and the rest
+/// goes. `truncated` marks both.
+fn bounded_details(details: serde_json::Value) -> serde_json::Value {
+    if details.to_string().len() <= DETAILS_MAX_BYTES {
+        return details;
+    }
+    let mut object = match with_clipped_texts(details) {
+        serde_json::Value::Object(object) => object,
+        other => serde_json::Map::from_iter([("value".to_string(), other)]),
+    };
+    object.insert("truncated".to_string(), true.into());
+    let whole = serde_json::Value::Object(object);
+    if whole.to_string().len() <= DETAILS_MAX_BYTES {
+        return whole;
+    }
+    let mut kept = serde_json::Map::from_iter([("truncated".to_string(), true.into())]);
+    let mut size = 0;
+    for (key, value) in whole.as_object().into_iter().flatten() {
+        if value.is_object() || value.is_array() {
+            continue;
+        }
+        size += key.len() + value.to_string().len() + 8;
+        if size > DETAILS_MAX_BYTES / 2 {
+            break;
+        }
+        kept.insert(key.clone(), value.clone());
+    }
+    serde_json::Value::Object(kept)
+}
+
+fn with_clipped_texts(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => Value::String(clipped(&text, DETAILS_TEXT_MAX_CHARS)),
+        Value::Array(items) => Value::Array(items.into_iter().map(with_clipped_texts).collect()),
+        Value::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key, with_clipped_texts(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// Record an audit event. Never fails the caller.
+///
+/// What the row says is cut to what its columns hold ([`clipped`]), here and
+/// not at the call sites, so no caller can lose its row to a long name.
 ///
 /// Fire-and-forget by design — an audit write that could fail a request would
 /// make the journal a liability rather than a record. The warning below is
 /// therefore the *only* trace such an event leaves, so it names what the event
 /// was about rather than merely that a write failed.
-#[tracing::instrument(skip(db, headers, details), fields(action = %action))]
+#[tracing::instrument(skip(db, headers, details, resource_name), fields(action = %action))]
 #[allow(clippy::too_many_arguments)]
 pub async fn record(
     db: &DatabaseConnection,
@@ -148,7 +227,11 @@ pub async fn record(
     details: Option<serde_json::Value>,
 ) {
     let (ip_address, user_agent) = headers.map(extract_ip_and_ua).unwrap_or((None, None));
-    let details = with_credential(details, crate::auth::credential_context::current());
+    let resource_name = resource_name.map(|name| clipped(name, RESOURCE_NAME_MAX_CHARS));
+    let details = with_credential(
+        details.map(bounded_details),
+        crate::auth::credential_context::current(),
+    );
 
     let entry = audit_log::ActiveModel {
         id: NotSet,
@@ -157,7 +240,7 @@ pub async fn record(
         action: Set(action.to_string()),
         resource_type: Set(resource_type.map(str::to_string)),
         resource_id: Set(resource_id),
-        resource_name: Set(resource_name.map(str::to_string)),
+        resource_name: Set(resource_name.clone()),
         ip_address: Set(ip_address),
         user_agent: Set(user_agent),
         details: Set(details.map(|value| value.to_string())),
@@ -243,6 +326,49 @@ pub fn extract_ip_and_ua(headers: &http::HeaderMap) -> (Option<String>, Option<S
         .map(|value| value.chars().take(512).collect());
 
     (ip_address, user_agent)
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn a_text_is_cut_on_a_character_and_says_so() {
+        assert_eq!(clipped("alice/app", 255), "alice/app");
+        assert_eq!(clipped("ёжик", 4), "ёжик");
+        assert_eq!(clipped("ёжики", 4), "ёжи…");
+        assert_eq!(clipped("a\0b", 255), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn details_that_fit_are_stored_as_they_are() {
+        let details = serde_json::json!({ "path": "x".repeat(20_000), "n": 1 });
+        assert_eq!(bounded_details(details.clone()), details);
+    }
+
+    #[test]
+    fn oversized_details_keep_what_the_row_is_about() {
+        let long_text = bounded_details(serde_json::json!({
+            "tool": "read_file",
+            "nested": { "path": "\0".repeat(100_000) },
+        }));
+        assert!(long_text.to_string().len() <= DETAILS_MAX_BYTES);
+        assert_eq!(long_text["tool"], "read_file");
+        assert_eq!(long_text["truncated"], true);
+        assert!(long_text["nested"]["path"].is_string());
+
+        let many = bounded_details(serde_json::json!({
+            "tool": "read_file",
+            "entries": vec!["entry"; 50_000],
+        }));
+        assert!(many.to_string().len() <= DETAILS_MAX_BYTES);
+        assert_eq!(many["tool"], "read_file");
+        assert_eq!(many["truncated"], true);
+        assert!(many.get("entries").is_none());
+
+        let bare = bounded_details(serde_json::json!("x".repeat(100_000)));
+        assert!(bare["value"].is_string());
+    }
 }
 
 #[cfg(test)]

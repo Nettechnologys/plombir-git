@@ -1,3 +1,4 @@
+mod pack_end;
 pub(crate) mod pack_stream;
 pub mod receive_pack;
 pub mod upload_pack;

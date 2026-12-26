@@ -74,6 +74,12 @@ plaintext remote deployment must opt in with `--allow-insecure-http` or
 `allow_insecure_http = true`; redirects are still restricted to the configured
 scheme, host, and effective port.
 
+Both compose files in `deploy/` have such a runner beside the server, commented
+out. A job without an `image:` runs in the runner's own container or on its
+machine, as the runner's user, and can read all that this user can, the runner's
+token included. So never give a runner the server's `.env` or data directory:
+they hold the keys to the whole instance.
+
 Stopping the runner is a first-class operation, not a kill: on `SIGTERM` (what
 `docker stop`, `docker compose down` and systemd send) or Ctrl-C it drops the job
 it is holding, removes that job's container, and tells the server it is going
@@ -85,6 +91,39 @@ A stop keeps the registration, as GitHub's self-hosted runner and `act_runner`
 do: after a restart or a reboot the runner starts again with the same
 `runner.toml` and the same token. Only an administrator removing the runner
 (`DELETE /api/v1/admin/runners/{id}`, or the admin page) revokes its token.
+
+A job that has ended is not handed back, even when the server has not taken its
+result yet: the runner reports it once more and stops. If that report does not
+arrive either, the job ends as lost, as below. A job has ended when its script or
+its last step has. A stop while the runner is still storing the job's cache or
+publishing its artifact therefore leaves the job with the result of its script
+and without that cache or artifact.
+
+### When a runner loses a job
+
+From runner protocol 9 a runner names the job it holds whenever it asks for work,
+says it is alive or stops, and names the attempt in every report about a job. So
+a job is never run a second time on a guess:
+
+| What happened | What becomes of the job |
+| --- | --- |
+| The runner was killed (`kill -9`, out of memory, a power cut) and came back | It ends as `failed` about two minutes after the last word about it, and its log says that the runner no longer has it |
+| The runner stopped answering and did not come back | It ends as `failed` within three minutes of the last word from the runner, and its log says that the runner stopped answering |
+| The runner never read the answer that gave it the job | Nothing had run, so the job goes back to the queue |
+| The server was down when the job ended | The runner repeats the result for up to an hour, and takes no other job meanwhile |
+| The server did not confirm the start | The runner asks again for up to five minutes and runs nothing until it is confirmed |
+
+Once the server has ended a job as lost, a result that arrives after all is
+refused, and it does not change what the server knows about the runner.
+
+A job that ended this way is not started again by itself, because nobody knows
+how far it got. Retry it by hand once you do. What its processes or its container
+were doing on the runner's machine is not undone, and may still be going on.
+
+An older runner works with a newer server as before, except that a job it had
+started also ends as `failed` when it stops answering, where it used to go back
+to the queue. While it answers, the server cannot tell that it lost a job, so
+upgrade it. A newer runner works with an older server, which ignores the names.
 
 ### Agent runs
 

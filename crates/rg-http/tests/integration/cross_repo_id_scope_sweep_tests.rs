@@ -183,6 +183,11 @@ const PER_REPO_PLACEHOLDERS: &[(&str, &str)] = &[
         "version",
         "a package version string is scoped to its package, not an instance-wide key",
     ),
+    (
+        "revision",
+        "npm's `_rev`: a digest of what the package held when the client read it, compared with \
+         the package its name found in this repository, never looked up",
+    ),
     ("title", "a wiki page title, unique within its repository"),
     ("path", "a path inside the repository's tree"),
     ("file", "a path inside the repository's tree"),
@@ -1070,7 +1075,8 @@ fn coverage(tail: &str, ids: &Ids) -> Coverage {
         "/packages/nuget/registration/{id}/index.json"
         | "/packages/nuget/registration/{id}/{version}"
         | "/packages/nuget/package/{id}/index.json"
-        | "/packages/nuget/package/{id}/{version}/{file}" => Coverage::Skipped(
+        | "/packages/nuget/package/{id}/{version}/{file}"
+        | "/packages/nuget/publish/{id}/{version}" => Coverage::Skipped(
             "`{id}` here is a NuGet package name rather than a primary key — package names are \
              scoped to their repository's registry",
         ),

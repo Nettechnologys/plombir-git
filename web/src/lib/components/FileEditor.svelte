@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { repos } from '#lib/api/client.svelte';
   import { createT } from '#lib/i18n';
   import { buildLineDiff } from '#lib/utils/diff';
   import { renderMarkdown } from '#lib/utils/markdown';
@@ -10,6 +11,8 @@
     content: string;
     message: string;
     branch: string;
+    /** Set when `branch` is to be created: what it starts from. */
+    from?: string;
     sha?: string;
   };
 
@@ -21,6 +24,8 @@
     initialContent?: string;
     initialSha?: string;
     branch?: string;
+    /** The branch, tag or commit the file is shown at; empty for the default branch. */
+    viewedRef?: string;
     cancelHref: string;
     disabledReason?: string;
     onSave: (payload: SavePayload) => Promise<void>;
@@ -36,6 +41,7 @@
     initialContent = '',
     initialSha = '',
     branch = 'main',
+    viewedRef = '',
     cancelHref,
     disabledReason = '',
     onSave,
@@ -54,6 +60,19 @@
   let highlightBackdrop = $state<HTMLPreElement | null>(null);
   let highlightedContent = $state('');
   let highlightRequestId = 0;
+  // `null` until the branches are read, and when they cannot be: the server
+  // then says what is wrong with the name.
+  let branches = $state<{ name: string; is_default: boolean }[] | null>(null);
+  // The new branch name the author agreed to create. A name typed after that
+  // is another one, so the tick does not carry over to it.
+  let confirmedBranch = $state('');
+
+  let branchName = $derived(targetBranch.trim());
+  let startRef = $derived(viewedRef || branches?.find((item) => item.is_default)?.name || '');
+  let viewsBranch = $derived(!viewedRef || !branches?.length || hasBranch(viewedRef));
+  let createsBranch = $derived(
+    Boolean(branchName && startRef && branches?.length && !hasBranch(branchName)),
+  );
 
   let isMarkdown = $derived(/\.(md|markdown)$/i.test(filePath));
   let renderedPreview = $derived(isMarkdown ? renderMarkdown(fileContent) : '');
@@ -71,6 +90,31 @@
     targetBranch = branch;
     initialized = true;
   });
+
+  $effect(() => {
+    let current = true;
+    const expectedOwner = owner;
+    const expectedRepo = repo;
+    void (async () => {
+      try {
+        const list = await repos.branches(expectedOwner, expectedRepo);
+        if (!current) return;
+        branches = list;
+        // A tag or a commit is not something to commit to: the author names the
+        // branch (card_843fb75f436b).
+        if (!viewsBranch && targetBranch === viewedRef) targetBranch = '';
+      } catch {
+        // Left unknown, see `branches`.
+      }
+    })();
+    return () => {
+      current = false;
+    };
+  });
+
+  function hasBranch(name: string): boolean {
+    return Boolean(branches?.some((item) => item.name === name));
+  }
 
   // Re-highlight a moment after typing stops, not on every keystroke: the
   // whole file is highlighted each time, and on a large file that work used to
@@ -150,6 +194,11 @@
       return false;
     }
 
+    if (createsBranch && confirmedBranch !== branchName) {
+      error = t('repo.editor.branch_missing', { branch: branchName });
+      return false;
+    }
+
     if (disabledReason) {
       error = disabledReason;
       return false;
@@ -165,17 +214,18 @@
 
   async function saveFile() {
     if (saving) return;
+    conflict = false;
     if (!validate()) return;
 
     saving = true;
     error = '';
-    conflict = false;
 
     const payload: SavePayload = {
       path: filePath.trim(),
       content: fileContent,
       message: commitMessage.trim(),
-      branch: targetBranch.trim(),
+      branch: branchName,
+      ...(createsBranch ? { from: startRef } : {}),
       ...(mode === 'edit' && initialSha ? { sha: initialSha } : {}),
     };
 
@@ -183,10 +233,16 @@
       await onSave(payload);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      conflict = isConflictError(message);
+      const stale = isConflictError(message);
+      // On another branch the file may simply be another one. Reloading this
+      // page would not help.
+      const elsewhere = Boolean(startRef) && payload.branch !== startRef && !payload.from;
+      conflict = stale && !elsewhere;
       error = conflict
         ? t('repo.editor.conflict')
-        : t('repo.editor.save_failed', { message });
+        : stale
+          ? t('repo.editor.conflict_other_branch', { branch: payload.branch })
+          : t('repo.editor.save_failed', { message });
     } finally {
       saving = false;
     }
@@ -215,6 +271,8 @@
 
   {#if disabledReason}
     <div class="warning-message">{disabledReason}</div>
+  {:else if !viewsBranch}
+    <div class="warning-message">{t('repo.editor.not_a_branch', { ref: viewedRef })}</div>
   {/if}
 
   <div class="field-row">
@@ -314,6 +372,17 @@
         bind:value={targetBranch}
         placeholder={t('repo.editor.branch_placeholder')}
       />
+      {#if createsBranch}
+        <label class="create-branch" for="create-branch">
+          <input
+            id="create-branch"
+            type="checkbox"
+            checked={confirmedBranch === branchName}
+            onchange={(event) => (confirmedBranch = event.currentTarget.checked ? branchName : '')}
+          />
+          <span>{t('repo.editor.create_branch', { branch: branchName, from: startRef })}</span>
+        </label>
+      {/if}
     </div>
   </div>
 
@@ -656,6 +725,15 @@
     border: 1px solid var(--warning-border);
     background: var(--warning-bg);
     color: var(--warning-text);
+  }
+
+  .create-branch {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-top: 8px;
+    font-weight: normal;
+    overflow-wrap: anywhere;
   }
 
   .muted {

@@ -16,7 +16,7 @@ use sea_orm::DatabaseConnection;
 use tokio::io::AsyncWriteExt;
 
 use rg_core::db::DbPools;
-use rg_git::io_timeout::{is_idle_timeout, IdleTimeout};
+use rg_git::io_timeout::{is_idle_timeout, IdleTimeout, PeerRest};
 use rg_git::protocol::receive_pack::{
     handle_receive_pack_stream_with_rejections, AppliedRefUpdates, PushPolicy, ReceivePackOutcome,
     RefUpdate,
@@ -128,6 +128,45 @@ async fn push_timeout_falling_back_to<T>(
         .map_err(|_| GitBudgetElapsed::Transfer)
 }
 
+/// How long a `git-lfs-transfer` session may wait for the client's next
+/// request, in place of `git_idle_timeout_secs`.
+///
+/// Stock git-lfs opens eight sessions for a push or a pull and asks for its
+/// objects a hundred at a time, so while one of them carries a large object the
+/// others are silent, and it does not reopen one that was closed: the push fails
+/// with `broken pipe` (card_a257909bb053). The wait is as long as that object
+/// takes. Twelve hours carry the largest one ([`LFS_OBJECT_MAX_BYTES`], 10 GiB)
+/// at 2 Mbit/s. All the waits since the session last did something share it, so a
+/// client that only says hello does not stay. A waiting session runs no process
+/// and counts against the connection's channels and [`LFS_SESSIONS_PER_ACCOUNT`];
+/// a client that is gone is found by [`KEEPALIVE`].
+///
+/// [`LFS_OBJECT_MAX_BYTES`]: rg_core::lfs::service::LFS_OBJECT_MAX_BYTES
+const LFS_REST: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+
+/// `git-lfs-transfer` sessions one account may hold at once (a deploy key: one
+/// address). Stock git-lfs runs eight workers for a push, so this is a dozen and
+/// more pushes side by side. A worker refused in the middle of a push fails it,
+/// so the bound is far from what people do and only ends what grows without one
+/// (W9E-R1).
+const LFS_SESSIONS_PER_ACCOUNT: usize = 128;
+
+/// `git-lfs-transfer` sessions the server holds at once, for everybody. Where
+/// clients cannot share a connection each is a socket, and a receiving one a
+/// file besides.
+const LFS_SESSIONS: usize = 512;
+
+/// How often a silent client is asked whether it is still there.
+///
+/// russh closes a connection that has been silent for 600 s. Where OpenSSH
+/// cannot share a connection, on Windows for one, each `git-lfs-transfer`
+/// session has its own, and [`LFS_REST`] would end there. The answer counts as
+/// activity, so a live client stays connected and a dead one is still dropped
+/// after 600 s. A live client that runs nothing is dropped after that time as
+/// well, see [`ConnectionUse`]. Longer than the authentication deadline
+/// ([`ConnectionLimits::pre_auth`]), so nothing is asked before a client is in.
+const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Split a finished git session into what the client hears and what the
 /// post-push hooks are owed.
 ///
@@ -162,27 +201,85 @@ fn split_git_session(
     }
 }
 
-/// Error type for SSH handler.
+/// Why an SSH connection ended early.
 #[derive(Debug)]
-struct HandlerError(String);
+enum HandlerError {
+    /// russh gave up on the connection.
+    Connection(russh::Error),
+    /// This server could not do its part.
+    Handler(anyhow::Error),
+}
+
+impl HandlerError {
+    /// Whether the client ended the connection, by leaving or by what it sent.
+    ///
+    /// An SSH port on the internet is scanned all day, and a client that hangs
+    /// up, offers algorithms from another century or sends nonsense is not an
+    /// error of this server (card_bb8b4fad6bd1). Only what is known to be the
+    /// client's doing is listed: anything else, a panic in the session
+    /// included, stays an error.
+    fn is_the_clients_doing(&self) -> bool {
+        use russh::keys::ssh_key;
+        use russh::Error;
+
+        let HandlerError::Connection(error) = self else {
+            return false;
+        };
+        matches!(
+            error,
+            // It left, or went silent.
+            Error::IO(_)
+                | Error::Disconnect
+                | Error::HUP
+                | Error::ConnectionTimeout
+                | Error::KeepaliveTimeout
+                | Error::InactivityTimeout
+                | Error::Elapsed(_)
+                // It is not an SSH client, or not one this server can talk to.
+                | Error::Version
+                | Error::NoCommonAlgo { .. }
+                | Error::UnknownAlgo
+                | Error::KexInit
+                | Error::Kex
+                | Error::StrictKeyExchangeViolation { .. }
+                // It sent packets that mean nothing.
+                | Error::PacketAuth
+                | Error::PacketSize(_)
+                | Error::DecryptionError
+                | Error::Decompress(_)
+                | Error::IndexOutOfBounds
+                | Error::Inconsistent
+                | Error::Pending
+                | Error::WrongChannel
+                | Error::NotAuthenticated
+                | Error::UnsupportedAuthMethod
+                | Error::Utf8(_)
+                | Error::SshEncoding(_)
+                | Error::SshKey(ssh_key::Error::Encoding(_))
+        )
+    }
+}
 
 impl std::fmt::Display for HandlerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        match self {
+            HandlerError::Connection(error) => write!(f, "{error}"),
+            HandlerError::Handler(error) => write!(f, "{error:#}"),
+        }
     }
 }
 
 impl std::error::Error for HandlerError {}
 
 impl From<russh::Error> for HandlerError {
-    fn from(e: russh::Error) -> Self {
-        HandlerError(e.to_string())
+    fn from(error: russh::Error) -> Self {
+        HandlerError::Connection(error)
     }
 }
 
 impl From<anyhow::Error> for HandlerError {
-    fn from(e: anyhow::Error) -> Self {
-        HandlerError(format!("{:#}", e))
+    fn from(error: anyhow::Error) -> Self {
+        HandlerError::Handler(error)
     }
 }
 
@@ -365,6 +462,9 @@ struct SharedState {
     blob_storage: Arc<dyn rg_core::blob_storage::BlobStorage>,
     /// See [`SshServerConfig::storage_limits`].
     storage_limits: rg_core::storage_quota::StorageLimits,
+    /// The `git-lfs-transfer` sessions, counted like the sessions that run a git
+    /// process and apart from them.
+    lfs_sessions: rg_core::git_sessions::GitSessionLimiter,
     /// Every git session this server is currently streaming.
     ///
     /// The session runs detached — `exec_request` returns as soon as it is
@@ -606,6 +706,77 @@ impl ConnectionsBySource {
     }
 }
 
+/// The pause after a failed `accept()`: this at first, doubled by every failure
+/// in a row up to [`ACCEPT_PAUSE_MAX`].
+const ACCEPT_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+const ACCEPT_PAUSE_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+/// A listener that has failed works again once `accept()` has waited this long
+/// for a client without failing.
+const ACCEPT_RECOVERED: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The next connection from `accept`, through the failures that pass.
+///
+/// `accept()` fails for reasons that are not the listener's: the client hung up
+/// while it was queued, or the process or the machine is out of descriptors or
+/// memory. Each of them used to end the SSH server until the next restart
+/// (card_fe9146a4f067). A client that hung up is passed over; after anything
+/// else the listener is tried again, ever more rarely, and
+/// [`rg_core::ssh_state`] says that SSH is down until it works. Only a socket
+/// that no longer listens ends the server.
+async fn next_connection<T, F>(mut accept: impl FnMut() -> F) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    use std::io::ErrorKind;
+
+    let mut pause = ACCEPT_PAUSE;
+    let mut failing = false;
+    let recovered = || {
+        tracing::info!("the SSH server accepts connections again");
+        rg_core::ssh_state::listening();
+    };
+    loop {
+        let accepted = if failing {
+            match tokio::time::timeout(ACCEPT_RECOVERED, accept()).await {
+                Ok(accepted) => accepted,
+                Err(_nobody_came) => {
+                    recovered();
+                    failing = false;
+                    pause = ACCEPT_PAUSE;
+                    continue;
+                }
+            }
+        } else {
+            accept().await
+        };
+        let error = match accepted {
+            Ok(connection) => {
+                if failing {
+                    recovered();
+                }
+                return Ok(connection);
+            }
+            Err(error) => error,
+        };
+        match error.kind() {
+            ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted => {
+                tracing::debug!(%error, "an SSH client left before it was accepted");
+                continue;
+            }
+            // What `accept()` says of a socket that is not listening.
+            ErrorKind::InvalidInput => return Err(error),
+            _ => {}
+        }
+        if !failing {
+            tracing::error!(%error, "the SSH server cannot accept connections; trying again");
+            rg_core::ssh_state::down(format!("cannot accept connections: {error}"));
+            failing = true;
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(ACCEPT_PAUSE_MAX);
+    }
+}
+
 /// One open connection. Dropping it gives the place back.
 struct ConnectionSlot {
     sources: ConnectionsBySource,
@@ -624,20 +795,85 @@ impl Drop for ConnectionSlot {
     }
 }
 
+/// What a connection is held open for.
+///
+/// A client that answers [`KEEPALIVE`] never goes silent, so russh's inactivity
+/// timeout no longer ends the connection of one that wants nothing: a forgotten
+/// `ControlMaster`, a bare `ssh -N`. Such a connection held one of its source's
+/// places ([`ConnectionLimits::per_source`]) for ever (W9E-R1).
+struct ConnectionUse(std::sync::Mutex<InUse>);
+
+struct InUse {
+    /// `exec`s whose git session is still running.
+    running: usize,
+    /// When the last `exec` was asked for or ended; at first, when the client
+    /// connected.
+    last: tokio::time::Instant,
+}
+
+impl Default for ConnectionUse {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(InUse {
+            running: 0,
+            last: tokio::time::Instant::now(),
+        }))
+    }
+}
+
+impl ConnectionUse {
+    fn lock(&self) -> std::sync::MutexGuard<'_, InUse> {
+        // Only plain assignments happen under it; a poisoned lock still holds
+        // the truth.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn running(&self) -> usize {
+        self.lock().running
+    }
+
+    fn touch(&self) {
+        self.lock().last = tokio::time::Instant::now();
+    }
+
+    /// Returns once nothing has run on the connection for `window`.
+    async fn unused_for(&self, window: std::time::Duration) {
+        loop {
+            let now = tokio::time::Instant::now();
+            let until = {
+                let in_use = self.lock();
+                if in_use.running > 0 {
+                    // Whenever that ends, it is after now.
+                    now + window
+                } else {
+                    in_use.last + window
+                }
+            };
+            if until <= now {
+                return;
+            }
+            tokio::time::sleep_until(until).await;
+        }
+    }
+}
+
 /// Counts a running `exec` against its connection's channel budget until the
 /// git session behind it ends.
-struct LiveExec(Arc<std::sync::atomic::AtomicUsize>);
+struct LiveExec(Arc<ConnectionUse>);
 
 impl LiveExec {
-    fn start(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self(Arc::clone(count))
+    fn start(connection: &Arc<ConnectionUse>) -> Self {
+        connection.lock().running += 1;
+        Self(Arc::clone(connection))
     }
 }
 
 impl Drop for LiveExec {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let mut in_use = self.0.lock();
+        in_use.running -= 1;
+        in_use.last = tokio::time::Instant::now();
     }
 }
 
@@ -666,6 +902,10 @@ impl SshServer {
             auth_rejection_time: std::time::Duration::ZERO,
             auth_rejection_time_initial: Some(std::time::Duration::ZERO),
             keys: vec![host_key],
+            keepalive_interval: Some(KEEPALIVE),
+            // An unanswered question closes nothing by itself: that is left to
+            // russh's inactivity timeout.
+            keepalive_max: 0,
             ..Default::default()
         };
 
@@ -675,6 +915,10 @@ impl SshServer {
         let shared = Arc::new(SharedState {
             blob_storage,
             storage_limits: ssh_config.storage_limits,
+            lfs_sessions: rg_core::git_sessions::GitSessionLimiter::new(
+                LFS_SESSIONS,
+                LFS_SESSIONS_PER_ACCOUNT,
+            ),
             repo_root: Arc::new(ssh_config.repo_root),
             db_write: Arc::new(ssh_config.db_write),
             db: Arc::new(ssh_config.db),
@@ -724,6 +968,7 @@ impl SshServer {
             .context("failed to read bound SSH listener address")?;
 
         tracing::info!(%listen_addr, "Starting SSH server");
+        rg_core::ssh_state::listening();
 
         // Read out before the accept loop borrows `self` for the server's
         // lifetime.
@@ -791,7 +1036,7 @@ impl SshServer {
         loop {
             let (socket, peer) = tokio::select! {
                 _ = stop.recv() => return Ok(()),
-                accepted = listener.accept() => accepted?,
+                accepted = next_connection(|| listener.accept()) => accepted?,
             };
             let Some(slot) = self.connections.try_open(peer.ip(), self.limits.per_source) else {
                 tracing::warn!(
@@ -804,6 +1049,8 @@ impl SshServer {
             };
             let handler = russh::server::Server::new_client(self, Some(peer));
             let authenticated = Arc::clone(&handler.authenticated);
+            let connection_use = Arc::clone(&handler.connection_use);
+            let unused_limit = config.inactivity_timeout;
             let config = Arc::clone(&config);
             let mut disconnect = disconnect_all.subscribe();
             let pre_auth = self.limits.pre_auth;
@@ -814,7 +1061,7 @@ impl SshServer {
                 // The version and key exchange run inside the deadline too: a
                 // peer that never sends its version line holds a slot just the
                 // same.
-                let session = match tokio::time::timeout_at(
+                let mut session = match tokio::time::timeout_at(
                     deadline,
                     russh::server::run_stream(config, socket, handler),
                 )
@@ -838,6 +1085,13 @@ impl SshServer {
                     }
                 };
 
+                let unused = async {
+                    match unused_limit {
+                        Some(window) => connection_use.unused_for(window).await,
+                        None => std::future::pending().await,
+                    }
+                };
+
                 tokio::select! {
                     reason = disconnect.recv() => {
                         if handle
@@ -852,9 +1106,31 @@ impl SshServer {
                             tracing::debug!(%peer, "failed to send the SSH disconnect message");
                         }
                     }
-                    result = session => {
+                    result = &mut session => {
                         if let Err(error) = result {
-                            tracing::error!("Session error: {:?}", error);
+                            if error.is_the_clients_doing() {
+                                tracing::debug!(%peer, %error, "SSH connection ended early");
+                            } else {
+                                tracing::error!(%peer, %error, "SSH session error");
+                            }
+                        }
+                    }
+                    () = unused => {
+                        tracing::debug!(%peer, "SSH connection closed: nothing has run on it");
+                        if handle
+                            .disconnect(
+                                russh::Disconnect::ByApplication,
+                                "nothing has run on this connection for a while".to_string(),
+                                String::new(),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            tracing::debug!(%peer, "failed to send the SSH disconnect message");
+                        }
+                        // Its place is given back with its socket.
+                        if let Err(error) = session.await {
+                            tracing::debug!(%peer, %error, "SSH connection ended early");
                         }
                     }
                     () = unauthenticated_at_deadline => {
@@ -892,18 +1168,16 @@ impl russh::server::Server for SshServer {
             channels: HashMap::new(),
             limits: self.limits,
             authenticated: Arc::default(),
-            live_execs: Arc::default(),
+            connection_use: Arc::default(),
             authenticated_identity: None,
             git_protocol_version: "1".to_string(),
             auth_attempts: 0,
             rejected_publickeys: 0,
+            password_attempts: 0,
+            unsigned_key_offers: 0,
         };
         self.id += 1;
         handler
-    }
-
-    fn handle_session_error(&mut self, error: <Self::Handler as Handler>::Error) {
-        tracing::error!("Session error: {:?}", error);
     }
 }
 
@@ -926,10 +1200,10 @@ struct SshHandler {
     /// Set once authentication succeeds; the accept loop's pre-auth deadline
     /// reads it.
     authenticated: Arc<std::sync::atomic::AtomicBool>,
-    /// `exec`s on this connection whose git session is still running — they
+    /// The `exec`s on this connection whose git session is still running — they
     /// count against the channel budget once their channel has left
-    /// `channels`.
-    live_execs: Arc<std::sync::atomic::AtomicUsize>,
+    /// `channels` — and since when there is none.
+    connection_use: Arc<ConnectionUse>,
     /// Repository-scoped identity resolved during authentication.
     authenticated_identity: Option<AuthenticatedIdentity>,
     /// Git protocol version requested by the client (default: "1").
@@ -944,6 +1218,11 @@ struct SshHandler {
     /// Logged once — on the accept, or when the connection ends without one —
     /// rather than once per key, so a client with a full agent leaves one line.
     rejected_publickeys: u32,
+    /// Passwords this connection tried.
+    password_attempts: u32,
+    /// Registered public keys it asked about and gave no valid signature for. The
+    /// answer tells whoever asks that the key opens something here.
+    unsigned_key_offers: u32,
 }
 
 /// What a rejected SSH password costs from a connection's second
@@ -953,11 +1232,19 @@ const PASSWORD_REJECTION_FLOOR: std::time::Duration = std::time::Duration::from_
 
 impl Drop for SshHandler {
     fn drop(&mut self) {
-        if self.rejected_publickeys > 0 && self.authenticated_identity.is_none() {
+        if self.authenticated_identity.is_some() {
+            return;
+        }
+        // One line however many attempts, and none for a scanner that made none.
+        // The names tried are not in it: nobody here may have them, and a
+        // password typed as a name would be. The login history has them.
+        if self.rejected_publickeys + self.password_attempts + self.unsigned_key_offers > 0 {
             tracing::warn!(
                 peer = ?self.peer,
+                password_attempts = self.password_attempts,
                 rejected_publickeys = self.rejected_publickeys,
-                "SSH connection ended before authenticating; none of the public keys it offered is registered"
+                unsigned_key_offers = self.unsigned_key_offers,
+                "SSH connection ended without authenticating"
             );
         }
     }
@@ -1122,7 +1409,10 @@ impl Handler for SshHandler {
             Err(error) => Err(error),
         };
         match held {
-            Ok(true) => Ok(Auth::Accept),
+            Ok(true) => {
+                self.unsigned_key_offers += 1;
+                Ok(Auth::Accept)
+            }
             Ok(false) => {
                 self.rejected_publickeys += 1;
                 tracing::debug!(%fingerprint, "SSH public key offered that nobody holds");
@@ -1140,6 +1430,7 @@ impl Handler for SshHandler {
         _user: &str,
         public_key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        self.unsigned_key_offers = self.unsigned_key_offers.saturating_sub(1);
         let db = &*self.shared.db;
 
         // Compute SHA-256 fingerprint. ssh_key is a transitive dep of russh via
@@ -1162,6 +1453,7 @@ impl Handler for SshHandler {
                     Ok(Some(owner)) if owner.is_usable() => {}
                     Ok(_) => {
                         tracing::warn!(
+                            peer = ?self.peer,
                             user_id = key.user_id,
                             "SSH pubkey auth rejected: account is disabled or gone"
                         );
@@ -1261,6 +1553,7 @@ impl Handler for SshHandler {
         let started = tokio::time::Instant::now();
         let first_request = self.auth_attempts == 0;
         self.auth_attempts += 1;
+        self.password_attempts += 1;
         let verdict = self.password_verdict(username, password).await?;
         if matches!(verdict, Auth::Reject { .. }) && !first_request {
             tokio::time::sleep_until(started + PASSWORD_REJECTION_FLOOR).await;
@@ -1312,7 +1605,7 @@ impl Handler for SshHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         tracing::debug!(id = self.id, channel_id = ?channel.id(), "channel_open_session");
-        let open = self.channels.len() + self.live_execs.load(std::sync::atomic::Ordering::SeqCst);
+        let open = self.channels.len() + self.connection_use.running();
         if open >= self.limits.channels {
             tracing::warn!(
                 id = self.id,
@@ -1400,6 +1693,7 @@ impl Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).to_string();
         tracing::info!(%command, id = self.id, "SSH exec request");
+        self.connection_use.touch();
 
         if self.refuse_if_busy(channel_id, &command, session)? {
             return Ok(());
@@ -1578,7 +1872,7 @@ impl Handler for SshHandler {
                 return Ok(());
             }
         };
-        let live_exec = LiveExec::start(&self.live_execs);
+        let live_exec = LiveExec::start(&self.connection_use);
 
         let ch = self
             .channels
@@ -1697,35 +1991,36 @@ impl Handler for SshHandler {
                 }
             };
 
-            let (result, applied_ref_updates): (Result<(), anyhow::Error>, Option<Vec<RefUpdate>>) =
-                split_git_session(
-                    match if is_push {
-                        with_push_timeout(git_stream_timeout_secs, client_spoke, handler_fut).await
-                    } else {
-                        with_git_timeout(git_stream_timeout_secs, handler_fut)
-                            .await
-                            .map_err(|_| GitBudgetElapsed::Transfer)
-                    } {
-                        Ok(session) => session,
-                        Err(GitBudgetElapsed::AwaitingClient) => {
-                            tracing::warn!(
-                                %service_name,
-                                timeout_secs = git_stream_timeout_secs,
-                                "git SSH push: client sent no commands within the wall-clock budget — killed git, closing channel"
-                            );
-                            Err(anyhow::anyhow!("git operation timed out"))
-                        }
-                        Err(GitBudgetElapsed::Transfer) => {
-                            tracing::warn!(
-                                %service_name,
-                                timeout_secs = git_stream_timeout_secs,
-                                "git SSH session exceeded wall-clock timeout — killed git, closing channel"
-                            );
-                            Err(anyhow::anyhow!("git operation timed out"))
-                        }
-                    },
-                    &applied,
-                );
+            let session = match if is_push {
+                with_push_timeout(git_stream_timeout_secs, client_spoke, handler_fut).await
+            } else {
+                with_git_timeout(git_stream_timeout_secs, handler_fut)
+                    .await
+                    .map_err(|_| GitBudgetElapsed::Transfer)
+            } {
+                Ok(session) => session,
+                Err(GitBudgetElapsed::AwaitingClient) => {
+                    tracing::warn!(
+                        %service_name,
+                        timeout_secs = git_stream_timeout_secs,
+                        "git SSH push: client sent no commands within the wall-clock budget — killed git, closing channel"
+                    );
+                    Err(anyhow::anyhow!("git operation timed out"))
+                }
+                Err(GitBudgetElapsed::Transfer) => {
+                    tracing::warn!(
+                        %service_name,
+                        timeout_secs = git_stream_timeout_secs,
+                        "git SSH session exceeded wall-clock timeout — killed git, closing channel"
+                    );
+                    Err(anyhow::anyhow!("git operation timed out"))
+                }
+            };
+            // The refs of a push that was cut short may be on their way right
+            // now: that step is not cancelled with the handler
+            // (card_bad1d1a2ca97). One that finished has nothing to wait for.
+            applied.settled().await;
+            let (result, applied_ref_updates) = split_git_session(session, &applied);
 
             // ── Post-push hooks: CI, webhooks, PR head-SHA ─────────
             //
@@ -1945,7 +2240,19 @@ impl SshHandler {
                 })
             }
             Ok(rg_core::auth::lockout::PasswordAttempt::Rejected { locked }) => {
-                tracing::warn!(username, locked, "SSH password auth rejected");
+                // Names nobody has are tried all day on a public port: the
+                // connection counts them in its one line, and each is in the
+                // login history.
+                if found.is_some() {
+                    tracing::warn!(
+                        peer = ?self.peer,
+                        username,
+                        locked,
+                        "SSH password auth rejected"
+                    );
+                } else {
+                    tracing::debug!(peer = ?self.peer, "SSH password auth rejected: no such account");
+                }
                 Ok(Auth::Reject {
                     proceed_with_methods: None,
                     partial_success: false,
@@ -2050,9 +2357,10 @@ impl SshHandler {
     /// Admitted exactly as `git-upload-pack` (download) or `git-receive-pack`
     /// (upload) would be on the same connection — same gate, same refusals,
     /// maintenance mode closing the upload half — and drained on shutdown and
-    /// guarded by the idle watchdog like a git session. No wall-clock bound: an object of
-    /// gigabytes is a legitimate long transfer, and the idle watchdog is what
-    /// catches a stalled one.
+    /// guarded by the idle watchdog like a git session, except between requests
+    /// ([`LFS_REST`]). No wall-clock bound: an object of gigabytes is a
+    /// legitimate long transfer, and the idle watchdog is what catches a stalled
+    /// one.
     async fn lfs_transfer(
         &mut self,
         channel_id: ChannelId,
@@ -2109,17 +2417,30 @@ impl SshHandler {
         let Ok((owner, repo_name)) = parse_repo_owner_name(&repo_path) else {
             return refuse(session, &GitServiceError::RepositoryNotFound, &repo_path);
         };
-        // No place in the git-session limiter: that one bounds `git` child
+        // No place in the git transports' limiter: that one bounds `git` child
         // processes, and this runs none — it is the HTTP LFS API's work on
         // another socket, which that limiter does not count either. Charging
         // it would break the stock client: with `ControlMaster` available,
         // git-lfs opens one channel per transfer worker (eight by default) on
         // top of the push's own `git-receive-pack`, more than one account's
         // share on a small host, and a worker whose channel is refused fails
-        // the whole push ("could not get connection for transfer"). What
-        // bounds a client here is the per-connection channel ceiling and the
-        // per-source connection ceiling.
-        let live_exec = LiveExec::start(&self.live_execs);
+        // the whole push ("could not get connection for transfer"). A session
+        // that rests for hours is bounded all the same, by a count of its own
+        // with room for several such pushes.
+        let place =
+            match self
+                .shared
+                .lfs_sessions
+                .try_acquire(rg_core::git_sessions::SessionSource::of(
+                    identity.as_ref().and_then(AuthenticatedIdentity::user_id),
+                    self.peer.map(|peer| peer.ip()),
+                )) {
+                Ok(place) => place,
+                Err(saturated) => {
+                    return refuse(session, &GitServiceError::Busy(saturated), &repo_path)
+                }
+            };
+        let live_exec = LiveExec::start(&self.connection_use);
         let ch = self
             .channels
             .remove(&channel_id)
@@ -2131,8 +2452,11 @@ impl SshHandler {
         let shared = self.shared.clone();
         self.shared.git_sessions.spawn(async move {
             let _live_exec = live_exec;
+            let _place = place;
+            let rest = PeerRest::default();
             let mut stream: IdleTimeout<ChannelStream<Msg>> =
-                IdleTimeout::from_secs(ch.into_stream(), shared.git_idle_timeout_secs);
+                IdleTimeout::from_secs(ch.into_stream(), shared.git_idle_timeout_secs)
+                    .rest_between_requests(rest.clone(), LFS_REST);
             let context = rg_core::lfs::transfer::TransferContext {
                 db: &shared.db,
                 storage: shared.blob_storage.as_ref(),
@@ -2150,6 +2474,7 @@ impl SshHandler {
                     repo_id: repo.id,
                     identity: identity.as_ref(),
                 },
+                rest,
             };
             let result = rg_core::lfs::transfer::serve(&mut stream, &context).await;
             match &result {
@@ -2596,9 +2921,12 @@ fn deploy_key_allows(
 
 /// Public entry point to start the SSH server.
 pub async fn start_ssh_server(config: SshServerConfig) -> Result<()> {
-    let addr = config.listen_addr.clone();
-    let mut server = SshServer::new(config)?;
-    server.run(&addr).await
+    rg_core::ssh_state::watched(async move {
+        let addr = config.listen_addr.clone();
+        let mut server = SshServer::new(config)?;
+        server.run(&addr).await
+    })
+    .await
 }
 
 /// Start the SSH server on a listener that is already bound.
@@ -2610,8 +2938,11 @@ pub async fn start_ssh_server_on_listener(
     config: SshServerConfig,
     listener: tokio::net::TcpListener,
 ) -> Result<()> {
-    let mut server = SshServer::new(config)?;
-    server.run_on_listener(&listener).await
+    rg_core::ssh_state::watched(async move {
+        let mut server = SshServer::new(config)?;
+        server.run_on_listener(&listener).await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -3472,6 +3803,14 @@ mod tests {
         std::net::SocketAddr,
         tokio::task::JoinHandle<()>,
     ) {
+        let (dir, mut server) = test_server().await;
+        server.limits = limits;
+        let (addr, task) = serve(server).await;
+        (dir, addr, task)
+    }
+
+    /// A server over an empty database, not listening yet.
+    async fn test_server() -> (tempfile::TempDir, super::SshServer) {
         let dir = tempfile::tempdir().expect("create SSH limits test directory");
         let db = rg_db::connect_with_pool(
             &format!("sqlite://{}?mode=rwc", dir.path().join("test.db").display()),
@@ -3484,7 +3823,7 @@ mod tests {
         rg_db::run_migrations(&db)
             .await
             .expect("migrate SSH limits test database");
-        let mut server = super::SshServer::new(super::SshServerConfig {
+        let server = super::SshServer::new(super::SshServerConfig {
             host_key_path: dir.path().join("host_ed25519"),
             listen_addr: "127.0.0.1:0".to_string(),
             repo_root: dir.path().join("repos"),
@@ -3500,7 +3839,13 @@ mod tests {
             storage_limits: Default::default(),
         })
         .expect("build SSH server");
-        server.limits = limits;
+        (dir, server)
+    }
+
+    /// Run `server` on an ephemeral port.
+    async fn serve(
+        mut server: super::SshServer,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind SSH limits listener");
@@ -3511,7 +3856,104 @@ mod tests {
                 .await
                 .expect("the SSH limits test server stopped with an error");
         });
-        (dir, addr, task)
+        (addr, task)
+    }
+
+    /// card_bb8b4fad6bd1: a client that leaves or talks nonsense is not this
+    /// server's error; a handler that failed is, whatever it failed on.
+    #[test]
+    fn only_the_clients_own_doing_is_kept_out_of_the_error_log() {
+        use super::HandlerError;
+        use std::io::ErrorKind;
+
+        for error in [
+            russh::Error::IO(ErrorKind::UnexpectedEof.into()),
+            russh::Error::IO(ErrorKind::ConnectionReset.into()),
+            russh::Error::Disconnect,
+            russh::Error::InactivityTimeout,
+            russh::Error::Version,
+            russh::Error::NoCommonAlgo {
+                kind: russh::AlgorithmKind::Kex,
+                ours: Vec::new(),
+                theirs: Vec::new(),
+            },
+            russh::Error::PacketSize(usize::MAX),
+        ] {
+            let error = HandlerError::from(error);
+            assert!(error.is_the_clients_doing(), "{error}");
+        }
+
+        for error in [
+            HandlerError::from(anyhow::anyhow!("database is locked")),
+            // Also when what failed underneath was a read or a write.
+            HandlerError::from(anyhow::Error::from(std::io::Error::from(
+                ErrorKind::UnexpectedEof,
+            ))),
+            HandlerError::from(russh::Error::InvalidConfig("no host key".to_string())),
+        ] {
+            assert!(!error.is_the_clients_doing(), "{error}");
+        }
+    }
+
+    /// card_fe9146a4f067: which failures of `accept()` pass, how long they are
+    /// waited out, and what `/health` is told meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_accept_is_waited_out_unless_the_socket_is_gone() {
+        use rg_core::ssh_state::{current, listening, SshState};
+        use std::io::{Error, ErrorKind};
+
+        // Out of descriptors for a minute, and then nobody comes.
+        listening();
+        let start = tokio::time::Instant::now();
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let quiet = super::next_connection(|| {
+            attempts.borrow_mut().push(start.elapsed());
+            async move {
+                if start.elapsed() < Duration::from_secs(60) {
+                    return Err::<(), _>(Error::other("too many open files"));
+                }
+                std::future::pending().await
+            }
+        });
+        tokio::pin!(quiet);
+        let wait = |secs| tokio::time::sleep(Duration::from_secs(secs));
+        tokio::select! {
+            _ = &mut quiet => panic!("nobody connected"),
+            () = wait(30) => {}
+        }
+        assert!(matches!(current(), SshState::Down(reason) if reason.contains("too many")));
+        tokio::select! {
+            _ = &mut quiet => panic!("nobody connected"),
+            () = wait(40) => {}
+        }
+        assert_eq!(current(), SshState::Listening, "it waits for clients again");
+        let attempts = attempts.borrow().clone();
+        assert!(attempts.len() < 25, "a busy loop: {}", attempts.len());
+        assert!(
+            attempts
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] <= super::ACCEPT_PAUSE_MAX + Duration::from_millis(5)),
+            "a pause above the ceiling: {attempts:?}"
+        );
+
+        // A client that hung up costs the next one nothing.
+        let mut left = 3;
+        let before = tokio::time::Instant::now();
+        let next = super::next_connection(|| {
+            left -= 1;
+            std::future::ready(if left > 0 {
+                Err(Error::from(ErrorKind::ConnectionAborted))
+            } else {
+                Ok("connected")
+            })
+        });
+        assert_eq!(next.await.unwrap(), "connected");
+        assert_eq!(before.elapsed(), Duration::ZERO);
+
+        let gone = super::next_connection(|| {
+            std::future::ready(Err::<(), _>(Error::from(ErrorKind::InvalidInput)))
+        });
+        assert!(gone.await.is_err(), "a socket that no longer listens");
     }
 
     /// Read from a raw connection until the server closes it; the bytes it
@@ -3596,6 +4038,281 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         task.abort();
+    }
+
+    /// A silent client is asked whether it is there, and an answer keeps its
+    /// connection past the inactivity timeout: a `git-lfs-transfer` session may
+    /// wait for hours (card_a257909bb053). A connection nothing runs on has no
+    /// such claim: a forgotten `ControlMaster` answers for ever, and 32 of them
+    /// kept everybody behind their address out (W9E-R1).
+    #[tokio::test]
+    async fn an_answering_client_is_kept_only_while_a_command_of_its_runs() {
+        struct AnyHostKey;
+        impl russh::client::Handler for AnyHostKey {
+            type Error = russh::Error;
+            async fn check_server_key(
+                &mut self,
+                _key: &russh::keys::PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+        }
+
+        let (_dir, mut server) = test_server().await;
+        let config = Arc::get_mut(&mut server.config).expect("nobody else has the config yet");
+        let inactivity = config.inactivity_timeout.expect("dead clients are dropped");
+        assert_eq!(config.keepalive_interval, Some(super::KEEPALIVE));
+        assert!(super::KEEPALIVE < inactivity);
+        assert!(super::KEEPALIVE > super::CONNECTION_LIMITS.pre_auth);
+        // The same proportion, sooner.
+        config.inactivity_timeout = Some(Duration::from_secs(2));
+        config.keepalive_interval = Some(Duration::from_millis(400));
+
+        // Authenticated: before that a client answers no questions.
+        let db = Arc::clone(&server.shared.db);
+        let user = rg_db::ops::user_ops::create_user(&db, "quiet", "quiet@example.test", "", "Q")
+            .await
+            .expect("create a user");
+        let repo_root = Arc::clone(&server.shared.repo_root);
+        rg_core::repo::service::create_repo(&db, user.id, "repo", None, true, &repo_root, None)
+            .await
+            .expect("create a repository");
+        let key = registered_key(&db, user.id).await;
+        let (addr, task) = serve(server).await;
+        #[expect(
+            clippy::async_yields_async,
+            reason = "a client is a future of its own end, and the test wants the client"
+        )]
+        let connect = || async {
+            let mut client = russh::client::connect(
+                Arc::new(russh::client::Config::default()),
+                addr,
+                AnyHostKey,
+            )
+            .await
+            .expect("connect");
+            let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::clone(&key), None);
+            assert!(client
+                .authenticate_publickey("git", key)
+                .await
+                .expect("authenticate")
+                .success());
+            client
+        };
+
+        let unused = connect().await;
+        // A channel nothing was started on is no use either.
+        let opened = connect().await;
+        let _channel = opened.channel_open_session().await.expect("a channel");
+        let at_work = connect().await;
+        let session = at_work.channel_open_session().await.expect("a channel");
+        session
+            .exec(true, "git-lfs-transfer '/quiet/repo.git' download")
+            .await
+            .expect("start git-lfs-transfer");
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !at_work.is_closed(),
+            "a client with a running command was taken for a dead one"
+        );
+        assert!(
+            unused.is_closed(),
+            "a connection nothing runs on outlived the inactivity timeout"
+        );
+        assert!(
+            opened.is_closed(),
+            "a connection with an unused channel outlived the inactivity timeout"
+        );
+
+        // From the end of its last command on it is like the others.
+        session.close().await.expect("end git-lfs-transfer");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            at_work.is_closed(),
+            "a connection whose command ended outlived the inactivity timeout"
+        );
+        task.abort();
+    }
+
+    /// Every warning and error, one line each, as an operator sees them.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Warnings {
+        /// The lines about `peer`, once there is one.
+        async fn about(&self, peer: std::net::SocketAddr) -> Vec<String> {
+            let peer = peer.to_string();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut lines = self.0.lock().unwrap().clone();
+                lines.retain(|line| line.contains(&peer));
+                if !lines.is_empty() || tokio::time::Instant::now() >= deadline {
+                    return lines;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{field}={value:?} "));
+                }
+            }
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// W9E-R2: guessing passwords for names nobody has, and asking which keys
+    /// are registered here, left nothing in the log an operator or fail2ban
+    /// reads. One line for each connection says it, and does not repeat a name
+    /// that may be a password typed into the wrong field. A client that never
+    /// tried to log in is no such thing.
+    #[tokio::test]
+    async fn a_connection_that_tried_to_log_in_and_did_not_leaves_one_warning() {
+        struct AnyHostKey;
+        impl russh::client::Handler for AnyHostKey {
+            type Error = russh::Error;
+            async fn check_server_key(
+                &mut self,
+                _key: &russh::keys::PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+        }
+        /// Asks whether a key is held, and keeps to itself that it has none.
+        struct NoSignature;
+        impl russh::Signer for NoSignature {
+            type Error = anyhow::Error;
+            async fn auth_sign(
+                &mut self,
+                _key: &russh::keys::agent::AgentIdentity,
+                _hash: Option<russh::keys::HashAlg>,
+                _data: Vec<u8>,
+            ) -> Result<Vec<u8>, Self::Error> {
+                Err(anyhow::anyhow!("no signature"))
+            }
+        }
+
+        let warnings = Warnings::default();
+        let _subscribed = tracing::subscriber::set_default(warnings.clone());
+        let (_dir, server) = test_server().await;
+        let db = Arc::clone(&server.shared.db);
+        let user = rg_db::ops::user_ops::create_user(&db, "held", "held@example.test", "", "H")
+            .await
+            .expect("create a user");
+        let key = registered_key(&db, user.id).await;
+        let (addr, task) = serve(server).await;
+        // Each connection is known in the log by its own address.
+        let connect = || async {
+            let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let local = stream.local_addr().expect("the client's address");
+            let client = russh::client::connect_stream(
+                Arc::new(russh::client::Config::default()),
+                stream,
+                AnyHostKey,
+            )
+            .await
+            .expect("the SSH handshake");
+            (client, local)
+        };
+
+        let (mut guessing, guesser) = connect().await;
+        for _ in 0..2 {
+            let answer = guessing
+                .authenticate_password("hunter2-typed-as-a-name", "guess")
+                .await
+                .expect("try a password");
+            assert!(!answer.success());
+        }
+        drop(guessing);
+        let said = warnings.about(guesser).await;
+        assert_eq!(said.len(), 1, "one line for the connection: {said:?}");
+        assert!(said[0].contains("password_attempts=2"), "{said:?}");
+        assert!(!said[0].contains("hunter2"), "{said:?}");
+
+        let (mut asking, asker) = connect().await;
+        let answer = asking
+            .authenticate_publickey_with("git", key.public_key().clone(), None, &mut NoSignature)
+            .await;
+        assert!(answer.is_err(), "the server asked for a signature");
+        drop(asking);
+        let said = warnings.about(asker).await;
+        assert_eq!(said.len(), 1, "one line for the connection: {said:?}");
+        assert!(said[0].contains("unsigned_key_offers=1"), "{said:?}");
+
+        // One that logs in, and one that only looked at the server.
+        let (mut own, owner) = connect().await;
+        let signed = russh::keys::PrivateKeyWithHashAlg::new(Arc::clone(&key), None);
+        assert!(own
+            .authenticate_publickey("git", signed)
+            .await
+            .expect("authenticate")
+            .success());
+        drop(own);
+        let (looking, scanner) = connect().await;
+        drop(looking);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let all = warnings.0.lock().unwrap().join("\n");
+        for peer in [owner, scanner] {
+            assert!(!all.contains(&peer.to_string()), "{all}");
+        }
+        task.abort();
+    }
+
+    /// A key `user_id` may log in with.
+    async fn registered_key(
+        db: &sea_orm::DatabaseConnection,
+        user_id: i64,
+    ) -> Arc<russh::keys::PrivateKey> {
+        let key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .expect("generate a key");
+        let public_key = key.public_key().to_openssh().expect("print the key");
+        rg_db::ops::ssh_key_ops::create(
+            db,
+            rg_db::entities::ssh_key::ActiveModel {
+                id: sea_orm::NotSet,
+                user_id: sea_orm::Set(user_id),
+                title: sea_orm::Set("laptop".to_string()),
+                fingerprint: sea_orm::Set(
+                    rg_core::auth::ssh_key::fingerprint_from_openssh(&public_key)
+                        .expect("a fingerprint"),
+                ),
+                public_key: sea_orm::Set(public_key),
+                created_at: sea_orm::Set(chrono::Utc::now()),
+                last_used_at: sea_orm::Set(None),
+            },
+        )
+        .await
+        .expect("register the key");
+        Arc::new(key)
     }
 
     /// card_b14a241b1e18: one source holds at most `per_source` connections;

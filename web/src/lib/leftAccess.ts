@@ -1,11 +1,16 @@
 // The question a page asks before it removes somebody: who, and what of theirs
 // would go on working without them (card_1a06eda8bb7e).
 
-import type { LeftAccess, LeftItem } from '#lib/api/leftAccess';
+import type { LeftAccess, LeftItem, RunsStopping } from '#lib/api/leftAccess';
 import type { ConfirmRequest } from '#lib/confirm.svelte';
 import type { createT } from '#lib/i18n';
 
 type Translate = ReturnType<typeof createT>;
+
+/** What to say after such a change beside that it was made; often nothing. */
+export function stillStopping(t: Translate, answer: RunsStopping | undefined): string {
+	return answer?.agent_runs_stopping ? t('left_access.runs_stopping') : '';
+}
 
 function describe(t: Translate, item: LeftItem): string {
 	const name = item.name;

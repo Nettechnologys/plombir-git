@@ -54,6 +54,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::blob_storage::{BlobKey, BlobStorage};
+use crate::lease::LeaseHold;
 use crate::lfs::hold::{HeldObject, ObjectHold, SeenObjects};
 use crate::platform::fs::discard_file;
 use rg_db::entities::lfs_object;
@@ -1022,6 +1023,8 @@ struct PublicationLease {
     /// holder. A taken-over lease cannot prove the previous holder is gone, so
     /// bytes found under the key may still be theirs.
     exclusive: bool,
+    /// Gives the lease back should the upload be dropped.
+    hold: LeaseHold,
 }
 
 /// Publish the compressed bytes and commit the metadata under an exclusive
@@ -1053,7 +1056,10 @@ async fn publish_object(
             }
         }
     };
-    let published = publish_under_lease(db, storage, &request, &lease).await;
+    let published = lease
+        .hold
+        .scope(publish_under_lease(db, storage, &request, &lease))
+        .await;
     release_publication_lease(db, &lease, request.oid).await;
     published
 }
@@ -1076,7 +1082,11 @@ async fn acquire_publication_lease(
     object_id: i64,
     oid: &str,
 ) -> Result<LeaseOutcome> {
-    let token = uuid::Uuid::new_v4().to_string();
+    let token = crate::lease::new_token();
+    let hold = LeaseHold::new("the publication lease of an LFS object", {
+        let (db, token) = (db.clone(), token.clone());
+        async move { lfs_object_ops::release_publication_lease(&db, object_id, &token).await }
+    });
     let deadline = std::time::Instant::now() + PUBLICATION_LEASE_WAIT;
     let mut backoff = PUBLICATION_LEASE_POLL_MIN;
 
@@ -1089,6 +1099,7 @@ async fn acquire_publication_lease(
                     object_id,
                     token,
                     exclusive: true,
+                    hold,
                 }))
             }
             lfs_object_ops::PublicationLeaseBid::TakenOver => {
@@ -1101,13 +1112,18 @@ async fn acquire_publication_lease(
                     object_id,
                     token,
                     exclusive: false,
+                    hold,
                 }));
             }
-            lfs_object_ops::PublicationLeaseBid::Gone => return Ok(LeaseOutcome::RowGone),
+            lfs_object_ops::PublicationLeaseBid::Gone => {
+                hold.forget();
+                return Ok(LeaseOutcome::RowGone);
+            }
             lfs_object_ops::PublicationLeaseBid::Busy => {}
         }
 
         if std::time::Instant::now() >= deadline {
+            hold.forget();
             return Err(LfsPublicationBusy {
                 oid: oid.to_string(),
                 waited_seconds: PUBLICATION_LEASE_WAIT.as_secs(),
@@ -1123,7 +1139,12 @@ async fn acquire_publication_lease(
 /// had already been taken over, which is worth saying out loud — the request
 /// that took it over may have published bytes this one still believes are its.
 async fn release_publication_lease(db: &DatabaseConnection, lease: &PublicationLease, oid: &str) {
-    match lfs_object_ops::release_publication_lease(db, lease.object_id, &lease.token).await {
+    let released =
+        lfs_object_ops::release_publication_lease(db, lease.object_id, &lease.token).await;
+    if released.is_ok() {
+        lease.hold.forget();
+    }
+    match released {
         Ok(true) => {}
         Ok(false) => tracing::warn!(
             oid = %oid,

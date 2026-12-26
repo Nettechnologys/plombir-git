@@ -522,6 +522,8 @@ pub fn build_test_app_state_with(
         agent_rate_limiter: overrides
             .agent_rate_limiter
             .unwrap_or_else(|| rg_http::rate_limit::RateLimiter::new(0, 60)),
+        history_reads: Default::default(),
+        checked_files: Default::default(),
         mcp_router: Default::default(),
         client_ip: overrides.client_ip.unwrap_or_default(),
         metrics_access: Default::default(),
@@ -910,6 +912,22 @@ pub async fn standby_administrator(db: &rg_db::DatabaseConnection) {
     .update(db)
     .await
     .expect("make the standby account an administrator");
+}
+
+/// The newest commit on the default branch of `repo` (`<owner>/<name>`).
+pub async fn latest_commit(base: &str, token: &str, repo: &str) -> String {
+    let response = reqwest::Client::new()
+        .get(format!("{base}/api/v1/repos/{repo}/log?limit=1"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap();
+    body["commits"][0]["sha"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the history of {repo}: {status} {body}"))
+        .to_string()
 }
 
 /// Create a repo and return its id.

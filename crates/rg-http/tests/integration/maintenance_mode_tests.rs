@@ -37,7 +37,7 @@ fn git(args: &[&str], cwd: Option<&Path>) -> String {
 }
 
 /// Promote a freshly registered user to instance admin and hand back its token.
-async fn admin_token(base: &str, db: &rg_db::DatabaseConnection, name: &str) -> String {
+pub(crate) async fn admin_token(base: &str, db: &rg_db::DatabaseConnection, name: &str) -> String {
     let (token, id) = register_full(base, name, &format!("{name}@example.com")).await;
     rg_db::ops::user_ops::update_by_id(db, id, None, None, Some(true), None)
         .await
@@ -47,7 +47,7 @@ async fn admin_token(base: &str, db: &rg_db::DatabaseConnection, name: &str) -> 
 }
 
 /// Flip maintenance mode through the public admin API and assert it took.
-async fn set_maintenance(base: &str, token: &str, on: bool) -> reqwest::Response {
+pub(crate) async fn set_maintenance(base: &str, token: &str, on: bool) -> reqwest::Response {
     reqwest::Client::new()
         .patch(format!("{base}/api/v1/admin/settings"))
         .bearer_auth(token)
@@ -186,9 +186,10 @@ async fn maintenance_mode_still_serves_reads_and_the_admin_api() {
         .unwrap();
     assert_eq!(read.status(), 200, "maintenance mode blocked a read");
 
-    // Login is deliberately not in the read allow-list. It writes the audit
-    // log, login-attempt log and last-login state, so admitting it would make
-    // "read-only" false even though authentication itself starts with a lookup.
+    // Signing in writes the audit log, the login-attempt log and last-login
+    // state, so it stays closed to everyone maintenance mode is about. Only an
+    // administrator, who has to be able to turn the mode off, gets a session
+    // (card_87f5f7b8ea29).
     let login = client
         .post(format!("{base}/api/v1/users/login"))
         .json(&serde_json::json!({
@@ -774,4 +775,486 @@ async fn maintenance_mode_still_lets_credentials_be_revoked() {
         401,
         "the session ended by logout no longer signs in"
     );
+}
+
+/// `POST /users/login`: the status, the headers and the body.
+async fn sign_in(
+    base: &str,
+    login: &str,
+    password: &str,
+) -> (u16, header::HeaderMap, serde_json::Value) {
+    let response = reqwest::Client::new()
+        .post(format!("{base}/api/v1/users/login"))
+        .json(&serde_json::json!({ "login": login, "password": password }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    (status, headers, response.json().await.unwrap())
+}
+
+/// Every row of every table but the login log, once nothing is still being
+/// written: what a refused sign-in has to leave as it was. The login log is the
+/// one record a refusal may add to.
+pub(crate) async fn rows_besides_the_login_log(db: &rg_db::DatabaseConnection) -> Vec<String> {
+    let mut before = every_row(db).await;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = every_row(db).await;
+        if now == before {
+            return now;
+        }
+        before = now;
+    }
+    panic!("the database never came to rest");
+}
+
+async fn every_row(db: &rg_db::DatabaseConnection) -> Vec<String> {
+    use rg_db::sea_orm::{ConnectionTrait, Statement};
+
+    let strings = |sql: String| async move {
+        db.query_all(Statement::from_string(db.get_database_backend(), sql))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<String>("", "value").unwrap())
+            .collect::<Vec<_>>()
+    };
+    let tables = strings(
+        "SELECT name AS value FROM sqlite_master WHERE type = 'table' \
+         AND name NOT LIKE 'sqlite_%' AND name <> 'login_logs' \
+         AND sql NOT LIKE 'CREATE VIRTUAL%' ORDER BY name"
+            .to_string(),
+    )
+    .await;
+    assert!(tables.iter().any(|table| table == "users"), "{tables:?}");
+    let mut rows = Vec::new();
+    for table in tables {
+        let columns = strings(format!(
+            "SELECT name AS value FROM pragma_table_info('{table}')"
+        ))
+        .await;
+        let row = columns
+            .iter()
+            .map(|column| format!("'{column}=' || quote(\"{column}\")"))
+            .collect::<Vec<_>>()
+            .join(" || ' ' || ");
+        rows.extend(
+            strings(format!(
+                "SELECT '{table}: ' || {row} AS value FROM \"{table}\" ORDER BY 1"
+            ))
+            .await,
+        );
+    }
+    rows
+}
+
+/// A refusal as the person signing in could compare two of them: the status,
+/// the headers and the body, without what differs between any two responses.
+/// That is the value of the mark every sign-in door gives a browser that has
+/// none, whoever asks for whatever account, and the nonce of the policy.
+type Answer = (u16, Vec<(String, String)>, serde_json::Value);
+
+const BROWSER_MARK: &str = rg_core::notification::browser::COOKIE_NAME;
+
+/// `POST` to a sign-in door, and how long the answer took.
+async fn ask(base: &str, door: &str, body: serde_json::Value) -> (Answer, std::time::Duration) {
+    let asked = std::time::Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("{base}/api/v1/users/{door}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let took = asked.elapsed();
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| !["date", "x-request-id"].contains(&name.as_str()))
+        .map(|(name, value)| {
+            let value = value.to_str().unwrap();
+            let mark = value
+                .strip_prefix(BROWSER_MARK)
+                .filter(|_| name == "set-cookie")
+                .and_then(|rest| rest.split_once(';'));
+            let nonce = value
+                .split_once("'nonce-")
+                .filter(|_| name == "content-security-policy")
+                .and_then(|(before, rest)| Some((before, rest.split_once('\'')?.1)));
+            let value = match (mark, nonce) {
+                (Some((_, attributes)), _) => format!("{BROWSER_MARK};{attributes}"),
+                (_, Some((before, after))) => format!("{before}{after}"),
+                _ => value.to_string(),
+            };
+            (name.to_string(), value)
+        })
+        .collect();
+    let body = without_request_id(response.json().await.unwrap());
+    ((status, headers, body), took)
+}
+
+/// The one answer of a sign-in door in maintenance mode, by status, code and
+/// `Retry-After`.
+fn assert_maintenance_refusal(answer: &Answer) {
+    let (status, headers, body) = answer;
+    assert_eq!(*status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "MAINTENANCE_MODE", "{body}");
+    assert!(headers.iter().any(|(name, _)| name == "retry-after"));
+    let cookies: Vec<_> = headers
+        .iter()
+        .filter(|(name, _)| name == "set-cookie")
+        .collect();
+    assert!(
+        matches!(cookies[..], [(_, mark)] if mark.starts_with(BROWSER_MARK)),
+        "a refusal signs nobody in: {cookies:?}"
+    );
+    // Somebody who mistyped has to learn it from the same words.
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("password"), "{message}");
+}
+
+/// The least time a refused sign-in takes in maintenance mode, short of the
+/// server's own floor by a margin for the clock.
+const REFUSAL_FLOOR: std::time::Duration = std::time::Duration::from_millis(450);
+
+/// A refusal without the id every response carries.
+pub(crate) fn without_request_id(mut body: serde_json::Value) -> serde_json::Value {
+    body["error"]
+        .as_object_mut()
+        .expect("an error envelope")
+        .remove("request_id");
+    body
+}
+
+const TEST_PASSWORD: &str = "Qz7$wRtm";
+
+/// card_87f5f7b8ea29: an administrator who turned the mode on and signed out —
+/// or whose session ran out — could not come back: the login form answered 503
+/// and nothing outside a session turned the mode off.
+#[tokio::test]
+async fn an_administrator_without_a_session_signs_in_and_ends_maintenance() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let admin = admin_token(&base, &db, "maint_back").await;
+    register_full(&base, "maint_out", "maint_out@example.com").await;
+
+    assert_eq!(set_maintenance(&base, &admin, true).await.status(), 200);
+    let logout = reqwest::Client::new()
+        .post(format!("{base}/api/v1/users/logout"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert!(logout.status().is_success(), "{}", logout.status());
+
+    let (status, _, body) = sign_in(&base, "maint_back", TEST_PASSWORD).await;
+    assert_eq!(status, 200, "the administrator is locked out: {body}");
+    let session = body["token"].as_str().unwrap();
+    assert_eq!(set_maintenance(&base, session, false).await.status(), 200);
+    let (status, _, body) = sign_in(&base, "maint_out", TEST_PASSWORD).await;
+    assert_eq!(status, 200, "the mode is off again: {body}");
+}
+
+/// card_87f5f7b8ea29: the form answered `401` to a wrong password and `503` to
+/// the right one of somebody who may not come in, so maintenance mode confirmed
+/// a guess the brute-force lock exists to leave unconfirmed.
+#[tokio::test]
+async fn a_refused_sign_in_does_not_say_whether_the_password_was_right() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let admin = admin_token(&base, &db, "maint_same").await;
+    let (_, member_id) = register_full(&base, "maint_guess", "maint_guess@example.com").await;
+    assert_eq!(set_maintenance(&base, &admin, true).await.status(), 200);
+    let try_password = |login: &'static str, password: &'static str| {
+        let base = base.clone();
+        async move {
+            ask(
+                &base,
+                "login",
+                serde_json::json!({ "login": login, "password": password }),
+            )
+            .await
+        }
+    };
+
+    // The right password first, and more often than the lock allows a wrong one.
+    let untouched = rows_besides_the_login_log(&db).await;
+    let (right, took) = try_password("maint_guess", TEST_PASSWORD).await;
+    assert_maintenance_refusal(&right);
+    assert!(took >= REFUSAL_FLOOR, "the right password: {took:?}");
+    for _ in 0..rg_core::auth::lockout::MAX_FAILED_PASSWORD_ATTEMPTS {
+        assert_eq!(try_password("maint_guess", TEST_PASSWORD).await.0, right);
+    }
+    assert_eq!(
+        rows_besides_the_login_log(&db).await,
+        untouched,
+        "a refused sign-in wrote more than its line in the login log"
+    );
+
+    // A wrong one, a name nobody has, an administrator's name: one answer.
+    for login in ["maint_guess", "maint_nobody", "maint_same"] {
+        let (wrong, took) = try_password(login, "not-the-password").await;
+        assert_eq!(wrong, right, "{login}");
+        assert!(took >= REFUSAL_FLOOR, "{login}: {took:?}");
+    }
+    let member = rg_db::ops::user_ops::find_by_id(&db, member_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(member.login_attempts, 1, "a wrong password still counts");
+
+    // And the login log tells the operator what the form does not say.
+    let (log, _) = rg_db::ops::login_log_ops::list_paginated(
+        &db,
+        0,
+        50,
+        Some("maint_guess"),
+        None,
+        Some(false),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let reasons = |reason: &str| {
+        log.iter()
+            .filter(|line| line.failure_reason.as_deref() == Some(reason))
+            .count()
+    };
+    assert_eq!(reasons("invalid_credentials"), 1);
+    assert_eq!(
+        reasons("maintenance"),
+        rg_core::auth::lockout::MAX_FAILED_PASSWORD_ATTEMPTS as usize + 1
+    );
+}
+
+/// The door that replaces a first password proves the same password, so it has
+/// the same one answer — with a replacement owed and without.
+#[tokio::test]
+async fn a_refused_first_password_says_nothing_and_writes_nothing() {
+    use rg_db::sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let admin = admin_token(&base, &db, "maint_init").await;
+    register_full(&base, "maint_settled", "maint_settled@example.com").await;
+    let (_, owing_id) = register_full(&base, "maint_owing", "maint_owing@example.com").await;
+    let mut owing = rg_db::ops::user_ops::find_by_id(&db, owing_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    owing.password_change_required = Set(true);
+    // Strikes the right password would clear.
+    owing.login_attempts = Set(2);
+    owing.update(&db).await.unwrap();
+    assert_eq!(set_maintenance(&base, &admin, true).await.status(), 200);
+
+    let replace = |login: &'static str, password: &'static str| {
+        let base = base.clone();
+        async move {
+            let (answer, took) = ask(
+                &base,
+                "password/initial",
+                serde_json::json!({
+                    "login": login, "password": password, "new_password": "Vb4#nLqe-Tz9w",
+                }),
+            )
+            .await;
+            assert_maintenance_refusal(&answer);
+            assert!(took >= REFUSAL_FLOOR, "{login}: {took:?}");
+            answer
+        }
+    };
+    let untouched = rows_besides_the_login_log(&db).await;
+    let owed = replace("maint_owing", TEST_PASSWORD).await;
+    let settled = replace("maint_settled", TEST_PASSWORD).await;
+    assert_eq!(rows_besides_the_login_log(&db).await, untouched);
+    let wrong = replace("maint_owing", "not-the-password").await;
+    assert_eq!(owed, wrong, "the right password is told from a wrong one");
+    assert_eq!(settled, wrong, "a password with nothing to replace is told");
+}
+
+/// W6B-R3: the lock ends at a moment, and a door that reads the clock twice
+/// can stand on both sides of it. The first-password door asked "is it locked"
+/// to decide whether maintenance mode concerns the caller, then let the shared
+/// settlement ask again: locked the first time and free the second, an ordinary
+/// user replaced a password and was signed in. The confirmation of a directory
+/// password had the same pair, and struck an account for its right password.
+///
+/// The moment cannot be hit from outside, so this reads the doors: whoever
+/// settles an attempt leaves the lock to the settlement, or stops at the first
+/// answer.
+#[test]
+fn a_password_door_reads_the_lock_once() {
+    use crate::common::source_scan::production_rust_code_only;
+
+    let account = production_rust_code_only(include_str!("../../src/api/account.rs"));
+    assert!(account.contains("lockout::settle_"));
+    assert!(
+        !account.contains("locked_until"),
+        "the first-password door reads the lock beside the settlement"
+    );
+
+    let sudo = production_rust_code_only(include_str!("../../src/api/sudo.rs"));
+    let bind = sudo.find("login_with_configured_auth(").unwrap();
+    let settle = bind + sudo[bind..].find("settle_directory_attempt(").unwrap();
+    assert!(
+        sudo[bind..settle].contains("AccountLocked"),
+        "a lock the directory door found is settled again as a wrong password"
+    );
+}
+
+/// The same way in for an administrator whose password another administrator
+/// chose: it has to be replaced before it opens a session.
+#[tokio::test]
+async fn only_an_administrator_replaces_a_first_password_during_maintenance() {
+    use rg_db::sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+    const NEW_PASSWORD: &str = "Vb4#nLqe-Tz9w";
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let admin = admin_token(&base, &db, "maint_first").await;
+    let (_, chosen_id) = register_full(&base, "maint_chosen", "maint_chosen@example.com").await;
+    let (_, member_id) = register_full(&base, "maint_plain", "maint_plain@example.com").await;
+    for (id, is_admin) in [(chosen_id, true), (member_id, false)] {
+        let mut user = rg_db::ops::user_ops::find_by_id(&db, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        user.is_admin = Set(is_admin);
+        user.password_change_required = Set(true);
+        user.update(&db).await.unwrap();
+    }
+    assert_eq!(set_maintenance(&base, &admin, true).await.status(), 200);
+
+    let replace = |login: &'static str| {
+        let request = reqwest::Client::new()
+            .post(format!("{base}/api/v1/users/password/initial"))
+            .json(&serde_json::json!({
+                "login": login,
+                "password": TEST_PASSWORD,
+                "new_password": NEW_PASSWORD,
+            }));
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            let body: serde_json::Value = response.json().await.unwrap();
+            (status, body)
+        }
+    };
+    let hash_of = |id: i64| {
+        let db = db.clone();
+        async move {
+            rg_db::ops::user_ops::find_by_id(&db, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .password_hash
+        }
+    };
+
+    let kept = hash_of(member_id).await;
+    let (status, body) = replace("maint_plain").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "MAINTENANCE_MODE", "{body}");
+    assert_eq!(hash_of(member_id).await, kept, "the password was replaced");
+
+    let (status, body) = replace("maint_chosen").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        set_maintenance(&base, body["token"].as_str().unwrap(), false)
+            .await
+            .status(),
+        200
+    );
+}
+
+/// card_87f5f7b8ea29: an MCP call is a POST whatever it asks for, so the mode
+/// that keeps reads open closed every tool of an agent. The tool decides now:
+/// what it does inside the server passes the same gate as a request from
+/// outside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maintenance_mode_lets_mcp_read_and_refuses_what_writes() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let admin = admin_token(&base, &db, "maint_mcp_admin").await;
+    let (session, _) = register_full(&base, "maint_mcp", "maint_mcp@example.com").await;
+    crate::common::create_initialised_repo(&base, &session, "tools").await;
+    let (_, number) =
+        crate::common::create_issue(&base, &session, "maint_mcp", "tools", "read me").await;
+    let pat = create_pat(&base, &session).await;
+    assert_eq!(set_maintenance(&base, &admin, true).await.status(), 200);
+
+    let mcp = |method: &'static str, params: serde_json::Value| {
+        let request = reqwest::Client::new()
+            .post(format!("{base}/api/v1/mcp"))
+            .bearer_auth(&pat)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+            }));
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(status, 200, "{method}: {body}");
+            body
+        }
+    };
+    let tool = |name: &'static str, arguments: serde_json::Value| {
+        let call = mcp(
+            "tools/call",
+            serde_json::json!({ "name": name, "arguments": arguments }),
+        );
+        async move {
+            let body = call.await;
+            (
+                body["result"]["isError"].as_bool().unwrap_or(false),
+                body["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        }
+    };
+
+    let listed = mcp("tools/list", serde_json::json!({})).await;
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty()),
+        "{listed}"
+    );
+    let (failed, text) = tool(
+        "get_issue",
+        serde_json::json!({ "owner": "maint_mcp", "repo": "tools", "number": number }),
+    )
+    .await;
+    assert!(!failed, "a reading tool is refused: {text}");
+    assert!(text.contains("read me"), "{text}");
+
+    for (name, arguments) in [
+        (
+            "write_file",
+            serde_json::json!({
+                "owner": "maint_mcp", "repo": "tools", "path": "blocked.txt",
+                "content": "must not land", "message": "blocked",
+            }),
+        ),
+        (
+            "create_issue",
+            serde_json::json!({ "owner": "maint_mcp", "repo": "tools", "title": "blocked" }),
+        ),
+    ] {
+        let (failed, text) = tool(name, arguments).await;
+        assert!(failed, "{name} wrote during maintenance: {text}");
+        assert!(
+            text.contains("maintenance mode"),
+            "{name} does not say why it was refused: {text}"
+        );
+    }
+    let (failed, text) = tool(
+        "read_file",
+        serde_json::json!({ "owner": "maint_mcp", "repo": "tools", "path": "blocked.txt" }),
+    )
+    .await;
+    assert!(failed, "the refused write landed: {text}");
 }

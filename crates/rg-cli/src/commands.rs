@@ -103,6 +103,7 @@ pub(crate) async fn cmd_migrate(
     .await?;
     tracing::info!("Running database migrations...");
     rg_db::run_migrations(db.connection()).await?;
+    db.close().await;
     tracing::info!("Migrations complete ✅");
     Ok(())
 }
@@ -285,31 +286,53 @@ fn read_line_without_echo() -> anyhow::Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
+/// What a command that opens stored secrets was told about the keys on its
+/// command line. `encryption_key` is `--old` for `rotate-encryption-key`.
+#[derive(Default)]
+pub(crate) struct KeyArgs {
+    pub(crate) jwt_secret: Option<String>,
+    pub(crate) encryption_key: Option<String>,
+    pub(crate) host_key: Option<String>,
+}
+
+impl KeyArgs {
+    /// The key the server of this deployment opens the database with.
+    fn resolve(
+        self,
+        cfg: Option<&config::ConfigFile>,
+    ) -> anyhow::Result<crate::serve::AuthSecrets> {
+        let key_file = config::resolve_encryption_key_file(cfg, self.host_key.as_deref());
+        crate::serve::resolve_auth_secrets(cfg, self.jwt_secret, self.encryption_key, &key_file)
+    }
+}
+
 /// Open the database for an instance-key command and prove the configured
 /// encryption key opens it.
 ///
 /// An ordinary pool, unlike `rotate-encryption-key`: see
 /// [`dbconn::OnlineAccess::ShortKeyTransaction`]. And it has to work against
-/// a running server — that is where a compromised key is rotated.
+/// a running server — that is where a compromised key is rotated. Only
+/// `rotate-encryption-key` is kept out, for as long as the returned place is
+/// held: a key sealed here in the meantime would open with neither secret.
 async fn open_instance_key_db(
     command: &'static str,
     db_url: Option<String>,
     cfg: Option<&config::ConfigFile>,
-    jwt_secret: Option<String>,
-    encryption_key: Option<String>,
-) -> anyhow::Result<(rg_db::DatabaseConnection, String)> {
+    keys: KeyArgs,
+) -> anyhow::Result<(
+    rg_db::DatabaseConnection,
+    String,
+    Option<rg_db::server_presence::ServerPresence>,
+)> {
     let db_url = config::resolve_db_url(db_url, cfg);
-    let key_file = config::resolve_encryption_key_file(
-        cfg,
-        cfg.and_then(|config| config.server.host_key.as_deref()),
-    );
-    let encryption_key =
-        crate::serve::resolve_auth_secrets(cfg, jwt_secret, encryption_key, &key_file)?
-            .encryption_key;
+    let secrets = keys.resolve(cfg)?;
     let db =
         dbconn::connect_online(&db_url, command, dbconn::OnlineAccess::ShortKeyTransaction).await?;
-    rg_core::auth::key_check::verify_encryption_key(&db, &encryption_key).await?;
-    Ok((db, encryption_key))
+    let place = rg_db::server_presence::announce(&db).await?;
+    rg_core::auth::key_check::verify_encryption_key(&db, &secrets.encryption_key)
+        .await
+        .with_context(|| secrets.key_context())?;
+    Ok((db, secrets.encryption_key, place))
 }
 
 fn describe_instance_key(key: &rg_core::auth::instance_key::PublicKey) -> String {
@@ -336,21 +359,14 @@ fn describe_instance_key(key: &rg_core::auth::instance_key::PublicKey) -> String
 pub(crate) async fn cmd_rotate_instance_key(
     db_url: Option<String>,
     cfg: Option<&config::ConfigFile>,
-    jwt_secret: Option<String>,
-    encryption_key: Option<String>,
+    keys: KeyArgs,
     reason: crate::cli::InstanceKeyRotationReason,
     yes: bool,
 ) -> anyhow::Result<()> {
     use rg_core::auth::instance_key::RotationReason;
     init_cli_logging();
-    let (db, encryption_key) = open_instance_key_db(
-        "plombir-git rotate-instance-key",
-        db_url,
-        cfg,
-        jwt_secret,
-        encryption_key,
-    )
-    .await?;
+    let (db, encryption_key, _place) =
+        open_instance_key_db("plombir-git rotate-instance-key", db_url, cfg, keys).await?;
     let reason = match reason {
         crate::cli::InstanceKeyRotationReason::Routine => RotationReason::Routine,
         crate::cli::InstanceKeyRotationReason::Compromised => RotationReason::Compromised,
@@ -400,19 +416,12 @@ pub(crate) async fn cmd_revoke_instance_key(
     kid: String,
     db_url: Option<String>,
     cfg: Option<&config::ConfigFile>,
-    jwt_secret: Option<String>,
-    encryption_key: Option<String>,
+    keys: KeyArgs,
     yes: bool,
 ) -> anyhow::Result<()> {
     init_cli_logging();
-    let (db, encryption_key) = open_instance_key_db(
-        "plombir-git revoke-instance-key",
-        db_url,
-        cfg,
-        jwt_secret,
-        encryption_key,
-    )
-    .await?;
+    let (db, encryption_key, _place) =
+        open_instance_key_db("plombir-git revoke-instance-key", db_url, cfg, keys).await?;
     if !yes {
         let ring = rg_core::auth::instance_key::load(&db, &encryption_key).await?;
         let key = ring
@@ -438,18 +447,11 @@ pub(crate) async fn cmd_revoke_instance_key(
 pub(crate) async fn cmd_instance_key_status(
     db_url: Option<String>,
     cfg: Option<&config::ConfigFile>,
-    jwt_secret: Option<String>,
-    encryption_key: Option<String>,
+    keys: KeyArgs,
 ) -> anyhow::Result<()> {
     init_cli_logging();
-    let (db, encryption_key) = open_instance_key_db(
-        "plombir-git instance-key-status",
-        db_url,
-        cfg,
-        jwt_secret,
-        encryption_key,
-    )
-    .await?;
+    let (db, encryption_key, _place) =
+        open_instance_key_db("plombir-git instance-key-status", db_url, cfg, keys).await?;
     let ring = rg_core::auth::instance_key::load(&db, &encryption_key).await?;
     for key in ring.keys() {
         println!("{}", describe_instance_key(key));
@@ -529,6 +531,61 @@ pub(crate) async fn reset_mfa_of(
     Ok(reset)
 }
 
+/// `plombir-git disable-maintenance` — end maintenance mode without a session.
+///
+/// The mode is turned off by an administrator who is signed in. When none can
+/// sign in — a lost second factor, a directory that is down — this is the way
+/// out that does not edit the database by hand (card_87f5f7b8ea29).
+pub(crate) async fn cmd_disable_maintenance(
+    db_url: Option<String>,
+    cfg: Option<&config::ConfigFile>,
+) -> anyhow::Result<()> {
+    init_cli_logging();
+    let db_url = config::resolve_db_url(db_url, cfg);
+    // On the ordinary pool: `PATCH /admin/settings` does the same, and the
+    // server this is for is running.
+    let db = dbconn::connect_online(
+        &db_url,
+        "plombir-git disable-maintenance",
+        dbconn::OnlineAccess::SameWorkAsALiveHandler,
+    )
+    .await?;
+    if disable_maintenance_of(&db).await? {
+        println!("maintenance mode is off; a running server notices within 10 seconds");
+    } else {
+        println!("maintenance mode was off already; nothing changed");
+    }
+    Ok(())
+}
+
+/// The work of [`cmd_disable_maintenance`] on an open database: whether the
+/// mode was on.
+pub(crate) async fn disable_maintenance_of(db: &rg_db::DatabaseConnection) -> anyhow::Result<bool> {
+    let change = rg_core::instance::InstanceSettingsCache::default()
+        .update(db, |settings| settings.maintenance_mode = false)
+        .await
+        .context("turn maintenance mode off")?;
+    if change.previous == change.current {
+        return Ok(false);
+    }
+    rg_core::audit::record(
+        db,
+        &rg_core::audit::AuditActor::none(),
+        "admin.update_settings",
+        Some("instance_settings"),
+        None,
+        None,
+        None,
+        Some(serde_json::json!({
+            "before": &change.previous,
+            "after": &change.current,
+            "via": "cli",
+        })),
+    )
+    .await;
+    Ok(true)
+}
+
 /// `plombir-git rotate-encryption-key` — move every at-rest secret onto a new
 /// at-rest encryption key.
 ///
@@ -541,8 +598,7 @@ pub(crate) async fn reset_mfa_of(
 pub(crate) async fn cmd_rotate_encryption_key(
     db_url: Option<String>,
     cfg: Option<&config::ConfigFile>,
-    jwt_secret: Option<String>,
-    old: Option<String>,
+    keys: KeyArgs,
     new: String,
     dry_run: bool,
     yes: bool,
@@ -554,14 +610,15 @@ pub(crate) async fn cmd_rotate_encryption_key(
     // Without --old, "the key this database is encrypted with" is whatever this
     // deployment resolves today — the same chain `serve` uses, so the default is
     // right on every instance that has not already changed its config.
-    let old_key = match old {
-        Some(explicit) => explicit,
+    let (old_key, taken_from) = match keys.encryption_key {
+        Some(explicit) => (
+            explicit,
+            "the current key is the one given with --old".to_owned(),
+        ),
         None => {
-            let key_file = config::resolve_encryption_key_file(
-                cfg,
-                cfg.and_then(|config| config.server.host_key.as_deref()),
-            );
-            crate::serve::resolve_auth_secrets(cfg, jwt_secret, None, &key_file)?.encryption_key
+            let secrets = keys.resolve(cfg)?;
+            let taken_from = secrets.key_context();
+            (secrets.encryption_key, taken_from)
         }
     };
     admin::validate_signing_secret(&new, "--new")?;
@@ -577,17 +634,20 @@ pub(crate) async fn cmd_rotate_encryption_key(
         );
     }
 
-    // Same contract as `rebuild-fts`, and reached the same way: `rekey` opens
+    // Same contract as `rebuild-fts` on SQLite, and reached the same way: `rekey` opens
     // one transaction and rewrites every encrypted value in the database inside
     // it, so on file-backed SQLite the write lock is held for the whole pass
     // (card_74c8b8754e97). The help text already told operators to stop the
     // server; now the command checks it instead of trusting it. A dry run takes
     // the lease too — it does the identical traversal and only rolls back at
-    // the end, so it holds the lock for exactly as long as the real thing.
+    // the end, so it holds the lock for exactly as long as the real thing. On
+    // PostgreSQL and MySQL `rekey` itself refuses beside a server
+    // (card_b2924cff888d).
     let guarded =
         dbconn::connect_offline_maintenance(&db_url, "plombir-git rotate-encryption-key").await?;
-    let db = guarded.connection();
-    let report = rg_core::auth::rekey::rekey(db, &old_key, &new, dry_run).await?;
+    let outcome = rg_core::auth::rekey::rekey(guarded.connection(), &old_key, &new, dry_run).await;
+    guarded.close().await;
+    let report = outcome.context(taken_from)?;
 
     println!(
         "{:<38} {:>12} {:>12} {:>10} {:>11}",
@@ -641,9 +701,10 @@ pub(crate) async fn cmd_rotate_encryption_key(
     }
 
     println!(
-        "\n{} value(s) re-encrypted. Now set the new key — [auth].encryption_key, \
-         PLOMBIR_GIT_ENCRYPTION_KEY or --encryption-key — before starting the server; \
-         starting it under the old one is refused by the startup key check.",
+        "\n{} value(s) re-encrypted. Now put the new key where the server reads it, before \
+         starting it: into the key file, or into [auth].encryption_key, \
+         PLOMBIR_GIT_ENCRYPTION_KEY or --encryption-key if you use one of those. \
+         Starting it under the old key is refused by the startup key check.",
         report.rewritten()
     );
     Ok(())
@@ -681,9 +742,8 @@ pub(crate) async fn cmd_rebuild_fts(
         rg_db::redact_database_url(&db_url)
     );
     let guarded = dbconn::connect_offline_maintenance(&db_url, "plombir-git rebuild-fts").await?;
-    let db = guarded.connection();
-
-    rg_db::rebuild_fts_indexes(db).await?;
+    rg_db::rebuild_fts_indexes(guarded.connection()).await?;
+    guarded.close().await;
 
     tracing::info!("Full-text search indexes refreshed successfully ✅");
     Ok(())
@@ -734,6 +794,13 @@ pub(crate) fn cmd_create_repo(
 ) -> anyhow::Result<()> {
     // Simple logging for create-repo command
     init_cli_logging();
+
+    // Both become directories below the root, so they obey the rules the server
+    // has for them: `../elsewhere` is not a name.
+    rg_core::user::service::validate_username_shape(&owner)
+        .with_context(|| format!("cannot create a repository for owner {owner:?}"))?;
+    rg_core::validate_repo_name(&name)
+        .with_context(|| format!("cannot create a repository named {name:?}"))?;
 
     let repo_root = PathBuf::from(config::resolve_repo_root(repo_root, cfg));
     let repo_dir = repo_root.join(format!("{}/{}.git", owner, name));
@@ -996,6 +1063,7 @@ pub(crate) async fn cmd_import(
             }
         }
     }
+    db.close().await;
     Ok(())
 }
 
@@ -1066,8 +1134,8 @@ fn package_publish_url(
         segment("--repo", repo)?,
         segment("package type", pkg_type)?,
     );
-    let mut url = reqwest::Url::parse(&raw)
-        .with_context(|| format!("--server-url does not form a valid upload URL: {raw}"))?;
+    let mut url =
+        reqwest::Url::parse(&raw).context("--server-url does not form a valid upload URL")?;
     url.query_pairs_mut()
         .append_pair("name", name)
         .append_pair("version", version);
@@ -1204,6 +1272,57 @@ pub(crate) async fn cmd_package(
                     }
                 }
                 Err(e) => anyhow::bail!("Failed to list packages: {e:#}"),
+            }
+            db.close().await;
+        }
+
+        PackageCmd::Check {
+            repo_root,
+            db_url,
+            config: _,
+        } => {
+            let db_url = config::resolve_db_url(db_url, state_cfg);
+            let repo_root = PathBuf::from(config::resolve_repo_root(repo_root, state_cfg));
+            let db = dbconn::connect_online(
+                &db_url,
+                "plombir-git package check",
+                dbconn::OnlineAccess::NoWriteLockOnTheSource,
+            )
+            .await?;
+            repo_root::check_repo_root_presence(
+                &db,
+                &repo_root,
+                "plombir-git package check",
+                repo_root::MissingRepoRoot::Refuse,
+            )
+            .await?;
+            let storage = rg_core::package_registry::PackageStorage::from_backend(
+                std::sync::Arc::new(rg_core::blob_storage::instance_blob_storage(&repo_root)),
+            );
+            let found =
+                rg_core::package_registry::manifest_check::check_manifests(&db, &storage).await?;
+            for version in &found.mismatched {
+                println!(
+                    "{} {} {}@{}: {}",
+                    version.repository,
+                    version.package_type,
+                    version.package,
+                    version.version,
+                    version.problem
+                );
+            }
+            println!(
+                "{} npm and Composer version(s) checked, {} not as in the archive. Nothing was \
+                 changed.",
+                found.checked,
+                found.mismatched.len()
+            );
+            if !found.mismatched.is_empty() {
+                println!(
+                    "To repair one, delete the version and publish the same archive again, or \
+                     publish a new version. An ambiguous archive is refused now and has to be \
+                     built again."
+                );
             }
         }
     }
@@ -1449,8 +1568,8 @@ fn human_bytes(bytes: u64) -> String {
 mod tests {
     use super::{
         build_package_publish_client, cmd_list_tombstones, cmd_migrate, cmd_package,
-        cmd_revoke_instance_key, cmd_rotate_instance_key, human_bytes, package_publish_url,
-        require_confidential_package_server,
+        cmd_revoke_instance_key, cmd_rotate_encryption_key, cmd_rotate_instance_key, human_bytes,
+        package_publish_url, require_confidential_package_server, KeyArgs,
     };
     use crate::cli::PackageCmd;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1551,6 +1670,60 @@ mod tests {
             .unwrap();
         assert_eq!(untouched.session_version, after.session_version);
         assert!(super::reset_mfa_of(&db, "nobody").await.is_err());
+    }
+
+    /// card_87f5f7b8ea29: the host-side switch does what the settings page does
+    /// — one change, seen by a running server, with the banner left alone and the
+    /// journal saying a shell made it — and nothing at all when the mode is off.
+    #[tokio::test]
+    async fn disable_maintenance_ends_the_mode_keeps_the_banner_and_is_journalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("maintenance.db").display()
+        );
+        let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+            .await
+            .unwrap();
+        rg_db::run_migrations(&db).await.unwrap();
+        // The running server's own view of the settings.
+        let server = rg_core::instance::InstanceSettingsCache::with_ttl(std::time::Duration::ZERO);
+        let journal = || {
+            let db = db.clone();
+            async move {
+                rg_db::ops::audit_log_ops::list_paginated(&db, 0, 50, None, None, None, None, None)
+                    .await
+                    .unwrap()
+                    .0
+            }
+        };
+
+        assert!(!super::disable_maintenance_of(&db).await.unwrap());
+        assert!(
+            journal().await.is_empty(),
+            "nothing changed, nothing to record"
+        );
+
+        server
+            .update(&db, |settings| {
+                settings.maintenance_mode = true;
+                settings.banner_message = Some("back at noon".to_string());
+            })
+            .await
+            .unwrap();
+        assert!(super::disable_maintenance_of(&db).await.unwrap());
+        let settings = server.get(&db).await;
+        assert!(!settings.maintenance_mode);
+        assert_eq!(settings.banner_message.as_deref(), Some("back at noon"));
+        let rows = journal().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "admin.update_settings");
+        assert_eq!(rows[0].user_id, None, "a shell has no account to name");
+        assert!(rows[0]
+            .details
+            .as_deref()
+            .unwrap_or_default()
+            .contains("\"via\":\"cli\""));
     }
 
     /// `create-admin` on a real database: it creates an administrator with the
@@ -2014,6 +2187,74 @@ mod tests {
         assert!(message.contains("server to be stopped"), "{message}");
     }
 
+    /// A dry run of the rotation: the whole pass, and nothing is kept.
+    async fn try_rotation(db_url: &str) -> anyhow::Result<()> {
+        cmd_rotate_encryption_key(
+            Some(db_url.to_string()),
+            None,
+            KeyArgs {
+                encryption_key: Some("the-key-this-database-was-built-with".to_string()),
+                ..KeyArgs::default()
+            },
+            "the-key-it-is-to-be-moved-to".to_string(),
+            true,
+            false,
+        )
+        .await
+    }
+
+    /// card_b2924cff888d: a running server goes on sealing secrets with the old
+    /// key, and what it stores during the rotation opens with neither afterwards.
+    /// A file-backed SQLite server always kept the command out; the server smoke
+    /// jobs run this against PostgreSQL and MySQL.
+    #[tokio::test]
+    async fn rotate_encryption_key_refuses_a_database_a_server_runs_on() {
+        const REFUSAL: &str = "server to be stopped";
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = match std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL") {
+            Ok(url) if !url.is_empty() => url,
+            _ => format!("sqlite://{}/test.db?mode=rwc", dir.path().display()),
+        };
+        let server = crate::dbconn::connect_server_with_timeouts(
+            &db_url,
+            dir.path(),
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            rg_db::DEFAULT_IDLE_TIMEOUT_SECS,
+            2,
+        )
+        .await
+        .expect("open the database the way `serve` does");
+        rg_db::run_migrations(server.connection()).await.unwrap();
+
+        let answer = try_rotation(&db_url)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        assert!(
+            answer
+                .as_ref()
+                .is_err_and(|message| message.contains(REFUSAL)),
+            "the rotation ran beside a live server: {answer:?}"
+        );
+
+        // A database notices that a session is gone, but not on the instant.
+        // Whether the made-up key opens a database others use is not the point.
+        drop(server);
+        for attempt in 1.. {
+            let Err(error) = try_rotation(&db_url).await else {
+                break;
+            };
+            let message = format!("{error:#}");
+            if !message.contains(REFUSAL) {
+                break;
+            }
+            assert!(
+                attempt < 50,
+                "the rotation still waits for a server that is gone: {message}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
     #[tokio::test]
     async fn rotate_instance_key_refuses_a_key_that_does_not_open_the_database() {
         let dir = tempfile::tempdir().unwrap();
@@ -2049,8 +2290,7 @@ mod tests {
         let error = cmd_rotate_instance_key(
             None,
             cfg.as_ref(),
-            None,
-            None,
+            KeyArgs::default(),
             crate::cli::InstanceKeyRotationReason::Compromised,
             true,
         )
@@ -2107,7 +2347,7 @@ mod tests {
         for (reason, effect) in [(Routine, "retired"), (Compromised, "revoked")] {
             let message = format!(
                 "{:#}",
-                cmd_rotate_instance_key(None, config.as_ref(), None, None, reason, false)
+                cmd_rotate_instance_key(None, config.as_ref(), KeyArgs::default(), reason, false)
                     .await
                     .expect_err("rotating without --yes must refuse")
             );
@@ -2115,7 +2355,7 @@ mod tests {
             assert!(message.contains(effect), "{message}");
         }
 
-        cmd_rotate_instance_key(None, config.as_ref(), None, None, Routine, true)
+        cmd_rotate_instance_key(None, config.as_ref(), KeyArgs::default(), Routine, true)
             .await
             .unwrap();
         let after = rg_core::auth::instance_key::load(&db, key).await.unwrap();
@@ -2128,8 +2368,7 @@ mod tests {
                 after.active().kid().to_owned(),
                 None,
                 config.as_ref(),
-                None,
-                None,
+                KeyArgs::default(),
                 true
             )
             .await
@@ -2143,8 +2382,7 @@ mod tests {
                 active.to_uppercase(),
                 None,
                 config.as_ref(),
-                None,
-                None,
+                KeyArgs::default(),
                 false
             )
             .await
@@ -2157,8 +2395,7 @@ mod tests {
             active.to_uppercase(),
             None,
             config.as_ref(),
-            None,
-            None,
+            KeyArgs::default(),
             true,
         )
         .await

@@ -1819,12 +1819,10 @@ async fn create_variant_jobs(
                 ..call.clone()
             });
         }
-        let waits =
-            !job_needs(job_config).is_empty() || calls.iter().any(|call| !call.needs.is_empty());
-        if should_run && (waits || refused.is_some()) {
+        if should_run && (waits_for_a_job(job_config) || refused.is_some()) {
             // Held until its stage is reached: then it runs, or is skipped
-            // because its condition is false or a job it needs was skipped, or
-            // fails for a value its script cannot be given.
+            // because its condition is false or a job it depends on failed or was
+            // skipped, or fails for a value its script cannot be given.
             // Its environment is attached only if it runs, so a job that is
             // skipped never asks anyone for an approval.
             let condition = job_config.condition.clone().filter(|_| own.is_none());
@@ -1873,11 +1871,12 @@ async fn create_variant_jobs(
     Ok(())
 }
 
-/// `value` as a cache key holds it. Both runners fill a key in one variable
-/// after another, `$NAME` as well as `${NAME}`, and would read the `$` of one
-/// value as the start of the next name. A key only has to tell one cache from
-/// another, so the `$` is spelt `%24` — and a `%` `%25`, for two values never
-/// to give one key.
+/// `value` as a cache key holds it. A runner fills in whatever `$NAME` or
+/// `${NAME}` the key spells ([`rg_process::cache_key::fill_cache_key`]), and an
+/// external one built before that function goes over the key once for each
+/// variable: the `$` of a value would be the start of a name. A key only has to
+/// tell one cache from another, so the `$` is spelt `%24` — and a `%` `%25`, for
+/// two values never to give one key.
 pub(crate) fn cache_key_text(value: &str) -> String {
     value.replace('%', "%25").replace('$', "%24")
 }
@@ -2301,7 +2300,8 @@ async fn create_deferred_matrix_job(
 /// cap, a variant the job cannot be written for — the placeholder fails with
 /// the reason in its log and the pipeline rolls up, rather than the error
 /// surfacing as this server's. A placeholder another caller already expanded
-/// is left alone. `Some(pipeline)` when the failure finished the pipeline, for
+/// is left alone. `Some(pipeline)` when that finished the pipeline — the matrix
+/// failed or was skipped, or every variant was skipped as it was written — for
 /// the caller's completion hooks.
 pub async fn expand_deferred_matrix(
     db: &sea_orm::DatabaseConnection,
@@ -2338,20 +2338,55 @@ pub async fn expand_deferred_matrix(
         .map(|context| context.needs.clone())
         .unwrap_or_default();
     let needed = rg_db::ops::pipeline_step_ops::needs_context(db, pipeline.id, &needs).await?;
-    // `always()` and `failure()` are each variant's to answer, once it has a
-    // row: only a job the matrix itself is read from is asked about here.
-    let runs_after_failure = condition_after_failure(&job_config).is_some();
     let sources = spec
         .needs_outputs()
         .into_iter()
-        .map(|reference| reference.job.clone())
+        .map(|reference| reference.job.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    let mut asked = needs.clone();
-    asked.retain(|alias, _| !runs_after_failure || sources.contains(alias));
-    // A matrix job whose needed job was skipped is skipped whole: its matrix
-    // would be read from outputs nobody wrote.
-    if let Some(alias) = skipped_need(&asked, &needed) {
-        let log = format!("Skipped: `{alias}`, a job this one needs, was skipped.\n");
+    // `always()` and `failure()` are each variant's to answer, once it has a
+    // row. Every other condition says `success()`, aloud or not, and is asked
+    // here: a job that failed may have left no matrix to make variants of.
+    let own_needs = condition_needs(&job_config);
+    let mut skipped = None;
+    for scope in condition_scopes(
+        &job_config.calls,
+        job_config.condition.as_deref(),
+        &own_needs,
+    ) {
+        if scope.condition.is_some_and(condition::runs_after_failure) {
+            continue;
+        }
+        let ancestors = scope_ancestors(db, pipeline.id, &scope).await?;
+        skipped = unmet_need(&ancestors, &scope);
+        if skipped.is_some() {
+            break;
+        }
+    }
+    // A matrix is never read from outputs nobody wrote.
+    let skipped = skipped.or_else(|| {
+        let alias = sources.into_iter().find(|alias| {
+            needed
+                .get(*alias)
+                .is_some_and(|job| job.result == "skipped")
+        })?;
+        Some(format!(
+            "Skipped: `{alias}`, a job this one needs, was skipped.\n"
+        ))
+    });
+    if let Some(log) = skipped {
+        // No variant will say what this matrix needed, and the jobs after it
+        // are asked how those ended: its own row says it, written before the
+        // row's end lets them be asked.
+        let context = rg_process::ci_steps::JobContext {
+            needs,
+            ..Default::default()
+        };
+        rg_db::ops::pipeline_step_ops::set_job_context(
+            db,
+            placeholder.id,
+            &serde_json::to_string(&context).context("serialize a skipped matrix's needs")?,
+        )
+        .await?;
         return rg_db::ops::pipeline_condition_ops::settle_held_job(
             db,
             placeholder,
@@ -2359,32 +2394,6 @@ pub async fn expand_deferred_matrix(
             &log,
         )
         .await;
-    }
-    if !runs_after_failure {
-        if let Some(failed) = failed_before_in_its_file(db, &stage).await? {
-            let log = format!("Skipped: `{failed}`, a stage before this job's, failed.\n");
-            return rg_db::ops::pipeline_condition_ops::settle_held_job(
-                db,
-                placeholder,
-                "skipped",
-                &log,
-            )
-            .await;
-        }
-    } else if !names_a_status(&job_config) {
-        // Reached after a failure for the sake of the call it came through. Its
-        // own `if:` still means `success()`, and a job that failed may have
-        // left no matrix to make the variants of that would say so.
-        if let Some(alias) = unsuccessful_need(&condition_needs(&job_config), &needed) {
-            let log = format!("Skipped: `{alias}`, a job this one needs, did not succeed.\n");
-            return rg_db::ops::pipeline_condition_ops::settle_held_job(
-                db,
-                placeholder,
-                "skipped",
-                &log,
-            )
-            .await;
-        }
     }
     let combinations = spec
         .resolve(|reference| {
@@ -2430,7 +2439,7 @@ pub async fn expand_deferred_matrix(
     })
     .await;
     match expanded {
-        Ok(_) => Ok(None),
+        Ok(expansion) => Ok(expansion.finished),
         Err(error) => fail_deferred_matrix(db, placeholder, error).await,
     }
 }
@@ -2502,32 +2511,23 @@ fn condition_when_written(
     condition::evaluate_condition(condition, context).map(Some)
 }
 
-/// The `if:` that may be true after a job it asks about failed: the job's own,
-/// or that of a call it came through. One that needs nothing in its own file
-/// asks about nobody, and is answered with the graph.
-fn condition_after_failure(job_config: &config::JobConfig) -> Option<&str> {
-    let own = job_config
-        .condition
-        .as_deref()
-        .filter(|_| !condition_needs(job_config).is_empty());
-    job_config
-        .calls
-        .iter()
-        .filter(|call| !call.needs.is_empty())
-        .filter_map(|call| call.condition.as_deref())
-        .chain(own)
-        .find(|condition| condition::runs_after_failure(condition))
+/// Whether a job waits for another one of its workflow, by its own `needs:` or
+/// by those of a call it came through.
+fn waits_for_a_job(job_config: &config::JobConfig) -> bool {
+    !job_needs(job_config).is_empty() || job_config.calls.iter().any(|call| !call.needs.is_empty())
 }
 
-/// The `when_condition` a job's row is written with: its own `when:`, or —
-/// for a job with a [`condition_after_failure`], and for one whose workflow
-/// file comes after another in the pipeline —
-/// [`rg_db::ops::pipeline_ops::RUNS_AFTER_FAILURE_WHEN`], which keeps it from
-/// being skipped with the rest of the stages after a failed one. The second
-/// kind is still skipped after a failure in its own file
-/// ([`failed_before_in_its_file`]).
+/// The `when_condition` a job's row is written with: its own `when:`, or
+/// [`rg_db::ops::pipeline_ops::RUNS_AFTER_FAILURE_WHEN`] for a job of a workflow
+/// that stands behind others. A stage there is only the depth of a job's
+/// `needs:`, so one that failed says nothing of the jobs after it: a job that
+/// waits for another is asked how the ones it depends on ended
+/// ([`decide_scope`]), and one of a later file does not depend on this file.
+///
+/// The stages of a native pipeline are its author's order, and a failed one
+/// still stops those after it.
 fn job_when(job_config: &config::JobConfig) -> Option<&str> {
-    if job_config.after_other_workflows || condition_after_failure(job_config).is_some() {
+    if job_config.after_other_workflows || waits_for_a_job(job_config) {
         Some(rg_db::ops::pipeline_ops::RUNS_AFTER_FAILURE_WHEN)
     } else {
         job_config.when.as_deref()
@@ -2584,48 +2584,6 @@ struct HeldJob {
     refused: Option<String>,
 }
 
-/// The first job of `needs` that was skipped, by the alias the job reads it
-/// under. A job whose needed job was skipped is skipped too, as on GitHub,
-/// unless its condition names a status function (`always()`), which decides
-/// for itself.
-fn skipped_need(
-    needs: &std::collections::BTreeMap<String, String>,
-    needed: &std::collections::BTreeMap<String, rg_db::ops::pipeline_step_ops::NeededJob>,
-) -> Option<String> {
-    needs
-        .keys()
-        .find(|alias| {
-            needed
-                .get(*alias)
-                .is_some_and(|job| job.result == "skipped")
-        })
-        .cloned()
-}
-
-/// The first of `needs` that did not succeed: what `success()` is false for.
-fn unsuccessful_need(
-    needs: &std::collections::BTreeMap<String, String>,
-    needed: &std::collections::BTreeMap<String, rg_db::ops::pipeline_step_ops::NeededJob>,
-) -> Option<String> {
-    needs
-        .keys()
-        .find(|alias| {
-            needed
-                .get(*alias)
-                .is_some_and(|job| job.result != "success")
-        })
-        .cloned()
-}
-
-/// Whether a job's own `if:` names a status function; one that does not means
-/// `success() && …`.
-fn names_a_status(job_config: &config::JobConfig) -> bool {
-    job_config
-        .condition
-        .as_deref()
-        .is_some_and(|condition| !condition::status_functions(condition).is_empty())
-}
-
 /// One of the conditions a held job waits for: its own, or that of a call it
 /// came through, read by the names and the `needs:` of the job that wrote it.
 struct ConditionScope<'a> {
@@ -2646,28 +2604,103 @@ enum ScopeVerdict {
     Fail(String),
 }
 
-impl HeldJob {
-    /// Every condition that has to hold, from the outermost call inwards.
-    fn scopes(&self) -> Vec<ConditionScope<'_>> {
-        let mut within = None;
-        let mut scopes = Vec::with_capacity(self.calls.len() + 1);
-        for call in &self.calls {
-            scopes.push(ConditionScope {
-                condition: call.condition.as_deref(),
-                needs: &call.needs,
-                call: Some(call.job.as_str()),
-                within,
-            });
-            within = Some(call.job.as_str());
-        }
+/// Every condition a job has to pass, from that of the outermost call it came
+/// through to its own.
+fn condition_scopes<'a>(
+    calls: &'a [config::CallGate],
+    condition: Option<&'a str>,
+    needs: &'a std::collections::BTreeMap<String, String>,
+) -> Vec<ConditionScope<'a>> {
+    let mut within = None;
+    let mut scopes = Vec::with_capacity(calls.len() + 1);
+    for call in calls {
         scopes.push(ConditionScope {
-            condition: self.condition.as_deref(),
-            needs: &self.needs,
-            call: None,
+            condition: call.condition.as_deref(),
+            needs: &call.needs,
+            call: Some(call.job.as_str()),
             within,
         });
-        scopes
+        within = Some(call.job.as_str());
     }
+    scopes.push(ConditionScope {
+        condition,
+        needs,
+        call: None,
+        within,
+    });
+    scopes
+}
+
+impl HeldJob {
+    fn scopes(&self) -> Vec<ConditionScope<'_>> {
+        condition_scopes(&self.calls, self.condition.as_deref(), &self.needs)
+    }
+}
+
+/// How every job a condition speaks of ended, by its name in the file the
+/// condition is written in: those its writer needs, and those they need in turn.
+///
+/// A job that calls a workflow is one job in that file, whatever the call
+/// brought: failed when one of those failed, skipped when all of them were.
+async fn scope_ancestors(
+    db: &sea_orm::DatabaseConnection,
+    pipeline_id: i64,
+    scope: &ConditionScope<'_>,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let weight = |result: &str| match result {
+        "failure" => 3,
+        "cancelled" => 2,
+        "skipped" => 0,
+        _ => 1,
+    };
+    let results =
+        rg_db::ops::pipeline_step_ops::ancestor_results(db, pipeline_id, scope.needs).await?;
+    let mut ancestors = std::collections::BTreeMap::<String, String>::new();
+    for (name, result) in results {
+        // `<file>/<job>`, or `<file>/<call>/…/<job>` for a job a call brought.
+        let in_file = match scope.within {
+            Some(call) => name
+                .strip_prefix(call)
+                .and_then(|rest| rest.strip_prefix('/')),
+            None => Some(name.split_once('/').map_or(name.as_str(), |(_, job)| job)),
+        };
+        // What ran before the call was the call's to judge.
+        let Some(in_file) = in_file else {
+            continue;
+        };
+        let job = in_file.split('/').next().unwrap_or(in_file);
+        let known = ancestors
+            .entry(job.to_owned())
+            .or_insert_with(|| result.clone());
+        if weight(&result) > weight(known.as_str()) {
+            *known = result;
+        }
+    }
+    Ok(ancestors)
+}
+
+/// The log line of a job that `success()` is false for, or `None` when every job
+/// it depends on succeeded. GitHub skips the whole chain "from the point of
+/// failure or skip onwards" (docs.github.com, workflow syntax,
+/// `jobs.<job_id>.needs`); a failure is the better reason of the two to give.
+fn unmet_need(
+    ancestors: &std::collections::BTreeMap<String, String>,
+    scope: &ConditionScope<'_>,
+) -> Option<String> {
+    let (name, result) = ancestors
+        .iter()
+        .filter(|(_, result)| *result != "success")
+        .min_by_key(|(_, result)| *result == "skipped")?;
+    let who = match scope.call {
+        Some(call) => format!("`{call}`, the job that calls this workflow,"),
+        None => "this one".to_owned(),
+    };
+    let how = match result.as_str() {
+        "skipped" => "was skipped",
+        "cancelled" => "was canceled",
+        _ => "failed",
+    };
+    Some(format!("Skipped: `{name}`, a job {who} needs, {how}.\n"))
 }
 
 /// Answer one condition of a held job, now that the jobs it asks about have
@@ -2678,54 +2711,25 @@ async fn decide_scope(
     scope: &ConditionScope<'_>,
     context: &std::collections::BTreeMap<String, String>,
 ) -> Result<ScopeVerdict> {
-    let needed = rg_db::ops::pipeline_step_ops::needs_context(db, pipeline_id, scope.needs).await?;
+    let ancestors = scope_ancestors(db, pipeline_id, scope).await?;
     // A condition that names a status function decides for itself how the
-    // jobs it needs ended — `failure()` runs after one failed, `always()`
+    // jobs it depends on ended — `failure()` runs after one failed, `always()`
     // after one was skipped — as on GitHub. Any other is `success() && …`.
     let names_status = scope
         .condition
         .is_some_and(|condition| !condition::status_functions(condition).is_empty());
-    let implied = !names_status;
-    // For a plain job the stage answers for a failure: it is not reached after
-    // one. A call that runs after a failure takes its jobs past that, so there
-    // each `success()` left unsaid is asked outright.
-    let through_a_call = scope.call.is_some() || scope.within.is_some();
-    let ancestors = if names_status || (implied && through_a_call) {
-        let mut ancestors =
-            rg_db::ops::pipeline_step_ops::ancestor_results(db, pipeline_id, scope.needs).await?;
-        if let Some(call) = scope.within {
-            let brought = format!("{call}/");
-            ancestors.retain(|name, _| name.starts_with(&brought));
-        }
-        ancestors
-    } else {
-        Default::default()
-    };
-    let (who, whose) = match scope.call {
-        Some(call) => (
-            format!("`{call}`, the job that calls this workflow,"),
-            format!(" of `{call}`, the job that calls this workflow,"),
-        ),
-        None => ("this one".to_owned(), String::new()),
-    };
-    if implied {
-        if let Some(alias) = skipped_need(scope.needs, &needed) {
-            return Ok(ScopeVerdict::Skip(format!(
-                "Skipped: `{alias}`, a job {who} needs, was skipped.\n"
-            )));
-        }
-        if let Some((name, result)) = ancestors
-            .iter()
-            .find(|(_, result)| matches!(result.as_str(), "failure" | "cancelled"))
-        {
-            return Ok(ScopeVerdict::Skip(format!(
-                "Skipped: `{name}`, a job {who} needs, ended in {result}.\n"
-            )));
+    if !names_status {
+        if let Some(log) = unmet_need(&ancestors, scope) {
+            return Ok(ScopeVerdict::Skip(log));
         }
     }
     let Some(condition) = scope.condition else {
         return Ok(ScopeVerdict::Run);
     };
+    let whose = scope.call.map_or_else(String::new, |call| {
+        format!(" of `{call}`, the job that calls this workflow,")
+    });
+    let needed = rg_db::ops::pipeline_step_ops::needs_context(db, pipeline_id, scope.needs).await?;
     // A call's condition reads the event and nothing of the job it brings.
     let mut context = context
         .iter()
@@ -2756,44 +2760,11 @@ async fn decide_scope(
     })
 }
 
-/// The stage of `stage`'s own workflow file that failed before it, if any.
-///
-/// The files of one event share a pipeline and nothing else. A stage is named
-/// `<file>/stage-<n>`, and a job of a later file is marked to run after a
-/// failure ([`job_when`]) for the sake of the files before it, so a failure in
-/// its own is asked about here.
-async fn failed_before_in_its_file(
-    db: &sea_orm::DatabaseConnection,
-    stage: &rg_db::entities::pipeline_stage::Model,
-) -> Result<Option<String>> {
-    let Some((file, _)) = stage.name.rsplit_once('/') else {
-        return Ok(None);
-    };
-    let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(db, stage.pipeline_id).await?;
-    Ok(stages
-        .into_iter()
-        .filter(|before| before.stage_order < stage.stage_order)
-        .filter(|before| {
-            before
-                .name
-                .rsplit_once('/')
-                .is_some_and(|(of, _)| of == file)
-        })
-        .find(|before| {
-            matches!(
-                before.status.as_str(),
-                "failed" | "failure" | "error" | "canceled"
-            )
-        })
-        .map(|before| before.name))
-}
-
 /// Decide a job held until the jobs it needs have finished, now that its stage
-/// is reached: skip it when one of them was skipped, when an earlier stage of
-/// its workflow file failed and no `if:` of its asks to run then, or when its
-/// `if:` or that of a call it came through is false; fail it when a script of
-/// its cannot be given a value; and otherwise release it to run, attaching its
-/// environment.
+/// is reached: skip it when a job it depends on failed or was skipped and no `if:`
+/// of its asks to run then, or when its `if:` or that of a call it came through
+/// is false; fail it when a script of its cannot be given a value; and otherwise
+/// release it to run, attaching its environment.
 ///
 /// A condition with no answer, or an environment that is gone, is the
 /// workflow's to fix: the job fails with the reason in its log, rather than the
@@ -2816,17 +2787,6 @@ pub async fn decide_deferred_condition(
     let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, stage.pipeline_id)
         .await?
         .with_context(|| format!("pipeline {} of a held job is gone", stage.pipeline_id))?;
-    let runs_after_failure = held
-        .scopes()
-        .iter()
-        .filter_map(|scope| scope.condition)
-        .any(condition::runs_after_failure);
-    if !runs_after_failure {
-        if let Some(failed) = failed_before_in_its_file(db, &stage).await? {
-            let log = format!("Skipped: `{failed}`, a stage before this job's, failed.\n");
-            return pipeline_condition_ops::settle_held_job(db, job, "skipped", &log).await;
-        }
-    }
     for scope in held.scopes() {
         let (settled, log) = match decide_scope(db, pipeline.id, &scope, &held.context).await? {
             ScopeVerdict::Run => continue,
@@ -16286,10 +16246,10 @@ jobs:
                 let job = &jobs[&format!("{at}/{name}")];
                 let expected = if runs && holds { "success" } else { "skipped" };
                 assert_eq!(job.status, expected, "{caller}: {name}: {:?}", job.log);
-                // Only the call's own `if:` may take a job past a failure.
+                // A job that waits for another is asked after a failure too.
                 assert_eq!(
                     job.when_condition == rg_db::ops::pipeline_ops::RUNS_AFTER_FAILURE_WHEN,
-                    caller.contains(always),
+                    caller.contains(plain),
                     "{caller}: {name}"
                 );
             }
@@ -17121,12 +17081,13 @@ jobs:
     /// card_9430b5af79cd (F54): each workflow file is a run of its own on
     /// GitHub, so what fails in one skips nothing of another — neither its
     /// first jobs, nor one held for a job it needs, nor a matrix read from an
-    /// output. Inside each file a failure skips the stages after it, as before.
+    /// output. Inside its own file a failure skips what depends on it, and nothing
+    /// beside it (card_e023d09c6342).
     #[tokio::test]
     async fn a_failure_in_one_workflow_file_skips_nothing_of_another() {
         let first = "on: push\njobs:\n  test:\n    steps:\n      - run: exit 1\n  deploy:\n    needs: test\n    steps:\n      - run: echo deploy\n";
         let second = "on: push\njobs:\n  build:\n    outputs:\n      os: ${{ steps.s.outputs.os }}\n    steps:\n      - id: s\n        run: echo 'os=[\"linux\"]' >> \"$GITHUB_OUTPUT\"\n  ship:\n    needs: build\n    steps:\n      - run: echo ship\n  each:\n    needs: build\n    strategy:\n      matrix:\n        os: ${{ fromJSON(needs.build.outputs.os) }}\n    steps:\n      - run: echo each\n";
-        let third = "on: push\njobs:\n  fine:\n    outputs:\n      os: ${{ steps.s.outputs.os }}\n    steps:\n      - id: s\n        run: echo fine\n  broken:\n    steps:\n      - run: exit 1\n  after:\n    needs: broken\n    steps:\n      - run: echo after\n  beside:\n    needs: fine\n    steps:\n      - run: echo beside\n  listed:\n    needs: fine\n    strategy:\n      matrix:\n        os: ${{ fromJSON(needs.fine.outputs.os) }}\n    steps:\n      - run: echo listed\n  cleanup:\n    needs: broken\n    if: always()\n    steps:\n      - run: echo cleanup\n";
+        let third = "on: push\njobs:\n  fine:\n    outputs:\n      os: ${{ steps.s.outputs.os }}\n    steps:\n      - id: s\n        run: echo 'os=[\"linux\"]' >> \"$GITHUB_OUTPUT\"\n  broken:\n    steps:\n      - run: exit 1\n  after:\n    needs: broken\n    steps:\n      - run: echo after\n  beside:\n    needs: fine\n    steps:\n      - run: echo beside\n  listed:\n    needs: fine\n    strategy:\n      matrix:\n        os: ${{ fromJSON(needs.fine.outputs.os) }}\n    steps:\n      - run: echo listed\n  cleanup:\n    needs: broken\n    if: always()\n    steps:\n      - run: echo cleanup\n";
         let (jobs, pipeline, _db, _temp) = run_workflows_for(
             &[("a.yml", first), ("b.yml", second), ("c.yml", third)],
             TestEvent::on("push", None),
@@ -17141,8 +17102,8 @@ jobs:
             ("c/fine", "success"),
             ("c/broken", "failed"),
             ("c/after", "skipped"),
-            ("c/beside", "skipped"),
-            ("c/listed", "skipped"),
+            ("c/beside", "success"),
+            ("c/listed [os=linux]", "success"),
             ("c/cleanup", "success"),
         ] {
             let job = jobs
@@ -17529,10 +17490,9 @@ jobs:
         assert_eq!(status, "success");
     }
 
-    /// The external-runner path of the same: after `test` failed, the job
-    /// with no status function is skipped with the stage, the held
-    /// `failure()` job is decided once the stages before it finished, and
-    /// only then is it handed out.
+    /// The external-runner path of the same: after `test` failed, every job that
+    /// waits for it is still to be decided, the one with no status function is
+    /// skipped then, and only the others are handed out.
     #[tokio::test]
     async fn a_polling_runner_gets_the_job_that_runs_after_a_failure() {
         let workflow = AFTER_FAILURE.replace("BUILD", "0").replace("TEST", "1");
@@ -17593,7 +17553,6 @@ jobs:
             .await
             .unwrap();
         }
-        assert_eq!(job("build/report").await.status, "skipped");
         assert_eq!(pick().await, None, "nothing runs before it is decided");
         let mut ready = rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(&db, repo_id)
             .await
@@ -17602,7 +17561,7 @@ jobs:
             .map(|job| job.name)
             .collect::<Vec<_>>();
         ready.sort();
-        assert_eq!(ready, ["build/cleanup", "build/notify"]);
+        assert_eq!(ready, ["build/cleanup", "build/notify", "build/report"]);
         for held in rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(&db, repo_id)
             .await
             .unwrap()
@@ -17611,6 +17570,8 @@ jobs:
                 .await
                 .unwrap();
         }
+        let report = job("build/report").await;
+        assert_eq!(report.status, "skipped", "{:?}", report.log);
         let picked = pick().await;
         assert!(
             matches!(picked.as_deref(), Some("build/notify" | "build/cleanup")),
@@ -17625,6 +17586,512 @@ jobs:
             "notify and cleanup are still to run: {}",
             pipeline.status
         );
+    }
+
+    /// card_e023d09c6342: a failure skips the jobs that depend on it, however
+    /// far down the chain, and no other — not one in a later stage, not one
+    /// behind a variant or a job that was allowed to fail. A job that ran
+    /// because its `if:` says `always()` does not end the chain it stands in:
+    /// "a failure or skip applies to all jobs in the dependency chain from the
+    /// point of failure or skip onwards"
+    /// (docs.github.com, workflow syntax, `jobs.<job_id>.needs`).
+    #[tokio::test]
+    async fn a_failure_skips_only_the_jobs_that_depend_on_it() {
+        let step = |run: &str| format!("    steps:\n      - run: {run}\n");
+        let ok = step("echo ok");
+        let bad = step("exit 1");
+        let workflow = format!(
+            "on: push\njobs:\n  broken:\n{bad}  fine:\n{ok}  flaky:\n    continue-on-error: true\n{bad}  \
+             legs:\n    continue-on-error: ${{{{ matrix.may }}}}\n    strategy:\n      matrix:\n        \
+             include:\n          - may: true\n            code: 1\n          - may: false\n            code: 0\n{}  \
+             split:\n    strategy:\n      fail-fast: false\n      matrix:\n        code: [0, 1]\n{}  \
+             unwanted:\n    if: github.ref_name == 'other'\n{ok}  \
+             beside:\n    needs: fine\n{ok}  \
+             deep:\n    needs: beside\n    if: success()\n{ok}  \
+             past-flaky:\n    needs: [flaky, legs]\n{ok}  \
+             past-split:\n    needs: split\n{ok}  \
+             after:\n    needs: broken\n{ok}  \
+             last:\n    needs: after\n{ok}  \
+             both:\n    needs: [beside, broken]\n{ok}  \
+             gate:\n    needs: [after, fine]\n    if: always()\n{ok}  \
+             past-gate:\n    needs: gate\n{ok}  \
+             quiet:\n    needs: beside\n    if: failure()\n{ok}  \
+             loud:\n    needs: last\n    if: failure()\n{ok}  \
+             open:\n    needs: unwanted\n    if: always()\n{ok}  \
+             past-open:\n    needs: open\n{ok}",
+            step("exit ${{ matrix.code }}"),
+            step("exit ${{ matrix.code }}"),
+        );
+        let (jobs, status, _db, _temp) = run_pipeline_on(&workflow, "push", None).await;
+        for (name, expected) in [
+            ("broken", "failed"),
+            ("fine", "success"),
+            ("flaky", "failed"),
+            ("split [code=0]", "success"),
+            ("split [code=1]", "failed"),
+            ("beside", "success"),
+            ("deep", "success"),
+            ("past-flaky", "success"),
+            ("past-split", "skipped"),
+            ("after", "skipped"),
+            ("last", "skipped"),
+            ("both", "skipped"),
+            ("gate", "success"),
+            ("past-gate", "skipped"),
+            ("quiet", "skipped"),
+            ("loud", "success"),
+            ("open", "success"),
+            ("past-open", "skipped"),
+        ] {
+            let job = jobs
+                .get(&format!("build/{name}"))
+                .unwrap_or_else(|| panic!("{name}: {:?}", jobs.keys()));
+            assert_eq!(job.status, expected, "{name}: {:?}", job.log);
+        }
+        assert!(
+            jobs["build/last"]
+                .log
+                .as_deref()
+                .is_some_and(|log| log.contains("`broken`")),
+            "the log names the job that failed: {:?}",
+            jobs["build/last"].log
+        );
+        assert_eq!(status, "failed");
+    }
+
+    /// The same through reusable workflows. A call that has nothing to do with
+    /// the failure runs whole; the job it is to the ones that need it succeeded
+    /// when none of its jobs failed, one skipped by its own `if:` included; and
+    /// a failure inside a call skips what needs the call.
+    #[tokio::test]
+    async fn a_failure_skips_only_the_calls_that_depend_on_it() {
+        let called = "on: workflow_call\njobs:\n  build:\n    steps:\n      - run: echo build\n  ship:\n    needs: build\n    steps:\n      - run: echo ship\n  extra:\n    needs: build\n    if: github.ref_name == 'other'\n    steps:\n      - run: echo extra\n";
+        let red = "on: workflow_call\njobs:\n  broken:\n    steps:\n      - run: exit 1\n  beside:\n    steps:\n      - run: echo beside\n  far:\n    needs: beside\n    steps:\n      - run: echo far\n";
+        let caller = "on: push\njobs:\n  fine:\n    steps:\n      - run: echo fine\n  green:\n    needs: fine\n    uses: ./.gitea/workflows/called.yml\n  red:\n    needs: fine\n    uses: ./.gitea/workflows/red.yml\n  past-green:\n    needs: green\n    steps:\n      - run: echo past\n  past-red:\n    needs: red\n    steps:\n      - run: echo past\n  call-past-red:\n    needs: red\n    uses: ./.gitea/workflows/called.yml\n";
+        let (jobs, pipeline, _db, _temp) = run_workflows_for(
+            &[
+                ("build.yml", caller),
+                ("called.yml", called),
+                ("red.yml", red),
+            ],
+            TestEvent::on("push", None),
+        )
+        .await;
+        for (name, expected) in [
+            ("green/build", "success"),
+            ("green/ship", "success"),
+            ("green/extra", "skipped"),
+            ("red/broken", "failed"),
+            ("red/beside", "success"),
+            ("red/far", "success"),
+            ("past-green", "success"),
+            ("past-red", "skipped"),
+            ("call-past-red/build", "skipped"),
+            ("call-past-red/ship", "skipped"),
+        ] {
+            let job = &jobs[&format!("build/{name}")];
+            assert_eq!(job.status, expected, "{name}: {:?}", job.log);
+        }
+        assert_eq!(pipeline.status, "failed");
+    }
+
+    /// A matrix read from an output nobody wrote has no variants, only the row
+    /// that stood for them, and what depends on it still depends on the job that
+    /// failed: `failure()` after it is true, and a call it is the last job of has
+    /// failed for the job that needs the call (review of card_e023d09c6342, R1).
+    #[tokio::test]
+    async fn a_skipped_matrix_keeps_the_failure_behind_it() {
+        let list = "    outputs:\n      os: ${{ steps.s.outputs.os }}\n    steps:\n      - id: s\n        run: exit 1\n";
+        let each = |needed: &str| {
+            format!(
+                "    needs: {needed}\n    strategy:\n      matrix:\n        os: ${{{{ fromJSON(needs.{needed}.outputs.os) }}}}\n    steps:\n      - run: echo each\n"
+            )
+        };
+        let workflow = format!(
+            "on: push\njobs:\n  broken:\n{list}  each:\n{}  \
+             gate:\n    needs: each\n    if: always()\n    steps:\n      - run: echo gate\n  \
+             notify:\n    needs: each\n    if: failure()\n    steps:\n      - run: echo notify\n  \
+             past-gate:\n    needs: gate\n    if: failure()\n    steps:\n      - run: echo past\n",
+            each("broken"),
+        );
+        let (jobs, status, _db, _temp) = run_pipeline_on(&workflow, "push", None).await;
+        for (name, expected) in [
+            ("broken", "failed"),
+            ("each", "skipped"),
+            ("gate", "success"),
+            ("notify", "success"),
+            ("past-gate", "success"),
+        ] {
+            let job = &jobs[&format!("build/{name}")];
+            assert_eq!(job.status, expected, "{name}: {:?}", job.log);
+        }
+        assert_eq!(status, "failed");
+
+        let called = format!(
+            "on: workflow_call\njobs:\n  ok:\n    steps:\n      - run: echo ok\n  broken:\n{list}  each:\n{}",
+            each("broken"),
+        );
+        let caller = "on: push\njobs:\n  call:\n    uses: ./.gitea/workflows/called.yml\n  deploy:\n    needs: call\n    steps:\n      - run: echo deploy\n";
+        let (jobs, pipeline, _db, _temp) = run_workflows_for(
+            &[("build.yml", caller), ("called.yml", &called)],
+            TestEvent::on("push", None),
+        )
+        .await;
+        for (name, expected) in [
+            ("call/ok", "success"),
+            ("call/broken", "failed"),
+            ("call/each", "skipped"),
+            ("deploy", "skipped"),
+        ] {
+            let job = &jobs[&format!("build/{name}")];
+            assert_eq!(job.status, expected, "{name}: {:?}", job.log);
+        }
+        assert_eq!(pipeline.status, "failed");
+    }
+
+    /// The variants of a matrix may all be skipped as they are written, by an
+    /// `if:` that needs nobody's result. No job is left then whose end would end
+    /// the stage, so the expansion does, and says when it ended the pipeline
+    /// (review of card_e023d09c6342, R2).
+    #[tokio::test]
+    async fn a_matrix_skipped_as_it_is_written_ends_its_stage_for_a_polling_runner() {
+        use rg_db::ops::{pipeline_condition_ops, pipeline_matrix_ops, pipeline_ops};
+        for condition in ["matrix.os == 'windows'", "github.ref_name == 'release'"] {
+            for (outcome, ends) in [("failed", "failed"), ("success", "success")] {
+                for after in [
+                    "",
+                    "  after:\n    needs: listed\n    steps:\n      - run: echo after\n",
+                ] {
+                    let what = format!("{condition}, beside {outcome}, then {after:?}");
+                    let (db, pipeline_id, repo_id, _temp) = publish_pipeline(&format!(
+                        "on: push\njobs:\n  beside:\n    steps:\n      - run: echo beside\n  fine:\n    outputs:\n      os: ${{{{ steps.s.outputs.os }}}}\n    steps:\n      - id: s\n        run: echo fine\n  listed:\n    needs: fine\n    if: {condition}\n    strategy:\n      matrix:\n        os: ${{{{ fromJSON(needs.fine.outputs.os) }}}}\n    steps:\n      - run: echo listed\n{after}",
+                    ))
+                    .await;
+                    for (name, outcome) in [("build/beside", outcome), ("build/fine", "success")] {
+                        let job = pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                            .await
+                            .unwrap()
+                            .into_iter()
+                            .find(|job| job.name == name)
+                            .unwrap();
+                        let now = chrono::Utc::now().naive_utc();
+                        assert!(pipeline_ops::start_job_if_active(&db, job.id, None)
+                            .await
+                            .unwrap());
+                        assert!(rg_db::ops::pipeline_step_ops::record_job_outputs(
+                            &db,
+                            job.id,
+                            r#"{"os":"[\"linux\",\"mac\"]"}"#
+                        )
+                        .await
+                        .unwrap());
+                        pipeline_ops::finish_embedded_job(
+                            &db,
+                            pipeline_id,
+                            job.stage_id,
+                            job.id,
+                            outcome,
+                            None,
+                            None,
+                            Some(now),
+                        )
+                        .await
+                        .unwrap();
+                    }
+
+                    // What the server does after a job of an external runner ends.
+                    let mut finished = Vec::new();
+                    loop {
+                        let matrices = pipeline_matrix_ops::ready_deferred_jobs(&db, repo_id)
+                            .await
+                            .unwrap();
+                        for placeholder in &matrices {
+                            finished.extend(
+                                rg_core::ci::CiTrigger::expand_deferred_matrix(
+                                    &CiEngine::new(),
+                                    &db,
+                                    placeholder,
+                                )
+                                .await
+                                .unwrap(),
+                            );
+                        }
+                        let held = pipeline_condition_ops::ready_deferred_conditions(&db, repo_id)
+                            .await
+                            .unwrap();
+                        for job in &held {
+                            finished.extend(
+                                rg_core::ci::CiTrigger::decide_deferred_condition(
+                                    &CiEngine::new(),
+                                    &db,
+                                    job,
+                                )
+                                .await
+                                .unwrap(),
+                            );
+                        }
+                        if matrices.is_empty() && held.is_empty() {
+                            break;
+                        }
+                    }
+                    let left = pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .filter(|job| !["build/beside", "build/fine"].contains(&job.name.as_str()))
+                        .map(|job| (job.name, job.status))
+                        .collect::<Vec<_>>();
+                    assert!(left.len() >= 2, "{what}: {left:?}");
+                    assert!(
+                        left.iter().all(|(_, status)| status == "skipped"),
+                        "{what}: {left:?}"
+                    );
+                    let pipeline = pipeline_ops::get_pipeline(&db, pipeline_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(pipeline.status, ends, "{what}");
+                    assert_eq!(
+                        finished
+                            .iter()
+                            .map(|pipeline| (pipeline.id, pipeline.status.as_str()))
+                            .collect::<Vec<_>>(),
+                        [(pipeline_id, ends)],
+                        "{what}: its end is announced once"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Hand `job` to a runner of the repository, and have it start the job.
+    async fn start_on_a_runner(
+        db: &rg_db::DatabaseConnection,
+        repo_id: i64,
+        job: &rg_db::entities::pipeline_job::Model,
+        now: chrono::NaiveDateTime,
+    ) {
+        use rg_db::ops::{pipeline_ops, runner_ops};
+
+        let (runner, _token) =
+            runner_ops::register_runner(db, repo_id, &job.name, "", None, None, None)
+                .await
+                .unwrap();
+        assert!(pipeline_ops::assign_job(db, job.id, runner.id)
+            .await
+            .unwrap());
+        let job = pipeline_ops::get_job(db, job.id).await.unwrap().unwrap();
+        assert!(pipeline_ops::start_runner_job(db, &job, now).await.unwrap());
+    }
+
+    /// The same for a polling runner, with an approval on the way: beside a
+    /// failure, a deploy that does not depend on it still asks for its approval,
+    /// parks the pipeline until it has it, and runs. The pipeline is no success
+    /// at any point of that, and failed at the end of it. Cancelled instead, it
+    /// stops whole.
+    #[tokio::test]
+    async fn an_independent_deploy_waits_for_its_approval_beside_a_failure() {
+        use rg_db::ops::pipeline_ops;
+        for cancel in [false, true] {
+            let (db, pipeline_id, repo_id, _temp) = publish_pipeline_with_environments(
+                "on: push\njobs:\n  broken:\n    steps:\n      - run: exit 1\n  fine:\n    steps:\n      - run: echo fine\n  after:\n    needs: broken\n    environment: production\n    steps:\n      - run: echo after\n  deploy:\n    needs: fine\n    environment: production\n    steps:\n      - run: echo deploy\n  smoke:\n    needs: deploy\n    steps:\n      - run: echo smoke\n",
+                &[("production", true)],
+            )
+            .await;
+            let decide = || async {
+                for held in
+                    rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(&db, repo_id)
+                        .await
+                        .unwrap()
+                {
+                    rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
+                        .await
+                        .unwrap();
+                }
+            };
+            let status = || async {
+                pipeline_ops::get_pipeline(&db, pipeline_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+            };
+            let named = |name: &'static str| {
+                let db = db.clone();
+                async move {
+                    pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|job| job.name == name)
+                        .unwrap()
+                }
+            };
+            let run = |name: &'static str, outcome: &'static str| {
+                let db = db.clone();
+                async move {
+                    let picked = pipeline_ops::find_pending_job_for_runner(&db, repo_id, &[], true)
+                        .await
+                        .unwrap();
+                    let pipeline_ops::PendingPick::Job(job) = picked else {
+                        panic!("{name} is there to hand out: {picked:?}");
+                    };
+                    assert_eq!(job.name, name);
+                    let now = chrono::Utc::now().naive_utc();
+                    start_on_a_runner(&db, repo_id, &job, now).await;
+                    pipeline_ops::finish_embedded_job(
+                        &db,
+                        pipeline_id,
+                        job.stage_id,
+                        job.id,
+                        outcome,
+                        None,
+                        None,
+                        Some(now),
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+            let mut first = [("build/broken", "failed"), ("build/fine", "success")];
+            if named("build/fine").await.id < named("build/broken").await.id {
+                first.reverse();
+            }
+            for (name, outcome) in first {
+                run(name, outcome).await;
+            }
+            assert_eq!(status().await, "running", "deploy is still to run");
+            decide().await;
+            let after = named("build/after").await;
+            assert_eq!(after.status, "skipped", "{:?}", after.log);
+            assert_eq!(after.environment_name, None, "nobody is asked about it");
+            let deploy = named("build/deploy").await;
+            assert_eq!(deploy.status, "waiting_approval", "{:?}", deploy.log);
+            assert_eq!(status().await, "waiting_approval", "approve asks for this");
+
+            if cancel {
+                assert!(pipeline_ops::cancel_pipeline_chain(&db, pipeline_id)
+                    .await
+                    .unwrap());
+                decide().await;
+                for name in ["build/deploy", "build/smoke"] {
+                    assert_eq!(named(name).await.status, "canceled", "{name}");
+                }
+                assert_eq!(status().await, "canceled");
+                continue;
+            }
+            assert!(
+                pipeline_ops::release_approved_job_and_resume_approval_chain(
+                    &db,
+                    pipeline_id,
+                    deploy.stage_id,
+                    deploy.id,
+                )
+                .await
+                .unwrap()
+                .resumed_pipeline
+            );
+            run("build/deploy", "success").await;
+            decide().await;
+            assert_ne!(status().await, "success");
+            run("build/smoke", "success").await;
+            assert_eq!(status().await, "failed");
+        }
+    }
+
+    /// The approval parks the pipeline when it is the last thing left of its
+    /// stage, with no failure around: `approve` answers only for a pipeline that
+    /// waits for one, and no job is left whose end would say so.
+    #[tokio::test]
+    async fn a_released_deploy_parks_its_pipeline_for_the_approval() {
+        let (db, pipeline_id, repo_id, _temp) = publish_pipeline_with_environments(
+            "on: push\njobs:\n  build:\n    steps:\n      - run: echo build\n  deploy:\n    needs: build\n    environment: production\n    steps:\n      - run: echo deploy\n",
+            &[("production", true)],
+        )
+        .await;
+        let build = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|job| job.name == "build/build")
+            .unwrap();
+        let now = chrono::Utc::now().naive_utc();
+        start_on_a_runner(&db, repo_id, &build, now).await;
+        rg_db::ops::pipeline_ops::finish_embedded_job(
+            &db,
+            pipeline_id,
+            build.stage_id,
+            build.id,
+            "success",
+            Some(0),
+            None,
+            Some(now),
+        )
+        .await
+        .unwrap();
+        for held in rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(&db, repo_id)
+            .await
+            .unwrap()
+        {
+            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
+                .await
+                .unwrap();
+        }
+        let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&db, pipeline_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pipeline.status, "waiting_approval");
+    }
+
+    /// A pipeline written before card_e023d09c6342 finishes by the rule it was
+    /// written under: its rows say `on_success`, and after a failure they are
+    /// skipped with their stage. It may skip a job GitHub would run, and never
+    /// runs one it would have skipped.
+    #[tokio::test]
+    async fn a_pipeline_written_before_the_upgrade_skips_as_it_did() {
+        use sea_orm::ConnectionTrait;
+        let (db, pipeline_id, _repo_id, _temp) = publish_pipeline_on(
+            "on: push\njobs:\n  broken:\n    steps:\n      - run: exit 1\n  fine:\n    steps:\n      - run: echo fine\n  beside:\n    needs: fine\n    steps:\n      - run: echo beside\n",
+            &[],
+            "push",
+            None,
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared("UPDATE pipeline_jobs SET when_condition = 'on_success'")
+            .await
+            .unwrap();
+        for (name, outcome) in [("build/fine", "success"), ("build/broken", "failed")] {
+            let job = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|job| job.name == name)
+                .unwrap();
+            rg_db::ops::pipeline_ops::finish_embedded_job(
+                &db,
+                pipeline_id,
+                job.stage_id,
+                job.id,
+                outcome,
+                None,
+                None,
+                Some(chrono::Utc::now().naive_utc()),
+            )
+            .await
+            .unwrap();
+        }
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap();
+        let beside = jobs.iter().find(|job| job.name == "build/beside").unwrap();
+        assert_eq!(beside.status, "skipped");
+        let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&db, pipeline_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pipeline.status, "failed");
     }
 
     /// A matrix read from the outputs of a job that was skipped is not
@@ -18420,6 +18887,56 @@ mod composite_action_tests {
         assert!(
             log.contains(&format!("Action tools/greet@v1 is commit {action_sha}")),
             "the resolved commit must be in the job log: {log}"
+        );
+    }
+
+    /// card_51aa30330bda: `uses:` takes an id from whoever wrote the workflow.
+    /// The object database of the action's repository also holds what its
+    /// readers are not shown, a fork's head among it, and a workflow of another
+    /// repository would run that and print it.
+    #[tokio::test]
+    async fn an_instance_action_is_not_loaded_from_a_commit_no_reader_is_shown() {
+        const ABSENT: &str = "1111111111111111111111111111111111111111";
+        let mut fixture = fixture(&CALLER.replace("USES", "tools/greet@v1")).await;
+        let action = fixture.temp.path().join("tools/greet.git");
+        let shown = git(&["rev-parse", "refs/heads/main"], &action);
+        let hidden = git(
+            &[
+                "-c",
+                "user.name=CI",
+                "-c",
+                "user.email=ci@example.com",
+                "commit-tree",
+                "refs/heads/main^{tree}",
+                "-m",
+                "the head of a fork",
+            ],
+            &action,
+        );
+        git(&["update-ref", "refs/plombir/pr/1/head", &hidden], &action);
+        let mut answers = Vec::new();
+        for sha in [shown.as_str(), ABSENT, hidden.as_str()] {
+            std::fs::remove_dir_all(&fixture.repo_path).unwrap();
+            fixture.sha = bare_with(
+                &fixture.repo_path,
+                &[(
+                    ".gitea/workflows/build.yml",
+                    &CALLER.replace("USES", &format!("tools/greet@{sha}")),
+                )],
+            );
+            answers.push(trigger(&fixture, actions::ActionsPolicy::default()).await);
+        }
+        let hidden_answer = answers.pop().unwrap();
+        let absent = format!("{:#}", answers.pop().unwrap().unwrap_err());
+        let shown_answer = answers.pop().unwrap();
+        shown_answer.expect("a commit on a branch of a public repository loads");
+        assert!(absent.contains("has no tag, branch or commit"), "{absent}");
+        let hidden_error =
+            hidden_answer.expect_err("the action ran from a commit no reader is shown");
+        assert_eq!(
+            format!("{hidden_error:#}"),
+            absent.replace(ABSENT, &hidden),
+            "the refusal says that the commit is there"
         );
     }
 

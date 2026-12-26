@@ -191,8 +191,8 @@ impl ImportTransportPolicy {
             let origin = ImportOrigin::from_config(value, "plaintext import opt-in origin")?;
             if origin.scheme != "http" {
                 anyhow::bail!(
-                    "plaintext import opt-in origin '{}' must use http",
-                    value.trim()
+                    "{} must use http",
+                    crate::net::name_address("plaintext import opt-in origin", value)
                 );
             }
             origins.insert(origin);

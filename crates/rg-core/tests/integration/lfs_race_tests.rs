@@ -165,6 +165,7 @@ impl Fixture {
             &format!("add {path}"),
             "main",
             None,
+            None,
             &self.owner.username,
             &self.owner.email,
             &self.repo_root,
@@ -337,6 +338,61 @@ async fn a_pointer_to_an_object_being_removed_is_refused() {
         .commit("never.bin", &pointer_to(b"never uploaded"))
         .await
         .expect("a pointer to an object that was never stored");
+}
+
+/// A clean-up whose server is told to stop, or whose task panics, right where the
+/// bytes go. Nobody can tell whether they did, so the row must stop promising
+/// them, and the object must be free for its next upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_cut_short_at_the_bytes_leaves_a_row_that_promises_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = fixture(directory.path()).await;
+    let payload = b"half removed";
+    let row = fixture.store(payload).await;
+    let storage = Interrupted::new(&fixture.repo_root);
+    let (reached, at_the_bytes) = tokio::sync::oneshot::channel();
+    *storage.before_delete.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            reached.send(()).ok();
+            std::future::pending().await
+        })
+    }));
+    let object = || async {
+        lfs_object_ops::find_by_repo_and_oid(&fixture.db, fixture.repo.id, &row.oid)
+            .await
+            .unwrap()
+            .expect("the object's row")
+    };
+
+    let repo_path = fixture.repo_root.join(format!("source/{REPO}.git"));
+    tokio::select! {
+        pruned = rg_core::lfs::gc::prune(
+            &fixture.db,
+            &storage,
+            &fixture.repo_root,
+            LfsRepository {
+                id: fixture.repo.id,
+                owner: "source",
+                name: REPO,
+            },
+            &repo_path,
+            std::slice::from_ref(&row.oid),
+            chrono::Utc::now(),
+        ) => panic!("the clean-up went past the bytes: {pruned:?}"),
+        reached = at_the_bytes => reached.unwrap(),
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while object().await.publisher_token.is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the lease of the removal is never given back");
+    assert!(
+        !object().await.uploaded,
+        "the row still promises bytes that may be gone"
+    );
 }
 
 /// What a force-push and a clean-up between the clone and the copy of its LFS

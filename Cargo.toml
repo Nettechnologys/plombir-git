@@ -176,7 +176,6 @@ ldap3 = { version = "0.12", default-features = false, features = ["sync", "tls-r
 
 # TLS
 tokio-rustls = "0.26"
-axum-server = { version = "0.8", features = ["tls-rustls"] }
 
 # Config
 toml = "0.8"
@@ -233,6 +232,9 @@ zstd = "0.14.3"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
+# The connection loop of `rg_http::http_server`: axum's own offers no timeouts.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-stream = "0.1"
 tokio-util = "0.7"
 urlencoding = "2.1"
@@ -243,6 +245,8 @@ tempfile = "3"
 # Utilities
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+# One spelling for the name of a check (`rg_core::check_name`)
+unicode-normalization = "0.1"
 semver = "1"
 regex = "1"
 # Every form of every secret found in one pass over a job log (`rg_core::auth::log_mask`).

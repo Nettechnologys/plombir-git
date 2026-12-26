@@ -64,13 +64,16 @@ const RESPONSE_CHANNEL_DEPTH: usize = 4;
 /// the stream short of that length, which the client sees as a broken transfer.
 ///
 /// `idle_secs == 0` disables the bound (plain, unbounded streaming).
-pub(crate) fn buffered_body_with_idle(output: Vec<u8>, idle_secs: u64) -> Body {
+pub(crate) fn buffered_body_with_idle(
+    output: impl Into<axum::body::Bytes>,
+    idle_secs: u64,
+) -> Body {
+    let mut buf = output.into();
     let (tx, rx) =
         tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(RESPONSE_CHANNEL_DEPTH);
     let idle = (idle_secs > 0).then(|| std::time::Duration::from_secs(idle_secs));
 
     tokio::spawn(async move {
-        let mut buf = axum::body::Bytes::from(output);
         while !buf.is_empty() {
             let take = buf.len().min(RESPONSE_CHUNK_BYTES);
             // `split_to` moves the head out and shrinks `buf`, so the unsent
@@ -503,31 +506,56 @@ pub(crate) fn sha256_verified_stream<S>(
 where
     S: futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Unpin,
 {
+    sha256_verified_stream_then(inner, expected, label, |_| ())
+}
+
+/// [`sha256_verified_stream`] that tells `verdict` how the check ended, before
+/// the withheld chunk goes out: the length of what matched, or `None` for a
+/// mismatch. A stream that was not read to its end has no verdict.
+pub(crate) fn sha256_verified_stream_then<S, V>(
+    inner: S,
+    expected: String,
+    label: String,
+    verdict: V,
+) -> impl futures::Stream<Item = std::io::Result<axum::body::Bytes>>
+where
+    S: futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Unpin,
+    V: FnOnce(Option<u64>),
+{
     use sha2::{Digest, Sha256};
 
     // `None` marks the stream as finished (either drained or already failed), so
     // `unfold` stops instead of polling a spent inner stream. The third element
     // is the withheld chunk — the one already hashed but not yet handed on.
-    let start = Some((inner, Sha256::new(), None::<axum::body::Bytes>));
+    let start = Some((
+        inner,
+        Sha256::new(),
+        None::<axum::body::Bytes>,
+        0u64,
+        verdict,
+    ));
     futures::stream::unfold(start, move |state| {
         let expected = expected.clone();
         let label = label.clone();
         async move {
-            let (mut inner, mut hasher, mut withheld) = state?;
+            let (mut inner, mut hasher, mut withheld, mut length, verdict) = state?;
             loop {
                 match futures::StreamExt::next(&mut inner).await {
                     Some(Ok(chunk)) => {
                         hasher.update(&chunk);
+                        length += chunk.len() as u64;
                         // Release the previous chunk now that a successor exists
                         // — proof this one is not the last. On the very first
                         // chunk there is nothing to release yet, so read on.
                         if let Some(ready) = withheld.replace(chunk) {
-                            return Some((Ok(ready), Some((inner, hasher, withheld))));
+                            let rest = Some((inner, hasher, withheld, length, verdict));
+                            return Some((Ok(ready), rest));
                         }
                     }
                     Some(Err(error)) => return Some((Err(error), None)),
                     None => {
                         let actual = hex::encode(hasher.finalize());
+                        verdict((actual == expected).then_some(length));
                         if actual == expected {
                             // Verified: the withheld tail is safe to hand over.
                             return withheld.map(|last| (Ok(last), None));

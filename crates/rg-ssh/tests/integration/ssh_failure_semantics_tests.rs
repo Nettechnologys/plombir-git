@@ -39,7 +39,7 @@ async fn register_key(
     key
 }
 
-async fn authenticated_session(
+pub(crate) async fn authenticated_session(
     server: &TestSshServer,
     key: Arc<PrivateKey>,
 ) -> russh::client::Handle<AcceptAnyServer> {
@@ -127,18 +127,23 @@ fn assert_failure(reply: &ExecFailure, expected: &str) {
     );
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     _dir: tempfile::TempDir,
-    db: rg_db::DatabaseConnection,
-    repo_root: std::path::PathBuf,
-    owner_key: Arc<PrivateKey>,
+    pub(crate) db: rg_db::DatabaseConnection,
+    pub(crate) repo_root: std::path::PathBuf,
+    pub(crate) owner_key: Arc<PrivateKey>,
     outsider_key: Arc<PrivateKey>,
-    server: TestSshServer,
+    pub(crate) server: TestSshServer,
 }
 
 /// `ssh-failure-owner` with one private repository on disk, an outsider, and a
 /// server over the same database.
 async fn fixture() -> Fixture {
+    fixture_with(|_| {}).await
+}
+
+/// [`fixture`], with its server configured by `configure`.
+pub(crate) async fn fixture_with(configure: impl FnOnce(&mut rg_ssh::SshServerConfig)) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("test.db");
     let db = rg_db::connect_with_pool(
@@ -185,7 +190,7 @@ async fn fixture() -> Fixture {
     .await
     .unwrap();
 
-    let server_config = rg_ssh::SshServerConfig {
+    let mut server_config = rg_ssh::SshServerConfig {
         host_key_path: dir.path().join("host_ed25519"),
         listen_addr: "127.0.0.1:0".to_string(),
         repo_root: repo_root.clone(),
@@ -200,6 +205,7 @@ async fn fixture() -> Fixture {
         shutdown: None,
         shutdown_grace_secs: 5,
     };
+    configure(&mut server_config);
     let server = common::spawn_ssh_server(server_config).await;
 
     Fixture {

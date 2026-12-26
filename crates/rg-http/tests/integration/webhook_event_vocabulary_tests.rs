@@ -123,3 +123,48 @@ async fn an_update_cannot_replace_a_subscription_with_one_that_does_not_exist() 
         "a refused update must not have rewritten the subscription"
     );
 }
+
+/// A hook that listens to nothing looks configured and never fires, which is
+/// the same silence as a misspelled event.
+#[tokio::test]
+async fn a_hook_cannot_subscribe_to_nothing() {
+    let (token, url) = setup("nothing").await;
+    let client = reqwest::Client::new();
+
+    let refused = client
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&body(&[]))
+        .send()
+        .await
+        .expect("create webhook");
+    assert_eq!(refused.status(), 400);
+
+    let created: serde_json::Value = client
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&body(&["push"]))
+        .send()
+        .await
+        .expect("create webhook")
+        .json()
+        .await
+        .expect("created hook is JSON");
+    let one = format!("{url}/{}", created["id"]);
+    let patch =
+        |change: serde_json::Value| client.patch(&one).bearer_auth(&token).json(&change).send();
+    let refused = patch(serde_json::json!({ "events": [] }))
+        .await
+        .expect("update webhook");
+    assert_eq!(refused.status(), 400);
+
+    // Leaving the events alone is not the same as emptying them.
+    let paused: serde_json::Value = patch(serde_json::json!({ "active": false }))
+        .await
+        .expect("pause webhook")
+        .json()
+        .await
+        .expect("hook is JSON");
+    assert_eq!(paused["events"], "push", "{paused}");
+    assert_eq!(paused["active"], false, "{paused}");
+}

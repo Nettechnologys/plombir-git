@@ -23,12 +23,12 @@ use sea_orm::Set;
 
 use crate::common::git;
 
-struct Fixture {
+pub(crate) struct Fixture {
     _directory: tempfile::TempDir,
-    db: sea_orm::DatabaseConnection,
-    repo_root: std::path::PathBuf,
-    owner: rg_db::entities::user::Model,
-    repo: rg_db::entities::repository::Model,
+    pub(crate) db: sea_orm::DatabaseConnection,
+    pub(crate) repo_root: std::path::PathBuf,
+    pub(crate) owner: rg_db::entities::user::Model,
+    pub(crate) repo: rg_db::entities::repository::Model,
     /// The worktree the fixture pushes from — the author's clone.
     worktree: tempfile::TempDir,
     /// The head commit the pull request row names.
@@ -37,7 +37,7 @@ struct Fixture {
 
 /// A repository with `main` and `feature`, and an open pull request from one to
 /// the other whose row names the current tip of `feature`.
-async fn fixture(name: &str) -> Fixture {
+pub(crate) async fn fixture(name: &str) -> Fixture {
     let directory = tempfile::tempdir().expect("temp dir");
     let db = crate::common::migrated_sqlite(&directory.path().join("test.db"), 2).await;
     let repo_root = directory.path().join("repos");
@@ -326,6 +326,128 @@ async fn auto_merge_does_not_merge_a_head_it_was_not_woken_for() {
     );
 }
 
+/// Somebody else's merge reaches the base branch of `fixture` while the next
+/// rebase is pushed onto it, once. Returns that other merge.
+fn lose_the_base_once(fixture: &Fixture) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = fixture.worktree.path();
+    git(&["checkout", "-q", "-b", "other", "main"], Some(path));
+    std::fs::write(path.join("other.txt"), "other\n").expect("write the other file");
+    git(&["add", "."], Some(path));
+    git(&["commit", "-qm", "somebody else's merge"], Some(path));
+    git(&["push", "-q", "origin", "other"], Some(path));
+    let other = rev_parse(path, "HEAD");
+    let hook = bare_path(fixture).join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\ncd \"${{GIT_DIR:-.}}\" || exit 1\n\
+             [ -e lost-once ] && exit 0\n: >lost-once\necho {other} >refs/heads/main\nexit 1\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    other
+}
+
+/// Nothing wakes an auto-merge a second time when somebody else's merge gets to
+/// the base branch first, so it goes onto the new tip by itself.
+#[tokio::test]
+async fn an_auto_merge_that_lost_the_base_branch_goes_onto_the_new_tip() {
+    let fixture = fixture("pin-lost-base").await;
+    let bare = bare_path(&fixture);
+    let other = lose_the_base_once(&fixture);
+    rg_core::pull_request::enable_auto_merge(
+        &fixture.db,
+        &fixture.owner.username,
+        &fixture.repo.name,
+        1,
+        rg_core::pull_request::MergeStrategy::Rebase,
+        fixture.owner.id,
+        Some(&fixture.head_sha),
+    )
+    .await
+    .expect("enable auto-merge");
+
+    let outcome = try_auto_merge(&fixture).await.expect("the second attempt");
+
+    assert!(bare.join("lost-once").exists(), "nothing was lost");
+    assert_eq!(outcome.status, "merged", "{:?}", outcome.reason);
+    assert_eq!(rev_parse(&bare, "refs/heads/main^"), other);
+}
+
+/// A repository without workflows.
+struct NoCi;
+
+impl rg_core::ci::CiTrigger for NoCi {
+    fn has_ci_config(&self, _repo_path: &std::path::Path, _commit_sha: &str) -> bool {
+        false
+    }
+
+    fn has_workflow_for_event(&self, _query: rg_core::ci::WorkflowEventQuery<'_>) -> bool {
+        false
+    }
+
+    fn trigger_pipeline<'a>(
+        &'a self,
+        _params: rg_core::ci::TriggerPipelineParams<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<i64>> + Send + 'a>> {
+        unreachable!("there is no workflow to run")
+    }
+
+    fn resume_pipeline<'a>(
+        &'a self,
+        _params: rg_core::ci::ResumePipelineParams<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        unreachable!("there is no workflow to run")
+    }
+}
+
+/// card_8b3d6710eaa7: losing that race is not a fault of the pull request, so its
+/// queue entry is not failed for it either.
+#[tokio::test]
+async fn a_queued_merge_that_lost_the_base_branch_goes_onto_the_new_tip() {
+    let fixture = fixture("pin-lost-queue").await;
+    let bare = bare_path(&fixture);
+    let other = lose_the_base_once(&fixture);
+    rg_db::ops::merge_queue_ops::enqueue(
+        &fixture.db,
+        fixture.repo.id,
+        1,
+        fixture.owner.id,
+        "rebase",
+    )
+    .await
+    .expect("enqueue")
+    .expect("the pull request is there");
+
+    let run = rg_core::pull_request::process_repository_with_ci(
+        &fixture.db,
+        &fixture.repo_root,
+        &fixture.repo,
+        &rg_core::pull_request::ci::PipelineCi {
+            trigger: &NoCi,
+            write_pool: None,
+            docker_enabled: false,
+            external_runners: false,
+            allow_host_runner: false,
+            jwt_secret: None,
+            encryption_key: None,
+            external_url: None,
+            notifier: None,
+            storage_limits: Default::default(),
+        },
+    )
+    .await;
+
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert!(bare.join("lost-once").exists(), "nothing was lost");
+    assert_eq!(run.done.merged, vec![1], "{:?}", run.done);
+    assert_eq!(rev_parse(&bare, "refs/heads/main^"), other);
+}
+
 /// The gate's verdict, with the caller's pin removed from the picture: the REST
 /// path pins nothing itself, so what refuses here is `check_merge_allowed`
 /// carrying the head it judged. Without it, a protected branch merges a commit
@@ -383,6 +505,46 @@ async fn a_head_that_stayed_put_still_merges_on_both_paths() {
         base_before,
         "the REST path refused a head that had not moved"
     );
+}
+
+/// The row follows the branch only after a while. A merge that nothing pins takes
+/// the tip of the branch, and the row of the merged pull request names that commit:
+/// it is not open any more, so nobody would correct it later.
+#[tokio::test]
+async fn a_merged_pull_request_names_the_head_that_was_merged() {
+    use rg_core::pull_request::MergeStrategy;
+    for strategy in [
+        MergeStrategy::Merge,
+        MergeStrategy::Squash,
+        MergeStrategy::Rebase,
+    ] {
+        let fixture = fixture(&format!("pinmerged{}", strategy.as_str())).await;
+        let moved = move_the_head_branch(&fixture);
+        rg_core::pull_request::merge_pr(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.owner.username,
+            &fixture.repo.name,
+            1,
+            fixture.owner.id,
+            strategy,
+            None,
+            None,
+            &Default::default(),
+        )
+        .await
+        .expect("merge the tip of the branch");
+        let pr = rg_core::pull_request::get_pr(
+            &fixture.db,
+            &fixture.owner.username,
+            &fixture.repo.name,
+            1,
+        )
+        .await
+        .expect("read the pull request");
+        assert_eq!(pr.state, "merged");
+        assert_eq!(pr.head_sha, Some(moved), "{:?}", pr.merge_strategy);
+    }
 }
 
 /// Who names no commit agrees to the head there was when they asked. A
@@ -505,13 +667,13 @@ async fn the_diff_shows_the_commit_the_review_will_be_recorded_against() {
     );
 }
 
-mod fork_auto_merge_approval_tests {
+pub(crate) mod fork_auto_merge_approval_tests {
     use super::*;
     use rg_db::entities::pull_request;
     use rg_db::ops::pull_request_ops;
     use sea_orm::ActiveModelTrait;
 
-    async fn fork(f: &Fixture) -> rg_db::entities::repository::Model {
+    pub(crate) async fn fork(f: &Fixture) -> rg_db::entities::repository::Model {
         let forker = rg_db::ops::user_ops::create_user(
             &f.db,
             "forkauthor",

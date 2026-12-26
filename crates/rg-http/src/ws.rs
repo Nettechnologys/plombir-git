@@ -23,10 +23,12 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
-use futures::{SinkExt, StreamExt};
+use futures::stream::{SplitSink, SplitStream};
+use futures::{Sink, SinkExt, StreamExt};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, watch, RwLock};
 
 use crate::api::auth::{ws_session, WsSession, WsSessionUser};
@@ -157,11 +159,88 @@ async fn job_log_access_still_stands(
 
 /// The re-check cadence for one socket, floored at a second so a misconfigured
 /// zero cannot turn the arm into a busy loop against the database.
-fn session_recheck_interval(state: &AppState) -> tokio::time::Interval {
-    let period = std::time::Duration::from_secs(state.ws_session_recheck_secs.max(1));
-    // `interval_at` rather than `interval`: the first tick of the latter fires
-    // immediately, and the handshake checked standing microseconds ago.
-    tokio::time::interval_at(tokio::time::Instant::now() + period, period)
+fn session_recheck_period(state: &AppState) -> Duration {
+    Duration::from_secs(state.ws_session_recheck_secs.max(1))
+}
+
+/// Hand `message` to the client, and say whether it was taken within `limit`.
+///
+/// A client that is gone takes nothing once the buffers of the connection are
+/// full, and a send without an end would keep the socket from its own checks.
+async fn deliver<S: Sink<Message> + Unpin>(
+    sink: &mut S,
+    message: Message,
+    limit: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(limit, sink.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// An open socket, and what is known of the client at the other end.
+///
+/// A laptop that was closed or a network that went away sends no goodbye, and
+/// with nothing to push the server would hold the connection, and its place
+/// under `[server].max_http_connections`, until a restart. So each re-check
+/// also asks the client for a sign of life, and the next one looks for it
+/// (card_b0625a3899b4).
+struct Client {
+    sender: SplitSink<WebSocket, Message>,
+    receiver: SplitStream<WebSocket>,
+    recheck: tokio::time::Interval,
+    /// Whether anything came from the client since the last ping.
+    heard: bool,
+}
+
+impl Client {
+    fn new(socket: WebSocket, state: &AppState) -> Self {
+        let (sender, receiver) = socket.split();
+        let period = session_recheck_period(state);
+        // `interval_at` rather than `interval`: the first tick of the latter
+        // fires immediately, and the handshake checked standing microseconds
+        // ago.
+        let mut recheck = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        // After a slow check the ticks it covered would come at once, and leave
+        // the client no time to answer between two of them.
+        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            sender,
+            receiver,
+            recheck,
+            heard: true,
+        }
+    }
+
+    async fn send(&mut self, message: Message) -> bool {
+        deliver(&mut self.sender, message, self.recheck.period()).await
+    }
+
+    /// Ask for a sign of life; `false` when the last question had no answer.
+    async fn ping(&mut self) -> bool {
+        std::mem::take(&mut self.heard) && self.send(Message::Ping(Default::default())).await
+    }
+
+    /// Take in what the client sent; `false` when it is leaving.
+    async fn hear(&mut self, incoming: Option<Result<Message, axum::Error>>) -> bool {
+        self.heard = true;
+        match incoming {
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
+            Some(Ok(Message::Ping(payload))) => self.send(Message::Pong(payload)).await,
+            Some(Ok(_)) => true,
+        }
+    }
+
+    /// Tell the client why, and close.
+    async fn dismiss(&mut self, reason: &str) {
+        let message = serde_json::json!({ "error": reason }).to_string();
+        if self.send(Message::Text(message.into())).await {
+            let closing = tokio::time::timeout(self.recheck.period(), self.sender.close());
+            if !matches!(closing.await, Ok(Ok(()))) {
+                // The client is gone; dropping the socket ends it all the same.
+            }
+        }
+    }
 }
 
 /// A notification event sent over WebSocket.
@@ -336,7 +415,7 @@ pub async fn ws_notifications_handler(
 async fn handle_ws_connection(socket: WebSocket, state: AppState, session: WsSessionUser) {
     let user_id = session.user_id;
     let hub = state.notification_hub.clone();
-    let (mut sender, mut receiver) = socket.split();
+    let mut client = Client::new(socket, &state);
 
     tracing::info!(user_id, "WebSocket client connected for notifications");
     let _ws_guard = WsConnGuard::new();
@@ -350,38 +429,25 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, session: WsSes
         "type": "connected",
         "user_id": user_id,
     });
-    if sender
-        .send(Message::Text(welcome.to_string().into()))
-        .await
-        .is_err()
-    {
+    if !client.send(Message::Text(welcome.to_string().into())).await {
         drop(user_rx);
         hub.cleanup_user_channel(user_id).await;
         return;
     }
 
-    let mut recheck = session_recheck_interval(&state);
-
     loop {
         tokio::select! {
-            _ = recheck.tick() => {
+            _ = client.recheck.tick() => {
                 if !account_still_stands(&state.db, session).await {
                     tracing::warn!(
                         user_id,
                         "closing a notification WebSocket: its session no longer stands"
                     );
-                    if sender
-                        .send(Message::Text(
-                            serde_json::json!({"error": "session revoked"}).to_string().into(),
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        // Client is already gone; the close below is a formality.
-                    }
-                    if sender.close().await.is_err() {
-                        // Client already disconnected.
-                    }
+                    client.dismiss("session revoked").await;
+                    break;
+                }
+                if !client.ping().await {
+                    tracing::info!(user_id, "closing a notification WebSocket: its client is gone");
                     break;
                 }
             },
@@ -390,7 +456,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, session: WsSes
                     let Ok(msg) = serde_json::to_string(&event) else {
                         continue;
                     };
-                    if sender.send(Message::Text(msg.into())).await.is_err() {
+                    if !client.send(Message::Text(msg.into())).await {
                         break;
                     }
                 }
@@ -399,14 +465,10 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, session: WsSes
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            incoming = receiver.next() => match incoming {
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(Message::Ping(payload))) => {
-                    if sender.send(Message::Pong(payload)).await.is_err() {
-                        break;
-                    }
+            incoming = client.receiver.next() => {
+                if !client.hear(incoming).await {
+                    break;
                 }
-                Some(Ok(_)) => {}
             }
         }
     }
@@ -573,7 +635,7 @@ async fn handle_job_log_connection(
 ) {
     let user_id = session.user_id;
     let hub = state.notification_hub.clone();
-    let (mut sender, mut receiver) = socket.split();
+    let mut client = Client::new(socket, &state);
     let _ws_guard = WsConnGuard::new();
     let mut rx = hub.subscribe_job(job_id).await;
 
@@ -582,32 +644,28 @@ async fn handle_job_log_connection(
         "type": "connected",
         "job_id": job_id,
     });
-    if sender
-        .send(Message::Text(welcome.to_string().into()))
-        .await
-        .is_err()
-    {
+    if !client.send(Message::Text(welcome.to_string().into())).await {
         drop(rx);
         hub.cleanup_job_channel(job_id).await;
         return;
     }
 
-    let mut recheck = session_recheck_interval(&state);
     // Access taken away between the handshake's check and this subscription
     // would otherwise go unnoticed until the first tick.
     let mut access = hub.inner.access.subscribe();
     access.mark_changed();
 
     loop {
+        let recheck = &mut client.recheck;
         let due = async {
             tokio::select! {
-                _ = recheck.tick() => {}
+                _ = recheck.tick() => true,
                 // `Err` needs the hub gone, and this task holds it.
-                _ = access.changed() => {}
+                _ = access.changed() => false,
             }
         };
         tokio::select! {
-            () = due => {
+            ticked = due => {
                 if !job_log_access_still_stands(&state, repo_id, session).await {
                     tracing::warn!(
                         job_id,
@@ -615,18 +673,13 @@ async fn handle_job_log_connection(
                         user_id,
                         "closing a job-log WebSocket: the reader may no longer read this repository"
                     );
-                    if sender
-                        .send(Message::Text(
-                            serde_json::json!({"error": "access revoked"}).to_string().into(),
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        // Client is already gone; the close below is a formality.
-                    }
-                    if sender.close().await.is_err() {
-                        // Client already disconnected.
-                    }
+                    client.dismiss("access revoked").await;
+                    break;
+                }
+                // Only a tick asks the client again: it needs the time between
+                // two of them to answer.
+                if ticked && !client.ping().await {
+                    tracing::info!(job_id, user_id, "closing a job-log WebSocket: its client is gone");
                     break;
                 }
             },
@@ -635,7 +688,7 @@ async fn handle_job_log_connection(
                     let Ok(msg) = serde_json::to_string(&event) else {
                         continue;
                     };
-                    if sender.send(Message::Text(msg.into())).await.is_err() {
+                    if !client.send(Message::Text(msg.into())).await {
                         break;
                     }
                 }
@@ -644,14 +697,10 @@ async fn handle_job_log_connection(
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            incoming = receiver.next() => match incoming {
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(Message::Ping(payload))) => {
-                    if sender.send(Message::Pong(payload)).await.is_err() {
-                        break;
-                    }
+            incoming = client.receiver.next() => {
+                if !client.hear(incoming).await {
+                    break;
                 }
-                Some(Ok(_)) => {}
             }
         }
     }
@@ -664,7 +713,24 @@ async fn handle_job_log_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::{timeout, Duration};
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn a_client_that_takes_nothing_does_not_hold_the_sender() {
+        let mut stuck = std::pin::pin!(futures::sink::unfold((), |(), _: Message| {
+            std::future::pending::<Result<(), axum::Error>>()
+        }));
+        // The first message is on its way for good, and the second finds the
+        // way taken.
+        for _ in 0..2 {
+            let sent = deliver(
+                &mut stuck,
+                Message::Text("event".into()),
+                Duration::from_millis(20),
+            );
+            assert!(!timeout(Duration::from_secs(5), sent).await.unwrap());
+        }
+    }
 
     #[tokio::test]
     async fn job_log_channels_are_isolated_and_reclaimed() {

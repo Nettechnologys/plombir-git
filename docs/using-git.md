@@ -112,6 +112,19 @@ Nothing goes over HTTPS. Where `ssh` can multiplex, git-lfs runs its transfer
 workers as extra channels on the second connection, without new
 authentications. `git lfs pull` takes one connection.
 
+While one worker carries a large object, the others wait for the next hundred
+objects. The server keeps such a waiting session for up to 12 hours after it
+last moved, checked or locked an object; `[timeouts].git_idle_secs` applies only
+while a request or an object is on its way.
+
+One account may hold 128 `git-lfs-transfer` sessions at once (deploy keys: one
+address), and the server 512 in all. One more is refused with a message that
+says so.
+
+An SSH connection on which no command has run for 10 minutes is closed, also
+when the client answers the server's questions or sends its own
+(`ServerAliveInterval`). A `ControlMaster` opens a new one at the next command.
+
 Where every connection needs a person — a key with a passphrase and no agent,
 an agent that asks for confirmation, a FIDO key that wants a touch — make it
 one authentication for all of them, client side:
@@ -128,8 +141,10 @@ To see where a push stops, run it with
 `GIT_TRACE=1 GIT_TRANSFER_TRACE=1 GIT_SSH_COMMAND="ssh -v" git push`: each
 `exec git-lfs-…` and its authentication is in the output, with timings. The
 server logs every SSH key it accepts with the number of unregistered keys the
-client offered before it (`rejected_publickeys`), a connection that ends
-without authenticating, every `git-lfs-transfer` session it starts and ends,
+client offered before it (`rejected_publickeys`), every connection that tried to
+log in and ended without it — one warning with its address and how many
+passwords, unregistered keys and registered keys without a signature it tried —
+every `git-lfs-transfer` session it starts and ends,
 and every LFS request over HTTPS, refusals included
 (`lfs request refused … status=401`): a `401` on the batch means a password was
 given where a personal access token is needed.

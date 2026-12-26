@@ -5,9 +5,10 @@ use chrono::Utc;
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, Set, TransactionTrait,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::db::DbPools;
 use crate::error::NotFound;
@@ -19,7 +20,10 @@ use rg_db::entities::pull_request::{self, Model as PullRequest};
 use rg_db::entities::repository as repo_entity;
 use rg_db::ops::pull_request_ops;
 
-use super::held_commits::{MergeMarks, MergeOutcome};
+use super::diff_limits::{
+    json_len, DiffCompleteness, DiffLimits, DiffTruncation, PatchReader, DIFF_LIMITS,
+};
+use super::held_commits::{LandedMerge, MergeMarks, MergeOutcome};
 
 // ── PR CRUD ─────────────────────────────────────────────────────────────
 
@@ -498,7 +502,7 @@ async fn link_to_agent_run(
     }
     Err(UnlinkedPullRequest {
         error,
-        row_is_gone: matches!(deleted, Ok(PrDeletion::Deleted | PrDeletion::Gone)),
+        row_is_gone: matches!(deleted, Ok(PrDeletion::Deleted { .. } | PrDeletion::Gone)),
     })
 }
 
@@ -754,18 +758,20 @@ pub async fn update_pr(
     )?;
     let pools = db.owned();
     let db = pools.read();
-    let mut pr = get_pr(db, owner, repo_name, number).await?;
-    let previous_state = pr.state.clone();
-    let previous_draft = pr.is_draft;
-
-    if let Some(t) = title {
-        if t.trim().is_empty() {
+    let pr = get_pr(db, owner, repo_name, number).await?;
+    // Only what was asked for: everything else may have changed since.
+    let mut changes = pull_request::ActiveModel {
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    };
+    if let Some(title) = title {
+        if title.trim().is_empty() {
             return Err(crate::error::invalid_request("PR title cannot be empty"));
         }
-        pr.title = t;
+        changes.title = Set(title);
     }
-    if let Some(b) = body {
-        pr.body = Some(b);
+    if let Some(body) = body {
+        changes.body = Set(Some(body));
     }
     if let Some(draft) = is_draft {
         // The PR's state, not the request's shape: reopen it and this same
@@ -773,80 +779,56 @@ pub async fn update_pr(
         // merge-queue and review gates next door already answer to the very
         // same predicate; a 400 told the client to stop retrying a request
         // that was never wrong.
-        if pr.state != "open" {
+        if pr.state != "open" || pr.was_merged() {
             return Err(crate::error::conflict(format!(
                 "only an open pull request can change draft status (current: {})",
-                pr.state
+                if pr.was_merged() {
+                    "merged"
+                } else {
+                    pr.state.as_str()
+                }
             )));
         }
-        pr.is_draft = draft;
+        changes.is_draft = Set(draft);
     }
-    if let Some(s) = &state {
-        match s.as_str() {
-            "open" | "closed" | "merged" => {
-                let was_open = pr.state == "open";
-                pr.state = s.clone();
-                if s != "open" {
-                    pr.auto_merge_enabled = false;
-                }
-                if s == "closed" && pr.closed_at.is_none() {
-                    pr.closed_at = Some(Utc::now());
-                }
-
-                // Trigger pull_request.closed webhook when transitioning to closed
-                if was_open && s == "closed" {
-                    let close_payload = serde_json::json!({
-                        "id": pr.id,
-                        "repo_id": pr.repo_id,
-                        "number": pr.number,
-                        "title": pr.title,
-                        "state": s,
-                    });
-                    if let Err(e) = crate::webhook::service::trigger_pr_closed(
-                        &pools,
-                        pr.repo_id,
-                        &close_payload,
-                    )
-                    .await
-                    {
-                        tracing::warn!(error = %format!("{e:#}"), "failed to trigger PR closed webhook");
-                    }
-                }
-            }
-            _ => {
-                return Err(crate::error::invalid_request(format!(
-                    "invalid PR state: {s}"
-                )));
+    match state.as_deref() {
+        None => {}
+        Some("open" | "closed") if pr.was_merged() => {
+            return Err(crate::error::conflict(
+                "this pull request was merged; it can be neither opened nor closed any more",
+            ));
+        }
+        Some("open") => changes.state = Set("open".to_string()),
+        Some("closed") => {
+            changes.state = Set("closed".to_string());
+            changes.auto_merge_enabled = Set(false);
+            if pr.closed_at.is_none() {
+                changes.closed_at = Set(Some(Utc::now()));
             }
         }
+        // Not by hand: a merged pull request names the commit it became.
+        Some(other) => {
+            return Err(crate::error::invalid_request(format!(
+                "invalid PR state: {other}"
+            )));
+        }
     }
-
-    pr.updated_at = Utc::now();
-
-    // `Model -> ActiveModel` marks fields as `Unchanged`; explicitly mark the
-    // mutable PR metadata so SeaORM actually emits an UPDATE.
-    let final_title = pr.title.clone();
-    let final_body = pr.body.clone();
-    let final_state = pr.state.clone();
-    let final_is_draft = pr.is_draft;
-    let final_auto_merge_enabled = pr.auto_merge_enabled;
-    let final_closed_at = pr.closed_at;
-    let final_updated_at = pr.updated_at;
-    let mut active: pull_request::ActiveModel = pr.into();
-    active.title = Set(final_title);
-    active.body = Set(final_body);
-    active.is_draft = Set(final_is_draft);
-    active.updated_at = Set(final_updated_at);
-    // Only when asked for: the state read above may be the `merging` of a merge
-    // that has finished in the meantime.
-    if state.is_some() {
-        active.state = Set(final_state);
-        active.auto_merge_enabled = Set(final_auto_merge_enabled);
-        active.closed_at = Set(final_closed_at);
+    // What is allowed was judged by the state read above, so it is written only
+    // while that is still the state.
+    let judged_by = (state.is_some() || is_draft.is_some()).then_some(pr.state.as_str());
+    let written = pull_request_ops::change(db, pr.id, judged_by, changes).await?;
+    let updated = pull_request_ops::find_by_id(db, pr.id)
+        .await?
+        .ok_or_else(|| NotFound::new("pull request"))?;
+    if !written {
+        return Err(crate::error::conflict(format!(
+            "the pull request became `{}` while it was being changed; look at it and try again",
+            updated.state
+        )));
     }
-    let updated = pull_request_ops::update(db, active).await?;
-    if previous_draft != updated.is_draft {
-        let event_type = if updated.is_draft {
+    let new_state = state.filter(|state| *state != pr.state);
+    if let Some(is_draft) = is_draft.filter(|draft| *draft != pr.is_draft) {
+        let event_type = if is_draft {
             "pull_request_converted_to_draft"
         } else {
             "pull_request_marked_ready"
@@ -872,11 +854,28 @@ pub async fn update_pr(
             );
         }
     }
-    if state.is_some() && previous_state != updated.state {
-        let event_type = match updated.state.as_str() {
-            "open" => "pull_request_reopened",
-            "closed" => "pull_request_closed",
-            _ => "pull_request_state_changed",
+    if let Some(new_state) = new_state {
+        let closed = new_state == "closed";
+        // Everything from here on tells of a transition that is persisted: a
+        // failed write must not announce a close, nor cancel its CI.
+        if closed {
+            let payload = serde_json::json!({
+                "id": updated.id,
+                "repo_id": updated.repo_id,
+                "number": updated.number,
+                "title": updated.title,
+                "state": new_state,
+            });
+            if let Err(e) =
+                crate::webhook::service::trigger_pr_closed(&pools, updated.repo_id, &payload).await
+            {
+                tracing::warn!(error = %format!("{e:#}"), "failed to trigger PR closed webhook");
+            }
+        }
+        let event_type = if closed {
+            "pull_request_closed"
+        } else {
+            "pull_request_reopened"
         };
         if let Err(error) = rg_db::ops::pr_event_ops::record(
             db,
@@ -885,7 +884,7 @@ pub async fn update_pr(
             Some(actor_id),
             event_type,
             None,
-            serde_json::json!({"from": previous_state, "to": updated.state}),
+            serde_json::json!({"from": pr.state, "to": new_state}),
         )
         .await
         {
@@ -898,34 +897,17 @@ pub async fn update_pr(
                 "pull request state changed, but its timeline event could not be recorded"
             );
         }
-        // Announced from here, after the transition is persisted — not from the
-        // `state` match above, which runs before the UPDATE and would tell
-        // watchers about a close that a later failure rolled back.
-        let action = match updated.state.as_str() {
-            "open" => Some("reopened"),
-            "closed" => Some("closed"),
-            // A merge announces itself from `update_pr_merged`, which knows the
-            // strategy and the merge commit; a bare state write to "merged"
-            // through this path is not the merge event.
-            _ => None,
-        };
-        if let Some(action) = action {
-            announce_pr_to_watchers(
-                &pools,
-                delivery_tracker,
-                updated.repo_id,
-                repo_name,
-                Some(actor_id),
-                updated.number,
-                &updated.title,
-                action,
-            );
-        }
-        // Same placement and the same reason as the announcement above: the
-        // transition is persisted, so this cannot cancel the CI of a close a
-        // later failure rolled back. See `cancel_pull_request_ci` for why a
-        // transition to `merged` cancels too.
-        if previous_state == "open" && updated.state != "open" {
+        announce_pr_to_watchers(
+            &pools,
+            delivery_tracker,
+            updated.repo_id,
+            repo_name,
+            Some(actor_id),
+            updated.number,
+            &updated.title,
+            if closed { "closed" } else { "reopened" },
+        );
+        if closed {
             super::ci::cancel_pull_request_ci(db, &updated, "pull request left `open`").await;
         }
     }
@@ -939,11 +921,16 @@ pub async fn update_pr(
 pub struct PrDiff {
     pub base_branch: String,
     pub head_branch: String,
+    /// The commit the changes are read against: where the head left the base.
+    pub base_sha: String,
     /// The commit the changes are read from: what a reader of this diff has
     /// seen, and names when approving or merging ([`check_seen_head`]).
     pub head_sha: String,
+    /// The first files by path; see [`DiffCompleteness::files_complete`].
     pub files_changed: Vec<FileDiff>,
     pub stats: DiffStats,
+    #[serde(flatten)]
+    pub completeness: DiffCompleteness,
     /// The source no longer permits publication; this is only a held snapshot.
     pub head_source_unavailable: bool,
 }
@@ -952,9 +939,12 @@ pub struct PrDiff {
 pub struct FileDiff {
     pub path: String,
     pub status: String, // added / modified / deleted / renamed
+    /// Both are zero for a binary file, and for one that was too large to be read.
     pub additions: i64,
     pub deletions: i64,
     pub patch: Option<String>,
+    /// Why there is no `patch` and there are no `lines`, if they were left out.
+    pub patch_omitted: Option<DiffTruncation>,
     pub lines: Vec<DiffLine>,
 }
 
@@ -969,13 +959,15 @@ pub struct DiffLine {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct DiffStats {
+    /// Lines of the listed files that were read.
     pub total_additions: i64,
     pub total_deletions: i64,
+    /// All of them, listed or not.
     pub files_changed: i64,
 }
 
 // A diff can contain megabytes of patches. Bound both count and total wire
-// size, and do not retain an oversized response at all. The cache is shared
+// size. The cache is shared
 // by requests in one server process; a restart simply starts cold.
 const PR_DIFF_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const PR_DIFF_CACHE_ENTRIES: usize = 128;
@@ -1016,7 +1008,7 @@ impl<T: Clone + serde::Serialize> BoundedGitReadCache<T> {
     }
 
     fn insert(&mut self, key: DiffCacheKey, value: T) {
-        let Ok(bytes) = serde_json::to_vec(&value).map(|body| body.len()) else {
+        let Ok(bytes) = json_len(&value) else {
             return;
         };
         if bytes > PR_DIFF_CACHE_BYTES {
@@ -1381,7 +1373,7 @@ fn plombir_git_diff_revs(
 /// permission level — and it prints a renamed file as ONE entry, keyed by the
 /// new path. [`gix_diff_numstat`], which is what builds `files_changed`, walks
 /// the tree with `track_rewrites(None)` and reports the same rename as a
-/// deletion plus an addition. [`attach_patches`] joins the two halves by path,
+/// deletion plus an addition. [`PatchReader`] joins the two halves by path,
 /// so a rename made the answer disagree with itself twice over: the old path
 /// was listed with no patch at all, and the new path carried a whole-file
 /// numstat above a patch in which one line had changed.
@@ -1444,7 +1436,9 @@ fn plombir_git_patch_argv<'a>(old_rev: &'a str, new_rev: &'a str) -> [&'a str; 1
 }
 
 /// The unified diff the patch half of a pull-request diff is built from, read
-/// in one place for both call sites.
+/// in one place for all call sites and handed to `read` as git prints it: the
+/// whole of it may be larger than the server's memory. When `read` breaks off, git
+/// is stopped. `left_out` are pathspecs git is not to look at.
 ///
 /// Run through [`rg_git::invocation::local`] rather than on a bare gateway: the
 /// gateway disarms the host's environment for every child it spawns, which is
@@ -1453,18 +1447,43 @@ fn plombir_git_patch_argv<'a>(old_rev: &'a str, new_rev: &'a str) -> [&'a str; 1
 /// list is `invocation::local`'s, and reading the patch under it is what makes
 /// this half of the answer Plombir Git's own decision rather than a property of
 /// the git binary that happens to be installed.
-fn plombir_git_patch_text(
+fn plombir_git_patch_text<S: Send + 'static>(
     repo_path: &std::path::Path,
     old_rev: &str,
     new_rev: &str,
-) -> Result<String> {
+    left_out: &[String],
+    sink: S,
+    read: fn(&mut S, &[u8]) -> ControlFlow<()>,
+) -> Result<S> {
     let gateway = rg_git::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{}", e))?;
     let git = rg_git::invocation::local(gateway);
-    let patch_output = git.run(&plombir_git_patch_argv(old_rev, new_rev), Some(repo_path))?;
-    patch_output.ensure_success()?;
-    Ok(patch_output.stdout_str())
+    let mut args = plombir_git_patch_argv(old_rev, new_rev).to_vec();
+    args.push("--");
+    args.extend(left_out.iter().map(String::as_str));
+    // The output is read on a thread of its own.
+    let reading = Arc::new(Mutex::new(sink));
+    let output = git.run_into(
+        &args,
+        Some(repo_path),
+        Box::new({
+            let reading = Arc::clone(&reading);
+            move |bytes: &[u8]| {
+                let mut sink = reading.lock().unwrap_or_else(|e| e.into_inner());
+                read(&mut sink, bytes)
+            }
+        }),
+    )?;
+    // `None` is git stopped because `read` has enough, and no error. Git that
+    // ended by itself is held to its status all the same.
+    if let Some(output) = output {
+        output.ensure_success()?;
+    }
+    Ok(Arc::into_inner(reading)
+        .context("the output of git is still being read")?
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Compute diff for same-repo PR.
@@ -1495,15 +1514,23 @@ fn diff_between(
 
     // Get unified diff patch via gateway (TODO(gix): replace with gix blob-diff
     // when byte-identical output is achievable — see plan.md Phase 3)
-    let patch_text = plombir_git_patch_text(repo_path, &old_rev, &new_rev)?;
-
-    let mut files = files_changed;
-    attach_patches(&mut files, &patch_text);
+    let reader = PatchReader::new(files_changed, &stats, DIFF_LIMITS);
+    let files = plombir_git_patch_text(
+        repo_path,
+        &old_rev,
+        &new_rev,
+        &reader.left_out(),
+        reader,
+        PatchReader::read,
+    )?
+    .finish();
 
     Ok(PrDiff {
         base_branch: pr.base_branch.clone(),
         head_branch: pr.head_branch.clone(),
+        base_sha: old_rev,
         head_sha: new_rev,
+        completeness: DiffCompleteness::of(&files, &stats),
         stats,
         files_changed: files,
         head_source_unavailable: false,
@@ -1529,15 +1556,23 @@ fn compute_cross_repo_diff(
     let (files_changed, stats) = gix_diff_numstat(repo_path, old_rev.clone(), new_rev.clone())?;
 
     // Get unified diff patch via gateway (TODO(gix): replace with gix blob-diff when feasible)
-    let patch_text = plombir_git_patch_text(repo_path, &old_rev, &new_rev)?;
-
-    let mut files = files_changed;
-    attach_patches(&mut files, &patch_text);
+    let reader = PatchReader::new(files_changed, &stats, DIFF_LIMITS);
+    let files = plombir_git_patch_text(
+        repo_path,
+        &old_rev,
+        &new_rev,
+        &reader.left_out(),
+        reader,
+        PatchReader::read,
+    )?
+    .finish();
 
     Ok(PrDiff {
         base_branch: pr.base_branch.clone(),
         head_branch: pr.head_branch.clone(),
+        base_sha: old_rev,
         head_sha: new_rev,
+        completeness: DiffCompleteness::of(&files, &stats),
         stats,
         files_changed: files,
         head_source_unavailable: false,
@@ -1562,7 +1597,8 @@ pub struct Comparison {
     #[serde(flatten)]
     pub diff: PrDiff,
     pub merge_base_sha: String,
-    /// Oldest first, at most [`MAX_COMPARED_COMMITS`].
+    /// Oldest first, the newest [`MAX_COMPARED_COMMITS`] at most, and fewer if
+    /// their messages are long. A very long message is cut and ends in `…`.
     pub commits: Vec<ComparedCommit>,
     /// Every commit the head adds, including those past the cap.
     pub total_commits: usize,
@@ -1570,6 +1606,22 @@ pub struct Comparison {
 
 /// How many commits a comparison lists. The count is reported in full.
 pub const MAX_COMPARED_COMMITS: usize = 250;
+
+/// The part of a comparison that its commits may take.
+const COMPARED_COMMITS_JSON_BYTES: usize = 1024 * 1024;
+
+/// How much of a commit message a comparison shows.
+const COMPARED_MESSAGE_BYTES: usize = 64 * 1024;
+
+fn compared_message(raw: &gix::bstr::BStr) -> String {
+    let shown = &raw[..raw.len().min(COMPARED_MESSAGE_BYTES)];
+    let message = String::from_utf8_lossy(shown);
+    if shown.len() == raw.len() {
+        return message.trim_end().to_string();
+    }
+    // The cut may have gone through a character.
+    format!("{}…", message.trim_end_matches('\u{fffd}').trim_end())
+}
 
 // A comparison includes patches and commits, so share the PR diff cache's
 // bounded eviction policy. The two answer types keep separate budgets.
@@ -1696,13 +1748,18 @@ pub async fn compare_branches(
     .await
 }
 
-/// The commit id `name` stands for on one side of a comparison: the branch of
-/// that name, else the tag, else a commit whose id starts with it. `None` when
-/// none of them exists.
+/// The commit id `name` stands for on one side of a comparison: the commit with
+/// that full id, else the branch of that name, else the tag, else a commit whose
+/// id starts with it. `None` when none of them exists.
 ///
-/// A branch is looked up first so that a hex-looking branch name keeps meaning
-/// the branch, as it did when only branches were accepted.
+/// A branch comes before the start of an id, so that a hex-looking branch name
+/// keeps meaning the branch, as it did when only branches were accepted.
 fn resolve_compared_rev(repo_path: &std::path::Path, name: &str) -> Result<Option<String>> {
+    if gix::ObjectId::from_hex(name.as_bytes()).is_ok() {
+        if let Some(commit) = resolve_commit_id(repo_path, name)? {
+            return Ok(Some(commit));
+        }
+    }
     if let Some(sha) = crate::repo::service::try_get_branch_sha(repo_path, name)? {
         return Ok(Some(sha));
     }
@@ -1718,6 +1775,13 @@ fn resolve_compared_rev(repo_path: &std::path::Path, name: &str) -> Result<Optio
             .with_context(|| format!("tag '{name}' does not point at a commit"))?;
         return Ok(Some(commit.id.to_string()));
     }
+    resolve_commit_id(repo_path, name)
+}
+
+/// The commit whose id is `name` or starts with it, if clients may read it.
+fn resolve_commit_id(repo_path: &std::path::Path, name: &str) -> Result<Option<String>> {
+    let repo = rg_git::repository::open(repo_path)
+        .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
     // Shorter than four characters is not an id `git` would accept either.
     if name.len() < 4 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(None);
@@ -1771,9 +1835,24 @@ fn compare_in(
     head_rev: &str,
 ) -> Result<Comparison> {
     let (old_rev, new_rev) = plombir_git_diff_revs(repo_path, base_rev, head_rev)?;
-    let (mut files, stats) = gix_diff_numstat(repo_path, old_rev.clone(), new_rev.clone())?;
-    let patch_text = plombir_git_patch_text(repo_path, &old_rev, &new_rev)?;
-    attach_patches(&mut files, &patch_text);
+    let (files, stats) = gix_diff_numstat(repo_path, old_rev.clone(), new_rev.clone())?;
+    let reader = PatchReader::new(
+        files,
+        &stats,
+        DiffLimits {
+            json_bytes: DIFF_LIMITS.json_bytes - COMPARED_COMMITS_JSON_BYTES,
+            ..DIFF_LIMITS
+        },
+    );
+    let files = plombir_git_patch_text(
+        repo_path,
+        &old_rev,
+        &new_rev,
+        &reader.left_out(),
+        reader,
+        PatchReader::read,
+    )?
+    .finish();
 
     let repo = rg_git::repository::open(repo_path)
         .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
@@ -1782,14 +1861,19 @@ fn compare_in(
     let walk = repo
         .rev_walk([head_id])
         .with_hidden([base_id])
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(
+            gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+        ))
         .all()
         .context("starting the comparison walk")?;
     let mut commits = Vec::new();
     let mut total_commits = 0_usize;
+    let mut json_left = COMPARED_COMMITS_JSON_BYTES;
+    let mut commits_are_full = false;
     for info in walk {
         let info = info.context("walking the compared commits")?;
         total_commits += 1;
-        if commits.len() >= MAX_COMPARED_COMMITS {
+        if commits.len() >= MAX_COMPARED_COMMITS || commits_are_full {
             continue;
         }
         let commit = info.object().context("reading a compared commit")?;
@@ -1799,16 +1883,19 @@ fn compare_in(
         let date = chrono::DateTime::from_timestamp(author.seconds(), 0)
             .map(|date| date.to_rfc3339())
             .unwrap_or_default();
-        commits.push(ComparedCommit {
+        let compared = ComparedCommit {
             sha: info.id.to_string(),
-            message: commit
-                .message_raw_sloppy()
-                .to_string()
-                .trim_end()
-                .to_string(),
+            message: compared_message(commit.message_raw_sloppy()),
             author: author.name.to_string(),
             date,
-        });
+        };
+        match json_left.checked_sub(json_len(&compared)? + 1) {
+            Some(left) => {
+                json_left = left;
+                commits.push(compared);
+            }
+            None => commits_are_full = true,
+        }
     }
     // The walk is newest first; a comparison reads oldest first, like the
     // pull request it previews.
@@ -1818,7 +1905,9 @@ fn compare_in(
         diff: PrDiff {
             base_branch: base.to_string(),
             head_branch: head_branch.to_string(),
+            base_sha: old_rev.clone(),
             head_sha: new_rev,
+            completeness: DiffCompleteness::of(&files, &stats),
             files_changed: files,
             stats,
             head_source_unavailable: false,
@@ -1846,6 +1935,8 @@ pub struct CommitDiff {
     pub parent_sha: Option<String>,
     pub files_changed: Vec<FileDiff>,
     pub stats: DiffStats,
+    #[serde(flatten)]
+    pub completeness: DiffCompleteness,
 }
 
 // A commit's diff never changes — the key names both commits by id — so the
@@ -1930,19 +2021,28 @@ pub async fn commit_diff(
                 .with_context(|| format!("reading the tree of commit {parent_id}"))?,
             None => git_repo.empty_tree(),
         };
-        let (mut files, stats) = gix_tree_numstat(&git_repo, &old_tree, &new_tree)?;
+        let (files, stats) = gix_tree_numstat(&git_repo, &old_tree, &new_tree, &DIFF_LIMITS)?;
         // git knows the empty tree's id without it being stored, so the patch
         // half reads a root commit against the same empty tree as the numstat
         // half above.
         let old_rev = parent_id
             .unwrap_or_else(|| gix::ObjectId::empty_tree(git_repo.object_hash()))
             .to_string();
-        let patch_text = plombir_git_patch_text(&repo_path, &old_rev, &object_id.to_string())?;
-        attach_patches(&mut files, &patch_text);
+        let reader = PatchReader::new(files, &stats, DIFF_LIMITS);
+        let files = plombir_git_patch_text(
+            &repo_path,
+            &old_rev,
+            &object_id.to_string(),
+            &reader.left_out(),
+            reader,
+            PatchReader::read,
+        )?
+        .finish();
 
         let diff = CommitDiff {
             sha: object_id.to_string(),
             parent_sha: parent_id.map(|id| id.to_string()),
+            completeness: DiffCompleteness::of(&files, &stats),
             files_changed: files,
             stats,
         };
@@ -1955,63 +2055,17 @@ pub async fn commit_diff(
     .await
 }
 
-/// Join the file list one half of the diff produced to the patches the other
-/// half printed, and say out loud when the two do not meet.
-///
-/// The join is by path, and a key that does not match is indistinguishable
-/// from a file that legitimately has nothing to show: both leave `patch:
-/// None`, and the handle answers `200` with an answer that contradicts itself.
-/// That same near-miss has already produced two different defects — the path
-/// was spelled differently (`card_c9ecf8644e12`) and the rename model differed
-/// (`card_283b386e7091`) — and both were found by hand on a live repository
-/// because nothing in the code or the tests reacted to the join failing.
-///
-/// So the mismatch is counted in BOTH directions: a listed file no patch
-/// claimed, and a patched entry that is on nobody's list. The second direction
-/// is the one a caller cannot see at all — such an entry is dropped from the
-/// answer entirely, without even a `patch: null` to hint at it.
-///
-/// This is a detector, not a gate: the answer still goes out. While
-/// `files_changed` is built by one engine and the patch by another, there is
-/// no cheap way to make the two incapable of disagreeing — but the third cause
-/// should be found in the log rather than by probing a live git.
-fn attach_patches(files: &mut [FileDiff], unified_diff: &str) {
-    let patches = split_unified_diff(unified_diff);
-    let mut listed_without_patch: Vec<String> = Vec::new();
-    for file in files.iter_mut() {
-        match patches.get(&file.path) {
-            Some(patch) => {
-                file.lines = parse_diff_lines(patch);
-                file.patch = Some(patch.clone());
-            }
-            None => listed_without_patch.push(file.path.clone()),
-        }
-    }
-
-    let listed: std::collections::HashSet<&str> =
-        files.iter().map(|file| file.path.as_str()).collect();
-    let mut patched_without_entry: Vec<&str> = patches
-        .keys()
-        .map(String::as_str)
-        .filter(|path| !listed.contains(path))
-        .collect();
-
-    if listed_without_patch.is_empty() && patched_without_entry.is_empty() {
-        return;
-    }
-    // Both halves are unordered, so the log line is sorted — an operator
-    // comparing two occurrences reads a difference in the paths, not in a hash
-    // order.
-    listed_without_patch.sort_unstable();
-    patched_without_entry.sort_unstable();
-    tracing::warn!(
-        listed_files = files.len(),
-        patch_entries = patches.len(),
-        listed_without_patch = ?listed_without_patch,
-        patched_without_entry = ?patched_without_entry,
-        "the two halves of the pull request diff do not name the same files; \
-         the answer they build together contradicts itself"
-    );
+/// What [`PatchReader`] makes of a whole patch, with nothing left out.
+#[cfg(test)]
+fn attach_patches(files: &mut Vec<FileDiff>, unified_diff: &str) {
+    let stats = DiffStats {
+        total_additions: 0,
+        total_deletions: 0,
+        files_changed: files.len() as i64,
+    };
+    let mut reader = PatchReader::new(std::mem::take(files), &stats, DIFF_LIMITS);
+    assert!(reader.read(unified_diff.as_bytes()).is_continue());
+    *files = reader.finish();
 }
 
 /// The line without its terminator.
@@ -2150,7 +2204,7 @@ fn diff_label_path(label: &str) -> Option<String> {
     })
 }
 
-fn split_unified_diff(unified_diff: &str) -> HashMap<String, String> {
+pub(super) fn split_unified_diff(unified_diff: &str) -> HashMap<String, String> {
     let mut patches = HashMap::new();
     let mut current_path: Option<String> = None;
     let mut current_patch = String::new();
@@ -2211,7 +2265,7 @@ fn split_unified_diff(unified_diff: &str) -> HashMap<String, String> {
 /// of such lines. Excluding them here dropped the line out of its own hunk and
 /// shifted every number after it by one, which is what a review comment is
 /// anchored to — see card_aab572c59c7b.
-fn parse_diff_lines(patch: &str) -> Vec<DiffLine> {
+pub(super) fn parse_diff_lines(patch: &str) -> Vec<DiffLine> {
     let mut lines = Vec::new();
     let mut old_line = None;
     let mut new_line = None;
@@ -2449,160 +2503,269 @@ fn gix_diff_numstat(
         .peel_to_tree()
         .map_err(|_| anyhow::anyhow!("{} is not a tree-ish", new_ref))?;
 
-    gix_tree_numstat(&repo, &old_tree, &new_tree)
+    gix_tree_numstat(&repo, &old_tree, &new_tree, &DIFF_LIMITS)
+}
+
+type TreeChange<'a, 'old, 'new> = gix::object::tree::diff::Change<'a, 'old, 'new>;
+
+/// One side of a changed path: what it is, and the object it is.
+type ChangedEntry = (gix::object::tree::EntryMode, gix::ObjectId);
+
+/// Both sides of `change`, the old one only where the path was there before.
+fn changed_entries(change: &TreeChange<'_, '_, '_>) -> (Option<ChangedEntry>, ChangedEntry) {
+    use gix::object::tree::diff::Change;
+    match change {
+        Change::Addition { entry_mode, id, .. } => (None, (*entry_mode, id.detach())),
+        Change::Deletion { entry_mode, id, .. } => (None, (*entry_mode, id.detach())),
+        Change::Modification {
+            previous_entry_mode,
+            previous_id,
+            entry_mode,
+            id,
+            ..
+        } => (
+            Some((*previous_entry_mode, previous_id.detach())),
+            (*entry_mode, id.detach()),
+        ),
+        Change::Rewrite {
+            source_entry_mode,
+            source_id,
+            entry_mode,
+            id,
+            ..
+        } => (
+            Some((*source_entry_mode, source_id.detach())),
+            (*entry_mode, id.detach()),
+        ),
+    }
+}
+
+/// Whether `change` is one of a submodule.
+///
+/// `Change::diff` handles blobs and symlinks only. Two other shapes come out of a
+/// tree diff and gix rejects both with the same "Can only diff blobs and links" —
+/// but they need opposite handling.
+///
+/// A directory is dropped by [`for_each_changed_file`]: it has no blob
+/// representation, and the leaf children that follow it are the file-level changes
+/// we expose to callers.
+///
+/// A submodule is recorded as a gitlink (mode `160000`) and has no children — it
+/// IS the leaf. git reports it as a changed path spelled `Subproject commit <sha>`,
+/// so it is kept, and counted without a blob diff.
+///
+/// Both sides are inspected, so a path that changes shape — `file -> submodule`
+/// and back — is classified by the side that cannot be diffed rather than by the
+/// other one.
+fn is_submodule_change(change: &TreeChange<'_, '_, '_>) -> bool {
+    let (old, new) = changed_entries(change);
+    std::iter::once(new)
+        .chain(old)
+        .any(|(mode, _)| mode.is_commit())
+}
+
+/// Call `each` with every file and submodule that differs between two trees, in no
+/// particular order. Reads trees only.
+fn for_each_changed_file(
+    old_tree: &gix::Tree<'_>,
+    new_tree: &gix::Tree<'_>,
+    mut each: impl FnMut(TreeChange<'_, '_, '_>),
+) -> Result<()> {
+    let mut platform = old_tree.changes()?;
+    platform.options(|opts| {
+        opts.track_rewrites(None);
+    });
+    platform
+        .for_each_to_obtain_tree(
+            new_tree,
+            |change| -> gix::Result<std::ops::ControlFlow<()>> {
+                let (old, new) = changed_entries(&change);
+                // The gitlink is asked about first: a `directory -> submodule`
+                // change carries both shapes at once, and dropping it as a
+                // directory would lose the only event that path ever gets.
+                let is_directory = !is_submodule_change(&change)
+                    && std::iter::once(new)
+                        .chain(old)
+                        .any(|(mode, _)| mode.is_tree());
+                if !is_directory {
+                    each(change);
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )
+        .map_err(anyhow::Error::from)
+        .context("tree-diff failed")?;
+    Ok(())
+}
+
+/// Every path that differs between two commits of `repo_path`, for a reader that
+/// has to know them all: a [`PrDiff`] lists only so many.
+pub async fn changed_paths(
+    repo_path: &std::path::Path,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<Vec<String>> {
+    let repo_path = repo_path.to_path_buf();
+    let revs = [base_sha.to_string(), head_sha.to_string()];
+    crate::blocking::run_blocking_git("listing the changed files", move || {
+        let repo = rg_git::repository::open(&repo_path)
+            .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
+        let tree_of = |rev: &str| -> Result<gix::Tree<'_>> {
+            repo.rev_parse_single(rev)
+                .with_context(|| format!("ref not found: {rev}"))?
+                .object()?
+                .peel_to_tree()
+                .map_err(|_| anyhow::anyhow!("{rev} is not a tree-ish"))
+        };
+        let mut paths = Vec::new();
+        for_each_changed_file(&tree_of(&revs[0])?, &tree_of(&revs[1])?, |change| {
+            paths.push(change.location().to_string());
+        })?;
+        Ok(paths)
+    })
+    .await
 }
 
 /// The numstat half of [`gix_diff_numstat`], between two trees already in
 /// hand — which is what lets a root commit be read against the empty tree,
 /// a tree no ref names.
+///
+/// Lists the first files by path, the order git prints them in, and as many as
+/// `limits` allow: `stats.files_changed` counts the others too. A listed file that
+/// is too large to be read has no line counts and says so in `patch_omitted`.
 fn gix_tree_numstat(
     repo: &gix::Repository,
     old_tree: &gix::Tree<'_>,
     new_tree: &gix::Tree<'_>,
+    limits: &DiffLimits,
 ) -> Result<(Vec<FileDiff>, DiffStats)> {
     use gix::bstr::ByteSlice;
+    use gix::object::tree::diff::{Change, ChangeDetached};
+    use gix::prelude::TreeDiffChangeExt;
 
-    let mut platform = old_tree.changes()?;
-    platform.options(|opts| {
-        opts.track_rewrites(None);
-    });
+    // Only the first ones are kept while the trees are walked. A number behind the
+    // path keeps two changes of one path apart.
+    let mut changes: BTreeMap<(Vec<u8>, i64), ChangeDetached> = BTreeMap::new();
+    let mut files_changed = 0i64;
+    for_each_changed_file(old_tree, new_tree, |change| {
+        files_changed += 1;
+        let location: &[u8] = change.location();
+        if changes.len() >= limits.files
+            && changes
+                .last_key_value()
+                .is_none_or(|((last, _), _)| last.as_slice() <= location)
+        {
+            return;
+        }
+        changes.insert((location.to_vec(), files_changed), change.detach());
+        if changes.len() > limits.files {
+            changes.pop_last();
+        }
+    })?;
 
-    let mut files = Vec::new();
+    let mut files: Vec<FileDiff> = Vec::with_capacity(changes.len());
     let mut total_additions = 0i64;
     let mut total_deletions = 0i64;
-
+    // Half of the answer may be paths, so that some of it is left for patches.
+    let mut listed_json = limits.json_bytes / 2;
+    let mut readable_bytes = limits.read_bytes;
+    let mut is_full = false;
     let mut resource_cache = plombir_git_diff_resource_cache(repo)?;
 
-    let file_count;
-    {
-        let files_ref = &mut files;
-        let total_add_ref = &mut total_additions;
-        let total_del_ref = &mut total_deletions;
+    for change in changes.values() {
+        let change = change.attach(repo, repo);
+        let location = change.location().to_str_lossy().into_owned();
+        let status = match &change {
+            Change::Addition { .. } => "added",
+            Change::Deletion { .. } => "deleted",
+            _ => "modified",
+        };
+        let mut file = FileDiff {
+            path: location.clone(),
+            status: status.to_string(),
+            additions: 0,
+            deletions: 0,
+            patch: None,
+            patch_omitted: None,
+            lines: Vec::new(),
+        };
+        match listed_json.checked_sub(json_len(&file)? + 1) {
+            Some(left) => listed_json = left,
+            None => break,
+        }
 
-        platform
-            .for_each_to_obtain_tree(
-                new_tree,
-                |change| -> gix::Result<std::ops::ControlFlow<()>> {
-                    // `Change::diff` handles blobs and symlinks only. Two other
-                    // shapes reach this callback and gix rejects both with the
-                    // same "Can only diff blobs and links" — but they need
-                    // opposite handling.
-                    //
-                    // A directory is dropped: it has no blob representation, and
-                    // the leaf children that follow it are the file-level
-                    // changes we expose to callers.
-                    //
-                    // A submodule is recorded as a gitlink (mode `160000`) and
-                    // has no children — it IS the leaf. git reports it as a
-                    // changed path spelled `Subproject commit <sha>`, so it is
-                    // kept and line-counted below without a blob diff.
-                    //
-                    // Both sides are inspected, so a path that changes shape —
-                    // `file -> submodule` and back — is classified by the side
-                    // that cannot be diffed rather than by the other one.
-                    let (previous_mode, entry_mode) = match &change {
-                        gix::object::tree::diff::Change::Addition { entry_mode, .. }
-                        | gix::object::tree::diff::Change::Deletion { entry_mode, .. } => {
-                            (None, *entry_mode)
-                        }
-                        gix::object::tree::diff::Change::Modification {
-                            previous_entry_mode,
-                            entry_mode,
-                            ..
-                        } => (Some(*previous_entry_mode), *entry_mode),
-                        gix::object::tree::diff::Change::Rewrite {
-                            source_entry_mode,
-                            entry_mode,
-                            ..
-                        } => (Some(*source_entry_mode), *entry_mode),
-                    };
-                    let sides = || std::iter::once(entry_mode).chain(previous_mode);
-                    // The gitlink is asked about first: a `directory -> submodule`
-                    // change carries both shapes at once, and dropping it as a
-                    // directory would lose the only event that path ever gets.
-                    let is_submodule = sides().any(|mode| mode.is_commit());
-                    if !is_submodule && sides().any(|mode| mode.is_tree()) {
-                        return Ok(std::ops::ControlFlow::Continue(()));
+        if is_submodule_change(&change) {
+            // git renders a gitlink as a one-line text file holding
+            // `Subproject commit <sha>`, and `git diff --numstat` counts that
+            // line: `1 0` for an added submodule, `0 1` for a removed one, `1 1`
+            // for a moved pointer. This function stands in for that command, and
+            // the patch attached to this very entry carries exactly that one line
+            // — a zero numstat would contradict it.
+            //
+            // The approximation is a path that swaps shape. For a three-line file
+            // replacing a gitlink git prints `3 1`, while this reports `1 1`: the
+            // blob side cannot be line-counted without the very diff gix refuses
+            // to run for the gitlink side, so only the pointer line is counted. An
+            // entry with an approximate count still beats the whole diff failing,
+            // and the patch attached to it is git's own, so the reader sees every
+            // line.
+            (file.additions, file.deletions) = match &change {
+                Change::Addition { .. } => (1, 0),
+                Change::Deletion { .. } => (0, 1),
+                _ => (1, 1),
+            };
+            if is_full {
+                file.patch_omitted = Some(DiffTruncation::DiffTooLarge);
+            }
+        } else {
+            let (old, new) = changed_entries(&change);
+            let mut largest = 0u64;
+            let mut both = 0u64;
+            for (_, id) in std::iter::once(new).chain(old) {
+                let size = repo
+                    .find_header(id)
+                    .with_context(|| format!("failed to look up changed blob: {location}"))?
+                    .size();
+                largest = largest.max(size);
+                both = both.saturating_add(size);
+            }
+            if largest > limits.blob_bytes {
+                file.patch_omitted = Some(DiffTruncation::FileTooLarge);
+            } else if is_full || both > readable_bytes {
+                // Nor is any later file read, however small: git prints the
+                // patches in this order, and reading it ends here too.
+                is_full = true;
+                file.patch_omitted = Some(DiffTruncation::DiffTooLarge);
+            } else {
+                readable_bytes -= both;
+                // Only `Ok(None)` means "this file has no line count" — gix
+                // answers that for a binary blob, and a zero numstat is the right
+                // report for it. An `Err` from either step means we could not read
+                // or diff the blob at all; swallowing it here would publish an
+                // unreadable file as an unchanged one.
+                let counted = change
+                    .diff(&mut resource_cache)
+                    .with_context(|| format!("failed to diff changed blob: {location}"))
+                    .and_then(|mut diff| {
+                        diff.line_counts().with_context(|| {
+                            format!("failed to count changed lines of blob: {location}")
+                        })
+                    })?;
+                if let Some(counts) = counted {
+                    file.additions = counts.insertions as i64;
+                    file.deletions = counts.removals as i64;
+                    // All of a new or deleted text is in its patch.
+                    if old.is_none() && largest > limits.file_patch_bytes as u64 {
+                        file.patch_omitted = Some(DiffTruncation::FileTooLarge);
                     }
+                }
+                resource_cache.clear_resource_cache_keep_allocation();
+            }
+        }
 
-                    let location = change.location().to_str_lossy().to_string();
-
-                    let (additions, deletions) = if is_submodule {
-                        // git renders a gitlink as a one-line text file holding
-                        // `Subproject commit <sha>`, and `git diff --numstat`
-                        // counts that line: `1 0` for an added submodule, `0 1`
-                        // for a removed one, `1 1` for a moved pointer. This
-                        // function stands in for that command, and the patch
-                        // attached to this very entry carries exactly that one
-                        // line — a zero numstat would contradict it.
-                        //
-                        // The approximation is a path that swaps shape. For a
-                        // three-line file replacing a gitlink git prints `3 1`,
-                        // while this reports `1 1`: the blob side cannot be
-                        // line-counted without the very diff gix refuses to run
-                        // for the gitlink side, so only the pointer line is
-                        // counted. An entry with an approximate count still
-                        // beats the whole diff failing, and the patch attached
-                        // to it is git's own, so the reader sees every line.
-                        match &change {
-                            gix::object::tree::diff::Change::Addition { .. } => (1, 0),
-                            gix::object::tree::diff::Change::Deletion { .. } => (0, 1),
-                            _ => (1, 1),
-                        }
-                    } else {
-                        // Only `Ok(None)` means "this file has no line count" —
-                        // gix answers that for a binary blob, and a zero numstat
-                        // is the right report for it. An `Err` from either step
-                        // means we could not read or diff the blob at all;
-                        // swallowing it here would publish an unreadable file as
-                        // an unchanged one.
-                        let counted = change
-                            .diff(&mut resource_cache)
-                            .with_context(|| format!("failed to diff changed blob: {location}"))
-                            .and_then(|mut diff| {
-                                diff.line_counts().with_context(|| {
-                                    format!("failed to count changed lines of blob: {location}")
-                                })
-                            })
-                            // The callback answers in gix's error type. An
-                            // `io::Error` carries the whole context chain there.
-                            .map_err(|error| {
-                                gix::Error::from_error(std::io::Error::other(error))
-                            })?;
-                        match counted {
-                            Some(counts) => (counts.insertions as i64, counts.removals as i64),
-                            None => (0, 0),
-                        }
-                    };
-
-                    let status = match &change {
-                        gix::object::tree::diff::Change::Addition { .. } => "added",
-                        gix::object::tree::diff::Change::Deletion { .. } => "deleted",
-                        _ => "modified",
-                    };
-
-                    *total_add_ref += additions;
-                    *total_del_ref += deletions;
-
-                    files_ref.push(FileDiff {
-                        path: location,
-                        status: status.to_string(),
-                        additions,
-                        deletions,
-                        patch: None,
-                        lines: Vec::new(),
-                    });
-
-                    resource_cache.clear_resource_cache_keep_allocation();
-                    Ok(std::ops::ControlFlow::Continue(()))
-                },
-            )
-            // Kept as a `source` instead of interpolated, so the per-file
-            // context raised above survives into `{err:#}`.
-            .map_err(anyhow::Error::from)
-            .context("tree-diff failed")?;
-
-        file_count = files.len() as i64;
+        total_additions += file.additions;
+        total_deletions += file.deletions;
+        files.push(file);
     }
 
     Ok((
@@ -2610,7 +2773,7 @@ fn gix_tree_numstat(
         DiffStats {
             total_additions,
             total_deletions,
-            files_changed: file_count,
+            files_changed,
         },
     ))
 }
@@ -2686,6 +2849,151 @@ mod diff_tests {
         let text = files.iter().find(|f| f.path == "src/lib.rs").unwrap();
         assert_eq!((text.additions, text.deletions), (1, 0));
         assert_eq!((stats.total_additions, stats.total_deletions), (1, 0));
+    }
+
+    /// `main` → `feature`, where the feature commit adds `files`.
+    fn repo_that_adds(files: &[(&str, &str)]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let (dir, work) = repo_with_a_text_and_a_binary_change();
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        git.run_or_bail(&["checkout", "-q", "-B", "feature", "main"], Some(&work))
+            .unwrap();
+        for (path, content) in files {
+            let path = work.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        git.run_or_bail(&["add", "."], Some(&work)).unwrap();
+        git.run_or_bail(&["commit", "-qm", "add"], Some(&work))
+            .unwrap();
+        (dir, work)
+    }
+
+    fn numstat_within(
+        work: &std::path::Path,
+        limits: DiffLimits,
+    ) -> Result<(Vec<FileDiff>, DiffStats)> {
+        let repo = rg_git::repository::open(work)?;
+        let tree = |branch: &str| {
+            repo.rev_parse_single(branch)
+                .unwrap()
+                .object()
+                .unwrap()
+                .peel_to_tree()
+                .unwrap()
+        };
+        let (base, head) = (tree("refs/heads/main"), tree("refs/heads/feature"));
+        gix_tree_numstat(&repo, &base, &head, &limits)
+    }
+
+    fn forget_blob(work: &std::path::Path, path: &str) {
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let output = git
+            .run(&["rev-parse", &format!("feature:{path}")], Some(work))
+            .unwrap();
+        let oid = output.stdout_str().trim().to_string();
+        std::fs::remove_file(work.join(".git/objects").join(&oid[..2]).join(&oid[2..])).unwrap();
+    }
+
+    /// Listed are the first files in the order git prints them, `a-b` before
+    /// `a/x`; the others are counted, and nothing of theirs is read.
+    #[test]
+    fn the_first_files_are_listed_and_all_are_counted() {
+        let (_dir, work) = repo_that_adds(&[
+            ("b.txt", "b\n"),
+            ("a/x.txt", "x\n"),
+            ("a-b.txt", "ab\n"),
+            ("a/y.txt", "y\n"),
+        ]);
+        forget_blob(&work, "a/y.txt");
+        forget_blob(&work, "b.txt");
+
+        let (files, stats) = numstat_within(
+            &work,
+            DiffLimits {
+                files: 2,
+                ..DIFF_LIMITS
+            },
+        )
+        .unwrap();
+
+        let listed: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(listed, ["a-b.txt", "a/x.txt"]);
+        assert_eq!(stats.files_changed, 4);
+        assert_eq!(stats.total_additions, 2);
+        let whole = DiffCompleteness::of(&files, &stats);
+        assert!(!whole.files_complete);
+        assert_eq!(whole.truncation_reason, Some(DiffTruncation::TooManyFiles));
+    }
+
+    #[tokio::test]
+    async fn every_changed_path_can_be_had() {
+        let (_dir, work) = repo_that_adds(&[("b.txt", "b\n"), ("a/x.txt", "x\n")]);
+        let mut paths = changed_paths(&work, "refs/heads/main", "refs/heads/feature")
+            .await
+            .unwrap();
+        paths.sort_unstable();
+        assert_eq!(paths, ["a/x.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn a_file_past_the_limits_has_no_counts_and_says_why() {
+        let large = "line\n".repeat(100);
+        let files = [
+            ("a.txt", "a\n"),
+            ("b.txt", large.as_str()),
+            ("c.txt", "c\n"),
+            ("d.txt", ""),
+        ];
+        let (_dir, work) = repo_that_adds(&files);
+        let reasons = |limits: DiffLimits| {
+            let (files, _) = numstat_within(&work, limits).unwrap();
+            files
+                .into_iter()
+                .map(|file| (file.additions, file.patch_omitted))
+                .collect::<Vec<_>>()
+        };
+        let too_large = Some(DiffTruncation::FileTooLarge);
+        let full = Some(DiffTruncation::DiffTooLarge);
+
+        assert_eq!(
+            reasons(DIFF_LIMITS),
+            [(1, None), (100, None), (1, None), (0, None)]
+        );
+        // Not read at all.
+        assert_eq!(
+            reasons(DiffLimits {
+                blob_bytes: 499,
+                ..DIFF_LIMITS
+            }),
+            [(1, None), (0, too_large), (1, None), (0, None)]
+        );
+        // Read and counted; its patch could only be longer.
+        assert_eq!(
+            reasons(DiffLimits {
+                file_patch_bytes: 499,
+                ..DIFF_LIMITS
+            }),
+            [(1, None), (100, too_large), (1, None), (0, None)]
+        );
+        // `c.txt` would fit by itself, but git gets to it after `b.txt`.
+        assert_eq!(
+            reasons(DiffLimits {
+                read_bytes: 499,
+                ..DIFF_LIMITS
+            }),
+            [(1, None), (0, full), (0, full), (0, full)]
+        );
+        // Paths alone may fill the answer too.
+        let (files, stats) = numstat_within(
+            &work,
+            DiffLimits {
+                json_bytes: 400,
+                ..DIFF_LIMITS
+            },
+        )
+        .unwrap();
+        assert!((1..4).contains(&files.len()), "{files:?}");
+        assert_eq!(stats.files_changed, 4);
     }
 
     /// The defect half: with `.diff(..).ok()` / `.line_counts().ok().flatten()`
@@ -3070,6 +3378,7 @@ mod diff_tests {
             additions: 0,
             deletions: 0,
             patch: None,
+            patch_omitted: None,
             lines: Vec::new(),
         }
     }
@@ -3933,6 +4242,66 @@ mod diff_configuration_ownership_tests {
         (counted("addition"), counted("deletion"))
     }
 
+    /// The whole of the patch a pull request is built from.
+    fn published_patch(worktree: &Path) -> anyhow::Result<String> {
+        let patch = super::plombir_git_patch_text(
+            worktree,
+            BASE_REV,
+            HEAD_REV,
+            &[],
+            Vec::new(),
+            |patch: &mut Vec<u8>, bytes| {
+                patch.extend_from_slice(bytes);
+                std::ops::ControlFlow::Continue(())
+            },
+        )?;
+        Ok(String::from_utf8_lossy(&patch).into_owned())
+    }
+
+    /// The reader has enough of a patch that git, on its own, failed to finish:
+    /// the failure is git's and is told, whatever the reader had in mind.
+    #[test]
+    fn git_that_failed_is_an_error_even_to_a_reader_that_has_enough() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let worktree = init_fixture(dir.path());
+        for (branch, content) in [("main", "before\n"), ("feature", "after\n")] {
+            if branch != "main" {
+                git(&worktree, &["checkout", "-q", "-b", branch]);
+            }
+            for file in ["a.txt", "b.txt"] {
+                std::fs::write(worktree.join(file), format!("{file} {content}")).expect("a blob");
+            }
+            git(&worktree, &["add", "-A"]);
+            git(&worktree, &["commit", "-q", "-m", branch]);
+        }
+        let lost = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .expect("git gateway must initialize")
+            .run(&["rev-parse", "feature:b.txt"], Some(&worktree))
+            .expect("git must run")
+            .stdout_str();
+        let (directory, file) = lost.trim().split_at(2);
+        std::fs::remove_file(worktree.join(".git/objects").join(directory).join(file))
+            .expect("the blob is a loose object");
+
+        let error = super::plombir_git_patch_text(
+            &worktree,
+            "main",
+            "feature",
+            &[],
+            Vec::new(),
+            |patch: &mut Vec<u8>, bytes| {
+                patch.extend_from_slice(bytes);
+                // Git writes what it has as it fails; let it get there.
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::ops::ControlFlow::Break(())
+            },
+        )
+        .map(|patch| String::from_utf8_lossy(&patch).into_owned())
+        .expect_err("git could not read a blob");
+        assert!(format!("{error:#}").contains("unable to read"), "{error:#}");
+    }
+
     /// Run one patch argv straight off the gateway, with nothing else stated.
     ///
     /// The gateway disarms the host's environment whatever it is handed, which
@@ -4030,8 +4399,7 @@ mod diff_configuration_ownership_tests {
             "the patch argv does not state its path prefixes on its own:\n{stated}"
         );
 
-        let patch = super::plombir_git_patch_text(&worktree, BASE_REV, HEAD_REV)
-            .expect("Plombir Git reads this fixture");
+        let patch = published_patch(&worktree).expect("Plombir Git reads this fixture");
         assert_eq!(
             patch_numstat(&patch),
             MYERS_NUMSTAT,
@@ -4084,8 +4452,7 @@ mod diff_configuration_ownership_tests {
              so this test would stay green with the bug in place:\n{control}"
         );
 
-        let patch = super::plombir_git_patch_text(&worktree, BASE_REV, HEAD_REV)
-            .expect("Plombir Git reads this fixture");
+        let patch = published_patch(&worktree).expect("Plombir Git reads this fixture");
         assert!(
             !patch.contains("Binary files"),
             "a `core.attributesFile` written into the repository configuration silenced the \
@@ -4547,7 +4914,7 @@ pub async fn enable_auto_merge(
                 .await?
                 .ok_or_else(|| crate::error::not_found("pull request"))?;
 
-            if current.state != "open" {
+            if current.state != "open" || current.was_merged() {
                 return Err(crate::error::conflict(
                     "auto-merge can only be enabled for an open pull request",
                 ));
@@ -4808,6 +5175,9 @@ pub async fn head_mover_keeps_merge_consent(
     }
 }
 
+/// How often an auto-merge goes for a base branch that others keep moving.
+const AUTO_MERGE_ATTEMPTS: u32 = 5;
+
 /// Attempt an enabled auto-merge. A protection rule that refused is returned as
 /// a pending outcome, while a rule that could not be *checked* — and every other
 /// Git/DB failure — remains an error: "not yet" and "unknown" are different
@@ -4830,7 +5200,7 @@ pub async fn try_auto_merge(
             merge: None,
         });
     }
-    if pr.state != "open" || pr.is_draft {
+    if pr.state != "open" || pr.was_merged() || pr.is_draft {
         return Ok(AutoMergeOutcome {
             status: "pending".into(),
             reason: Some("pull request is not open and ready for review".into()),
@@ -4915,34 +5285,45 @@ pub async fn try_auto_merge(
     // detached post-push hook, so the row lags the ref by design — and merging
     // that tip would merge a commit nothing above ever looked at
     // (card_9ff26bb95dc9).
-    let merge = match merge_pr(
-        &pools,
-        repo_root,
-        owner,
-        repo_name,
-        number,
-        actor_id,
-        strategy,
-        pr.head_sha.as_deref(),
-        None,
-        storage_limits,
-    )
-    .await
-    {
-        Ok(merge) => merge,
-        Err(error) => {
-            if let Err(restore_error) = pull_request_ops::restore_auto_merge(db, &pr).await {
-                tracing::error!(pr_id = pr.id, %restore_error, "failed to restore auto-merge after merge error");
-            }
-            if operation_lock::is_busy(&error) {
-                return Ok(AutoMergeOutcome {
-                    status: "pending".into(),
-                    reason: crate::error::client_facing_message(&error),
-                    merge: None,
-                });
-            }
-            return Err(error);
+    let mut attempts = 1;
+    let merge = loop {
+        let error = match merge_pr(
+            &pools,
+            repo_root,
+            owner,
+            repo_name,
+            number,
+            actor_id,
+            strategy,
+            pr.head_sha.as_deref(),
+            None,
+            storage_limits,
+        )
+        .await
+        {
+            Ok(merge) => break merge,
+            Err(error) => error,
+        };
+        if let Err(restore_error) = pull_request_ops::restore_auto_merge(db, &pr).await {
+            tracing::error!(pr_id = pr.id, %restore_error, "failed to restore auto-merge after merge error");
         }
+        // Whatever woke this up does so once, so nobody else would try again.
+        // Claimed anew, because it may have been called off by now.
+        if lost_the_base(&error)
+            && attempts < AUTO_MERGE_ATTEMPTS
+            && pull_request_ops::claim_auto_merge(db, &pr).await?
+        {
+            attempts += 1;
+            continue;
+        }
+        if operation_lock::is_busy(&error) {
+            return Ok(AutoMergeOutcome {
+                status: "pending".into(),
+                reason: crate::error::client_facing_message(&error),
+                merge: None,
+            });
+        }
+        return Err(error);
     };
     Ok(AutoMergeOutcome {
         status: "merged".into(),
@@ -5136,7 +5517,7 @@ pub async fn merge_pr(
 ) -> Result<MergeResult> {
     let pools = db.owned();
     let db = pools.read();
-    let mut pr = get_pr(db, owner, repo_name, number).await?;
+    let pr = get_pr(db, owner, repo_name, number).await?;
 
     let actor = rg_db::ops::user_ops::find_by_id(db, actor_id).await?;
     if actor.is_none_or(|actor| !actor.is_usable()) {
@@ -5154,17 +5535,49 @@ pub async fn merge_pr(
     // moves the branch too: a merge is somebody else's to look after only when
     // nobody holds this.
     let lock = operation_lock::take(repo_root, Subject::Merge(pr.id)).await?;
-    // Whoever held it before may have changed the row.
-    pr = get_pr(db, owner, repo_name, number).await?;
+    lock.scope(merge_under_lock(
+        &pools,
+        repo_root,
+        owner,
+        repo_name,
+        number,
+        actor_id,
+        strategy,
+        expected_head_sha,
+        delivery_tracker,
+        storage_limits,
+        &lock,
+    ))
+    .await
+}
+
+/// [`merge_pr`] for somebody who may merge, in the scope of `lock`.
+#[allow(clippy::too_many_arguments)]
+async fn merge_under_lock(
+    pools: &crate::db::Db,
+    repo_root: &std::path::Path,
+    owner: &str,
+    repo_name: &str,
+    number: i64,
+    actor_id: i64,
+    strategy: MergeStrategy,
+    expected_head_sha: Option<&str>,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+    storage_limits: &crate::storage_quota::StorageLimits,
+    lock: &OperationLock,
+) -> Result<MergeResult> {
+    let db = pools.read();
+    // Whoever held the lock before may have changed the row.
+    let mut pr = get_pr(db, owner, repo_name, number).await?;
     if pr.state == "merging" {
         match settle_interrupted_merge(
-            &pools,
+            pools,
             repo_root,
             owner,
             repo_name,
             &pr,
             delivery_tracker,
-            &lock,
+            lock,
         )
         .await?
         {
@@ -5173,6 +5586,9 @@ pub async fn merge_pr(
             Interrupted::Unknown => return Err(crate::error::conflict(UNKNOWN_MERGE)),
             Interrupted::Reopened => pr = get_pr(db, owner, repo_name, number).await?,
         }
+    }
+    if restore_merged(db, &pr).await? {
+        pr = get_pr(db, owner, repo_name, number).await?;
     }
 
     // These three are states, not bad requests: the caller asked for a merge
@@ -5207,7 +5623,7 @@ pub async fn merge_pr(
         reconcile_pinned_head(&pr, expected_head_sha, verdict.judged_head_sha.as_deref())?;
 
     let repo_path = repo_root.join(format!("{owner}/{repo_name}.git"));
-    super::held_commits::forget_merge_attempts(&repo_path, pr.id, &lock)
+    super::held_commits::forget_merge_attempts(&repo_path, pr.id)
         .await
         .context("forget what an earlier attempt to merge left")?;
     if !pull_request_ops::claim_merge(db, pr.id, strategy.as_str()).await? {
@@ -5217,7 +5633,7 @@ pub async fn merge_pr(
     }
 
     let attempt = merge_claimed_pr(
-        &pools,
+        pools,
         repo_root,
         owner,
         repo_name,
@@ -5227,7 +5643,6 @@ pub async fn merge_pr(
         pinned_head.as_deref(),
         delivery_tracker,
         storage_limits,
-        &lock,
     )
     .await;
     let result = match attempt {
@@ -5255,13 +5670,12 @@ pub async fn merge_pr(
                     "a merge failed after its commit had reached the base branch; finishing it"
                 );
                 update_pr_merged(
-                    &pools,
+                    pools,
                     owner,
                     repo_name,
                     pr,
-                    landed.merge,
+                    landed,
                     strategy,
-                    landed.base,
                     delivery_tracker,
                 )
                 .await?
@@ -5318,16 +5732,7 @@ async fn settle_interrupted_merge(
     _lock: &OperationLock,
 ) -> Result<Interrupted> {
     let repo_path = repo_root.join(format!("{owner}/{repo_name}.git"));
-    // Versions up to v0.4.6 put neither the strategy into their claim nor a word
-    // about the merge anywhere else.
-    let recorded = pr.merge_strategy.as_deref();
-    let outcome = match recorded {
-        None => MergeOutcome::Unknown,
-        Some(_) => super::held_commits::merge_outcome(&repo_path, pr)
-            .await
-            .context("find out whether an interrupted merge took place")?,
-    };
-    let landed = match outcome {
+    let landed = match claimed_merge_outcome(&repo_path, pr).await? {
         MergeOutcome::Landed(landed) => landed,
         MergeOutcome::NotPublished => {
             pull_request_ops::restore_merge_claim(pools.read(), pr.id).await?;
@@ -5344,12 +5749,14 @@ async fn settle_interrupted_merge(
             return Ok(Interrupted::Unknown);
         }
     };
-    let strategy = recorded
+    let strategy = pr
+        .merge_strategy
+        .as_deref()
         .and_then(|strategy| MergeStrategy::parse(strategy).ok())
         .unwrap_or(MergeStrategy::Merge);
     // Unlike the merge itself, this is tried again and again, so it says nothing
     // to anybody before the row stands: each attempt would say it once more.
-    let row = merged_row(pr.clone(), &landed.merge, strategy, landed.base.as_deref());
+    let row = merged_row(pr.clone(), &landed, strategy);
     let row = match save_merged_row(pools.read(), pr.clone(), &row).await {
         Ok(row) => row,
         Err(error) => {
@@ -5378,8 +5785,64 @@ async fn settle_interrupted_merge(
     Ok(Interrupted::Merged(Box::new(merged)))
 }
 
+/// What became of the merge that `pr` is `merging` for, if nobody is at work on
+/// it any more.
+async fn claimed_merge_outcome(
+    repo_path: &std::path::Path,
+    pr: &PullRequest,
+) -> Result<MergeOutcome> {
+    // Versions up to v0.4.6 put neither the strategy into their claim nor a word
+    // about the merge anywhere else.
+    if pr.merge_strategy.is_none() {
+        return Ok(MergeOutcome::Unknown);
+    }
+    super::held_commits::merge_outcome(repo_path, pr)
+        .await
+        .context("find out whether an interrupted merge took place")
+}
+
+/// Whether `pr` stays `merging` until a person closes or opens it
+/// ([`UNKNOWN_MERGE`]). Every other merge ends by itself: somebody is at work on
+/// it, or the server finds out what became of it.
+pub async fn merge_is_undecided(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    repository: &repo_entity::Model,
+    pr: &PullRequest,
+) -> Result<bool> {
+    if pr.state != "merging" {
+        return Ok(false);
+    }
+    let namespace = repository_namespace(db, repository).await?;
+    let repo_path = repo_root.join(format!("{namespace}/{}.git", repository.name));
+    // A merge under way looks undecided for the moment in which it moves the
+    // branch. The lock is asked for only then: while it is held here, whoever
+    // wants to settle the merge is refused.
+    if !matches!(
+        claimed_merge_outcome(&repo_path, pr).await?,
+        MergeOutcome::Unknown
+    ) {
+        return Ok(false);
+    }
+    let _lock = match operation_lock::take(repo_root, Subject::Merge(pr.id)).await {
+        Ok(lock) => lock,
+        Err(error) if operation_lock::is_busy(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // It may have ended between the two questions.
+    let Some(pr) = pull_request_ops::find_by_id(db, pr.id).await? else {
+        return Ok(false);
+    };
+    Ok(pr.state == "merging"
+        && matches!(
+            claimed_merge_outcome(&repo_path, &pr).await?,
+            MergeOutcome::Unknown
+        ))
+}
+
 /// Settle the merges on the instance that nobody is at work on any more, and
-/// return the base-branch moves whose hooks may never have run.
+/// return the base-branch moves whose hooks may never have run. Pull requests
+/// that were merged and say something else are put right too.
 pub async fn settle_stale_merges(
     db: &impl crate::db::DbPools,
     repo_root: &std::path::Path,
@@ -5387,14 +5850,27 @@ pub async fn settle_stale_merges(
 ) -> Result<Vec<MergedRef>> {
     let pools = db.owned();
     let mut moved = Vec::new();
-    for pr in pull_request_ops::list_merging(pools.read()).await? {
+    let mut unsettled: Vec<i64> = pull_request_ops::list_merging(pools.read())
+        .await?
+        .into_iter()
+        .map(|pr| pr.id)
+        .collect();
+    unsettled.extend(pull_request_ops::list_merged_in_another_state(pools.read()).await?);
+    for pr_id in unsettled {
         let settled: Result<Option<MergedRef>> = async {
-            let Some(lock) = operation_lock::attempt(repo_root, Subject::Merge(pr.id)).await?
+            let Some(lock) = operation_lock::attempt(repo_root, Subject::Merge(pr_id)).await?
             else {
                 return Ok(None);
             };
-            let settled =
-                settle_under_lock(&pools, repo_root, pr.id, delivery_tracker, &lock).await?;
+            let settled = lock
+                .scope(settle_under_lock(
+                    &pools,
+                    repo_root,
+                    pr_id,
+                    delivery_tracker,
+                    &lock,
+                ))
+                .await?;
             Ok(match settled {
                 Some(Interrupted::Merged(merged)) => merged.base_ref_update,
                 Some(Interrupted::Unsaved(error)) => return Err(error),
@@ -5405,7 +5881,7 @@ pub async fn settle_stale_merges(
         match settled {
             Ok(update) => moved.extend(update),
             Err(error) => tracing::error!(
-                pr_id = pr.id,
+                pr_id,
                 error = %format!("{error:#}"),
                 "could not settle an interrupted merge; it is tried again"
             ),
@@ -5414,8 +5890,29 @@ pub async fn settle_stale_merges(
     Ok(moved)
 }
 
-/// [`settle_interrupted_merge`] of a pull request read again under `lock`.
-/// Nothing if it is not `merging` any more.
+/// Make the state of `pr` say that it was merged, if it was and an earlier
+/// version wrote another one over it. Nothing is announced: that was done when it
+/// was merged. The caller holds the lock of its merge. Returns whether the row was
+/// changed.
+async fn restore_merged(db: &DatabaseConnection, pr: &PullRequest) -> Result<bool> {
+    if pr.state == "merged" || !pr.was_merged() {
+        return Ok(false);
+    }
+    let restored = pull_request_ops::restore_merged(db, pr.id).await?;
+    if restored {
+        tracing::info!(
+            pr_id = pr.id,
+            repo_id = pr.repo_id,
+            state = %pr.state,
+            "a pull request was merged and its state said something else; it is `merged` again"
+        );
+    }
+    Ok(restored)
+}
+
+/// [`settle_interrupted_merge`] of a pull request read again in the scope of `lock`.
+/// Nothing if it is not `merging` any more. One that was merged before, whatever
+/// state it is in, is `merged` afterwards.
 async fn settle_under_lock(
     pools: &crate::db::Db,
     repo_root: &std::path::Path,
@@ -5428,6 +5925,7 @@ async fn settle_under_lock(
         return Ok(None);
     };
     if pr.state != "merging" {
+        restore_merged(db, &pr).await?;
         return Ok(None);
     }
     let Some(repository) = rg_db::ops::repo_ops::find_by_id(db, pr.repo_id).await? else {
@@ -5435,7 +5933,7 @@ async fn settle_under_lock(
         return Ok(Some(Interrupted::Unknown));
     };
     let owner = repository_namespace(db, &repository).await?;
-    settle_interrupted_merge(
+    let settled = settle_interrupted_merge(
         pools,
         repo_root,
         &owner,
@@ -5444,8 +5942,13 @@ async fn settle_under_lock(
         delivery_tracker,
         lock,
     )
-    .await
-    .map(Some)
+    .await?;
+    if matches!(settled, Interrupted::Reopened | Interrupted::Unknown)
+        && restore_merged(db, &pr).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(settled))
 }
 
 /// A `merging` pull request as the merge queue finds it.
@@ -5471,21 +5974,22 @@ pub(super) async fn settle_queued_merge(
         Err(error) if operation_lock::is_busy(&error) => return Ok(QueuedMerge::AtWork),
         Err(error) => return Err(error),
     };
-    Ok(
-        match settle_under_lock(pools, repo_root, pr_id, None, &lock).await? {
-            Some(Interrupted::Merged(merged)) => QueuedMerge::Settled(merged.base_ref_update),
-            Some(Interrupted::Unsaved(error)) => {
-                tracing::error!(
-                    pr_id,
-                    error = %format!("{error:#}"),
-                    "the merge queue could not settle an interrupted merge; it is tried again"
-                );
-                QueuedMerge::Unsaved
-            }
-            Some(Interrupted::Unknown) => QueuedMerge::Unknown,
-            Some(Interrupted::Reopened) | None => QueuedMerge::Settled(None),
-        },
-    )
+    let settled = lock
+        .scope(settle_under_lock(pools, repo_root, pr_id, None, &lock))
+        .await?;
+    Ok(match settled {
+        Some(Interrupted::Merged(merged)) => QueuedMerge::Settled(merged.base_ref_update),
+        Some(Interrupted::Unsaved(error)) => {
+            tracing::error!(
+                pr_id,
+                error = %format!("{error:#}"),
+                "the merge queue could not settle an interrupted merge; it is tried again"
+            );
+            QueuedMerge::Unsaved
+        }
+        Some(Interrupted::Unknown) => QueuedMerge::Unknown,
+        Some(Interrupted::Reopened) | None => QueuedMerge::Settled(None),
+    })
 }
 
 /// Whether the state of a pull request may be changed by hand.
@@ -5507,7 +6011,16 @@ pub async fn begin_state_change(
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<StateChange> {
     let lock = operation_lock::take(repo_root, Subject::Merge(pr_id)).await?;
-    let settled = settle_under_lock(&db.owned(), repo_root, pr_id, delivery_tracker, &lock).await?;
+    let pools = db.owned();
+    let settled = lock
+        .scope(settle_under_lock(
+            &pools,
+            repo_root,
+            pr_id,
+            delivery_tracker,
+            &lock,
+        ))
+        .await?;
     Ok(match settled {
         Some(Interrupted::Merged(merged)) => StateChange::Merged(merged),
         Some(Interrupted::Unsaved(error)) => return Err(error),
@@ -5525,6 +6038,10 @@ async fn reopen_unmerged(db: &DatabaseConnection, pr_id: i64) {
     }
 }
 
+/// Runs in the scope of the lock of its merge. Nothing stops a thread that writes
+/// refs, whatever becomes of who waits for it, so every one of them is started by
+/// [`change_repository`](crate::blocking::change_repository), which gives it the
+/// lock.
 #[allow(clippy::too_many_arguments)]
 async fn merge_claimed_pr(
     db: &impl crate::db::DbPools,
@@ -5537,7 +6054,6 @@ async fn merge_claimed_pr(
     expected_head_sha: Option<&str>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
-    lock: &OperationLock,
 ) -> Result<MergeResult> {
     let pools = db.owned();
     let db = pools.read();
@@ -5568,7 +6084,7 @@ async fn merge_claimed_pr(
         let repo_path_for_git = repo_path.clone();
         let pr_for_git = pr.clone();
         let merge_ref_for_git = merge_ref.clone();
-        let (head_sha, lfs_oids) = crate::blocking::run_blocking_git(
+        let (head_sha, lfs_oids) = crate::blocking::change_repository(
             "fetching a fork pull request",
             move || -> Result<(String, Vec<String>)> {
                 // A deleted head is stale PR state, while an unreadable fork
@@ -5620,12 +6136,7 @@ async fn merge_claimed_pr(
         // base's locks are what they answer to now — the same check
         // receive-pack makes of a push carrying them (card_e486e8e09406).
         if let Err(error) = refuse_locked_paths(&repo_path, &head_sha, &foreign_locks).await {
-            let repo_path = repo_path.clone();
-            if let Err(cleanup) =
-                tokio::task::spawn_blocking(move || discard_fork_ref(&repo_path, &merge_ref)).await
-            {
-                tracing::warn!(error = %cleanup, "failed to discard a scratch fork ref");
-            }
+            discard_unmerged_fork_ref(repo_path, merge_ref).await;
             return Err(error);
         }
 
@@ -5633,12 +6144,7 @@ async fn merge_claimed_pr(
             super::held_commits::replace_head(&repo_path, pr.id, pr.head_sha.as_deref(), &head_sha)
                 .await
         {
-            let repo_path = repo_path.clone();
-            if let Err(cleanup) =
-                tokio::task::spawn_blocking(move || discard_fork_ref(&repo_path, &merge_ref)).await
-            {
-                tracing::warn!(error = %cleanup, "failed to discard a scratch fork ref");
-            }
+            discard_unmerged_fork_ref(repo_path, merge_ref).await;
             return Err(error).context("hold the head that is about to be merged");
         }
 
@@ -5664,25 +6170,14 @@ async fn merge_claimed_pr(
         )
         .await
         {
-            // Local Git from here on: the fetch above is this function's one
-            // network boundary, and these phases block the same way the
-            // same-repository merge below does.
-            let repo_path = repo_path.clone();
-            if let Err(cleanup) =
-                tokio::task::spawn_blocking(move || discard_fork_ref(&repo_path, &merge_ref)).await
-            {
-                tracing::warn!(error = %cleanup, "failed to discard a scratch fork ref");
-            }
+            discard_unmerged_fork_ref(repo_path, merge_ref).await;
             return Err(error);
         }
 
         let repo_path_for_git = repo_path.clone();
         let pr_for_git = pr.clone();
         let identity = identity.clone();
-        let lock = lock.clone();
-        let merged = tokio::task::spawn_blocking(move || -> Result<PublishedMerge> {
-            // Nothing stops this thread, whatever becomes of who waits for it.
-            let _lock = lock;
+        let merged = crate::blocking::change_repository("merging a pull request", move || {
             let merged = merge_and_hold(
                 &repo_path_for_git,
                 &pr_for_git,
@@ -5694,16 +6189,15 @@ async fn merge_claimed_pr(
             discard_legacy_fork_ref(&repo_path_for_git, &legacy_ref);
             merged
         })
-        .await??;
+        .await?;
 
         return update_pr_merged(
             &pools,
             owner,
             repo_name,
             pr,
-            merged.commit,
+            merged,
             strategy,
-            Some(merged.onto),
             delivery_tracker,
         )
         .await;
@@ -5723,16 +6217,12 @@ async fn merge_claimed_pr(
         .await
         .context("hold the head that is about to be merged")?;
 
-    // Same-repo merge — offload gix merge operations to spawn_blocking
     let merged = {
         let pr = pr.clone();
-        let lock = lock.clone();
-        tokio::task::spawn_blocking(move || {
-            // Nothing stops this thread, whatever becomes of who waits for it.
-            let _lock = lock;
+        crate::blocking::change_repository("merging a pull request", move || {
             merge_and_hold(&repo_path, &pr, &head_sha, strategy, &identity)
         })
-        .await??
+        .await?
     };
 
     update_pr_merged(
@@ -5740,9 +6230,8 @@ async fn merge_claimed_pr(
         owner,
         repo_name,
         pr,
-        merged.commit,
+        merged,
         strategy,
-        Some(merged.onto),
         delivery_tracker,
     )
     .await
@@ -5772,15 +6261,7 @@ async fn refuse_locked_paths(
     }
 }
 
-/// A merge the base branch has moved to.
-struct PublishedMerge {
-    /// The tip it was made onto: what the merged pull request is diffed from,
-    /// and the `before` of the ref move its hooks are told about.
-    onto: String,
-    commit: String,
-}
-
-/// [`merge_head_rev`], with both commits the merge is shown from on refs that
+/// [`merge_head_rev`], with the commits the merge is shown from on refs that
 /// keep them before the base branch moves.
 fn merge_and_hold(
     repo_path: &std::path::Path,
@@ -5788,20 +6269,24 @@ fn merge_and_hold(
     head_rev: &str,
     strategy: MergeStrategy,
     identity: &MergeIdentity,
-) -> Result<PublishedMerge> {
+) -> Result<LandedMerge> {
     let held = std::cell::OnceCell::new();
     let hold = |base: &str, merge: &str| -> Result<()> {
-        super::held_commits::hold_merge(repo_path, pr.id, base, merge)?;
+        super::held_commits::hold_merge(repo_path, pr.id, base, head_rev, merge)?;
         held.get_or_init(|| base.to_string());
         Ok(())
     };
     let marks = MergeMarks::of(repo_path, pr.id);
-    let commit = merge_head_rev(repo_path, pr, head_rev, strategy, identity, &hold, &marks)?;
-    let onto = held
-        .get()
-        .cloned()
+    let merge = merge_head_rev(repo_path, pr, head_rev, strategy, identity, &hold, &marks)?;
+    let base = held
+        .into_inner()
         .context("a merge was published without its commits being held")?;
-    Ok(PublishedMerge { onto, commit })
+    Ok(LandedMerge {
+        base: Some(base),
+        head: Some(head_rev.to_string()),
+        merge,
+        on_branch: true,
+    })
 }
 
 /// Merge one named revision of the head into the base branch.
@@ -6073,6 +6558,9 @@ fn squashed_commits(
     let walk = repo
         .rev_walk([head])
         .with_hidden([base])
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(
+            gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+        ))
         .all()
         .context("failed to walk the commits a squash replaces")?;
     // The walk is newest first; each commit's people are kept together so
@@ -6118,21 +6606,18 @@ fn squashed_commits(
 }
 
 /// The row of `pr` as it ought to be once it is merged.
-///
-/// `base_sha_before` is the base branch tip read before the merge — see
-/// [`MergeResult::base_ref_update`], which is built from it.
-fn merged_row(
-    mut pr: PullRequest,
-    merge_commit_sha: &str,
-    strategy: MergeStrategy,
-    base_sha_before: Option<&str>,
-) -> PullRequest {
+fn merged_row(mut pr: PullRequest, landed: &LandedMerge, strategy: MergeStrategy) -> PullRequest {
     pr.state = "merged".to_string();
     pr.merge_strategy = Some(format!("{:?}", strategy).to_lowercase());
-    pr.merge_commit_sha = Some(merge_commit_sha.to_string());
+    pr.merge_commit_sha = Some(landed.merge.clone());
     // What the merged pull request's diff is measured from from now on: the
     // tip it merged onto (card_95b947a371fc).
-    pr.base_sha = base_sha_before.map(str::to_string);
+    pr.base_sha = landed.base.clone();
+    // The branch may have been ahead of the row, which follows it only after a
+    // while and only as long as the pull request is open.
+    if landed.head.is_some() {
+        pr.head_sha = landed.head.clone();
+    }
     pr.merged_at = Some(Utc::now());
     pr.closed_at = Some(Utc::now());
     pr.updated_at = Utc::now();
@@ -6151,6 +6636,7 @@ async fn save_merged_row(
     active.merge_strategy = Set(merged.merge_strategy.clone());
     active.merge_commit_sha = Set(merged.merge_commit_sha.clone());
     active.base_sha = Set(merged.base_sha.clone());
+    active.head_sha = Set(merged.head_sha.clone());
     active.auto_merge_enabled = Set(false);
     active.merged_at = Set(merged.merged_at);
     active.closed_at = Set(merged.closed_at);
@@ -6165,18 +6651,12 @@ async fn update_pr_merged(
     owner: &str,
     repo_name: &str,
     pr: PullRequest,
-    merge_commit_sha: String,
+    landed: LandedMerge,
     strategy: MergeStrategy,
-    base_sha_before: Option<String>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<MergeResult> {
     let pools = db.owned();
-    let merged = merged_row(
-        pr.clone(),
-        &merge_commit_sha,
-        strategy,
-        base_sha_before.as_deref(),
-    );
+    let merged = merged_row(pr.clone(), &landed, strategy);
     // Everything from here on is bookkeeping *about* a merge that has already
     // happened: `merge_claimed_pr` wrote the merge commit and moved
     // `refs/heads/<base>` before calling this function, and no `?` can take that
@@ -6192,7 +6672,7 @@ async fn update_pr_merged(
             tracing::error!(
                 pr_id = merged.id,
                 repo_id = merged.repo_id,
-                merge_commit_sha = %merge_commit_sha,
+                merge_commit_sha = %landed.merge,
                 error = %format!("{error:#}"),
                 "the merge commit is already on the base branch, but the pull request row could not be marked merged — it stays 'merging' until the server looks for interrupted merges"
             );
@@ -6204,9 +6684,9 @@ async fn update_pr_merged(
         owner,
         repo_name,
         merged_pr,
-        merge_commit_sha,
+        landed.merge,
         strategy,
-        base_sha_before,
+        landed.base,
         delivery_tracker,
     )
     .await)
@@ -6388,9 +6868,6 @@ pub(super) fn resolve_ref_sha(repo_path: &std::path::Path, ref_name: &str) -> Re
     Ok(id.to_string())
 }
 
-/// How long a merge waits for somebody else's lock on the ref it moves.
-const REF_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Rebase a PR head in an isolated worktree and fast-forward the bare repository's base ref.
 ///
 /// The final push moves the base branch from the tip the head was replayed onto, and from no
@@ -6493,7 +6970,7 @@ fn git_rebase_merge(
                 stderr = %push.stderr_str(),
                 "base branch advanced while rebasing"
             );
-            return Err(crate::error::conflict(
+            return Err(base_moved(
                 "base branch advanced while rebasing; retry the merge",
             ));
         }
@@ -6929,6 +7406,19 @@ pub(super) fn discard_fork_ref(repo_path: &std::path::Path, ref_name: &str) {
     }
 }
 
+/// [`discard_fork_ref`] for a merge that ends before it began, on a thread that
+/// takes the lock of the merge along.
+async fn discard_unmerged_fork_ref(repo_path: std::path::PathBuf, ref_name: String) {
+    let discarded =
+        crate::blocking::change_repository("discarding a scratch fork ref", move || {
+            discard_fork_ref(&repo_path, &ref_name);
+            Ok(())
+        });
+    if let Err(error) = discarded.await {
+        tracing::warn!(error = %format!("{error:#}"), "failed to discard a scratch fork ref");
+    }
+}
+
 /// Refuse a fork pull request whose LFS objects would not fit the base
 /// repository's `[limits]` budget, before anything is adopted.
 ///
@@ -7104,6 +7594,28 @@ fn gix_merge_no_ff(
     Ok(merged.to_string())
 }
 
+/// Marks a merge that somebody else's change of the base branch came before. It
+/// was not made, and may be made again on the new tip.
+#[derive(Debug, thiserror::Error)]
+#[error("the base branch moved while a merge into it was made")]
+struct BaseMoved;
+
+/// The refusal of a merge whose base branch is not where it was made onto.
+fn base_moved(message: &str) -> anyhow::Error {
+    crate::error::conflict(message).context(BaseMoved)
+}
+
+/// Whether `error` is of a merge that lost the base branch to somebody else, and
+/// the same request may well succeed now.
+pub(super) fn lost_the_base(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<BaseMoved>().is_some()
+}
+
+/// How long a merge waits for whoever has the lock file of one of its refs.
+/// Moving a ref takes a moment, so a lock that is there for longer was left
+/// behind.
+const REF_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Move `base_ref` from the tip a merge was made onto to the merge, or fail if
 /// it is no longer there.
 ///
@@ -7125,8 +7637,9 @@ fn advance_base_branch(
     // The edit of what a symbolic name stands for would be put behind the others,
     // and `landed` has to be the last.
     let mut branch = repo
-        .find_reference(base_ref)
-        .map_err(|e| anyhow::anyhow!("failed to find {base_ref}: {e}"))?;
+        .try_find_reference(base_ref)
+        .map_err(|e| anyhow::anyhow!("failed to find {base_ref}: {e}"))?
+        .ok_or_else(|| base_moved(BASE_MOVED))?;
     while let Some(next) = branch.follow() {
         branch = next.map_err(|e| anyhow::anyhow!("failed to follow {base_ref}: {e}"))?;
     }
@@ -7141,22 +7654,50 @@ fn advance_base_branch(
             "merge pull request",
         ))
     };
-    repo.edit_references_as(
-        [
-            mark(&marks.publishing)?,
-            RefEdit::update(
-                branch.name().to_owned(),
-                to,
-                PreviousValue::MustExistAndMatch(Target::Object(from)),
-                "merge pull request",
-            ),
-            mark(&marks.landed)?,
-        ],
-        Some(committer),
-    )
-    .map_err(|e| anyhow::anyhow!("failed to move {base_ref} to the merge: {e}"))?;
+    let edits = [
+        mark(&marks.publishing)?,
+        RefEdit::update(
+            branch.name().to_owned(),
+            to,
+            PreviousValue::MustExistAndMatch(Target::Object(from)),
+            "merge pull request",
+        ),
+        mark(&marks.landed)?,
+    ];
+    let give_up = std::time::Instant::now() + REF_LOCK_WAIT;
+    while let Err(error) = repo.edit_references_as(edits.clone(), Some(committer)) {
+        // Asked of the repository, not of the error: whoever held the lock may
+        // have been the one to move the branch.
+        let tip = branch_commit(repo, base_ref)?;
+        if tip != Some(from) && tip != Some(to) {
+            tracing::warn!(base_ref, %error, "the base branch moved under a merge");
+            return Err(base_moved(BASE_MOVED));
+        }
+        if tip == Some(to) || !error.is_retryable() || std::time::Instant::now() >= give_up {
+            return Err(anyhow::anyhow!(
+                "failed to move {base_ref} to the merge: {error}"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     marks.clear();
     Ok(())
+}
+
+const BASE_MOVED: &str = "the base branch moved while this was being merged; retry the merge";
+
+/// The commit `branch_ref` is at now, or nothing if it is gone.
+fn branch_commit(repo: &gix::Repository, branch_ref: &str) -> Result<Option<gix::ObjectId>> {
+    let Some(mut reference) = repo
+        .try_find_reference(branch_ref)
+        .map_err(|e| anyhow::anyhow!("failed to look up {branch_ref}: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let id = reference
+        .peel_to_id()
+        .map_err(|e| anyhow::anyhow!("failed to resolve {branch_ref}: {e}"))?;
+    Ok(Some(id.detach()))
 }
 
 /// Perform a squash merge: merge commits, then create a single-parent commit.
@@ -8594,19 +9135,41 @@ mod merge_conflict_gate_tests {
         head: &str,
         message: &str,
     ) -> anyhow::Result<String> {
+        merge_no_ff_holding(worktree, base, head, message, &|_, _| Ok(()))
+    }
+
+    /// [`merge_no_ff`], with something done just before the base branch moves.
+    fn merge_no_ff_holding(
+        worktree: &Path,
+        base: &str,
+        head: &str,
+        message: &str,
+        hold: super::HoldMerge<'_>,
+    ) -> anyhow::Result<String> {
         super::gix_merge_no_ff(
             worktree,
             base,
             head,
             message,
             &super::GitPerson::server(),
-            &|_, _| Ok(()),
+            hold,
             &super::MergeMarks::of(worktree, 1),
         )
     }
 
     /// The `squash` strategy's entry point, shaped like [`merge_no_ff`].
     fn squash(worktree: &Path, base: &str, head: &str, message: &str) -> anyhow::Result<String> {
+        squash_holding(worktree, base, head, message, &|_, _| Ok(()))
+    }
+
+    /// [`squash`], with something done just before the base branch moves.
+    fn squash_holding(
+        worktree: &Path,
+        base: &str,
+        head: &str,
+        message: &str,
+        hold: super::HoldMerge<'_>,
+    ) -> anyhow::Result<String> {
         let now = chrono::Utc::now();
         let pr = super::PullRequest {
             id: 1,
@@ -8653,9 +9216,152 @@ mod merge_conflict_gate_tests {
             &pr,
             head,
             &identity,
-            &|_, _| Ok(()),
+            hold,
             &super::MergeMarks::of(worktree, pr.id),
         )
+    }
+
+    type MergeHolding = fn(&Path, &str, &str, &str, super::HoldMerge<'_>) -> anyhow::Result<String>;
+
+    const BOTH: [(&str, MergeHolding); 2] =
+        [("merge", merge_no_ff_holding), ("squash", squash_holding)];
+
+    fn main_of(worktree: &Path) -> String {
+        rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .expect("git gateway must initialize")
+            .run(
+                &["for-each-ref", "--format=%(objectname)", "refs/heads/main"],
+                Some(worktree),
+            )
+            .expect("git must run")
+            .stdout_str()
+            .trim()
+            .to_string()
+    }
+
+    /// card_a4705474e77b: a head branch with a merge of its own in it was
+    /// walked one commit from each side in turn, so the squash message and the
+    /// comparison listed its commits out of the order they were made in.
+    #[test]
+    fn the_commits_of_a_head_with_a_merge_in_it_are_in_the_order_they_were_made() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let worktree = init_fixture(dir.path());
+        let gateway = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .expect("git gateway must initialize");
+        let mut clock = 1_700_000_000;
+        let mut dated = |args: &[&str]| {
+            clock += 60;
+            let date = format!("{clock} +0000");
+            gateway
+                .run_with_env(
+                    args,
+                    Some(&worktree),
+                    &[
+                        ("GIT_AUTHOR_DATE", date.as_str()),
+                        ("GIT_COMMITTER_DATE", date.as_str()),
+                    ],
+                )
+                .and_then(|output| output.ensure_success())
+                .expect("git commits");
+        };
+        let commit = |name| ["commit", "-q", "--allow-empty", "-m", name];
+        dated(&commit("base"));
+        git(&worktree, &["checkout", "-q", "-b", "feature"]);
+        git(&worktree, &["branch", "side"]);
+        git(&worktree, &["checkout", "-q", "side"]);
+        dated(&commit("side 1"));
+        dated(&commit("side 2"));
+        git(&worktree, &["checkout", "-q", "feature"]);
+        dated(&commit("feature 1"));
+        dated(&commit("feature 2"));
+        dated(&["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+        let made = ["side 1", "side 2", "feature 1", "feature 2", "merge side"];
+
+        let repo = gix::open(&worktree).expect("open the fixture");
+        let id = |branch: &str| {
+            repo.rev_parse_single(branch)
+                .expect("the branch is there")
+                .detach()
+        };
+        let (base, head) = (id("main"), id("feature"));
+        let squashed = super::squashed_commits(&repo, base, head).expect("read the head");
+        assert_eq!(squashed.subjects, made);
+
+        let compared = super::compare_in(
+            &worktree,
+            "main",
+            &base.to_string(),
+            "feature",
+            &head.to_string(),
+        )
+        .expect("compare");
+        let messages: Vec<&str> = compared
+            .commits
+            .iter()
+            .map(|commit| commit.message.trim_end())
+            .collect();
+        assert_eq!(messages, made);
+    }
+
+    /// Of two merges into one branch the later finds a tip it was not made onto.
+    /// That is nobody's failure, and the branch keeps what the first put there.
+    #[test]
+    fn a_merge_that_lost_the_base_branch_is_a_conflict() {
+        for (label, merge) in BOTH {
+            for deleted in [false, true] {
+                let dir = tempfile::tempdir().expect("fixture directory");
+                let worktree = content_merge_fixture(dir.path());
+                let taken = std::cell::RefCell::new(String::new());
+
+                let error = merge(&worktree, "main", "feature", "lost", &|_, _| {
+                    let change: &[&str] = if deleted {
+                        &["update-ref", "-d", "refs/heads/main"]
+                    } else {
+                        &["update-ref", "refs/heads/main", "refs/heads/main^"]
+                    };
+                    git(&worktree, change);
+                    *taken.borrow_mut() = main_of(&worktree);
+                    Ok(())
+                })
+                .expect_err("the tip it was made onto is gone");
+
+                let conflict = error
+                    .downcast_ref::<crate::error::Conflict>()
+                    .unwrap_or_else(|| panic!("{label}, deleted: {deleted}: {error:?}"));
+                assert!(
+                    conflict.message.contains("base branch"),
+                    "{label}: {}",
+                    conflict.message
+                );
+                assert_eq!(main_of(&worktree), *taken.borrow(), "{label}");
+            }
+        }
+    }
+
+    /// Whoever moves a ref holds its lock file meanwhile. Until that is let go
+    /// nothing is lost yet.
+    #[test]
+    fn a_merge_waits_for_whoever_is_at_the_base_branch() {
+        for (label, merge) in BOTH {
+            let dir = tempfile::tempdir().expect("fixture directory");
+            let worktree = content_merge_fixture(dir.path());
+            let lock = worktree.join(".git/refs/heads/main.lock");
+
+            let merged = merge(&worktree, "main", "feature", "waited", &|_, _| {
+                std::fs::write(&lock, "").expect("lock the base branch");
+                let lock = lock.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                    std::fs::remove_file(lock).expect("let the base branch go");
+                });
+                Ok(())
+            })
+            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+
+            assert_eq!(main_of(&worktree), merged, "{label}");
+        }
     }
 
     fn file_at(worktree: &Path, commit_sha: &str, path: &str) -> String {

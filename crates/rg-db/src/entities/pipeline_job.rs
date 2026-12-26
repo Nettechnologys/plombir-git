@@ -9,6 +9,12 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
     pub stage_id: i64,
+    /// The repository of the job's pipeline, kept here so that a poll finds the
+    /// repository's pending jobs by an index
+    /// (`m20261226_000015_queue_of_a_repository`). `None` for a job that had
+    /// finished before the column was there: such a job is not queued again.
+    #[serde(skip_serializing)]
+    pub repo_id: Option<i64>,
     pub runner_id: Option<i64>,
     pub name: String,
     pub image: Option<String>, // container image (future: Docker runner)
@@ -38,6 +44,13 @@ pub struct Model {
     pub log: Option<String>,
     /// Unicode character count of the legacy base plus append-only chunks.
     pub log_length: i64,
+    /// How many of them, from the start, earlier attempts of the job wrote:
+    /// the attempt that runs now replaces its own log and nothing before it.
+    pub log_kept: i64,
+    /// The size of that part in bytes, which is what its limit is about.
+    pub log_kept_bytes: i64,
+    /// How many times the job was handed out to be run, this time included.
+    pub attempt: i64,
     pub started_at: Option<DateTime>,
     pub finished_at: Option<DateTime>,
     pub updated_at: Option<DateTime>,

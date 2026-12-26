@@ -14,7 +14,7 @@ Beyond `serve`, the `plombir-git` binary offers:
 | `rebuild-fts` | Rebuild full-text search indexes (file-backed SQLite requires the server to be stopped; this is enforced) |
 | `gen-secret` | Print a fresh 256-bit secret for `[auth].jwt_secret` or an encryption key |
 | `backup-db` / `restore-db` | Create / restore a consistent SQLite backup by hand (for a schedule, use `[backup]` — the server snapshots itself) |
-| `rotate-encryption-key` | Re-encrypt every at-rest secret onto a new encryption key (file-backed SQLite requires the server to be stopped, `--dry-run` included; this is enforced) |
+| `rotate-encryption-key` | Re-encrypt every at-rest secret onto a new encryption key (requires every server on the database to be stopped, `--dry-run` included; this is enforced on SQLite, PostgreSQL and MySQL) |
 | `rotate-instance-key --reason routine\|compromised` | Replace the active instance signing key; `routine` retires the old key (it keeps verifying), `compromised` revokes it |
 | `revoke-instance-key <kid> --yes` | Revoke a retired instance signing key (irreversible: its attestations report `revoked`) |
 | `instance-key-status` | List instance signing keys with kid, status and origin |
@@ -23,9 +23,10 @@ Beyond `serve`, the `plombir-git` binary offers:
 | `runner` | Run as a CI runner (polls and executes jobs) |
 | `import github\|gitlab <url>` | Import a repository (and metadata) from GitHub/GitLab (file-backed SQLite requires the server to be stopped) |
 | `index-repo <owner/name>` | Index a repository for code search |
-| `package` | Manage the package registry (`package list` requires a stopped server on file-backed SQLite) |
+| `package` | Manage the package registry (`package list` requires a stopped server on file-backed SQLite; `package check` finds [versions with wrong metadata](#versions-with-wrong-metadata)) |
 | `list-tombstones` | Report the bytes interrupted deletions left in the storage root (reports only — moves, removes and creates nothing) |
 | `reset-mfa <username>` | Take every second factor (authenticator, backup codes, passkeys) off an account whose owner is locked out, and sign its sessions out — for when no other administrator can use `POST /admin/users/{id}/mfa/reset` |
+| `disable-maintenance` | Turn [maintenance mode](install.md#maintenance-mode) off when no administrator can sign in; the server keeps running and notices within 10 seconds |
 
 `create-repo` creates only a bare Git directory, with **no database row**. Use
 it for filesystem-level testing, not to create a repository users can clone
@@ -36,16 +37,27 @@ from a running instance. For the latter, use the API or web UI as in the
 ./target/release/plombir-git create-repo scratch fixture --repo-root ./repos
 ```
 
+The owner and the name follow the rules the server has for them, so neither can
+name a directory outside the root.
+
 Every subcommand that touches the database or the repository directory
 (`migrate`, `rebuild-fts`, `backup-db`, `restore-db`, `rotate-instance-key`,
 `revoke-instance-key`, `instance-key-status`,
 `rotate-encryption-key`, `create-admin`, `create-repo`, `import`, `index-repo`,
-`list-tombstones`, `reset-mfa`, `package list`)
+`list-tombstones`, `reset-mfa`, `disable-maintenance`, `package list`, `package check`)
 takes the same `--config` as `serve` and resolves `--db-url` / `--repo-root` as
 **CLI arg > config file > built-in default**. On a config-file deployment, pass
 `--config` rather than repeating the URL: with neither,
 they fall back to `sqlite://./plombir-git.db?mode=rwc` in the working directory,
 so `migrate` would migrate an empty database and `backup-db` would back it up.
+
+`rotate-instance-key`, `revoke-instance-key`, `instance-key-status` and
+`rotate-encryption-key` also need the server's encryption key, and look for it
+where the server does: `PLOMBIR_GIT_ENCRYPTION_KEY`, the command line,
+`[auth].encryption_key`, `[auth].key_file`, and else the file `encryption_key`
+beside the SSH host key. If the server is started with `--host-key` and the
+config file does not name it, pass the same `--host-key` to these commands. An
+error about the key says where it was taken from.
 
 For a file-backed SQLite deployment, two groups of commands are deliberately
 offline-only, for two different reasons, and both are enforced rather than
@@ -65,8 +77,18 @@ then restart the server. The processes coordinate through a persistent sidecar
 lease next to the database; a live server makes these commands fail before they
 open a pool.
 
-On PostgreSQL and MySQL nothing enforces that, and it is still required for an
-upgrade: stop every server of the previous version that uses the database, then
+On PostgreSQL and MySQL one command is offline-only, and it is enforced too:
+`rotate-encryption-key`, `--dry-run` included. A server that runs during the
+rotation goes on sealing new secrets with the old key, and nothing opens them
+afterwards. Every running server therefore holds a lock inside the database, in
+a session of its own (one more connection than the pool), and the command
+refuses while any server does. Conversely, a server refuses to start during a
+rotation, and a server that lost that session and comes back to a replaced key
+stops with an error instead of going on with the old one. A server of a version
+before this lock is not noticed: stop it yourself.
+
+Nothing enforces an offline upgrade on PostgreSQL and MySQL, and it is still
+required: stop every server of the previous version that uses the database, then
 run `migrate` or start the new version. An old server does not know the new
 schema. What it writes while a migration moves data can fail or be missing
 afterwards, and once the migration is done its queries fail.
@@ -154,3 +176,27 @@ standalone clients: remote `--server-url http://...` is refused, while loopback
 HTTP remains usable for local development. `--allow-insecure-http` is the
 explicit exception for a deliberately plaintext remote package server; it does
 not relax the exact-origin redirect policy.
+
+### Versions with wrong metadata
+
+Up to 0.4.6 the registry could record the wrong metadata at publish: an npm
+package got the dependencies of another `package.json` inside its archive, and a
+Composer package without `version` in `composer.json` lost its `require` and
+`autoload`. Clients install such a version and leave its dependencies out.
+
+```bash
+plombir-git package check --config /app/plombir-git.toml
+```
+
+reads every stored npm and Composer archive again and prints the versions that
+say something else to clients. It changes nothing, and the server may be running.
+A version published before the registry recorded this metadata is listed too. To
+repair one, delete the version and publish the same archive again, or publish a
+new version.
+
+`ambiguous archive` means that the archive has more than one manifest of the
+package itself, such as two `package/package.json`, or a link in its place.
+Clients unpack such an archive differently, so what they install cannot be told
+from here. The registry refuses to publish one, and this archive has to be built
+again. A `package.json` or `composer.json` deeper inside, of a bundled package or
+a fixture, is not a second manifest.

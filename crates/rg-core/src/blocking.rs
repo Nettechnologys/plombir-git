@@ -26,19 +26,21 @@ pub(crate) async fn witnessed<F: Future>(
 ///
 /// Dropping the task that asked does not stop the thread, so the thread takes
 /// along the lock the operation works under
-/// ([`OperationLock::scope`](crate::operation_lock::OperationLock::scope)) and
-/// whatever waits for the task to be over ([`witnessed`]).
+/// ([`OperationLock::scope`](crate::operation_lock::OperationLock::scope)), the
+/// leases it runs under and whatever waits for the task to be over
+/// ([`witnessed`]).
 pub(crate) async fn change_repository<T, F>(what: &'static str, operation: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
     let lock = crate::operation_lock::held();
+    let leases = crate::lease::current();
     let witness = UNTIL_DONE.try_with(Clone::clone).ok();
     run_blocking_git(what, move || {
         let changed = operation();
         // In this order: whoever waited for the end finds the lock free.
-        drop(lock);
+        drop((lock, leases));
         drop(witness);
         changed
     })
@@ -157,10 +159,11 @@ mod tests {
         let mirror = include_str!("mirror/service.rs");
         let pulls = include_str!("pull_request/service.rs");
 
-        for (source, function, boundary_count, blocking_calls) in [
+        for (source, function, boundary_name, boundary_count, blocking_calls) in [
             (
                 import,
                 "clone_repo_with_pull_heads",
+                "run_blocking_git",
                 1,
                 // The pull request heads are fetched by a sync helper the same
                 // closure calls, under the same pinned invocation.
@@ -169,19 +172,31 @@ mod tests {
             (
                 mirror,
                 "run_sync_pass",
+                "run_blocking_git",
                 1,
                 &["run_git_clone_mirror", "run_git_remote_update"],
             ),
             // The fork fetch is one helper both share, so `--no-tags` cannot
             // drift between them.
-            (pulls, "compute_diff", 1, &["run_fork_fetch"]),
-            (pulls, "merge_claimed_pr", 1, &["run_fork_fetch"]),
+            (
+                pulls,
+                "compute_diff",
+                "run_blocking_git",
+                1,
+                &["run_fork_fetch"],
+            ),
+            // The fetch, and the merge of a fork's head and of a branch. All of
+            // them write refs, which the lock of the merge has to outlast.
+            (
+                pulls,
+                "merge_claimed_pr",
+                "change_repository",
+                3,
+                &["run_fork_fetch"],
+            ),
         ] {
-            let boundary = rust_source::production_function_call_sites(
-                source,
-                function,
-                &["run_blocking_git"],
-            );
+            let boundary =
+                rust_source::production_function_call_sites(source, function, &[boundary_name]);
             assert_eq!(
                 boundary.len(),
                 boundary_count,
@@ -207,6 +222,16 @@ mod tests {
                 );
             }
         }
+
+        let without_the_lock = rust_source::production_function_call_sites(
+            pulls,
+            "merge_claimed_pr",
+            &["run_blocking_git", "spawn_blocking"],
+        );
+        assert!(
+            without_the_lock.is_empty(),
+            "a merge must give its lock to every thread it starts: {without_the_lock:?}"
+        );
 
         let diff_boundaries = rust_source::production_function_call_sites(
             pulls,
@@ -291,10 +316,9 @@ mod tests {
                     "try_get_branch_sha",
                     "read_path_entry",
                     "StagedWorktree::new",
-                    "create_dir_all",
-                    "write",
-                    "run",
-                    "run_with_env",
+                    "prepare_edit_worktree",
+                    "write_and_stage",
+                    "commit_staged",
                     "verify_created_commit",
                     "push_branch_with_lease",
                 ],
@@ -308,8 +332,9 @@ mod tests {
                     "try_get_branch_sha",
                     "read_path_entry",
                     "StagedWorktree::new",
+                    "prepare_edit_worktree",
                     "run",
-                    "run_with_env",
+                    "commit_staged",
                     "verify_created_commit",
                     "push_branch_with_lease",
                 ],

@@ -30,13 +30,15 @@ pub async fn helm_index(
         Err(e) => return e.into_response(),
     };
 
-    // List all helm packages in the repo
+    // Before the first chart is published there is nothing to list, which is an
+    // index too: `helm repo add` takes no 404 for one.
     let packages =
         match rg_core::package_registry::service::list_packages(&state.db, &owner, &name, "helm")
             .await
         {
             Ok(p) => p,
-            Err(e) => return AppError::from(e).into_response(),
+            Err(error) if package_is_absent(&error) => Vec::new(),
+            Err(error) => return package_error_response(error),
         };
 
     let mut entries: Vec<rg_core::package_registry::HelmIndexEntry> = Vec::new();

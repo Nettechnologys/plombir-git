@@ -9,6 +9,8 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+use super::pack_end::OnePack;
+use super::ClientRefusal;
 use crate::pkt_line::{read_pkt_line, write_flush, write_pkt_line, PktLine};
 use crate::refname::{check_new_refname_length, validate_refname};
 use crate::sideband;
@@ -33,11 +35,31 @@ pub const CAPABILITIES: &str =
 /// `Vec`.
 pub const MAX_PACK_INPUT_BYTES: usize = 1024 * 1024 * 1024;
 
-#[derive(Debug, thiserror::Error)]
-#[error("incoming git pack exceeds the configured {max_bytes}-byte limit")]
-struct PackInputTooLarge {
-    max_bytes: usize,
-}
+/// The most memory the indexer may ask for at once, so the largest object a
+/// delta may grow into.
+///
+/// A delta names the size of its result, and both indexers allocate it before
+/// they apply a byte: a pack of a kilobyte took 800 MiB of `git index-pack`.
+/// The unpack budget of [`OnePack`] counts a delta as sent and cannot see this.
+/// Both indexers have the limit built in and leave it off — `alloc_limit_bytes`
+/// in gix, [`GIT_ALLOC_LIMIT`] in git.
+///
+/// Large files are no reason to raise it. Git makes no deltas of anything above
+/// `core.bigFileThreshold`, 512 MiB, and `index-pack` streams such a blob
+/// instead of holding it. (The opt-in native indexer holds it, so there the
+/// limit is also the largest blob.)
+const MAX_INDEXER_ALLOCATION_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Where git reads the limit from. It takes no `-c` setting for it.
+const GIT_ALLOC_LIMIT: &str = "GIT_ALLOC_LIMIT";
+
+/// How far the pack of a push that needs none of it is followed.
+///
+/// The pack is read only so that its sender gets to the report. That is worth
+/// a second of work, not half a minute: this much is more than the whole
+/// history of a project of a hundred megabytes, and half a second of zeros.
+/// Past it the report goes out at once and the rest stays unread.
+const MAX_DRAINED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Result of processing a push for a single ref update.
 #[derive(Clone, Debug)]
@@ -139,8 +161,27 @@ impl ForeignLock {
 ///
 /// So the transport creates the sink *outside* the timeout, hands it to the
 /// handler, and reads it on every path that came back without an outcome.
+///
+/// The writes themselves are not cancelled with the future: they run on a
+/// blocking thread and may still be moving branches when the budget has run
+/// out. So before reading, wait for [`Self::settled`]; read too early, the sink
+/// is empty, and the branches move afterwards with no hooks (card_bad1d1a2ca97).
 #[derive(Clone, Debug, Default)]
-pub struct AppliedRefUpdates(std::sync::Arc<std::sync::Mutex<Vec<RefUpdate>>>);
+pub struct AppliedRefUpdates {
+    landed: std::sync::Arc<std::sync::Mutex<Vec<RefUpdate>>>,
+    /// How many publications are writing refs. One push has at most one.
+    publishing: std::sync::Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+/// Says that a publication is on its way for as long as it lives. Dropping it
+/// is how the publication ends, a panic and a task that never ran included.
+struct Publishing(std::sync::Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Drop for Publishing {
+    fn drop(&mut self) {
+        self.0.send_modify(|publishing| *publishing -= 1);
+    }
+}
 
 impl AppliedRefUpdates {
     /// An empty sink. Create it *before* the future that may be cancelled —
@@ -160,7 +201,28 @@ impl AppliedRefUpdates {
         landed.extend_from_slice(updates);
     }
 
-    /// Take what landed, or `None` when the push never reached its refs.
+    /// Announce a publication. Called before it is handed to its thread, with
+    /// no `.await` in between, so a cancelled push either has announced it or
+    /// never starts it.
+    fn publishing(&self) -> Publishing {
+        self.publishing.send_modify(|publishing| *publishing += 1);
+        Publishing(self.publishing.clone())
+    }
+
+    /// Wait until no publication is writing refs. Returns at once for a push
+    /// that never got that far; otherwise it takes as long as the writes do,
+    /// since what they did is not known earlier.
+    pub async fn settled(&self) {
+        let mut publishing = self.publishing.subscribe();
+        // The sender is in `self`, so the channel cannot close.
+        publishing
+            .wait_for(|publishing| *publishing == 0)
+            .await
+            .ok();
+    }
+
+    /// Take what landed, or `None` when the push never reached its refs. Await
+    /// [`Self::settled`] first.
     ///
     /// Read this only on a path that came back *without* a
     /// [`ReceivePackOutcome`]: a run that returned one already carries the same
@@ -173,7 +235,7 @@ impl AppliedRefUpdates {
     /// A poisoned sink still holds the only record of a landed push, so the
     /// panic of some other holder must not cost the hooks their updates.
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<RefUpdate>> {
-        self.0
+        self.landed
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -876,15 +938,7 @@ where
                 );
             }
         }
-        for update in &mut updates {
-            update.status = "error".to_string();
-            update.message = reason.clone();
-        }
-        return Ok(ReceivedPush {
-            updates,
-            report,
-            refusal: Some(reason),
-        });
+        return Ok(refused_push(updates, report, reason));
     }
 
     if updates.is_empty() {
@@ -924,10 +978,20 @@ where
         // the repo but NOT in the pack. The CLI resolves them with `--fix-thin`; the
         // native path passes the repo as the thin-pack base-object lookup. Omitting
         // either fails with "missing delta base object".
-        if native_index_pack_enabled() {
-            index_pack_native(repo_path, reader, &incoming).await?;
+        let indexed = if native_index_pack_enabled()? {
+            index_pack_native(repo_path, reader, &incoming).await
         } else {
-            index_pack_via_git(repo_path, reader, &incoming).await?;
+            index_pack_via_git(repo_path, reader, &incoming).await
+        };
+        if let Err(error) = indexed {
+            // More than this server takes is the pusher's to hear about. What
+            // is left of the pack stays unread, as in `drain_pack`.
+            let Some(refusal) = super::client_refusal(&error) else {
+                return Err(error);
+            };
+            let reason = refusal.reason().to_string();
+            tracing::warn!(refusal = %reason, "git receive-pack pack refused");
+            return Ok(refused_push(updates, report, reason));
         }
         updates =
             check_and_write_refs(repo_path, updates, policy, Some(incoming), Some(applied)).await?;
@@ -949,6 +1013,26 @@ where
         report,
         refusal: None,
     })
+}
+
+/// A push none of which happens, for a reason of its sender's making. A command
+/// refused before for a reason of its own keeps that one.
+fn refused_push(
+    mut updates: Vec<RefUpdate>,
+    report: ReportRequest,
+    reason: String,
+) -> ReceivedPush {
+    for update in &mut updates {
+        if update.status == "ok" {
+            update.status = "error".to_string();
+            update.message = reason.clone();
+        }
+    }
+    ReceivedPush {
+        updates,
+        report,
+        refusal: Some(reason),
+    }
 }
 
 /// The object checks and the ref writes of a push, once its objects are in
@@ -1052,6 +1136,7 @@ async fn publish_ref_updates_with<F>(
 where
     F: FnOnce() + Send + 'static,
 {
+    let publishing = applied.as_ref().map(AppliedRefUpdates::publishing);
     tokio::task::spawn_blocking(move || {
         before();
         if updates.iter().any(writes_an_object) {
@@ -1063,6 +1148,8 @@ where
         write_ref_updates(&repo, &mut updates);
         if let Some(applied) = applied {
             applied.record(&updates);
+            // On every other way out it goes with the closure that owns it.
+            drop(publishing);
             if updates.iter().any(|update| update.status == "ok") {
                 crate::maintenance::after_push(&repo);
             }
@@ -1126,17 +1213,10 @@ fn validate_wire_object_id(sha: &str) -> Result<()> {
 /// indexer instead of the `git index-pack` subprocess.
 ///
 /// PoC, opt-in — **default off**. Enable with `PLOMBIR_GIT_NATIVE_INDEX_PACK` set
-/// to one of `1` / `true` / `yes` / `on` (case-insensitive). Any other value
-/// (or an unset variable) keeps the git CLI path.
-fn native_index_pack_enabled() -> bool {
-    std::env::var("PLOMBIR_GIT_NATIVE_INDEX_PACK")
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+/// to `true`, off or unset keeps the git CLI path. The server asks once before
+/// it starts, so a value that is neither never gets as far as a push.
+pub fn native_index_pack_enabled() -> Result<bool> {
+    Ok(rg_process::env_flag("PLOMBIR_GIT_NATIVE_INDEX_PACK")?.unwrap_or(false))
 }
 
 /// Index the incoming pack via the `git index-pack --fix-thin --stdin`
@@ -1150,20 +1230,23 @@ async fn index_pack_via_git<R>(
 where
     R: AsyncRead + Unpin,
 {
+    let alloc_limit = MAX_INDEXER_ALLOCATION_BYTES.to_string();
+    let mut env = incoming.git_env().to_vec();
+    env.push((GIT_ALLOC_LIMIT, &alloc_limit));
     let mut index_pack = crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{}", e))?
         .spawn_async_with_env(
             &["index-pack", "--fix-thin", "--stdin"],
             Some(repo_path),
-            &incoming.git_env(),
+            &env,
         )
         .await
         .context("failed to spawn git index-pack")?;
 
     let stdin = index_pack.stdin.as_mut().context("no stdin")?;
 
-    copy_pack_with_limit(reader, stdin, MAX_PACK_INPUT_BYTES).await?;
+    copy_pack_with_limit(&mut OnePack::new(reader), stdin, MAX_PACK_INPUT_BYTES).await?;
     // stdin is automatically closed when dropped (end of scope)
 
     let status = index_pack.wait().await?;
@@ -1172,20 +1255,32 @@ where
         if let Some(mut stderr) = stderr {
             let mut err_msg = Vec::new();
             stderr.read_to_end(&mut err_msg).await?;
-            bail!(
-                "git index-pack failed: {}",
-                String::from_utf8_lossy(&err_msg)
-            );
+            let err_msg = String::from_utf8_lossy(&err_msg);
+            // "fatal: attempting to allocate N over limit M"
+            if err_msg.contains("over limit") {
+                tracing::warn!(stderr = %err_msg.trim(), "git index-pack reached its memory limit");
+                return Err(object_too_large().into());
+            }
+            bail!("git index-pack failed: {err_msg}");
         }
         bail!("git index-pack failed with status {}", status);
     }
     Ok(())
 }
 
+/// What the pusher hears at [`MAX_INDEXER_ALLOCATION_BYTES`].
+fn object_too_large() -> ClientRefusal {
+    ClientRefusal::new(format!(
+        "an object of the pack takes more than {} MiB of memory to index",
+        MAX_INDEXER_ALLOCATION_BYTES / (1024 * 1024)
+    ))
+}
+
 /// Sets the shared interrupt flag when dropped, so an aborted async scope (e.g.
 /// the wall-clock `with_git_timeout` upstream cancelling this future) propagates
-/// into a detached `spawn_blocking` unpack that only observes an `AtomicBool`.
-struct InterruptOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+/// into detached `spawn_blocking` work that only observes an `AtomicBool`: the
+/// unpack here, the walk through the history behind a depth in `v2`.
+pub(super) struct InterruptOnDrop(pub(super) std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for InterruptOnDrop {
     fn drop(&mut self) {
@@ -1229,7 +1324,7 @@ where
     let pack = tempfile::tempfile_in(&pack_dir)
         .with_context(|| format!("failed to create temporary pack in {}", pack_dir.display()))?;
     let mut pack = tokio::fs::File::from_std(pack);
-    copy_pack_with_limit(reader, &mut pack, MAX_PACK_INPUT_BYTES)
+    copy_pack_with_limit(&mut OnePack::new(reader), &mut pack, MAX_PACK_INPUT_BYTES)
         .await
         .context("failed to spool incoming pack stream")?;
     pack.flush()
@@ -1261,13 +1356,22 @@ where
             &interrupt,
             Some(&repo), // thin-pack base lookup — the native equivalent of --fix-thin
             repo.object_hash(),
-            Default::default(),
+            gix::odb::pack::bundle::write::Options {
+                alloc_limit_bytes: Some(MAX_INDEXER_ALLOCATION_BYTES),
+                ..Default::default()
+            },
         );
 
         if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("native index-pack interrupted (timeout)");
         }
-        let outcome = outcome.context("native pack indexing failed")?;
+        let outcome = match outcome {
+            Err(error) if error.is_resource_exhausted() => {
+                tracing::warn!(%error, "the native indexer reached its memory limit");
+                return Err(object_too_large().into());
+            }
+            outcome => outcome.context("native pack indexing failed")?,
+        };
 
         // `git index-pack` leaves a plain, immediately-usable pack. The writer
         // may drop a `.keep` alongside it; remove it so the objects are live.
@@ -2145,12 +2249,30 @@ pub fn validate_branch_protection_pattern(pattern: &str) -> std::result::Result<
         .map_err(|error| format!("branch name cannot match a valid branch ref: {error}"))
 }
 
+/// Read past the pack of a push that needs none of it, up to the pack's own end
+/// (see [`OnePack`]) or to [`MAX_DRAINED_BYTES`], packed or unpacked. Stopping
+/// there is no failure: the push has its answer already.
 async fn drain_pack<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Result<()> {
-    copy_pack_with_limit(reader, &mut tokio::io::sink(), MAX_PACK_INPUT_BYTES)
-        .await
-        .map(|_| ())
+    let drained = copy_pack_with_limit(
+        &mut OnePack::new(reader).within(MAX_DRAINED_BYTES as u64),
+        &mut tokio::io::sink(),
+        MAX_DRAINED_BYTES,
+    )
+    .await;
+    match drained {
+        Err(error) if super::client_refusal(&error).is_some() => {
+            tracing::warn!(
+                limit_bytes = MAX_DRAINED_BYTES,
+                "receive-pack left the rest of a refused push's pack unread"
+            );
+            Ok(())
+        }
+        drained => drained.map(|_| ()),
+    }
 }
 
+/// Copy a pack of at most `max_bytes`. One that is larger, or that [`OnePack`]
+/// refuses, ends in a [`ClientRefusal`].
 async fn copy_pack_with_limit<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -2163,17 +2285,28 @@ where
     let mut copied = 0_usize;
     let mut buf = [0_u8; 8192];
     loop {
-        let read = reader
-            .read(&mut buf)
-            .await
-            .context("failed to read incoming pack stream")?;
+        let read = match reader.read(&mut buf).await {
+            Ok(read) => read,
+            Err(error) => {
+                return Err(match error.downcast::<ClientRefusal>() {
+                    Ok(refusal) => refusal.into(),
+                    Err(error) => {
+                        anyhow::Error::new(error).context("failed to read incoming pack stream")
+                    }
+                })
+            }
+        };
         if read == 0 {
             return Ok(copied);
         }
         copied = copied
             .checked_add(read)
             .filter(|size| *size <= max_bytes)
-            .ok_or_else(|| anyhow::Error::new(PackInputTooLarge { max_bytes }))?;
+            .ok_or_else(|| {
+                ClientRefusal::new(format!(
+                    "incoming git pack exceeds the configured {max_bytes}-byte limit"
+                ))
+            })?;
         writer
             .write_all(&buf[..read])
             .await
@@ -2497,12 +2630,15 @@ mod landed_push_tests {
                 &request[position.min(request.len())..]
             };
             if remaining.is_empty() {
-                self.request_drained = true;
                 return Poll::Ready(Ok(()));
             }
             let take = remaining.len().min(buf.remaining());
+            // Not at the end of the stream: git keeps it open for the answer,
+            // and the server does not read on past the pack.
+            let drained = take == remaining.len();
             let chunk = remaining[..take].to_vec();
             buf.put_slice(&chunk);
+            self.request_drained = drained;
             let position = self.request.position();
             self.request.set_position(position + take as u64);
             Poll::Ready(Ok(()))
@@ -2662,19 +2798,22 @@ mod landed_push_tests {
         .await
         .expect("the current-thread runtime must progress while publication is blocked");
         publication.abort();
+        // What a transport does once its budget has run out: it may not read
+        // the sink yet, and is told when it may (card_bad1d1a2ca97).
+        let mut settled = Box::pin(applied.settled());
+        match tokio::time::timeout(std::time::Duration::from_millis(50), &mut settled).await {
+            Err(_still_writing) => {}
+            Ok(()) => panic!("settled while the refs are still being written"),
+        }
         release_tx
             .send(())
             .expect("allow detached publication to finish");
-        let landed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if let Some(landed) = applied.take_landed() {
-                    break landed;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the owned publication records refs after the waiter is cancelled");
+        tokio::time::timeout(std::time::Duration::from_secs(5), settled)
+            .await
+            .expect("the publication ends after the waiter is cancelled");
+        let landed = applied
+            .take_landed()
+            .expect("the owned publication records its refs before it is over");
         assert_eq!(landed.len(), 1);
         assert_eq!(landed[0].status, "ok");
         assert_eq!(
@@ -2686,6 +2825,32 @@ mod landed_push_tests {
                 .to_string(),
             pushed_sha()
         );
+    }
+
+    /// A push that never reached its refs, and a publication that died on the
+    /// way, must not hold their transport.
+    #[tokio::test]
+    async fn a_push_with_no_publication_under_way_is_settled() {
+        let settles = |applied: AppliedRefUpdates| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), applied.settled())
+                .await
+                .expect("nothing is being written");
+            applied.take_landed()
+        };
+        let applied = AppliedRefUpdates::new();
+        assert!(settles(applied.clone()).await.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let died = super::publish_ref_updates_with(
+            dir.path().to_path_buf(),
+            Vec::new(),
+            None,
+            Some(applied.clone()),
+            || panic!("the publication dies"),
+        )
+        .await;
+        assert!(died.is_err());
+        assert!(settles(applied).await.is_none());
     }
 
     #[tokio::test]
@@ -4112,8 +4277,9 @@ mod push_policy_tests {
     use tokio::io::BufReader;
 
     use super::{
-        process_push_with_rejections, AppliedRefUpdates, ForeignLock, PushPolicy, RefUpdate,
-        LFS_LOCK_CHECK_UNAVAILABLE, NULL_SHA1, SERVER_OWNED_NAMESPACE,
+        index_pack_native, process_push_with_rejections, AppliedRefUpdates, ForeignLock,
+        IncomingObjects, PushPolicy, RefUpdate, LFS_LOCK_CHECK_UNAVAILABLE, NULL_SHA1,
+        SERVER_OWNED_NAMESPACE,
     };
 
     /// See `landed_push_tests::EMPTY_PACK_CHECKSUM`: the objects every fixture
@@ -4344,6 +4510,293 @@ mod push_policy_tests {
         crate::maintenance::run_auto(&served.bare).unwrap();
         assert!(count_packs() <= 20, "auto-GC left too many packs");
         assert_eq!(branch(&served.bare, "main"), Some(old));
+    }
+
+    /// One command on `refname`, then `pack`.
+    fn push_of(old: &str, new: &str, refname: &str, pack: &[u8]) -> Vec<u8> {
+        let mut request = pkt(format!("{old} {new} {refname}\0report-status\n").as_bytes());
+        request.extend_from_slice(b"0000");
+        request.extend_from_slice(pack);
+        request
+    }
+
+    /// What `new` adds to `old`, deltas against objects only `old` has.
+    async fn thin_pack(work: &Path, old: &str, new: &str) -> Vec<u8> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut child = crate::cli_gateway::global_gateway()
+            .as_ref()
+            .unwrap()
+            .spawn_async(
+                &[
+                    "pack-objects",
+                    "--thin",
+                    "--delta-base-offset",
+                    "--revs",
+                    "--stdout",
+                ],
+                Some(work),
+            )
+            .await
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{new}\n^{old}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success());
+        output.stdout
+    }
+
+    /// A push from a client that keeps its side of the stream open and waits
+    /// for the report, as JGit does over SSH.
+    async fn push_held_open(
+        repo: &Path,
+        request: Vec<u8>,
+        policy: &PushPolicy,
+    ) -> anyhow::Result<Vec<RefUpdate>> {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let send = async {
+            client.write_all(&request).await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let applied = AppliedRefUpdates::new();
+        let served = async {
+            let mut reader = BufReader::new(server);
+            process_push_with_rejections(repo, &mut reader, policy, &applied)
+                .await
+                .map(|push| push.updates)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                outcome = served => outcome,
+                () = send => unreachable!("the client never closes its side"),
+            }
+        })
+        .await
+        .expect("the push must end with its pack, not with the stream")
+    }
+
+    /// card_dde22bd0ba2f: a pack says itself where it ends. The server read on
+    /// until the client closed the stream, and a client that waits for the
+    /// report first was cut off by the idle watchdog, its branch unmoved.
+    #[tokio::test]
+    async fn a_push_ends_with_its_pack_while_the_client_holds_the_stream_open() {
+        let served = Served::new();
+        let policy = PushPolicy::default();
+        let lines = |last: &str| {
+            let mut text = (0..2000_u32)
+                .map(|n| format!("{:08x}\n", n.wrapping_mul(2_654_435_761)))
+                .collect::<String>();
+            text.push_str(last);
+            text
+        };
+
+        let whole = commit(&served.work, "big.txt", &lines("one\n"));
+        let request = push_of(
+            &served.base,
+            &whole,
+            "refs/heads/main",
+            &pack_from(&served.work),
+        );
+        let updates = push_held_open(&served.bare, request, &policy)
+            .await
+            .unwrap();
+        assert_eq!(updates[0].status, "ok", "{updates:?}");
+        assert_eq!(branch(&served.bare, "main"), Some(whole.clone()));
+
+        // A thin pack: its deltas name bases the pack does not carry.
+        let delta = commit(&served.work, "big.txt", &lines("two\n"));
+        let pack = thin_pack(&served.work, &whole, &delta).await;
+        assert!(pack.len() < 2000, "not a delta: {} bytes", pack.len());
+        let request = push_of(&whole, &delta, "refs/heads/main", &pack);
+        let updates = push_held_open(&served.bare, request, &policy)
+            .await
+            .unwrap();
+        assert_eq!(updates[0].status, "ok", "{updates:?}");
+        assert_eq!(branch(&served.bare, "main"), Some(delta.clone()));
+
+        // Nothing accepted needs this pack; it is read past and answered.
+        let request = push_of(NULL_SHA1, &delta, "refs/forks/x", &pack_from(&served.work));
+        let updates = push_held_open(&served.bare, request, &policy)
+            .await
+            .unwrap();
+        assert_eq!(updates[0].message, SERVER_OWNED_NAMESPACE);
+
+        // What follows the pack is not part of it.
+        let next = commit(&served.work, "next.txt", "next\n");
+        let mut pack = thin_pack(&served.work, &delta, &next).await;
+        pack.extend_from_slice(b"bytes after the pack");
+        let request = push_of(&delta, &next, "refs/heads/main", &pack);
+        let updates = push_held_open(&served.bare, request, &policy)
+            .await
+            .unwrap();
+        assert_eq!(updates[0].status, "ok", "{updates:?}");
+        assert_eq!(branch(&served.bare, "main"), Some(next));
+    }
+
+    /// W6C-R2: a few bytes can announce a hundred gigabytes. The push is
+    /// answered at the announcement, in words, whether or not anything of it
+    /// would have been accepted.
+    #[tokio::test]
+    async fn a_pack_that_announces_more_than_a_server_unpacks_is_answered_at_once() {
+        let served = Served::new();
+        let policy = PushPolicy::default();
+        let tip = commit(&served.work, "next.txt", "next\n");
+        // One blob of 2^37 bytes, and the start of its zlib stream.
+        let mut bomb = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
+        bomb.extend_from_slice(&[0xb0, 0x80, 0x80, 0x80, 0x80, 0x20]);
+        bomb.extend_from_slice(b"\x78\x01");
+
+        let request = push_of(&served.base, &tip, "refs/heads/main", &bomb);
+        let updates = push_held_open(&served.bare, request, &policy)
+            .await
+            .unwrap();
+        assert_eq!(updates[0].status, "error", "{updates:?}");
+        assert!(
+            updates[0].message.contains("unpacks to more than"),
+            "{updates:?}"
+        );
+        assert_eq!(branch(&served.bare, "main").as_ref(), Some(&served.base));
+
+        let request = push_of(NULL_SHA1, &tip, "refs/forks/x", &bomb);
+        let updates = push_held_open(&served.bare, request, &policy)
+            .await
+            .unwrap();
+        assert_eq!(updates[0].message, SERVER_OWNED_NAMESPACE);
+    }
+
+    /// `pack` with the checksum a pack ends with.
+    fn sealed(mut pack: Vec<u8>) -> Vec<u8> {
+        let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+        hasher.update(&pack);
+        pack.extend_from_slice(hasher.try_finalize().unwrap().as_slice());
+        pack
+    }
+
+    /// The unpack budget cannot see what a delta grows into: a dozen bytes make
+    /// an object of any size out of a base the repository already has, and the
+    /// indexer asked for that much memory before it looked at the rest.
+    #[tokio::test]
+    async fn a_delta_that_grows_past_the_memory_of_an_object_is_refused_in_words() {
+        let served = Served::new();
+        let base = git(&served.work, &["rev-parse", "HEAD:readme.txt"]);
+        let base = gix::ObjectId::from_hex(base.trim().as_bytes()).unwrap();
+        // From the 5 bytes of "base\n" to 2^31, by copying those 5.
+        let delta = [0x05, 0x80, 0x80, 0x80, 0x80, 0x08, 0x90, 0x05];
+        let checksum = delta.iter().fold((1_u32, 0_u32), |(low, high), byte| {
+            let low = (low + u32::from(*byte)) % 65_521;
+            (low, (high + low) % 65_521)
+        });
+        let mut pack = b"PACK\0\0\0\x02\0\0\0\x01\x78".to_vec();
+        pack.extend_from_slice(base.as_slice());
+        // One stored block of 8 bytes.
+        pack.extend_from_slice(b"\x78\x01\x01\x08\x00\xf7\xff");
+        pack.extend_from_slice(&delta);
+        pack.extend_from_slice(&((checksum.1 << 16) | checksum.0).to_be_bytes());
+        let pack = sealed(pack);
+
+        let tip = commit(&served.work, "next.txt", "next\n");
+        let request = push_of(&served.base, &tip, "refs/heads/main", &pack);
+        let updates = push_held_open(&served.bare, request, &PushPolicy::default())
+            .await
+            .unwrap();
+        assert_eq!(updates[0].status, "error", "{updates:?}");
+        assert!(
+            updates[0].message.contains("an object of the pack"),
+            "{updates:?}"
+        );
+        assert_eq!(branch(&served.bare, "main").as_ref(), Some(&served.base));
+
+        let incoming = IncomingObjects::new(&served.bare).unwrap();
+        let mut reader = BufReader::new(Cursor::new(pack));
+        let error = index_pack_native(&served.bare, &mut reader, &incoming)
+            .await
+            .unwrap_err();
+        assert!(
+            super::super::client_refusal(&error).is_some(),
+            "the native indexer: {error:#}"
+        );
+    }
+
+    /// A push of a commit the repository already has carries a pack of nothing.
+    #[tokio::test]
+    async fn a_pack_of_no_objects_is_a_whole_pack() {
+        let served = Served::new();
+        let pack = sealed(b"PACK\0\0\0\x02\0\0\0\0".to_vec());
+        assert_eq!(pack.len(), 32);
+        for (refname, message) in [
+            ("refs/heads/copy", "ok"),
+            ("refs/forks/x", SERVER_OWNED_NAMESPACE),
+        ] {
+            let request = push_of(NULL_SHA1, &served.base, refname, &pack);
+            let updates = push_held_open(&served.bare, request, &PushPolicy::default())
+                .await
+                .unwrap();
+            assert_eq!(updates[0].message, message, "{updates:?}");
+        }
+        assert_eq!(branch(&served.bare, "copy"), Some(served.base));
+    }
+
+    /// A pack that does not hold together moves no ref, whether the client
+    /// holds the stream open or hangs up in the middle.
+    #[tokio::test]
+    async fn a_broken_pack_moves_nothing_and_is_answered_at_once() {
+        let served = Served::new();
+        let policy = PushPolicy::default();
+        let tip = commit(&served.work, "next.txt", "next\n");
+        let pack = pack_from(&served.work);
+        let count = u32::from_be_bytes(pack[8..12].try_into().unwrap());
+
+        let mut wrong_checksum = pack.clone();
+        *wrong_checksum.last_mut().unwrap() ^= 1;
+        // The last object and the checksum are then taken for something else.
+        let mut fewer_objects = pack.clone();
+        fewer_objects[8..12].copy_from_slice(&(count - 1).to_be_bytes());
+        // An object of a type no pack has, in a pack that promises billions.
+        let mut nonsense = b"PACK\0\0\0\x02\xff\xff\xff\xff".to_vec();
+        nonsense.extend_from_slice(&[0_u8; 64]);
+
+        for (what, broken) in [
+            ("a wrong checksum", wrong_checksum),
+            ("fewer objects than it holds", fewer_objects),
+            ("an impossible object", nonsense),
+            ("no pack at all", b"not a pack, whatever it says".to_vec()),
+        ] {
+            let request = push_of(&served.base, &tip, "refs/heads/main", &broken);
+            assert!(
+                push_held_open(&served.bare, request, &policy)
+                    .await
+                    .is_err(),
+                "{what} was accepted"
+            );
+            assert_eq!(
+                branch(&served.bare, "main").as_ref(),
+                Some(&served.base),
+                "{what}"
+            );
+        }
+
+        for length in [11, 12, 40, pack.len() - 20, pack.len() - 1] {
+            let request = push_of(&served.base, &tip, "refs/heads/main", &pack[..length]);
+            let mut reader = BufReader::new(Cursor::new(request));
+            assert!(
+                process_push_with_rejections(
+                    &served.bare,
+                    &mut reader,
+                    &policy,
+                    &AppliedRefUpdates::new()
+                )
+                .await
+                .is_err(),
+                "a pack cut to {length} bytes was accepted"
+            );
+            assert_eq!(branch(&served.bare, "main").as_ref(), Some(&served.base));
+        }
     }
 
     async fn push(

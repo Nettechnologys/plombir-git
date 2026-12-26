@@ -15,7 +15,9 @@ use rg_db::ops::{
     commit_status_ops, oauth_account_ops, package_ops, package_registry_ops, pipeline_ops,
     protected_branch_ops, pull_request_ops, release_ops, thread_subscription_ops,
 };
-use rg_db::sea_orm::{ActiveModelTrait, DatabaseConnection, NotSet, Set};
+use rg_db::sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, NotSet, QueryFilter, Set,
+};
 
 struct Fixture {
     db: DatabaseConnection,
@@ -421,7 +423,7 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
 
     // Two checks can each report on a commit.
     let sha = "4444444444444444444444444444444444444444";
-    for (context, state) in [("ci/build", "failure"), ("CI/Build", "success")] {
+    let report = |context: &'static str, state: &str| {
         let status = commit_status::ActiveModel {
             repo_id: Set(repo_id),
             sha: Set(sha.to_string()),
@@ -435,8 +437,25 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
             ..Default::default()
         };
         commit_status_ops::create_or_update(db, repo_id, sha, context, status)
-            .await
-            .expect("report a check");
+    };
+    for (context, state) in [("ci/build", "failure"), ("CI/Build", "success")] {
+        report(context, state).await.expect("report a check");
+    }
+    // A name the server equates with one that has reported is said to be taken,
+    // and the report of the other check stays as it was.
+    match report("ci/build\u{200b}", "success").await {
+        Ok(_) => {
+            commit_status::Entity::delete_many()
+                .filter(commit_status::Column::Context.eq("ci/build\u{200b}"))
+                .filter(commit_status::Column::RepoId.eq(repo_id))
+                .exec(db)
+                .await
+                .expect("take the double back");
+        }
+        Err(error) => {
+            let taken = error.downcast_ref::<commit_status_ops::SameNameToTheDatabase>();
+            assert_eq!(taken.expect("a taken name").other, "ci/build", "{error:#}");
+        }
     }
     let mut reported: Vec<_> = commit_status_ops::list_by_sha(db, repo_id, sha)
         .await

@@ -69,6 +69,9 @@
   let deleteMessage = $state('');
   let deleteError = $state('');
   let deleting = $state(false);
+  // A deletion is a commit, and a tag or a commit id is not something to commit
+  // to (card_843fb75f436b).
+  let viewsBranch = $state(true);
   const blobRequests = new LatestRepositoryResourceRequestFence<string>();
   let routeGeneration = 0;
 
@@ -220,6 +223,7 @@
     deleteMessage = `Delete ${expectedPath}`;
     deleteError = '';
     deleting = false;
+    viewsBranch = true;
     copyStatus = '';
     blameRequest += 1;
     blameVisible = false;
@@ -458,6 +462,20 @@
     return normalized.includes('sha mismatch') || normalized.includes('conflict');
   }
 
+  async function toggleDelete() {
+    deleteOpen = !deleteOpen;
+    const expectedRef = queryRef;
+    if (!deleteOpen || !expectedRef) return;
+    const expectedRoute = routeGeneration;
+    try {
+      const branches = await repos.branches(owner, repo);
+      if (routeGeneration !== expectedRoute) return;
+      viewsBranch = !branches?.length || branches.some((branch) => branch.name === expectedRef);
+    } catch {
+      // Unknown: the server refuses a deletion on what is not a branch.
+    }
+  }
+
   async function deleteFile() {
     if (deleting || !blobData?.sha) return;
 
@@ -593,7 +611,7 @@
               {t('repo.edit_file')}
             </span>
           {/if}
-          <button type="button" class="btn-outline btn-sm danger" onclick={() => deleteOpen = !deleteOpen}>
+          <button type="button" class="btn-outline btn-sm danger" onclick={toggleDelete}>
             {t('repo.blob.delete_file')}
           </button>
         {/if}
@@ -628,19 +646,25 @@
         {#if deleteError}
           <div class="delete-error">{deleteError}</div>
         {/if}
-        <label for="delete-message">{t('repo.blob.delete_message')}</label>
-        <input
-          id="delete-message"
-          bind:value={deleteMessage}
-          placeholder={t('repo.blob.delete_placeholder', { path: filePath })}
-        />
+        {#if viewsBranch}
+          <label for="delete-message">{t('repo.blob.delete_message')}</label>
+          <input
+            id="delete-message"
+            bind:value={deleteMessage}
+            placeholder={t('repo.blob.delete_placeholder', { path: filePath })}
+          />
+        {:else}
+          <p>{t('repo.blob.delete_needs_branch', { ref })}</p>
+        {/if}
         <div class="delete-actions">
           <button type="button" class="btn-outline btn-sm" onclick={() => deleteOpen = false}>
             {t('common.cancel')}
           </button>
-          <button type="button" class="btn-danger btn-sm" onclick={deleteFile} disabled={deleting}>
-            {deleting ? t('repo.blob.deleting') : t('repo.blob.delete_file')}
-          </button>
+          {#if viewsBranch}
+            <button type="button" class="btn-danger btn-sm" onclick={deleteFile} disabled={deleting}>
+              {deleting ? t('repo.blob.deleting') : t('repo.blob.delete_file')}
+            </button>
+          {/if}
         </div>
       </div>
     {/if}

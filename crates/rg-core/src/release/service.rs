@@ -68,19 +68,27 @@ pub async fn create_release(
     {
         return Err(tag_already_released(tag_name));
     }
-    // Losing the `idx_releases_repo_tag_unique` race is the same outcome the
-    // read above reports, reached a moment later: someone else published the
-    // tag first. Only that one loss is folded — any other write failure stays
-    // an error.
-    let release = match rg_db::ops::release_ops::create(db, row).await {
-        Ok(release) => release,
-        Err(error) if rg_db::is_unique_violation_anyhow(&error) => {
-            return Err(tag_already_released(tag_name))
-        }
-        Err(error) => return Err(error),
-    };
+    let release = insert_release(db, row)
+        .await?
+        .ok_or_else(|| tag_already_released(tag_name))?;
     announce_created(&pools, &release).await;
     Ok(release)
+}
+
+/// Write the row of a release, or `None` when its tag has one.
+///
+/// Losing the `idx_releases_repo_tag_unique` race is the same outcome a read
+/// beforehand reports, reached a moment later: someone else published the tag
+/// first. Only that one loss is folded — any other write failure stays an error.
+async fn insert_release(
+    db: &DatabaseConnection,
+    row: ReleaseActiveModel,
+) -> Result<Option<Release>> {
+    match rg_db::ops::release_ops::create(db, row).await {
+        Ok(release) => Ok(Some(release)),
+        Err(error) if rg_db::is_unique_violation_anyhow(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The row of a new release dated `published_at` — now, or for one an import
@@ -178,14 +186,16 @@ pub async fn ensure_release_tag(
             "'{tag_name}' is not a valid tag name"
         )));
     }
-    let existing = crate::repo::refs::run_ref_read(repo_path, "check release tag", move |path| {
-        crate::repo::refs::ref_value(path, &refname)
-    })
-    .await?;
-    if existing.is_some() {
+    let exists = || {
+        let refname = refname.clone();
+        crate::repo::refs::run_ref_read(repo_path, "check release tag", move |path| {
+            Ok(crate::repo::refs::ref_value(path, &refname)?.is_some())
+        })
+    };
+    if exists().await? {
         return Ok(None);
     }
-    crate::repo::refs::create_tag(
+    let created = crate::repo::refs::create_tag(
         db,
         repo_path,
         repo_id,
@@ -193,8 +203,13 @@ pub async fn ensure_release_tag(
         tag_name,
         target_commitish,
     )
-    .await
-    .map(Some)
+    .await;
+    match created {
+        Ok(tag) => Ok(Some(tag)),
+        // Somebody else created it in between, and it is the release's tag.
+        Err(_) if exists().await.unwrap_or(false) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Create a release the way a person does: its tag exists in git when the
@@ -206,9 +221,16 @@ pub async fn ensure_release_tag(
 ///   it is published ([`ensure_release_tag`] from the update path), as forges
 ///   do, so an abandoned draft leaves no tag behind.
 ///
-/// A tag created here and then orphaned by a release row that would not
-/// insert is removed again, best effort. The created tag's ref update comes
-/// back for the caller's post-push hooks (`tag.created`, CI on tags).
+/// The row comes before the tag, as a draft, and is published once the tag is
+/// there. So of several requests for one tag the row picks one, no reader sees a
+/// release without its tag, and nobody ever has to take a tag back that another
+/// release may have been given (card_ae9e3de4fe5b). A tag that is refused takes
+/// the draft with it. Whatever else stops halfway leaves the draft, and the same
+/// request sent again finds it, says exactly what it says, and finishes it.
+///
+/// `tag_created` hears of the tag if this call is the one that created it, for
+/// the caller's post-push hooks (`tag.created`, CI on tags). That is said even
+/// if the release then goes to another request.
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_release(
     db: &impl crate::db::DbPools,
@@ -221,98 +243,132 @@ pub async fn publish_release(
     target_commitish: &str,
     is_draft: bool,
     is_prerelease: bool,
-) -> Result<(Release, Option<rg_git::protocol::receive_pack::RefUpdate>)> {
+    tag_created: impl FnOnce(rg_git::protocol::receive_pack::RefUpdate) + Send,
+) -> Result<Release> {
     let pools = db.owned();
     let db = pools.read();
-    if tag_name.is_empty() {
-        return Err(crate::error::invalid_request("tag_name cannot be empty"));
-    }
-    if title.is_empty() {
-        return Err(crate::error::invalid_request("title cannot be empty"));
-    }
-    check_release_lengths(tag_name, title, body, target_commitish)?;
-    // A refused release must not have created a tag first.
-    if rg_db::ops::release_ops::find_by_repo_and_tag(db, repo_id, tag_name)
-        .await?
-        .is_some()
-    {
-        return Err(crate::error::conflict(format!(
-            "release with tag '{tag_name}' already exists"
-        )));
-    }
-
-    let created = if is_draft {
-        let refname = format!("refs/tags/{tag_name}");
-        if rg_git::refname::validate_refname(&refname).is_err() {
-            return Err(crate::error::invalid_request(format!(
-                "'{tag_name}' is not a valid tag name"
-            )));
-        }
-        let target_commitish = target_commitish.to_owned();
-        crate::repo::refs::run_ref_read(
-            repo_path,
-            "check draft release tag and target",
-            move |path| {
-                if crate::repo::refs::ref_value(path, &refname)?.is_none() {
-                    crate::repo::refs::resolve_commit(path, &target_commitish)?;
-                }
-                Ok(())
-            },
-        )
-        .await?;
-        None
-    } else {
-        ensure_release_tag(
-            db,
-            repo_path,
-            repo_id,
-            author_id,
-            tag_name,
-            target_commitish,
-        )
-        .await?
-    };
-
-    match create_release(
-        &pools,
+    let row = release_row(
         repo_id,
         author_id,
         tag_name,
         title,
         body,
         target_commitish,
-        is_draft,
+        true,
         is_prerelease,
+        Utc::now(),
+    )?;
+    if is_draft {
+        check_release_target(repo_path, tag_name, target_commitish).await?;
+        return create_release(
+            &pools,
+            repo_id,
+            author_id,
+            tag_name,
+            title,
+            body,
+            target_commitish,
+            true,
+            is_prerelease,
+            repo_path,
+        )
+        .await;
+    }
+    let begun_before = |found: &Release| {
+        found.is_draft
+            && found.author_id == Some(author_id)
+            && found.title == title
+            && found.body.as_deref() == body
+            && found.target_commitish == target_commitish
+            && found.is_prerelease == is_prerelease
+    };
+    let find = || rg_db::ops::release_ops::find_by_repo_and_tag(db, repo_id, tag_name);
+    let found = find().await?;
+    if found.as_ref().is_some_and(|found| !begun_before(found)) {
+        return Err(tag_already_released(tag_name));
+    }
+    check_release_target(repo_path, tag_name, target_commitish).await?;
+
+    let (release, inserted) = match found {
+        Some(found) => (found, false),
+        None => match insert_release(db, row).await? {
+            Some(release) => (release, true),
+            None => match find().await?.filter(begun_before) {
+                Some(found) => (found, false),
+                None => return Err(tag_already_released(tag_name)),
+            },
+        },
+    };
+
+    let tag = ensure_release_tag(
+        db,
         repo_path,
+        repo_id,
+        author_id,
+        tag_name,
+        target_commitish,
     )
-    .await
-    {
-        Ok(release) => Ok((release, created)),
-        // The release may be there, and then the tag is its own.
-        Err(error) if error.is::<rg_db::CommitOutcomeUnknown>() => Err(error),
+    .await;
+    match tag {
+        Ok(Some(tag)) => tag_created(tag),
+        Ok(None) => {}
         Err(error) => {
-            if let Some(tag) = &created {
-                if let Err(undo) = crate::repo::refs::change_ref(
-                    db,
-                    repo_path,
-                    repo_id,
-                    Some(author_id),
-                    &tag.refname,
-                    &tag.new_sha,
-                    crate::repo::refs::NULL_SHA,
-                )
-                .await
-                {
+            if inserted {
+                if let Err(undo) = rg_db::ops::release_ops::delete_draft(db, release.id).await {
                     tracing::warn!(
-                        tag = %tag.refname,
+                        release_id = release.id,
                         error = %format!("{undo:#}"),
-                        "a release that failed to record left the tag it created behind"
+                        "a release whose tag was refused stays behind as a draft"
                     );
                 }
             }
-            Err(error)
+            return Err(error);
         }
     }
+
+    let updated_at = Utc::now();
+    let published = match rg_db::ops::release_ops::publish_draft(db, release.id, updated_at).await {
+        Err(error) if error.is::<rg_db::CommitOutcomeUnknown>() => {
+            match rg_db::read_decided::<release::Entity>(db, release.id).await {
+                Ok(Some(row)) if !row.is_draft => true,
+                _ => return Err(error),
+            }
+        }
+        answer => answer?,
+    };
+    if !published {
+        return Err(tag_already_released(tag_name));
+    }
+    let release = Release {
+        is_draft: false,
+        updated_at,
+        ..release
+    };
+    announce_created(&pools, &release).await;
+    Ok(release)
+}
+
+/// Refuse a tag name git would not take, and a target that names no commit where
+/// the tag is still to be created, before anything is written.
+async fn check_release_target(
+    repo_path: &Path,
+    tag_name: &str,
+    target_commitish: &str,
+) -> Result<()> {
+    let refname = format!("refs/tags/{tag_name}");
+    if rg_git::refname::validate_refname(&refname).is_err() {
+        return Err(crate::error::invalid_request(format!(
+            "'{tag_name}' is not a valid tag name"
+        )));
+    }
+    let target_commitish = target_commitish.to_owned();
+    crate::repo::refs::run_ref_read(repo_path, "check release tag and target", move |path| {
+        if crate::repo::refs::ref_value(path, &refname)?.is_none() {
+            crate::repo::refs::resolve_commit(path, &target_commitish)?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// List releases for a repository.

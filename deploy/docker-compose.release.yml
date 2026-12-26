@@ -43,6 +43,9 @@ services:
     user: "${PLOMBIR_GIT_UID:?set PLOMBIR_GIT_UID in .env to the uid that owns ./data}:${PLOMBIR_GIT_GID:?set PLOMBIR_GIT_GID in .env to the gid that owns ./data}"
     container_name: plombir-git
     restart: unless-stopped
+    # More than the server takes to stop: [server].shutdown_grace_secs, 30 by
+    # default, and 5 seconds. Docker would kill it after 10.
+    stop_grace_period: 45s
     # The same hardening as docker-compose.hostdir.yml, for the same reasons:
     # no capability, no setuid escalation, nothing writable outside ./data and
     # /tmp. Keep [server].host_key under /data in plombir-git.toml (the bundled

@@ -252,6 +252,7 @@ pub struct InitialPasswordRequest {
         (status = 400, description = "The new password breaks a rule", body = serde_json::Value),
         (status = 401, description = "Invalid credentials, or the account is locked", body = serde_json::Value),
         (status = 409, description = "No password change is pending for this account — sign in normally", body = serde_json::Value),
+        (status = 503, description = "`MAINTENANCE_MODE`: only an administrator can sign in, and a wrong password gets this answer too", body = serde_json::Value),
     ),
 )]
 pub async fn set_initial_password(
@@ -282,7 +283,11 @@ pub async fn set_initial_password(
         Err(error) => return AppError::from(error).into_response(),
     };
     let (ip_address, user_agent) = crate::api::audit::extract_ip_and_ua(&headers);
-    let attempt = match rg_core::auth::lockout::settle_password_attempt(
+    // Maintenance mode is a part of the settlement: a right password of an
+    // ordinary user must not clear its strikes, and whether it is right enough
+    // to be told about maintenance depends on the lock, which is read there.
+    let audience = crate::middleware::sign_in_audience(&state).await;
+    let attempt = match rg_core::auth::lockout::settle_sign_in(
         &state.db,
         found.as_ref(),
         password_ok,
@@ -292,10 +297,17 @@ pub async fn set_initial_password(
             ip_address: ip_address.as_deref(),
             user_agent: user_agent.as_deref(),
         },
+        audience,
     )
     .await
     {
         Ok(attempt) => attempt,
+        Err(error) if error.is::<rg_core::user::service::AdministratorsOnly>() => {
+            return AppError::Maintenance(
+                crate::middleware::MAINTENANCE_SIGN_IN_REFUSAL.to_string(),
+            )
+            .into_response();
+        }
         Err(error) => return AppError::from(error).into_response(),
     };
     match attempt {

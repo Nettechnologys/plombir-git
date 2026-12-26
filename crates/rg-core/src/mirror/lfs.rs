@@ -101,7 +101,9 @@ pub(crate) async fn fetch_new_objects(
 
     if outcome.failed.is_empty() {
         let tips_path = clone.to_path_buf();
+        let lease = crate::lease::current();
         crate::blocking::run_blocking_git("mirror LFS tips record", move || {
+            let _lease = lease;
             record_synced_tips(&tips_path, &tips)
         })
         .await?;

@@ -590,50 +590,60 @@ async fn the_error_of_a_commit_is_followed_by_the_question() {
     }
 }
 
-/// A release whose `COMMIT` nobody confirmed may be there, and it is nothing
-/// without the tag that was created for it.
+/// Neither `COMMIT` of a publication has to be confirmed for the same request to
+/// be able to finish it: not the one that writes the release, and not the one
+/// that publishes it once its tag is there.
 #[tokio::test]
-async fn a_release_keeps_its_tag_until_its_commit_is_known() {
-    let instance = Instance::new().await;
-    let commit = rg_core::repo::service::create_or_update_file(
-        &instance.db,
-        instance.repo_id,
-        instance.owner_id,
-        OWNER,
-        REPO,
-        "README.md",
-        "to be released",
-        "add README.md",
-        "main",
-        None,
-        OWNER,
-        "publisher@example.invalid",
-        &instance.root,
-    )
-    .await
-    .expect("commit a file")
-    .commit_sha;
-    instance.lose_commits_of("releases").await;
+async fn a_release_whose_commit_was_lost_is_finished_by_its_repetition() {
+    for change in ["INSERT", "UPDATE"] {
+        let instance = Instance::new().await;
+        let commit = rg_core::repo::service::create_or_update_file(
+            &instance.db,
+            instance.repo_id,
+            instance.owner_id,
+            OWNER,
+            REPO,
+            "README.md",
+            "to be released",
+            "add README.md",
+            "main",
+            None,
+            None,
+            OWNER,
+            "publisher@example.invalid",
+            &instance.root,
+        )
+        .await
+        .expect("commit a file")
+        .commit_sha;
+        let repo_path = instance.root.join(format!("{OWNER}/{REPO}.git"));
+        let publish = || {
+            rg_core::release::service::publish_release(
+                &instance.db,
+                &repo_path,
+                instance.repo_id,
+                instance.owner_id,
+                "v1",
+                "First",
+                None,
+                &commit,
+                false,
+                false,
+                |_| {},
+            )
+        };
+        instance.lose_commits_after(change, "releases").await;
+        publish().await.expect_err("the commit failed");
+        instance.mend("releases").await;
 
-    let repo_path = instance.root.join(format!("{OWNER}/{REPO}.git"));
-    rg_core::release::service::publish_release(
-        &instance.db,
-        &repo_path,
-        instance.repo_id,
-        instance.owner_id,
-        "v1",
-        "First",
-        None,
-        &commit,
-        false,
-        false,
-    )
-    .await
-    .expect_err("the commit failed");
+        let release = publish()
+            .await
+            .unwrap_or_else(|error| panic!("{change}: the repetition was refused: {error:#}"));
 
-    assert_eq!(
-        rg_core::repo::refs::resolve_commit(&repo_path, "refs/tags/v1")
-            .expect("the tag of a release that may be there was deleted"),
-        commit
-    );
+        assert!(!release.is_draft, "{change}");
+        assert_eq!(
+            rg_core::repo::refs::resolve_commit(&repo_path, "refs/tags/v1").expect(change),
+            commit
+        );
+    }
 }

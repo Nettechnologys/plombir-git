@@ -661,6 +661,19 @@ pub async fn publish(
             }
         };
 
+        if let Err(error) = rg_db::ops::package_ops::lock(&transaction, pkg.id).await {
+            rollback_publish_transaction(transaction, &info, "locking the package row failed")
+                .await;
+            discard_stored_files(
+                storage,
+                &stored_files,
+                &info,
+                "locking the package row failed",
+            )
+            .await;
+            return Err(error.into());
+        }
+
         // 5. Create version record
         let v = match rg_db::ops::package_version_ops::create_with_protocol_identity(
             &transaction,
@@ -1003,6 +1016,18 @@ async fn add_files_to_version(
         }
     };
 
+    if let Err(error) = rg_db::ops::package_ops::lock(&transaction, version.package_id).await {
+        rollback_publish_transaction(transaction, info, "locking the package row failed").await;
+        discard_stored_files(
+            storage,
+            &stored_files,
+            info,
+            "locking the package row failed",
+        )
+        .await;
+        return Err(error.into());
+    }
+
     for stored in &stored_files {
         if let Err(error) = rg_db::ops::package_file_ops::create(
             &transaction,
@@ -1274,7 +1299,7 @@ fn nuget_version_rows<'a>(
 /// More than one only for a name a registry has had in several spellings since
 /// before the database refused the second; see
 /// [`find_every_spelling`](rg_db::ops::package_ops::find_every_spelling).
-async fn packages_named(
+pub(super) async fn packages_named(
     db: &DatabaseConnection,
     owner: &str,
     repo: &str,
@@ -1468,8 +1493,15 @@ pub async fn list_npm_dist_tags(
     name: &str,
 ) -> Result<std::collections::BTreeMap<String, String>> {
     let package = resolve_npm_package(db, owner, repo, name).await?;
-    if !rg_db::ops::npm_dist_tag_ops::is_initialized(db, package.id).await? {
-        let versions = rg_db::ops::package_version_ops::list_by_package(db, package.id).await?;
+    npm_dist_tags(db, package.id).await
+}
+
+pub(super) async fn npm_dist_tags(
+    db: &impl ConnectionTrait,
+    package_id: i64,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    if !rg_db::ops::npm_dist_tag_ops::is_initialized(db, package_id).await? {
+        let versions = rg_db::ops::package_version_ops::list_by_package(db, package_id).await?;
         let latest = crate::package_registry::adapters::npm::latest_live_semver(
             versions
                 .iter()
@@ -1481,7 +1513,7 @@ pub async fn list_npm_dist_tags(
     }
 
     let mut tags = std::collections::BTreeMap::new();
-    for (tag, version) in rg_db::ops::npm_dist_tag_ops::list_by_package(db, package.id).await? {
+    for (tag, version) in rg_db::ops::npm_dist_tag_ops::list_by_package(db, package_id).await? {
         // npm has no yanked marker in either the tag listing or the packument.
         // Advertising a tag to a version we omit from `versions` makes the
         // selector resolve to a document entry that does not exist.
@@ -1505,21 +1537,34 @@ pub async fn set_npm_dist_tag(
     let package = resolve_npm_package(db, owner, repo, name).await?;
     rg_db::contention::retry_transaction("set npm dist-tag", || async {
         let transaction = db.begin().await?;
-        let version = rg_db::ops::package_version_ops::find_by_package_and_version(
-            &transaction,
-            package.id,
-            version,
-        )
-        .await?
-        .filter(|version| is_install_candidate(version.is_yanked))
-        .ok_or_else(|| not_found("package version"))?;
-
-        initialize_npm_dist_tags(&transaction, package.id, None).await?;
-        rg_db::ops::npm_dist_tag_ops::upsert(&transaction, package.id, tag, version.id).await?;
+        rg_db::ops::package_ops::lock(&transaction, package.id).await?;
+        move_npm_dist_tag(&transaction, package.id, tag, version).await?;
         transaction.commit().await?;
         Ok(())
     })
     .await
+}
+
+/// [`set_npm_dist_tag`] in the transaction of a caller that has locked the
+/// package and checked the tag.
+pub(super) async fn move_npm_dist_tag(
+    transaction: &DatabaseTransaction,
+    package_id: i64,
+    tag: &str,
+    version: &str,
+) -> Result<()> {
+    let version = rg_db::ops::package_version_ops::find_by_package_and_version(
+        transaction,
+        package_id,
+        version,
+    )
+    .await?
+    .filter(|version| is_install_candidate(version.is_yanked))
+    .ok_or_else(|| not_found("package version"))?;
+
+    initialize_npm_dist_tags(transaction, package_id, None).await?;
+    rg_db::ops::npm_dist_tag_ops::upsert(transaction, package_id, tag, version.id).await?;
+    Ok(())
 }
 
 /// Remove a dist-tag while keeping the initialized empty set distinguishable
@@ -1533,17 +1578,17 @@ pub async fn remove_npm_dist_tag(
 ) -> Result<()> {
     validate_npm_dist_tag(tag)?;
     let package = resolve_npm_package(db, owner, repo, name).await?;
-    let transaction = db.begin().await?;
-    // `initialize_npm_dist_tags` deliberately comes first: its first statement
-    // is an INSERT .. ON CONFLICT DO NOTHING into the marker table. Even when
-    // the marker already exists, SQLite enters the transaction as a writer
-    // before any read snapshot is taken, so this path has no lock-upgrade gap.
-    initialize_npm_dist_tags(&transaction, package.id, None).await?;
-    if !rg_db::ops::npm_dist_tag_ops::delete(&transaction, package.id, tag).await? {
-        return Err(not_found("npm dist-tag"));
-    }
-    transaction.commit().await?;
-    Ok(())
+    rg_db::contention::retry_transaction("remove npm dist-tag", || async {
+        let transaction = db.begin().await?;
+        rg_db::ops::package_ops::lock(&transaction, package.id).await?;
+        initialize_npm_dist_tags(&transaction, package.id, None).await?;
+        if !rg_db::ops::npm_dist_tag_ops::delete(&transaction, package.id, tag).await? {
+            return Err(not_found("npm dist-tag"));
+        }
+        transaction.commit().await?;
+        Ok(())
+    })
+    .await
 }
 
 /// Get a specific version.
@@ -1555,17 +1600,7 @@ pub async fn get_version(
     name: &str,
     address: VersionAddress<'_>,
 ) -> Result<VersionDetail> {
-    let packages = packages_named(db, owner, repo, package_type, name).await?;
-    let mut rows = version_rows(db, package_type, &packages, address).await?;
-    // Of two spellings of the package that both have the version, the first.
-    if let Some(first) = rows.first().map(|row| row.package_id) {
-        rows.retain(|row| row.package_id == first);
-    }
-    // Reading a number that only one native build carries shows that build:
-    // nothing is lost by it, and that is how such a gem was always addressed.
-    let version = match pick_version(rows, address)? {
-        Picked::Addressed(version) | Picked::OnlyBuild(version) => version,
-    };
+    let version = addressed_version(db, owner, repo, package_type, name, address).await?;
     let files = rg_db::ops::package_file_ops::list_by_version(db, version.id).await?;
     let version_id = if package_type == package_types::RUBYGEMS {
         let builds =
@@ -1579,6 +1614,28 @@ pub async fn get_version(
         None
     };
     Ok(VersionDetail::from_rows(version, version_id, files))
+}
+
+/// The row of the version a request that does not destroy it means.
+async fn addressed_version(
+    db: &DatabaseConnection,
+    owner: &str,
+    repo: &str,
+    package_type: &str,
+    name: &str,
+    address: VersionAddress<'_>,
+) -> Result<rg_db::entities::package_version::Model> {
+    let packages = packages_named(db, owner, repo, package_type, name).await?;
+    let mut rows = version_rows(db, package_type, &packages, address).await?;
+    // Of two spellings of the package that both have the version, the first.
+    if let Some(first) = rows.first().map(|row| row.package_id) {
+        rows.retain(|row| row.package_id == first);
+    }
+    // Reading a number that only one native build carries shows that build:
+    // nothing is lost by it, and that is how such a gem was always addressed.
+    match pick_version(rows, address)? {
+        Picked::Addressed(version) | Picked::OnlyBuild(version) => Ok(version),
+    }
 }
 
 /// Every stored version of `packages` that `address` could mean.
@@ -1722,13 +1779,13 @@ fn shared_address(
     ))
 }
 
-/// One stored package file, located and checked against its recorded digest.
+/// One stored package file.
 pub struct DownloadedFile {
     pub source: PackageFileSource,
     pub content_type: String,
     pub size: i64,
-    /// The digest the bytes were verified against, or `None` for a legacy row
-    /// that carries no recorded hash. Served on to the client as
+    /// The digest recorded at publish, or `None` for a legacy row that carries
+    /// no recorded hash. Served on to the client as
     /// `X-Checksum-Sha256`.
     pub sha256: Option<String>,
 }
@@ -1747,7 +1804,37 @@ async fn hash_package_file(path: &std::path::Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Download a version file.
+/// Find a file of a version for a download, and count the download. Its bytes are
+/// not compared with [`DownloadedFile::sha256`]: whoever sends them does that on
+/// the way, without reading the file twice.
+#[allow(clippy::too_many_arguments)]
+pub async fn find_file(
+    db: &DatabaseConnection,
+    storage: &PackageStorage,
+    owner: &str,
+    repo: &str,
+    package_type: &str,
+    name: &str,
+    address: VersionAddress<'_>,
+    filename: &str,
+) -> Result<DownloadedFile> {
+    let (file, version) = locate_file(
+        db,
+        storage,
+        owner,
+        repo,
+        package_type,
+        name,
+        address,
+        filename,
+    )
+    .await?;
+    count_download(db, &version, name, address).await;
+    Ok(file)
+}
+
+/// [`find_file`], with the bytes checked before they are handed over: for a
+/// caller that reads them itself.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_file(
     db: &DatabaseConnection,
@@ -1759,6 +1846,72 @@ pub async fn download_file(
     address: VersionAddress<'_>,
     filename: &str,
 ) -> Result<DownloadedFile> {
+    let (file, version) = locate_file(
+        db,
+        storage,
+        owner,
+        repo,
+        package_type,
+        name,
+        address,
+        filename,
+    )
+    .await?;
+
+    // Integrity check: the stored bytes must still hash to the digest recorded
+    // at publish. This is the same digest the server hands clients as the
+    // install checksum in the npm / PyPI / RubyGems / Helm indexes, so a package
+    // served without checking it is a package the server vouches for and has not
+    // looked at. Skipping the check does not make the mismatch go away — it moves
+    // it to the client, where storage rot surfaces as `npm ERR! EINTEGRITY` and
+    // reads as a broken registry or a broken client, with nothing on this side to
+    // say otherwise (card_51c3ddd4c3e0).
+    //
+    // Legacy rows written before digest tracking carry no hash and are served
+    // without this guard, exactly as `release::service::download_asset` does.
+    if let Some(expected) = file.sha256.as_deref() {
+        let actual = match &file.source {
+            PackageFileSource::LocalFile { path, .. } => hash_package_file(path)
+                .await
+                .with_context(|| format!("failed to hash package file {}", path.display()))?,
+            PackageFileSource::Buffered(data) => hex::encode(Sha256::digest(data)),
+        };
+        if actual != expected {
+            // Logged as well as returned: the client learns its download failed,
+            // but only the operator can act on "the bytes under this key are not
+            // the bytes that were published".
+            tracing::error!(
+                owner = %owner,
+                repo = %repo,
+                name = %name,
+                version = %address,
+                filename = %filename,
+                expected_sha256 = %expected,
+                actual_sha256 = %actual,
+                "stored package file does not match its recorded digest — refusing to serve it"
+            );
+            anyhow::bail!(
+                "package file integrity check failed: expected sha256 {expected}, got {actual}"
+            );
+        }
+    }
+
+    count_download(db, &version, name, address).await;
+    Ok(file)
+}
+
+/// Where a file of a version lies, and the version.
+#[allow(clippy::too_many_arguments)]
+async fn locate_file(
+    db: &DatabaseConnection,
+    storage: &PackageStorage,
+    owner: &str,
+    repo: &str,
+    package_type: &str,
+    name: &str,
+    address: VersionAddress<'_>,
+    filename: &str,
+) -> Result<(DownloadedFile, rg_db::entities::package_version::Model)> {
     // The file name settles which build of a gem is meant where the version
     // cannot: links handed out before builds had addresses of their own say
     // `1.0.0/foo-1.0.0-x86_64-linux.gem`, and they are still right.
@@ -1784,46 +1937,24 @@ pub async fn download_file(
         .resolve_file_source(&file_model.storage_path)
         .await?;
 
-    // Integrity check: the stored bytes must still hash to the digest recorded
-    // at publish. This is the same digest the server hands clients as the
-    // install checksum in the npm / PyPI / RubyGems / Helm indexes, so a package
-    // served without checking it is a package the server vouches for and has not
-    // looked at. Skipping the check does not make the mismatch go away — it moves
-    // it to the client, where storage rot surfaces as `npm ERR! EINTEGRITY` and
-    // reads as a broken registry or a broken client, with nothing on this side to
-    // say otherwise (card_51c3ddd4c3e0).
-    //
-    // Legacy rows written before digest tracking carry no hash and are served
-    // without this guard, exactly as `release::service::download_asset` does.
-    if let Some(expected) = file_model.sha256.as_deref() {
-        let actual = match &source {
-            PackageFileSource::LocalFile { path, .. } => hash_package_file(path)
-                .await
-                .with_context(|| format!("failed to hash package file {}", path.display()))?,
-            PackageFileSource::Buffered(data) => hex::encode(Sha256::digest(data)),
-        };
-        if actual != expected {
-            // Logged as well as returned: the client learns its download failed,
-            // but only the operator can act on "the bytes under this key are not
-            // the bytes that were published".
-            tracing::error!(
-                package_file_id = file_model.id,
-                storage_path = %file_model.storage_path,
-                owner = %owner,
-                repo = %repo,
-                name = %name,
-                version = %address,
-                filename = %filename,
-                expected_sha256 = %expected,
-                actual_sha256 = %actual,
-                "stored package file does not match its recorded digest — refusing to serve it"
-            );
-            anyhow::bail!(
-                "package file integrity check failed: expected sha256 {expected}, got {actual}"
-            );
-        }
-    }
+    Ok((
+        DownloadedFile {
+            source,
+            content_type: mime_guess_for_filename(filename),
+            size: file_model.size,
+            sha256: file_model.sha256,
+        },
+        version,
+    ))
+}
 
+/// Add a download to the counters of the version and of its package.
+async fn count_download(
+    db: &DatabaseConnection,
+    version: &rg_db::entities::package_version::Model,
+    name: &str,
+    address: VersionAddress<'_>,
+) {
     // Increment download counts. A failure here must not fail the download the
     // client already got — but it does mean the published statistics undercount
     // from now on, so it cannot pass unnoticed either.
@@ -1849,15 +1980,6 @@ pub async fn download_file(
             "package download counter not incremented — the package's download count now undercounts this download"
         );
     }
-
-    let content_type = mime_guess_for_filename(filename);
-
-    Ok(DownloadedFile {
-        source,
-        content_type,
-        size: file_model.size,
-        sha256: file_model.sha256,
-    })
 }
 
 /// Delete a package version.
@@ -1917,7 +2039,7 @@ pub async fn delete_version(
     // cascade — a version carrying no files legitimately matches zero of them —
     // but a failure between the two used to leave a live version whose files
     // had already been removed, which no rollback of the bytes could repair.
-    let deleted = delete_version_metadata(db, v.id, storage_paths.len()).await;
+    let deleted = delete_version_metadata(db, v.package_id, v.id, storage_paths.len()).await;
     match row_deletion::<package_version::Entity>(db, v.id, deleted).await {
         // `get_version` above ran as a separate statement, so a concurrent
         // delete can take the row in between. That request owns the deletion, so
@@ -1950,6 +2072,7 @@ pub async fn delete_version(
 /// row here would leave bytes nothing names, so the whole deletion backs off.
 async fn delete_version_metadata(
     db: &DatabaseConnection,
+    package_id: i64,
     version_id: i64,
     staged_files: usize,
 ) -> Result<bool> {
@@ -1957,6 +2080,7 @@ async fn delete_version_metadata(
         .begin()
         .await
         .context("db: begin package version delete")?;
+    rg_db::ops::package_ops::lock(&transaction, package_id).await?;
     let files = rg_db::ops::package_file_ops::delete_by_version(&transaction, version_id).await?;
     let deleted = rg_db::ops::package_version_ops::delete_by_id(&transaction, version_id).await?;
     if deleted == 0 {
@@ -1990,11 +2114,17 @@ pub async fn yank_version(
     address: VersionAddress<'_>,
     yank: bool,
 ) -> Result<()> {
-    let v = get_version(db, owner, repo, package_type, name, address).await?;
-    rg_db::ops::package_version_ops::set_yanked(db, v.id, yank)
-        .await?
-        .ok_or_else(|| not_found("package version"))?;
-    Ok(())
+    let version = addressed_version(db, owner, repo, package_type, name, address).await?;
+    rg_db::contention::retry_transaction("yank package version", || async {
+        let transaction = db.begin().await?;
+        rg_db::ops::package_ops::lock(&transaction, version.package_id).await?;
+        rg_db::ops::package_version_ops::set_yanked(&transaction, version.id, yank)
+            .await?
+            .ok_or_else(|| not_found("package version"))?;
+        transaction.commit().await?;
+        Ok(())
+    })
+    .await
 }
 
 /// Package detail for API responses.
@@ -2012,17 +2142,24 @@ pub struct PackageDetail {
 // ── helpers ────────────────────────────────────────────────
 
 /// The details of `versions`, all that the package has.
-async fn futures_for_versions(
-    db: &DatabaseConnection,
+pub(super) async fn futures_for_versions(
+    db: &impl ConnectionTrait,
     versions: Vec<rg_db::entities::package_version::Model>,
 ) -> Result<Vec<VersionDetail>> {
-    let mut details = Vec::new();
-    let ids = shared_ref_ids(&versions);
-    for (v, version_id) in versions.into_iter().zip(ids) {
-        let files = rg_db::ops::package_file_ops::list_by_version(db, v.id).await?;
-        details.push(VersionDetail::from_rows(v, version_id, files));
+    let row_ids: Vec<i64> = versions.iter().map(|version| version.id).collect();
+    let mut files: HashMap<i64, Vec<rg_db::entities::package_file::Model>> = HashMap::new();
+    for file in rg_db::ops::package_file_ops::list_by_versions(db, &row_ids).await? {
+        files.entry(file.version_id).or_default().push(file);
     }
-    Ok(details)
+    let ids = shared_ref_ids(&versions);
+    Ok(versions
+        .into_iter()
+        .zip(ids)
+        .map(|(version, version_id)| {
+            let files = files.remove(&version.id).unwrap_or_default();
+            VersionDetail::from_rows(version, version_id, files)
+        })
+        .collect())
 }
 
 fn mime_guess_for_filename(filename: &str) -> String {

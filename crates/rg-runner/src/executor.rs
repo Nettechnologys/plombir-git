@@ -11,12 +11,7 @@ pub(crate) fn resolved_cache(
     let (Some(template), Some(paths)) = (&job.cache_key, &job.cache_paths) else {
         return Ok(None);
     };
-    let mut key = template.clone();
-    for (name, value) in variables {
-        key = key
-            .replace(&format!("${{{name}}}"), value)
-            .replace(&format!("${name}"), value);
-    }
+    let key = rg_process::cache_key::fill_cache_key(template, variables);
     if key.is_empty() || key.len() > 512 {
         anyhow::bail!("cache key must contain 1-512 bytes");
     }
@@ -266,7 +261,7 @@ async fn run_container(
     proxy: Option<&str>,
 ) -> (i32, String) {
     // The image is found or pulled with the operator's credentials, then
-    // `docker run` starts its ID with the job's variables; see
+    // the container is created from its ID with the job's variables; see
     // `rg_process::docker_job`.
     let prepared = match rg_process::docker_job::prepare(
         "docker",
@@ -292,6 +287,9 @@ async fn run_container(
         }
         Err(rg_process::docker_job::PrepareFailed::ImageUnavailable(unavailable)) => {
             return (unavailable.exit_code, unavailable.log)
+        }
+        Err(rg_process::docker_job::PrepareFailed::NotStarted(not_started)) => {
+            return (not_started.exit_code, not_started.log)
         }
     };
 
@@ -761,6 +759,7 @@ mod tests {
     fn resolves_cache_key_from_polled_environment_and_rejects_escape() {
         let job = PollJobResponse {
             job_id: 1,
+            attempt: None,
             name: "cache".into(),
             script: vec![],
             image: None,
@@ -786,5 +785,41 @@ mod tests {
             ..job
         };
         assert!(resolved_cache(&invalid, &[]).is_err());
+    }
+
+    /// card_787f94d4f679: the key this runner makes of a template is the one
+    /// the embedded runner makes (`rg_ci::runner`, the test of this name).
+    #[test]
+    fn a_cache_key_names_whole_variables() {
+        let env = [
+            ("CI", "true"),
+            ("CI_COMMIT_SHA", "abc123"),
+            ("DEPS", "of-$CI-${CI}"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        for (template, expected) in [
+            ("deps-$CI_COMMIT_SHA", "deps-abc123"),
+            ("deps-${CI_COMMIT_SHA}", "deps-abc123"),
+            ("$CI/$CI_COMMIT_SHA-$CI", "true/abc123-true"),
+            ("$DEPS", "of-$CI-${CI}"),
+            ("${DEPS}", "of-$CI-${CI}"),
+            ("$CI_COMMIT/${CI_COMMIT}", "$CI_COMMIT/${CI_COMMIT}"),
+            ("5$ $$ ${CI", "5$ $$ ${CI"),
+        ] {
+            let job = serde_json::from_value::<PollJobResponse>(serde_json::json!({
+                "job_id": 1,
+                "pipeline_id": 1,
+                "repo_id": 1,
+                "name": "build",
+                "commit_sha": "abc123",
+                "script": [],
+                "timeout": 60,
+                "cache_key": template,
+                "cache_paths": ["target"],
+            }))
+            .unwrap();
+            let (key, _) = resolved_cache(&job, &env).unwrap().unwrap();
+            assert_eq!(key, expected, "{template}");
+        }
     }
 }

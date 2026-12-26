@@ -383,10 +383,17 @@ async fn push_one(
     transport_policy: MirrorTransportPolicy,
     encryption_key: &str,
 ) -> bool {
-    let token = uuid::Uuid::new_v4().simple().to_string();
+    let token = crate::lease::new_token();
+    let hold = crate::lease::LeaseHold::new("the lease of a push mirror", {
+        let (db, id, token) = (db.clone(), mirror.id, token.clone());
+        async move { rg_db::ops::push_mirror_ops::release_lease(&db, id, &token).await }
+    });
     match rg_db::ops::push_mirror_ops::acquire_lease(db, mirror.id, &token).await {
         Ok(true) => {}
-        Ok(false) => return false,
+        Ok(false) => {
+            hold.forget();
+            return false;
+        }
         Err(error) => {
             tracing::warn!(
                 mirror_id = mirror.id,
@@ -403,8 +410,15 @@ async fn push_one(
     );
     let (credentials, result) = match credentials {
         Ok(credentials) => {
-            let (credentials, result) =
-                push_pass(db, mirror, repo_root, transport_policy, credentials).await;
+            let (credentials, result) = hold
+                .scope(push_pass(
+                    db,
+                    mirror,
+                    repo_root,
+                    transport_policy,
+                    credentials,
+                ))
+                .await;
             (Some(credentials), result)
         }
         Err(_) => (
@@ -446,6 +460,10 @@ async fn push_one(
             .await
         }
     };
+    // Either record gives the lease back in the same write.
+    if recorded.is_ok() {
+        hold.forget();
+    }
     match recorded {
         Ok(true) => {}
         Ok(false) => tracing::warn!(
@@ -576,7 +594,9 @@ async fn send_to_remote(
         )),
     };
 
+    let lease = crate::lease::current();
     let pass = crate::blocking::run_blocking_git("push mirror", move || {
+        let _lease = lease;
         let result = run_git_push(
             transport_policy,
             &served,

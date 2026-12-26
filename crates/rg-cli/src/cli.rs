@@ -75,6 +75,29 @@ pub(crate) enum PackageCmd {
         #[arg(long)]
         config: Option<String>,
     },
+
+    /// Find npm and Composer versions whose metadata is not their archive's
+    ///
+    /// Reads every stored archive again and names the versions whose
+    /// dependencies, autoloading or other metadata was recorded wrongly when
+    /// they were published. Reports only: nothing is changed, and the server
+    /// may be running.
+    Check {
+        /// Root directory for git repositories
+        /// [config: [server].repo_root] [default: ./repos]
+        #[arg(long)]
+        repo_root: Option<String>,
+
+        /// Database URL for direct DB access (SQLite, PostgreSQL, or MySQL)
+        /// [config: [database].url] [default: sqlite://./plombir-git.db?mode=rwc]
+        #[arg(long)]
+        db_url: Option<String>,
+
+        /// Path to TOML configuration file; a flag passed on the command line
+        /// wins over the corresponding config key
+        #[arg(long)]
+        config: Option<String>,
+    },
 }
 
 #[derive(Parser)]
@@ -321,6 +344,12 @@ pub(crate) enum Commands {
         #[arg(long)]
         encryption_key: Option<String>,
 
+        /// The server's SSH host key: without `[auth].key_file` its encryption
+        /// key is the file `encryption_key` beside it. Pass what `serve` is
+        /// started with [config: [server].host_key]
+        #[arg(long)]
+        host_key: Option<String>,
+
         /// `routine`: the old key keeps verifying what it signed and stays in
         /// the JWKS for 10 minutes. `compromised`: the old key is revoked — it
         /// leaves the JWKS at once and its attestations are refused.
@@ -368,6 +397,12 @@ pub(crate) enum Commands {
         /// [env: PLOMBIR_GIT_ENCRYPTION_KEY]
         #[arg(long)]
         encryption_key: Option<String>,
+
+        /// The server's SSH host key: without `[auth].key_file` its encryption
+        /// key is the file `encryption_key` beside it. Pass what `serve` is
+        /// started with [config: [server].host_key]
+        #[arg(long)]
+        host_key: Option<String>,
     },
 
     /// Print every instance signing key: kid, origin, status and dates.
@@ -395,6 +430,12 @@ pub(crate) enum Commands {
         /// [env: PLOMBIR_GIT_ENCRYPTION_KEY]
         #[arg(long)]
         encryption_key: Option<String>,
+
+        /// The server's SSH host key: without `[auth].key_file` its encryption
+        /// key is the file `encryption_key` beside it. Pass what `serve` is
+        /// started with [config: [server].host_key]
+        #[arg(long)]
+        host_key: Option<String>,
     },
 
     /// Re-encrypt every at-rest secret under a new encryption key.
@@ -403,12 +444,13 @@ pub(crate) enum Commands {
     /// and the instance signing key are opened with the old key and sealed with
     /// the new one, in a single transaction.
     ///
-    /// File-backed SQLite holds the single write lock for that whole
-    /// transaction, which turns ordinary user writes into `database is locked`
-    /// while it runs, so it requires every Plombir Git server using this database
-    /// to be stopped — `--dry-run` included, since it does the identical
-    /// traversal and only rolls back at the end. The command checks that
-    /// contract before opening its pool.
+    /// Requires every Plombir Git server using this database to be stopped,
+    /// `--dry-run` included, and refuses while one runs: a server keeps sealing
+    /// new secrets with the old key, and nothing would open them afterwards.
+    /// File-backed SQLite also holds its single write lock for the whole
+    /// transaction, so ordinary user writes would fail with `database is
+    /// locked`. On PostgreSQL and MySQL a server of an older version does not
+    /// announce itself; make sure none runs.
     ///
     /// Start `--dry-run` first: it reports what every column would do and
     /// changes nothing. Afterwards, replace the configured key source or its
@@ -435,6 +477,12 @@ pub(crate) enum Commands {
         /// [auth].encryption_key › [auth].key_file)
         #[arg(long)]
         old: Option<String>,
+
+        /// The server's SSH host key: without `[auth].key_file` its encryption
+        /// key is the file `encryption_key` beside it. Pass what `serve` is
+        /// started with [config: [server].host_key]
+        #[arg(long)]
+        host_key: Option<String>,
 
         /// The key to re-encrypt onto. Generate one with `plombir-git gen-secret`
         #[arg(long)]
@@ -768,6 +816,24 @@ pub(crate) enum Commands {
         config: Option<String>,
     },
 
+    /// Turn maintenance mode off from the host
+    ///
+    /// For an instance nobody can sign in to: the same change an administrator
+    /// makes under Admin → Settings, recorded in the audit log and announced to
+    /// every administrator. A running server notices it within ten seconds; it
+    /// does not have to be stopped or restarted.
+    DisableMaintenance {
+        /// Database URL (sqlite://, postgres://, or mysql://)
+        /// [config: [database].url] [default: sqlite://./plombir-git.db?mode=rwc]
+        #[arg(long)]
+        db_url: Option<String>,
+
+        /// Path to TOML configuration file; a flag passed on the command line
+        /// wins over the corresponding config key
+        #[arg(long)]
+        config: Option<String>,
+    },
+
     /// Manage package registry
     Package {
         #[command(subcommand)]
@@ -810,11 +876,12 @@ impl Commands {
             | Self::CreateAdmin { config, .. }
             | Self::Import { config, .. }
             | Self::IndexRepo { config, .. }
-            | Self::ResetMfa { config, .. } => StateCreationContract::ServerOwned {
+            | Self::ResetMfa { config, .. }
+            | Self::DisableMaintenance { config, .. } => StateCreationContract::ServerOwned {
                 config: config.as_deref(),
             },
             Self::Package {
-                cmd: PackageCmd::List { config, .. },
+                cmd: PackageCmd::List { config, .. } | PackageCmd::Check { config, .. },
             } => StateCreationContract::ServerOwned {
                 config: config.as_deref(),
             },
@@ -1094,7 +1161,8 @@ const AFTER: &str = "after";
             | Commands::RevokeInstanceKey { db_url, config, .. }
             | Commands::InstanceKeyStatus { db_url, config, .. }
             | Commands::RotateEncryptionKey { db_url, config, .. }
-            | Commands::ResetMfa { db_url, config, .. } => {
+            | Commands::ResetMfa { db_url, config, .. }
+            | Commands::DisableMaintenance { db_url, config } => {
                 (db_url.as_deref(), None, config.as_deref())
             }
             Commands::CreateRepo {
@@ -1118,6 +1186,14 @@ const AFTER: &str = "after";
             Commands::Package {
                 cmd: PackageCmd::List { db_url, config, .. },
             } => (db_url.as_deref(), None, config.as_deref()),
+            Commands::Package {
+                cmd:
+                    PackageCmd::Check {
+                        db_url,
+                        repo_root,
+                        config,
+                    },
+            } => (db_url.as_deref(), repo_root.as_deref(), config.as_deref()),
             _ => panic!("subcommand under test carries no db_url/repo_root/config"),
         }
     }
@@ -1166,7 +1242,9 @@ const AFTER: &str = "after";
         &["plombir-git", "index-repo", "alice/site"],
         &["plombir-git", "list-tombstones"],
         &["plombir-git", "reset-mfa", "alice"],
+        &["plombir-git", "disable-maintenance"],
         &["plombir-git", "package", "list", "alice", "site", "cargo"],
+        &["plombir-git", "package", "check"],
     ];
 
     /// `create-admin` takes the account as flags and its password never: a
@@ -2546,7 +2624,7 @@ const AFTER: &str = "after";
     /// Built-in defaults with no operator-facing spelling, each with the reason.
     /// The list exists so that a new `DEFAULT_*` nobody documented is a decision
     /// someone made, rather than something that quietly escaped both pages.
-    const NOT_NAMED_IN_HELP: [(&str, &str); 33] = [
+    const NOT_NAMED_IN_HELP: [(&str, &str); 35] = [
         (
             "DEFAULT_LOG_MAX_SIZE_MB",
             "the size cap is inactive until explicitly set; presenting 10 MB as an active default would mislead operators",
@@ -2645,6 +2723,14 @@ const AFTER: &str = "after";
         (
             "DEFAULT_SEARCH_RATE_LIMIT_WINDOW",
             "config-file-only: `[rate_limit].search_window_secs` has no CLI flag",
+        ),
+        (
+            "DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_MAX",
+            "config-file-only: `[rate_limit].registry_token_max` has no CLI flag",
+        ),
+        (
+            "DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_WINDOW",
+            "config-file-only: `[rate_limit].registry_token_window_secs` has no CLI flag",
         ),
         (
             "DEFAULT_AUDIT_ENABLED",
@@ -2996,11 +3082,14 @@ const AFTER: &str = "after";
         sources
             .iter()
             .find(|(_, text)| {
-                rust_source::call_sites(text, &["env::var", "env::var_os", "env_secret"])
-                    .into_iter()
-                    .any(|call| {
-                        rust_source::first_string_argument(text, call).as_deref() == Some(variable)
-                    })
+                rust_source::call_sites(
+                    text,
+                    &["env::var", "env::var_os", "env_secret", "env_flag"],
+                )
+                .into_iter()
+                .any(|call| {
+                    rust_source::first_string_argument(text, call).as_deref() == Some(variable)
+                })
             })
             .map(|(path, _)| path.clone())
     }
@@ -3201,7 +3290,7 @@ std::env::set_var::<&str, &str>("TYPED", "1");
     ///
     /// Structural call boundaries come from the byte-aligned code-only view;
     /// literal values come from the original source at those offsets. Direct
-    /// Rust readers and the server's `env_secret` wrapper accept literals. One
+    /// Rust readers and the `env_secret` and `env_flag` wrappers accept literals. One
     /// same-file string constant is also supported, but only as the argument of
     /// a reader: a bare `const NAME = "PLOMBIR_GIT_..."` is data, not provenance.
     ///
@@ -3211,10 +3300,11 @@ std::env::set_var::<&str, &str>("TYPED", "1");
     /// it. Naming that boundary keeps the exception auditable instead of
     /// treating every product-prefixed literal as a read.
     fn env_vars_read_by_the_code(sources: &[(PathBuf, String)]) -> BTreeMap<String, PathBuf> {
-        const READERS: [&str; 4] = [
+        const READERS: [&str; 5] = [
             "env::var",
             "env::var_os",
             "env_secret",
+            "env_flag",
             "credential_helper_env_read",
         ];
 
@@ -3314,7 +3404,12 @@ let bytes = b"env::var_os(\"PLOMBIR_GIT_AUTH_TOKEN\")";
     /// Variables the code reads that no operator is meant to set, each with the
     /// reason. The list exists so that the next undocumented variable is a
     /// decision someone made, rather than one that quietly escaped every page.
-    const NOT_OPERATOR_FACING: [(&str, &str); 6] = [
+    const NOT_OPERATOR_FACING: [(&str, &str); 7] = [
+        (
+            "DOCKER_HOST",
+            "inherited: the `docker` CLI's own setting, read only to tell one daemon from \
+             another when the daemon gives no ID",
+        ),
         (
             "PLOMBIR_GIT_GIT_USERNAME",
             "internal: the server exports it into the `git` subprocess it spawns and reads it \

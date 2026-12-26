@@ -24,9 +24,7 @@
 //! request it works on (`PLOMBIR_PR_NUMBER`, `PLOMBIR_PR_BRANCH`).
 
 use anyhow::{Context, Result};
-use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect,
-};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter};
 
 use rg_db::entities::{agent_run, agent_run_attempt, pipeline};
 
@@ -304,13 +302,11 @@ async fn issue_number(db: &DatabaseConnection, run: &agent_run::Model) -> Result
 /// revoked its tokens before this one existed, and a token stored after that
 /// would outlive the run. The run's row is read under a lock — the row
 /// [`super::run::end_run_in`] writes before it revokes — so an end that comes
-/// later waits for this transaction and then revokes what it stored.
+/// later waits for this transaction and then revokes what it stored. The claim
+/// of an external runner has locked it already, before the job
+/// (`rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot`).
 pub async fn store_token_in(db: &impl ConnectionTrait, token: &PreparedToken) -> Result<()> {
-    let run = agent_run::Entity::find_by_id(token.run_id)
-        .lock_exclusive()
-        .one(db)
-        .await
-        .context("db: lock the agent run whose token is handed out")?;
+    let run = rg_db::ops::agent_run_ops::lock_run(db, token.run_id).await?;
     let attempt = agent_run_attempt::Entity::find_by_id(token.attempt_id)
         .one(db)
         .await

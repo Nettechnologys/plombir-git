@@ -17,7 +17,8 @@
 //! under a lock it took without waiting.
 //!
 //! - **The files stay.** A lock is on an inode: were the file deleted, two
-//!   processes could each lock a file of the same name.
+//!   processes could each lock a file of the same name. The exception is the
+//!   file of a server that is gone, whose name nobody uses again.
 //! - **Within one process** two holders exclude each other as well, and that does
 //!   not take a file: the process keeps a list of what it is working on.
 //! - **A step outlives its caller.** Aborting a task does not stop a change
@@ -25,6 +26,10 @@
 //!   [`crate::blocking::change_repository`] for what git writes, take the lock
 //!   along and it is free only when that thread is done. A repository's
 //!   lock taken while deleting an account holds the account's in the same way.
+//! - **A process outlives its server.** The shell of a CI job is not killed with
+//!   the server that started it, and it is still at work. It inherits the file
+//!   of its pipeline's lock ([`OperationLock::file`]), and the system keeps a
+//!   lock until the last process that has the file open is gone.
 //! - **Nobody waits.** A request that meets a held lock is refused, recovery
 //!   comes back later. An import, which nobody sits in front of, asks again. The order is the account or organization first, then the
 //!   repository.
@@ -63,6 +68,9 @@ use anyhow::Context as _;
 /// no account, organization or blob key can have.
 const DIRECTORY: &str = ".locks";
 
+/// What the lock file of a running server is called, before its number.
+const SERVER_FILE: &str = "server-";
+
 tokio::task_local! {
     /// The lock the running operation works under.
     static HELD: OperationLock;
@@ -71,26 +79,33 @@ tokio::task_local! {
 /// What one operation has to itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Subject {
+    /// A running server, by a number of its own ([`crate::lease`]).
+    Server(i64),
     Repository(i64),
     Account(i64),
     Organization(i64),
     /// The merge of one pull request.
     Merge(i64),
+    /// The embedded runner's execution of one pipeline, with its workspace.
+    Pipeline(i64),
 }
 
 impl Subject {
     fn path(self, repo_root: &Path) -> PathBuf {
         let name = match self {
+            Self::Server(id) => format!("{SERVER_FILE}{id:016x}.lock"),
             Self::Repository(id) => format!("repository-{id}.lock"),
             Self::Account(id) => format!("account-{id}.lock"),
             Self::Organization(id) => format!("organization-{id}.lock"),
             Self::Merge(id) => format!("merge-{id}.lock"),
+            Self::Pipeline(id) => format!("pipeline-{id}.lock"),
         };
         repo_root.join(DIRECTORY).join(name)
     }
 
     fn busy(self) -> anyhow::Error {
         let refusal = crate::error::conflict(match self {
+            Self::Server(_) => "this server is running",
             Self::Repository(_) => {
                 "this repository is being moved, deleted or imported into right now; wait for that \
                  to finish and try again"
@@ -98,6 +113,7 @@ impl Subject {
             Self::Account(_) => "this account is being deleted right now",
             Self::Organization(_) => "this organization is being deleted right now",
             Self::Merge(_) => "another merge attempt is already in progress",
+            Self::Pipeline(_) => "this pipeline is being executed right now",
         });
         refusal.context(Busy)
     }
@@ -120,11 +136,22 @@ pub struct OperationLock(Arc<Holding>);
 
 struct Holding {
     /// Nothing where the file system has no locks.
-    file: Option<File>,
+    file: Option<Arc<File>>,
     /// Given back after the file, or the next one here could meet its lock.
     _at_work: AtWork,
     /// The lock of the operation this one is a part of.
     _outer: Option<OperationLock>,
+}
+
+impl Drop for Holding {
+    /// Say that the work is done, rather than let the last descriptor say it: a
+    /// process that inherited one and got away from its job would go on holding
+    /// what nobody is working on.
+    fn drop(&mut self) {
+        if let Some(Err(error)) = self.file.as_ref().map(|file| file.unlock()) {
+            tracing::warn!(%error, "a lock could not be given back; it goes with the last process that has its file open");
+        }
+    }
 }
 
 /// The lock files of what this process is working on.
@@ -153,15 +180,26 @@ impl Drop for AtWork {
 impl OperationLock {
     fn new(at_work: AtWork, file: Option<File>) -> Self {
         Self(Arc::new(Holding {
-            file,
+            file: file.map(Arc::new),
             _at_work: at_work,
             _outer: held(),
         }))
     }
 
     /// Run `operation` under this lock.
-    pub async fn scope<F: Future>(&self, operation: F) -> F::Output {
-        HELD.scope(self.clone(), operation).await
+    ///
+    /// It is put on the heap here. Such scopes are nested, and a future is as
+    /// large as all it holds: without a break in between, a deletion does not fit
+    /// the stack of a worker thread.
+    pub fn scope<F: Future>(&self, operation: F) -> impl Future<Output = F::Output> + use<'_, F> {
+        let operation = Box::pin(operation);
+        async move { HELD.scope(self.clone(), operation).await }
+    }
+
+    /// The locked file, for a child process that is to hold the lock too should
+    /// this one be killed. Nothing where the file system has no locks.
+    pub fn file(&self) -> Option<Arc<File>> {
+        self.0.file.clone()
     }
 }
 
@@ -181,6 +219,33 @@ pub(crate) fn is_held() -> bool {
 /// `subject`. Older versions leave no file, so a free lock says nothing of them.
 pub(crate) fn is_known(repo_root: &Path, subject: Subject) -> bool {
     subject.path(repo_root).exists()
+}
+
+/// Where the lock files of `repo_root` are.
+pub(crate) fn directory(repo_root: &Path) -> PathBuf {
+    repo_root.join(DIRECTORY)
+}
+
+/// The server whose lock file is called `name`, if it is one's.
+pub(crate) fn server_of_file(name: &str) -> Option<i64> {
+    let number = name.strip_prefix(SERVER_FILE)?.strip_suffix(".lock")?;
+    i64::from_str_radix(number, 16).ok()
+}
+
+/// Delete the lock file of a server that is gone, whose lock is `held`.
+///
+/// The only lock file that goes. Another server never takes the same number, so
+/// nobody can come to lock a second file of this name.
+pub(crate) async fn remove_server_file(repo_root: &Path, server: i64, held: OperationLock) {
+    let path = Subject::Server(server).path(repo_root);
+    if let Err(error) = tokio::fs::remove_file(&path).await {
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            "the lock file of a server that is gone could not be deleted"
+        );
+    }
+    drop(held);
 }
 
 /// Take the lock of `subject` if nobody holds it.
@@ -243,13 +308,14 @@ pub(crate) async fn remove_file(path: &Path) -> io::Result<()> {
 
 /// Make one change to the file system.
 ///
-/// The thread that makes it holds the operation's lock until it is done, whatever
-/// becomes of the task that asked for it.
+/// The thread that makes it holds the operation's lock, and the leases it runs
+/// under, until it is done, whatever becomes of the task that asked for it.
 async fn step(change: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Result<()> {
     let held = held();
+    let leases = crate::lease::current();
     tokio::task::spawn_blocking(move || {
         let changed = change();
-        drop(held);
+        drop((held, leases));
         changed
     })
     .await
@@ -517,6 +583,22 @@ mod tests {
         })
         .await
         .expect("it is free once the change is made");
+    }
+
+    /// What a killed server leaves behind: a descriptor of the lock's file in a
+    /// process it started. Ended in order, the operation takes it back.
+    #[tokio::test]
+    async fn an_inherited_file_does_not_outlast_an_operation_that_ended() {
+        let root = tempfile::tempdir().unwrap();
+        let subject = Subject::Pipeline(3);
+        let held = take(root.path(), subject).await.unwrap();
+        // As in a child: another descriptor of the same open file.
+        let inherited = held.file().unwrap().try_clone().unwrap();
+        assert!(!is_free(root.path(), subject).await);
+
+        drop(held);
+        assert!(is_free(root.path(), subject).await);
+        drop(inherited);
     }
 
     /// Set in the process that [`a_killed_process_gives_up_its_lock`] kills.

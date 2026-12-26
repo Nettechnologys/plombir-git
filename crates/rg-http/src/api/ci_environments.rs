@@ -1,7 +1,7 @@
 use crate::agent_scope::TokenGrant;
 use crate::api::access_audit::{grant_actor, named_grant_list, record_grant};
 use crate::api::repo_access::{self, RepoAdmin, RepoAuthRead, RepoRead};
-use crate::api::user_ref::{name_allow_list, resolve_allow_list, AllowedUser};
+use crate::api::user_ref::{name_allow_list, resolve_allow_list, shown_to, AllowedUser};
 use crate::{error::AppError, AppState};
 use axum::{
     extract::{Path, State},
@@ -180,15 +180,24 @@ fn grant_write_error(error: anyhow::Error) -> axum::response::Response {
 pub async fn list(
     State(state): State<AppState>,
     Path((_, _)): Path<(String, String)>,
+    headers: HeaderMap,
     RepoRead { repo }: RepoRead,
 ) -> impl IntoResponse {
+    let viewer = super::auth::extract_user_id(&headers, &state.jwt_secret);
+    let writer = match repo_access::may_write(&state, &repo, viewer).await {
+        Ok(writer) => writer,
+        Err(error) => return error.into_response(),
+    };
     let items = match rg_db::ops::ci_environment_ops::list(&state.db, repo.id).await {
         Ok(items) => items,
         Err(error) => return AppError::from(error).into_response(),
     };
     let mut named = Vec::with_capacity(items.len());
     for item in items {
-        match response(&state.db, item).await {
+        let shown = response(&state.db, item)
+            .await
+            .and_then(|item| shown_to(item, writer));
+        match shown {
             Ok(item) => named.push(item),
             Err(error) => return error.into_response(),
         }

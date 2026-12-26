@@ -755,7 +755,8 @@ pub struct RecoveryReport {
     pub discarded_creations: usize,
     /// Attachment uploads that never committed: their final blobs were removed.
     pub discarded_publications: usize,
-    /// Transfer leases released because the move that took them is over.
+    /// Leases released because the move, publication or mirror pass that took
+    /// them is over.
     pub released_leases: usize,
     /// Account and organization deletions carried to their end.
     pub finished_retirements: usize,
@@ -1014,6 +1015,17 @@ async fn run_pass(
             report.failed += 1;
         }
     }
+    match release_leases_of_dead_servers(db, &mut pass).await {
+        Ok(released) => report.released_leases += released as usize,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "failed to release the leases of a server that is gone; the mirrors and uploads \
+                 it was working on stay locked until the next pass, or until they run out"
+            );
+            report.failed += 1;
+        }
+    }
     if let Err(error) = finish_abandoned_retirements(db, &mut pass, &mut report).await {
         tracing::warn!(
             error = %format!("{error:#}"),
@@ -1023,6 +1035,39 @@ async fn run_pass(
         report.failed += 1;
     }
     report
+}
+
+/// Release what servers that are gone had leased: the publication of LFS objects
+/// and registry blobs, and the passes of mirrors ([`crate::lease`]).
+///
+/// The proof is the lock of the file a server holds while it runs. Its files are
+/// not proof of anything else, so a lease without a server's number is left to
+/// run out, unless this server has the database to itself.
+async fn release_leases_of_dead_servers(
+    db: &rg_db::DatabaseConnection,
+    pass: &mut RecoveryPass<'_>,
+) -> anyhow::Result<u64> {
+    let mut released = 0;
+    for server in crate::lease::announced_servers(pass.repo_root).await? {
+        let subject = Subject::Server(server);
+        let key = format!("{subject:?}");
+        if pass.is_put_off(&key) {
+            continue;
+        }
+        match pass.ask(subject).await {
+            Permission::Granted(lock) => {
+                let tokens = crate::lease::tokens_begin(server);
+                released += rg_db::ops::lease_ops::release_of_server(db, &tokens).await?;
+                operation_lock::remove_server_file(pass.repo_root, server, lock).await;
+            }
+            Permission::Busy => {}
+            Permission::Unknown => pass.put_off(&key),
+        }
+    }
+    if matches!(pass.mode, Mode::Alone) {
+        released += rg_db::ops::lease_ops::release_all(db).await?;
+    }
+    Ok(released)
 }
 
 /// Finish the account and organization deletions nobody is working on.

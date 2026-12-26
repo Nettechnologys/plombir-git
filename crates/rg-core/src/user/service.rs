@@ -28,6 +28,52 @@ pub struct LoginOutcome {
     pub method: LoginMethod,
 }
 
+/// Whom a correct password may sign in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInAudience {
+    Everyone,
+    /// The instance is in maintenance mode: only an administrator gets in, and
+    /// nobody's row is written on the way to that answer.
+    Administrators,
+}
+
+impl SignInAudience {
+    pub(crate) fn admits(self, account: &rg_db::entities::user::Model) -> bool {
+        self == Self::Everyone || account.is_admin
+    }
+}
+
+/// A correct password of an account outside the [`SignInAudience`].
+#[derive(Debug, thiserror::Error)]
+#[error("only an administrator can sign in during maintenance")]
+pub struct AdministratorsOnly;
+
+/// Whether the holder of a proved password may go on: the brute-force lock, then
+/// the audience.
+///
+/// Asked between the proof and the first write. Read before the hash, the lock
+/// told anyone willing to spend five requests that the name was a real, locked
+/// account. `AccountLocked` reads as the uniform `invalid credentials`; the door
+/// tells the lock apart for its log only, and a correct password neither clears
+/// nor extends it. `None` is a person without an account here.
+fn admit_audience(
+    audience: SignInAudience,
+    account: Option<&rg_db::entities::user::Model>,
+) -> Result<()> {
+    if let Some(locked_until) = account
+        .and_then(|user| user.locked_until)
+        .filter(|locked_until| *locked_until > Utc::now())
+    {
+        return Err(crate::auth::lockout::AccountLocked { locked_until }.into());
+    }
+    if account.map_or(audience == SignInAudience::Everyone, |user| {
+        audience.admits(user)
+    }) {
+        return Ok(());
+    }
+    Err(AdministratorsOnly.into())
+}
+
 const LDAP_IDENTITY_CONFLICT: &str = "LDAP identity conflicts with an existing account";
 
 /// A paginated list of users with total count.
@@ -213,7 +259,7 @@ pub async fn register(
         )));
     }
 
-    if user_ops::find_by_email(db, email).await?.is_some() {
+    if user_ops::mailbox_is_taken(db, email, None).await? {
         return Err(crate::error::conflict(format!(
             "email '{email}' is already registered"
         )));
@@ -364,6 +410,9 @@ async fn verify_local_login(
 /// `source` is the client address when the caller knows it for certain — see
 /// [`password::verify_password_or_dummy`]. It bounds the share of the password
 /// limiter one client can hold.
+///
+/// A correct password outside `audience` is refused as [`AdministratorsOnly`]
+/// before the account is created, synchronised or changed.
 pub async fn login_with_configured_auth(
     db: &DatabaseConnection,
     username_or_email: &str,
@@ -371,6 +420,7 @@ pub async fn login_with_configured_auth(
     encryption_key: &str,
     ldap_transport_policy: &crate::auth::ldap::LdapTransportPolicy,
     source: Option<std::net::IpAddr>,
+    audience: SignInAudience,
 ) -> Result<LoginOutcome> {
     let existing = find_login_user(db, username_or_email).await?;
     let outcome = match existing.as_ref().map(|user| user.auth_provider.as_str()) {
@@ -387,6 +437,7 @@ pub async fn login_with_configured_auth(
                 encryption_key,
                 ldap_transport_policy,
                 source,
+                audience,
             )
             .await?
         }
@@ -399,18 +450,9 @@ pub async fn login_with_configured_auth(
         }
     };
 
-    // The lock is read only now, after the provider has verified the password:
-    // read before the hash, it told anyone willing to spend five requests that
-    // the name was a real, locked account. `AccountLocked` reads as the
-    // uniform `invalid credentials`; the door tells the lock apart for its log
-    // only, and a correct password neither clears nor extends it.
-    if let Some(locked_until) = outcome
-        .user
-        .locked_until
-        .filter(|locked_until| *locked_until > Utc::now())
-    {
-        return Err(crate::auth::lockout::AccountLocked { locked_until }.into());
-    }
+    // For a directory account the second time, on the row its synchronisation
+    // returned: a lock may have been set in between.
+    admit_audience(audience, Some(&outcome.user))?;
     Ok(outcome)
 }
 
@@ -432,6 +474,7 @@ async fn find_login_user(
 /// LDAP provider configured this function would otherwise return instantly for
 /// an unknown account while a real one pays for its Argon2 hash, and the
 /// difference answers "does this account exist?".
+#[allow(clippy::too_many_arguments)]
 async fn login_via_ldap(
     db: &DatabaseConnection,
     existing: Option<rg_db::entities::user::Model>,
@@ -440,6 +483,7 @@ async fn login_via_ldap(
     encryption_key: &str,
     ldap_transport_policy: &crate::auth::ldap::LdapTransportPolicy,
     source: Option<std::net::IpAddr>,
+    audience: SignInAudience,
 ) -> Result<LoginOutcome> {
     let mut attempted_bind = false;
     let outcome = login_via_ldap_inner(
@@ -449,6 +493,7 @@ async fn login_via_ldap(
         plaintext_password,
         encryption_key,
         ldap_transport_policy,
+        audience,
         &mut attempted_bind,
     )
     .await;
@@ -463,6 +508,7 @@ async fn login_via_ldap(
 
 /// Sets `attempted_bind` as soon as a real LDAP round-trip is under way, so the
 /// caller knows whether the elapsed time already came from the network.
+#[allow(clippy::too_many_arguments)]
 async fn login_via_ldap_inner(
     db: &DatabaseConnection,
     existing: Option<rg_db::entities::user::Model>,
@@ -470,10 +516,17 @@ async fn login_via_ldap_inner(
     plaintext_password: &str,
     encryption_key: &str,
     ldap_transport_policy: &crate::auth::ldap::LdapTransportPolicy,
+    audience: SignInAudience,
     attempted_bind: &mut bool,
 ) -> Result<LoginOutcome> {
     if plaintext_password.is_empty() {
         bail!("invalid credentials");
+    }
+    // Somebody without an account here is no administrator, whatever a directory
+    // says about the password: nothing is gained by asking, and several
+    // directories would answer a right and a wrong one at different speeds.
+    if existing.is_none() && audience == SignInAudience::Administrators {
+        return Err(AdministratorsOnly.into());
     }
 
     let lookup = existing
@@ -559,6 +612,10 @@ async fn login_via_ldap_inner(
                 continue;
             }
         };
+
+        // The directory vouched for the password; what follows creates the
+        // account or writes the profile the directory sent into it.
+        admit_audience(audience, existing.as_ref())?;
 
         let user = match resolve_ldap_identity(db, existing.as_ref(), &provider, ldap_user).await {
             Ok(user) => user,
@@ -883,7 +940,7 @@ async fn resolve_ldap_identity(
         return Err(anyhow::Error::new(refusal));
     }
 
-    if user_ops::find_by_email(db, email).await?.is_some() {
+    if user_ops::mailbox_is_taken(db, email, None).await? {
         bail!(LDAP_IDENTITY_CONFLICT);
     }
 
@@ -1030,16 +1087,46 @@ impl From<rg_db::entities::user::Model> for UserInfo {
 /// this function is a pass-through and the caller fills it from
 /// `PaginationParams::offset()`. Called `page` while carrying an offset, it read
 /// as correct at both ends and was wrong in the middle (card_1e3c1cff05b4).
+///
+/// With a `query`, only those whose name, display name or address contain every
+/// word of it, as in the search for people.
 pub async fn list_users_admin(
     db: &DatabaseConnection,
+    query: Option<&str>,
     offset: u64,
     limit: u64,
 ) -> Result<PaginatedUsers> {
-    let (users, total) = user_ops::list_users(db, offset, limit).await?;
+    let found = match query {
+        Some(query) => {
+            crate::search::dialect::check_query(query)?;
+            users_containing(sea_orm::ConnectionTrait::get_database_backend(db), query)
+        }
+        None => None,
+    };
+    let (users, total) = user_ops::list_users(db, found, offset, limit).await?;
     Ok(PaginatedUsers {
         users: users.into_iter().map(Into::into).collect(),
         total,
     })
+}
+
+/// The condition for [`list_users_admin`]; `None` when `query` has no words.
+fn users_containing(backend: sea_orm::DatabaseBackend, query: &str) -> Option<sea_orm::Condition> {
+    let (terms, values) = crate::search::service::contains_every_term(
+        backend,
+        &["users.username", "users.display_name", "users.email"],
+        query,
+    );
+    if terms.is_empty() {
+        return None;
+    }
+    let condition = rg_db::prepare_sql(backend, &terms.join(" AND "));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`prepare_sql` has written the bind markers the way this backend reads them"
+    )]
+    let condition = sea_orm::sea_query::Expr::cust_with_values(condition, values);
+    Some(sea_orm::Condition::all().add(condition))
 }
 
 /// Update any user's profile fields (admin only).
@@ -1196,6 +1283,20 @@ async fn finish_claimed_user_deletion(
     //
     // `rg-db` cannot depend on this crate's domain error types, so absence
     // crosses that boundary as a value and becomes a typed 404 here.
+    //
+    // The name goes with the row, and its empty directories go before it: a
+    // name is free for somebody else the moment the row is gone.
+    match user_ops::find_by_id(db, user_id).await {
+        Ok(Some(account)) => {
+            crate::repo::service::remove_empty_namespace(repo_root, &account.username).await;
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            user_id,
+            error = %format!("{error:#}"),
+            "could not read the name of an account to remove its empty directories"
+        ),
+    }
     match user_ops::delete_by_id(db, user_id).await {
         // Nothing left to release — the row the marker lived on is gone.
         Ok(true) => Ok(()),
@@ -2260,6 +2361,50 @@ mod tests {
         .unwrap();
     }
 
+    /// card_87f5f7b8ea29: who a proved password lets in during maintenance. A
+    /// directory member without an account here is nobody's administrator, and a
+    /// locked account keeps the one answer every rejection has.
+    #[tokio::test]
+    async fn maintenance_admits_an_administrator_and_keeps_the_lock_uniform() {
+        let db = rg_db::connect_with_pool(
+            "sqlite::memory:",
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            rg_db::DEFAULT_IDLE_TIMEOUT_SECS,
+            rg_db::DEFAULT_MAX_CONNECTIONS,
+        )
+        .await
+        .unwrap();
+        rg_db::run_migrations(&db).await.unwrap();
+        let mut member =
+            rg_db::ops::user_ops::create_user(&db, "member", "m@example.com", "", "Member")
+                .await
+                .unwrap();
+        member.is_admin = false;
+        let mut admin = member.clone();
+        admin.is_admin = true;
+        let mut locked = member.clone();
+        locked.locked_until = Some(Utc::now() + chrono::Duration::minutes(5));
+
+        let mut locked_admin = locked.clone();
+        locked_admin.is_admin = true;
+
+        for account in [None, Some(&member), Some(&admin)] {
+            assert!(admit_audience(SignInAudience::Everyone, account).is_ok());
+        }
+        // The lock is judged here for everybody: what follows writes.
+        for audience in [SignInAudience::Everyone, SignInAudience::Administrators] {
+            for account in [&locked, &locked_admin] {
+                let refusal = admit_audience(audience, Some(account)).unwrap_err();
+                assert!(refusal.is::<crate::auth::lockout::AccountLocked>());
+            }
+        }
+        let refusal =
+            |account| admit_audience(SignInAudience::Administrators, account).unwrap_err();
+        assert!(admit_audience(SignInAudience::Administrators, Some(&admin)).is_ok());
+        assert!(refusal(None).is::<AdministratorsOnly>());
+        assert!(refusal(Some(&member)).is::<AdministratorsOnly>());
+    }
+
     #[tokio::test]
     async fn unknown_login_burns_dummy_verification_when_no_ldap_bind_runs() {
         let db = rg_db::connect_with_pool(
@@ -2280,6 +2425,7 @@ mod tests {
             "encryption-key",
             &crate::auth::ldap::LdapTransportPolicy::default(),
             None,
+            SignInAudience::Everyone,
         )
         .await
         {

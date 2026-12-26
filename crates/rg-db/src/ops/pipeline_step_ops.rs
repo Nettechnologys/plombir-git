@@ -1,16 +1,18 @@
 //! The steps of a job that runs as steps.
 //!
-//! The rows are written by three hands that do not know about each other: the
+//! The rows are written by four hands that do not know about each other: the
 //! trigger that publishes the graph (`pending`), the runner that runs the job
-//! (`running`, then the outcome) and a retry that runs it again (back to
-//! `pending`). A runner's write lands only while the job it belongs to is
-//! `running` — a step reported after the job was canceled or reclaimed is a
-//! report about work nobody owns any more.
+//! (`running`, then the outcome), a retry that runs it again (back to
+//! `pending`) and whatever ends the job ([`end_open_steps`]). A runner's write
+//! lands only while the job it belongs to is `running` — a step reported after
+//! the job was canceled or reclaimed is a report about work nobody owns any
+//! more.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::{Expr, Query};
+use sea_orm::sea_query::{Expr, LockType, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set,
 };
 
 use crate::entities::{pipeline_job, pipeline_job_step};
@@ -85,8 +87,31 @@ pub async fn record_job_outputs(
     job_id: i64,
     outputs_json: &str,
 ) -> Result<bool> {
+    record_outputs(db, this_job(job_id), outputs_json).await
+}
+
+/// [`record_job_outputs`] for an external runner: only while the job is still
+/// the attempt `job` was read at.
+pub async fn record_runner_job_outputs(
+    db: &impl ConnectionTrait,
+    job: &pipeline_job::Model,
+    outputs_json: &str,
+) -> Result<bool> {
+    let attempt = this_job(job.id).add(super::pipeline_ops::same_attempt(job));
+    record_outputs(db, attempt, outputs_json).await
+}
+
+fn this_job(job_id: i64) -> Condition {
+    Condition::all().add(pipeline_job::Column::Id.eq(job_id))
+}
+
+async fn record_outputs(
+    db: &impl ConnectionTrait,
+    job: Condition,
+    outputs_json: &str,
+) -> Result<bool> {
     Ok(pipeline_job::Entity::update_many()
-        .filter(pipeline_job::Column::Id.eq(job_id))
+        .filter(job)
         .filter(pipeline_job::Column::Status.eq("running"))
         .col_expr(pipeline_job::Column::Outputs, Expr::value(outputs_json))
         .exec(db)
@@ -283,6 +308,40 @@ pub async fn reset_job_steps(db: &impl ConnectionTrait, job_id: i64) -> Result<(
     Ok(())
 }
 
+/// End the steps of `job_ids`, whose jobs ended `at` in this transaction: the
+/// one a job was stopped in is `cancelled`, those it never got to are `skipped`.
+/// No step of a finished job waits for anything. Neither has a conclusion, for
+/// no runner reported one.
+///
+/// Rows a server before this one left open are shown as this would have written
+/// them (`JobStepResponse::of` in `rg-http`), so nothing rewrites them.
+pub(crate) async fn end_open_steps(
+    db: &impl ConnectionTrait,
+    job_ids: &[i64],
+    at: chrono::NaiveDateTime,
+) -> Result<()> {
+    if job_ids.is_empty() {
+        return Ok(());
+    }
+    let open = |status: &str| {
+        pipeline_job_step::Entity::update_many()
+            .filter(pipeline_job_step::Column::JobId.is_in(job_ids.iter().copied()))
+            .filter(pipeline_job_step::Column::Status.eq(status))
+    };
+    open("running")
+        .col_expr(pipeline_job_step::Column::Status, Expr::value("cancelled"))
+        .col_expr(pipeline_job_step::Column::FinishedAt, Expr::value(at))
+        .exec(db)
+        .await
+        .context("db: end the step a job was stopped in")?;
+    open("pending")
+        .col_expr(pipeline_job_step::Column::Status, Expr::value("skipped"))
+        .exec(db)
+        .await
+        .context("db: skip the steps a job never got to")?;
+    Ok(())
+}
+
 /// How one step ended, as a runner reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepReport<'a> {
@@ -299,25 +358,52 @@ pub struct StepReport<'a> {
 /// `running` stamps `started_at`; an outcome stamps `finished_at`. The server
 /// keeps the clock, so a runner on another machine cannot skew the durations
 /// the job page shows. Returns whether a row moved.
+///
+/// The job's row is locked against its end: a report that crosses it waits, and
+/// then finds the job no longer running. Without the lock it would open the step
+/// again that [`end_open_steps`] has just ended.
 pub async fn report_job_step(
     db: &impl ConnectionTrait,
     job_id: i64,
     report: &StepReport<'_>,
 ) -> Result<bool> {
+    report_step(db, job_id, this_job(job_id), report).await
+}
+
+/// [`report_job_step`] for an external runner: only while the job is still the
+/// attempt `job` was read at. The next attempt has the same steps, and what the
+/// one before says about them is not about it.
+pub async fn report_runner_job_step(
+    db: &impl ConnectionTrait,
+    job: &pipeline_job::Model,
+    report: &StepReport<'_>,
+) -> Result<bool> {
+    let attempt = this_job(job.id).add(super::pipeline_ops::same_attempt(job));
+    report_step(db, job.id, attempt, report).await
+}
+
+async fn report_step(
+    db: &impl ConnectionTrait,
+    job_id: i64,
+    job: Condition,
+    report: &StepReport<'_>,
+) -> Result<bool> {
     let now = chrono::Utc::now().naive_utc();
+    let mut running_job = Query::select()
+        .column(pipeline_job::Column::Id)
+        .from(pipeline_job::Entity)
+        .cond_where(job)
+        .and_where(pipeline_job::Column::Status.eq("running"))
+        .to_owned();
+    // MySQL locks what the subquery of an UPDATE reads by itself, and SQLite has
+    // one writer.
+    if db.get_database_backend() == DbBackend::Postgres {
+        running_job.lock(LockType::Share);
+    }
     let mut update = pipeline_job_step::Entity::update_many()
         .filter(pipeline_job_step::Column::JobId.eq(job_id))
         .filter(pipeline_job_step::Column::Number.eq(report.number))
-        .filter(
-            pipeline_job_step::Column::JobId.in_subquery(
-                Query::select()
-                    .column(pipeline_job::Column::Id)
-                    .from(pipeline_job::Entity)
-                    .and_where(pipeline_job::Column::Id.eq(job_id))
-                    .and_where(pipeline_job::Column::Status.eq("running"))
-                    .to_owned(),
-            ),
-        )
+        .filter(pipeline_job_step::Column::JobId.in_subquery(running_job))
         .col_expr(
             pipeline_job_step::Column::Status,
             Expr::value(report.status),

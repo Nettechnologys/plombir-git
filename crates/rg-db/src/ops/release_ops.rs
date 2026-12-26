@@ -138,6 +138,37 @@ pub async fn update(
     }
 }
 
+/// Publish the draft `id`. `false` when there is no such draft any more: it was
+/// published or deleted meanwhile.
+pub async fn publish_draft(
+    db: &DatabaseConnection,
+    id: i64,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> Result<bool> {
+    let transaction = db.begin().await.context("db: begin publish release")?;
+    let result = ReleaseEntity::update_many()
+        .col_expr(release::Column::IsDraft, Expr::value(false))
+        .col_expr(release::Column::UpdatedAt, Expr::value(updated_at))
+        .filter(release::Column::Id.eq(id))
+        .filter(release::Column::IsDraft.eq(true))
+        .exec(&transaction)
+        .await
+        .context("db: publish release")?;
+    crate::commit_transaction(transaction, "db: commit publish release").await?;
+    Ok(result.rows_affected > 0)
+}
+
+/// Delete the release `id` if it is still a draft.
+pub async fn delete_draft(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    let result = ReleaseEntity::delete_many()
+        .filter(release::Column::Id.eq(id))
+        .filter(release::Column::IsDraft.eq(true))
+        .exec(db)
+        .await
+        .context("db: delete draft release")?;
+    Ok(result.rows_affected > 0)
+}
+
 /// Delete a release by ID. `Ok(false)` means no such row.
 ///
 /// The caller's lookup and this `DELETE` are two statements: reporting

@@ -8,7 +8,7 @@ import {
 } from './_base.svelte';
 import { NO_TIMEOUT } from './timeouts';
 import { repoPath, repoOwnerPath } from './repoPath';
-import type { FileDiff, PrDiff } from './pulls';
+import type { DiffContent } from './pulls';
 
 function encodeRepoPath(path: string): string {
   return path.split('/').map(encodeURIComponent).join('/');
@@ -126,12 +126,10 @@ export interface Collaboration {
 }
 
 /** `GET /commits/{sha}/diff`: the files one commit changed, in the pull-request diff's shape. */
-export interface CommitDiff {
+export interface CommitDiff extends DiffContent {
   sha: string;
   /** The first parent the diff is read against; `null` for a root commit. */
   parent_sha: string | null;
-  files_changed: FileDiff[];
-  stats: PrDiff['stats'];
 }
 
 export interface CommitSignature {
@@ -268,7 +266,8 @@ export const repos = {
     owner: string,
     repo: string,
     path: string,
-    data: { branch?: string; content: string; message: string; sha?: string }
+    // `from` creates `branch`, starting at that branch, tag or commit.
+    data: { branch?: string; from?: string; content: string; message: string; sha?: string }
   ) =>
     request<FileOperationResponse>(`${repoPath(owner, repo)}/contents/${encodeRepoPath(path)}`, {
       method: 'POST',
@@ -294,7 +293,7 @@ export const repos = {
    * holds as `ref` (see the commits page).
    */
   log: (owner: string, repo: string, ref?: string, path?: string, limit?: number, skip?: number) => {
-    return request<{ commits: { sha: string; message: string; author: string; date: string }[] }>(`${repoPath(owner, repo)}/log${qs({ ref, path, limit, skip: skip || undefined })}`);
+    return request<{ commits: { sha: string; message: string; author: string; date: string }[]; complete: boolean }>(`${repoPath(owner, repo)}/log${qs({ ref, path, limit, skip: skip || undefined })}`);
   },
   branches: (owner: string, repo: string) =>
     request<BranchRefResponse[]>(`${repoPath(owner, repo)}/branches`),

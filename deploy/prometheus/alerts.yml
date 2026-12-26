@@ -149,6 +149,19 @@ groups:
           summary: "Plombir Git is DOWN"
           description: "Target has been unreachable for 2+ minutes. Page on-call!"
 
+      # The SSH server can fail alone: its port is busy, its host key cannot be
+      # read. HTTP goes on and /readyz stays green, on purpose, so nothing else
+      # tells that every clone and push over SSH fails.
+      - alert: SshServerDown
+        expr: plombir_git_ssh_up == 0
+        for: 5m
+        labels:
+          severity: critical
+          service: plombir-git
+        annotations:
+          summary: "Git over SSH is not served"
+          description: "HTTP still works. The server log has the reason. After `cannot accept connections` (out of file descriptors, for one) SSH comes back by itself; after `SSH server error` it starts again only with the process."
+
       # High memory usage
       - alert: HighMemoryUsage
         expr: |
@@ -186,8 +199,9 @@ groups:
     rules:
       # The one that matters: a backup task can keep running while every run
       # fails, so alert on the age of the last *successful* snapshot rather than
-      # on failures. 0 = never succeeded since this process started, which is
-      # also worth paging about once the grace window has passed.
+      # on failures. The server reads that age from the snapshots on disk when it
+      # starts, so a restart does not reset it. 0 = there is no snapshot at all,
+      # which is also worth paging about once the grace window has passed.
       - alert: BackupTooOld
         expr: |
           (time() - plombir_git_db_backup_last_success_timestamp_seconds > 36 * 3600)

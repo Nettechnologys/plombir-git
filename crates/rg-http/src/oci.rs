@@ -9,7 +9,7 @@ use axum::{
     extract::{rejection::StringRejection, Path, Query, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use sea_orm::DatabaseConnection;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -27,6 +27,8 @@ use rg_core::package_registry::oci::{
 
 use crate::api::repo_access;
 use crate::error::AppError;
+use crate::rate_limit::PasswordBudget;
+use crate::stored_file::{self, Asked, Packing, StoredFile};
 use crate::AppState;
 
 // Docker distribution custom headers
@@ -48,6 +50,11 @@ const ANONYMOUS_SUBJECT: &str = "anonymous";
 /// is one value in three places (the version check, the refusal challenge, the
 /// token's `aud`), so it is one constant.
 const REGISTRY_SERVICE: &str = "plombir-git-registry";
+
+/// How many scopes one token request may name. A client asks for the
+/// repository it pushes to and for those it mounts layers from. Every scope is
+/// a permission check, and the request needs no account.
+const MAX_SCOPES_PER_TOKEN: usize = 64;
 
 /// Largest manifest or image index this registry accepts, in bytes.
 ///
@@ -812,6 +819,10 @@ enum BasicIdentity {
     /// until its holder has changed it in the web login. Explained for the
     /// same reason as [`Self::SecondFactorRequired`].
     PasswordChangeRequired,
+    /// The credential is to be tried as a password, and this client has tried
+    /// as many as it may for now: how long until it may again. Nothing was
+    /// checked.
+    TooManyPasswords(std::time::Duration),
 }
 
 /// Resolve Basic-auth credentials from the request headers.
@@ -836,6 +847,7 @@ async fn authenticate_basic(
     db: &DatabaseConnection,
     db_write: &DatabaseConnection,
     headers: &HeaderMap,
+    passwords: Option<&PasswordBudget>,
 ) -> anyhow::Result<BasicIdentity> {
     let anonymous = || Ok(BasicIdentity::Anonymous);
 
@@ -908,6 +920,10 @@ async fn authenticate_basic(
             username: owner.username,
             user_id: owner.id,
         });
+    }
+
+    if let Some(Err(wait)) = passwords.map(PasswordBudget::spend) {
+        return Ok(BasicIdentity::TooManyPasswords(wait));
     }
 
     // Verify unconditionally — an unknown username must cost the same Argon2
@@ -1036,11 +1052,11 @@ async fn grant_repository_scope(
 /// the subset of scope strings that are actually granted.
 async fn resolve_granted_scopes(
     state: &AppState,
-    scope: &str,
+    scopes: &[&str],
     authenticated_user_id: Option<i64>,
 ) -> Result<Vec<String>, AppError> {
     let mut granted_scopes = Vec::new();
-    for scope_part in scope.split_whitespace() {
+    for &scope_part in scopes {
         let Some(parsed) = ParsedScope::parse(scope_part) else {
             continue;
         };
@@ -1061,22 +1077,52 @@ async fn resolve_granted_scopes(
     Ok(granted_scopes)
 }
 
+/// The scopes a token request names, each once: any number of `scope`
+/// parameters, each with one scope or several with spaces between them.
+///
+/// The token specification has a client send a parameter for every scope, and
+/// a push that mounts a layer from another repository needs two. `None` when
+/// there are more than [`MAX_SCOPES_PER_TOKEN`].
+fn requested_scopes(params: &[(String, String)]) -> Option<Vec<&str>> {
+    let mut scopes = Vec::new();
+    for scope in params
+        .iter()
+        .filter(|(name, _)| name == "scope")
+        .flat_map(|(_, value)| value.split_whitespace())
+    {
+        if scopes.contains(&scope) {
+            continue;
+        }
+        if scopes.len() == MAX_SCOPES_PER_TOKEN {
+            return None;
+        }
+        scopes.push(scope);
+    }
+    Some(scopes)
+}
+
 /// `GET /v2/auth/token` — issue an OCI Bearer token.
+///
+/// `passwords` is set by [`crate::rate_limit::registry_token_rate_limit`].
 pub async fn get_token(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(params): Query<std::collections::HashMap<String, String>>,
+    passwords: Option<Extension<PasswordBudget>>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
-    let _service = params
-        .get("service")
-        .cloned()
-        .unwrap_or_else(|| "plombir-git-registry".to_string());
-    let scope = params.get("scope").cloned().unwrap_or_default();
+    let Some(scopes) = requested_scopes(&params) else {
+        return oci_err(
+            StatusCode::BAD_REQUEST,
+            error_codes::UNSUPPORTED,
+            &format!("one token request may name at most {MAX_SCOPES_PER_TOKEN} scopes"),
+        );
+    };
 
     let (username, authenticated_user_id) = match authenticate_basic(
         &state.db,
         &state.db_write,
         &headers,
+        passwords.as_ref().map(|Extension(budget)| budget),
     )
     .await
     {
@@ -1088,6 +1134,9 @@ pub async fn get_token(
                 error_codes::UNAUTHORIZED,
                 "invalid credentials",
             );
+        }
+        Ok(BasicIdentity::TooManyPasswords(wait)) => {
+            return crate::rate_limit::too_many_requests("/v2/auth/token", wait);
         }
         Ok(BasicIdentity::SecondFactorRequired) => {
             // The one refusal the registry states out loud, and the only place
@@ -1127,7 +1176,7 @@ pub async fn get_token(
     // silently narrowed scope, and the client would spend the next pull being
     // told 401 — the one answer that makes it come straight back here. Report
     // the outage instead so docker/podman can back off and retry.
-    let granted_scope = match resolve_granted_scopes(&state, &scope, authenticated_user_id).await {
+    let granted_scope = match resolve_granted_scopes(&state, &scopes, authenticated_user_id).await {
         Ok(scopes) => scopes.join(" "),
         Err(e) => return oci_err(e.status(), "UNKNOWN", &e.to_string()),
     };
@@ -1701,22 +1750,23 @@ pub async fn put_manifest(
             return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}"));
         }
     };
-    let response = put_manifest_under_lease(
-        &state,
-        &headers,
-        &owner,
-        &repo,
-        &storage_namespace,
-        &rf,
-        &parsed,
-        content_type,
-        &body,
-        oci_repo.id,
-        user_id,
-        &referenced_blobs,
-        &lease,
-    )
-    .await;
+    let response = lease
+        .scope(put_manifest_under_lease(
+            &state,
+            &headers,
+            &owner,
+            &repo,
+            &storage_namespace,
+            &rf,
+            &parsed,
+            content_type,
+            &body,
+            oci_repo.id,
+            user_id,
+            &referenced_blobs,
+            &lease,
+        ))
+        .await;
     release_publication_lease(&state.db, &lease).await;
     release_publication_lease(&state.db, &metadata_lease).await;
     response
@@ -2178,7 +2228,7 @@ pub async fn head_blob(
         );
     };
     let size_hdr = blob.size.to_string();
-    (
+    let mut response = (
         StatusCode::OK,
         [
             (header::CONTENT_LENGTH, size_hdr.as_str()),
@@ -2186,14 +2236,21 @@ pub async fn head_blob(
         ],
         String::new(),
     )
-        .into_response()
+        .into_response();
+    if let Some(digest) = digest_hex(&digest) {
+        stored_file::describe(response.headers_mut(), &digest);
+    }
+    response
 }
 
 /// `GET /v2/{owner}/{repo}/blobs/{digest}` — pull blob (download layer).
-/// Streams the blob file directly — never loads the entire blob into memory.
+/// Streams the blob file directly — never loads the entire blob into memory —
+/// and checks it against its digest on the way. A part of it can be asked for;
+/// see [`crate::stored_file`].
 pub async fn get_blob(
     State(state): State<AppState>,
     headers: HeaderMap,
+    asked: Asked,
     Path((owner, repo, digest)): Path<(String, String, String)>,
 ) -> Response {
     if let Err(resp) = require_access(&state, &headers, &owner, &repo, "pull").await {
@@ -2219,47 +2276,31 @@ pub async fn get_blob(
         &digest,
         recorded.as_deref(),
     ) {
-        Ok(Some(path)) => match tokio::fs::File::open(&path).await {
-            Ok(file) => {
-                let size = match file.metadata().await {
-                    Ok(m) => m.len(),
-                    Err(error) => {
-                        let message = blob_path_error("OCI blob", &path, &error);
-                        // This handler keeps the OCI error envelope and so does
-                        // not route through `AppError` — nothing else logs it.
-                        tracing::error!(error = %message, "failed to stat OCI blob");
-                        return oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", &message);
-                    }
-                };
-                let stream = tokio_util::io::ReaderStream::new(file);
-                let stream_body =
-                    http_body_util::StreamBody::new(futures::StreamExt::map(stream, |item| {
-                        item.map(http_body::Frame::data)
-                    }));
-                let mut response = (
-                    StatusCode::OK,
-                    [
-                        (header::CONTENT_LENGTH, size.to_string().as_str()),
-                        (DOCKER_CONTENT_DIGEST, digest.as_str()),
-                    ],
-                    Body::new(stream_body),
-                )
-                    .into_response();
-                oci_content_headers(
-                    &mut response,
-                    HeaderValue::from_static("application/octet-stream"),
-                );
-                response
+        Ok(Some(path)) => {
+            let file = StoredFile {
+                path: path.clone(),
+                sha256: digest_hex(&digest),
+                packing: Packing::None,
+                what: format!("OCI blob {digest}"),
+            };
+            let sent = state
+                .checked_files
+                .send(file, &asked, state.git_idle_timeout_secs)
+                .await;
+            match sent {
+                Ok(response) => blob_download(response, &digest),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found")
+                }
+                Err(error) => {
+                    let message = blob_path_error("OCI blob", &path, &error);
+                    // This handler keeps the OCI error envelope and so does not
+                    // route through `AppError` — nothing else logs it.
+                    tracing::error!(error = %message, "failed to send OCI blob");
+                    oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", &message)
+                }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found")
-            }
-            Err(error) => {
-                let message = blob_path_error("OCI blob", &path, &error);
-                tracing::error!(error = %message, "failed to open OCI blob");
-                oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", &message)
-            }
-        },
+        }
         Ok(None) => match state
             .oci_storage
             .read_blob_or_recorded(storage_owner, storage_repo, &digest, recorded.as_deref())
@@ -2268,25 +2309,21 @@ pub async fn get_blob(
             Ok(data) => {
                 // Remote (non-local) OCI storage returns the whole blob as a
                 // `Vec`; the local-path branch above already streams from disk.
-                // Serve the buffer as a backpressure-sensitive, idle-guarded
-                // stream so a slow/stalled client can't pin the blob-sized `Vec`
-                // in server memory until the kernel resets the dead connection
-                // (card_444e03f1ca15).
-                let len = data.len();
-                let mut response = (
-                    StatusCode::OK,
-                    [
-                        (header::CONTENT_LENGTH, len.to_string().as_str()),
-                        (DOCKER_CONTENT_DIGEST, digest.as_str()),
-                    ],
-                    crate::http_stream::buffered_body_with_idle(data, state.git_idle_timeout_secs),
-                )
-                    .into_response();
-                oci_content_headers(
-                    &mut response,
-                    HeaderValue::from_static("application/octet-stream"),
+                let sent = stored_file::send_bytes(
+                    data,
+                    digest_hex(&digest).as_deref(),
+                    &format!("OCI blob {digest}"),
+                    &asked,
+                    state.git_idle_timeout_secs,
                 );
-                response
+                match sent {
+                    Ok(response) => blob_download(response, &digest),
+                    Err(error) => oci_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "UNKNOWN",
+                        &error.to_string(),
+                    ),
+                }
             }
             // Only a blob the registry genuinely does not have is BLOB_UNKNOWN.
             // Discarding the error made a blob store that is present but
@@ -2300,6 +2337,24 @@ pub async fn get_blob(
         },
         Err(error) => oci_blob_storage_error(&error),
     }
+}
+
+/// The digest of a blob as the hash alone. The registry stores blobs under
+/// `sha256` and no other algorithm.
+fn digest_hex(digest: &str) -> Option<String> {
+    digest.strip_prefix("sha256:").map(str::to_owned)
+}
+
+/// Finish the answer with what every blob carries.
+fn blob_download(mut response: Response, digest: &str) -> Response {
+    if let Ok(digest) = HeaderValue::from_str(digest) {
+        response.headers_mut().insert(DOCKER_CONTENT_DIGEST, digest);
+    }
+    oci_content_headers(
+        &mut response,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    response
 }
 
 // ── Upload ───────────────────────────────────────────────────

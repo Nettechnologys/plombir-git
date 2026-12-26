@@ -18,6 +18,19 @@ where
     }
 }
 
+/// The database takes `context` for the name of another check, and that check
+/// has reported on the commit. `rg_core::check_name` refuses the names known to
+/// have such a double; what else a MySQL collation equates is told here.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the database cannot tell check {context:?} from {other:?}, which has already reported on \
+     this commit"
+)]
+pub struct SameNameToTheDatabase {
+    pub context: String,
+    pub other: String,
+}
+
 /// Create or update a commit status (upsert by repo_id + sha + context).
 ///
 /// `(repo_id, sha, context)` is UNIQUE
@@ -63,19 +76,30 @@ pub async fn create_or_update(
 }
 
 /// Read the one status row identified by the unique key.
+///
+/// The row of another check, which a MySQL collation can answer with, is not this
+/// one's to write: that is [`SameNameToTheDatabase`].
 async fn find_by_key(
     db: &DatabaseConnection,
     repo_id: i64,
     sha: &str,
     context: &str,
 ) -> Result<Option<CommitStatus>> {
-    CommitStatusEntity::find()
+    let found = CommitStatusEntity::find()
         .filter(commit_status::Column::RepoId.eq(repo_id))
         .filter(commit_status::Column::Sha.eq(sha))
         .filter(commit_status::Column::Context.eq(context))
         .one(db)
         .await
-        .context("db: find existing commit status")
+        .context("db: find existing commit status")?;
+    match found {
+        Some(found) if found.context != context => Err(SameNameToTheDatabase {
+            context: context.to_string(),
+            other: found.context,
+        }
+        .into()),
+        found => Ok(found),
+    }
 }
 
 /// Write this call's report onto an existing status row.

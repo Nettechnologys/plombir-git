@@ -5,11 +5,29 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+pub use rg_process::claimed_job::ClaimedJob;
+use rg_process::claimed_job::{format_held_jobs, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER};
 
 use crate::workspace::{
     cache_archive_path, cache_download_spool_path, job_workspace_path,
     workspace_download_spool_path,
 };
+
+/// A request a runner makes about one job.
+trait AboutJob {
+    /// Authenticate the request, and say which attempt of the job it is for.
+    fn about(self, job: ClaimedJob, token: &str) -> Self;
+}
+
+impl AboutJob for reqwest::RequestBuilder {
+    fn about(self, job: ClaimedJob, token: &str) -> Self {
+        let request = self.bearer_auth(token);
+        match job.attempt {
+            Some(attempt) => request.header(JOB_ATTEMPT_HEADER, attempt.to_string()),
+            None => request,
+        }
+    }
+}
 
 /// Register a runner with the server.
 pub async fn register_runner(
@@ -69,6 +87,8 @@ pub async fn poll_job(
             rg_process::ci_steps::RUNNER_PROTOCOL_HEADER,
             rg_process::ci_steps::RUNNER_PROTOCOL.to_string(),
         )
+        // It runs one job at a time and asks for the next when that one is over.
+        .header(HELD_JOBS_HEADER, format_held_jobs(&[]))
         .send()
         .await?;
 
@@ -88,6 +108,10 @@ pub async fn poll_job(
 #[derive(serde::Deserialize)]
 pub struct PollJobResponse {
     pub(crate) job_id: i64,
+    /// Which hand-out of the job this is; `None` from a server that does not
+    /// count them.
+    #[serde(default)]
+    pub(crate) attempt: Option<i64>,
     pub(crate) name: String,
     pub(crate) script: Vec<String>,
     pub(crate) image: Option<String>,
@@ -119,6 +143,15 @@ pub struct PollJobResponse {
     /// this runner starts beside it (ADR-0001 D8).
     #[serde(default)]
     pub(crate) egress: Option<rg_process::egress::EgressPolicy>,
+}
+
+impl PollJobResponse {
+    pub(crate) fn claimed(&self) -> ClaimedJob {
+        ClaimedJob {
+            id: self.job_id,
+            attempt: self.attempt,
+        }
+    }
 }
 
 /// Per-request timeout for the heartbeat call.
@@ -169,7 +202,7 @@ const DEREGISTER_REPORT: Report = Report {
 
 const START_JOB_REPORT: Report = Report {
     call: "job start",
-    consequence: "the job stays pending on the server although the runner is already executing it",
+    consequence: "the job is not executed until the server confirms it",
 };
 
 const UPLOAD_LOG_REPORT: Report = Report {
@@ -190,21 +223,27 @@ const STEP_REPORT: Report = Report {
 
 const FINISH_JOB_REPORT: Report = Report {
     call: "job finish",
-    consequence: "the job stays 'running' on the server forever",
+    consequence: "the server ends the job as lost by its runner, whatever its result was",
 };
 
-/// Attempts for [`finish_job`] — a lost finish leaves the job running forever.
-const FINISH_JOB_ATTEMPTS: u32 = 3;
+/// How long the end of a job is reported before this runner gives up on the
+/// server and asks it for other work. Nobody but this process knows how the job
+/// ended, and a server is down for minutes when it is upgraded.
+const FINISH_JOB_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const FINISH_JOB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The final log is sent as a replace operation, so repeating it after an
-/// ambiguous transport failure cannot append the same output twice.
-const LOG_UPLOAD_ATTEMPTS: u32 = 3;
-const LOG_UPLOAD_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long the whole log is sent before the end of the job is reported without
+/// it: what was shown live is still there then. Sent as a replace operation, so
+/// repeating it after an ambiguous failure cannot append the same output twice.
+const LOG_UPLOAD_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const LOG_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Backoff before the first retry of [`finish_job`]; doubled on each further
-/// attempt. Kept short: the runner is holding up its next poll while it retries.
-const FINISH_JOB_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+/// Attempts for a report the job itself waits for: a live log piece, a step.
+const PROGRESS_ATTEMPTS: u32 = 3;
+
+/// The pause before a report is sent again, doubled each time up to the longest.
+const REPORT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+const REPORT_RETRY_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Longest response body echoed into a warning, in characters. A 5xx from a
 /// reverse proxy can be a full HTML page; the first few hundred characters
@@ -213,11 +252,14 @@ const MAX_LOGGED_BODY: usize = 512;
 
 /// Why a fire-and-forget call did not land.
 struct SendFailure {
+    /// What the server answered, if it did.
+    status: Option<reqwest::StatusCode>,
     /// Human-readable cause: transport error chain, or status + response body.
     detail: String,
-    /// Whether repeating the call could plausibly succeed. Transport errors and
-    /// 5xx are transient; a 4xx (expired token, unknown runner, oversized log)
-    /// answers the same way no matter how often it is asked.
+    /// Whether repeating the call could plausibly succeed. Transport errors,
+    /// 5xx, a timeout and a rate limit are transient; any other 4xx (expired
+    /// token, unknown runner, oversized log) answers the same way no matter how
+    /// often it is asked.
     retryable: bool,
 }
 
@@ -250,23 +292,64 @@ fn body_excerpt(body: &str) -> String {
     excerpt
 }
 
+impl SendFailure {
+    async fn answered(response: reqwest::Response) -> Self {
+        let status = response.status();
+        // Read the body before formatting: `text()` consumes the response.
+        let body = response.text().await.unwrap_or_default();
+        Self {
+            status: Some(status),
+            detail: format!("server answered {status}: {}", body_excerpt(&body)),
+            retryable: status.is_server_error() || matches!(status.as_u16(), 408 | 429),
+        }
+    }
+
+    fn unanswered(error: &reqwest::Error) -> Self {
+        Self {
+            status: None,
+            detail: format!("transport error: {}", error_chain(error)),
+            retryable: true,
+        }
+    }
+}
+
 /// Perform a request and describe why it failed, or `None` when it landed.
 async fn describe_send_failure(request: reqwest::RequestBuilder) -> Option<SendFailure> {
     match request.send().await {
         Ok(response) if response.status().is_success() => None,
-        Ok(response) => {
-            let status = response.status();
-            // Read the body before formatting: `text()` consumes the response.
-            let body = response.text().await.unwrap_or_default();
-            Some(SendFailure {
-                detail: format!("server answered {status}: {}", body_excerpt(&body)),
-                retryable: status.is_server_error(),
-            })
+        Ok(response) => Some(SendFailure::answered(response).await),
+        Err(error) => Some(SendFailure::unanswered(&error)),
+    }
+}
+
+/// Send a report about a job until the server takes it or refuses it, for as
+/// long as `patience`; why it did not land, if it did not.
+async fn deliver(
+    report: Report,
+    runner_id: i64,
+    job_id: i64,
+    patience: std::time::Duration,
+    request: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<(), SendFailure> {
+    let give_up = tokio::time::Instant::now() + patience;
+    let mut backoff = REPORT_RETRY_BACKOFF;
+    loop {
+        let Some(failure) = describe_send_failure(request()).await else {
+            return Ok(());
+        };
+        if !failure.retryable || tokio::time::Instant::now() + backoff > give_up {
+            return Err(failure);
         }
-        Err(error) => Some(SendFailure {
-            detail: format!("transport error: {}", error_chain(&error)),
-            retryable: true,
-        }),
+        tracing::warn!(
+            runner_id,
+            job_id,
+            "{} report failed: {}; retrying in {:?}",
+            report.call,
+            failure.detail,
+            backoff
+        );
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(REPORT_RETRY_BACKOFF_MAX);
     }
 }
 
@@ -304,16 +387,24 @@ async fn send_report(
     }
 }
 
-/// Send a heartbeat to keep the runner marked as online.
-pub async fn send_heartbeat(client: &reqwest::Client, server: &str, runner_id: i64, token: &str) {
+/// Send a heartbeat to keep the runner marked as online, and the job it holds
+/// from being taken for lost.
+pub async fn send_heartbeat(
+    client: &reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    token: &str,
+    held: Option<ClaimedJob>,
+) {
     let request = client
         .post(format!("{}/api/v1/runners/{}/heartbeat", server, runner_id))
-        .header("Authorization", format!("Bearer {}", token))
+        .bearer_auth(token)
+        .header(HELD_JOBS_HEADER, format_held_jobs(held.as_slice()))
         .timeout(HEARTBEAT_TIMEOUT);
     send_report(request, HEARTBEAT_REPORT, runner_id, None).await;
 }
 
-/// Announce that this runner is stopping: the server hands whatever jobs it was
+/// Announce that this runner is stopping: the server hands the job it was
 /// holding back to the pool and marks it `offline`, as one transaction
 /// (`runner_ops::stop_runner`). The registration survives — the same token in
 /// the same config is accepted when the process comes back; only an
@@ -330,13 +421,15 @@ pub async fn deregister_runner(
     server: &str,
     runner_id: i64,
     token: &str,
+    held: Option<ClaimedJob>,
 ) {
     let request = client
         .post(format!(
             "{}/api/v1/runners/{}/deregister",
             server, runner_id
         ))
-        .header("Authorization", format!("Bearer {}", token))
+        .bearer_auth(token)
+        .header(HELD_JOBS_HEADER, format_held_jobs(held.as_slice()))
         .timeout(DEREGISTER_TIMEOUT);
     send_report(request, DEREGISTER_REPORT, runner_id, None).await;
 }
@@ -361,10 +454,10 @@ pub enum JobStart {
     /// The server refused: the job settled (a cancellation, usually) or is no
     /// longer this runner's. It must not be executed.
     Refused,
-    /// No answer that decides it — a transport error or a `5xx`. Executing is
-    /// still right: a start that did not land leaves the job `assigned`, which
-    /// the finish report settles as well, and the liveness check that runs
-    /// beside the job is what notices a cancellation.
+    /// No answer that decides it — a transport error or a `5xx`. The job must
+    /// not be executed yet: a start that did not land leaves it `assigned`, and
+    /// the server may hand an assigned job to somebody else. Asking again is
+    /// safe, a repeated start changes nothing.
     Unconfirmed,
 }
 
@@ -377,15 +470,18 @@ pub async fn start_job(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: impl Into<ClaimedJob>,
     token: &str,
 ) -> JobStart {
+    let job = job.into();
+    let job_id = job.id;
     let request = client
         .post(format!(
             "{}/api/v1/runners/{}/jobs/{}/start",
             server, runner_id, job_id
         ))
-        .header("Authorization", format!("Bearer {}", token));
+        .about(job, token)
+        .timeout(START_JOB_TIMEOUT);
     match request.send().await {
         Ok(response) if response.status().is_success() => JobStart::Started,
         Ok(response) if disowns_the_job(response.status()) => {
@@ -400,30 +496,47 @@ pub async fn start_job(
             JobStart::Refused
         }
         Ok(response) => {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            warn_report_lost(
-                START_JOB_REPORT,
-                runner_id,
-                Some(job_id),
-                &SendFailure {
-                    detail: format!("server answered {status}: {}", body_excerpt(&body)),
-                    retryable: status.is_server_error(),
-                },
-            );
+            let failure = SendFailure::answered(response).await;
+            warn_report_lost(START_JOB_REPORT, runner_id, Some(job_id), &failure);
             JobStart::Unconfirmed
         }
         Err(error) => {
-            warn_report_lost(
-                START_JOB_REPORT,
-                runner_id,
-                Some(job_id),
-                &SendFailure {
-                    detail: format!("transport error: {}", error_chain(&error)),
-                    retryable: true,
-                },
-            );
+            let failure = SendFailure::unanswered(&error);
+            warn_report_lost(START_JOB_REPORT, runner_id, Some(job_id), &failure);
             JobStart::Unconfirmed
+        }
+    }
+}
+
+const START_JOB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a start is asked for before the job is left alone. Longer than a
+/// server takes to restart, shorter than the ten minutes after which it puts a
+/// job nobody started back in the queue.
+const START_JOB_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const START_JOB_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`start_job`] until the server decides: whether the job is to be executed.
+pub(crate) async fn confirm_start(
+    client: &reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    job: ClaimedJob,
+    token: &str,
+) -> bool {
+    let give_up = tokio::time::Instant::now() + START_JOB_PATIENCE;
+    let mut backoff = REPORT_RETRY_BACKOFF;
+    loop {
+        match start_job(client, server, runner_id, job, token).await {
+            JobStart::Started => return true,
+            JobStart::Refused => return false,
+            JobStart::Unconfirmed if tokio::time::Instant::now() + backoff > give_up => {
+                return false;
+            }
+            JobStart::Unconfirmed => {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(START_JOB_BACKOFF_MAX);
+            }
         }
     }
 }
@@ -459,15 +572,17 @@ pub async fn job_liveness(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: impl Into<ClaimedJob>,
     token: &str,
 ) -> JobLiveness {
+    let job = job.into();
+    let job_id = job.id;
     let request = client
         .get(format!(
             "{}/api/v1/runners/{}/jobs/{}/status",
             server, runner_id, job_id
         ))
-        .header("Authorization", format!("Bearer {}", token))
+        .about(job, token)
         .timeout(JOB_STATUS_TIMEOUT);
     match request.send().await {
         Ok(response) if response.status().is_success() => {
@@ -555,31 +670,46 @@ pub async fn upload_log(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: impl Into<ClaimedJob>,
     token: &str,
     log: &str,
 ) {
+    let job = job.into();
+    upload_log_within(
+        client,
+        server,
+        runner_id,
+        job,
+        token,
+        log,
+        LOG_UPLOAD_PATIENCE,
+    )
+    .await;
+}
+
+async fn upload_log_within(
+    client: &reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    job: ClaimedJob,
+    token: &str,
+    log: &str,
+    patience: std::time::Duration,
+) {
+    let job_id = job.id;
     let url = format!("{server}/api/v1/runners/{runner_id}/jobs/{job_id}/log");
     let body = trim_log_for_upload(log).into_owned();
-    let mut backoff = LOG_UPLOAD_RETRY_BACKOFF;
-    for attempt in 1..=LOG_UPLOAD_ATTEMPTS {
-        let request = client
+    let sent = deliver(UPLOAD_LOG_REPORT, runner_id, job_id, patience, || {
+        client
             .post(&url)
-            .header("Authorization", format!("Bearer {token}"))
+            .about(job, token)
             .header("x-job-log-mode", "replace")
             .timeout(LOG_UPLOAD_TIMEOUT)
-            .body(body.clone());
-        match describe_send_failure(request).await {
-            None => return,
-            Some(failure) if failure.retryable && attempt < LOG_UPLOAD_ATTEMPTS => {
-                tokio::time::sleep(backoff).await;
-                backoff *= 2;
-            }
-            Some(failure) => {
-                warn_report_lost(UPLOAD_LOG_REPORT, runner_id, Some(job_id), &failure);
-                return;
-            }
-        }
+            .body(body.clone())
+    })
+    .await;
+    if let Err(failure) = sent {
+        warn_report_lost(UPLOAD_LOG_REPORT, runner_id, Some(job_id), &failure);
     }
 }
 
@@ -591,7 +721,7 @@ pub struct LiveLogUpload<'a> {
     client: &'a reqwest::Client,
     server: &'a str,
     runner_id: i64,
-    job_id: i64,
+    job: ClaimedJob,
     token: &'a str,
     seq: u64,
 }
@@ -601,14 +731,14 @@ impl<'a> LiveLogUpload<'a> {
         client: &'a reqwest::Client,
         server: &'a str,
         runner_id: i64,
-        job_id: i64,
+        job: impl Into<ClaimedJob>,
         token: &'a str,
     ) -> Self {
         Self {
             client,
             server,
             runner_id,
-            job_id,
+            job: job.into(),
             token,
             seq: 0,
         }
@@ -619,14 +749,14 @@ impl rg_process::live_log::LiveSink for LiveLogUpload<'_> {
     async fn send(&mut self, text: String) -> bool {
         let url = format!(
             "{}/api/v1/runners/{}/jobs/{}/log",
-            self.server, self.runner_id, self.job_id
+            self.server, self.runner_id, self.job.id
         );
-        let mut backoff = LOG_UPLOAD_RETRY_BACKOFF;
-        for attempt in 1..=LOG_UPLOAD_ATTEMPTS {
+        let mut backoff = REPORT_RETRY_BACKOFF;
+        for attempt in 1..=PROGRESS_ATTEMPTS {
             let request = self
                 .client
                 .post(&url)
-                .header("Authorization", format!("Bearer {}", self.token))
+                .about(self.job, self.token)
                 .header(LIVE_LOG_SEQ_HEADER, self.seq.to_string())
                 .timeout(LOG_UPLOAD_TIMEOUT)
                 .body(text.clone());
@@ -635,12 +765,12 @@ impl rg_process::live_log::LiveSink for LiveLogUpload<'_> {
                     self.seq += 1;
                     return true;
                 }
-                Some(failure) if failure.retryable && attempt < LOG_UPLOAD_ATTEMPTS => {
+                Some(failure) if failure.retryable && attempt < PROGRESS_ATTEMPTS => {
                     tokio::time::sleep(backoff).await;
                     backoff *= 2;
                 }
                 Some(failure) => {
-                    warn_report_lost(LIVE_LOG_REPORT, self.runner_id, Some(self.job_id), &failure);
+                    warn_report_lost(LIVE_LOG_REPORT, self.runner_id, Some(self.job.id), &failure);
                     return false;
                 }
             }
@@ -661,22 +791,24 @@ pub async fn report_step(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: impl Into<ClaimedJob>,
     token: &str,
     number: usize,
     body: &serde_json::Value,
 ) {
+    let job = job.into();
+    let job_id = job.id;
     let url = format!("{server}/api/v1/runners/{runner_id}/jobs/{job_id}/steps/{number}");
-    let mut backoff = LOG_UPLOAD_RETRY_BACKOFF;
-    for attempt in 1..=LOG_UPLOAD_ATTEMPTS {
+    let mut backoff = REPORT_RETRY_BACKOFF;
+    for attempt in 1..=PROGRESS_ATTEMPTS {
         let request = client
             .post(&url)
-            .header("Authorization", format!("Bearer {token}"))
+            .about(job, token)
             .timeout(LOG_UPLOAD_TIMEOUT)
             .json(body);
         match describe_send_failure(request).await {
             None => return,
-            Some(failure) if failure.retryable && attempt < LOG_UPLOAD_ATTEMPTS => {
+            Some(failure) if failure.retryable && attempt < PROGRESS_ATTEMPTS => {
                 tokio::time::sleep(backoff).await;
                 backoff *= 2;
             }
@@ -694,7 +826,7 @@ pub struct HttpActionArchives<'a> {
     pub client: &'a reqwest::Client,
     pub server: &'a str,
     pub runner_id: i64,
-    pub job_id: i64,
+    pub job: ClaimedJob,
     pub token: &'a str,
 }
 
@@ -716,9 +848,9 @@ impl HttpActionArchives<'_> {
                 .client
                 .get(format!(
                     "{}/api/v1/runners/{}/jobs/{}/actions/{key}",
-                    self.server, self.runner_id, self.job_id
+                    self.server, self.runner_id, self.job.id
                 ))
-                .bearer_auth(self.token)
+                .about(self.job, self.token)
                 .send()
                 .await
                 .map_err(|error| format!("the server did not answer: {error}"))?;
@@ -741,14 +873,16 @@ pub async fn download_workspace(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: impl Into<ClaimedJob>,
     token: &str,
 ) -> Result<PathBuf> {
+    let job = job.into();
+    let job_id = job.id;
     let response = client
         .get(format!(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/workspace"
         ))
-        .bearer_auth(token)
+        .about(job, token)
         .send()
         .await?;
     if !response.status().is_success() {
@@ -833,16 +967,18 @@ pub async fn restore_cache(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: impl Into<ClaimedJob>,
     token: &str,
     key: &str,
     workspace: &std::path::Path,
 ) -> Result<bool> {
+    let job = job.into();
+    let job_id = job.id;
     let response = client
         .get(format!(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/cache"
         ))
-        .bearer_auth(token)
+        .about(job, token)
         .header("x-cache-key", key)
         .send()
         .await?;
@@ -1039,12 +1175,14 @@ pub async fn save_cache(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: impl Into<ClaimedJob>,
     token: &str,
     key: &str,
     paths: &[String],
     workspace: &std::path::Path,
 ) -> Result<()> {
+    let job = job.into();
+    let job_id = job.id;
     let archive = cache_archive_path(workspace);
     let paths = paths.to_vec();
     let pack_workspace = workspace.to_path_buf();
@@ -1055,7 +1193,7 @@ pub async fn save_cache(
     .await;
     let outcome = match packed {
         Ok(Ok(len)) => {
-            upload_cache_archive(client, server, runner_id, job_id, token, key, &archive, len).await
+            upload_cache_archive(client, server, runner_id, job, token, key, &archive, len).await
         }
         Ok(Err(error)) => Err(error),
         Err(error) => Err(anyhow::anyhow!(
@@ -1083,12 +1221,13 @@ async fn upload_cache_archive(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: ClaimedJob,
     token: &str,
     key: &str,
     archive: &std::path::Path,
     len: u64,
 ) -> Result<()> {
+    let job_id = job.id;
     if len == 0 {
         return Ok(());
     }
@@ -1107,7 +1246,7 @@ async fn upload_cache_archive(
         .put(format!(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/cache"
         ))
-        .bearer_auth(token)
+        .about(job, token)
         .header("x-cache-key", key)
         .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
         .header(reqwest::header::CONTENT_LENGTH, len)
@@ -1136,10 +1275,12 @@ pub async fn stage_artifact(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: impl Into<ClaimedJob>,
     token: &str,
     archive: &std::path::Path,
 ) -> Result<String> {
+    let job = job.into();
+    let job_id = job.id;
     let len = tokio::fs::metadata(archive)
         .await
         .with_context(|| {
@@ -1164,7 +1305,7 @@ pub async fn stage_artifact(
         .put(format!(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/artifacts/staging"
         ))
-        .bearer_auth(token)
+        .about(job, token)
         .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
         .header(reqwest::header::CONTENT_LENGTH, len)
         .body(archive_body(archive).await?)
@@ -1194,16 +1335,18 @@ pub async fn publish_artifact(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: impl Into<ClaimedJob>,
     token: &str,
     name: &str,
     staged_path: &str,
 ) -> Result<()> {
+    let job = job.into();
+    let job_id = job.id;
     let response = client
         .post(format!(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/artifacts"
         ))
-        .bearer_auth(token)
+        .about(job, token)
         .json(&serde_json::json!({ "name": name, "file_path": staged_path }))
         .send()
         .await?;
@@ -1217,107 +1360,156 @@ pub async fn publish_artifact(
     Ok(())
 }
 
-/// Report job completion.
+/// How a job ended, kept until the server has taken it.
+#[derive(Clone, Debug)]
+pub(crate) struct JobEnd {
+    pub(crate) status: &'static str,
+    pub(crate) exit_code: i32,
+    /// What a job of steps left for the jobs that need it, which read it as
+    /// `needs.<id>.outputs.*`. Sent with the finish, so a job is never seen
+    /// settled without them.
+    pub(crate) outputs: std::collections::BTreeMap<String, String>,
+}
+
+impl JobEnd {
+    /// The end of a job that has run. Only one that succeeded leaves outputs:
+    /// the jobs that need it never start otherwise.
+    pub(crate) fn of(exit_code: i32, outputs: std::collections::BTreeMap<String, String>) -> Self {
+        if exit_code == 0 {
+            Self {
+                status: "success",
+                exit_code,
+                outputs,
+            }
+        } else {
+            Self {
+                status: "failed",
+                exit_code,
+                outputs: Default::default(),
+            }
+        }
+    }
+
+    /// A job that failed before its script ran, or without being asked to.
+    pub(crate) fn failed() -> Self {
+        Self {
+            status: "failed",
+            exit_code: -1,
+            outputs: Default::default(),
+        }
+    }
+}
+
+/// Report job completion, until the server takes it.
 ///
-/// The only report that is retried: the runner has already moved on to its next
-/// poll, and nothing else on the server ever takes the job out of `running`, so
-/// a lost finish is not eventually consistent — it is permanently wrong. Retries
-/// cover the transient half (transport error, server restarting, 5xx); a 4xx is
+/// Nobody but this process knows how the job ended. While the report does not
+/// arrive the job is `running` on the server, and once this process stops naming
+/// it the server ends it as lost. So a transient failure (transport error, a
+/// server restarting, 5xx) is waited out for [`FINISH_JOB_PATIENCE`]; a 4xx is
 /// reported once and dropped, because repeating it changes nothing.
 pub async fn finish_job(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: impl Into<ClaimedJob>,
     token: &str,
-    status: &str,
+    status: &'static str,
     exit_code: i32,
 ) {
-    finish_job_with_outputs(
-        client,
-        server,
-        runner_id,
-        job_id,
-        token,
+    let end = JobEnd {
         status,
         exit_code,
-        &std::collections::BTreeMap::new(),
-    )
-    .await;
+        outputs: Default::default(),
+    };
+    report_end(client, server, runner_id, job.into(), token, &end).await;
 }
 
-/// [`finish_job`] for a job of steps that left `outputs:` — what the jobs
-/// that need it read as `needs.<id>.outputs.*`. Sent with the finish, so a job
-/// is never seen settled without them.
-#[allow(clippy::too_many_arguments)]
-pub async fn finish_job_with_outputs(
+/// [`finish_job`] for a [`JobEnd`].
+pub(crate) async fn report_end(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
-    job_id: i64,
+    job: ClaimedJob,
     token: &str,
-    status: &str,
-    exit_code: i32,
-    outputs: &std::collections::BTreeMap<String, String>,
+    end: &JobEnd,
 ) {
-    let url = format!(
-        "{}/api/v1/runners/{}/jobs/{}/finish",
-        server, runner_id, job_id
+    let request = finish_request(
+        client,
+        server,
+        runner_id,
+        job,
+        token,
+        end,
+        FINISH_JOB_TIMEOUT,
     );
-    let mut payload = serde_json::json!({"status": status, "exit_code": exit_code});
-    if !outputs.is_empty() {
-        payload["outputs"] = serde_json::json!(outputs);
-    }
-    let mut backoff = FINISH_JOB_RETRY_BACKOFF;
+    report_end_within(runner_id, job, FINISH_JOB_PATIENCE, request).await;
+}
 
-    for attempt in 1..=FINISH_JOB_ATTEMPTS {
-        let request = client
+/// [`report_end`] once, for a process that is stopping: see [`DEREGISTER_TIMEOUT`].
+pub(crate) async fn report_end_before_exit(
+    client: &reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    job: ClaimedJob,
+    token: &str,
+    end: &JobEnd,
+) {
+    let request = finish_request(
+        client,
+        server,
+        runner_id,
+        job,
+        token,
+        end,
+        DEREGISTER_TIMEOUT,
+    );
+    report_end_within(runner_id, job, std::time::Duration::ZERO, request).await;
+}
+
+fn finish_request<'a>(
+    client: &'a reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    job: ClaimedJob,
+    token: &'a str,
+    end: &JobEnd,
+    timeout: std::time::Duration,
+) -> impl Fn() -> reqwest::RequestBuilder + 'a {
+    let job_id = job.id;
+    let url = format!("{server}/api/v1/runners/{runner_id}/jobs/{job_id}/finish");
+    let mut payload = serde_json::json!({"status": end.status, "exit_code": end.exit_code});
+    if !end.outputs.is_empty() {
+        payload["outputs"] = serde_json::json!(end.outputs);
+    }
+    move || {
+        client
             .post(&url)
-            .header("Authorization", format!("Bearer {}", token))
-            .json(&payload);
-        let failure = match request.send().await {
-            Ok(response) if response.status().is_success() => return,
-            // The server had already settled the job — canceled while it ran,
-            // most often. The report still landed where it matters: the same
-            // transaction put this runner back to `online`. Warning that the
-            // job "stays running forever" would be the opposite of the truth.
-            Ok(response) if response.status() == reqwest::StatusCode::CONFLICT => {
-                tracing::info!(
-                    runner_id,
-                    job_id,
-                    "the server had already settled this job; its result was not applied"
-                );
-                return;
-            }
-            Ok(response) => {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                SendFailure {
-                    detail: format!("server answered {status}: {}", body_excerpt(&body)),
-                    retryable: status.is_server_error(),
-                }
-            }
-            Err(error) => SendFailure {
-                detail: format!("transport error: {}", error_chain(&error)),
-                retryable: true,
-            },
-        };
-        if !failure.retryable || attempt == FINISH_JOB_ATTEMPTS {
-            warn_report_lost(FINISH_JOB_REPORT, runner_id, Some(job_id), &failure);
-            return;
+            .about(job, token)
+            .timeout(timeout)
+            .json(&payload)
+    }
+}
+
+async fn report_end_within(
+    runner_id: i64,
+    job: ClaimedJob,
+    patience: std::time::Duration,
+    request: impl Fn() -> reqwest::RequestBuilder,
+) {
+    let job_id = job.id;
+    match deliver(FINISH_JOB_REPORT, runner_id, job_id, patience, request).await {
+        Ok(()) => {}
+        // The server had already settled the job — canceled while it ran, most
+        // often. The report still landed where it matters: the same transaction
+        // put this runner back to `online`.
+        Err(failure) if failure.status == Some(reqwest::StatusCode::CONFLICT) => {
+            tracing::info!(
+                runner_id,
+                job_id,
+                "the server had already settled this job; its result was not applied"
+            );
         }
-        tracing::warn!(
-            runner_id,
-            job_id,
-            attempt,
-            attempts = FINISH_JOB_ATTEMPTS,
-            "{} report failed: {}; retrying in {:?}",
-            FINISH_JOB_REPORT.call,
-            failure.detail,
-            backoff
-        );
-        tokio::time::sleep(backoff).await;
-        backoff *= 2;
+        Err(failure) => warn_report_lost(FINISH_JOB_REPORT, runner_id, Some(job_id), &failure),
     }
 }
 
@@ -1325,13 +1517,15 @@ pub async fn finish_job_with_outputs(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        body_excerpt, error_chain, finish_job, job_liveness, pack_cache_archive, send_heartbeat,
-        start_job, trim_log_for_upload, unpack_archive_from_file, upload_log, JobLiveness,
-        JobStart, FINISH_JOB_ATTEMPTS, LOG_UPLOAD_MAX_BYTES, MAX_LOGGED_BODY,
+        body_excerpt, error_chain, finish_job, finish_request, job_liveness, pack_cache_archive,
+        report_end_within, send_heartbeat, start_job, trim_log_for_upload,
+        unpack_archive_from_file, upload_log, upload_log_within, ClaimedJob, JobEnd, JobLiveness,
+        JobStart, FINISH_JOB_TIMEOUT, LOG_UPLOAD_MAX_BYTES, MAX_LOGGED_BODY,
     };
 
     /// The cache half of `executor`'s
@@ -1677,16 +1871,18 @@ mod tests {
     async fn upload_log_retries_transient_failures_but_not_client_refusals() {
         let unavailable =
             spawn_fake_server("503 Service Unavailable", "temporarily unavailable").await;
-        upload_log(
+        upload_log_within(
             &reqwest::Client::new(),
             &unavailable.url,
             7,
-            42,
+            ClaimedJob::from(42),
             "token",
             "complete log",
+            Duration::from_secs(2),
         )
         .await;
-        assert_eq!(unavailable.requests(), super::LOG_UPLOAD_ATTEMPTS as usize);
+        // At 0, 0.5 and 1.5 seconds.
+        assert_eq!(unavailable.requests(), 3);
 
         let refused = spawn_fake_server("413 Payload Too Large", "too large").await;
         upload_log(
@@ -1713,7 +1909,7 @@ mod tests {
         assert!(rejected.contains("runner_id=3"), "{rejected}");
         assert!(rejected.contains("job_id=9"), "{rejected}");
         assert!(rejected.contains("database restarting"), "{rejected}");
-        assert!(rejected.contains("stays pending"), "{rejected}");
+        assert!(rejected.contains("not executed until"), "{rejected}");
 
         let accepting = spawn_fake_server("200 OK", "").await;
         let (logs, _guard) = capture_logs();
@@ -1812,7 +2008,7 @@ mod tests {
         let url = refusing_server_url().await;
         let (logs, _guard) = capture_logs();
 
-        send_heartbeat(&reqwest::Client::new(), &url, 5, "token").await;
+        send_heartbeat(&reqwest::Client::new(), &url, 5, "token", None).await;
 
         let logs = logs.text();
         assert!(logs.contains("runner_id=5"), "{logs}");
@@ -1821,30 +2017,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finish_job_retries_a_server_error_then_names_the_stuck_job() {
+    async fn a_finish_is_repeated_through_an_outage_and_a_lost_one_names_its_job() {
         let server = spawn_fake_server("500 Internal Server Error", "database is locked").await;
         let (logs, _guard) = capture_logs();
+        let job = ClaimedJob {
+            id: 77,
+            attempt: Some(2),
+        };
 
-        finish_job(
-            &reqwest::Client::new(),
+        let client = reqwest::Client::new();
+        let end = JobEnd {
+            status: "success",
+            exit_code: 0,
+            outputs: Default::default(),
+        };
+        let request = finish_request(
+            &client,
             &server.url,
             4,
-            77,
+            job,
             "token",
-            "success",
-            0,
-        )
-        .await;
+            &end,
+            FINISH_JOB_TIMEOUT,
+        );
+        let sent = request().build().unwrap();
+        assert_eq!(sent.headers()["x-plombir-git-job-attempt"], "2");
+        report_end_within(4, job, Duration::from_secs(2), request).await;
 
-        assert_eq!(server.requests(), FINISH_JOB_ATTEMPTS as usize);
+        assert_eq!(server.requests(), 3);
         let logs = logs.text();
         assert!(logs.contains("retrying in"), "{logs}");
         assert!(logs.contains("job_id=77"), "{logs}");
         assert!(logs.contains("database is locked"), "{logs}");
-        assert!(
-            logs.contains("stays 'running' on the server forever"),
-            "{logs}"
-        );
+        assert!(logs.contains("as lost by its runner"), "{logs}");
     }
 
     #[tokio::test]
@@ -1876,7 +2081,7 @@ mod archive_upload_tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{save_cache, upload_cache_archive, UPLOAD_ARCHIVE_MAX_BYTES};
+    use super::{save_cache, upload_cache_archive, ClaimedJob, UPLOAD_ARCHIVE_MAX_BYTES};
 
     /// One recorded request: the raw head, and the body the head declared.
     struct Recorded {
@@ -2028,7 +2233,7 @@ mod archive_upload_tests {
             &reqwest::Client::new(),
             &server.url,
             4,
-            7,
+            ClaimedJob::from(7),
             "token",
             "deps-v1",
             archive.path(),

@@ -5,7 +5,7 @@
 //
 // Why this exists: the push gate (`scripts/verify-push-gates.sh`) cannot run
 // what needs a live database or the network — `postgres-smoke`, `mysql-smoke`,
-// `security-audit` — and says so on every run. Pushes go straight to `main`,
+// `forge-journeys`, `security-audit` — and says so on every run. Pushes go straight to `main`,
 // without a pull request whose status would show the red. So between 20.10 and
 // 21.10 ten commits landed on top of a failing MySQL smoke, each push green
 // locally, and nobody looked at the run before theirs. The next failure then

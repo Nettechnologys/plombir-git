@@ -199,7 +199,7 @@ The workflows stay apart inside it, as separate runs do on GitHub: a failure in
 one file skips nothing of another. The files are run one after the other, so a
 job waiting for an approval in one holds back the files after it. The jobs of
 every file but the first carry `when_condition: always` for this; a job is still
-skipped after a failure in its own file.
+skipped after a failure of a job it [needs](#jobs).
 
 ## `on:` — triggers
 
@@ -564,6 +564,45 @@ next to the very job it was written to wait for.
 
 Jobs are placed into stages by their `needs:` depth — a job with no dependencies
 runs first, and every other job runs one stage after the deepest job it needs.
+A stage only says when a job's turn comes. Whether the job runs then depends on
+the jobs it needs, not on its neighbours: a job that fails skips the jobs that
+need it, the jobs that need those, and so on down the chain, and every other job
+runs, as on GitHub:
+
+```yaml
+on: push
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make lint
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make build
+  report:               # skipped when lint fails
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - run: ./report.sh
+  test:                 # runs when lint fails
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - run: make test
+```
+
+The pipeline ends `failed` all the same, once the last of its jobs has finished,
+and until then it is `running`: a merge that requires it is refused, and the
+merge queue waits. An approval such a job asks for is asked for beside the
+failure too. Canceling the pipeline still stops every job. The stages of the
+[native format](ci.md) are its author's order, and there a failed stage skips
+all the stages after it.
+
+A pipeline created before this rule finishes by the older one, where a failed
+stage skipped every later stage of its file. In a pipeline of several workflow
+files that is so for the first file only: what is left of the others finishes by
+the rule above.
 
 ### `if:`
 
@@ -661,8 +700,9 @@ jobs:
 ```
 
 A job whose `if:` is false is `skipped`, with the condition in its log, and so
-is every job that needs a skipped job — as on GitHub, unless its condition names
-a status function. Neither fails the pipeline. A job that needs others is never
+is every job down the chain that needs it — as on GitHub, unless its condition
+names a status function. A job in between that ran because its own condition is
+`always()` does not end the chain: the job after it needs an `if:` of its own. Neither fails the pipeline. A job that needs others is never
 handed to a runner before it is decided, and its `environment` is attached only
 once it is to run, so a skipped deploy never asks anyone for an approval.
 
@@ -705,11 +745,9 @@ jobs:
   same reason `always()` and `!cancelled()` run after a failure, and not after a
   cancellation.
 
-A job with `needs:` whose `if:` names `always()`, `failure()` or `!cancelled()`
-is the one job a failure does not skip: every other job in the stages after a
-failed one is `skipped` as before, and this one is decided once those stages
-have finished — its row carries `when_condition: always`. The pipeline stays `failed` however
-green the clean-up is. It may read its matrix from a needed job's outputs
+Every job with `needs:` is decided once the stages before its own have finished,
+whatever failed in them, and its row carries `when_condition: always`. The
+pipeline stays `failed` however green the clean-up is. It may read its matrix from a needed job's outputs
 ([A matrix from a needed job's outputs](#a-matrix-from-a-needed-jobs-outputs)).
 
 A **step**'s `if:` is read by the runner between steps — see [Steps](#steps) —
@@ -809,6 +847,8 @@ success for the job and for the steps after it — GitHub's *outcome* and
 
 The job page lists the steps of a job with their status, and each step keeps
 its own log; the job's log carries every step under a header naming it.
+When a job is canceled or its runner is lost, the step it was stopped in is
+shown as cancelled and the steps after it as skipped.
 
 **External runners have to speak the step protocol.** A `plombir-git-runner`
 built before the step model would run a job's steps as one script and drop
@@ -817,8 +857,8 @@ answered `426` naming the job, and the job waits for an upgraded runner.
 Native `.plombir-git-ci.yml` jobs run on either.
 
 A runner too old for one job is handed the next one it can run, in the order of
-the queue; `426` is its answer only when there is none among the 100 pending
-jobs behind the first. An agent run's job is the exception: a runner that cannot
+the queue; `426` is its answer only when there is none anywhere behind the first.
+An agent run's job is the exception: a runner that cannot
 start its egress proxy is answered `426` as soon as it is that job's turn.
 
 ## Outputs
@@ -1785,7 +1825,9 @@ until the one before it has finished, and its page names the pipeline it waits
 for. As on GitHub, one run waits at most: a newer one takes the place of the one
 that waited, which is `canceled` with the reason in the log of its jobs. The name
 of a group is compared without regard to case. A run that stopped at an approval
-still holds its group. GitHub's `queue:` is not supported and is refused by name,
+still holds its group. With the embedded runner, a run also waits until the jobs
+of a canceled one have really stopped, and says so in its log
+([details](ci.md#concurrency)). GitHub's `queue:` is not supported and is refused by name,
 and `cancel-in-progress` is `true` or `false`, not an expression.
 
 A group that still contains an unresolved expression after substitution is
@@ -1864,6 +1906,9 @@ The rules:
   even while it waits for the caller's `needs:`: the status functions answer as
   for any job without `needs:`, and `needs.*` is refused. To run after a failure
   in the caller's file, put the condition on the calling job.
+- To the jobs that need it, and to their status functions, a calling job is one
+  job: it failed when one of the jobs it brought failed, and was skipped when all
+  of them were. One skipped by its own `if:` beside others that ran skips nothing.
 - `needs: <calling job>` waits for the jobs the call brings, but
   `needs.<calling job>.result` and its outputs are not available: the name is
   refused.

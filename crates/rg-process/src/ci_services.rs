@@ -50,6 +50,9 @@ const PID_LABEL: &str = "plombir-git.service-pid";
 /// not take it, but a runner that dies with it running leaves it to the same
 /// sweep. Host, boot and pid are the labels above.
 const STEPS_LABEL: &str = "plombir-git.steps-job";
+/// The label of a container that runs a job's script and goes when it ends. The
+/// sweep takes it only when it never started: such a one nobody else removes.
+const SCRIPT_LABEL: &str = "plombir-git.script-job";
 
 /// Longest a job waits for its services to become healthy before it fails.
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -412,6 +415,146 @@ pub async fn remove_services_of(program: &OsStr, owner: &str) {
     remove_network(program, owner).await;
 }
 
+/// How often [`remove_everything_of`] looks again whether a container is gone,
+/// and how long it waits in between: the daemon may already be removing it.
+const GONE_CHECKS: usize = 20;
+const GONE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Remove `containers`, by ID, and whatever else is named after the jobs
+/// `owners`, and make sure that all of it is gone.
+///
+/// Unlike [`remove_services_of`] this answers for it. A container belongs to the
+/// daemon and outlives the server that started it, and until it is gone its job
+/// may not run again and its workspace may not be deleted. The IDs are the proof:
+/// a container is started by its ID, so one that is gone cannot start any more.
+pub async fn remove_everything_of(
+    program: &OsStr,
+    owners: &[String],
+    containers: &[String],
+) -> Result<(), String> {
+    // Several filters on one property are alternatives. The services are named
+    // after the job's container, so its name finds them too, and what was
+    // created and never started.
+    let by = |property: &str, values: &[String]| -> Vec<String> {
+        ["ps", "-aq", "--no-trunc"]
+            .into_iter()
+            .map(str::to_string)
+            .chain(
+                values
+                    .iter()
+                    .flat_map(|value| ["--filter".to_string(), format!("{property}{value}")]),
+            )
+            .collect()
+    };
+    let mut listings = Vec::new();
+    if !containers.is_empty() {
+        listings.push(by("id=", containers));
+    }
+    if !owners.is_empty() {
+        listings.push(by("name=^", owners));
+    }
+    let mut found_any = false;
+    for check in 0..GONE_CHECKS {
+        if check > 0 {
+            tokio::time::sleep(GONE_CHECK_INTERVAL).await;
+        }
+        let mut left = std::collections::BTreeSet::new();
+        for listing in &listings {
+            let listed = run_docker(program, listing).await?;
+            left.extend(listed.split_whitespace().map(str::to_string));
+        }
+        if left.is_empty() {
+            if found_any {
+                for owner in owners {
+                    remove_network(program, owner).await;
+                }
+            }
+            return Ok(());
+        }
+        found_any = true;
+        let mut remove = vec!["rm", "-f"];
+        remove.extend(left.iter().map(String::as_str));
+        // What it says is not the answer, the next listing is.
+        if let Err(error) = run_docker(program, &remove).await {
+            tracing::debug!(%error, "a leftover job container was not removed at once");
+        }
+    }
+    Err(format!(
+        "containers of {} are still there after `docker rm -f`",
+        owners.join(", ")
+    ))
+}
+
+/// Which Docker daemon a client talks to, as far as the daemon tells.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DaemonIdentity {
+    /// The ID a Docker daemon keeps across restarts. Podman gives none.
+    id: Option<String>,
+    /// Where one without an ID is reached, and from which machine: the same
+    /// socket path is another daemon on another host.
+    address: Option<String>,
+}
+
+impl DaemonIdentity {
+    /// Whether `other` is shown to be the same daemon. One that gave neither an
+    /// ID nor an address is not shown to be any.
+    pub fn is_shown_to_be(&self, other: &Self) -> bool {
+        match (&self.id, &other.id) {
+            (Some(id), Some(theirs)) => id == theirs,
+            (None, None) => self.address.is_some() && self.address == other.address,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for DaemonIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.id, &self.address) {
+            (Some(id), _) => write!(f, "the Docker daemon {id}"),
+            (None, Some(address)) => write!(f, "the Docker daemon at {address}"),
+            (None, None) => f.write_str("a Docker daemon that gives no ID and no address"),
+        }
+    }
+}
+
+/// Which daemon `program` talks to; an error when none answers.
+pub async fn identify_daemon(program: &OsStr) -> Result<DaemonIdentity, String> {
+    let id = match run_docker(program, &["info", "--format", "{{.ID}}"]).await {
+        Ok(id) => Some(id.trim().to_string()).filter(|id| !id.is_empty()),
+        // Either there is no daemon, or its `info` has no such field.
+        Err(_) => run_docker(program, &["info"]).await.map(|_| None)?,
+    };
+    let address = match id {
+        Some(_) => None,
+        None => daemon_address(program).await,
+    };
+    Ok(DaemonIdentity { id, address })
+}
+
+/// Where `program` reaches its daemon, as seen from this machine. Nothing when
+/// either of the two cannot be told.
+async fn daemon_address(program: &OsStr) -> Option<String> {
+    let usable = |address: &str| {
+        let address = address.trim();
+        (!address.is_empty() && address != "<no value>").then(|| address.to_string())
+    };
+    // The context in use; the client puts `DOCKER_HOST` into it when that is set.
+    let context = [
+        "context",
+        "inspect",
+        "--format",
+        "{{.Endpoints.docker.Host}}",
+    ];
+    let address = match run_docker(program, &context).await {
+        Ok(address) => usable(&address),
+        Err(_) => std::env::var("DOCKER_HOST")
+            .ok()
+            .and_then(|address| usable(&address)),
+    }?;
+    let host = Starter::this_process()?.host;
+    Some(format!("{address} on {host}"))
+}
+
 async fn remove_network(program: &OsStr, owner: &str) {
     let network = network_name(owner);
     let exists = bounded(cli(program).args([
@@ -480,7 +623,7 @@ fn remove_services_of_blocking(program: &OsStr, owner: &str) {
 /// A `docker` client in the operator's environment, never the job's: nothing
 /// it runs needs a job variable, and a pull it makes may start a credential
 /// helper (see [`crate::docker_job`]).
-fn cli(program: &OsStr) -> tokio::process::Command {
+pub(crate) fn cli(program: &OsStr) -> tokio::process::Command {
     let mut command = crate::docker_job::client(program);
     command
         .env_clear()
@@ -654,18 +797,31 @@ impl Starter {
 /// a host label no sweep ever judges it.
 pub(crate) fn steps_container_labels(name: &str) -> Vec<String> {
     let mut labels = vec!["--label".to_string(), format!("{STEPS_LABEL}={name}")];
-    if let Some(starter) = Starter::this_process() {
-        labels.extend(
-            [
-                (HOST_LABEL, starter.host),
-                (BOOT_LABEL, starter.boot),
-                (PID_LABEL, starter.pid.to_string()),
-            ]
-            .into_iter()
-            .flat_map(|(label, value)| ["--label".to_string(), format!("{label}={value}")]),
-        );
-    }
+    labels.extend(starter_labels());
     labels
+}
+
+/// The labels of a container that runs a job's script
+/// ([`crate::docker_job::run_args`]), for the same sweep.
+pub(crate) fn script_container_labels() -> Vec<String> {
+    let mut labels = vec!["--label".to_string(), format!("{SCRIPT_LABEL}=1")];
+    labels.extend(starter_labels());
+    labels
+}
+
+/// Who starts a container, as its labels say it.
+fn starter_labels() -> Vec<String> {
+    let Some(starter) = Starter::this_process() else {
+        return Vec::new();
+    };
+    [
+        (HOST_LABEL, starter.host),
+        (BOOT_LABEL, starter.boot),
+        (PID_LABEL, starter.pid.to_string()),
+    ]
+    .into_iter()
+    .flat_map(|(label, value)| ["--label".to_string(), format!("{label}={value}")])
+    .collect()
 }
 
 /// What a dead runner left on this machine, by name.
@@ -673,7 +829,7 @@ pub(crate) fn steps_container_labels(name: &str) -> Vec<String> {
 struct Leftovers {
     /// Jobs whose services and network are to go (`OWNER_LABEL` values).
     services_of: std::collections::BTreeSet<String>,
-    /// Steps containers to remove.
+    /// Job containers to remove.
     steps: std::collections::BTreeSet<String>,
 }
 
@@ -710,9 +866,23 @@ fn leftovers(starter: &Starter, listings: &[String]) -> Leftovers {
     found
 }
 
+/// The containers of a sweep listing whose runner is gone, by name.
+fn left_unstarted(starter: &Starter, listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let [name, _, _, host, boot, pid] = fields.as_slice() else {
+                return None;
+            };
+            starter.is_gone(host, boot, pid).then(|| name.to_string())
+        })
+        .collect()
+}
+
 /// Remove the steps containers, services and networks a runner on this machine
-/// started and then died without removing: their labels name a process that is
-/// gone.
+/// started and then died without removing, and the containers of scripts it
+/// created and did not come to start: their labels name a process that is gone.
 ///
 /// Run before every job that uses Docker and when the external runner starts,
 /// so a crashed runner's job container or database does not outlive it by more
@@ -745,11 +915,26 @@ pub async fn sweep_orphans(program: &OsStr) {
     .into_iter()
     .flatten()
     .collect();
-    let found = leftovers(&starter, &listings);
+    let mut found = leftovers(&starter, &listings);
+    let never_started = bounded(cli(program).args([
+        "ps",
+        "-a",
+        "--filter",
+        &filter,
+        "--filter",
+        &format!("label={SCRIPT_LABEL}"),
+        "--filter",
+        "status=created",
+        "--format",
+        &sweep_format(".Names"),
+    ]))
+    .await
+    .unwrap_or_default();
+    found.steps.extend(left_unstarted(&starter, &never_started));
     for name in &found.steps {
         tracing::info!(
             container = name,
-            "removing the steps container of a job whose runner is gone"
+            "removing the container of a job whose runner is gone"
         );
         if bounded(cli(program).args(["rm", "-f", name]))
             .await
@@ -757,7 +942,7 @@ pub async fn sweep_orphans(program: &OsStr) {
         {
             tracing::warn!(
                 container = name,
-                "failed to remove an orphaned steps container"
+                "failed to remove an orphaned job container"
             );
         }
     }
@@ -1005,20 +1190,16 @@ async fn start_one(
         &env,
         &resolved.id,
     ));
-    let output = crate::output_ci_job_in_process_tree(&mut command)
+    let not_started = |failed: crate::container_start::NotStarted| ServicesFailed {
+        exit_code: failed.exit_code,
+        log: format!("[plombir-git-runner] service {}: {}", spec.key, failed.log),
+    };
+    let created = crate::container_start::create(run.program, &mut command)
         .await
-        .map_err(|error| refused(format!("`docker run` could not be started: {error}")))?;
-    if !output.status.success() {
-        return Err(ServicesFailed {
-            exit_code: output.status.code().unwrap_or(-1),
-            log: format!(
-                "[plombir-git-runner] service {}: docker run exited with code {}\n{}",
-                spec.key,
-                output.status.code().unwrap_or(-1),
-                output.log()
-            ),
-        });
-    }
+        .map_err(not_started)?;
+    crate::container_start::start(run.program, &created.id)
+        .await
+        .map_err(not_started)?;
     log.push_str(&format!(
         "[plombir-git-runner] service {} started from {image} ({})\n",
         spec.key, resolved.id
@@ -1026,8 +1207,8 @@ async fn start_one(
     Ok(())
 }
 
-/// The `docker run` of one service container, started detached from
-/// `image_id` — the ID the image was resolved to, so this client never pulls.
+/// The `docker create` of one service container from `image_id` — the ID the
+/// image was resolved to, so this client never pulls.
 fn service_run_args(
     run: &ServicesRun<'_>,
     spec: &ServiceSpec,
@@ -1038,8 +1219,7 @@ fn service_run_args(
     image_id: &str,
 ) -> Vec<String> {
     let mut args: Vec<String> = [
-        "run",
-        "-d",
+        "create",
         "--pull",
         "never",
         "--name",
@@ -1377,6 +1557,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["job-dead", "job-gone"]
         );
+    }
+
+    #[test]
+    fn a_script_container_is_swept_only_by_whom_it_belongs_to() {
+        let starter = Starter {
+            host: "runner-a".into(),
+            boot: "boot-1".into(),
+            pid: std::process::id(),
+        };
+        let listing = format!(
+            "job-dead\t\t\trunner-a\tboot-1\t4294967295\n\
+             job-live\t\t\trunner-a\tboot-1\t{}\n\
+             job-foreign\t\t\trunner-b\tboot-1\t4294967295\n",
+            std::process::id()
+        );
+        assert_eq!(left_unstarted(&starter, &listing), ["job-dead"]);
+        // The sweep of what may be running does not know it.
+        assert_eq!(leftovers(&starter, &[listing]), Leftovers::default());
+    }
+
+    /// W5B-RR3: what a daemon says decides whether it can answer for a
+    /// container, and one that says nothing cannot.
+    #[test]
+    fn a_daemon_without_an_id_is_known_by_its_address() {
+        let daemon = |id: Option<&str>, address: Option<&str>| DaemonIdentity {
+            id: id.map(str::to_string),
+            address: address.map(str::to_string),
+        };
+        let docker = daemon(Some("a"), None);
+        assert!(docker.is_shown_to_be(&docker));
+        assert!(!docker.is_shown_to_be(&daemon(Some("b"), None)));
+        let podman = daemon(None, Some("unix:///podman.sock on host-a"));
+        assert!(podman.is_shown_to_be(&podman));
+        assert!(!podman.is_shown_to_be(&daemon(None, Some("unix:///podman.sock on host-b"))));
+        assert!(!podman.is_shown_to_be(&docker));
+        let nameless = daemon(None, None);
+        assert!(!nameless.is_shown_to_be(&nameless));
+        assert!(!nameless.is_shown_to_be(&podman));
     }
 
     #[test]

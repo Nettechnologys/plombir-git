@@ -107,10 +107,42 @@ async fn register_runner_once(
 /// runner calls every 30 seconds while a job is executing, and on any other
 /// authenticated request once the stored value is 15 seconds old. The job timestamp is part of the same fact: committing only the
 /// runner half would let the job watchdog reclaim healthy work.
+///
+/// The jobs are written before the runner, by id: that is the order every
+/// transaction that ends or takes back a runner's work locks them in (the order
+/// is told at `lock_pipeline_for_transition` in `pipeline_ops`).
 pub async fn update_heartbeat(db: &DatabaseConnection, runner_id: i64) -> Result<()> {
+    // Read ahead of the transaction, whose first statement writes. A job
+    // started or ended in between is one the next heartbeat finds, or none that
+    // `touch_held_jobs` touches.
+    let running = crate::ops::pipeline_ops::open_jobs_of_runner(db, runner_id, None).await?;
+    let held = running.iter().map(|job| (job.id, None)).collect::<Vec<_>>();
+    update_heartbeat_of_held_jobs(db, runner_id, &held).await
+}
+
+/// [`update_heartbeat`] for a runner that says which jobs it holds, as
+/// `(id, attempt)`. Only those are kept alive: a job of a process that was
+/// killed must not live on the heartbeat of the one that replaced it.
+pub async fn update_heartbeat_of_held_jobs(
+    db: &DatabaseConnection,
+    runner_id: i64,
+    held: &[(i64, Option<i64>)],
+) -> Result<()> {
+    crate::contention::retry_transaction("record a runner heartbeat", || {
+        heartbeat_once(db, runner_id, held)
+    })
+    .await
+}
+
+async fn heartbeat_once(
+    db: &DatabaseConnection,
+    runner_id: i64,
+    held: &[(i64, Option<i64>)],
+) -> Result<()> {
     let now = Utc::now();
     let txn = db.begin().await.context("db: begin runner heartbeat")?;
 
+    crate::ops::pipeline_ops::touch_held_jobs(&txn, runner_id, held).await?;
     RunnerEntity::update_many()
         .col_expr(Column::LastSeenAt, Expr::value(now))
         .col_expr(Column::UpdatedAt, Expr::value(now))
@@ -119,7 +151,6 @@ pub async fn update_heartbeat(db: &DatabaseConnection, runner_id: i64) -> Result
         .await
         .context("db: update runner heartbeat")?;
 
-    crate::ops::pipeline_ops::touch_running_jobs_for_runner(&txn, runner_id).await?;
     txn.commit().await.context("db: commit runner heartbeat")?;
     Ok(())
 }
@@ -159,8 +190,27 @@ pub async fn mark_polling_runner_online(db: &DatabaseConnection, runner_id: i64)
     Ok(())
 }
 
-/// Retire a runner the watchdog found unreachable: release the jobs it was
-/// holding and mark it `offline`, both or neither.
+/// Mark a runner whose last running job was ended without it `online` again: no
+/// finish of that job will.
+pub(crate) async fn mark_busy_runner_online(
+    db: &impl ConnectionTrait,
+    runner_id: i64,
+) -> Result<()> {
+    RunnerEntity::update_many()
+        .col_expr(Column::Status, Expr::value("online".to_string()))
+        .col_expr(Column::UpdatedAt, Expr::value(Utc::now().naive_utc()))
+        .filter(Column::Id.eq(runner_id))
+        .filter(Column::Status.eq("busy"))
+        .exec(db)
+        .await
+        .context("db: mark a runner without a job online")?;
+    Ok(())
+}
+
+/// Retire a runner the watchdog found unreachable: hand back the jobs it never
+/// started and mark it `offline`, both or neither. The ones it did start are
+/// not handed back, as they may still be running there: the watchdog ends them
+/// first ([`fail_lost_job`](crate::ops::pipeline_ops::fail_lost_job)).
 ///
 /// The two writes are only correct together, and the watchdog used to make them
 /// separately, in the order that disarms its own retry: `status = 'offline'`
@@ -175,12 +225,20 @@ pub async fn mark_polling_runner_online(db: &DatabaseConnection, runner_id: i64)
 ///
 /// Returns how many jobs were handed back to the queue.
 pub async fn retire_unreachable_runner(db: &DatabaseConnection, runner_id: i64) -> Result<u64> {
+    crate::contention::retry_transaction("retire an unreachable runner", || {
+        retire_once(db, runner_id)
+    })
+    .await
+}
+
+async fn retire_once(db: &DatabaseConnection, runner_id: i64) -> Result<u64> {
     let txn = db
         .begin()
         .await
         .context("db: begin offline runner retirement")?;
 
-    let released = crate::ops::pipeline_ops::reset_runner_jobs(&txn, runner_id).await?;
+    let released =
+        crate::ops::pipeline_ops::release_unreachable_runner_jobs(&txn, runner_id).await?;
     update_status(&txn, runner_id, "offline").await?;
 
     txn.commit()
@@ -206,9 +264,36 @@ pub async fn retire_unreachable_runner(db: &DatabaseConnection, runner_id: i64) 
 /// Returns `false` when no runner row matched, and rolls the reset back rather
 /// than leaving jobs reset in the name of a runner that was not there.
 pub async fn stop_runner(db: &DatabaseConnection, runner_id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("stop a runner", || stop_once(db, runner_id, None)).await
+}
+
+/// [`stop_runner`] for a runner that says which jobs it holds, as
+/// `(id, attempt)`: only those go back to the pool, with the ones it never
+/// started ([`hand_back_held_jobs`](crate::ops::pipeline_ops::hand_back_held_jobs)).
+pub async fn stop_runner_holding(
+    db: &DatabaseConnection,
+    runner_id: i64,
+    held: &[(i64, Option<i64>)],
+) -> Result<bool> {
+    crate::contention::retry_transaction("stop a runner", || stop_once(db, runner_id, Some(held)))
+        .await
+}
+
+async fn stop_once(
+    db: &DatabaseConnection,
+    runner_id: i64,
+    held: Option<&[(i64, Option<i64>)]>,
+) -> Result<bool> {
     let txn = db.begin().await.context("db: begin runner stop")?;
 
-    crate::ops::pipeline_ops::reset_runner_jobs(&txn, runner_id).await?;
+    match held {
+        Some(held) => {
+            crate::ops::pipeline_ops::hand_back_held_jobs(&txn, runner_id, held).await?;
+        }
+        None => {
+            crate::ops::pipeline_ops::reset_runner_jobs(&txn, runner_id).await?;
+        }
+    }
 
     let stopped = RunnerEntity::update_many()
         .col_expr(Column::Status, Expr::value("offline".to_string()))

@@ -175,11 +175,13 @@ fn npm_provenance_bundle(name: &str, version: &str, sha512: &str) -> serde_json:
     })
 }
 
-fn zip_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn zip_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut output = Cursor::new(Vec::new());
     {
         let mut archive = zip::ZipWriter::new(&mut output);
+        // Not the time of day: the same files are the same bytes, whenever asked.
         let options = zip::write::SimpleFileOptions::default()
+            .last_modified_time(zip::DateTime::default())
             .compression_method(zip::CompressionMethod::Stored);
         for (path, content) in files {
             archive.start_file(path, options).unwrap();

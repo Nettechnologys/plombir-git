@@ -1652,3 +1652,126 @@ async fn rejected_auto_merge_enable_does_not_leave_an_armed_request() {
         "enable_failed"
     );
 }
+
+/// card_8b3d6710eaa7: the queue is looked at when something happens to it. An
+/// entry that is taken out is such a thing for the one behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_entry_moves_up_when_the_one_before_it_goes() {
+    let queued = |id: i64, fixture: &QueueFixture| {
+        let db = fixture.db.clone();
+        async move {
+            rg_db::ops::merge_queue_ops::find_by_pr(&db, id)
+                .await
+                .unwrap()
+                .expect("the second entry")
+        }
+    };
+    for (case, how) in ["canceled", "closed", "draft", "deleted"]
+        .into_iter()
+        .enumerate()
+    {
+        let owner = format!("queue-next-{case}");
+        let fixture = QueueFixture::build(&owner, "next").await;
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let worktree = fixture.worktree.path();
+        let run = |args: &[&str]| {
+            git.run(args, Some(worktree))
+                .unwrap()
+                .ensure_success()
+                .unwrap();
+        };
+        run(&["checkout", "-q", "-b", "second", "main"]);
+        std::fs::write(worktree.join("second.txt"), "second\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "second"]);
+        run(&["push", "-q", "origin", "second"]);
+        let client = reqwest::Client::new();
+        let pulls = format!("{}/api/v1/repos/{owner}/next/pulls", fixture.base);
+        let second: serde_json::Value = client
+            .post(&pulls)
+            .bearer_auth(&fixture.token)
+            .json(&serde_json::json!({ "title": "Next", "head": "second", "base": "main" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let second = second["id"].as_i64().expect("the second pull request");
+        for number in [1, 2] {
+            let url = format!("{pulls}/{number}/merge-queue");
+            let answer = client
+                .put(&url)
+                .bearer_auth(&fixture.token)
+                .json(&merge_of(&url, &fixture.token).await)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), 200, "{}", answer.text().await.unwrap());
+        }
+        assert!(fixture.entry().await.merge_group_pipeline_id.is_some());
+        assert_eq!(
+            queued(second, &fixture).await.merge_group_pipeline_id,
+            None,
+            "{how}: the second one waits for its turn"
+        );
+
+        let first = format!("{pulls}/1");
+        let request = match how {
+            "canceled" => client.delete(format!("{first}/merge-queue")),
+            "closed" => client
+                .patch(&first)
+                .json(&serde_json::json!({ "state": "closed" })),
+            "draft" => client
+                .patch(&first)
+                .json(&serde_json::json!({ "draft": true })),
+            _ => client.delete(&first),
+        };
+        let answer = request.bearer_auth(&fixture.token).send().await.unwrap();
+        assert!(
+            answer.status().is_success(),
+            "{how}: {}",
+            answer.text().await.unwrap()
+        );
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while queued(second, &fixture)
+                .await
+                .merge_group_pipeline_id
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{how}: nobody looked at the queue"));
+    }
+}
+
+/// Not everything an entry waits for says when it is over, so the server goes
+/// over the queues by itself too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queue_nobody_wakes_is_looked_at_all_the_same() {
+    let fixture = QueueFixture::build("queue-tick-owner", "tick").await;
+    let owner = rg_db::ops::user_ops::find_by_username(&fixture.db, "queue-tick-owner")
+        .await
+        .unwrap()
+        .unwrap();
+    rg_db::ops::merge_queue_ops::enqueue(
+        &fixture.db,
+        fixture.repo_id,
+        fixture.pr_id,
+        owner.id,
+        "merge",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let repo_root = fixture.bare.parent().unwrap().parent().unwrap();
+    let mut state = build_test_app_state(fixture.db.clone(), repo_root.to_path_buf());
+    state.ci_engine = Arc::new(PendingMergeGroupCi);
+
+    state.run_merge_queues().await;
+
+    assert!(fixture.entry().await.merge_group_pipeline_id.is_some());
+}

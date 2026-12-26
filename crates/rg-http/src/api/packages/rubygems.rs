@@ -1,6 +1,7 @@
 //! RubyGems compact index, push and `.gem` download.
 
 use super::*;
+use axum::response::Response;
 
 // ── RubyGems Protocol Endpoints ───────────────────────────
 
@@ -264,7 +265,7 @@ pub(crate) fn gem_platform(filename: &str, gem_name: &str, version: &str) -> Opt
 /// The compact index's entry point, and the request that decides which protocol
 /// the client speaks for the rest of the session: `Gem::Source` asks for this
 /// file first, resolves through `info/{gem}` when it is served, and falls back
-/// to the legacy Marshal index (which Plombir Git does not serve) when it is not.
+/// to the older Marshal lists when it is not.
 ///
 /// A repository with no gems answers an empty index rather than a 404, for that
 /// reason: the 404 would not read as "nothing published yet", it would push the
@@ -390,6 +391,7 @@ pub async fn rubygems_gem_download(
     State(state): State<AppState>,
     Path((owner, name, filename)): Path<(String, String, String)>,
     CiRead::<Packages> { .. }: CiRead<Packages>,
+    asked: Asked,
 ) -> axum::response::Response {
     let packages = match rubygems_packages(&state, &owner, &name).await {
         Ok(packages) => packages,
@@ -419,6 +421,7 @@ pub async fn rubygems_gem_download(
         {
             return serve_package_file(
                 &state,
+                &asked,
                 &owner,
                 &name,
                 "rubygems",
@@ -434,6 +437,178 @@ pub async fn rubygems_gem_download(
         StatusCode::NOT_FOUND,
         &format!("gem '{filename}' not found"),
     )
+}
+
+// ── RubyGems Marshal documents ────────────────────────────
+
+/// GET|HEAD /api/v1/repos/{owner}/{name}/packages/rubygems/
+///
+/// The source itself. `gem` sends it a `HEAD` before anything else and takes a
+/// refusal for a source it cannot use, so `gem install` ended here in a 404.
+/// Nobody reads the body.
+pub async fn rubygems_source_root(CiRead::<Packages> { .. }: CiRead<Packages>) -> Response {
+    text_index("RubyGems source\n".to_string())
+}
+
+/// GET /api/v1/repos/{owner}/{name}/packages/rubygems/quick/Marshal.4.8/{file}
+///
+/// The specification of one gem, `{name}-{version}[-{platform}].gemspec.rz`,
+/// which `gem install` fetches for every gem it has chosen.
+pub async fn rubygems_quick_gemspec(
+    State(state): State<AppState>,
+    Path((owner, name, file)): Path<(String, String, String)>,
+    CiRead::<Packages> { .. }: CiRead<Packages>,
+) -> Response {
+    let gems = match installable_gems(&state, &owner, &name, |gem| {
+        file.strip_prefix(gem)
+            .is_some_and(|rest| rest.starts_with('-'))
+    })
+    .await
+    {
+        Ok(gems) => gems,
+        Err(error) => return package_error_response(error),
+    };
+    let found = gems.iter().find(|(gem_name, version, platform)| {
+        let stem = match platform.as_str() {
+            "ruby" => format!("{gem_name}-{}", version.version),
+            platform => format!("{gem_name}-{}-{platform}", version.version),
+        };
+        file.strip_suffix(".gemspec.rz") == Some(stem.as_str())
+    });
+    let Some((gem_name, version, platform)) = found else {
+        return err_text(StatusCode::NOT_FOUND, &format!("'{file}' not found"));
+    };
+    match quick_gemspec(gem_name, version, platform) {
+        Ok(document) => binary_document(document),
+        Err(error) => package_error_response(error),
+    }
+}
+
+fn quick_gemspec(
+    gem_name: &str,
+    version: &rg_core::package_registry::VersionDetail,
+    platform: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let metadata = version.metadata.as_deref();
+    let dependencies = parse_rubygems_deps(metadata, gem_name, &version.version)?;
+    let info = parse_rubygems_info(metadata, gem_name, &version.version)?;
+    let facts = parse_rubygems_facts(metadata);
+    Ok(rg_core::package_registry::build_quick_gemspec(
+        &rg_core::package_registry::GemSpecification {
+            name: gem_name,
+            version: &version.version,
+            platform,
+            // RFC 3339 starts with the date.
+            date: version.created_at.get(..10).unwrap_or("1970-01-01"),
+            summary: info.summary.as_deref().unwrap_or_default(),
+            description: info.description.as_deref(),
+            homepage: info.homepage.as_deref(),
+            license: info
+                .license
+                .as_deref()
+                .filter(|license| !license.is_empty()),
+            ruby_version: facts.ruby_version.as_deref(),
+            rubygems_version: facts.rubygems_version.as_deref(),
+            dependencies: &dependencies,
+        },
+    )?)
+}
+
+/// GET /api/v1/repos/{owner}/{name}/packages/rubygems/specs.4.8.gz
+pub async fn rubygems_released_specs(
+    state: State<AppState>,
+    path: Path<(String, String)>,
+    _read: CiRead<Packages>,
+) -> Response {
+    gem_list(state, path, rg_core::package_registry::GemList::Released).await
+}
+
+/// GET /api/v1/repos/{owner}/{name}/packages/rubygems/latest_specs.4.8.gz
+pub async fn rubygems_latest_specs(
+    state: State<AppState>,
+    path: Path<(String, String)>,
+    _read: CiRead<Packages>,
+) -> Response {
+    gem_list(state, path, rg_core::package_registry::GemList::Latest).await
+}
+
+/// GET /api/v1/repos/{owner}/{name}/packages/rubygems/prerelease_specs.4.8.gz
+pub async fn rubygems_prerelease_specs(
+    state: State<AppState>,
+    path: Path<(String, String)>,
+    _read: CiRead<Packages>,
+) -> Response {
+    gem_list(state, path, rg_core::package_registry::GemList::Prerelease).await
+}
+
+async fn gem_list(
+    State(state): State<AppState>,
+    Path((owner, name)): Path<(String, String)>,
+    list: rg_core::package_registry::GemList,
+) -> Response {
+    let gems = match installable_gems(&state, &owner, &name, |_| true).await {
+        Ok(gems) => gems,
+        Err(error) => return package_error_response(error),
+    };
+    let entries = gems
+        .into_iter()
+        .map(
+            |(name, version, platform)| rg_core::package_registry::GemListEntry {
+                name,
+                version: version.version,
+                platform,
+            },
+        )
+        .collect();
+    match rg_core::package_registry::build_gem_list(entries, list) {
+        Ok(document) => binary_document(document),
+        Err(error) => package_error_response(error.into()),
+    }
+}
+
+/// Every version on offer of the gems `wanted` picks by name, with its gem's
+/// name and its platform.
+async fn installable_gems(
+    state: &AppState,
+    owner: &str,
+    repo: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> anyhow::Result<Vec<(String, rg_core::package_registry::VersionDetail, String)>> {
+    let mut gems = Vec::new();
+    for package in rubygems_packages(state, owner, repo).await? {
+        if !wanted(&package.name) {
+            continue;
+        }
+        let versions = match rg_core::package_registry::service::list_versions(
+            &state.db,
+            owner,
+            repo,
+            "rubygems",
+            &package.name,
+        )
+        .await
+        {
+            Ok(versions) => versions,
+            Err(error) if package_is_absent(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        for version in versions {
+            if version.is_install_candidate() {
+                let platform = gem_declared_platform(&version, &package.name);
+                gems.push((package.name.clone(), version, platform));
+            }
+        }
+    }
+    Ok(gems)
+}
+
+fn binary_document(document: Vec<u8>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        document,
+    )
+        .into_response()
 }
 
 // ── RubyGems write API ────────────────────────────────────
@@ -548,6 +723,78 @@ pub async fn rubygems_push(
         format!("Successfully registered gem: {gem_name} ({version})\n"),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RubyGemsYankForm {
+    gem_name: String,
+    version: String,
+    platform: Option<String>,
+}
+
+/// DELETE /api/v1/repos/{owner}/{name}/packages/rubygems/api/v1/gems/yank
+///
+/// `gem yank NAME -v VERSION [--platform PLATFORM]`, a form in the body of a
+/// `DELETE`. Without a platform it is the pure-Ruby build that is meant, never
+/// the only native one there happens to be. The answer is what `gem` prints.
+pub async fn rubygems_yank(
+    State(state): State<AppState>,
+    RepoWrite { actor_id, .. }: RepoWrite,
+    Path((owner, name)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    axum::Form(form): axum::Form<RubyGemsYankForm>,
+) -> Response {
+    let versions = match rg_core::package_registry::service::list_versions(
+        &state.db,
+        &owner,
+        &name,
+        "rubygems",
+        &form.gem_name,
+    )
+    .await
+    {
+        Ok(versions) => versions,
+        Err(error) => return package_error_response(error),
+    };
+    let platform = form
+        .platform
+        .as_deref()
+        .filter(|platform| !platform.is_empty())
+        .unwrap_or("ruby");
+    let Some(found) = versions.iter().find(|stored| {
+        stored.version == form.version && gem_declared_platform(stored, &form.gem_name) == platform
+    }) else {
+        return err_text(
+            StatusCode::NOT_FOUND,
+            &format!(
+                "gem '{}' has no version '{}' for the platform '{platform}'",
+                form.gem_name, form.version
+            ),
+        );
+    };
+    match withdraw_version(
+        &state,
+        actor_id,
+        &headers,
+        &owner,
+        &name,
+        "rubygems",
+        &form.gem_name,
+        found,
+    )
+    .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            format!(
+                "Successfully deleted gem: {} ({})\n",
+                form.gem_name, found.version_ref
+            ),
+        )
+            .into_response(),
+        Err(response) => response,
+    }
 }
 
 /// The gems published to a repository, or nothing at all.

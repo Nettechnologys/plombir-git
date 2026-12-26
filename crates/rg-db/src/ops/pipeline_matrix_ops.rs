@@ -19,7 +19,8 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, TransactionTrait,
 };
 
-use crate::entities::{pipeline, pipeline_job, pipeline_stage};
+use crate::entities::pipeline_stage;
+use crate::entities::{pipeline, pipeline_job};
 use crate::ops::pipeline_ops;
 
 /// Mark a job as a variant of the matrix job `group`, with that job's
@@ -68,52 +69,11 @@ pub async fn ready_deferred_jobs(
     db: &DatabaseConnection,
     repo_id: i64,
 ) -> Result<Vec<pipeline_job::Model>> {
-    let placeholders = pipeline_ops::active_pending_jobs_query(repo_id)
+    pipeline_ops::active_pending_jobs_query(repo_id)
         .filter(pipeline_job::Column::DeferredMatrix.is_not_null())
         .all(db)
         .await
-        .context("db: find deferred matrix jobs")?;
-    in_reached_stages(db, placeholders).await
-}
-
-/// The jobs of `jobs` whose stage was reached
-/// ([`pipeline_ops::stage_reached_by`]): every stage before theirs succeeded,
-/// or — for a job that runs after a failure — finished.
-pub(crate) async fn in_reached_stages(
-    db: &DatabaseConnection,
-    jobs: Vec<pipeline_job::Model>,
-) -> Result<Vec<pipeline_job::Model>> {
-    if jobs.is_empty() {
-        return Ok(jobs);
-    }
-    let mut stage_ids = jobs.iter().map(|job| job.stage_id).collect::<Vec<_>>();
-    stage_ids.sort_unstable();
-    stage_ids.dedup();
-    let stages = pipeline_stage::Entity::find()
-        .filter(pipeline_stage::Column::Id.is_in(stage_ids))
-        .all(db)
-        .await
-        .context("db: load stages of held jobs")?;
-    let mut pipeline_ids = stages
-        .iter()
-        .map(|stage| stage.pipeline_id)
-        .collect::<Vec<_>>();
-    pipeline_ids.sort_unstable();
-    pipeline_ids.dedup();
-    let siblings = pipeline_stage::Entity::find()
-        .filter(pipeline_stage::Column::PipelineId.is_in(pipeline_ids))
-        .all(db)
-        .await
-        .context("db: load stages of held jobs' pipelines")?;
-    Ok(jobs
-        .into_iter()
-        .filter(|job| {
-            stages
-                .iter()
-                .find(|stage| stage.id == job.stage_id)
-                .is_some_and(|stage| pipeline_ops::stage_reached_by(job, stage, &siblings))
-        })
-        .collect())
+        .context("db: find deferred matrix jobs")
 }
 
 /// The placeholders of one stage, for a runner that walks the stage itself.
@@ -130,19 +90,30 @@ pub async fn deferred_jobs_in_stage(
         .context("db: find the stage's deferred matrix jobs")
 }
 
+/// What [`expand_deferred_job`] did.
+#[derive(Debug, Default)]
+pub struct Expansion {
+    /// Whether this caller took the placeholder; `false` when another had.
+    pub taken: bool,
+    /// The pipeline, when the expansion finished it.
+    pub finished: Option<pipeline::Model>,
+}
+
 /// Replace a placeholder with its variants, in one graph transaction.
 ///
 /// The placeholder is taken first — deleted only while it is still a
 /// `pending` placeholder — so of two pollers that reach it together exactly
-/// one writes the variants; `Ok(false)` tells the other. `write_variants`
-/// takes the transaction by value and hands it back with its verdict, the
-/// shape `run_embedded_graph_transaction` explains; an `Err` from it rolls the
-/// placeholder back.
+/// one writes the variants; [`Expansion::taken`] tells the other. A variant may
+/// be written already skipped, and when nothing else of the stage is left no
+/// job's end would end it: the stage and the pipeline roll up here.
+/// `write_variants` takes the transaction by value and hands it back with its
+/// verdict, the shape `run_embedded_graph_transaction` explains; an `Err` from
+/// it rolls the placeholder back.
 pub async fn expand_deferred_job<F, Fut>(
     db: &DatabaseConnection,
     placeholder: &pipeline_job::Model,
     write_variants: F,
-) -> Result<bool>
+) -> Result<Expansion>
 where
     F: Fn(DatabaseTransaction) -> Fut,
     Fut: std::future::Future<Output = (DatabaseTransaction, Result<()>)>,
@@ -184,16 +155,25 @@ where
         let (tx, outcome) = match taken {
             Ok(true) => {
                 let (tx, written) = write_variants(tx).await;
-                (tx, written.map(|()| true))
+                let finished = match written {
+                    Ok(()) => roll_up(&tx, &stage).await,
+                    Err(error) => Err(error),
+                };
+                let expansion = finished.map(|finished| Expansion {
+                    taken: true,
+                    finished,
+                });
+                (tx, expansion)
             }
-            other => (tx, other),
+            Ok(false) => (tx, Ok(Expansion::default())),
+            Err(error) => (tx, Err(error)),
         };
         match outcome {
-            Ok(expanded) => {
+            Ok(expansion) => {
                 tx.commit()
                     .await
                     .context("db: commit deferred matrix expansion")?;
-                Ok(expanded)
+                Ok(expansion)
             }
             Err(error) => {
                 if let Err(rollback) = tx.rollback().await {
@@ -208,6 +188,25 @@ where
         }
     })
     .await
+}
+
+/// End `stage` when nothing of it is left to run, and its pipeline with the
+/// last stage: `Some(pipeline)` when that finished it. In the transaction that
+/// wrote a job's end, with the graph locked.
+pub(crate) async fn roll_up(
+    tx: &DatabaseTransaction,
+    stage: &pipeline_stage::Model,
+) -> Result<Option<pipeline::Model>> {
+    if pipeline_ops::try_update_stage(tx, stage.id)
+        .await?
+        .is_none()
+        || pipeline_ops::try_update_pipeline(tx, stage.pipeline_id)
+            .await?
+            .is_none()
+    {
+        return Ok(None);
+    }
+    pipeline_ops::get_pipeline(tx, stage.pipeline_id).await
 }
 
 /// Fail a placeholder whose matrix has no expansion — what the needed job
@@ -262,14 +261,7 @@ pub async fn fail_deferred_job(
                 .exec(&tx)
                 .await
                 .context("db: clear the failed deferred matrix")?;
-            let finished = match pipeline_ops::try_update_stage(&tx, stage.id).await? {
-                Some(_) => pipeline_ops::try_update_pipeline(&tx, stage.pipeline_id).await?,
-                None => None,
-            };
-            Ok::<_, anyhow::Error>(match finished {
-                Some(_) => pipeline_ops::get_pipeline(&tx, stage.pipeline_id).await?,
-                None => None,
-            })
+            roll_up(&tx, &stage).await
         }
         .await;
         match step {
@@ -337,28 +329,23 @@ pub(crate) async fn cancel_fail_fast_siblings(
     Ok(siblings.len() as u64)
 }
 
-/// The variants of `job`'s matrix that hold a runner right now.
-async fn variants_in_flight(db: &impl ConnectionTrait, job: &pipeline_job::Model) -> Result<u64> {
-    let Some(group) = job.matrix_group.as_deref() else {
-        return Ok(0);
+/// `strategy.max-parallel`: whether one more variant of the matrix `group` of
+/// stage `stage_id`, which allows `limit` at once, may be handed to a runner now.
+pub(crate) async fn below_max_parallel(
+    db: &impl ConnectionTrait,
+    stage_id: i64,
+    group: Option<&str>,
+    limit: i32,
+) -> Result<bool> {
+    let Some(group) = group else {
+        return Ok(true);
     };
-    pipeline_job::Entity::find()
-        .filter(pipeline_job::Column::StageId.eq(job.stage_id))
+    let in_flight = pipeline_job::Entity::find()
+        .filter(pipeline_job::Column::StageId.eq(stage_id))
         .filter(pipeline_job::Column::MatrixGroup.eq(group))
         .filter(pipeline_job::Column::Status.is_in(["assigned", "running"]))
         .count(db)
         .await
-        .context("db: count the matrix variants in flight")
-}
-
-/// `strategy.max-parallel`: whether one more variant of `job`'s matrix may be
-/// handed to a runner now.
-pub(crate) async fn below_max_parallel(
-    db: &impl ConnectionTrait,
-    job: &pipeline_job::Model,
-) -> Result<bool> {
-    let Some(limit) = job.matrix_max_parallel else {
-        return Ok(true);
-    };
-    Ok(variants_in_flight(db, job).await? < u64::try_from(limit.max(1)).unwrap_or(1))
+        .context("db: count the matrix variants in flight")?;
+    Ok(in_flight < u64::try_from(limit.max(1)).unwrap_or(1))
 }

@@ -11,6 +11,7 @@
 //! }
 //! ```
 
+mod close;
 pub mod contention;
 mod decided;
 pub mod entities;
@@ -24,6 +25,7 @@ pub mod notification;
 pub mod ops;
 #[cfg(test)]
 mod query_plan_tests;
+pub mod server_presence;
 pub mod sqlite_process_guard;
 /// Contention helpers for tests, here and in `rg-db-migration`'s, which reach
 /// them through the `test-support` feature of their dev-dependency on this
@@ -33,6 +35,7 @@ pub mod test_support;
 pub mod token_digest;
 pub mod user_grants;
 
+pub use close::close;
 pub use decided::{commit_transaction, find_decided, read_decided, CommitOutcomeUnknown};
 pub use token_digest::token_digest;
 
@@ -74,9 +77,25 @@ pub enum DbBackend {
 }
 
 /// Redact a password embedded in a database URL before logging or returning
-/// the URL in an error. Usernames, hosts, ports, database names and query
-/// options remain visible for diagnostics.
+/// the URL in an error. Usernames, hosts, ports, database names and the other
+/// query options remain visible for diagnostics.
 pub fn redact_database_url(db_url: &str) -> String {
+    let shown = redact_url_password(db_url);
+    // PostgreSQL takes the password as an option as well.
+    let Some((address, options)) = shown.split_once('?') else {
+        return shown;
+    };
+    let options: Vec<&str> = options
+        .split('&')
+        .map(|option| match option.split_once('=') {
+            Some(("password", _)) => "password=***",
+            _ => option,
+        })
+        .collect();
+    format!("{address}?{}", options.join("&"))
+}
+
+fn redact_url_password(db_url: &str) -> String {
     let Some(scheme_end) = db_url.find("://") else {
         return "<invalid database URL>".to_string();
     };
@@ -453,6 +472,13 @@ pub async fn open_write_pool(
     }
 }
 
+/// What is left of the `-wal` file once its contents are in the database.
+///
+/// SQLite reuses the file and never makes it smaller by itself, so one large
+/// write, a migration or a rebuilt index, left it at that size for as long as
+/// the server ran. It still grows as far as a write needs.
+const WAL_SIZE_LIMIT_BYTES: &str = "67108864";
+
 /// Connect to SQLite with PRAGMA optimization.
 ///
 /// PRAGMAs are attached to the sqlx [`SqliteConnectOptions`] so they are applied
@@ -482,7 +508,8 @@ async fn connect_sqlite(
         .foreign_keys(true) // enforce FK constraints
         .pragma("cache_size", "-64000") // 64MB page cache
         .pragma("temp_store", "MEMORY") // temp tables in RAM
-        .pragma("mmap_size", "268435456"); // 256MB memory-mapped I/O
+        .pragma("mmap_size", "268435456") // 256MB memory-mapped I/O
+        .pragma("journal_size_limit", WAL_SIZE_LIMIT_BYTES);
 
     if let Some(files) = files {
         // No statement uses this collation; it is how a connection owns the lock.
@@ -852,6 +879,10 @@ mod tests {
         assert_eq!(
             redact_database_url("sqlite:///tmp/plombir-git.db?mode=rwc"),
             "sqlite:///tmp/plombir-git.db?mode=rwc"
+        );
+        assert_eq!(
+            redact_database_url("postgres://db.internal/x?user=git&password=super-secret&a=b"),
+            "postgres://db.internal/x?user=git&password=***&a=b"
         );
 
         let error = detect_backend("custom://root:top-secret@db/plombir-git")

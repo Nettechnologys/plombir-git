@@ -105,3 +105,60 @@ async fn a_published_crate_resolves_with_its_dependencies() {
     // Downloads what it resolved, under the names the entries give.
     cargo_ok(&consumer, &home, &index, &token, &["fetch", "--locked"]);
 }
+
+/// A private registry asks for the token, and cargo has to bring it to the
+/// index entries and the downloads as well as to `config.json` (audit finding
+/// F88). Nothing here comes from crates.io.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "drives the stock cargo client; run with --ignored"]
+async fn a_crate_of_a_private_repository_is_published_and_installed() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "cargoprivate", "cargoprivate@example.com").await;
+    let created = reqwest::Client::new()
+        .post(format!("{base}/api/v1/repos"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "name": "crates", "is_private": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let index = format!(
+        "sparse+{}/api/v1/repos/cargoprivate/crates/packages/cargo/index/",
+        base.trim_end_matches('/')
+    );
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path().join("cargo-home");
+    // cargo refuses a registry that requires signing in until it is told where
+    // the token is kept.
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "[registry]\nglobal-credential-providers = [\"cargo:token\"]\n",
+    )
+    .unwrap();
+
+    let library = sandbox.path().join("library");
+    write_crate(&library, "live-private", "");
+    cargo_ok(
+        &library,
+        &home,
+        &index,
+        &token,
+        &[
+            "publish",
+            "--registry",
+            "plombir",
+            "--no-verify",
+            "--allow-dirty",
+        ],
+    );
+
+    let consumer = sandbox.path().join("consumer");
+    write_crate(
+        &consumer,
+        "consumer",
+        "live-private = { version = \"1\", registry = \"plombir\" }\n",
+    );
+    cargo_ok(&consumer, &home, &index, &token, &["generate-lockfile"]);
+    cargo_ok(&consumer, &home, &index, &token, &["fetch", "--locked"]);
+}

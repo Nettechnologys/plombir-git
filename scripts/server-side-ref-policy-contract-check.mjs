@@ -70,9 +70,10 @@ const CLASSIFIED_MOVERS = new Map(
     ['crates/rg-core/src/repo/service.rs', 'set_bare_repo_head_to_branch', 'gix:edit_reference', 'head_metadata'],
     ['crates/rg-core/src/repo/service.rs', 'adopt_unborn_default_branch_with', 'git:symbolic-ref', 'locked_head_adoption'],
     ['crates/rg-core/src/repo/service.rs', 'fork_repo', 'git:clone', 'repository_creation'],
-    ['crates/rg-core/src/repo/service.rs', 'create_or_update_file', 'git:clone', 'scratch_clone'],
-    ['crates/rg-core/src/repo/service.rs', 'update_files_in_commit', 'git:clone', 'scratch_clone'],
-    ['crates/rg-core/src/repo/service.rs', 'delete_file', 'git:clone', 'scratch_clone'],
+    // Where a contents edit and an applied suggestion are committed: its own
+    // refs and index are moved, the repository's only by the leased push.
+    ['crates/rg-core/src/repo/service.rs', 'prepare_edit_worktree', 'git:clone', 'scratch_clone'],
+    ['crates/rg-core/src/repo/service.rs', 'prepare_edit_worktree', 'git:reset', 'scratch_clone'],
     ['crates/rg-core/src/pull_request/service.rs', 'git_rebase_merge', 'git:push', 'pull_request_merge_policy'],
     ['crates/rg-core/src/pull_request/service.rs', 'advance_base_branch', 'gix:edit_references_as', 'pull_request_merge_policy'],
     ['crates/rg-core/src/pull_request/service.rs', 'gix_delete_ref', 'gix:edit_reference', 'pull_request_merge_policy'],

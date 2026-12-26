@@ -7,8 +7,9 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::api::access_audit::{grant_actor, record_grant};
+use crate::api::agent_runs::withdrawn_answer;
 use crate::api::auth::AuthUser;
-use crate::api::repo_access::{RepoAdmin, RepoRead};
+use crate::api::repo_access::{RepoAdmin, RepoWrite};
 use crate::api::user_ref::{accounts_by_id, UserRef};
 use crate::error::AppError;
 use crate::pagination::{PaginatedResponse, PaginationParams};
@@ -248,7 +249,9 @@ pub async fn list_my_collaborations(
 pub async fn list_collaborators(
     State(state): State<AppState>,
     Path((owner, repo)): Path<(String, String)>,
-    RepoRead { .. }: RepoRead,
+    // Who holds `admin` and `write` is not a public repository's to publish
+    // (audit finding F14).
+    RepoWrite { .. }: RepoWrite,
 ) -> impl IntoResponse {
     match rg_core::collaborator::service::list_collaborators(&state.db, &owner, &repo).await {
         Ok(collaborators) => {
@@ -390,6 +393,8 @@ pub async fn add_collaborator(
     request_body(content = serde_json::Value),
     responses(
         (status = 200, description = "Updated", body = serde_json::Value),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Repository admin access required", body = serde_json::Value),
@@ -417,7 +422,9 @@ pub async fn update_permission(
         .await
     {
         Ok(collab) => {
-            rg_core::left_access::end_runs(&state.db_pools(), &[collab.user_id], actor_id).await;
+            let runs =
+                rg_core::left_access::end_runs(&state.db_pools(), &[collab.user_id], actor_id)
+                    .await;
             // One lookup for the one row this answers with. A failure here is
             // ours, not the caller's — the permission change already happened.
             let named = match accounts_by_id(&state.db, &[collab.user_id]).await {
@@ -454,11 +461,10 @@ pub async fn update_permission(
                 rg_core::collaborator::service::AccessChange::Changed,
                 collab.permission.clone(),
             );
-            (
-                StatusCode::OK,
-                Json(CollaboratorResponse::new(collab, user, bot_owner)),
+            withdrawn_answer(
+                runs,
+                serde_json::json!(CollaboratorResponse::new(collab, user, bot_owner)),
             )
-                .into_response()
         }
         Err(e) => AppError::from(e).into_response(),
     }
@@ -518,6 +524,8 @@ pub async fn collaborator_leftovers(
     responses(
         (status = 200, description = "Removed, with `revoke_left_access`: `revoked` lists what \
           was taken away", body = serde_json::Value),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 204, description = "Removed"),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
@@ -562,7 +570,7 @@ pub async fn remove_collaborator(
         Ok(revoked) => {
             state.notification_hub.access_changed();
             let people = rg_core::left_access::who_lost_access(user_id, revoked.as_deref());
-            rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
+            let runs = rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
             record_grant(
                 &state,
                 &audit_actor,
@@ -585,10 +593,13 @@ pub async fn remove_collaborator(
                 rg_core::collaborator::service::AccessChange::Revoked,
                 String::new(),
             );
-            match revoked {
-                Some(revoked) => Json(serde_json::json!({ "revoked": revoked })).into_response(),
-                None => StatusCode::NO_CONTENT.into_response(),
-            }
+            withdrawn_answer(
+                runs,
+                match revoked {
+                    Some(revoked) => serde_json::json!({ "revoked": revoked }),
+                    None => serde_json::Value::Null,
+                },
+            )
         }
         // A delete that matched nothing is a 404, not a 204: this path takes a
         // `users.id` while `PATCH` on the identical URL takes the row id, and

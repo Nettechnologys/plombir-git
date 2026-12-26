@@ -304,6 +304,35 @@ pub fn discover_issue_templates(
     Ok(discovery)
 }
 
+/// The one template `file_name` names, as [`discover_issue_templates`] would
+/// list it, read from the default branch as it stands now.
+///
+/// The name comes from a request. Anything that is not a Markdown file directly
+/// inside one of [`ISSUE_TEMPLATE_DIRS`] is not a template, so no other file of
+/// the repository can be read as one.
+pub fn read_issue_template(
+    repository_path: &Path,
+    default_branch: &str,
+    file_name: &str,
+) -> Result<IssueTemplate> {
+    let unknown = || crate::error::invalid_request("the repository has no such issue template");
+    let is_candidate = file_name.rsplit_once('/').is_some_and(|(directory, name)| {
+        ISSUE_TEMPLATE_DIRS.contains(&directory) && name.to_ascii_lowercase().ends_with(".md")
+    });
+    if !is_candidate || file_name.contains('\0') {
+        return Err(unknown());
+    }
+    let git = GitCommandGateway::new()?;
+    let Some(commit_ref) = verified_branch_commit(&git, repository_path, default_branch)? else {
+        return Err(unknown());
+    };
+    let Some(content) = try_read_text_blob(&git, repository_path, &commit_ref, file_name)? else {
+        return Err(unknown());
+    };
+    parse_markdown_template(file_name, &content)
+        .context(crate::error::InvalidRequest::new("invalid issue template"))
+}
+
 /// What one discovery may still spend on the set it is assembling.
 ///
 /// Both halves are charged against the size in the tree listing, before any
@@ -1276,7 +1305,7 @@ struct IssueContactLink {
         /// with the reason there is nothing to name. A phrase outside this list
         /// has to be added deliberately, which is what stops "none" quietly
         /// growing into a value nothing holds.
-        const PROSE_DEFAULTS: [(&str, &str); 5] = [
+        const PROSE_DEFAULTS: [(&str, &str); 4] = [
             (
                 "empty",
                 "the absence of a string or a list is not a value standing in for one — there \
@@ -1296,11 +1325,6 @@ struct IssueContactLink {
                 "`about` falls back to the body's excerpt, which is the template's own text — \
                  the paragraph under this table is the description, and there is no value to \
                  put here",
-            ),
-            (
-                "repository default",
-                "the repository's default branch, a per-repository value this crate never \
-                 chooses",
             ),
         ];
 

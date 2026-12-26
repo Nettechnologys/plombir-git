@@ -20,7 +20,7 @@
   import { getUser } from '#lib/stores/auth.svelte';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
-  import { askingAboutLeftAccess } from '#lib/leftAccess';
+  import { askingAboutLeftAccess, stillStopping } from '#lib/leftAccess';
   import { pathSegment } from '#lib/api/repoPath';
 
   const t = createT();
@@ -33,6 +33,8 @@
   let orgRepos = $state<any[]>([]);
   let loading = $state(true);
   let error = $state('');
+  // Of the last removal: an agent run that rested on it is still going.
+  let runsStopping = $state('');
   let busyAction = $state<string | null>(null);
 
   let editingOrg = $state(false);
@@ -97,6 +99,7 @@
     orgRepos = [];
     loading = true;
     error = '';
+    runsStopping = '';
     busyAction = null;
     editingOrg = false;
     editDisplayName = '';
@@ -259,6 +262,7 @@
     editMembersCanCreate = org.members_can_create_repos === true;
     editingOrg = true;
     error = '';
+    runsStopping = '';
   }
 
   async function saveOrganization(event: SubmitEvent) {
@@ -269,6 +273,7 @@
     const claim = organizationRequests.begin(expectedName);
     busyAction = 'update-org';
     error = '';
+    runsStopping = '';
     try {
       const nextOrganization = await orgs.update(
         expectedName,
@@ -311,6 +316,7 @@
     const organizationName = org.name;
     busyAction = 'delete-org';
     error = '';
+    runsStopping = '';
     try {
       await orgs.delete(organizationName);
       if (isCurrentRoute(expectedName, expectedRoute)) await goto('/orgs');
@@ -335,6 +341,7 @@
     memberRequests.begin(expectedName);
     busyAction = 'add-org-member';
     error = '';
+    runsStopping = '';
     try {
       await orgs.addMember(expectedName, newMemberIdentifier.trim(), newMemberRole);
       if (!isCurrentRoute(expectedName, expectedRoute)) return;
@@ -359,12 +366,15 @@
     memberRequests.begin(expectedName);
     busyAction = `change-org-member-role-${member.user_id}`;
     error = '';
+    runsStopping = '';
     try {
-      await orgs.changeMemberRole(expectedName, member.user_id, role);
+      const answer = await orgs.changeMemberRole(expectedName, member.user_id, role);
       if (!isCurrentRoute(expectedName, expectedRoute)) return;
+      const stopping = stillStopping(t, answer);
       // The organization's own answer depends on who asks, too.
       if (member.user_id === getUser()?.id) await load(expectedName, expectedRoute);
       else await refreshMembers(expectedName, expectedRoute);
+      if (isCurrentRoute(expectedName, expectedRoute)) runsStopping = stopping;
     } catch (cause: unknown) {
       // The list still holds the old role, so nothing would redraw the control.
       control.value = member.role;
@@ -386,6 +396,7 @@
     const expectedRoute = routeGeneration;
     busyAction = 'leave-org';
     error = '';
+    runsStopping = '';
     try {
       await orgs.leave(expectedName);
       if (isCurrentRoute(expectedName, expectedRoute)) await goto('/orgs');
@@ -414,13 +425,13 @@
     memberRequests.begin(expectedName);
     busyAction = `remove-org-member-${member.user_id}`;
     error = '';
+    runsStopping = '';
     try {
-      if (withLeftAccess) {
-        await orgs.removeMemberWithLeftAccess(expectedName, member.user_id);
-      } else {
-        await orgs.removeMember(expectedName, member.user_id);
-      }
+      const answer = withLeftAccess
+        ? await orgs.removeMemberWithLeftAccess(expectedName, member.user_id)
+        : await orgs.removeMember(expectedName, member.user_id);
       if (!isCurrentRoute(expectedName, expectedRoute)) return;
+      runsStopping = stillStopping(t, answer);
       await refreshMembers(expectedName, expectedRoute);
     } catch (cause: unknown) {
       actionError(cause, t('orgs.remove_member_failed'), expectedName, expectedRoute);
@@ -437,6 +448,7 @@
     teamRequests.begin(expectedName);
     busyAction = 'create-team';
     error = '';
+    runsStopping = '';
     try {
       await orgs.createTeam(expectedName, newTeamName.trim(), undefined, newTeamPermission);
       if (!isCurrentRoute(expectedName, expectedRoute)) return;
@@ -462,9 +474,11 @@
     teamRequests.begin(expectedName);
     busyAction = `delete-team-${team.id}`;
     error = '';
+    runsStopping = '';
     try {
-      await orgs.deleteTeam(expectedName, team.id);
+      const answer = await orgs.deleteTeam(expectedName, team.id);
       if (!isCurrentRoute(expectedName, expectedRoute)) return;
+      runsStopping = stillStopping(t, answer);
       if (expandedTeamId === team.id) {
         teamMemberRequests.begin(`${expectedName}:deleted:${team.id}`);
         expandedTeamId = null;
@@ -493,6 +507,7 @@
     newTeamMemberIdentifier = '';
     newTeamMemberRole = 'member';
     error = '';
+    runsStopping = '';
     try {
       await refreshTeamMembers(teamId, expectedName, expectedRoute);
     } catch (cause: unknown) {
@@ -513,6 +528,7 @@
     teamMemberRequests.begin(`${expectedName}:${teamId}`);
     busyAction = `add-team-member-${teamId}`;
     error = '';
+    runsStopping = '';
     try {
       await orgs.addTeamMember(
         expectedName,
@@ -547,9 +563,11 @@
     teamMemberRequests.begin(`${expectedName}:${teamId}`);
     busyAction = `remove-team-member-${teamId}-${member.user_id}`;
     error = '';
+    runsStopping = '';
     try {
-      await orgs.removeTeamMember(expectedName, teamId, member.user_id);
+      const answer = await orgs.removeTeamMember(expectedName, teamId, member.user_id);
       if (!isCurrentRoute(expectedName, expectedRoute)) return;
+      runsStopping = stillStopping(t, answer);
       await refreshTeamMembers(teamId, expectedName, expectedRoute);
     } catch (cause: unknown) {
       actionError(cause, t('orgs.remove_team_member_failed'), expectedName, expectedRoute);
@@ -565,6 +583,7 @@
     repositoryRequests.begin(expectedName);
     busyAction = 'create-repo';
     error = '';
+    runsStopping = '';
     try {
       await repos.create({
         name: newRepoName,
@@ -665,6 +684,9 @@
 
     {#if error}
       <div class="error page-error" role="alert">{error}</div>
+    {/if}
+    {#if runsStopping}
+      <p role="status">{runsStopping}</p>
     {/if}
 
     <!-- Organization Repositories -->

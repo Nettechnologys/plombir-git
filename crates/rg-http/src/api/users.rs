@@ -160,7 +160,7 @@ pub async fn register(
         Ok(Decision::Closed) => {
             crate::metrics::recorder::auth_event("register", "closed");
             tracing::info!(
-                username = %body.username,
+                username = body.username.as_str(),
                 "registration refused: self-service registration is closed on this instance"
             );
             return AppError::Forbidden(
@@ -174,7 +174,7 @@ pub async fn register(
             // window without its token is a stranger at a closed door.
             crate::metrics::recorder::auth_event("register", "closed");
             tracing::warn!(
-                username = %body.username,
+                username = body.username.as_str(),
                 "registration refused: the instance has no account yet and the request did not carry the setup token"
             );
             return AppError::Forbidden(SETUP_TOKEN_REQUIRED_MESSAGE.to_string()).into_response();
@@ -372,7 +372,7 @@ pub(crate) fn finalized_login_user(
         (status = 200, description = "Login successful", body = AuthResponse),
         (status = 401, description = "Invalid credentials", body = serde_json::Value),
         (status = 500, description = "The login could not be finalized", body = serde_json::Value),
-        (status = 503, description = "The database is unreachable, or password verification is at capacity — retry shortly", body = serde_json::Value),
+        (status = 503, description = "The database is unreachable, or password verification is at capacity — retry shortly; or `MAINTENANCE_MODE`: only an administrator can sign in, and a wrong password gets this answer too", body = serde_json::Value),
     )
 )]
 pub async fn login(
@@ -381,6 +381,7 @@ pub async fn login(
     Json(body): Json<LoginRequest>,
 ) -> impl IntoResponse {
     let (ip_address, user_agent) = crate::api::audit::extract_ip_and_ua(&headers);
+    let audience = crate::middleware::sign_in_audience(&state).await;
     // First authenticate credentials
     match rg_core::user::service::login_with_configured_auth(
         &state.db,
@@ -389,6 +390,7 @@ pub async fn login(
         &state.encryption_key,
         &state.ldap_transport_policy,
         crate::client_ip::from_headers(&headers),
+        audience,
     )
     .await
     {
@@ -604,15 +606,23 @@ pub async fn login(
             {
                 crate::metrics::recorder::provisioning_refused(refusal.reason());
                 tracing::warn!(
-                    login = %body.login,
+                    login = body.login.as_str(),
                     reason = refusal.reason(),
                     "login refused: the directory that authenticated this person may not create accounts here"
                 );
                 return AppError::Forbidden(refusal.message().to_string()).into_response();
             }
 
+            // The password was right, or was not looked at, and the instance is
+            // closed to this person: no strike. The login log says so; the
+            // answer is the one a wrong password gets, see
+            // `middleware::answers_a_guess`.
+            let refused_by_maintenance = error
+                .downcast_ref::<rg_core::user::service::AdministratorsOnly>()
+                .is_some();
+
             let verdict = error.to_string();
-            if !CREDENTIAL_VERDICTS.contains(&verdict.as_str()) {
+            if !refused_by_maintenance && !CREDENTIAL_VERDICTS.contains(&verdict.as_str()) {
                 crate::metrics::recorder::auth_event("login", "failure");
                 return AppError::from(error).into_response();
             }
@@ -683,6 +693,13 @@ pub async fn login(
                 .as_ref()
                 .map(|user| user.auth_provider.as_str())
                 .unwrap_or("unknown");
+            let reason = if refused_by_maintenance {
+                "maintenance"
+            } else if locked {
+                "account_locked"
+            } else {
+                "invalid_credentials"
+            };
             if let Err(log_error) = rg_db::ops::login_log_ops::log_attempt(
                 &state.db,
                 user.as_ref().map(|user| user.id),
@@ -691,23 +708,20 @@ pub async fn login(
                 ip_address.as_deref(),
                 user_agent.as_deref(),
                 false,
-                Some(if locked {
-                    "account_locked"
-                } else {
-                    "invalid_credentials"
-                }),
+                Some(reason),
             )
             .await
             {
                 tracing::warn!(%log_error, "failed to record unsuccessful login attempt");
             }
-            let reason = if locked {
-                "account_locked"
-            } else {
-                "invalid_credentials"
-            };
             crate::metrics::recorder::auth_event("login", "failure");
             crate::metrics::recorder::failed_login(reason);
+            if refused_by_maintenance {
+                return AppError::Maintenance(
+                    crate::middleware::MAINTENANCE_SIGN_IN_REFUSAL.to_string(),
+                )
+                .into_response();
+            }
             // One text for every rejection. A lock worded apart from a wrong
             // password names a real account to anyone who asks five times.
             AppError::unauthorized("invalid credentials").into_response()
@@ -888,18 +902,22 @@ pub struct AccessTokenResponse {
 pub(crate) fn parse_token_expiration(
     value: Option<&str>,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, AppError> {
-    value
-        .map(|value| {
-            chrono::DateTime::parse_from_rfc3339(value)
-                .map(|date| date.with_timezone(&chrono::Utc))
-                .map_err(|_| {
-                    AppError::bad_request(
-                        "expires_at must be an RFC 3339 timestamp with an offset, \
-                         e.g. 2030-01-01T00:00:00Z",
-                    )
-                })
-        })
-        .transpose()
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let expires_at = chrono::DateTime::parse_from_rfc3339(value)
+        .map_err(|_| {
+            AppError::bad_request(
+                "expires_at must be an RFC 3339 timestamp with an offset, \
+                 e.g. 2030-01-01T00:00:00Z",
+            )
+        })?
+        .with_timezone(&chrono::Utc);
+    // A token shown once and dead from the start is a mistake in the date.
+    if expires_at <= chrono::Utc::now() {
+        return Err(AppError::bad_request("expires_at is already in the past"));
+    }
+    Ok(Some(expires_at))
 }
 
 /// GET /api/v1/users/tokens
@@ -918,10 +936,11 @@ pub async fn list_tokens(
 ) -> impl IntoResponse {
     match rg_db::ops::token_ops::list_by_user(&state.db, user_id).await {
         Ok(tokens) => {
-            let mut narrowings = match super::bots::narrowing_responses(&state, &tokens).await {
-                Ok(narrowings) => narrowings,
-                Err(error) => return error.into_response(),
-            };
+            let mut narrowings =
+                match super::bots::narrowing_responses(&state, user_id, &tokens).await {
+                    Ok(narrowings) => narrowings,
+                    Err(error) => return error.into_response(),
+                };
             let tokens: Vec<AccessTokenResponse> = tokens
                 .into_iter()
                 .filter_map(|token| {
@@ -1036,6 +1055,7 @@ pub async fn create_token(
             .await;
             let mut narrowings = match super::bots::narrowing_responses(
                 &state,
+                user_id,
                 std::slice::from_ref(&token),
             )
             .await

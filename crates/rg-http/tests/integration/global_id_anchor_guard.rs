@@ -172,9 +172,11 @@ const ANCHORED: &[AnchoredFile] = &[
     ),
     (
         // `cancel_agent_run` takes a run id; `run_in_repo` finds the run only
-        // inside the gated repository (card_f07e83bd6bf4).
+        // inside the gated repository (card_f07e83bd6bf4). `cancel_bot_agent_run`
+        // has no repository in its path: `run_of_bot` finds the run only among
+        // those of the caller's own bot (card_e574bdc1b5c0).
         "api/agent_runs.rs",
-        &[("id", &["run_in_repo"])],
+        &[("id", &["run_in_repo", "run_of_bot"])],
     ),
     (
         "api/webhooks.rs",
@@ -291,8 +293,13 @@ const ANCHORED: &[AnchoredFile] = &[
             // `runner_id` is anchored by the route layer — see `SIGNED_OFF`.
             // The job is anchored to the runner here, in the handler. The two
             // cache routes need the repository as well, so they go through the
-            // variant that resolves it from the same assignment.
-            ("job_id", &["assigned_job", "assigned_job_repo"]),
+            // variant that resolves it from the same assignment. What reports
+            // about a job goes through the one that also compares the attempt;
+            // it calls `assigned_job` first (card_874068a11b6d).
+            (
+                "job_id",
+                &["assigned_job", "assigned_job_repo", "reported_job"],
+            ),
         ],
     ),
     (
@@ -657,7 +664,9 @@ const UNSCOPED_ROW_PRIMITIVES: &[UnscopedRowPrimitives] = &[
 /// 167 since card_1a06eda8bb7e: `api::collaborators::collaborator_leftovers`
 /// and `api::orgs::org_member_leftovers` take a user id, scoped calls both —
 /// the gated repository or organization is the place that is searched.
-const CENSUS_TOTAL: usize = 167;
+/// 168 since card_e574bdc1b5c0: `api::agent_runs::cancel_bot_agent_run` takes
+/// an agent run id, anchored by `run_of_bot`.
+const CENSUS_TOTAL: usize = 168;
 
 /// Path parameters that name the gated repository or organisation rather than a
 /// row inside it. A call that carries one of these is carrying the scope.

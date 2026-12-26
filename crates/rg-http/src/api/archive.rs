@@ -129,7 +129,7 @@ pub async fn download_archive(
         let resolved = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
             let repo = rg_git::repository::open(&repo_path)
                 .map_err(|error| crate::error::repository_storage_open_error(&repo_path, error))?;
-            Ok(super::repo_content::resolve_content_ref(&repo, &name, &repo_path)?.to_string())
+            Ok(rg_core::repo::refs::resolve_client_ref(&repo, &name, &repo_path)?.to_string())
         })
         .await;
         match resolved {

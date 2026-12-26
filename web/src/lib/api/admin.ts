@@ -1,6 +1,7 @@
 import { request, qs, type PaginatedResponse } from './_base.svelte';
 import { NO_TIMEOUT } from './timeouts';
 import { pathSegment } from './repoPath';
+import type { RunsStopping } from './leftAccess';
 
 export interface AdminUser {
   id: number;
@@ -158,12 +159,13 @@ export interface SsoProviderPayload {
 }
 
 export const admin = {
-  listUsers: (page?: number, perPage?: number) =>
-    request<PaginatedResponse<AdminUser>>(`/admin/users${qs({ page, per_page: perPage })}`),
+  /** `q`: every word stands in the username, the display name or the address. */
+  listUsers: (page?: number, perPage?: number, q?: string) =>
+    request<PaginatedResponse<AdminUser>>(`/admin/users${qs({ page, per_page: perPage, q })}`),
   getUser: (id: number) =>
     request<AdminUser>(`/admin/users/${id}`),
   updateUser: (id: number, data: UpdateUserData) =>
-    request<AdminUser>(`/admin/users/${id}`, {
+    request<AdminUser & RunsStopping>(`/admin/users/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     }),

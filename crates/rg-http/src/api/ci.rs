@@ -101,22 +101,23 @@ struct JobStepResponse {
 }
 
 impl JobStepResponse {
-    /// The step as the job it belongs to now stands. A job that ended — it was
-    /// canceled, it timed out, its runner went away — leaves the steps it never
-    /// got to (or never finished) as they were; they did not run, and saying
-    /// `running` under a finished job would claim they still might.
-    fn of(step: rg_db::ops::pipeline_step_ops::StepSummary, job_status: &str) -> Self {
-        let unfinished = matches!(step.status.as_str(), "pending" | "running");
-        let status = if unfinished && !rg_db::ops::pipeline_ops::is_active_pipeline_work(job_status)
-        {
-            if job_status == "skipped" {
-                "skipped".to_string()
-            } else {
-                "cancelled".to_string()
+    /// The step as the job it belongs to now stands. A job ends its steps with
+    /// itself; one that an older server ended left them `running` or `pending`,
+    /// and they are shown as they would have ended: a finished job has no step
+    /// that still might run.
+    fn of(step: rg_db::ops::pipeline_step_ops::StepSummary, job: &JobSummaryResponse) -> Self {
+        let mut finished_at = step.finished_at.map(|t| t.to_string());
+        let mut status = step.status;
+        if !rg_db::ops::pipeline_ops::is_active_pipeline_work(&job.status) {
+            match status.as_str() {
+                "running" => {
+                    status = "cancelled".to_string();
+                    finished_at = finished_at.or_else(|| job.finished_at.clone());
+                }
+                "pending" => status = "skipped".to_string(),
+                _ => {}
             }
-        } else {
-            step.status
-        };
+        }
         Self {
             number: step.number,
             name: step.name,
@@ -125,7 +126,7 @@ impl JobStepResponse {
             exit_code: step.exit_code,
             has_log: step.has_log,
             started_at: step.started_at.map(|t| t.to_string()),
-            finished_at: step.finished_at.map(|t| t.to_string()),
+            finished_at,
         }
     }
 }
@@ -147,11 +148,10 @@ async fn attach_steps(
         by_job.entry(step.job_id).or_default().push(step);
     }
     for job in jobs {
-        job.steps = by_job
-            .remove(&job.id)
-            .unwrap_or_default()
+        let steps = by_job.remove(&job.id).unwrap_or_default();
+        job.steps = steps
             .into_iter()
-            .map(|step| JobStepResponse::of(step, &job.status))
+            .map(|step| JobStepResponse::of(step, job))
             .collect();
     }
     Ok(())
@@ -593,12 +593,18 @@ pub async fn get_pipeline(
     let mut stages_with_jobs: Vec<StageWithJobsResponse> = Vec::with_capacity(stages.len());
     for stage in stages {
         let jobs = jobs_by_stage.remove(&stage.id).unwrap_or_default();
+        // A stage none of whose jobs ran failed nothing, and passed nothing.
+        let nothing_ran = !jobs.is_empty() && jobs.iter().all(|job| job.status == "skipped");
         let mut stage = StageResponse {
             id: stage.id,
             pipeline_id: stage.pipeline_id,
             name: stage.name,
             stage_order: stage.stage_order,
-            status: stage.status,
+            status: if nothing_ran && stage.status == "success" {
+                "skipped".to_string()
+            } else {
+                stage.status
+            },
             started_at: stage.started_at.map(|t| t.to_string()),
             finished_at: stage.finished_at.map(|t| t.to_string()),
         };

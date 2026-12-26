@@ -62,7 +62,7 @@ technology choices, and the design of the core subsystems.
 | Concern | Choice | Notes |
 |---------|--------|-------|
 | Async runtime | tokio | De-facto standard for async Rust |
-| HTTP framework | axum 0.8 + axum-server | tokio-native, strong ecosystem |
+| HTTP framework | axum 0.8 on hyper 1 | tokio-native, strong ecosystem |
 | SSH server | russh 0.51 | Pure-Rust SSH2, server-side support |
 | Git objects | gix (gitoxide) 0.84 + `git` CLI gateway | Pure Rust where available; a `GitCommandGateway` covers pack / rebase / archive / some diff & GPG paths not yet in gix |
 | ORM | SeaORM 1.1 | Async, built-in migrations; SQLite / PostgreSQL / MySQL selected at runtime by the `database_url` scheme |
@@ -291,10 +291,13 @@ an image reference (`rg_process::image_reference`): it is checked when the
 pipeline is created and again by both runners. The image is found or pulled
 first by a `docker` client that has the operator's allow-listed environment and
 none of the job's variables, since only a pull can start a registry credential
-helper; `docker run --pull never` then starts the image's ID, after `--`, with
-the job's variables (`rg_process::docker_job::prepare`). A job variable that
-would reconfigure that client is not passed (`rg_process::job_environment`). Each stream of a job's output is kept to a bounded beginning and a
-bounded end, with the omitted middle marked (`rg_process::CapturedStream`). Job
+helper; `docker create --pull never` then makes a container of the image's ID,
+after `--`, with the job's variables (`rg_process::docker_job::prepare`). A job
+variable that would reconfigure that client is not passed
+(`rg_process::job_environment`). The container's ID is written down before a
+third client starts it (`rg_process::container_start`), so a server that takes
+over after a crash knows every container it has to stop first. Each stream of a
+job's output is kept to a bounded beginning and a bounded end, with the omitted middle marked (`rg_process::CapturedStream`). Job
 logs stream to the UI over a WebSocket (`/ws/job/:job_id`); artifacts are stored
 and served through the REST API.
 
@@ -375,7 +378,7 @@ template). Model sections include `server`, `database`, `auth`, `ci`, `releases`
 `rg-cli/src/config.rs` and are shared by **every** subcommand, not just `serve`:
 `migrate`, `rebuild-fts`, `backup-db`, `restore-db`, `rotate-instance-key`,
 `revoke-instance-key`, `instance-key-status`, `rotate-encryption-key`, `create-admin`, `create-repo`, `import`, `index-repo`,
-`list-tombstones`, `reset-mfa` and `package list` all take `--config` and read `[database].url` /
+`list-tombstones`, `reset-mfa`, `disable-maintenance`, `package list` and `package check` all take `--config` and read `[database].url` /
 `[server].repo_root` through the same functions the server uses; `import` also
 reads `[imports].trusted_origins`, so an operator-only private-origin exception
 is identical in server and one-shot import modes. An admin command therefore

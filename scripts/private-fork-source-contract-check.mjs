@@ -61,7 +61,7 @@ export function checkPrivateForkSources(production) {
   requireBefore(`${SERVICE}:compute_diff`, 'fork_source::resolve(', 'run_blocking_git(');
   requireBefore(`${SERVICE}:compute_diff`, 'if frozen', 'require_pull_request_branch(');
   requireBefore(`${SERVICE}:compute_diff`, 'recorded_diff_revs(', 'require_pull_request_branch(');
-  requireBefore(`${SERVICE}:merge_pr`, 'fork_source::is_live(', 'ops::claim_merge(');
+  requireBefore(`${SERVICE}:merge_under_lock`, 'fork_source::is_live(', 'ops::claim_merge(');
   requireBefore(`${SERVICE}:merge_claimed_pr`, 'fork_source::resolve(', 'require_pull_request_branch(');
   requireBefore(`${SERVICE}:try_auto_merge`, 'fork_source::is_live(', 'claim_auto_merge(');
   requireBefore(`${QUEUE}:ensure_merge_group_ci`, 'fork_source::resolve(', 'fork_head_ci_is_approved(');

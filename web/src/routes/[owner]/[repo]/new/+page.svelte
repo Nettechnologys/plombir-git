@@ -65,7 +65,7 @@
     return `/${owner}/${repo}${query}`;
   }
 
-  async function saveFile(payload: { path: string; content: string; message: string; branch: string }) {
+  async function saveFile(payload: { path: string; content: string; message: string; branch: string; from?: string }) {
     const expectedOwner = owner;
     const expectedRepo = repo;
     const expectedPath = path;
@@ -75,6 +75,7 @@
 
     await repos.saveContent(expectedOwner, expectedRepo, next.path, {
       branch: next.branch,
+      from: next.from,
       content: next.content,
       message: next.message,
     });
@@ -101,6 +102,7 @@
       mode="create"
       initialPath={path}
       branch={targetBranch}
+      viewedRef={branch}
       cancelHref={repoHref(branch)}
       onSave={saveFile}
     />

@@ -601,6 +601,190 @@ async fn an_address_is_kept_and_found_in_one_spelling() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+// ── card_3c13f24b88ab ────────────────────────────────────────────────────
+
+/// Two accounts of one mailbox, the way the upgrade to one spelling leaves
+/// them: `holder` has the address, `older` still has it as `Twin@Example.com`.
+/// Returns the older account's id and session.
+async fn twins(base: &str, db: &sea_orm::DatabaseConnection) -> (i64, String) {
+    register_user(base, "holder", "twin@example.com", PW).await;
+    let (token, older) = register_full(base, "older", "older@example.com").await;
+    set_address(db, older, "Twin@Example.com").await;
+    (older, token)
+}
+
+/// Write an address as an earlier release stored it.
+async fn set_address(db: &sea_orm::DatabaseConnection, user_id: i64, email: &str) {
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+    let mut user = account(db, user_id).await.into_active_model();
+    user.email = Set(email.to_string());
+    user.update(db).await.unwrap();
+}
+
+async fn account(db: &sea_orm::DatabaseConnection, user_id: i64) -> rg_db::entities::user::Model {
+    rg_db::ops::user_ops::find_by_id(db, user_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// What waits to be confirmed by a link: `(purpose, account)`, notices aside.
+async fn pending_links(db: &sea_orm::DatabaseConnection) -> Vec<(String, Option<i64>)> {
+    use rg_db::entities::email_confirmation::{Entity, PURPOSE_NOTICE};
+    let links = Entity::find().all(db).await.unwrap();
+    links
+        .into_iter()
+        .filter(|link| link.purpose != PURPOSE_NOTICE)
+        .map(|link| (link.purpose, link.user_id))
+        .collect()
+}
+
+async fn ask_to_move(base: &str, token: &str, email: &str) -> StatusCode {
+    client()
+        .post(format!("{base}/api/v1/users/me/email"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "email": email, "password": PW }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn follow(base: &str, link: &str) -> StatusCode {
+    client()
+        .post(format!("{base}/api/v1/users/verify-email"))
+        .json(&serde_json::json!({ "token": link }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// Issue `user_id` a link to `email` whose token this test knows.
+async fn link_to_move(db: &sea_orm::DatabaseConnection, user_id: i64, email: &str, link: &str) {
+    let token_hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(link.as_bytes()));
+    let written = rg_db::ops::email_confirmation_ops::replace_pending_email_change(
+        db,
+        &account(db, user_id).await,
+        email,
+        &token_hash,
+        chrono::Utc::now() + chrono::Duration::hours(1),
+    )
+    .await
+    .unwrap();
+    assert!(written);
+}
+
+/// When the account that holds the address moves away or is deleted, the
+/// mailbox still belongs to the one that kept the older spelling: nobody else
+/// gets it, and that one may write it the usual way.
+#[tokio::test]
+async fn a_mailbox_stays_taken_by_an_account_with_an_older_spelling_of_it() {
+    for deleted in [false, true] {
+        let (base, db) = spawn_test_app_with_overrides(StateOverrides {
+            smtp_config: Some(unreachable_smtp()),
+            external_url: Some("https://git.example.test".to_string()),
+            ..Default::default()
+        })
+        .await;
+        let admin = register_user(&base, "root", "root@example.com", PW).await;
+        let (stranger, stranger_id) =
+            register_full(&base, "stranger", "stranger@example.com").await;
+        let (older_id, older) = twins(&base, &db).await;
+        let holder = rg_db::ops::user_ops::find_by_username(&db, "holder")
+            .await
+            .unwrap()
+            .unwrap();
+        if deleted {
+            rg_db::ops::user_ops::delete_by_id(&db, holder.id)
+                .await
+                .unwrap();
+        } else {
+            set_address(&db, holder.id, "moved@example.com").await;
+        }
+
+        let (status, _) = register(&base, "third", "twin@example.com").await;
+        assert_eq!(status, StatusCode::CONFLICT, "deleted: {deleted}");
+        let created = client()
+            .post(format!("{base}/api/v1/admin/users"))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({ "username": "made", "email": "twin@example.com" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CONFLICT, "deleted: {deleted}");
+
+        // Each registration above was mailed a link to its own address.
+        rg_db::entities::email_confirmation::Entity::delete_many()
+            .exec(&db)
+            .await
+            .unwrap();
+        // The answer does not say that the address is taken; the owner is
+        // written to instead, and no link goes out.
+        assert_eq!(
+            ask_to_move(&base, &stranger, "twin@example.com").await,
+            StatusCode::ACCEPTED
+        );
+        assert!(pending_links(&db).await.is_empty(), "deleted: {deleted}");
+        // Nor does a link help that was mailed while the address looked free.
+        link_to_move(&db, stranger_id, "twin@example.com", "stranger-link").await;
+        assert_eq!(follow(&base, "stranger-link").await, StatusCode::CONFLICT);
+        assert_eq!(
+            account(&db, stranger_id).await.email,
+            "stranger@example.com"
+        );
+
+        // The mail above keeps the address quiet for a while.
+        rg_db::entities::email_confirmation::Entity::delete_many()
+            .exec(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            ask_to_move(&base, &older, "twin@example.com").await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            pending_links(&db).await,
+            [("email_change".to_string(), Some(older_id))],
+            "its own older spelling stood in the way"
+        );
+        link_to_move(&db, older_id, "twin@example.com", "older-link").await;
+        assert_eq!(follow(&base, "older-link").await, StatusCode::OK);
+        assert_eq!(account(&db, older_id).await.email, "twin@example.com");
+    }
+}
+
+/// Where registration waits for a link it answers the same for every address,
+/// so the refusal shows in what is written, and when a link is followed.
+#[tokio::test]
+async fn no_registration_link_opens_a_mailbox_held_under_an_older_spelling() {
+    let (base, db) = spawn_test_app_with_overrides(verify_email_instance()).await;
+    let (_, root) = register_full(&base, "root", "root@example.com").await;
+    set_address(&db, root, "Root@Example.com").await;
+
+    let free = register(&base, "ivan", "ivan@example.com").await;
+    rg_db::entities::email_confirmation::Entity::delete_many()
+        .exec(&db)
+        .await
+        .unwrap();
+    assert_eq!(register(&base, "jill", "root@example.com").await, free);
+    assert!(pending_links(&db).await.is_empty());
+
+    let token_hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"jill-link"));
+    let password_hash = rg_core::auth::password::hash_password(PW).await.unwrap();
+    rg_db::ops::email_confirmation_ops::replace_pending_registration(
+        &db,
+        "root@example.com",
+        "jill",
+        &password_hash,
+        &token_hash,
+        chrono::Utc::now() + chrono::Duration::hours(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(follow(&base, "jill-link").await, StatusCode::CONFLICT);
+}
+
 // ── card_45f98ab2fe1a ────────────────────────────────────────────────────
 
 fn verify_email_instance() -> StateOverrides {

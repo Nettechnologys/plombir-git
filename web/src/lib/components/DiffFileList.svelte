@@ -3,12 +3,14 @@
   // `GET /pulls/{number}/diff` answers with and the compare endpoint reuses.
   // The pull-request page keeps its own copy because it threads inline review
   // comments through every line; this one is for diffs nobody can comment on yet.
-  import type { FileDiff, PrDiff } from '#lib/api/pulls';
+  import type { DiffContent, FileDiff } from '#lib/api/pulls';
+  import DiffTruncationNote from '#lib/components/DiffTruncationNote.svelte';
+  import { hasLineCounts, omittedPatchNote } from '#lib/diffOmission';
   import { createT } from '#lib/i18n';
 
   const t = createT();
 
-  let { files, stats }: { files: FileDiff[]; stats: PrDiff['stats'] } = $props();
+  let { diff }: { diff: DiffContent } = $props();
 
   const statusLabel = (status: string) => {
     switch (status) {
@@ -25,22 +27,26 @@
 
 <div class="diff-view">
   <div class="diff-summary">
-    <strong>{t('pulls.compare.files_changed', { count: stats.files_changed })}</strong>
-    <span class="addition-text">+{stats.total_additions}</span>
-    <span class="deletion-text">−{stats.total_deletions}</span>
+    <strong>{t('pulls.compare.files_changed', { count: diff.stats.files_changed })}</strong>
+    <span class="addition-text">+{diff.stats.total_additions}</span>
+    <span class="deletion-text">−{diff.stats.total_deletions}</span>
   </div>
-  {#each files as file (file.path)}
+  <DiffTruncationNote {diff} />
+  {#each diff.files_changed as file (file.path)}
+    {@const omitted = omittedPatchNote(file, t)}
     <details class="diff-file" open>
       <summary class="diff-file-header">
         <span class="diff-file-name">
           <span class="file-status" data-status={file.status}>{statusLabel(file.status)}</span>
           <code>{file.path}</code>
         </span>
-        <span><span class="addition-text">+{file.additions}</span> <span class="deletion-text">−{file.deletions}</span></span>
+        {#if hasLineCounts(file)}<span><span class="addition-text">+{file.additions}</span> <span class="deletion-text">−{file.deletions}</span></span>{/if}
       </summary>
       <!-- git prints a blob it cannot line-count as one `Binary files … differ`
            line, which on its own reads as an empty diff. -->
-      {#if isBinary(file)}
+      {#if omitted}
+        <p class="no-text-diff">{omitted}</p>
+      {:else if isBinary(file)}
         <p class="no-text-diff">{t('pulls.compare.no_text_diff')}</p>
       {:else}
         <div class="diff-lines">

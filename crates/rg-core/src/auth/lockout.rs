@@ -50,6 +50,8 @@ use rg_db::entities::user::Model as User;
 use rg_db::ops::{login_log_ops, user_ops};
 use sea_orm::DatabaseConnection;
 
+use crate::user::service::{AdministratorsOnly, SignInAudience};
+
 /// Failed password attempts tolerated before an account locks for 15 minutes.
 ///
 /// Shared by every password door on purpose: a threshold that is written out
@@ -146,7 +148,15 @@ pub async fn settle_password_attempt(
     origin: AttemptOrigin<'_>,
 ) -> anyhow::Result<PasswordAttempt> {
     let guessable = user.is_some_and(User::has_local_password);
-    settle(db, user, password_ok, guessable, origin).await
+    settle(
+        db,
+        user,
+        password_ok,
+        guessable,
+        origin,
+        SignInAudience::Everyone,
+    )
+    .await
 }
 
 /// [`settle_password_attempt`] for a password the account's *directory* has
@@ -158,7 +168,34 @@ pub async fn settle_directory_attempt(
     password_ok: bool,
     origin: AttemptOrigin<'_>,
 ) -> anyhow::Result<PasswordAttempt> {
-    settle(db, Some(user), password_ok, true, origin).await
+    settle(
+        db,
+        Some(user),
+        password_ok,
+        true,
+        origin,
+        SignInAudience::Everyone,
+    )
+    .await
+}
+
+/// [`settle_password_attempt`] for a door that signs people in, and so may be
+/// closed to some of them: a right password of an account outside `audience` is
+/// an [`AdministratorsOnly`] error, filed in the login log and nowhere else.
+///
+/// The door does not ask first. Whether the audience matters depends on the
+/// lock, the lock on the clock, and a door that read the clock before this
+/// function did could find the account locked and leave the audience unasked,
+/// while the lock ran out before it was read here.
+pub async fn settle_sign_in(
+    db: &DatabaseConnection,
+    user: Option<&User>,
+    password_ok: bool,
+    origin: AttemptOrigin<'_>,
+    audience: SignInAudience,
+) -> anyhow::Result<PasswordAttempt> {
+    let guessable = user.is_some_and(User::has_local_password);
+    settle(db, user, password_ok, guessable, origin, audience).await
 }
 
 /// Whether some password typed into the web login form could open this account:
@@ -177,6 +214,7 @@ async fn settle(
     password_ok: bool,
     guessable: bool,
     origin: AttemptOrigin<'_>,
+    audience: SignInAudience,
 ) -> anyhow::Result<PasswordAttempt> {
     let now = Utc::now();
     let mut locked = user.is_some_and(|user| {
@@ -185,12 +223,16 @@ async fn settle(
     });
     let mut second_factor_required = false;
     let mut password_change_required = false;
+    let mut outside_the_audience = false;
 
     // A locked account is refused even when the password is right — that is the
     // entire point of the lock — and a deactivated one is refused for the
     // reason `is_usable` exists.
     if let Some(user) = user {
-        if password_ok && !locked && user.is_usable() {
+        if password_ok && !locked && user.is_usable() && !audience.admits(user) {
+            // Before the finalizer below, which clears the strikes.
+            outside_the_audience = true;
+        } else if password_ok && !locked && user.is_usable() {
             // This write is the linearization point between credential proof
             // and authentication publication. It runs even when the counters
             // are already zero: skipping the no-op case would leave the common
@@ -256,7 +298,9 @@ async fn settle(
         origin.ip_address,
         origin.user_agent,
         false,
-        Some(if password_change_required {
+        Some(if outside_the_audience {
+            "maintenance"
+        } else if password_change_required {
             "password_change_required"
         } else if second_factor_required {
             "mfa_required"
@@ -276,7 +320,9 @@ async fn settle(
         );
     }
 
-    if password_change_required {
+    if outside_the_audience {
+        Err(AdministratorsOnly.into())
+    } else if password_change_required {
         Ok(PasswordAttempt::PasswordChangeRequired)
     } else if second_factor_required {
         Ok(PasswordAttempt::SecondFactorRequired)
@@ -287,11 +333,8 @@ async fn settle(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        login_form_can_open, settle_directory_attempt, settle_password_attempt, AttemptOrigin,
-        PasswordAttempt, MAX_FAILED_PASSWORD_ATTEMPTS,
-    };
-    use rg_db::ops::user_ops;
+    use super::*;
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
 
     fn origin() -> AttemptOrigin<'static> {
         AttemptOrigin {
@@ -340,6 +383,119 @@ mod tests {
         }
     }
 
+    async fn account(db: &DatabaseConnection, name: &str, is_admin: bool) -> User {
+        let now = Utc::now();
+        user_ops::create(
+            db,
+            rg_db::entities::user::ActiveModel {
+                username: Set(name.to_string()),
+                email: Set(format!("{name}@example.invalid")),
+                password_hash: Set("unused".to_string()),
+                is_active: Set(true),
+                is_admin: Set(is_admin),
+                login_attempts: Set(2),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn sign_in(
+        db: &DatabaseConnection,
+        user: &User,
+        password_ok: bool,
+    ) -> anyhow::Result<PasswordAttempt> {
+        settle_sign_in(
+            db,
+            Some(user),
+            password_ok,
+            AttemptOrigin {
+                login: &user.username,
+                channel: "test",
+                ip_address: None,
+                user_agent: None,
+            },
+            SignInAudience::Administrators,
+        )
+        .await
+    }
+
+    async fn strikes(db: &DatabaseConnection, user: &User) -> i32 {
+        user_ops::find_by_id(db, user.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .login_attempts
+    }
+
+    async fn reasons(db: &DatabaseConnection, user: &User) -> Vec<Option<String>> {
+        login_log_ops::list_paginated(db, 0, 20, Some(&user.username), None, None, None, None)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|line| line.failure_reason)
+            .collect()
+    }
+
+    /// W6B-R3: with the instance closed to all but administrators, the right
+    /// password of anybody else is refused by the one decision that also reads
+    /// the lock, and clears no strikes on the way.
+    #[tokio::test]
+    async fn a_right_password_outside_the_audience_settles_nothing() {
+        let db = crate::test_support::migrated_memory_database().await;
+        let member = account(&db, "member", false).await;
+
+        let refusal = sign_in(&db, &member, true).await.unwrap_err();
+        assert!(refusal.is::<AdministratorsOnly>(), "{refusal:#}");
+        assert_eq!(strikes(&db, &member).await, 2);
+        assert_eq!(
+            reasons(&db, &member).await,
+            [Some("maintenance".to_string())]
+        );
+
+        // A lock that has just run out is no way around it.
+        let mut freed = member.clone().into_active_model();
+        freed.locked_until = Set(Some(Utc::now()));
+        let freed = freed.update(&db).await.unwrap();
+        let refusal = sign_in(&db, &freed, true).await.unwrap_err();
+        assert!(refusal.is::<AdministratorsOnly>(), "{refusal:#}");
+        assert_eq!(strikes(&db, &freed).await, 2);
+    }
+
+    /// The lock and a wrong password come first: neither is answered by the
+    /// audience, and a wrong password still counts.
+    #[tokio::test]
+    async fn the_audience_is_asked_after_the_lock_and_the_password() {
+        let db = crate::test_support::migrated_memory_database().await;
+        let member = account(&db, "member", false).await;
+        assert_eq!(
+            sign_in(&db, &member, false).await.unwrap(),
+            PasswordAttempt::Rejected { locked: false }
+        );
+        assert_eq!(strikes(&db, &member).await, 3);
+
+        for name in ["locked", "locked_admin"] {
+            let user = account(&db, name, name == "locked_admin").await;
+            let mut locked = user.into_active_model();
+            locked.locked_until = Set(Some(Utc::now() + chrono::Duration::minutes(5)));
+            let locked = locked.update(&db).await.unwrap();
+            assert_eq!(
+                sign_in(&db, &locked, true).await.unwrap(),
+                PasswordAttempt::Rejected { locked: true },
+                "{name}"
+            );
+            assert_eq!(strikes(&db, &locked).await, 2, "{name}");
+            assert_eq!(
+                reasons(&db, &locked).await,
+                [Some("account_locked".to_string())]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_login_form_opens_no_provider_account_and_no_bot() {
         let db = crate::test_support::migrated_memory_database().await;
@@ -351,5 +507,16 @@ mod tests {
             .unwrap();
         assert!(!login_form_can_open(&sso));
         assert!(!login_form_can_open(&bot));
+    }
+
+    #[tokio::test]
+    async fn an_administrator_is_inside_every_audience() {
+        let db = crate::test_support::migrated_memory_database().await;
+        let admin = account(&db, "root", true).await;
+        assert!(matches!(
+            sign_in(&db, &admin, true).await.unwrap(),
+            PasswordAttempt::Accepted(_)
+        ));
+        assert_eq!(strikes(&db, &admin).await, 0);
     }
 }

@@ -616,7 +616,11 @@ pub async fn sync_mirror(
         return Ok(SyncOutcome::SwitchedOff);
     }
 
-    let token = uuid::Uuid::new_v4().simple().to_string();
+    let token = crate::lease::new_token();
+    let hold = crate::lease::LeaseHold::new("the sync lease of a mirror", {
+        let (db, repo_id, token) = (db.clone(), mirror.repo_id, token.clone());
+        async move { rg_db::ops::mirror_ops::release_sync_lease(&db, repo_id, &token).await }
+    });
     let bid = rg_db::ops::mirror_ops::bid_for_sync_lease(
         db,
         mirror.repo_id,
@@ -625,6 +629,9 @@ pub async fn sync_mirror(
     )
     .await
     .context("bid for this mirror's sync lease")?;
+    if !matches!(bid, SyncLeaseBid::Granted | SyncLeaseBid::TakenOver) {
+        hold.forget();
+    }
     match bid {
         SyncLeaseBid::Granted | SyncLeaseBid::TakenOver => {}
         SyncLeaseBid::Busy => {
@@ -654,23 +661,31 @@ pub async fn sync_mirror(
         }
     }
 
-    let pass = run_sync_pass(
-        db,
-        mirror,
-        repo_root,
-        transport_policy,
-        encryption_key,
-        storage_limits,
-        hooks,
-    )
-    .await;
+    let pass = hold
+        .scope(run_sync_pass(
+            db,
+            mirror,
+            repo_root,
+            transport_policy,
+            encryption_key,
+            storage_limits,
+            hooks,
+        ))
+        .await;
 
     // Released however the pass went, including on the error paths above it:
     // holding it any longer would keep the repository undeletable for the whole
     // staleness horizon. A release that fails is logged rather than propagated —
     // the pass itself is what the caller asked about, and the lease expires by
     // itself.
-    match rg_db::ops::mirror_ops::release_sync_lease(db, mirror.repo_id, &token).await {
+    //
+    // A pass that is dropped, with its request or by a panic, gets to none of
+    // this: `hold` gives the lease back then, once the `git` it started is done.
+    let released = rg_db::ops::mirror_ops::release_sync_lease(db, mirror.repo_id, &token).await;
+    if released.is_ok() {
+        hold.forget();
+    }
+    match released {
         Ok(true) => {}
         Ok(false) => tracing::warn!(
             repo_id = mirror.repo_id,
@@ -719,7 +734,9 @@ async fn run_sync_pass(
     let (credentials, result) = match credentials {
         Ok(credentials) => match transport_policy.destination(&mirror.url).await {
             Ok(remote) => {
+                let lease = crate::lease::current();
                 crate::blocking::run_blocking_git("mirror repository sync", move || {
+                    let _lease = lease;
                     // What the clone held before this pass, so the LFS half is
                     // paid for out of what the git half left of the budget.
                     let held_before = crate::clone_budget::CloneBudget::measure(&repo_path);
@@ -947,7 +964,9 @@ async fn publish_mirrored_refs(
     let served = repo_root.join(&owner).join(format!("{name}.git"));
     let clone = clone.to_path_buf();
     let adoption_clone = clone.clone();
+    let lease = crate::lease::current();
     let updates = crate::blocking::run_blocking_git("mirror ref publication", move || {
+        let _lease = lease;
         let git = global_gateway()
             .as_ref()
             .map_err(|e| anyhow::anyhow!("{}", e))?;

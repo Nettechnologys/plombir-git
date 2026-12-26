@@ -1,12 +1,13 @@
 //! Database operations for CI/CD pipelines.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::{Alias, Expr, Func, OnConflict, SimpleExpr};
+use sea_orm::sea_query::{Alias, Expr, Func, OnConflict, Query, SelectStatement, SimpleExpr};
 use sea_orm::*;
 
 use crate::concurrency_key::concurrency_key;
 use crate::entities::{
-    job_log_chunk, pipeline, pipeline_concurrency_lock, pipeline_job, pipeline_stage,
+    job_log_chunk, pipeline, pipeline_concurrency_lock, pipeline_job, pipeline_job_step,
+    pipeline_stage,
 };
 
 // ── Pipeline ops ─────────────────────────────────────────────────
@@ -311,11 +312,13 @@ pub async fn update_stage_status(
 pub const DEFAULT_JOB_WHEN: &str = "on_success";
 
 /// The `when_condition` of a job that is reached even after an earlier stage
-/// failed: an Actions job whose `if:` names `always()`, `failure()` or
-/// `!cancelled()`. Nothing but its stage order changes — it is still held until
-/// the jobs it needs have finished, and its `if:` still decides whether it
-/// runs. Every other job of a stage after a failed one is skipped
-/// ([`try_update_stage`]); the manual-play route accepts only `manual`.
+/// failed: an Actions job that waits for another one, or whose workflow file
+/// stands behind another in the pipeline. Its stage only orders it — it is held
+/// until the stages before it have finished, and then runs or is skipped by how
+/// the jobs it depends on ended. Every other job of a stage after a failed one
+/// is skipped ([`try_update_stage`]): one of a native pipeline, and one written
+/// before every Actions job with `needs:` carried this value. The manual-play
+/// route accepts only `manual`.
 pub const RUNS_AFTER_FAILURE_WHEN: &str = "always";
 
 /// Create a pipeline job.
@@ -343,8 +346,21 @@ pub async fn create_job(
     if_condition: Option<&str>,
 ) -> Result<pipeline_job::Model> {
     let when_condition = when_condition.unwrap_or(DEFAULT_JOB_WHEN);
+    // A stage that is not there is refused by the insert.
+    let repo_id: Option<i64> = pipeline_stage::Entity::find_by_id(stage_id)
+        .join(
+            JoinType::InnerJoin,
+            pipeline_stage::Relation::Pipeline.def(),
+        )
+        .select_only()
+        .column(pipeline::Column::RepoId)
+        .into_tuple()
+        .one(db)
+        .await
+        .context("db: find the repository of a new job")?;
     let model = pipeline_job::ActiveModel {
         stage_id: Set(stage_id),
+        repo_id: Set(repo_id),
         name: Set(name.to_string()),
         script: Set(script.to_string()),
         variables: Set(variables.map(str::to_string)),
@@ -555,8 +571,27 @@ pub async fn release_approved_job_and_resume_approval_chain(
 /// locked a stage before its pipeline would deadlock against every other one,
 /// and there is nothing in a second copy of these four lines to make that
 /// visible.
+///
+/// # The order of locks
+///
+/// Every transaction that locks more than one of these rows locks them in this
+/// order, and leaves out the ones it does not need:
+///
+/// 1. the agent run ([`lock_run`](super::agent_run_ops::lock_run)); the tokens
+///    of its attempts are written under that lock, wherever they come;
+/// 2. the pipeline, here;
+/// 3. its stages, by id;
+/// 4. its jobs, by id, with their steps and logs;
+/// 5. the runner.
+///
+/// So a claim that hands a token out locks the run before the job it claims
+/// ([`assign_agent_job`]), and one that may end an agent run's pipeline locks
+/// that before the job ([`requeue_job`], [`fail_agent_run_jobs`]). Two that took
+/// a job and its run the opposite ways round waited for each other until the
+/// server killed one (card_056a2d510411). A claim of any other job locks the
+/// job alone and needs nothing before it.
 async fn lock_pipeline_for_transition(
-    tx: &DatabaseTransaction,
+    tx: &impl ConnectionTrait,
     pipeline_id: i64,
     transition: &'static str,
 ) -> Result<pipeline::Model> {
@@ -758,13 +793,13 @@ pub async fn finalize_ci_job_token_job(
     .await
 }
 
-/// Replace a job's complete log and discard its prior streaming chunks.
+/// Replace the log of a job's current attempt, streamed chunks included. What
+/// earlier attempts of the job left stays before it.
 ///
 /// A log chunk is direct evidence that the owning runner is still executing
 /// this job. Keeping `updated_at` in the same write prevents the watchdog from
 /// handing a healthy, long-running job to a second runner.
 pub async fn update_job_log(db: &DatabaseConnection, id: i64, log: &str) -> Result<()> {
-    let log = &*storable_output(log);
     let tx = db.begin().await.context("db: begin job log replacement")?;
     // MySQL reports changed rows, not matched rows. Replacing the same log
     // twice within one timestamp tick must still be acknowledged as success.
@@ -774,35 +809,95 @@ pub async fn update_job_log(db: &DatabaseConnection, id: i64, log: &str) -> Resu
             pipeline_job::Column::LogLength,
             Expr::col(pipeline_job::Column::LogLength).add(1),
         )
-        .exec(&tx)
-        .await
-        .context("db: lock job for log replacement")?;
-    if locked.rows_affected != 1 {
-        anyhow::bail!("job {id} not found");
-    }
-    pipeline_job::Entity::update_many()
-        .filter(pipeline_job::Column::Id.eq(id))
-        .col_expr(pipeline_job::Column::Log, Expr::value(log))
-        .col_expr(
-            pipeline_job::Column::LogLength,
-            Expr::value(i64::try_from(log.chars().count())?),
-        )
         .col_expr(
             pipeline_job::Column::UpdatedAt,
             Expr::value(chrono::Utc::now().naive_utc()),
         )
         .exec(&tx)
         .await
-        .context("db: replace job log")?;
-    job_log_chunk::Entity::delete_many()
-        .filter(job_log_chunk::Column::JobId.eq(id))
-        .exec(&tx)
-        .await
-        .context("db: delete replaced job log chunks")?;
+        .context("db: lock job for log replacement")?;
+    if locked.rows_affected != 1 {
+        anyhow::bail!("job {id} not found");
+    }
+    replace_attempt_log(&tx, id, log).await?;
     tx.commit()
         .await
         .context("db: commit job log replacement")?;
     Ok(())
+}
+
+/// Make `log` the whole log of the job's current attempt. The caller has
+/// written to the job's row in this transaction, so nobody appends meanwhile.
+///
+/// The text of earlier attempts ends at `log_kept` and is not touched: a
+/// reader that followed it keeps its offset. A job on its first attempt has
+/// none, and its log is the column alone.
+async fn replace_attempt_log(db: &impl ConnectionTrait, id: i64, log: &str) -> Result<()> {
+    let log = &*storable_output(log);
+    let kept = pipeline_job::Entity::find_by_id(id)
+        .select_only()
+        .column(pipeline_job::Column::LogKept)
+        .into_tuple::<i64>()
+        .one(db)
+        .await
+        .context("db: read what earlier attempts logged")?
+        .ok_or_else(|| anyhow::anyhow!("job {id} disappeared during log replacement"))?;
+    job_log_chunk::Entity::delete_many()
+        .filter(job_log_chunk::Column::JobId.eq(id))
+        .filter(job_log_chunk::Column::StartOffset.gte(kept))
+        .exec(db)
+        .await
+        .context("db: delete replaced job log chunks")?;
+    let mut update = pipeline_job::Entity::update_many().filter(pipeline_job::Column::Id.eq(id));
+    let length = if kept == 0 {
+        update = update.col_expr(pipeline_job::Column::Log, Expr::value(log));
+        i64::try_from(log.chars().count())?
+    } else {
+        write_log_chunks(db, id, kept, log).await?
+    };
+    update
+        .col_expr(pipeline_job::Column::LogLength, Expr::value(length))
+        .exec(db)
+        .await
+        .context("db: replace job log")?;
+    Ok(())
+}
+
+/// Store `text` as the job's log from the character `offset` on; the offset it
+/// ends at. The caller holds the job's row and writes the new length.
+async fn write_log_chunks(
+    db: &impl ConnectionTrait,
+    id: i64,
+    offset: i64,
+    text: &str,
+) -> Result<i64> {
+    // MySQL TEXT has a 64 KiB byte ceiling. Keep every row well below it,
+    // including for a single upload at the HTTP route's 8 MiB ceiling.
+    const MAX_CHUNK_BYTES: usize = 32 * 1024;
+    let mut end_offset = offset;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut bytes = rest.len().min(MAX_CHUNK_BYTES);
+        while !rest.is_char_boundary(bytes) {
+            bytes -= 1;
+        }
+        let part = &rest[..bytes];
+        let next = end_offset
+            .checked_add(i64::try_from(part.chars().count())?)
+            .context("job log character offset overflow")?;
+        job_log_chunk::ActiveModel {
+            job_id: Set(id),
+            start_offset: Set(end_offset),
+            end_offset: Set(next),
+            content: Set(part.to_owned()),
+        }
+        .insert(db)
+        .await
+        .context("db: insert job log chunk")?;
+        end_offset = next;
+        rest = &rest[bytes..];
+    }
+    Ok(end_offset)
 }
 
 /// Append one segment without reading or rewriting earlier log text.
@@ -868,31 +963,7 @@ async fn append_job_log_text<C: ConnectionTrait + TransactionTrait>(
         } else {
             format!("\n{text}")
         };
-        // MySQL TEXT has a 64 KiB byte ceiling. Keep every row well below it,
-        // including for a single upload at the HTTP route's 8 MiB ceiling.
-        const MAX_CHUNK_BYTES: usize = 32 * 1024;
-        let mut rest = content.as_str();
-        while !rest.is_empty() {
-            let mut bytes = rest.len().min(MAX_CHUNK_BYTES);
-            while !rest.is_char_boundary(bytes) {
-                bytes -= 1;
-            }
-            let part = &rest[..bytes];
-            let next = end_offset
-                .checked_add(i64::try_from(part.chars().count())?)
-                .context("job log character offset overflow")?;
-            job_log_chunk::ActiveModel {
-                job_id: Set(id),
-                start_offset: Set(end_offset),
-                end_offset: Set(next),
-                content: Set(part.to_owned()),
-            }
-            .insert(&tx)
-            .await
-            .context("db: insert job log chunk")?;
-            end_offset = next;
-            rest = &rest[bytes..];
-        }
+        end_offset = write_log_chunks(&tx, id, old_length, &content).await?;
     }
     pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(id))
@@ -1125,10 +1196,6 @@ pub async fn update_job_result(
     active.status = Set(status.to_string());
     active.exit_code = Set(exit_code);
     active.updated_at = Set(Some(chrono::Utc::now().naive_utc()));
-    if log.is_some() {
-        active.log = Set(log.map(|s| s.to_string()));
-        active.log_length = Set(i64::try_from(log.unwrap_or_default().chars().count())?);
-    }
     if started_at.is_some() {
         active.started_at = Set(started_at);
     }
@@ -1136,13 +1203,12 @@ pub async fn update_job_result(
         active.finished_at = Set(finished_at);
     }
     active.update(db).await.context("db: update job result")?;
-    if log.is_some() {
-        // As in `settle_job_if_active`: the column is the whole log now.
-        job_log_chunk::Entity::delete_many()
-            .filter(job_log_chunk::Column::JobId.eq(id))
-            .exec(db)
-            .await
-            .context("db: delete the streamed log a job result replaced")?;
+    if is_finished_pipeline_work(status) {
+        let at = finished_at.unwrap_or_else(|| chrono::Utc::now().naive_utc());
+        super::pipeline_step_ops::end_open_steps(db, &[id], at).await?;
+    }
+    if let Some(log) = log {
+        replace_attempt_log(db, id, log).await?;
     }
     Ok(())
 }
@@ -1333,7 +1399,7 @@ pub async fn try_update_stage(db: &impl ConnectionTrait, stage_id: i64) -> Resul
 /// stages after it, except one that runs after a failure
 /// ([`RUNS_AFTER_FAILURE_WHEN`]), and every such stage left with nothing to
 /// run. A stage that keeps one stays as it is, to be reached once the stages
-/// before it have finished ([`stage_reached_by`]).
+/// before it have finished ([`stage_is_reached`]).
 async fn skip_downstream_stages(db: &impl ConnectionTrait, failed_stage_id: i64) -> Result<()> {
     let Some(failed_stage) = get_stage_by_id(db, failed_stage_id).await? else {
         return Ok(());
@@ -1515,26 +1581,14 @@ async fn first_pending_job(
     runner_labels: &[String],
     accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
-    // Keep the capability boundary in the database query. Apart from being the
-    // narrowest place to enforce it, this prevents another repository's backlog
-    // from turning every poll into an instance-wide scan.
-    let candidates: Vec<pipeline_job::Model> = pending_jobs_query(repo_id)
-        .all(db)
-        .await
-        .context("db: find pending jobs")?;
-    first_runnable(db, candidates, runner_labels, accept).await
+    first_runnable(db, repo_id, runner_labels, 0, accept).await
 }
-
-/// How many pending jobs [`next_pending_job`] reads: a poll that passes a job
-/// over costs one bounded query more, however long the queue is.
-const PENDING_JOBS_LOOKED_PAST: u64 = 100;
 
 /// The first job after `after` — one the runner was just found unable to run —
 /// that `runner_labels` cover and `accept` takes, in the order of the queue.
 /// `accept` is asked only about jobs that could run now.
 ///
-/// It looks at the next [`PENDING_JOBS_LOOKED_PAST`] pending jobs and no
-/// further. Like every pick this is a candidate: the claim decides who gets it.
+/// Like every pick this is a candidate: the claim decides who gets it.
 pub async fn next_pending_job(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -1542,105 +1596,163 @@ pub async fn next_pending_job(
     after: i64,
     accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<Option<pipeline_job::Model>> {
-    let candidates = pending_jobs_after_query(repo_id, after)
-        .all(db)
-        .await
-        .context("db: find the pending jobs behind one")?;
-    Ok(first_runnable(db, candidates, runner_labels, accept)
+    Ok(first_runnable(db, repo_id, runner_labels, after, accept)
         .await?
         .0)
 }
 
-/// The first of `candidates`, which are in the order of the queue, that may run
-/// now, that `runner_labels` cover and `accept` takes, and the first such one
-/// it turned down.
+/// How many jobs a poll reads at first, and how many at most when none of those
+/// is for the runner. Nearly every poll ends in the first page.
+const FIRST_PAGE: u64 = 50;
+const LARGEST_PAGE: u64 = 1000;
+
+/// How many jobs that fit the runner are read whole at a time, past the first.
+const WHOLE_JOBS: usize = 100;
+
+/// What a poll reads of a pending job to tell whether it fits the runner. The
+/// rest of the row, the script and the steps among it, can be megabytes.
+#[derive(Debug, FromQueryResult)]
+struct QueuedJob {
+    id: i64,
+    stage_id: i64,
+    tags: Option<String>,
+    matrix_group: Option<String>,
+    matrix_max_parallel: Option<i32>,
+}
+
+/// The first pending job after `after`, in the order of the queue, that may run
+/// now, that `runner_labels` cover and `accept` takes, and the first such one it
+/// turned down.
+///
+/// The queue is read a page at a time and to its end: a job is not missed
+/// because many that are not this runner's stand before it (card_50e3a84d1a54).
 async fn first_runnable(
     db: &DatabaseConnection,
-    candidates: Vec<pipeline_job::Model>,
+    repo_id: i64,
     runner_labels: &[String],
+    mut after: i64,
     mut accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
     let mut declined = None;
-    if candidates.is_empty() {
-        return Ok((None, None));
-    }
+    // Whether a matrix with `max-parallel` may give out one more variant.
+    let mut has_room = std::collections::HashMap::<(i64, Option<String>), bool>::new();
+    let mut whole = 1;
+    let mut size = FIRST_PAGE;
+    loop {
+        let page: Vec<QueuedJob> = pending_jobs_page_query(repo_id, after, size)
+            .into_model::<QueuedJob>()
+            .all(db)
+            .await
+            .context("db: find pending jobs")?;
+        let last = page.last().map(|job| job.id);
+        let is_full = page.len() as u64 == size;
 
-    // A job of a later stage stays `pending` while the earlier stages run, so
-    // a busy pipeline keeps many candidates. Their stages are read once, for
-    // every candidate pipeline together, rather than three queries per job on
-    // every poll of every runner.
-    let mut stage_ids: Vec<i64> = candidates.iter().map(|job| job.stage_id).collect();
-    stage_ids.sort_unstable();
-    stage_ids.dedup();
-    let candidate_stages = pipeline_stage::Entity::find()
-        .filter(pipeline_stage::Column::Id.is_in(stage_ids))
-        .all(db)
-        .await
-        .context("db: load stages of pending jobs")?;
-    let mut pipeline_ids: Vec<i64> = candidate_stages
-        .iter()
-        .map(|stage| stage.pipeline_id)
-        .collect();
-    pipeline_ids.sort_unstable();
-    pipeline_ids.dedup();
-    let sibling_stages = pipeline_stage::Entity::find()
-        .filter(pipeline_stage::Column::PipelineId.is_in(pipeline_ids))
-        .all(db)
-        .await
-        .context("db: load stages of pending pipelines")?;
-    let stages_by_id: std::collections::HashMap<i64, &pipeline_stage::Model> = sibling_stages
-        .iter()
-        .map(|stage| (stage.id, stage))
-        .collect();
-
-    for job in candidates {
-        let Some(stage) = stages_by_id.get(&job.stage_id) else {
-            continue;
-        };
-        if !stage_reached_by(&job, stage, &sibling_stages) {
-            continue;
-        }
-        let job_tags = match decode_job_tags(job.tags.as_deref()) {
-            Ok(tags) => tags,
-            Err(error) => {
-                tracing::warn!(
-                    job_id = job.id,
-                    error = %error,
-                    "skipping pending job with malformed runner tags"
-                );
+        let mut fitting = Vec::new();
+        for job in page {
+            if !labels_cover(&job, runner_labels) {
                 continue;
             }
-        };
-
-        if uncovered_job_tags(&job_tags, runner_labels).is_empty() {
             // A matrix at its `max-parallel` keeps its next variant back; the
             // claim re-checks under the graph lock.
-            if !crate::ops::pipeline_matrix_ops::below_max_parallel(db, &job).await? {
-                continue;
+            if let Some(limit) = job.matrix_max_parallel {
+                let matrix = (job.stage_id, job.matrix_group);
+                let room = match has_room.get(&matrix) {
+                    Some(room) => *room,
+                    None => {
+                        let room = crate::ops::pipeline_matrix_ops::below_max_parallel(
+                            db,
+                            matrix.0,
+                            matrix.1.as_deref(),
+                            limit,
+                        )
+                        .await?;
+                        has_room.insert(matrix, room);
+                        room
+                    }
+                };
+                if !room {
+                    continue;
+                }
             }
-            if accept(&job) {
-                return Ok((Some(job), declined));
+            fitting.push(job.id);
+            if fitting.len() == whole {
+                let ids = std::mem::take(&mut fitting);
+                if let Some(job) = first_accepted(db, ids, &mut accept, &mut declined).await? {
+                    return Ok((Some(job), declined));
+                }
+                whole = WHOLE_JOBS;
             }
-            declined.get_or_insert(job);
         }
+        if let Some(job) = first_accepted(db, fitting, &mut accept, &mut declined).await? {
+            return Ok((Some(job), declined));
+        }
+
+        match last {
+            Some(last) if is_full => after = last,
+            _ => return Ok((None, declined)),
+        }
+        size = (size * 4).min(LARGEST_PAGE);
     }
-    Ok((None, declined))
 }
 
-/// Pending, unassigned jobs of one repository whose stage and pipeline would
-/// let them run, oldest first.
+/// Whether `runner_labels` cover what `job` asks of its runner. A job whose tags
+/// cannot be read is nobody's.
+fn labels_cover(job: &QueuedJob, runner_labels: &[String]) -> bool {
+    match decode_job_tags(job.tags.as_deref()) {
+        Ok(tags) => uncovered_job_tags(&tags, runner_labels).is_empty(),
+        Err(error) => {
+            tracing::warn!(
+                job_id = job.id,
+                error = %error,
+                "skipping pending job with malformed runner tags"
+            );
+            false
+        }
+    }
+}
+
+/// The first of the jobs `ids` that `accept` takes; the first one it does not
+/// goes to `declined`, unless there is one already. A job somebody took since
+/// the page was read is passed over.
+async fn first_accepted(
+    db: &DatabaseConnection,
+    ids: Vec<i64>,
+    accept: &mut impl FnMut(&pipeline_job::Model) -> bool,
+    declined: &mut Option<pipeline_job::Model>,
+) -> Result<Option<pipeline_job::Model>> {
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let jobs = pipeline_job::Entity::find()
+        .filter(pipeline_job::Column::Id.is_in(ids))
+        .filter(pipeline_job::Column::Status.eq("pending"))
+        .order_by_asc(pipeline_job::Column::Id)
+        .all(db)
+        .await
+        .context("db: read the jobs that fit a runner")?;
+    for job in jobs {
+        if accept(&job) {
+            return Ok(Some(job));
+        }
+        declined.get_or_insert(job);
+    }
+    Ok(None)
+}
+
+/// Pending, unassigned jobs of one repository that may run now, oldest first:
+/// every rule but the runner's own is asked here, so that a page of the queue
+/// holds jobs to hand out and not jobs to pass over.
 ///
 /// A stage that waits for a person (`manual`, `waiting_approval`) or was
 /// `canceled` holds its jobs back, and so does a pipeline that has left
-/// `pending`/`running`. Those are filtered here rather than per job afterwards
-/// so the poll reads only rows it may hand out; what is left for Rust is the
-/// stage order, which needs the job's sibling stages. A pipeline that waits for
+/// `pending`/`running`; a job of a stage that is not reached yet waits for the
+/// ones before it ([`stage_is_reached`]). A pipeline that waits for
 /// its concurrency group holds every job back (`pipeline_concurrency_ops`); the
 /// claim need not ask again, because a turn that has come is not taken back.
 ///
-/// The `(status, runner_id)` index on `pipeline_jobs` lets the engine start
-/// from the handful of pending jobs instead of walking every pipeline the
-/// repository ever ran; `query_plan_tests` holds it to that.
+/// The `(repo_id, status, id)` index on `pipeline_jobs` gives the engine the
+/// repository's pending jobs and nothing else, in the order of the queue;
+/// `query_plan_tests` holds it to that.
 ///
 /// A placeholder for a matrix decided at run time is not among them: it is
 /// replaced by its variants, never run (see `pipeline_matrix_ops`). Nor is a
@@ -1652,12 +1764,24 @@ pub(crate) fn pending_jobs_query(repo_id: i64) -> Select<pipeline_job::Entity> {
         .filter(pipeline_job::Column::DeferredCondition.is_null())
 }
 
-/// The [`PENDING_JOBS_LOOKED_PAST`] jobs of [`pending_jobs_query`] behind the
-/// job `after`.
-pub(crate) fn pending_jobs_after_query(repo_id: i64, after: i64) -> Select<pipeline_job::Entity> {
+/// The first `size` jobs of [`pending_jobs_query`] after the job `after`, as
+/// [`QueuedJob`].
+pub(crate) fn pending_jobs_page_query(
+    repo_id: i64,
+    after: i64,
+    size: u64,
+) -> Select<pipeline_job::Entity> {
     pending_jobs_query(repo_id)
+        .select_only()
+        .columns([
+            pipeline_job::Column::Id,
+            pipeline_job::Column::StageId,
+            pipeline_job::Column::Tags,
+            pipeline_job::Column::MatrixGroup,
+            pipeline_job::Column::MatrixMaxParallel,
+        ])
         .filter(pipeline_job::Column::Id.gt(after))
-        .limit(PENDING_JOBS_LOOKED_PAST)
+        .limit(size)
 }
 
 /// [`pending_jobs_query`] with the matrix placeholders and held jobs still in
@@ -1674,35 +1798,47 @@ pub(crate) fn active_pending_jobs_query(repo_id: i64) -> Select<pipeline_job::En
         )
         .filter(pipeline_job::Column::Status.eq("pending"))
         .filter(pipeline_job::Column::RunnerId.is_null())
-        .filter(pipeline::Column::RepoId.eq(repo_id))
+        .filter(pipeline_job::Column::RepoId.eq(repo_id))
         .filter(pipeline::Column::Status.is_in(["pending", "running"]))
         .filter(pipeline_stage::Column::Status.is_not_in([
             "manual",
             "waiting_approval",
             "canceled",
         ]))
+        .filter(stage_is_reached())
         .filter(crate::ops::pipeline_concurrency_ops::has_its_turn())
         .order_by_asc(pipeline_job::Column::Id)
 }
 
-/// Whether `job`'s stage is reached: every stage that comes before it in its
+/// The condition, on a row of `pipeline_jobs` beside its `pipeline_stages` row,
+/// that the job's stage is reached: every stage that comes before it in its
 /// pipeline succeeded — or, for a job that runs after a failure
-/// ([`RUNS_AFTER_FAILURE_WHEN`]), every one of them has finished, whatever
-/// its outcome.
-pub(crate) fn stage_reached_by(
-    job: &pipeline_job::Model,
-    stage: &pipeline_stage::Model,
-    stages: &[pipeline_stage::Model],
-) -> bool {
-    let mut earlier = stages
-        .iter()
-        .filter(|candidate| candidate.pipeline_id == stage.pipeline_id)
-        .filter(|candidate| candidate.stage_order < stage.stage_order);
-    if job.when_condition == RUNS_AFTER_FAILURE_WHEN {
-        earlier.all(|candidate| is_finished_pipeline_work(&candidate.status))
-    } else {
-        earlier.all(|candidate| candidate.status == "success")
-    }
+/// ([`RUNS_AFTER_FAILURE_WHEN`]), every one of them has finished, whatever its
+/// outcome.
+fn stage_is_reached() -> SimpleExpr {
+    let earlier = Alias::new("earlier_stage");
+    let status = || Expr::col((earlier.clone(), pipeline_stage::Column::Status));
+    let mut unfinished = sea_query::Query::select();
+    unfinished
+        .column((earlier.clone(), pipeline_stage::Column::Id))
+        .from_as(pipeline_stage::Entity, earlier.clone())
+        .and_where(
+            Expr::col((earlier.clone(), pipeline_stage::Column::PipelineId))
+                .equals((pipeline_stage::Entity, pipeline_stage::Column::PipelineId)),
+        )
+        .and_where(
+            Expr::col((earlier.clone(), pipeline_stage::Column::StageOrder)).lt(Expr::col((
+                pipeline_stage::Entity,
+                pipeline_stage::Column::StageOrder,
+            ))),
+        )
+        .and_where(status().ne("success"))
+        .and_where(
+            pipeline_job::Column::WhenCondition
+                .ne(RUNS_AFTER_FAILURE_WHEN)
+                .or(status().is_in(ACTIVE_WORK_STATUSES)),
+        );
+    Expr::exists(unfinished).not()
 }
 
 #[cfg(test)]
@@ -1868,10 +2004,10 @@ mod job_tag_matching_tests {
     }
 
     /// card_201c1acaec2e: past a job a runner cannot run, the next one it can
-    /// is found in the order of the queue, by the same rules as the first, and
-    /// without reading the whole queue.
+    /// is found in the order of the queue, by the same rules as the first,
+    /// however many are in between (card_50e3a84d1a54).
     #[tokio::test]
-    async fn the_next_job_is_looked_for_in_order_and_not_without_end() {
+    async fn the_next_job_is_looked_for_in_order_to_the_end_of_the_queue() {
         let (db, first) = setup_with_job(None).await;
         let stage_id = get_job(&db, first).await.unwrap().unwrap().stage_id;
         let add = |name: String, tags: Option<&'static str>| {
@@ -1888,7 +2024,7 @@ mod job_tag_matching_tests {
         };
         let tagged = add("tagged".into(), Some(r#"["gpu"]"#)).await;
         let mut old = Vec::new();
-        for index in 0..PENDING_JOBS_LOOKED_PAST - 2 {
+        for index in 0..260 {
             old.push(add(format!("new-only-{index}"), None).await);
         }
         let within = add("within".into(), None).await;
@@ -1919,14 +2055,160 @@ mod job_tag_matching_tests {
 
         let mut refused = old.clone();
         refused.push(within);
-        let (job, _) = next(first, refused).await;
-        assert_eq!(job, None, "`beyond` is past the bound");
+        let (job, _) = next(first, refused.clone()).await;
+        assert_eq!(job, Some(beyond));
+        refused.push(beyond);
+        assert_eq!(next(first, refused).await.0, None);
         assert_eq!(next(within, Vec::new()).await.0, Some(beyond));
 
         let other_repository = next_pending_job(&db, 2, &[], first, |_| true)
             .await
             .expect("look in another repository");
         assert!(other_repository.is_none());
+    }
+
+    /// `count` more rows like row `like` of `table`, as rows 1001, 1002 and on.
+    /// `changed` gives a column another value; `n.i` in it is the row's number,
+    /// from 1.
+    async fn copies(
+        db: &DatabaseConnection,
+        table: &str,
+        like: i64,
+        count: usize,
+        changed: &[(&str, &str)],
+    ) {
+        let columns: Vec<String> = db
+            .query_all(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                format!("SELECT name FROM pragma_table_info('{table}')"),
+            ))
+            .await
+            .expect("list columns")
+            .iter()
+            .map(|row| row.try_get("", "name").expect("column name"))
+            .collect();
+        let values: Vec<String> = columns
+            .iter()
+            .map(|column| {
+                let changed = changed.iter().find(|(name, _)| name == column);
+                match changed {
+                    Some((_, value)) => (*value).to_owned(),
+                    None if column == "id" => "1000 + n.i".to_string(),
+                    None => format!("source.\"{column}\""),
+                }
+            })
+            .collect();
+        let columns: Vec<String> = columns.iter().map(|name| format!("\"{name}\"")).collect();
+        db.execute_unprepared(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count}) \
+             INSERT INTO {table} ({}) SELECT {} FROM {table} AS source, n WHERE source.id = {like}",
+            columns.join(", "),
+            values.join(", "),
+        ))
+        .await
+        .expect("copy a row");
+    }
+
+    /// The statements `db` sends from now on.
+    fn sent_by(db: &mut DatabaseConnection) -> std::sync::Arc<std::sync::Mutex<Vec<Statement>>> {
+        let sent = std::sync::Arc::<std::sync::Mutex<Vec<Statement>>>::default();
+        let sink = std::sync::Arc::clone(&sent);
+        db.set_metric_callback(move |info| sink.lock().unwrap().push(info.statement.clone()));
+        sent
+    }
+
+    /// card_50e3a84d1a54: a poll names no list of the whole backlog to the
+    /// database — past 65 535 stages PostgreSQL refused it, and every runner of
+    /// the repository got a `500` — and yet finds the one job behind it.
+    #[tokio::test]
+    async fn a_poll_reads_a_long_backlog_in_parts_and_to_its_end() {
+        const BACKLOG: usize = 2500;
+        let (mut db, first) = setup_with_job(Some(r#"["gpu"]"#)).await;
+        let stage = get_job(&db, first).await.unwrap().unwrap().stage_id;
+        let pipeline = get_stage_by_id(&db, stage)
+            .await
+            .unwrap()
+            .unwrap()
+            .pipeline_id;
+        copies(&db, "pipelines", pipeline, BACKLOG, &[]).await;
+        let own = ("pipeline_id", "1000 + n.i");
+        copies(&db, "pipeline_stages", stage, BACKLOG, &[own]).await;
+        let last = format!("CASE WHEN n.i = {BACKLOG} THEN NULL ELSE source.tags END");
+        let own = ("stage_id", "1000 + n.i");
+        copies(
+            &db,
+            "pipeline_jobs",
+            first,
+            BACKLOG,
+            &[own, ("tags", &last)],
+        )
+        .await;
+        let sent = sent_by(&mut db);
+
+        let found = find_pending_job_matching_labels(&db, 1, &[])
+            .await
+            .expect("poll for work")
+            .map(|job| job.id);
+        assert_eq!(found, Some(1000 + BACKLOG as i64));
+
+        // The same jobs, held for what they need.
+        db.execute_unprepared("UPDATE pipeline_jobs SET deferred_condition = '{}'")
+            .await
+            .expect("hold the jobs");
+        // Before one of them a stage has not finished.
+        db.execute_unprepared(&format!(
+            "INSERT INTO pipeline_stages (pipeline_id, name, stage_order, status) \
+             VALUES ({pipeline}, 'before', -1, 'running')"
+        ))
+        .await
+        .expect("put a stage before the first");
+        let held = crate::ops::pipeline_condition_ops::ready_deferred_conditions(&db, 1)
+            .await
+            .expect("look for held jobs");
+        assert_eq!(held.len(), BACKLOG);
+        assert!(held.iter().all(|job| job.id != first));
+
+        for statement in sent.lock().unwrap().iter() {
+            let bound = statement.values.as_ref().map_or(0, |values| values.0.len());
+            assert!(bound <= 200, "{bound} values in {}", statement.sql);
+        }
+    }
+
+    /// A matrix at its `max-parallel` is counted once for a poll, not once for
+    /// every variant that waits.
+    #[tokio::test]
+    async fn a_full_matrix_is_counted_once_and_what_follows_it_runs() {
+        let (mut db, first) = setup_with_job(None).await;
+        let stage = get_job(&db, first).await.unwrap().unwrap().stage_id;
+        crate::ops::pipeline_matrix_ops::set_matrix_membership(&db, first, "m", false, Some(1))
+            .await
+            .expect("make it a variant");
+        copies(&db, "pipeline_jobs", first, 300, &[]).await;
+        db.execute_unprepared(&format!(
+            "UPDATE pipeline_jobs SET status = 'running' WHERE id = {first}"
+        ))
+        .await
+        .expect("run the first variant");
+        let after = create_job(
+            &db, stage, "after", "true", None, None, None, None, None, None, false, None, None,
+            None,
+        )
+        .await
+        .expect("create the job behind the matrix");
+        let sent = sent_by(&mut db);
+
+        let found = find_pending_job_matching_labels(&db, 1, &[])
+            .await
+            .expect("poll for work")
+            .map(|job| job.id);
+        assert_eq!(found, Some(after.id));
+        let counts = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|statement| statement.sql.contains("COUNT("))
+            .count();
+        assert_eq!(counts, 1, "one matrix");
     }
 
     #[tokio::test]
@@ -2052,7 +2334,7 @@ pub async fn find_interrupted_pipelines(
     created_before: chrono::NaiveDateTime,
 ) -> Result<Vec<pipeline::Model>> {
     pipeline::Entity::find()
-        .filter(pipeline::Column::Status.is_in(["pending", "running"]))
+        .filter(pipeline::Column::Status.is_in(RUNNABLE_PIPELINE_STATUSES))
         .filter(pipeline::Column::CreatedAt.lte(created_before))
         .order_by_asc(pipeline::Column::Id)
         .all(db)
@@ -2079,25 +2361,53 @@ pub async fn touch_running_job(db: &impl ConnectionTrait, job_id: i64) -> Result
     Ok(result.rows_affected == 1)
 }
 
-/// Refresh every running job owned by a runner that just heartbeated.
+/// Refresh the running jobs of a runner that just heartbeated: the ones it
+/// holds, as `(id, attempt)`, and no other. They are locked by id, whatever
+/// order the runner names them in ([`lock_pipeline_for_transition`]).
 ///
 /// `assigned` is deliberately excluded: a live runner that accepted work but
 /// never started it must still hit the watchdog's assignment deadline.
-pub async fn touch_running_jobs_for_runner(
+pub async fn touch_held_jobs(
     db: &impl ConnectionTrait,
     runner_id: i64,
-) -> Result<u64> {
-    let result = pipeline_job::Entity::update_many()
+    held: &[(i64, Option<i64>)],
+) -> Result<()> {
+    let mut held = held.to_vec();
+    held.sort_unstable();
+    for (job_id, attempt) in &held {
+        let mut touch = pipeline_job::Entity::update_many()
+            .filter(pipeline_job::Column::Id.eq(*job_id))
+            .filter(pipeline_job::Column::RunnerId.eq(Some(runner_id)))
+            .filter(pipeline_job::Column::Status.eq("running"))
+            .col_expr(
+                pipeline_job::Column::UpdatedAt,
+                Expr::value(chrono::Utc::now().naive_utc()),
+            );
+        if let Some(attempt) = attempt {
+            touch = touch.filter(pipeline_job::Column::Attempt.eq(*attempt));
+        }
+        touch.exec(db).await.context("db: touch held job")?;
+    }
+    Ok(())
+}
+
+/// The unfinished jobs a runner was given, `silent_since` narrowing them to
+/// those nothing has been heard of since then.
+pub async fn open_jobs_of_runner(
+    db: &impl ConnectionTrait,
+    runner_id: i64,
+    silent_since: Option<chrono::NaiveDateTime>,
+) -> Result<Vec<pipeline_job::Model>> {
+    let mut open = pipeline_job::Entity::find()
         .filter(pipeline_job::Column::RunnerId.eq(Some(runner_id)))
-        .filter(pipeline_job::Column::Status.eq("running"))
-        .col_expr(
-            pipeline_job::Column::UpdatedAt,
-            Expr::value(chrono::Utc::now().naive_utc()),
-        )
-        .exec(db)
+        .filter(pipeline_job::Column::Status.is_in(["assigned", "running"]))
+        .order_by_asc(pipeline_job::Column::Id);
+    if let Some(silent_since) = silent_since {
+        open = open.filter(pipeline_job::Column::UpdatedAt.lte(silent_since));
+    }
+    open.all(db)
         .await
-        .context("db: touch runner jobs")?;
-    Ok(result.rows_affected)
+        .context("db: list the jobs a runner holds")
 }
 
 /// The trigger an agent run's pipeline carries (`rg_core::ci::AGENT_RUN_EVENT`).
@@ -2134,25 +2444,119 @@ pub async fn fail_agent_run_jobs<C: ConnectionTrait + TransactionTrait>(
         if pipeline.trigger_type != AGENT_RUN_TRIGGER {
             continue;
         }
-        append_job_log_text(db, job.id, AGENT_JOB_LOST_NOTICE, true).await?;
-        settle_pipeline_chain_in_transaction(db, pipeline.id, "failed", None).await?;
+        // The pipeline before the job whose log is written, and as it is now:
+        // one that ended in the meantime was not stopped here.
+        let pipeline = lock_pipeline_for_transition(db, pipeline.id, "a lost agent job").await?;
+        if is_active_pipeline_work(&pipeline.status) {
+            append_job_log_text(db, job.id, AGENT_JOB_LOST_NOTICE, true).await?;
+            settle_pipeline_chain_in_transaction(db, pipeline.id, "failed", None).await?;
+        }
         failed.push(job.id);
     }
     Ok(failed)
 }
 
-/// Reset a stuck job back to pending, unassigning the runner. A job of an
-/// agent run is failed instead ([`fail_agent_run_jobs`]).
-pub async fn reset_stuck_job(db: &DatabaseConnection, job_id: i64) -> Result<()> {
-    if let Some(job) = get_job(db, job_id).await? {
-        let txn = db.begin().await.context("db: begin stuck job reset")?;
-        let failed = fail_agent_run_jobs(&txn, std::slice::from_ref(&job)).await?;
-        txn.commit().await.context("db: commit stuck job reset")?;
-        if !failed.is_empty() {
-            return Ok(());
-        }
+/// The pipeline of job `job_id`, to name in a condition.
+pub(crate) fn pipeline_id_of_job(job_id: i64) -> SelectStatement {
+    let stage = Query::select()
+        .column(pipeline_job::Column::StageId)
+        .from(pipeline_job::Entity)
+        .and_where(pipeline_job::Column::Id.eq(job_id))
+        .to_owned();
+    Query::select()
+        .column(pipeline_stage::Column::PipelineId)
+        .from(pipeline_stage::Entity)
+        .and_where(pipeline_stage::Column::Id.in_subquery(stage))
+        .to_owned()
+}
+
+/// The pipeline of job `job_id` when it is an agent run's; what [`requeue_job`]
+/// locks before the job.
+async fn agent_pipeline_of_job(db: &impl ConnectionTrait, job_id: i64) -> Result<Option<i64>> {
+    pipeline::Entity::find()
+        .select_only()
+        .column(pipeline::Column::Id)
+        .filter(pipeline::Column::TriggerType.eq(AGENT_RUN_TRIGGER))
+        .filter(pipeline::Column::Id.in_subquery(pipeline_id_of_job(job_id)))
+        .into_tuple()
+        .one(db)
+        .await
+        .context("db: look for the agent run's pipeline a job is of")
+}
+
+/// How many bytes of the job's log the step logs of one interrupted attempt may
+/// take: what one attempt may print altogether (`rg_process::MAX_JOB_LOG_BYTES`).
+const STEP_LOGS_KEPT_PER_ATTEMPT: usize = 2 * 1024 * 1024;
+
+/// How many bytes the log of all interrupted attempts together may take, with
+/// every heading in it. A job a crashing server keeps starting over must not
+/// fill the database with it.
+const LOG_KEPT_OF_ALL_ATTEMPTS: usize = 8 * 1024 * 1024;
+
+/// The end of a kept log that reached its limit. Nothing is kept after it.
+const LOG_LIMIT_NOTICE: &str =
+    "\n[plombir-git] The log of this job's interrupted attempts is at its limit of 8 MiB. The \
+     rest of it is left out, and so is the log of every later attempt that is interrupted.\n";
+
+/// How much is kept before [`LOG_LIMIT_NOTICE`]: the room for the notice is
+/// never given to anything else. So a kept log longer than this ends with it.
+const LOG_KEPT_BEFORE_NOTICE: usize = LOG_KEPT_OF_ALL_ATTEMPTS - LOG_LIMIT_NOTICE.len();
+
+/// Put an `assigned` or `running` job that is still what `held` says back in
+/// the queue, with no runner. Whether there was one to put back.
+///
+/// The next attempt runs on the same row, and it replaces the log and starts
+/// the steps over. So what this attempt left moves out of its way first, in
+/// the same transaction: the job's log stays where it is, the logs of its
+/// steps follow, then a line that says the attempt was interrupted, and all of
+/// it lies before `log_kept` from then on. The heading comes after the text
+/// and not above it, because a page that follows the log reads on from an
+/// offset, and nothing it has read may move.
+///
+/// A job of an agent run is failed instead ([`fail_agent_run_jobs`]), and
+/// counts as not put back. That ends its pipeline, which `agent_pipeline`
+/// ([`agent_pipeline_of_job`]) names, so that it is locked before the job
+/// ([`lock_pipeline_for_transition`]).
+async fn requeue_job<C: ConnectionTrait + TransactionTrait>(
+    tx: &C,
+    job_id: i64,
+    agent_pipeline: Option<i64>,
+    held: Condition,
+) -> Result<bool> {
+    if let Some(pipeline_id) = agent_pipeline {
+        lock_pipeline_for_transition(tx, pipeline_id, "agent job hand-back").await?;
     }
-    let now = chrono::Utc::now().naive_utc();
+    // The first statement writes: it takes the row's lock, and on SQLite the
+    // write lock before anything was read.
+    let locked = pipeline_job::Entity::update_many()
+        .filter(pipeline_job::Column::Id.eq(job_id))
+        .filter(pipeline_job::Column::Status.is_in(["assigned", "running"]))
+        .filter(held)
+        .col_expr(
+            pipeline_job::Column::LogLength,
+            Expr::col(pipeline_job::Column::LogLength).add(1),
+        )
+        .exec(tx)
+        .await
+        .context("db: lock the job to hand back")?;
+    if locked.rows_affected != 1 {
+        return Ok(false);
+    }
+    let mut job = get_job(tx, job_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("job {job_id} disappeared while it was handed back"))?;
+    job.log_length -= 1;
+    set_job_log_length(tx, job_id, job.log_length).await?;
+    if !fail_agent_run_jobs(tx, std::slice::from_ref(&job))
+        .await?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    if job.status == "running" {
+        keep_attempt_log(tx, &job).await?;
+    }
+    super::pipeline_step_ops::reset_job_steps(tx, job_id).await?;
     pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(job_id))
         .col_expr(pipeline_job::Column::Status, Expr::value("pending"))
@@ -2164,10 +2568,167 @@ pub async fn reset_stuck_job(db: &DatabaseConnection, job_id: i64) -> Result<()>
             pipeline_job::Column::MaskSecretsEncrypted,
             Expr::value(Option::<String>::None),
         )
-        .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now))
+        .col_expr(
+            pipeline_job::Column::UpdatedAt,
+            Expr::value(chrono::Utc::now().naive_utc()),
+        )
+        .exec(tx)
+        .await
+        .context("db: hand the job back to the queue")?;
+    Ok(true)
+}
+
+async fn set_job_log_length(db: &impl ConnectionTrait, job_id: i64, length: i64) -> Result<()> {
+    pipeline_job::Entity::update_many()
+        .filter(pipeline_job::Column::Id.eq(job_id))
+        .col_expr(pipeline_job::Column::LogLength, Expr::value(length))
         .exec(db)
         .await
-        .context("db: reset stuck job")?;
+        .context("db: write job log length")?;
+    Ok(())
+}
+
+/// Close the log of the attempt `job` was on; see [`requeue_job`]. An attempt
+/// that printed nothing leaves nothing, and neither does one whose job has a
+/// kept log at its limit.
+async fn keep_attempt_log(db: &impl ConnectionTrait, job: &pipeline_job::Model) -> Result<()> {
+    let steps = pipeline_job_step::Entity::find()
+        .filter(pipeline_job_step::Column::JobId.eq(job.id))
+        .filter(pipeline_job_step::Column::Log.is_not_null())
+        .order_by_asc(pipeline_job_step::Column::Number)
+        .all(db)
+        .await
+        .context("db: read the step logs of an interrupted attempt")?;
+    if job.log_length <= job.log_kept && steps.is_empty() {
+        return Ok(());
+    }
+    let kept_before = usize::try_from(job.log_kept_bytes)?;
+    if kept_before > LOG_KEPT_BEFORE_NOTICE {
+        return replace_attempt_log(db, job.id, "").await;
+    }
+    let room = LOG_KEPT_BEFORE_NOTICE - kept_before;
+
+    let mut text = own_log_of_attempt(db, job, room).await?;
+    let own = text.len();
+    if job.log_length > 0 {
+        text.push('\n');
+    }
+    let attempt = job.attempt.max(1);
+    let mut room_for_steps = STEP_LOGS_KEPT_PER_ATTEMPT;
+    for step in &steps {
+        let log = step.log.as_deref().unwrap_or_default();
+        if log.is_empty() {
+            continue;
+        }
+        // A step says why it failed at its end.
+        let mut cut = log.len().saturating_sub(room_for_steps);
+        while !log.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let log_end = &log[cut..];
+        room_for_steps -= log_end.len();
+        text.push_str(&format!(
+            "[plombir-git] Attempt {attempt}, step {} ({}), {}{}:\n",
+            step.number,
+            step.name,
+            step.status,
+            if cut > 0 { ", the end of its log" } else { "" },
+        ));
+        text.push_str(log_end);
+        if !log_end.is_empty() && !log_end.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    text.push_str(&format!(
+        "[plombir-git] Attempt {attempt} was interrupted; the job runs again from the start.\n"
+    ));
+
+    let mut end_of_text = text.len();
+    if end_of_text > room {
+        end_of_text = room;
+        while !text.is_char_boundary(end_of_text) {
+            end_of_text -= 1;
+        }
+        text.truncate(end_of_text);
+        text.push_str(LOG_LIMIT_NOTICE);
+    }
+    let end = if end_of_text >= own {
+        // All the attempt has logged itself stays where it is stored.
+        write_log_chunks(db, job.id, job.log_length, &text[own..]).await?
+    } else {
+        replace_attempt_log(db, job.id, &text).await?;
+        job.log_kept + i64::try_from(text.chars().count())?
+    };
+    pipeline_job::Entity::update_many()
+        .filter(pipeline_job::Column::Id.eq(job.id))
+        .col_expr(pipeline_job::Column::LogLength, Expr::value(end))
+        .col_expr(pipeline_job::Column::LogKept, Expr::value(end))
+        .col_expr(
+            pipeline_job::Column::LogKeptBytes,
+            Expr::value(i64::try_from(kept_before + text.len())?),
+        )
+        .exec(db)
+        .await
+        .context("db: keep the log of an interrupted attempt")?;
+    Ok(())
+}
+
+/// What the attempt `job` is on has put into the job's log so far: all of it, or
+/// more than `enough` bytes of it.
+async fn own_log_of_attempt(
+    db: &impl ConnectionTrait,
+    job: &pipeline_job::Model,
+    enough: usize,
+) -> Result<String> {
+    // Only the first attempt has something in the column.
+    let mut text = match &job.log {
+        Some(log) if job.log_kept == 0 => log.clone(),
+        _ => String::new(),
+    };
+    // A character is a byte at least, so what begins this far is not needed.
+    let enough = job.log_kept.saturating_add(i64::try_from(enough)?);
+    let chunks = job_log_chunk::Entity::find()
+        .filter(job_log_chunk::Column::JobId.eq(job.id))
+        .filter(job_log_chunk::Column::StartOffset.gte(job.log_kept))
+        .filter(job_log_chunk::Column::StartOffset.lte(enough))
+        .order_by_asc(job_log_chunk::Column::StartOffset)
+        .all(db)
+        .await
+        .context("db: read the log of an interrupted attempt")?;
+    for chunk in chunks {
+        text.push_str(&chunk.content);
+    }
+    Ok(text)
+}
+
+/// [`requeue_job`] in a transaction of its own.
+async fn requeue_job_alone(db: &DatabaseConnection, job_id: i64, held: Condition) -> Result<bool> {
+    crate::contention::retry_transaction("hand a job back to the queue", || async {
+        // Read ahead of the transaction, whose first statement writes.
+        let agent_pipeline = agent_pipeline_of_job(db, job_id).await?;
+        let tx = db.begin().await.context("db: begin job hand-back")?;
+        match requeue_job(&tx, job_id, agent_pipeline, held.clone()).await {
+            Ok(handed_back) => {
+                tx.commit().await.context("db: commit job hand-back")?;
+                Ok(handed_back)
+            }
+            Err(error) => {
+                if let Err(rollback) = tx.rollback().await {
+                    tracing::error!(job_id, error = %format!("{rollback:#}"), "a job hand-back could not be rolled back");
+                }
+                Err(error)
+            }
+        }
+    })
+    .await
+}
+
+/// Reset a stuck job back to pending, unassigning the runner. A job of an
+/// agent run is failed instead ([`fail_agent_run_jobs`]).
+///
+/// One that has settled since the watchdog listed it is left as it ended.
+pub async fn reset_stuck_job(db: &DatabaseConnection, job_id: i64) -> Result<()> {
+    requeue_job_alone(db, job_id, Condition::all()).await?;
     Ok(())
 }
 
@@ -2177,45 +2738,33 @@ pub async fn reset_stuck_job(db: &DatabaseConnection, job_id: i64) -> Result<()>
 /// a job id but no `runners` row to key on — the embedded runner, which is not
 /// registered anywhere and so cannot be swept by runner id (card_34368880dc20).
 ///
-/// Unlike [`reset_stuck_job`] the status is part of the `WHERE`: the watchdog
-/// acts on a row nobody has touched for ten minutes, while this one races the
-/// job it is interrupting. A cancellation or a finish that landed a moment
-/// earlier already settled the row, and reviving it as `pending` would hand a
-/// finished job back to be run a second time. Returns whether the row was still
-/// active and therefore handed back.
-pub async fn hand_back_active_job<C: ConnectionTrait + TransactionTrait>(
-    db: &C,
-    job_id: i64,
+/// It races the job it is interrupting. A cancellation or a finish that landed a
+/// moment earlier already settled the row, and reviving it as `pending` would
+/// hand a finished job back to be run a second time. Returns whether the row was
+/// still active and therefore handed back.
+pub async fn hand_back_active_job(db: &DatabaseConnection, job_id: i64) -> Result<bool> {
+    requeue_job_alone(db, job_id, Condition::all()).await
+}
+
+/// Put `job`, handed out and never started, back in the queue. Nothing of it
+/// has run, so handing it out again runs it once. Whether it still was that.
+pub async fn hand_back_unstarted_job(
+    db: &DatabaseConnection,
+    job: &pipeline_job::Model,
 ) -> Result<bool> {
-    if let Some(job) = get_job(db, job_id)
-        .await?
-        .filter(|job| ["assigned", "running"].contains(&job.status.as_str()))
-    {
-        if !fail_agent_run_jobs(db, std::slice::from_ref(&job))
-            .await?
-            .is_empty()
-        {
-            return Ok(false);
-        }
-    }
-    let now = chrono::Utc::now().naive_utc();
-    let result = pipeline_job::Entity::update_many()
-        .filter(pipeline_job::Column::Id.eq(job_id))
-        .filter(pipeline_job::Column::Status.is_in(["assigned", "running"]))
-        .col_expr(pipeline_job::Column::Status, Expr::value("pending"))
-        .col_expr(
-            pipeline_job::Column::RunnerId,
-            Expr::value(sea_orm::Value::BigInt(None)),
-        )
-        .col_expr(
-            pipeline_job::Column::MaskSecretsEncrypted,
-            Expr::value(Option::<String>::None),
-        )
-        .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now))
-        .exec(db)
-        .await
-        .context("db: hand active job back to the pool")?;
-    Ok(result.rows_affected == 1)
+    requeue_job_alone(db, job.id, same_attempt(job).add(status_is("assigned"))).await
+}
+
+/// The attempt of `job` as it was read: the same runner, the same hand-out. No
+/// row is that of a job nobody was given, whose `runner_id` equals nothing.
+pub(super) fn same_attempt(job: &pipeline_job::Model) -> Condition {
+    Condition::all()
+        .add(pipeline_job::Column::RunnerId.eq(job.runner_id))
+        .add(pipeline_job::Column::Attempt.eq(job.attempt))
+}
+
+fn status_is(status: &str) -> SimpleExpr {
+    pipeline_job::Column::Status.eq(status)
 }
 
 /// Find offline runners: online/busy but no heartbeat within threshold.
@@ -2245,32 +2794,74 @@ pub async fn reset_runner_jobs<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     runner_id: i64,
 ) -> Result<u64> {
-    let held = pipeline_job::Entity::find()
-        .filter(pipeline_job::Column::RunnerId.eq(Some(runner_id)))
-        .filter(pipeline_job::Column::Status.is_in(["assigned", "running"]))
-        .all(db)
-        .await
-        .context("db: list the jobs a runner holds")?;
-    let failed = fail_agent_run_jobs(db, &held).await?;
-    let now = chrono::Utc::now().naive_utc();
-    let result = pipeline_job::Entity::update_many()
-        .filter(pipeline_job::Column::RunnerId.eq(Some(runner_id)))
-        .filter(pipeline_job::Column::Status.is_in(["assigned", "running"]))
-        .filter(pipeline_job::Column::Id.is_not_in(failed))
-        .col_expr(pipeline_job::Column::Status, Expr::value("pending"))
-        .col_expr(
-            pipeline_job::Column::RunnerId,
-            Expr::value(sea_orm::Value::BigInt(None)),
-        )
-        .col_expr(
-            pipeline_job::Column::MaskSecretsEncrypted,
-            Expr::value(Option::<String>::None),
-        )
-        .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now))
-        .exec(db)
-        .await
-        .context("db: reset runner jobs")?;
-    Ok(result.rows_affected)
+    hand_back_runner_jobs(db, runner_id, |_, _| true).await
+}
+
+/// [`reset_runner_jobs`] for a runner that stops and says which jobs it holds,
+/// as `(id, attempt)`. A job it never started goes back too. A `running` one it
+/// does not name was some earlier process's: it may have run to its end, so it
+/// stays, and ends as lost once nothing has been heard of it for long enough.
+pub async fn hand_back_held_jobs<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    runner_id: i64,
+    held: &[(i64, Option<i64>)],
+) -> Result<u64> {
+    hand_back_runner_jobs(db, runner_id, |job, _| {
+        job.status == "assigned"
+            || held.iter().any(|(id, attempt)| {
+                *id == job.id && attempt.is_none_or(|attempt| attempt == job.attempt)
+            })
+    })
+    .await
+}
+
+/// [`reset_runner_jobs`] for a runner that stopped answering: only what it never
+/// started. A job it did start may be running there still, so handing it out
+/// again could run it twice; [`fail_lost_job`] ends it. That of an agent run is
+/// failed here, as wherever an agent run's executor is lost.
+pub async fn release_unreachable_runner_jobs<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    runner_id: i64,
+) -> Result<u64> {
+    hand_back_runner_jobs(db, runner_id, |job, of_an_agent_run| {
+        job.status == "assigned" || of_an_agent_run
+    })
+    .await
+}
+
+/// [`requeue_job`] for every open job of a runner that `goes_back`, which is
+/// also told whether the job is an agent run's. How many went back.
+///
+/// The pipelines come first, all of them and by id, then the jobs by id: with
+/// the pipeline of one job locked after another job, two of these would wait for
+/// each other ([`lock_pipeline_for_transition`]).
+async fn hand_back_runner_jobs<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    runner_id: i64,
+    goes_back: impl Fn(&pipeline_job::Model, bool) -> bool,
+) -> Result<u64> {
+    let mut open = Vec::new();
+    for job in open_jobs_of_runner(db, runner_id, None).await? {
+        let agent_pipeline = agent_pipeline_of_job(db, job.id).await?;
+        if goes_back(&job, agent_pipeline.is_some()) {
+            open.push((job, agent_pipeline));
+        }
+    }
+    let pipelines = open
+        .iter()
+        .filter_map(|(_, agent_pipeline)| *agent_pipeline)
+        .collect::<std::collections::BTreeSet<_>>();
+    for pipeline_id in pipelines {
+        lock_pipeline_for_transition(db, pipeline_id, "the work of a runner").await?;
+    }
+    let mut handed_back = 0;
+    for (job, agent_pipeline) in &open {
+        let as_read = same_attempt(job).add(status_is(&job.status));
+        if requeue_job(db, job.id, *agent_pipeline, as_read).await? {
+            handed_back += 1;
+        }
+    }
+    Ok(handed_back)
 }
 
 /// Claim a CI job for a specific runner. Returns whether the claim landed.
@@ -2353,7 +2944,17 @@ async fn assign_job_with_snapshot(
             let claimed = async {
                 lock_graph_for_stage_transition(&tx, stage.id, stage.pipeline_id, "matrix claim")
                     .await?;
-                if !crate::ops::pipeline_matrix_ops::below_max_parallel(&tx, &job).await? {
+                let group = job.matrix_group.as_deref();
+                let has_room = match job.matrix_max_parallel {
+                    Some(limit) => {
+                        crate::ops::pipeline_matrix_ops::below_max_parallel(
+                            &tx, stage.id, group, limit,
+                        )
+                        .await?
+                    }
+                    None => true,
+                };
+                if !has_room {
                     return Ok(false);
                 }
                 claim_pending_job(&tx, job_id, runner_id, encrypted_snapshot).await
@@ -2384,6 +2985,11 @@ async fn assign_job_with_snapshot(
 /// one that wins — run `hand_out` in the same transaction: the run's token is
 /// written there, so a poller that lost the claim never wrote one, and the
 /// winner's is never replaced by a loser's (card_47195d097b79).
+///
+/// The run is locked before the job is claimed, as the end of a run locks them
+/// ([`lock_pipeline_for_transition`]). Of a hand-out and an end that meet, the
+/// second waits for the first: it finds the job canceled and claims nothing, or
+/// deletes the token the first one wrote.
 async fn assign_agent_job(
     db: &DatabaseConnection,
     job_id: i64,
@@ -2392,8 +2998,12 @@ async fn assign_agent_job(
     hand_out: HandOut<'_>,
 ) -> Result<bool> {
     crate::contention::retry_transaction("claim an agent run job", || async {
+        let run = super::agent_run_ops::run_id_of_job(db, job_id).await?;
         let tx = db.begin().await.context("db: begin agent run job claim")?;
         let claimed = async {
+            if let Some(run_id) = run {
+                super::agent_run_ops::lock_run(&tx, run_id).await?;
+            }
             if !claim_pending_job(&tx, job_id, runner_id, Some(encrypted_snapshot)).await? {
                 return Ok(false);
             }
@@ -2433,6 +3043,10 @@ async fn claim_pending_job(
         .filter(pipeline_job::Column::DeferredCondition.is_null())
         .filter(pipeline_job::Column::DeferredMatrix.is_null())
         .col_expr(pipeline_job::Column::Status, Expr::value("assigned"))
+        .col_expr(
+            pipeline_job::Column::Attempt,
+            Expr::col(pipeline_job::Column::Attempt).add(1),
+        )
         .col_expr(pipeline_job::Column::RunnerId, Expr::value(runner_id))
         .col_expr(
             pipeline_job::Column::MaskSecretsEncrypted,
@@ -2769,34 +3383,25 @@ async fn settle_pipeline_chain_in_transaction(
         .collect();
 
     let now = chrono::Utc::now().naive_utc();
-    let mut settled = pipeline_job::Entity::update_many()
+    pipeline_job::Entity::update_many()
         .col_expr(pipeline_job::Column::Status, Expr::value(status))
         .col_expr(
             pipeline_job::Column::ExitCode,
             Expr::value(Option::<i32>::None),
         )
         .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now))
-        .col_expr(pipeline_job::Column::FinishedAt, Expr::value(now));
-    if let Some(log) = log {
-        settled = settled
-            .col_expr(pipeline_job::Column::Log, Expr::value(log))
-            .col_expr(
-                pipeline_job::Column::LogLength,
-                Expr::value(i64::try_from(log.chars().count())?),
-            );
-    }
-    settled
+        .col_expr(pipeline_job::Column::FinishedAt, Expr::value(now))
         .filter(pipeline_job::Column::Id.is_in(active_jobs.iter().copied()))
         .exec(db)
         .await
         .context("db: settle the jobs of a pipeline")?;
-    if log.is_some() {
-        // As in `settle_job_if_active`: the column is the whole log now.
-        job_log_chunk::Entity::delete_many()
-            .filter(job_log_chunk::Column::JobId.is_in(active_jobs))
-            .exec(db)
-            .await
-            .context("db: delete the streamed logs a settled pipeline replaced")?;
+    super::pipeline_step_ops::end_open_steps(db, &active_jobs, now).await?;
+    if let Some(log) = log {
+        // As in `settle_job_if_active`: what the interrupted attempts of a job
+        // logged stays, and the reason follows it.
+        for job_id in active_jobs {
+            replace_attempt_log(db, job_id, log).await?;
+        }
     }
     pipeline_stage::Entity::update_many()
         .col_expr(pipeline_stage::Column::Status, Expr::value(status))
@@ -2833,6 +3438,16 @@ pub const ACTIVE_WORK_STATUSES: [&str; 5] = [
 
 pub fn is_active_pipeline_work(status: &str) -> bool {
     ACTIVE_WORK_STATUSES.contains(&status)
+}
+
+/// The statuses of a pipeline that a runner may go on with.
+///
+/// `manual` and `waiting_approval` are active too, but such a pipeline waits for
+/// a person: whoever releases it makes it `pending` and brings a runner.
+const RUNNABLE_PIPELINE_STATUSES: [&str; 2] = ["pending", "running"];
+
+pub fn is_runnable_pipeline(status: &str) -> bool {
+    RUNNABLE_PIPELINE_STATUSES.contains(&status)
 }
 
 /// Whether a row has finished — the definition the roll-up asks for.
@@ -2884,9 +3499,18 @@ pub async fn pipeline_is_active(db: &impl ConnectionTrait, pipeline_id: i64) -> 
 // exactly the window the cancellation lands in.
 
 fn still_settleable<C: ColumnTrait>(status_column: C, status: &str) -> Condition {
+    // One outcome, two words: servers before `m20261226_000010` stored a failed
+    // job as its external runner spelled it. An older server beside this one
+    // still does.
+    let failed = ["failed", "failure"];
+    let same_outcome = if failed.contains(&status) {
+        failed.to_vec()
+    } else {
+        vec![status]
+    };
     Condition::any()
         .add(status_column.is_in(ACTIVE_WORK_STATUSES))
-        .add(status_column.eq(status))
+        .add(status_column.is_in(same_outcome))
 }
 
 /// Record a job's result unless the job has already settled as something else.
@@ -2908,14 +3532,6 @@ pub async fn settle_job_if_active(
         .col_expr(pipeline_job::Column::Status, Expr::value(status))
         .col_expr(pipeline_job::Column::ExitCode, Expr::value(exit_code))
         .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now));
-    if let Some(log) = log {
-        let log = &*storable_output(log);
-        update = update.col_expr(pipeline_job::Column::Log, Expr::value(log));
-        update = update.col_expr(
-            pipeline_job::Column::LogLength,
-            Expr::value(i64::try_from(log.chars().count())?),
-        );
-    }
     if let Some(finished_at) = finished_at {
         update = update.col_expr(pipeline_job::Column::FinishedAt, Expr::value(finished_at));
     }
@@ -2925,14 +3541,13 @@ pub async fn settle_job_if_active(
         .context("db: settle job result")?
         .rows_affected
         > 0;
-    if settled && log.is_some() {
-        // The log is now the column alone; what was streamed while the job
-        // ran (`stream_job_log`) is superseded by it, as a replacement is.
-        job_log_chunk::Entity::delete_many()
-            .filter(job_log_chunk::Column::JobId.eq(id))
-            .exec(db)
-            .await
-            .context("db: delete the streamed log a settled job replaced")?;
+    if settled && is_finished_pipeline_work(status) {
+        super::pipeline_step_ops::end_open_steps(db, &[id], finished_at.unwrap_or(now)).await?;
+    }
+    if let Some(log) = log.filter(|_| settled) {
+        // What was streamed while the job ran (`stream_job_log`) is superseded
+        // by the log it ended with, as a replacement is.
+        replace_attempt_log(db, id, log).await?;
     }
     Ok(settled)
 }
@@ -2941,12 +3556,92 @@ pub async fn settle_job_if_active(
 ///
 /// Side effects deliberately do not live here. Artifact cleanup, metrics and
 /// merge hooks consume this receipt only after the transaction has committed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FinishRunnerJobTransition {
     pub job_settled: bool,
     pub job_completed_now: bool,
     pub completed_pipeline: Option<pipeline::Model>,
     pub pipeline_completed_now: bool,
+}
+
+/// Start an external runner's job, and with it the stage and the pipeline it
+/// is the first job of.
+///
+/// The embedded runner marks each of the three `running` as it walks the
+/// graph. Nobody walks it for an external runner, whose pipeline used to stay
+/// `pending`, with no start, until its last job ended. Only a `pending` stage
+/// or pipeline moves: a gate holds, and a start once written stays.
+///
+/// A job that runs again runs its steps again, so they are `pending` once more;
+/// a start repeated for a job that is running already writes nothing.
+///
+/// Returns `false`, with nothing written, when the job has settled already or is
+/// no longer the attempt `job` was read at.
+pub async fn start_runner_job(
+    db: &DatabaseConnection,
+    job: &pipeline_job::Model,
+    started_at: chrono::NaiveDateTime,
+) -> Result<bool> {
+    let (job_id, stage_id) = (job.id, job.stage_id);
+    crate::contention::retry_transaction("start a runner pipeline job", || async {
+        let pipeline_id = pipeline_of_job(db, job).await?;
+        let tx = db
+            .begin()
+            .await
+            .context("db: begin runner job start transaction")?;
+
+        let transition = async {
+            let stage =
+                lock_graph_for_stage_transition(&tx, stage_id, pipeline_id, "runner job start")
+                    .await?;
+            let Some(current) = lock_same_attempt(&tx, job).await? else {
+                return Ok(false);
+            };
+            if current.status == "running" {
+                // The runner did not hear the first answer. The job started
+                // then, and may have reported steps since.
+                return Ok(true);
+            }
+            if !start_job_if_active(&tx, job_id, Some(started_at)).await? {
+                return Ok(false);
+            }
+            super::pipeline_step_ops::reset_job_steps(&tx, job_id).await?;
+            if stage.status == "pending" {
+                let since = stage.started_at.is_none().then_some(started_at);
+                settle_stage_if_active(&tx, stage_id, "running", since, None).await?;
+            }
+            let pipeline = get_pipeline(&tx, pipeline_id).await?.ok_or_else(|| {
+                anyhow::anyhow!("pipeline {pipeline_id} disappeared as job {job_id} started")
+            })?;
+            if pipeline.status == "pending" {
+                let since = pipeline.started_at.is_none().then_some(started_at);
+                settle_pipeline_if_active(&tx, pipeline_id, "running", since, None).await?;
+            }
+            Ok(true)
+        }
+        .await;
+
+        commit_or_roll_back(tx, transition, job_id, "runner job start").await
+    })
+    .await
+}
+
+/// The row of `job`, locked, while it is still the attempt `job` was read at.
+///
+/// A runner's report is checked against the row before the transaction that
+/// applies it. In between the job may have been handed back and claimed again,
+/// by the same runner after a restart too, and what the report says about the
+/// first attempt must not settle the second.
+async fn lock_same_attempt(
+    tx: &DatabaseTransaction,
+    job: &pipeline_job::Model,
+) -> Result<Option<pipeline_job::Model>> {
+    pipeline_job::Entity::find_by_id(job.id)
+        .filter(same_attempt(job))
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .context("db: lock a runner's job")
 }
 
 /// Settle an external-runner job and roll its graph up in one transaction.
@@ -2955,131 +3650,208 @@ pub struct FinishRunnerJobTransition {
 /// successful job write with a still-busy runner is not a completed finish.
 /// Replaying the same terminal status remains safe because
 /// [`settle_job_if_active`] intentionally accepts an identical status.
-#[allow(clippy::too_many_arguments)]
+///
+/// A replay repeats the exit code too. A job the server ended itself
+/// ([`fail_lost_job`]) is `failed` without one, so a late `failed` of the runner
+/// that lost it is another answer and is not taken.
+///
+/// The runner turns `online` only from `busy`, and only when it runs nothing
+/// else: the report may come from a process the server has given up on, whose
+/// registration is offline by now or at another job.
+///
+/// Nothing is written when the job is no longer the attempt `job` was read at.
 pub async fn finish_runner_job(
     db: &DatabaseConnection,
     runner_id: i64,
-    job_id: i64,
-    stage_id: i64,
+    job: &pipeline_job::Model,
     status: &str,
     exit_code: Option<i32>,
     log: Option<&str>,
     finished_at: Option<chrono::NaiveDateTime>,
 ) -> Result<FinishRunnerJobTransition> {
     crate::contention::retry_transaction("finish a runner pipeline job", || async {
+        let pipeline_id = pipeline_of_job(db, job).await?;
         let tx = db
             .begin()
             .await
             .context("db: begin runner job finish transaction")?;
-
         let transition = async {
-            let stage = get_stage_by_id(&tx, stage_id).await?.ok_or_else(|| {
-                anyhow::anyhow!("pipeline stage {stage_id} disappeared before job {job_id} finish")
-            })?;
-            lock_graph_for_stage_transition(&tx, stage_id, stage.pipeline_id, "runner job finish")
+            lock_graph_for_stage_transition(&tx, job.stage_id, pipeline_id, "runner job finish")
                 .await?;
-
-            let job_before = get_job(&tx, job_id).await?;
-            if job_before
-                .as_ref()
-                .is_some_and(|job| job.stage_id != stage_id)
-            {
-                anyhow::bail!("pipeline job {job_id} does not belong to stage {stage_id}");
-            }
-            let job_completed_now = job_before.as_ref().is_some_and(|job| {
-                job.status != status && ACTIVE_WORK_STATUSES.contains(&job.status.as_str())
-            });
-            let job_settled =
-                settle_job_if_active(&tx, job_id, status, exit_code, log, finished_at).await?;
-            crate::ops::runner_ops::update_status(&tx, runner_id, "online").await?;
-            if job_settled {
-                if let Some(job) = &job_before {
-                    crate::ops::pipeline_matrix_ops::cancel_fail_fast_siblings(&tx, job, status)
-                        .await?;
-                }
-            }
-
-            if !job_settled {
-                return Ok(FinishRunnerJobTransition {
-                    job_settled: false,
-                    job_completed_now: false,
-                    completed_pipeline: None,
-                    pipeline_completed_now: false,
-                });
-            }
-
-            pipeline_job::Entity::update_many()
-                .filter(pipeline_job::Column::Id.eq(job_id))
-                .col_expr(
-                    pipeline_job::Column::MaskSecretsEncrypted,
-                    Expr::value(Option::<String>::None),
-                )
-                .exec(&tx)
-                .await
-                .context("db: clear finished runner job log mask")?;
-
-            let (completed_pipeline, pipeline_completed_now) =
-                if try_update_stage(&tx, stage_id).await?.is_some() {
-                    let stage = get_stage_by_id(&tx, stage_id).await?.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "pipeline stage {stage_id} disappeared during job {job_id} finish"
-                        )
-                    })?;
-                    let pipeline_before =
-                        get_pipeline(&tx, stage.pipeline_id).await?.ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "pipeline {} disappeared during job {job_id} finish",
-                                stage.pipeline_id
-                            )
-                        })?;
-                    if try_update_pipeline(&tx, stage.pipeline_id).await?.is_some() {
-                        let pipeline_after =
-                            get_pipeline(&tx, stage.pipeline_id).await?.ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "pipeline {} disappeared during job {job_id} finish",
-                                    stage.pipeline_id
-                                )
-                            })?;
-                        let completed_now = pipeline_before.status != pipeline_after.status;
-                        (Some(pipeline_after), completed_now)
-                    } else {
-                        (None, false)
-                    }
-                } else {
-                    (None, false)
-                };
-
-            Ok(FinishRunnerJobTransition {
-                job_settled: true,
-                job_completed_now,
-                completed_pipeline,
-                pipeline_completed_now,
-            })
+            let Some(current) = lock_same_attempt(&tx, job).await? else {
+                return Ok(FinishRunnerJobTransition::default());
+            };
+            let ended_otherwise =
+                !is_active_pipeline_work(&current.status) && current.exit_code != exit_code;
+            let transition = if ended_otherwise {
+                FinishRunnerJobTransition::default()
+            } else {
+                settle_and_roll_up(&tx, &current, status, exit_code, log, finished_at).await?
+            };
+            free_runner_without_jobs(&tx, runner_id).await?;
+            Ok(transition)
         }
         .await;
-
-        match transition {
-            Ok(transition) => {
-                tx.commit()
-                    .await
-                    .context("db: commit runner job finish transaction")?;
-                Ok(transition)
-            }
-            Err(error) => {
-                if let Err(rollback_error) = tx.rollback().await {
-                    tracing::error!(
-                        runner_id,
-                        job_id,
-                        stage_id,
-                        error = %format!("{rollback_error:#}"),
-                        "runner job finish failed and its transaction could not be rolled back"
-                    );
-                }
-                Err(error)
-            }
-        }
+        commit_or_roll_back(tx, transition, job.id, "runner job finish").await
     })
     .await
+}
+
+/// End a `running` job whose runner does not have it any more: `failed`, with
+/// `reason` at the end of its log, and the graph rolled up as after any other
+/// failure. It is not handed back, because how far it got is unknown, and a
+/// deploy must not run a second time on a guess; whoever knows starts it again.
+///
+/// `None`, with nothing written, when anything was heard of the job since `job`
+/// was read. A job of an agent run ends as [`fail_agent_run_jobs`] ends it.
+pub async fn fail_lost_job(
+    db: &DatabaseConnection,
+    job: &pipeline_job::Model,
+    reason: &str,
+) -> Result<Option<FinishRunnerJobTransition>> {
+    crate::contention::retry_transaction("end a job its runner lost", || async {
+        let pipeline_id = pipeline_of_job(db, job).await?;
+        let tx = db.begin().await.context("db: begin lost job transaction")?;
+        let ended = async {
+            lock_graph_for_stage_transition(&tx, job.stage_id, pipeline_id, "end of a lost job")
+                .await?;
+            let unheard_of = lock_same_attempt(&tx, job).await?.filter(|current| {
+                current.status == "running" && current.updated_at == job.updated_at
+            });
+            let Some(current) = unheard_of else {
+                return Ok(None);
+            };
+            let of_an_agent_run = !fail_agent_run_jobs(&tx, std::slice::from_ref(&current))
+                .await?
+                .is_empty();
+            let transition = if of_an_agent_run {
+                FinishRunnerJobTransition {
+                    job_settled: true,
+                    job_completed_now: true,
+                    ..Default::default()
+                }
+            } else {
+                append_job_log_text(&tx, current.id, reason, true).await?;
+                let now = chrono::Utc::now().naive_utc();
+                settle_and_roll_up(&tx, &current, "failed", None, None, Some(now)).await?
+            };
+            if let Some(runner_id) = current.runner_id {
+                free_runner_without_jobs(&tx, runner_id).await?;
+            }
+            Ok(Some(transition))
+        }
+        .await;
+        commit_or_roll_back(tx, ended, job.id, "end of a lost job").await
+    })
+    .await
+}
+
+/// Turn a `busy` runner `online` once no job of its is `running` any more.
+async fn free_runner_without_jobs(tx: &DatabaseTransaction, runner_id: i64) -> Result<()> {
+    let still_running = pipeline_job::Entity::find()
+        .filter(pipeline_job::Column::RunnerId.eq(Some(runner_id)))
+        .filter(pipeline_job::Column::Status.eq("running"))
+        .count(tx)
+        .await
+        .context("db: count the jobs a runner still runs")?;
+    if still_running == 0 {
+        crate::ops::runner_ops::mark_busy_runner_online(tx, runner_id).await?;
+    }
+    Ok(())
+}
+
+/// The pipeline of `job`, read ahead of the transaction whose first lock it is.
+async fn pipeline_of_job(db: &DatabaseConnection, job: &pipeline_job::Model) -> Result<i64> {
+    Ok(get_stage_by_id(db, job.stage_id)
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "pipeline stage {} of job {} disappeared",
+                job.stage_id,
+                job.id
+            )
+        })?
+        .pipeline_id)
+}
+
+async fn commit_or_roll_back<T>(
+    tx: DatabaseTransaction,
+    outcome: Result<T>,
+    job_id: i64,
+    transition: &'static str,
+) -> Result<T> {
+    match outcome {
+        Ok(outcome) => {
+            tx.commit()
+                .await
+                .with_context(|| format!("db: commit {transition}"))?;
+            Ok(outcome)
+        }
+        Err(error) => {
+            if let Err(rollback_error) = tx.rollback().await {
+                tracing::error!(
+                    job_id,
+                    transition,
+                    error = %format!("{rollback_error:#}"),
+                    "a runner job transition failed and its transaction could not be rolled back"
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Settle `job`, whose row and graph the caller has locked, and roll its stage
+/// and pipeline up.
+async fn settle_and_roll_up(
+    tx: &DatabaseTransaction,
+    job: &pipeline_job::Model,
+    status: &str,
+    exit_code: Option<i32>,
+    log: Option<&str>,
+    finished_at: Option<chrono::NaiveDateTime>,
+) -> Result<FinishRunnerJobTransition> {
+    let was_active = is_active_pipeline_work(&job.status);
+    // A finish repeated for a job that has ended does not move its end.
+    let finished_at = finished_at.filter(|_| was_active);
+    if !settle_job_if_active(tx, job.id, status, exit_code, log, finished_at).await? {
+        return Ok(FinishRunnerJobTransition::default());
+    }
+    crate::ops::pipeline_matrix_ops::cancel_fail_fast_siblings(tx, job, status).await?;
+    pipeline_job::Entity::update_many()
+        .filter(pipeline_job::Column::Id.eq(job.id))
+        .col_expr(
+            pipeline_job::Column::MaskSecretsEncrypted,
+            Expr::value(Option::<String>::None),
+        )
+        .exec(tx)
+        .await
+        .context("db: clear finished runner job log mask")?;
+
+    let mut transition = FinishRunnerJobTransition {
+        job_settled: true,
+        job_completed_now: was_active,
+        ..Default::default()
+    };
+    if try_update_stage(tx, job.stage_id).await?.is_none() {
+        return Ok(transition);
+    }
+    let missing = |what: &str| anyhow::anyhow!("{what} of job {} disappeared", job.id);
+    let pipeline_id = get_stage_by_id(tx, job.stage_id)
+        .await?
+        .ok_or_else(|| missing("the stage"))?
+        .pipeline_id;
+    let before = get_pipeline(tx, pipeline_id)
+        .await?
+        .ok_or_else(|| missing("the pipeline"))?;
+    if try_update_pipeline(tx, pipeline_id).await?.is_some() {
+        let after = get_pipeline(tx, pipeline_id)
+            .await?
+            .ok_or_else(|| missing("the pipeline"))?;
+        transition.pipeline_completed_now = before.status != after.status;
+        transition.completed_pipeline = Some(after);
+    }
+    Ok(transition)
 }
 
 // ── Embedded runner graph transitions ────────────────────────
@@ -3429,6 +4201,10 @@ where
 /// Move a job to `running` and stamp its start, but only while it is still
 /// active work.
 ///
+/// A job taken straight from the queue, as the embedded runner takes it, begins
+/// a new attempt here; one handed to an external runner began it when it was
+/// claimed ([`assign_job`]).
+///
 /// Returns `false` when the job settled between assignment and start — telling
 /// the runner to go ahead would put it to work on a pipeline the server has
 /// already answered `canceled` for.
@@ -3437,21 +4213,44 @@ pub async fn start_job_if_active(
     id: i64,
     started_at: Option<chrono::NaiveDateTime>,
 ) -> Result<bool> {
-    let now = chrono::Utc::now().naive_utc();
-    let mut update = pipeline_job::Entity::update_many()
-        .filter(pipeline_job::Column::Id.eq(id))
-        .filter(still_settleable(pipeline_job::Column::Status, "running"))
-        .col_expr(pipeline_job::Column::Status, Expr::value("running"))
-        .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now));
-    if let Some(started_at) = started_at {
-        update = update.col_expr(pipeline_job::Column::StartedAt, Expr::value(started_at));
+    let handed_out = ["assigned", "running"];
+    let start = |from: Condition| {
+        let mut update = pipeline_job::Entity::update_many()
+            .filter(pipeline_job::Column::Id.eq(id))
+            .filter(from)
+            .col_expr(pipeline_job::Column::Status, Expr::value("running"))
+            .col_expr(
+                pipeline_job::Column::UpdatedAt,
+                Expr::value(chrono::Utc::now().naive_utc()),
+            );
+        if let Some(started_at) = started_at {
+            update = update.col_expr(pipeline_job::Column::StartedAt, Expr::value(started_at));
+        }
+        update
+    };
+    let from_the_queue = start(
+        Condition::all()
+            .add(pipeline_job::Column::Status.is_in(ACTIVE_WORK_STATUSES))
+            .add(pipeline_job::Column::Status.is_not_in(handed_out)),
+    )
+    .col_expr(
+        pipeline_job::Column::Attempt,
+        Expr::col(pipeline_job::Column::Attempt).add(1),
+    )
+    .exec(db)
+    .await
+    .context("db: start a queued job")?;
+    if from_the_queue.rows_affected > 0 {
+        return Ok(true);
     }
-    Ok(update
-        .exec(db)
-        .await
-        .context("db: start job")?
-        .rows_affected
-        > 0)
+    Ok(
+        start(Condition::all().add(pipeline_job::Column::Status.is_in(handed_out)))
+            .exec(db)
+            .await
+            .context("db: start job")?
+            .rows_affected
+            > 0,
+    )
 }
 
 /// Stage-level twin of [`settle_job_if_active`].

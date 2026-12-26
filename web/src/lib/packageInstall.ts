@@ -93,8 +93,11 @@ export function packageInstallSnippet(target: PackageInstallTarget): PackageInst
         install: `dotnet add package ${name}${versionFlag('--version', version)} --source ${root}/index.json`,
       };
     case 'rubygems':
+      // `--source` adds to the client's own sources, and of two gems with one
+      // name it took the one from rubygems.org. Behind `--source` the other
+      // option would clear this registry as well.
       return {
-        install: `gem install ${name}${versionFlag('--version', version)} --source ${root}`,
+        install: `gem install ${name}${versionFlag('--version', version)} --clear-sources --source ${root}`,
       };
     case 'helm':
       return {
@@ -119,6 +122,15 @@ export function packageInstallSnippet(target: PackageInstallTarget): PackageInst
           : `No install command is defined for ${packageFormatLabel(format)}.`,
       };
   }
+}
+
+/**
+ * What to add to the install command of `format` when a package here depends on
+ * public ones: the command names this registry only. `null` where the client
+ * needs no such addition or has no option for it.
+ */
+export function packagePublicSourceOption(format: string): string | null {
+  return format.toLowerCase() === 'rubygems' ? '--source https://rubygems.org' : null;
 }
 
 function hostOf(origin: string): string {

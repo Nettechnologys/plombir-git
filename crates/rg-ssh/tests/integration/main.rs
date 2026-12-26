@@ -22,6 +22,7 @@ mod ssh_auth_latency_tests;
 mod ssh_failure_semantics_tests;
 mod ssh_lfs_authenticate_tests;
 mod ssh_lfs_session_access_tests;
+mod ssh_lfs_transfer_idle_tests;
 mod ssh_lfs_transfer_stock_client_tests;
 mod ssh_lockout_tests;
 mod ssh_mfa_password_tests;

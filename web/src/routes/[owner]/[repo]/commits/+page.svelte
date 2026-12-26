@@ -33,6 +33,8 @@
   let loading = $state(true);
   let loadingMore = $state(false);
   let hasMore = $state(false);
+  /** The server stopped looking for changes of the path before the end of the history. */
+  let incomplete = $state(false);
   let error = $state('');
   let loadMoreError = $state('');
   const logRequests = new LatestRepositoryResourceRequestFence<string>();
@@ -73,6 +75,7 @@
     loading = true;
     loadingMore = false;
     hasMore = false;
+    incomplete = false;
     error = '';
     loadMoreError = '';
     commits = [];
@@ -82,6 +85,7 @@
       if (result?.commits && Array.isArray(result.commits)) {
         commits = result.commits;
         hasMore = result.commits.length === PAGE_SIZE;
+        incomplete = result.complete === false;
       } else {
         error = 'Invalid response format from server';
       }
@@ -124,6 +128,7 @@
       const fresh = nextPage.filter((commit) => !seen.has(commit.sha));
       commits = [...commits, ...fresh];
       hasMore = nextPage.length === PAGE_SIZE;
+      incomplete = result?.complete === false;
     } catch (e: any) {
       if (logRequests.owns(claim, owner, repo, view)) {
         loadMoreError = e.message || 'Failed to load commits';
@@ -188,7 +193,7 @@
 
   {#if loading}
     <p class="text-secondary">{t('common.loading')}</p>
-  {:else if !error && commits.length === 0}
+  {:else if !error && commits.length === 0 && !incomplete}
     <!-- Same guard as the repository home: a load that failed left this list
          empty for a reason that is not "no commits yet" — a repository whose
          HEAD lost its branch answers 409 and has a full history
@@ -229,10 +234,14 @@
         </button>
       </div>
     {/if}
+    {#if incomplete}
+      <p class="history-incomplete text-secondary" role="status">{t('repo.commits.incomplete')}</p>
+    {/if}
   {/if}
 </div>
 
 <style>
+  .history-incomplete { margin-top: 16px; text-align: center; }
   .history-path { flex: 1; min-width: 0; color: var(--text-secondary); font-family: var(--font-mono); font-size: 13px; overflow-wrap: anywhere; }
   .commits-header {
     display: flex;

@@ -123,6 +123,11 @@ pub enum AppError {
     /// clients should retry rather than treat it as a fatal 500.
     #[error("{0}")]
     ServiceUnavailable(String),
+    /// 503 with code `MAINTENANCE_MODE` and a `Retry-After`: an administrator
+    /// closed the instance to writes. Nothing is broken, so unlike
+    /// [`Self::ServiceUnavailable`] the message reaches the client.
+    #[error("{0}")]
+    Maintenance(String),
     /// 504 — an upstream operation (a git CLI invocation) exceeded its
     /// wall-clock deadline. The request itself was well-formed; the backend
     /// was too slow.
@@ -148,6 +153,7 @@ impl AppError {
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::BadGateway(_) => "UPSTREAM_ERROR",
             Self::ServiceUnavailable(_) => "DB_UNAVAILABLE",
+            Self::Maintenance(_) => "MAINTENANCE_MODE",
             Self::Timeout(_) => "GIT_TIMEOUT",
             Self::InternalError(_) => "INTERNAL_ERROR",
         }
@@ -169,17 +175,25 @@ impl AppError {
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
-            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ServiceUnavailable(_) | Self::Maintenance(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 }
 
+/// Marks a response that refuses who the caller claims to be, for the
+/// maintenance layer: at a sign-in door it words all of them alike. A session
+/// revoked or in conflict with another is not one — the page acts on those.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CredentialRefused;
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status();
         let code = self.code();
+        let maintenance = matches!(self, Self::Maintenance(_));
+        let credential_refused = maintenance || matches!(self, Self::Unauthorized(_));
 
         // H-05: Never expose internal error details to clients.
         // Log the original error for operators, return a generic message.
@@ -220,7 +234,14 @@ impl IntoResponse for AppError {
                 },
             },
         };
-        (status, axum::Json(body)).into_response()
+        let mut response = (status, axum::Json(body)).into_response();
+        if credential_refused {
+            response.extensions_mut().insert(CredentialRefused);
+        }
+        if maintenance {
+            return crate::middleware::with_maintenance_retry_after(response);
+        }
+        response
     }
 }
 

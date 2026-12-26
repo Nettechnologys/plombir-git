@@ -112,4 +112,19 @@ impl Related<super::user::Entity> for Entity {
     }
 }
 
+impl Model {
+    /// Whether this was merged, whatever `state` says: up to v0.4.6 a merged pull
+    /// request could be opened or closed again. An import may know the time of the
+    /// merge without the commit, or the other way round. `base_sha` proves nothing,
+    /// a pull request closed without a merge has one too.
+    pub fn was_merged(&self) -> bool {
+        self.state == "merged"
+            || self.merged_at.is_some()
+            || self
+                .merge_commit_sha
+                .as_deref()
+                .is_some_and(|sha| !sha.is_empty())
+    }
+}
+
 impl ActiveModelBehavior for ActiveModel {}

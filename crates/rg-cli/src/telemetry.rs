@@ -19,7 +19,7 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use opentelemetry_sdk::Resource;
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::fmt::writer::BoxMakeWriter;
+use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriter};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
@@ -121,6 +121,58 @@ fn normalise_traces_endpoint(raw: &str) -> String {
     }
 }
 
+/// Keeps every event of the text log on a line of its own.
+///
+/// A value logged as it is displayed may hold a line break: a name somebody
+/// typed into a form, the output of a program. Whatever came after it would
+/// read as an event the server wrote. The JSON log quotes its values and needs
+/// none of this.
+struct OneLinePerEvent<M>(M);
+
+/// A writer of [`OneLinePerEvent`]. The subscriber hands it one whole event,
+/// with the line break that ends it, at a time.
+struct EventLine<W>(W);
+
+impl<'a, M: MakeWriter<'a>> MakeWriter<'a> for OneLinePerEvent<M> {
+    type Writer = EventLine<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        EventLine(self.0.make_writer())
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        EventLine(self.0.make_writer_for(meta))
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for EventLine<W> {
+    fn write(&mut self, event: &[u8]) -> std::io::Result<usize> {
+        let (text, end) = match event.strip_suffix(b"\n") {
+            Some(text) => (text, &b"\n"[..]),
+            None => (event, &b""[..]),
+        };
+        if !text.iter().any(|byte| matches!(byte, b'\n' | b'\r')) {
+            self.0.write_all(event)?;
+            return Ok(event.len());
+        }
+        let mut line = Vec::with_capacity(event.len() + 16);
+        for byte in text {
+            match byte {
+                b'\n' => line.extend_from_slice(b"\\n"),
+                b'\r' => line.extend_from_slice(b"\\r"),
+                byte => line.push(*byte),
+            }
+        }
+        line.extend_from_slice(end);
+        self.0.write_all(&line)?;
+        Ok(event.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// Install the global tracing subscriber: the fmt layer (writing to `writer`)
 /// plus an optional OTLP export layer, both gated by the same `RUST_LOG`
 /// `EnvFilter` (defaulting to `info`). Returns a [`TelemetryGuard`] that must be
@@ -138,7 +190,7 @@ pub(crate) fn init(
     let fmt_layer = match format {
         crate::config::LogFormat::Text => tracing_subscriber::fmt::layer()
             .with_target(false)
-            .with_writer(writer)
+            .with_writer(OneLinePerEvent(writer))
             .boxed(),
         crate::config::LogFormat::Json => tracing_subscriber::fmt::layer()
             .json()
@@ -226,6 +278,50 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct Written(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Written {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_line_break_in_a_value_does_not_start_a_line_in_the_text_log() {
+        let written = Written::default();
+        let writer = {
+            let written = written.clone();
+            BoxMakeWriter::new(move || written.clone())
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(OneLinePerEvent(writer))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let name = "mallory\r\n2026-12-26T00:00:00Z  INFO forged";
+            let _span = tracing::info_span!("http_request", user = %name).entered();
+            tracing::info!(login = %name, "refused {name}");
+            tracing::info!("next");
+        });
+
+        let text = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        let lines = text.split_terminator('\n').collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(
+            lines[0].matches(r"mallory\r\n2026-12-26").count(),
+            3,
+            "{text}"
+        );
+        assert!(lines[1].ends_with("next"), "{text}");
+        assert!(!text.contains('\r'), "{text}");
+    }
 
     #[test]
     fn normalise_appends_v1_traces_to_base_endpoint() {

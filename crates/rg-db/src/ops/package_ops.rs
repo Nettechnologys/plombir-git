@@ -154,6 +154,28 @@ pub async fn find_every_spelling(
     Ok(found)
 }
 
+/// Take a package's row for the rest of `transaction`.
+///
+/// What clients are told about a package is spread over its versions, their
+/// files and its tags. Whatever changes one of them takes this row first, so a
+/// transaction that has it reads the package as it will be when it commits.
+///
+/// It is an `UPDATE` rather than a `SELECT .. FOR UPDATE`, which SQLite does
+/// not have: as the first statement it takes SQLite's writer slot before
+/// anything is read, and on MySQL it comes before the snapshot of the reads.
+/// A package that is gone is left for those reads to find.
+pub async fn lock(transaction: &DatabaseTransaction, id: i64) -> Result<(), DbErr> {
+    Package::update_many()
+        .col_expr(
+            package::Column::UpdatedAt,
+            sea_query::Expr::col(package::Column::UpdatedAt).into(),
+        )
+        .filter(package::Column::Id.eq(id))
+        .exec(transaction)
+        .await?;
+    Ok(())
+}
+
 /// Refresh the package-level metadata carried by a newly published version.
 ///
 /// Missing fields deliberately stay untouched: package manifests commonly omit

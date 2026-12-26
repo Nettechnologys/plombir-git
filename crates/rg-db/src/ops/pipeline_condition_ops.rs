@@ -45,12 +45,11 @@ pub async fn ready_deferred_conditions(
     db: &DatabaseConnection,
     repo_id: i64,
 ) -> Result<Vec<pipeline_job::Model>> {
-    let held = pipeline_ops::active_pending_jobs_query(repo_id)
+    pipeline_ops::active_pending_jobs_query(repo_id)
         .filter(pipeline_job::Column::DeferredCondition.is_not_null())
         .all(db)
         .await
-        .context("db: find held jobs")?;
-    crate::ops::pipeline_matrix_ops::in_reached_stages(db, held).await
+        .context("db: find held jobs")
 }
 
 /// The held jobs of one stage, for a runner that walks the stage itself.
@@ -73,8 +72,11 @@ pub async fn deferred_conditions_in_stage(
 ///
 /// The hold is taken first — cleared only while the job is still a `pending`
 /// held job — so of two pollers that reach it together exactly one releases
-/// it; `Ok(false)` tells the other. `on_release` takes the transaction by value
-/// and hands it back with its verdict; an `Err` from it keeps the hold.
+/// it; `Ok(false)` tells the other. A job that waits for an approval and is the
+/// last its stage waits for parks the stage and the pipeline at that gate: no
+/// other job is left whose end would, and only a parked pipeline is approved.
+/// `on_release` takes the transaction by value and hands it back with its
+/// verdict; an `Err` from it keeps the hold.
 pub async fn release_deferred_job<F, Fut>(
     db: &DatabaseConnection,
     job: &pipeline_job::Model,
@@ -117,7 +119,11 @@ where
         let (tx, outcome) = match taken {
             Ok(true) => {
                 let (tx, written) = on_release(tx).await;
-                (tx, written.map(|()| true))
+                let parked = match written {
+                    Ok(()) => pipeline_ops::try_pause_stage_at_manual(&tx, stage.id).await,
+                    Err(error) => Err(error),
+                };
+                (tx, parked.map(|_| true))
             }
             other => (tx, other),
         };
@@ -202,14 +208,7 @@ pub async fn settle_held_job(
                 .exec(&tx)
                 .await
                 .context("db: clear the finished job's hold")?;
-            let finished = match pipeline_ops::try_update_stage(&tx, stage.id).await? {
-                Some(_) => pipeline_ops::try_update_pipeline(&tx, stage.pipeline_id).await?,
-                None => None,
-            };
-            Ok::<_, anyhow::Error>(match finished {
-                Some(_) => pipeline_ops::get_pipeline(&tx, stage.pipeline_id).await?,
-                None => None,
-            })
+            super::pipeline_matrix_ops::roll_up(&tx, &stage).await
         }
         .await;
         match step {

@@ -4,6 +4,7 @@ pub mod cron;
 pub mod embedded_runners;
 pub mod log_write_queue;
 pub mod schedule;
+pub mod workspaces;
 
 use anyhow::{Context, Result};
 use sea_orm::{DatabaseConnection, TransactionTrait};
@@ -349,6 +350,12 @@ pub use rg_process::ci_steps::{
     SERVICES_PROTOCOL, STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
 };
 
+/// How an external runner names its jobs and their attempts, for the HTTP layer
+/// — see [`rg_process::ci_steps::HELD_JOBS_PROTOCOL`].
+pub use rg_process::claimed_job::{
+    parse_held_jobs, ClaimedJob, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER,
+};
+
 /// [`rg_process::ci_steps::ActionStep::using`] of a composite action's step
 /// that has the action's files beside it.
 pub const COMPOSITE_ACTION_USING: &str = rg_process::ci_steps::ActionStep::COMPOSITE;
@@ -418,11 +425,10 @@ pub fn pull_request_refs<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobStatus {
     Success,
-    /// Two spellings, both already in the column: the bundled runner reports
-    /// `failure` while the embedded one writes `failed`. Accepting only one of
-    /// them would reject a runner that copied the other, so both parse — and
-    /// each is stored as it arrived, since the readers already treat them alike.
-    Failure,
+    /// Reported as `failed` or as `failure`, which the bundled runner sent for
+    /// as long as it was the only external one. Stored as `failed` either way,
+    /// what the embedded runner writes: a job reads the same whichever runner
+    /// executed it.
     Failed,
     /// The job could not be executed at all (no image, timeout, runner fault),
     /// as opposed to a job that ran and came back non-zero.
@@ -433,7 +439,6 @@ impl JobStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Success => "success",
-            Self::Failure => "failure",
             Self::Failed => "failed",
             Self::Error => "error",
         }
@@ -447,8 +452,7 @@ impl JobStatus {
     pub fn parse_runner_report(status: &str) -> Result<Self> {
         match status {
             "success" => Ok(Self::Success),
-            "failure" => Ok(Self::Failure),
-            "failed" => Ok(Self::Failed),
+            "failed" | "failure" => Ok(Self::Failed),
             "error" => Ok(Self::Error),
             _ => Err(crate::error::invalid_request(
                 "invalid job status: a runner reports one of success, failure, failed, error \
@@ -1139,7 +1143,9 @@ pub trait CiTrigger: Send + Sync {
         Box::pin(async { anyhow::bail!("this CI engine cannot start a withheld push") })
     }
 
-    /// Resume an existing pipeline whose manual job has been released.
+    /// Resume an existing pipeline whose manual job has been released, or whose
+    /// runner is gone. Of a pipeline that has finished, the embedded runner only
+    /// removes what is left: its containers and its workspace.
     fn resume_pipeline<'a>(
         &'a self,
         params: ResumePipelineParams<'a>,

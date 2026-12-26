@@ -420,28 +420,30 @@ async fn cleanup_oci_repository(
             continue;
         }
         let lease = acquire_publication_lease(&state.db, &candidate.storage_path).await?;
-        let result = async {
-            if !lease.exclusive() {
-                return Ok(false);
-            }
-            let current =
-                rg_db::ops::oci_ops::find_blob(&state.db, oci_repo_id, &candidate.digest).await?;
-            if current
-                .as_ref()
-                .is_none_or(|row| row.id != candidate.id || row.created_at >= before)
-            {
-                return Ok(false);
-            }
-            if !rg_db::ops::oci_ops::delete_blob_by_id(&state.db, candidate.id).await? {
-                return Ok(false);
-            }
-            state
-                .oci_storage
-                .discard_published_object(&candidate.storage_path)
-                .await?;
-            Ok::<_, anyhow::Error>(true)
-        }
-        .await;
+        let result = lease
+            .scope(async {
+                if !lease.exclusive() {
+                    return Ok(false);
+                }
+                let current =
+                    rg_db::ops::oci_ops::find_blob(&state.db, oci_repo_id, &candidate.digest)
+                        .await?;
+                if current
+                    .as_ref()
+                    .is_none_or(|row| row.id != candidate.id || row.created_at >= before)
+                {
+                    return Ok(false);
+                }
+                if !rg_db::ops::oci_ops::delete_blob_by_id(&state.db, candidate.id).await? {
+                    return Ok(false);
+                }
+                state
+                    .oci_storage
+                    .discard_published_object(&candidate.storage_path)
+                    .await?;
+                Ok::<_, anyhow::Error>(true)
+            })
+            .await;
         release_publication_lease(&state.db, &lease).await;
         if result? {
             removed_blobs += 1;
@@ -471,29 +473,33 @@ async fn cleanup_oci_repository(
             continue;
         }
         let lease = acquire_publication_lease(&state.db, key).await?;
-        let result = async {
-            if !lease.exclusive() {
-                return Ok(false);
-            }
-            // A blob finalizer can publish while the repository lease is held,
-            // but its key lease forces it to finish before this recheck.
-            let current_blobs =
-                rg_db::ops::oci_ops::list_mature_blobs(&state.db, oci_repo_id, chrono::Utc::now())
-                    .await?;
-            if current_blobs.iter().any(|blob| blob.storage_path == key) {
-                return Ok(false);
-            }
-            if state
-                .oci_storage
-                .discard_published_object(key)
-                .await
-                .is_err()
-            {
-                return Err(anyhow::anyhow!("could not remove orphan OCI object {key}"));
-            }
-            Ok::<_, anyhow::Error>(true)
-        }
-        .await;
+        let result = lease
+            .scope(async {
+                if !lease.exclusive() {
+                    return Ok(false);
+                }
+                // A blob finalizer can publish while the repository lease is held,
+                // but its key lease forces it to finish before this recheck.
+                let current_blobs = rg_db::ops::oci_ops::list_mature_blobs(
+                    &state.db,
+                    oci_repo_id,
+                    chrono::Utc::now(),
+                )
+                .await?;
+                if current_blobs.iter().any(|blob| blob.storage_path == key) {
+                    return Ok(false);
+                }
+                if state
+                    .oci_storage
+                    .discard_published_object(key)
+                    .await
+                    .is_err()
+                {
+                    return Err(anyhow::anyhow!("could not remove orphan OCI object {key}"));
+                }
+                Ok::<_, anyhow::Error>(true)
+            })
+            .await;
         release_publication_lease(&state.db, &lease).await;
         if result? {
             removed_orphans += 1;

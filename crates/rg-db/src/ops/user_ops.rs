@@ -298,6 +298,61 @@ pub async fn find_by_email(db: &DatabaseConnection, email: &str) -> Result<Optio
     Ok((!found.is_empty()).then(|| found.swap_remove(best)))
 }
 
+/// Whether an account other than `except` has the mailbox `email` names, in
+/// whatever spelling it is stored.
+///
+/// [`find_by_email`] answers who signs in with the text somebody typed, and so
+/// misses an account that kept an older spelling of the address. Whoever is to
+/// be given an address asks this instead: the mailbox is that account's too
+/// (card_3c13f24b88ab).
+pub async fn mailbox_is_taken(
+    db: &DatabaseConnection,
+    email: &str,
+    except: Option<i64>,
+) -> Result<bool> {
+    use crate::email_address::{canonical_email, email_lookup_key};
+
+    let key = email_lookup_key(email);
+    let others = || match except {
+        Some(id) => UserEntity::find().filter(user::Column::Id.ne(id)),
+        None => UserEntity::find(),
+    };
+    // Every account written since there is one spelling, through the index. The
+    // column's own collation has a say here: what it calls equal cannot be
+    // stored twice.
+    let stored = others()
+        .filter(user::Column::Email.is_in([email.trim(), key.as_str()]))
+        .count(db)
+        .await
+        .context("db: look for an email address")?;
+    if stored > 0 || canonical_email(&key).is_none() {
+        return Ok(stored > 0);
+    }
+    // The older spellings differ in the case of letters or have something
+    // around the address. The database narrows them down, and the same function
+    // that made `key` decides. A character a pattern gives a meaning to, or
+    // whose case a database may not know (SQLite: any outside ASCII), matches
+    // anything here.
+    let around: String = key
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | '0'..='9' | '@' | '.' | '-' | '+' => c,
+            _ => '%',
+        })
+        .collect();
+    let candidates: Vec<String> = others()
+        .select_only()
+        .column(user::Column::Email)
+        .filter(Expr::expr(Func::lower(Expr::col(user::Column::Email))).like(format!("%{around}%")))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: look for other spellings of an email address")?;
+    Ok(candidates
+        .iter()
+        .any(|stored| email_lookup_key(stored) == key))
+}
+
 /// `email` as an account is stored with it. The doors refuse what is not a bare
 /// address, with a message for the person; whatever passes them is written in
 /// the one spelling [`find_by_email`] looks for.
@@ -444,16 +499,22 @@ pub async fn has_any(db: &DatabaseConnection) -> Result<bool> {
 /// `GET /api/v1/admin/users?page=2` asked for row 400, answered `200` with an
 /// empty `data`, and still reported `total = 25` and `total_pages = 2`
 /// (card_1e3c1cff05b4).
+///
+/// `found` narrows the list, and the total with it; `None` is everybody.
 pub async fn list_users(
     db: &DatabaseConnection,
+    found: Option<Condition>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<User>, i64)> {
+    let found = found.unwrap_or_else(Condition::all);
     let total = UserEntity::find()
+        .filter(found.clone())
         .count(db)
         .await
         .context("db: count users")?;
     let users = UserEntity::find()
+        .filter(found)
         .order_by_desc(user::Column::CreatedAt)
         .order_by_desc(user::Column::Id)
         .offset(offset)
@@ -1780,6 +1841,15 @@ pub async fn finalize_standing_credential_owner(
 }
 
 /// Increment failed login attempts and lock account if threshold exceeded.
+/// Returns whether the account is locked now.
+///
+/// Inside a standing lock nothing is written: a strike there would move the end
+/// of the lock, and the owner would wait for a moment that a stranger keeps
+/// putting off. The condition is in the statement, so an attempt that began
+/// before the lock was set does not move it either.
+///
+/// A lock that is over takes its strikes with it. Counted on from there, one
+/// request per lock would set the next one.
 pub async fn record_failed_login(
     db: &DatabaseConnection,
     user_id: i64,
@@ -1788,7 +1858,21 @@ pub async fn record_failed_login(
     let now = chrono::Utc::now();
     let threshold = max_attempts.max(1);
     let locked_until = now + chrono::Duration::minutes(15);
-    let result = UserEntity::update_many()
+    // A statement of its own: MySQL reads what an UPDATE has assigned already,
+    // so one that clears the lock could not tell afterwards that there was one.
+    // Strikes that arrive together clear it once, and each of them counts.
+    UserEntity::update_many()
+        .col_expr(user::Column::LoginAttempts, Expr::value(0))
+        .col_expr(
+            user::Column::LockedUntil,
+            Expr::value(None::<chrono::DateTime<chrono::Utc>>),
+        )
+        .filter(user::Column::Id.eq(user_id))
+        .filter(user::Column::LockedUntil.lte(now))
+        .exec(db)
+        .await
+        .context("db: clear a login lock that is over")?;
+    UserEntity::update_many()
         // Keep this assignment before LoginAttempts. MySQL evaluates UPDATE
         // assignments left-to-right, while PostgreSQL/SQLite use the old row;
         // this ordering therefore makes the threshold expression portable.
@@ -1807,15 +1891,13 @@ pub async fn record_failed_login(
         )
         .col_expr(user::Column::UpdatedAt, Expr::value(now))
         .filter(user::Column::Id.eq(user_id))
+        .filter(user::Column::LockedUntil.is_null())
         .exec(db)
         .await
         .context("db: atomically record failed login")?;
-    if result.rows_affected == 0 {
-        anyhow::bail!("user {} not found", user_id);
-    }
     let updated = find_by_id(db, user_id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("user {} not found after failed login update", user_id))?;
+        .ok_or_else(|| anyhow::anyhow!("user {} not found", user_id))?;
     Ok(updated
         .locked_until
         .is_some_and(|locked_until| locked_until > now))
@@ -2854,6 +2936,41 @@ mod contention_tests {
             .expect("finalize the completed MFA login")
             .expect("the MFA account remains open");
         assert!(mfa.last_login_at.is_some());
+    }
+
+    /// Every door asks here, and one that read the lock earlier may be late:
+    /// the strike itself has to leave a standing lock alone.
+    #[tokio::test]
+    async fn a_failed_login_counts_only_outside_the_lock() {
+        let (db, _directory) = scratch_db("failed-login-inside-lock.db").await;
+        let user = create_user(&db, "struck", "struck@example.invalid", "", "Struck")
+            .await
+            .expect("seed the account");
+        for strike in 1..=2 {
+            assert_eq!(
+                record_failed_login(&db, user.id, 2).await.unwrap(),
+                strike == 2
+            );
+        }
+        let locked = find_by_id(&db, user.id).await.unwrap().unwrap();
+        assert!(record_failed_login(&db, user.id, 2).await.unwrap());
+        assert_eq!(find_by_id(&db, user.id).await.unwrap().unwrap(), locked);
+
+        let mut over = locked.into_active_model();
+        over.locked_until = Set(Some(chrono::Utc::now() - chrono::Duration::seconds(1)));
+        over.update(&db).await.unwrap();
+        // A lock that is over starts the count anew: as many as before it.
+        for strike in 1..=2 {
+            assert_eq!(
+                record_failed_login(&db, user.id, 2).await.unwrap(),
+                strike == 2
+            );
+            let struck = find_by_id(&db, user.id).await.unwrap().unwrap();
+            assert_eq!(struck.login_attempts, strike);
+            assert_eq!(struck.locked_until.is_some(), strike == 2);
+        }
+
+        assert!(record_failed_login(&db, user.id + 1, 2).await.is_err());
     }
 
     #[tokio::test]

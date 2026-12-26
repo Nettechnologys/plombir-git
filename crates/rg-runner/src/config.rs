@@ -344,8 +344,13 @@ pub(crate) fn load_config(path: &str) -> Result<Option<RunnerConfig>> {
 
     ensure_owner_only(&p)?;
 
-    let config = toml::from_str(&content).with_context(|| {
-        format!("failed to parse runner config `{shown}` as TOML — {RUNNER_CONFIG_HINT}")
+    let config = toml::from_str(&content).map_err(|error: toml::de::Error| {
+        // Not the parser's own words: they quote the line, and one of them is
+        // the token.
+        let problem = rg_process::describe_config_error(&content, error.span(), error.message());
+        anyhow::anyhow!(problem).context(format!(
+            "failed to parse runner config `{shown}` as TOML — {RUNNER_CONFIG_HINT}"
+        ))
     })?;
     tracing::debug!(path = %shown, "Loaded runner configuration file");
     Ok(Some(config))
@@ -691,6 +696,23 @@ labels = ["linux", "docker"]
             rendered.contains("plombir-git-runner register --save"),
             "error must carry the remediation hint: {rendered}"
         );
+    }
+
+    /// The file holds the runner's token, and the error goes to the terminal
+    /// and into the service's log (W7C-R1).
+    #[test]
+    fn a_malformed_config_file_is_reported_without_the_token_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runner.toml");
+        for line in ["token = \"s3cr3t", "token = s3cr3t", "token = 5338723"] {
+            write_test_config(&path, &format!("server = \"http://h\"\n{line}\n"));
+            let error = load_config(path.to_str().unwrap()).unwrap_err();
+            let rendered = format!("{error:#}");
+            assert!(rendered.contains("line 2"), "{rendered}");
+            for secret in ["s3cr3t", "5338723"] {
+                assert!(!rendered.contains(secret), "{rendered}");
+            }
+        }
     }
 
     /// The deploy incident that started this phase: a Docker bind-mount whose

@@ -19,8 +19,8 @@ use sea_orm::{
 
 use crate::entities::user;
 use crate::ops::{
-    issue_ops, notification_ops, pipeline_ops, pull_request_ops, release_ops, repo_ops,
-    repo_star_ops, webhook_ops,
+    agent_run_ops, issue_ops, notification_ops, pipeline_ops, pull_request_ops, release_ops,
+    repo_ops, repo_star_ops, user_ops, webhook_ops,
 };
 
 async fn migrated() -> DatabaseConnection {
@@ -141,6 +141,52 @@ async fn paginated_listings_read_their_page_off_an_index() {
     }
 }
 
+/// card_52a7ff1102ac: lookups for a handful of rows that read every row of their
+/// table, or of their repository. The statements are the ones the server sends,
+/// taken off the connection.
+#[tokio::test]
+async fn lookups_of_a_few_rows_read_only_those() {
+    use std::sync::{Arc, Mutex};
+
+    let mut db = migrated().await;
+    let sent: Arc<Mutex<Vec<Statement>>> = Arc::default();
+    let sink = Arc::clone(&sent);
+    db.set_metric_callback(move |info| sink.lock().unwrap().push(info.statement.clone()));
+
+    agent_run_ops::write_ref_prefixes(&db, 1)
+        .await
+        .expect("list the ref prefixes of a repository's runs");
+    agent_run_ops::active_runs(&db)
+        .await
+        .expect("list the active runs");
+    user_ops::list_user_retirements(&db)
+        .await
+        .expect("list the accounts being deleted");
+    let sent = std::mem::take(&mut *sent.lock().unwrap());
+
+    let indexes = [
+        "idx_agent_runs_repository_prefix",
+        "idx_agent_runs_active",
+        "idx_users_retired",
+    ];
+    assert_eq!(sent.len(), indexes.len(), "one statement each: {sent:?}");
+    for (statement, index) in sent.into_iter().zip(indexes) {
+        let what = statement.sql.clone();
+        let plan: Vec<String> = db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                format!("EXPLAIN QUERY PLAN {}", statement.sql),
+                statement.values.map(|values| values.0).unwrap_or_default(),
+            ))
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.try_get::<String>("", "detail").expect("plan detail"))
+            .collect();
+        assert_ordered_by_index(&what, &plan, index);
+    }
+}
+
 /// The runner poll runs every three seconds per runner. It must start from the
 /// pending jobs, not from the repository's pipelines — those grow with every
 /// push for as long as the repository exists.
@@ -148,20 +194,17 @@ async fn paginated_listings_read_their_page_off_an_index() {
 async fn runner_poll_starts_from_the_pending_jobs() {
     let db = migrated().await;
     for query in [
-        pipeline_ops::pending_jobs_query(1),
-        pipeline_ops::pending_jobs_after_query(1, 1),
+        pipeline_ops::pending_jobs_page_query(1, 0, 50),
+        pipeline_ops::active_pending_jobs_query(1),
     ] {
         let plan = plan(&db, query).await;
 
         let first = plan.first().expect("a plan has at least one step");
         assert!(
-            first.contains("pipeline_jobs") && first.contains("idx_pipeline_jobs_status_runner"),
+            first.contains("pipeline_jobs"),
             "the poll does not start from the pending jobs — {plan:#?}"
         );
-        assert!(
-            !plan.iter().any(|step| step.starts_with("SCAN ")),
-            "the poll scans a table — {plan:#?}"
-        );
+        assert_ordered_by_index("runner poll", &plan, "idx_pipeline_jobs_repo_status");
     }
 }
 

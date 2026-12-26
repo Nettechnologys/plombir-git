@@ -106,7 +106,7 @@ say "main is protected: 1 approval required; the agent's token is confined to ${
 
 step "Agent → write_file: starts branch agent/answer with its first commit"
 REPLY="$(mcp "${AGENT_TOKEN}" write_file \
-  "{\"owner\":\"${OWNER}\",\"repo\":\"app\",\"path\":\"src/answer.rs\",\"branch\":\"agent/answer\",\"message\":\"Add the answer\",\"content\":\"pub fn answer() -> i32 { 41 }\\n\"}")"
+  "{\"owner\":\"${OWNER}\",\"repo\":\"app\",\"path\":\"src/answer.rs\",\"branch\":\"agent/answer\",\"from\":\"main\",\"message\":\"Add the answer\",\"content\":\"pub fn answer() -> i32 { 41 }\\n\"}")"
 say "commit $(printf '%s' "${REPLY}" | field commit_sha | cut -c1-12)"
 
 step "Agent → create_pr"

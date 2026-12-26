@@ -237,7 +237,9 @@
       "confirm_password": "再次输入新密码",
       "set_password": "设置密码并登录",
       "remember_me": "记住我 30 天",
-      "remember_hint": "使用网站时自动续期；90 天后需重新登录。退出登录会结束所有设备上的会话。"
+      "remember_hint": "使用网站时自动续期；90 天后需重新登录。退出登录会结束所有设备上的会话。",
+      "maintenance_notice": "实例正处于维护模式。维护结束之前，只有管理员可以登录。",
+      "maintenance_refused": "实例正在维护，只有管理员可以登录。如果您是管理员，请检查用户名和密码。"
     },
     "register": {
       "title": "创建您的账号",
@@ -304,6 +306,7 @@
       "email_not_verified": "{provider} 仅为已确认的地址在此创建账户，而它未确认您的地址。请在 {provider} 确认地址，或登录已有账户并在“设置 → 安全”中关联 {provider}。",
       "account_disabled": "该账户已被停用。",
       "account_locked": "由于失败次数过多，该账户已被暂时锁定。请稍后重试。",
+      "maintenance": "实例正处于维护模式。在维护结束之前，只有管理员可以登录，且无法进行任何更改。如果您是管理员，请使用用户名和密码登录。",
       "linked_elsewhere": "此 {provider} 身份已关联到另一个账户。",
       "provider_already_linked": "您的账户已关联一个 {provider} 身份。如需关联其他身份，请先解除关联。",
       "session_ended": "关联完成前您的会话已结束。请登录后重新开始关联。",
@@ -463,6 +466,7 @@
     }
   },
   "left_access": {
+    "runs_stopping": "依靠该权限启动的代理运行仍在进行，将在一分钟内停止。",
     "title": "以下内容由此人设置，移除后仍会继续生效：",
     "revoke": "同时撤销这些内容",
     "unknown": "无法检查此人设置了哪些内容。如果勾选下方选项，找到的内容都会被撤销。",
@@ -587,12 +591,16 @@
       "branch": "分支",
       "branch_placeholder": "分支名称...",
       "branch_required": "分支不能为空",
+      "branch_missing": "分支“{branch}”不存在。请更正名称，或勾选以创建该分支。",
+      "create_branch": "从 {from} 创建分支“{branch}”",
+      "not_a_branch": "你正在查看 {ref}，它是标签或提交，而不是分支。请填写要提交到的分支；新分支将从 {ref} 开始。",
       "tabs_label": "文件编辑视图",
       "edit_tab": "编辑",
       "preview_tab": "预览",
       "diff_tab": "差异",
       "no_changes": "没有改动。",
       "conflict": "该文件在你打开后已经变化。保存前请重新加载最新版本。",
+      "conflict_other_branch": "分支“{branch}”中的此文件是另一个版本，因此未被覆盖。请保存到你打开该文件时所在的分支，或保存到新分支。",
       "reload_latest": "重新加载",
       "save_failed": "保存失败：{message}",
       "saving": "保存中...",
@@ -615,6 +623,7 @@
       "deleting": "删除中...",
       "delete_failed": "删除失败：{message}",
       "delete_conflict": "该文件在页面加载后已经变化。删除前请重新加载。",
+      "delete_needs_branch": "你正在查看 {ref}，它是标签或提交，而不是分支。要删除此文件，请在分支上打开它。",
       "binary_file": "浏览器中无法预览二进制文件。",
       "large_file": "大文件可查看，但不能在浏览器中编辑。",
       "not_utf8": "此文件不是 UTF-8 文本。无法解码的字符显示为 �；由于保存会破坏这些字符，浏览器编辑已禁用。请下载文件或使用 git 编辑。",
@@ -813,7 +822,8 @@
     },
     "commits": {
       "history_for": "{path} 的历史",
-      "copy_sha": "复制完整提交哈希"
+      "copy_sha": "复制完整提交哈希",
+      "incomplete": "搜索在检查大量提交后停止，更早的提交未被搜索。"
     },
     "copy_name": "复制仓库名称"
   },
@@ -962,7 +972,11 @@
         "modified": "修改",
         "deleted": "删除"
       },
-      "no_text_diff": "二进制文件，没有可显示的行差异。"
+      "no_text_diff": "二进制文件，没有可显示的行差异。",
+      "file_too_large": "文件过大，无法在此显示。请在本地克隆中查看。",
+      "diff_too_large": "未显示：前面文件的更改已占满页面。请在本地克隆中查看此文件。",
+      "files_left_out": "仅显示前 {shown} 个更改的文件，共 {count} 个。其余文件请在本地克隆中查看。",
+      "patches_left_out": "部分更改过大，无法在此显示。"
     },
     "empty": "暂无 {state} 拉取请求。",
     "state_label": {
@@ -977,7 +991,16 @@
     "state": {
       "open": "⑂ 开放",
       "closed": "✓ 已关闭",
-      "merged": "⊛ 已合并"
+      "merged": "⊛ 已合并",
+      "merging": "⊛ 合并中"
+    },
+    "unfinished": {
+      "under_way_title": "正在合并此拉取请求",
+      "under_way": "重新加载页面后即可看到结果。如果服务器在合并期间停止，它会在大约十分钟内自行查明结果。",
+      "undecided_title": "无法确定此拉取请求是否已合并",
+      "undecided": "服务器在移动目标分支时停止，而该分支目前不包含此次合并。请查看目标分支：如果更改已进入该分支，或是被有意移除，请关闭此拉取请求；如果更改从未进入，请重新打开并合并。",
+      "close": "关闭：已合并",
+      "reopen": "重新打开：未合并"
     },
     "fork_ci": {
       "reapprove": "重新批准此提交的 CI",
@@ -1250,6 +1273,7 @@
     "search_button": "搜索",
     "help_title": "搜索提示",
     "help_desc": "使用限定符来优化搜索：",
+    "help_phrase": "词语相连；不加引号则须包含所有词，顺序不限",
     "help_repo": "在特定仓库中搜索",
     "help_author": "按作者搜索",
     "help_state": "按问题状态筛选",
@@ -1783,6 +1807,7 @@
     "error": "错误",
     "pending": "等待中",
     "no_status": "暂无状态检查报告。",
+    "status_unavailable": "无法加载状态检查。",
     "context": "上下文",
     "description": "描述",
     "details": "详情"
@@ -1795,6 +1820,8 @@
       "title": "用户管理",
       "desc": "查看和管理此实例上的所有用户",
       "total": "{count} 用户总数",
+      "search_placeholder": "按名称或邮箱搜索",
+      "none_found": "未找到用户",
       "edit": "编辑用户：{username}",
       "is_admin": "站点管理员",
       "is_active": "活跃",
@@ -1946,6 +1973,7 @@
         "oauth2_hint_before": "普通 OAuth2 仅识别",
         "oauth2_hint_and": "和",
         "oauth2_hint_after": "。其他提供方需要使用 OIDC 类型并填写发现 URL。",
+        "oauth2_taken": "两者都已在上方列表中：请编辑所需的提供商，而不是新增。",
         "type": "类型",
         "type_oauth2": "OAuth2（GitHub / GitLab）",
         "type_oidc": "OIDC（发现 URL）",
@@ -2053,6 +2081,7 @@
     "unyank": "取消撤回",
     "yanked": "已撤回",
     "yanked_hint": "该版本已撤回：安装器不再选择它，但它仍在列表中且可以恢复。",
+    "public_dependencies": "这些命令只访问此注册表。如果 gem 依赖公共包，请添加 {option}。",
     "yank_hint": "在不删除的情况下撤回该版本。可撤销，并记入审计日志。",
     "delete_confirm": "删除 {name} {version}？此操作无法撤销 —— 如需可恢复地撤回，请改用撤回。",
     "page_info": "第 {page} 页，共 {total} 页",

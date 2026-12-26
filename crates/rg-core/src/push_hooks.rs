@@ -1471,15 +1471,18 @@ async fn synchronize_pull_requests(
                             "head_sha": head_sha,
                             "branch": branch_name,
                         });
+                        // An event of the repository the pull request is in, as
+                        // opening and closing it are. `target` may be a fork,
+                        // which nobody told about its base's pull requests.
                         if let Err(error) = crate::webhook::service::trigger_event(
                             &pools,
-                            target.repo_id,
+                            pr.repo_id,
                             "pull_request.synchronize",
                             &payload,
                         )
                         .await
                         {
-                            tracing::warn!(repo_id = target.repo_id, pr_number = pr.number, error = %format!("{error:#}"), "failed to trigger PR synchronize webhook");
+                            tracing::warn!(repo_id = pr.repo_id, pr_number = pr.number, error = %format!("{error:#}"), "failed to trigger PR synchronize webhook");
                         }
                     }
                 }

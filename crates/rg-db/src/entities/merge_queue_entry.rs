@@ -27,6 +27,9 @@ pub struct Model {
     pub merge_group_base_sha: Option<String>,
     pub merge_group_head_sha: Option<String>,
     pub merge_group_pipeline_id: Option<i64>,
+    /// When processing this entry first failed for a reason that may pass, if it
+    /// has done nothing else since. Forgotten with a new head and a new attempt.
+    pub failing_since: Option<DateTimeUtc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

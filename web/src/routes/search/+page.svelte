@@ -221,6 +221,10 @@
         <p>{t('search.help_desc', 'Use qualifiers to refine your search:')}</p>
         <div class="help-qualifiers">
           <div class="help-item">
+            <code>"login page"</code>
+            <span>{t('search.help_phrase', 'Words together; without quotes, every word in any order')}</span>
+          </div>
+          <div class="help-item">
             <code>repo:owner/name</code>
             <span>{t('search.help_repo', 'Search in a specific repository')}</span>
           </div>

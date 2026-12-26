@@ -566,7 +566,7 @@ async function seedRepositorySurface(context) {
   // that holds the contents API to a pull request as it holds `git push`.
   const disposableFile = await context.fetchJson(`${api}/contents/delete-me.txt`, {
     method: 'POST',
-    json: { branch: 'browser-feature', content: 'delete me', message: 'Seed disposable file' },
+    json: { branch: 'browser-feature', from: 'main', content: 'delete me', message: 'Seed disposable file' },
   });
   const featureLog = await context.fetchJson(`${api}/log?ref=browser-feature`);
   const commitSha = featureLog?.commits?.[0]?.sha;
@@ -709,29 +709,44 @@ async function settingsAgentRuns(context) {
   await context.waitForText('.agent-runs-page', 'has not run yet');
 }
 
-// card_c0dbf246d601: an agent run is cancelled from the issue it works on
-// and from its bot's page of runs. The stand cannot run an agent — no runner
-// takes the job — but it starts one: `ui-access-sweep-e2e.sh` turns agent runs
-// and external runners on and names a public address no container needs to
-// reach, so an assignment queues a run that waits. The owner sets the run's
+// card_c0dbf246d601: an agent run is cancelled from the issue it works on. The
+// stand cannot run an agent — no runner takes the job — but it starts one:
+// `ui-access-sweep-e2e.sh` turns agent runs and external runners on and names a
+// public address no container needs to reach, so an assignment queues a run that waits. The owner sets the run's
 // preconditions up through the API (the bot writes here, its profile lists the
-// repository), assigns an issue, cancels that run on the issue page, assigns
-// another and cancels it on the bot's page. The outsider sends the same cancel
-// first, while the run is still live; the private repository conceals it.
-async function startAgentRun(context, bot, title) {
-  const issue = await context.fetchJson(surfaceApi(context, '/issues'), {
+// repository), assigns an issue and cancels that run on the issue page. The
+// outsider sends the same cancel first, while the run is still live; the
+// private repository conceals it.
+async function startAgentRun(context, owner, repository, title) {
+  const api = `/api/v1/repos/${owner}/${repository}`;
+  const bot = `${context.username}-agent`;
+  await context.fetchJson(`${api}/collaborators`, {
+    method: 'POST',
+    json: { username: bot, permission: 'write' },
+  });
+  await context.fetchJson(`/api/v1/users/bots/${bot}/agent`, {
+    method: 'PUT',
+    json: {
+      enabled: true,
+      preset: 'custom',
+      image: 'alpine:3',
+      command: 'true',
+      repositories: [`${owner}/${repository}`],
+    },
+  });
+  const issue = await context.fetchJson(`${api}/issues`, {
     method: 'POST',
     json: { title },
   });
   if (!issue?.number) throw new Error(`${title}: the issue was not created`);
-  await context.fetchJson(surfaceApi(context, `/issues/${issue.number}`), {
+  await context.fetchJson(`${api}/issues/${issue.number}`, {
     method: 'PATCH',
     json: { assignee: bot },
   });
-  const runs = await context.fetchJson(surfaceApi(context, `/issues/${issue.number}/agent-runs`));
+  const runs = await context.fetchJson(`${api}/issues/${issue.number}/agent-runs`);
   const run = runs?.find((candidate) => candidate.active);
   if (!run) {
-    const said = await context.fetchJson(surfaceApi(context, `/issues/${issue.number}/comments`));
+    const said = await context.fetchJson(`${api}/issues/${issue.number}/comments`);
     throw new Error(`${title}: assigning the bot started no run: ${JSON.stringify(said?.map((c) => c.body))}`);
   }
   return { issue: issue.number, run: run.id };
@@ -739,37 +754,42 @@ async function startAgentRun(context, bot, title) {
 
 const agentRunCancel = privileged(
   async (context) => {
-    const bot = `${context.username}-agent`;
-    await context.fetchJson(surfaceApi(context, '/collaborators'), {
-      method: 'POST',
-      json: { username: bot, permission: 'write' },
-    });
-    await context.fetchJson(`/api/v1/users/bots/${bot}/agent`, {
-      method: 'PUT',
-      json: {
-        enabled: true,
-        preset: 'custom',
-        image: 'alpine:3',
-        command: 'true',
-        repositories: [`${context.ownerUsername}/${context.ownerRepository}`],
-      },
-    });
-
-    const onIssue = await startAgentRun(context, bot, 'Agent run cancelled on its issue');
+    const onIssue = await startAgentRun(
+      context,
+      context.ownerUsername,
+      context.ownerRepository,
+      'Agent run cancelled on its issue',
+    );
     context.fixture.agentRunId = onIssue.run;
     await context.navigate(surfacePage(context, `/issues/${onIssue.issue}`));
     await context.click('.agent-runs .cancel-run');
     await context.waitForText('.agent-runs', 'Cancelled');
-
-    const onBotPage = await startAgentRun(context, bot, 'Agent run cancelled on its bot page');
-    await context.navigate(`/settings/agents/${bot}/runs`);
-    await context.click(`.run-table [data-run="${onBotPage.run}"] .cancel-run`);
-    await context.waitForText(`.run-table [data-run="${onBotPage.run}"]`, 'Cancelled');
   },
   (context) => requestSequence(context, [
     [surfaceApi(context, `/agent-runs/${context.fixture.agentRunId ?? 1}/cancel`), { method: 'POST' }],
   ]),
 );
+
+// card_e574bdc1b5c0: on the bot's page of runs the cancel goes through the bot,
+// not through the repository, and every account has that button for its own
+// bot. Each persona starts a run in a repository of its own and stops it there.
+async function settingsAgentRunCancel(context) {
+  const name = 'agent-run-cancel';
+  await context.fetchJson('/api/v1/repos', {
+    method: 'POST',
+    json: { name, is_private: true, auto_init: true, readme: 'default' },
+  });
+  const started = await startAgentRun(
+    context,
+    context.username,
+    name,
+    'Agent run cancelled on its bot page',
+  );
+  const row = `.run-table [data-run="${started.run}"]`;
+  await context.navigate(`/settings/agents/${context.username}-agent/runs`);
+  await context.click(`${row} .cancel-run`);
+  await context.waitForText(row, 'Cancelled');
+}
 
 // card_60961272e1ba: a comment is edited and deleted by its author or a
 // repository administrator, and an issue is deleted by an administrator only.
@@ -1664,6 +1684,7 @@ export const UI_ACCESS_SWEEP_SCENARIOS = new Map([
   ['repo-issue-moderation', repoIssueModeration],
   ['settings-agent-runs', settingsAgentRuns],
   ['agent-run-cancel', agentRunCancel],
+  ['settings-agent-run-cancel', settingsAgentRunCancel],
   ['repo-milestones', repoMilestones],
   ['repo-boards', repoBoards],
   ['repo-time-tracking', repoTimeTracking],

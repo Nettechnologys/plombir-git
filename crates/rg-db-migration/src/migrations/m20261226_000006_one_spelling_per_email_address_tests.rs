@@ -161,6 +161,33 @@ async fn addresses_get_one_spelling_and_shared_ones_are_reported_not_merged() {
         }
     );
     assert_eq!(reported(&db).await, expected);
+
+    // Whoever kept another spelling has the mailbox still, once the account that
+    // holds the address is elsewhere (card_3c13f24b88ab).
+    let taken = |typed: &'static str, except| {
+        let db = db.clone();
+        async move {
+            rg_db::ops::user_ops::mailbox_is_taken(&db, typed, except)
+                .await
+                .unwrap()
+        }
+    };
+    let accented = account(&db, "accented", "J\u{d6}RG_1 <J\u{d6}rg_1@Example.com>").await;
+    for (typed, except, expected) in [
+        ("twin@example.com", Some(twin_new), true),
+        ("twin@example.com", Some(twin_old), true),
+        ("bare@example.com", Some(bare), false),
+        ("j\u{f6}rg_1@example.com", None, true),
+        ("j\u{f6}rg_1@example.com", Some(accented), false),
+        ("j\u{f6}rgx1@example.com", None, false),
+        // Part of an address is another address.
+        ("win@example.com", None, false),
+        ("twin@example.co", None, false),
+        ("not an address", None, true),
+        ("", None, false),
+    ] {
+        assert_eq!(taken(typed, except).await, expected, "{typed}, {except:?}");
+    }
 }
 
 /// What waits in a queue at the moment of the upgrade is compared with the

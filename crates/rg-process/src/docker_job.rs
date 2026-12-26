@@ -1,4 +1,4 @@
-//! The `docker run` a CI job executes in, built once for both runners.
+//! The container a CI job executes in, built once for both runners.
 //!
 //! The embedded runner (`rg-ci`) and the external one (`rg-runner`) each run a
 //! job's script in a container, and each used to spell the argument vector out
@@ -14,15 +14,20 @@
 //!    `docker image inspect`, then `docker pull` if it is missing. A pull may
 //!    start a credential helper (ECR, GCR, `pass`, …), and a helper reads its
 //!    configuration and its keys from the environment it inherits.
-//! 2. The container starts with `docker run --pull never` on the image ID that
-//!    step found. That client carries the job's variables, so it is never one
+//! 2. The container is made by `docker create --pull never` from the image ID
+//!    that step found. That client carries the job's variables, so it is never one
 //!    that can pull: a plain `docker run <tag>` pulls a missing image itself,
 //!    and its helper then saw the job's `AWS_ACCESS_KEY_ID` next to the
 //!    operator's `AWS_PROFILE` (card_031aaa2348fe). An ID is not a tag either,
 //!    so with `DOCKER_CONTENT_TRUST` on the run does not go to notary — the
 //!    signature is checked by the pull in step 1, which then always runs.
+//!
+//! Starting it is a step of its own, by a client that carries neither: see
+//! [`crate::container_start`].
 
 use std::path::Path;
+
+use crate::container_start::NotStarted;
 
 /// Default cap on the number of processes a job container may spawn
 /// (fork-bomb guard), when the operator sets none.
@@ -214,7 +219,7 @@ fn cpu_hundredths(value: &str) -> Option<u64> {
 /// credentials, which must not be forwarded either.
 const CONTAINER_HOME: &str = "HOME=/tmp";
 
-/// Why a job container's `docker run` was not built.
+/// Why a job container's `docker create` was not built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobContainerRefused {
     /// The job's workspace path cannot be handed to `docker -v` without
@@ -241,7 +246,7 @@ impl std::fmt::Display for JobContainerRefused {
 
 impl std::error::Error for JobContainerRefused {}
 
-/// Everything a job container's `docker run` depends on.
+/// Everything a job container's `docker create` depends on.
 pub struct JobContainer<'a> {
     /// `--name`, so a timeout or an interrupted job can remove it by name.
     pub name: &'a str,
@@ -281,7 +286,7 @@ pub struct JobContainer<'a> {
 /// so `TERM` from `docker rm -f` is answered at once.
 const STEPS_KEEPALIVE: &str = "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done";
 
-/// The argument vector for `docker run` of one job container, started from
+/// The argument vector for `docker create` of one job container, made from
 /// `image_id` — the content ID [`resolve_image`] found for `job.image`.
 ///
 /// SECURITY (CWE-269 privilege escalation): the container is confined so a
@@ -315,8 +320,8 @@ pub fn run_args(
     container_args(job, image_id, false)
 }
 
-/// [`run_args`] for a job that runs as steps: the same sandbox, started
-/// detached with nothing to do, so each step can be `docker exec`ed into the
+/// [`run_args`] for a job that runs as steps: the same sandbox with nothing to
+/// do of its own, so each step can be `docker exec`ed into the
 /// one container the whole job shares — what one step installs, the next one
 /// finds. The job's step directory is mounted beside the workspace.
 pub fn steps_run_args(
@@ -339,22 +344,24 @@ fn container_args(
             job.image.escape_debug()
         )));
     }
-    let mut args: Vec<String> = [
-        "run",
-        if steps { "-d" } else { "--rm" },
-        "--init",
-        "--pull",
-        "never",
-        "--name",
-        job.name,
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
+    // A script's container goes when it ends; the one of a job of steps is
+    // removed by name, after what it left was read.
+    let mut args: Vec<String> = ["create"]
+        .into_iter()
+        .chain((!steps).then_some("--rm"))
+        .chain([
+            "--init",
+            "--pull",
+            "never",
+            "--name",
+            job.name,
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+        ])
+        .map(str::to_string)
+        .collect();
     args.extend([
         "--pids-limit".to_string(),
         job.limits.pids().to_string(),
@@ -395,11 +402,13 @@ fn container_args(
     if let Some(user) = &job.user {
         args.extend(["--user".to_string(), user.clone()]);
     }
-    // A detached container outlives a runner that is killed: these let the
-    // next one on this machine find and remove it.
-    if steps {
-        args.extend(crate::ci_services::steps_container_labels(job.name));
-    }
+    // What a runner that is killed leaves behind, these let the next one on
+    // this machine find and remove.
+    args.extend(if steps {
+        crate::ci_services::steps_container_labels(job.name)
+    } else {
+        crate::ci_services::script_container_labels()
+    });
     for (key, _) in job.variables {
         if crate::job_environment::reaches_container(key) {
             args.extend(["-e".to_string(), key.clone()]);
@@ -436,7 +445,7 @@ fn validate<'a>(job: &JobContainer<'a>) -> Result<&'a str, JobContainerRefused> 
 }
 
 /// `sha256:<64 lowercase hex>`, the form `docker image inspect` reports an ID
-/// in, and the one `docker run` parses as an ID rather than a name.
+/// in, and the one `docker create` parses as an ID rather than a name.
 fn is_image_id(id: &str) -> bool {
     id.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 64
@@ -446,7 +455,7 @@ fn is_image_id(id: &str) -> bool {
     })
 }
 
-/// Give the `docker run` client its environment: the operator's, reduced to
+/// Give the `docker create` client its environment: the operator's, reduced to
 /// what the CLI itself reads, plus the job's variables.
 ///
 /// The values travel in the environment of the Docker CLI, so the daemon can
@@ -479,7 +488,7 @@ fn image_client(program: &std::ffi::OsStr) -> tokio::process::Command {
 
 /// The image a job container starts from.
 pub struct ResolvedImage {
-    /// `sha256:<hex>`, what `docker run` gets instead of the reference.
+    /// `sha256:<hex>`, what `docker create` gets instead of the reference.
     pub id: String,
     /// What `docker pull` printed, when it had to run; empty otherwise. The job
     /// log used to show the pull because `docker run` did it.
@@ -603,6 +612,8 @@ pub enum PrepareFailed {
     Refused(JobContainerRefused),
     /// The image could not be found or pulled.
     ImageUnavailable(ImageUnavailable),
+    /// The container could not be made, or not written down.
+    NotStarted(NotStarted),
 }
 
 impl std::fmt::Display for PrepareFailed {
@@ -610,62 +621,82 @@ impl std::fmt::Display for PrepareFailed {
         match self {
             Self::Refused(refused) => refused.fmt(f),
             Self::ImageUnavailable(unavailable) => unavailable.fmt(f),
+            Self::NotStarted(failed) => failed.fmt(f),
         }
     }
 }
 
 impl std::error::Error for PrepareFailed {}
 
-/// A job container ready to start.
+/// A job container that exists and has not started.
 pub struct PreparedRun {
-    /// `docker run`, with its argv and environment; the caller runs it.
+    /// The `docker start` that runs the job: it prints what the job prints and
+    /// exits as it does. The caller runs it.
     pub command: tokio::process::Command,
-    /// For the head of the job log; see [`ResolvedImage::pull_log`].
+    /// For the head of the job log: [`ResolvedImage::pull_log`], and what
+    /// `docker create` had to say.
     pub pull_log: String,
 }
 
 /// Everything before a job container starts: check the job, make its image
-/// available with the operator's credentials, and build a `docker run` that
-/// carries the job's variables and cannot pull. See the module docs for why
-/// those are two clients.
+/// available with the operator's credentials, and create the container with a
+/// client that carries the job's variables and cannot pull. See the module docs
+/// for why those are two clients, and [`crate::container_start`] for why
+/// starting it is a third.
 pub async fn prepare(
     program: impl AsRef<std::ffi::OsStr>,
     job: &JobContainer<'_>,
 ) -> Result<PreparedRun, PrepareFailed> {
     let program = program.as_ref();
-    validate(job).map_err(PrepareFailed::Refused)?;
-    let image = resolve_image(program, job.image)
-        .await
-        .map_err(PrepareFailed::ImageUnavailable)?;
-    let args = run_args(job, &image.id).map_err(PrepareFailed::Refused)?;
-    let mut command = client(program);
-    command.args(&args);
-    apply_run_environment(&mut command, job.variables);
+    let (container, pull_log) = create(program, job, false).await?;
     Ok(PreparedRun {
-        command,
-        pull_log: image.pull_log,
+        command: crate::container_start::attached(program, &container),
+        pull_log,
     })
 }
 
-/// [`prepare`] for a job that runs as steps: the same image resolution, and a
-/// detached `docker run` of [`steps_run_args`] for the caller to start.
-pub async fn prepare_steps(
-    program: impl AsRef<std::ffi::OsStr>,
+/// Create the job's container from its image, pulled if need be: its ID, and
+/// the head of the job log.
+async fn create(
+    program: &std::ffi::OsStr,
     job: &JobContainer<'_>,
-) -> Result<PreparedRun, PrepareFailed> {
-    let program = program.as_ref();
+    steps: bool,
+) -> Result<(String, String), PrepareFailed> {
     validate(job).map_err(PrepareFailed::Refused)?;
     let image = resolve_image(program, job.image)
         .await
         .map_err(PrepareFailed::ImageUnavailable)?;
-    let args = steps_run_args(job, &image.id).map_err(PrepareFailed::Refused)?;
+    let args = if steps {
+        steps_run_args(job, &image.id)
+    } else {
+        run_args(job, &image.id)
+    }
+    .map_err(PrepareFailed::Refused)?;
     let mut command = client(program);
     command.args(&args);
     apply_run_environment(&mut command, job.variables);
-    Ok(PreparedRun {
-        command,
-        pull_log: image.pull_log,
-    })
+    let mut head = image.pull_log;
+    match crate::container_start::create(program, &mut command).await {
+        Ok(created) => {
+            if !head.is_empty() && !head.ends_with('\n') && !created.notices.is_empty() {
+                head.push('\n');
+            }
+            head.push_str(&created.notices);
+            Ok((created.id, head))
+        }
+        Err(failed) => Err(PrepareFailed::NotStarted(after_pull(failed, &head))),
+    }
+}
+
+/// `failed`, below what the pull before it printed.
+fn after_pull(failed: NotStarted, pull_log: &str) -> NotStarted {
+    if pull_log.is_empty() {
+        return failed;
+    }
+    NotStarted {
+        exit_code: failed.exit_code,
+        log: format!("{}\n{}", pull_log.trim_end(), failed.log),
+    }
 }
 
 /// A started steps container, ready for its first step.
@@ -691,38 +722,22 @@ pub async fn start_steps_container(
     job: &JobContainer<'_>,
 ) -> Result<StepsContainer, StepsContainerFailed> {
     let program = program.as_ref();
-    let prepared = match prepare_steps(program, job).await {
-        Ok(prepared) => prepared,
-        Err(PrepareFailed::Refused(refused)) => {
-            return Err(StepsContainerFailed {
-                exit_code: -1,
-                log: refused.to_string(),
-            })
-        }
-        Err(PrepareFailed::ImageUnavailable(unavailable)) => {
-            return Err(StepsContainerFailed {
-                exit_code: unavailable.exit_code,
-                log: unavailable.log,
-            })
-        }
-    };
-    let mut command = prepared.command;
-    let started = crate::output_ci_job_in_process_tree(&mut command)
-        .await
-        .map_err(|error| StepsContainerFailed {
-            exit_code: -1,
-            log: format!("Failed to run docker: {error}"),
-        })?;
-    if !started.status.success() {
-        let exit_code = started.status.code().unwrap_or(-1);
-        return Err(StepsContainerFailed {
-            exit_code,
-            log: format!(
-                "{}docker run exited with code {exit_code}\n{}",
-                prepared.pull_log,
-                started.log()
-            ),
-        });
+    let failed = |exit_code, log| StepsContainerFailed { exit_code, log };
+    let (container, pull_log) =
+        create(program, job, true)
+            .await
+            .map_err(|reason| match reason {
+                PrepareFailed::Refused(refused) => failed(-1, refused.to_string()),
+                PrepareFailed::ImageUnavailable(unavailable) => {
+                    failed(unavailable.exit_code, unavailable.log)
+                }
+                PrepareFailed::NotStarted(not_started) => {
+                    failed(not_started.exit_code, not_started.log)
+                }
+            })?;
+    if let Err(not_started) = crate::container_start::start(program, &container).await {
+        let not_started = after_pull(not_started, &pull_log);
+        return Err(failed(not_started.exit_code, not_started.log));
     }
     let mut probe = client(program);
     probe.args(["exec", job.name, "sh", "-c", "printf %s \"$PATH\""]);
@@ -738,7 +753,7 @@ pub async fn start_steps_container(
                 log: format!(
                     "{}the job container started, but a shell could not be run in it — the \
                      image needs `sh`\n{}",
-                    prepared.pull_log,
+                    pull_log,
                     output.log()
                 ),
             })
@@ -750,15 +765,12 @@ pub async fn start_steps_container(
             })
         }
     };
-    Ok(StepsContainer {
-        path,
-        pull_log: prepared.pull_log,
-    })
+    Ok(StepsContainer { path, pull_log })
 }
 
 /// The `docker exec` of one step into a running steps container.
 ///
-/// The environment travels the way it does for `docker run`: values in the
+/// The environment travels the way it does for `docker create`: values in the
 /// client's own environment, names on its command line — except `PATH`, which
 /// a host-side client must not take from a job, and which is passed as a
 /// literal so `$GITHUB_PATH` reaches the container.
@@ -903,7 +915,7 @@ pub async fn daemon_users(program: &std::ffi::OsStr) -> DaemonUsers {
     {
         return answer.clone();
     }
-    // The environment `docker run` gets, so this is the daemon the job's
+    // The environment `docker create` gets, so this is the daemon the job's
     // container will be started on.
     let mut command = client(program);
     command
@@ -999,6 +1011,7 @@ mod tests {
 
     const IMAGE_ID: &str =
         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const CONTAINER_ID: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
         args.windows(2)
@@ -1031,7 +1044,7 @@ mod tests {
         );
     }
 
-    /// An operator who sets no limit gets the `docker run` every job had
+    /// An operator who sets no limit gets the container every job had
     /// before the knob existed — spelled out here rather than read from the
     /// constants, so changing a default is a visible edit to this list.
     #[test]
@@ -1042,7 +1055,7 @@ mod tests {
         assert_eq!(
             head,
             [
-                "run",
+                "create",
                 "--rm",
                 "--init",
                 "--pull",
@@ -1097,8 +1110,11 @@ mod tests {
                 "{flag} appears more than once before `--`: {args:?}"
             );
         }
+        // The labels say who starts the container: a boot ID may contain anything.
         assert!(
-            !options.iter().any(|arg| arg.contains("64")),
+            !options
+                .iter()
+                .any(|arg| arg.contains("64") && !arg.starts_with("plombir-git.")),
             "a job-supplied value reached docker's options: {args:?}"
         );
     }
@@ -1259,7 +1275,7 @@ mod tests {
     }
 
     /// The ID comes out of a host process's stdout; anything else in that
-    /// position would be a name `docker run` could still pull.
+    /// position would be a name `docker create` could still pull.
     #[test]
     fn only_a_sha256_image_id_is_started() {
         let variables: [(String, String); 0] = [];
@@ -1409,7 +1425,10 @@ case "$step" in
     : > "$state/pulled"
     echo "Status: Downloaded newer image"
     ;;
-  run)
+  create)
+    echo {CONTAINER_ID}
+    ;;
+  start)
     echo ran
     ;;
 esac
@@ -1463,18 +1482,18 @@ esac
         );
         let output = prepared.command.output().await.expect("run docker");
         assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "ran\n");
 
         // A name the operator's own environment carries may be there; the
         // job's value never.
-        for step in ["inspect", "pull"] {
+        for step in ["inspect", "pull", "start"] {
             let names = recorded_names(state.path(), step);
             let environment =
                 std::fs::read_to_string(state.path().join(format!("{step}.env"))).unwrap();
             for (name, value) in &variables {
                 assert!(
                     std::env::var_os(name).is_some() || !names.contains(name),
-                    "docker {step} could start a credential helper and saw the job's {name}: \
-                     {names:?}"
+                    "docker {step} has no use for the job's {name} and saw it: {names:?}"
                 );
                 assert!(
                     !environment.contains(value.as_str()),
@@ -1483,7 +1502,7 @@ esac
             }
         }
 
-        let run = recorded_names(state.path(), "run");
+        let run = recorded_names(state.path(), "create");
         for name in [
             "AWS_PROFILE",
             "AWS_ACCESS_KEY_ID",
@@ -1492,15 +1511,15 @@ esac
         ] {
             assert!(
                 run.contains(&name.to_string()),
-                "{name} missing from docker run: {run:?}"
+                "{name} missing from docker create: {run:?}"
             );
         }
-        let run_environment = std::fs::read_to_string(state.path().join("run.env")).unwrap();
+        let run_environment = std::fs::read_to_string(state.path().join("create.env")).unwrap();
         assert!(
             !run_environment.contains("203.0.113.9"),
-            "the job's DOCKER_HOST reached docker run"
+            "the job's DOCKER_HOST reached docker create"
         );
-        let run_args: Vec<String> = std::fs::read_to_string(state.path().join("run.args"))
+        let run_args: Vec<String> = std::fs::read_to_string(state.path().join("create.args"))
             .unwrap()
             .lines()
             .map(str::to_string)
@@ -1516,11 +1535,15 @@ esac
             !run_args.iter().any(|arg| arg == "alpine:3.20"),
             "{run_args:?}"
         );
+        assert_eq!(
+            std::fs::read_to_string(state.path().join("start.args")).unwrap(),
+            format!("start\n--attach\n{CONTAINER_ID}\n")
+        );
     }
 
     /// An image the daemon already holds is not pulled again, and a pull that
     /// fails is the job's failure with docker's own words in the log — not a
-    /// `docker run` of a name.
+    /// container made from a name.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_local_image_is_not_pulled_and_a_failed_pull_stops_the_job() {
@@ -1560,7 +1583,7 @@ esac
                 );
             }
             Err(other) => panic!("unexpected refusal: {other}"),
-            Ok(_) => panic!("a failed pull still produced a docker run"),
+            Ok(_) => panic!("a failed pull still produced a container"),
         }
     }
 

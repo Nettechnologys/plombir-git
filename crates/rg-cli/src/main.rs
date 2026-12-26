@@ -20,6 +20,7 @@ mod commands;
 mod config;
 mod dbconn;
 mod log_rotation;
+mod presence_watch;
 mod repo_root;
 mod restore_swap;
 mod runner;
@@ -153,14 +154,18 @@ async fn run() -> anyhow::Result<()> {
             config: _,
             jwt_secret,
             encryption_key,
+            host_key,
             reason,
             yes,
         } => {
             commands::cmd_rotate_instance_key(
                 db_url,
                 state_cfg(),
-                jwt_secret,
-                encryption_key,
+                commands::KeyArgs {
+                    jwt_secret,
+                    encryption_key,
+                    host_key,
+                },
                 reason,
                 yes,
             )
@@ -174,13 +179,17 @@ async fn run() -> anyhow::Result<()> {
             config: _,
             jwt_secret,
             encryption_key,
+            host_key,
         } => {
             commands::cmd_revoke_instance_key(
                 kid,
                 db_url,
                 state_cfg(),
-                jwt_secret,
-                encryption_key,
+                commands::KeyArgs {
+                    jwt_secret,
+                    encryption_key,
+                    host_key,
+                },
                 yes,
             )
             .await?
@@ -191,9 +200,18 @@ async fn run() -> anyhow::Result<()> {
             config: _,
             jwt_secret,
             encryption_key,
+            host_key,
         } => {
-            commands::cmd_instance_key_status(db_url, state_cfg(), jwt_secret, encryption_key)
-                .await?
+            commands::cmd_instance_key_status(
+                db_url,
+                state_cfg(),
+                commands::KeyArgs {
+                    jwt_secret,
+                    encryption_key,
+                    host_key,
+                },
+            )
+            .await?
         }
 
         Commands::ResetMfa {
@@ -202,11 +220,16 @@ async fn run() -> anyhow::Result<()> {
             config: _,
         } => commands::cmd_reset_mfa(username, db_url, state_cfg()).await?,
 
+        Commands::DisableMaintenance { db_url, config: _ } => {
+            commands::cmd_disable_maintenance(db_url, state_cfg()).await?
+        }
+
         Commands::RotateEncryptionKey {
             db_url,
             config: _,
             jwt_secret,
             old,
+            host_key,
             new,
             dry_run,
             yes,
@@ -214,8 +237,11 @@ async fn run() -> anyhow::Result<()> {
             commands::cmd_rotate_encryption_key(
                 db_url,
                 state_cfg(),
-                jwt_secret,
-                old,
+                commands::KeyArgs {
+                    jwt_secret,
+                    encryption_key: old,
+                    host_key,
+                },
                 new,
                 dry_run,
                 yes,

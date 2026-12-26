@@ -1,5 +1,6 @@
 import { request } from './_base.svelte';
 import { NO_TIMEOUT } from './timeouts';
+import type { RunsStopping } from './leftAccess';
 import type { TokenNarrowing, TokenNarrowingFields } from './tokens';
 
 /** A bot account — an AI agent's own identity — as its owner sees it. */
@@ -91,10 +92,10 @@ export const bots = {
   getAgentProfile: (bot: string) =>
     request<AgentProfile>(`/users/bots/${encodeURIComponent(bot)}/agent`),
   saveAgentProfile: (bot: string, profile: AgentProfileInput) =>
-    request<AgentProfile>(`/users/bots/${encodeURIComponent(bot)}/agent`, {
+    request<AgentProfile & RunsStopping>(`/users/bots/${encodeURIComponent(bot)}/agent`, {
       method: 'PUT',
       body: JSON.stringify(profile),
     }),
   deleteAgentProfile: (bot: string) =>
-    request<void>(`/users/bots/${encodeURIComponent(bot)}/agent`, { method: 'DELETE' }),
+    request<RunsStopping | undefined>(`/users/bots/${encodeURIComponent(bot)}/agent`, { method: 'DELETE' }),
 };

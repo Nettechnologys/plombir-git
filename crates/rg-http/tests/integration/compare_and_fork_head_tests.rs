@@ -466,3 +466,78 @@ async fn a_merge_deletes_its_head_branch_only_when_nothing_else_reads_it() {
     assert_eq!(body["head_branch_deleted"], true, "{body}");
     assert!(!exists("shared"), "the merged head branch is still there");
 }
+
+/// card_4b11c1e21c94: of two pull requests on top of each other the lower one is
+/// merged first, and its branch is what the upper one goes into.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_keeps_a_head_branch_that_another_pull_request_goes_into() {
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (owner, _) = register_full(&base, "st_owner", "st_owner@example.com").await;
+    let pat = pat_for(&base, &owner).await;
+    create_initialised_repo(&base, &owner, "proj", false).await;
+    let root = tempfile::tempdir().unwrap();
+    for (branch, files) in [("lower", &["lower.txt"][..]), ("upper", &["upper.txt"][..])] {
+        push_branch(
+            root.path().to_path_buf(),
+            base.clone(),
+            "st_owner",
+            pat.clone(),
+            "st_owner",
+            "proj",
+            branch,
+            files,
+        )
+        .await;
+    }
+    let pulls = format!("{base}/api/v1/repos/st_owner/proj/pulls");
+    for (head, base_branch) in [("lower", "main"), ("upper", "lower")] {
+        let (status, body) = api(
+            reqwest::Method::POST,
+            pulls.clone(),
+            &owner,
+            Some(serde_json::json!({ "title": head, "head": head, "base": base_branch })),
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+    }
+    let merge = |number: i64| {
+        let (pull, owner) = (format!("{pulls}/{number}"), owner.clone());
+        async move {
+            let head = crate::common::head_of(&pull, &owner).await;
+            api(
+                reqwest::Method::POST,
+                format!("{pull}/merge"),
+                &owner,
+                Some(serde_json::json!({
+                    "strategy": "merge", "head_sha": head, "delete_head_branch": true,
+                })),
+            )
+            .await
+        }
+    };
+
+    let (status, body) = merge(1).await;
+
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["head_branch_deleted"], false, "{body}");
+    assert!(
+        body["head_branch_kept"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("base of 1 open pull request")),
+        "{body}"
+    );
+    assert!(repo_root
+        .join("st_owner/proj.git/refs/heads/lower")
+        .exists());
+    let (status, body) = api(
+        reqwest::Method::GET,
+        format!("{pulls}/2/diff"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = merge(2).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["head_branch_deleted"], true, "the control: {body}");
+}

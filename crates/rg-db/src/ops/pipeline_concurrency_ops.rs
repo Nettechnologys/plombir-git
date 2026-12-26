@@ -9,6 +9,10 @@
 //! ([`acquire_pipeline_concurrency_lock`](super::pipeline_ops::acquire_pipeline_concurrency_lock)):
 //! a pipeline whose turn has come keeps it.
 //!
+//! The rows know when a pipeline has finished, not whether what it started has
+//! stopped: a canceled one may have left a container or a process at work. The
+//! embedded runner looks for those before it begins ([`finished_ahead_of`]).
+//!
 //! Two pipelines are of one group when they have one
 //! [`concurrency_key`](crate::concurrency_key::concurrency_key). Everything here
 //! and the group's lock compare that key; the name is what people read.
@@ -20,7 +24,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use sea_orm::sea_query::{Alias, Expr, Query, SimpleExpr};
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 
 use crate::entities::pipeline;
 use crate::ops::pipeline_ops::{self, ACTIVE_WORK_STATUSES};
@@ -90,6 +94,41 @@ pub async fn waits_for(
                 .map(|holder| (row.id, holder))
         })
         .collect())
+}
+
+/// Those of `candidates` that come before `pipeline` in its group and have
+/// finished.
+///
+/// For the rows they hold nothing up any more. Whether something they started is
+/// still at work is not in the database.
+pub async fn finished_ahead_of(
+    db: &impl ConnectionTrait,
+    pipeline: &pipeline::Model,
+    candidates: impl IntoIterator<Item = i64>,
+) -> Result<Vec<i64>> {
+    let earlier: Vec<i64> = candidates
+        .into_iter()
+        .filter(|candidate| *candidate < pipeline.id)
+        .collect();
+    let Some(key) = pipeline
+        .concurrency_key
+        .as_deref()
+        .filter(|_| !earlier.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    pipeline::Entity::find()
+        .select_only()
+        .column(pipeline::Column::Id)
+        .filter(pipeline::Column::Id.is_in(earlier))
+        .filter(pipeline::Column::RepoId.eq(pipeline.repo_id))
+        .filter(pipeline::Column::ConcurrencyKey.eq(key))
+        .filter(pipeline::Column::Status.is_not_in(ACTIVE_WORK_STATUSES))
+        .order_by_asc(pipeline::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: find the finished pipelines of a concurrency group")
 }
 
 /// Make room in the queue of `group` for one more pipeline: cancel the ones

@@ -1,6 +1,6 @@
-use super::repo_access::{RepoAdmin, RepoRead};
+use super::repo_access::{may_write, RepoAdmin, RepoRead};
 use crate::api::access_audit::{grant_actor, named_grant_list, record_grant};
-use crate::api::user_ref::{name_allow_list, resolve_allow_list, AllowedUser};
+use crate::api::user_ref::{name_allow_list, resolve_allow_list, shown_to, AllowedUser};
 use crate::{error::AppError, AppState};
 use axum::{
     extract::{Path, State},
@@ -39,10 +39,13 @@ pub struct UpdateTagProtectionRequest {
 pub struct TagProtectionResponse {
     pub id: i64,
     pub pattern: String,
+    /// Left out, like `allowed_users`, for a reader who may not write to the
+    /// repository.
+    #[schema(required = false)]
     pub allowed_user_ids: Vec<i64>,
     /// The same list with each person named, for a screen that has nowhere to
     /// look an id up. See [`AllowedUser`].
-    #[schema(value_type = Vec<serde_json::Value>)]
+    #[schema(value_type = Vec<serde_json::Value>, required = false)]
     pub allowed_users: Vec<AllowedUser>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
@@ -161,14 +164,26 @@ where
 }
 
 #[utoipa::path(get, path = "/repos/{owner}/{name}/tags/protection", tag = "Tag Protection", params(("owner" = String, Path), ("name" = String, Path)), responses((status = 200, body = [TagProtectionResponse])))]
-pub async fn list(State(state): State<AppState>, RepoRead { repo }: RepoRead) -> impl IntoResponse {
+pub async fn list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RepoRead { repo }: RepoRead,
+) -> impl IntoResponse {
+    let viewer = super::auth::extract_user_id(&headers, &state.jwt_secret);
+    let writer = match may_write(&state, &repo, viewer).await {
+        Ok(writer) => writer,
+        Err(error) => return error.into_response(),
+    };
     let items = match rg_db::ops::protected_tag_ops::list_by_repo(&state.db, repo.id).await {
         Ok(items) => items,
         Err(e) => return AppError::from(e).into_response(),
     };
     let mut named = Vec::with_capacity(items.len());
     for item in items {
-        match response(&state.db, item).await {
+        let shown = response(&state.db, item)
+            .await
+            .and_then(|item| shown_to(item, writer));
+        match shown {
             Ok(item) => named.push(item),
             Err(e) => return e.into_response(),
         }

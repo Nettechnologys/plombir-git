@@ -8,6 +8,8 @@
 //! * `refs/plombir/pr/<id>/head` — its head, a fork's head included;
 //! * `refs/plombir/pr/<id>/base` and `/merge` — the tip it was merged onto and
 //!   the commit it became, which a merged one's diff is read between;
+//! * `refs/plombir/pr/<id>/merged-head` — the head that merge was made from.
+//!   `head` may be ahead of it: a push that arrives meanwhile moves that one;
 //! * `refs/plombir/pr/<id>/publishing` and `/landed` — how far a merge got
 //!   ([`MergeMarks`]);
 //! * `refs/plombir/pr/<id>/review/<sha>` — a head that was replaced by one that
@@ -41,7 +43,6 @@ use rg_git::kept_refs;
 use sea_orm::DatabaseConnection;
 
 use crate::blocking::change_repository;
-use crate::operation_lock::OperationLock;
 
 use super::service::{
     discard_fork_ref, repository_namespace, resolve_ref_sha, run_fork_fetch, scratch_fork_ref,
@@ -69,6 +70,10 @@ fn base_ref(pr_id: i64) -> String {
 
 fn merge_ref(pr_id: i64) -> String {
     format!("{}merge", refs_of(pr_id))
+}
+
+fn merged_head_ref(pr_id: i64) -> String {
+    format!("{}merged-head", refs_of(pr_id))
 }
 
 fn reviewed_ref(pr_id: i64, sha: &str) -> String {
@@ -424,17 +429,24 @@ async fn path_of(
     Ok(repo_root.join(format!("{namespace}/{}.git", repository.name)))
 }
 
-/// Hold what a merge is shown from — the tip it is made onto and the commit it
-/// becomes — before the base branch moves to that commit. An error here is a
-/// merge that does not happen.
+/// Hold what a merge is shown from — the tip it is made onto, its head and the
+/// commit it becomes — before the base branch moves to that commit. An error here
+/// is a merge that does not happen.
 ///
 /// Blocking: the merge calls it between writing the commit and publishing it.
-pub(super) fn hold_merge(repo_path: &Path, pr_id: i64, base: &str, merge: &str) -> Result<()> {
+pub(super) fn hold_merge(
+    repo_path: &Path,
+    pr_id: i64,
+    base: &str,
+    head: &str,
+    merge: &str,
+) -> Result<()> {
     kept_refs::keep_all_blocking(
         repo_path,
         &[
             (merge_ref(pr_id), merge.to_string()),
             (base_ref(pr_id), base.to_string()),
+            (merged_head_ref(pr_id), head.to_string()),
         ],
     )
     .context("hold the commits of a merge before it is published")
@@ -510,17 +522,14 @@ impl MergeMarks {
 }
 
 /// Forget what earlier attempts to merge an open pull request left behind, so
-/// that whatever is found later is of the next one. `lock` is that attempt's,
-/// and is held until the refs are gone.
-pub(super) async fn forget_merge_attempts(
-    repo_path: &Path,
-    pr_id: i64,
-    lock: &OperationLock,
-) -> Result<()> {
+/// that whatever is found later is of the next one. Runs in the scope of that
+/// attempt's lock, which is held until the refs are gone.
+pub(super) async fn forget_merge_attempts(repo_path: &Path, pr_id: i64) -> Result<()> {
     let marks = MergeMarks::of(repo_path, pr_id);
     let of_a_merge = [
         merge_ref(pr_id),
         base_ref(pr_id),
+        merged_head_ref(pr_id),
         marks.publishing,
         marks.landed,
     ];
@@ -530,18 +539,16 @@ pub(super) async fn forget_merge_attempts(
         .map(|(name, _)| name)
         .filter(|name| of_a_merge.contains(name))
         .collect();
-    let (repo_path, lock) = (repo_path.to_path_buf(), lock.clone());
-    crate::blocking::run_blocking_git("forgetting an earlier merge", move || {
-        let released = kept_refs::release_blocking(&repo_path, &left);
-        drop(lock);
-        released
-    })
-    .await
+    release(repo_path, left).await
 }
 
 /// A merge that reached the base branch.
 pub(super) struct LandedMerge {
+    /// The tip it was made onto: what the merged pull request is diffed from, and
+    /// the `before` of the ref move its hooks are told about.
     pub(super) base: Option<String>,
+    /// The commit it was made from.
+    pub(super) head: Option<String>,
     pub(super) merge: String,
     /// Whether the branch still holds it.
     pub(super) on_branch: bool,
@@ -578,6 +585,7 @@ pub(super) async fn merge_outcome(repo_path: &Path, pr: &PullRequest) -> Result<
     }
     Ok(MergeOutcome::Landed(LandedMerge {
         base: refs.remove(&base_ref(pr.id)),
+        head: refs.remove(&merged_head_ref(pr.id)),
         merge,
         on_branch,
     }))

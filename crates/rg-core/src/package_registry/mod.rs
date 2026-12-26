@@ -2,8 +2,12 @@
 pub mod adapter;
 pub mod adapters;
 pub mod artifact;
+pub mod manifest_check;
 pub mod namespace;
+pub mod npm_package;
 pub mod oci;
+mod own_manifest;
+pub mod rubygems_marshal;
 pub mod service;
 pub mod storage;
 pub mod url_path;
@@ -14,9 +18,13 @@ pub use adapters::cargo::{
     cargo_index_url, remember_own_index, CargoIndexVersion,
 };
 pub use adapters::helm::{build_helm_index, HelmIndexEntry};
-pub use adapters::maven::{build_maven_metadata_xml, MavenChecksum, MavenVersionEntry};
+pub use adapters::maven::{
+    build_maven_metadata_xml, build_maven_snapshot_metadata_xml, MavenChecksum, MavenFileName,
+    MavenVersionEntry,
+};
 pub use adapters::npm::{
-    build_npm_metadata, build_npm_metadata_with_dist_tags, record_npm_provenance, NpmVersionInfo,
+    build_npm_metadata, build_npm_metadata_with_dist_tags, record_npm_provenance,
+    with_npm_deprecation, NpmVersionInfo,
 };
 pub use adapters::nuget::{
     build_autocomplete_results, build_flat_container_index, build_registration_index,
@@ -36,6 +44,10 @@ pub use adapters::rubygems::{
     CompactIndexVersion, RubyGemsDep, RubyGemsDependencyEntry, RubyGemsVersionEntry,
 };
 pub use artifact::{ArtifactReader, PackageArtifact, PackageArtifactInspection};
+pub use npm_package::{change_npm_package, NpmDeprecation, NpmPackage, NpmPackageChanges};
+pub use rubygems_marshal::{
+    build_gem_list, build_quick_gemspec, GemList, GemListEntry, GemSpecification,
+};
 pub use service::{
     package_types, FileDetail, NuGetSearchPackage, PackageDetail, PackageSummary, PublishInfo,
     PublishResult, VersionAddress, VersionDetail,

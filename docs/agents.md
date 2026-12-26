@@ -167,8 +167,9 @@ What you will see:
   as the person it works for.
 - Every tool call is in the administrator's **Audit Log** as `agent.mcp_tool_call`, with
   the repository in the *Resource* column and the issue or pull request number
-  and file path in its details. A request the token's narrowing refused is
-  there too, as `agent.scope_denied`.
+  and file path in its details. Long names are cut, and the row is written even
+  if the agent disconnects before the answer. A request the token's narrowing
+  refused is there too, as `agent.scope_denied`.
 - The bot's approval does not count toward a protected branch's required
   approvals, nor does that of its owner or of whoever [started the
   run](branch-protection.md#whose-approval-counts), and its token cannot merge there. You review and press *Merge*.
@@ -282,9 +283,10 @@ does not run until a person with write access approves its current head
 approval starts the workflows with `on: pull_request` and those with `on: push`,
 so a required check of either kind gets its answer. The `on: push` ones start once
 for a commit, however many people approve it. If the server stops between the
-approval and the start, approve the head once more with
-`POST /api/v1/repos/{owner}/{name}/pulls/{number}/ci-approval`; the page has no
-button for a head that is approved. The page approves the head it showed you:
+approval and the start, approve the head once more: *Reapprove CI for this
+commit* on the page, or
+`POST /api/v1/repos/{owner}/{name}/pulls/{number}/ci-approval`. The page approves
+the head it showed you:
 when the bot pushed after you loaded it, the approval is refused and the page asks
 you to look again. A person merges it; the bot's approval never counts.
 
@@ -327,8 +329,10 @@ curl -X POST http://localhost:8080/api/v1/repos/you/app/agent-runs/7/cancel \
 ```
 
 The person who started the run, the bot's owner and a repository admin may
-cancel it; a writer who is none of those may not. Cancelling the run's pipeline
-on the CI page does the same.
+cancel it; a writer who is none of those may not. The bot's owner can also stop
+a run in a repository they cannot read, by the bot's name —
+`POST /api/v1/users/bots/{bot}/agent-runs/{id}/cancel`, which is what the *Runs*
+page sends. Cancelling the run's pipeline on the CI page does the same.
 
 Taking the issue off the bot, or giving it to somebody else, stops the run too,
 so while the bot is at work the same people may do it and anybody else is
@@ -339,7 +343,9 @@ A run also stops by itself when what let it start is gone: the bot's profile is
 switched off or no longer lists the repository, or the bot or the person who
 started the run can no longer write to it. Removing either of them, lowering
 what they may do or deactivating the account ends the run right away; whatever
-else takes the access away does within a minute. The bot says which on the
+else takes the access away does within a minute. When the run cannot be ended
+together with the change, the answer is `202` with `agent_runs_stopping: true`:
+the access is gone, and the run ends within a minute. The bot says which on the
 issue. A run cancelled before it reached the queue gets no pipeline.
 
 ### Limits

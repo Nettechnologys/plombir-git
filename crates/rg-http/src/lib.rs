@@ -44,19 +44,26 @@ mod content_disposition;
 mod git_http;
 mod handlers;
 mod html_url;
+mod http_server;
 mod http_stream;
 mod log_redaction;
+mod npm_errors;
 mod nul;
 mod public_url;
 mod refusal;
+mod registry_challenge;
 mod repo_redirect;
 mod same_origin;
+mod static_files;
+mod stored_file;
 // Public for the same reason `route_table` is: `required_pat_scope` states
 // which token family a route belongs to, and the only way to check that
 // statement against the levels the route table declares is for a test to be
 // able to call it. Everything else in the module stays `pub(crate)`.
 pub mod pat_auth;
 mod routes;
+
+pub use http_server::HttpConnectionLimits;
 
 // Public so a test can prove the per-route binding by itself: an HTTP client
 // has no way to attach a request extension, which is the whole reason the
@@ -240,6 +247,12 @@ pub struct AppState {
     /// router never sees: only the middleware that resolved the token knows
     /// the request is an agent's.
     pub agent_rate_limiter: rate_limit::RateLimiter,
+    /// The reads of git that walk a history: how many run at once, and the
+    /// answers they gave. Empty at every construction site.
+    pub history_reads: api::history_reads::HistoryReads,
+    /// The stored files that were found to match their digests. Empty at every
+    /// construction site.
+    pub checked_files: stored_file::CheckedFiles,
     /// The router this state is mounted in, for the MCP endpoint to dispatch
     /// tool calls through in-process. Filled by `routes` once the router is
     /// built; `Default::default()` is correct at every construction site.
@@ -571,6 +584,83 @@ impl AppState {
             .spawn_for_merged_refs(&self.db, actor_id, merged);
     }
 
+    /// Look at the merge queue of a repository after something was taken out of
+    /// it: the next entry may have waited for nothing else. In the background, and
+    /// in nobody's name but that of whoever enqueued what it merges.
+    pub(crate) async fn wake_merge_queue(&self, repository: rg_db::entities::repository::Model) {
+        match rg_db::ops::merge_queue_ops::list_by_repo(&self.db, repository.id).await {
+            Ok(waiting) if waiting.is_empty() => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    repo_id = repository.id,
+                    error = %format!("{error:#}"),
+                    "could not look at the merge queue; the next regular pass will"
+                );
+                return;
+            }
+        }
+        let state = self.clone();
+        self.delivery_tracker
+            .spawn(async move { state.run_merge_queue(&repository).await });
+    }
+
+    async fn run_merge_queue(&self, repository: &rg_db::entities::repository::Model) {
+        let run = rg_core::pull_request::process_repository_with_ci(
+            &self.db,
+            &self.repo_root,
+            repository,
+            &self.pipeline_ci(),
+        )
+        .await;
+        self.spawn_merge_push_hooks(None, run.done.merged_ref_updates);
+        if let Some(error) = run.error {
+            tracing::warn!(
+                repo_id = repository.id,
+                error = %format!("{error:#}"),
+                "merge queue evaluation failed"
+            );
+        }
+    }
+
+    /// Look at every merge queue somebody waits in. What an entry waits for does
+    /// not always say when it is over, and one that broke is tried again here.
+    pub async fn run_merge_queues(&self) {
+        let waiting = match rg_db::ops::merge_queue_ops::repositories_in_use(&self.db).await {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                tracing::error!(error = %format!("{error:#}"), "could not look for merge queues");
+                return;
+            }
+        };
+        for repo_id in waiting {
+            match rg_db::ops::repo_ops::find_by_id(&self.db, repo_id).await {
+                // A task of its own: a merge is not cut short because the
+                // server stops waiting for it.
+                Ok(Some(repository)) => {
+                    let state = self.clone();
+                    let pass = self.tracked_ref_operation(async move {
+                        state.run_merge_queue(&repository).await;
+                        Ok(())
+                    });
+                    if let Err(error) = pass.await {
+                        tracing::error!(
+                            repo_id,
+                            error = %format!("{error:#}"),
+                            "a merge queue pass did not end"
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    repo_id,
+                    error = %format!("{error:#}"),
+                    "could not read a repository with a merge queue"
+                ),
+            }
+        }
+    }
+
     /// Evaluate the merges a commit that just became a head unblocks, and run
     /// the hooks for whatever branches they moved.
     ///
@@ -587,6 +677,20 @@ impl AppState {
         self.post_push_context()
             .evaluate_merges_and_spawn_hooks(&self.db, source_repo_id, commit_sha, actor_id)
             .await;
+    }
+
+    /// Try the merges a green commit status releases, detached through the
+    /// delivery tracker: whoever reported it waits for no merge.
+    pub fn spawn_merges_a_status_releases(&self, status: &rg_db::entities::commit_status::Model) {
+        if status.state != "success" {
+            return;
+        }
+        let (state, repo_id, sha) = (self.clone(), status.repo_id, status.sha.clone());
+        self.delivery_tracker.spawn(async move {
+            state
+                .evaluate_merges_and_spawn_hooks(repo_id, &sha, None)
+                .await;
+        });
     }
 
     /// Trigger the `pull_request` pipeline for a PR that just opened or was
@@ -633,6 +737,11 @@ impl AppState {
         }
     }
 }
+
+/// How much longer than its grace window a stopping server may take: for the
+/// CI-log queue, the webhook deliveries and the job hand-backs of what was
+/// running. A supervisor that kills has to wait longer than the two together.
+pub const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// HTTP server configuration.
 pub struct HttpServerConfig {
@@ -718,6 +827,10 @@ pub struct HttpServerConfig {
     /// token, per `rate_limit_search_window_secs`. `0` disables the limiter.
     pub rate_limit_search_max: u32,
     pub rate_limit_search_window_secs: u64,
+    /// Tokens one client may ask the container registry for, per
+    /// `rate_limit_registry_token_window_secs`. `0` disables the limiter.
+    pub rate_limit_registry_token_max: u32,
+    pub rate_limit_registry_token_window_secs: u64,
     /// SMTP configuration for email notifications (None = disabled).
     pub smtp_config: Option<rg_core::email::SmtpConfig>,
     /// TLS configuration: (cert_path, key_path). None = HTTP only.
@@ -753,9 +866,11 @@ pub struct HttpServerConfig {
     /// then stops accepting connections, drains in-flight requests, and lets the
     /// background workers exit cleanly.
     pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    /// Grace window (seconds) for draining in-flight requests and the CI-log
-    /// queue after the shutdown signal fires before the process is forced down.
+    /// Grace window (seconds) for the requests in flight when the shutdown
+    /// signal fires. What they leave behind has [`SHUTDOWN_DRAIN`] more.
     pub shutdown_grace_secs: u64,
+    /// How many connections to keep and how long to wait for a quiet one.
+    pub connection_limits: HttpConnectionLimits,
     /// Enable opt-in Ed25519 provenance attestation of release assets. Default
     /// `false` (feature off; endpoints 404).
     pub attestation_enabled: bool,
@@ -791,8 +906,7 @@ pub async fn run(config: HttpServerConfig) -> Result<()> {
 ///
 /// Callers that bind an ephemeral port can publish the listener's actual
 /// address without releasing ownership and asking this function to rebind it.
-/// TLS still uses `axum_server`'s own acceptor and is therefore deliberately
-/// rejected at this boundary.
+/// The address they publish is a plain-HTTP one, so TLS is refused here.
 pub async fn run_on_listener(
     config: HttpServerConfig,
     listener: tokio::net::TcpListener,
@@ -842,11 +956,20 @@ async fn run_with_listener(
         client_ip.clone(),
     )
     .with_max_keys(config.rate_limit_max_keys);
+    // The registry's token endpoint, which a client asks at every pull. The
+    // passwords it checks draw on `auth_rate_limiter`.
+    let registry_token_rate_limiter = rate_limit::RateLimiter::with_resolver(
+        config.rate_limit_registry_token_max,
+        config.rate_limit_registry_token_window_secs,
+        client_ip.clone(),
+    )
+    .with_max_keys(config.rate_limit_max_keys);
 
     rate_limiter.spawn_cleanup_task_with_shutdown(Some(shutdown_rx.clone()));
     auth_rate_limiter.spawn_cleanup_task_with_shutdown(Some(shutdown_rx.clone()));
     agent_rate_limiter.spawn_cleanup_task_with_shutdown(Some(shutdown_rx.clone()));
     search_rate_limiter.spawn_cleanup_task_with_shutdown(Some(shutdown_rx.clone()));
+    registry_token_rate_limiter.spawn_cleanup_task_with_shutdown(Some(shutdown_rx.clone()));
 
     // Detached webhook delivery is triggered below rg-http from many domains,
     // so publish the one-instance-per-process policy before any route or
@@ -1012,6 +1135,8 @@ async fn run_with_listener(
         ws_session_recheck_secs: ws::DEFAULT_WS_SESSION_RECHECK_SECS,
         instance_settings: config.instance_settings,
         agent_rate_limiter,
+        history_reads: Default::default(),
+        checked_files: Default::default(),
         mcp_router: Default::default(),
         client_ip,
         metrics_access: config.metrics_access,
@@ -1026,6 +1151,7 @@ async fn run_with_listener(
         rate_limiter,
         auth_rate_limiter,
         search_rate_limiter,
+        registry_token_rate_limiter,
     );
 
     tokio::spawn(api::ci_retention::run_cleanup_loop(
@@ -1084,93 +1210,45 @@ async fn run_with_listener(
         });
     }
 
-    // ── HTTPS mode (axum-server + rustls) ──────────────────
-    //
-    // CRITICAL: Axum TLS requires `axum-server`, NOT `axum::serve()` (pitfall #2)
-    //
-    // `axum::serve()` only supports plain TCP (no TLS).
-    // To use TLS, you MUST use `axum_server::bind_rustls()` instead.
-    //
-    // Correct pattern (used below):
-    //   let rustls_config = RustlsConfig::from_config(tls_config);
-    //   axum_server::bind_rustls(addr, rustls_config).serve(app).await?;
-    //
-    // Wrong pattern (no TLS support):
-    //   let listener = TcpListener::bind(addr).await?;
-    //   axum::serve(listener, app).await?;  // ERROR: no TLS!
-    if let Some((cert_path, key_path)) = &config.tls_config {
-        // ── HTTPS mode (axum-server + rustls) ──────────────────────────
-        let tls_config = load_tls_config(cert_path, key_path).await?;
-        let config_clone = config.listen_addr.clone();
-
-        tracing::info!(addr = %config.listen_addr, "HTTPS server listening (TLS)");
-
-        let app = app;
-        let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(tls_config);
-
-        // axum-server drains in-flight connections via a `Handle`: on the
-        // shutdown signal we ask it to stop gracefully, and it force-closes any
-        // still-open connections once the grace window elapses.
-        let handle = axum_server::Handle::new();
-        spawn_graceful_shutdown_trigger(handle.clone(), shutdown_rx.clone(), shutdown_grace);
-
-        axum_server::bind_rustls(
-            config_clone
-                .parse()
-                .with_context(|| format!("invalid TLS listen address: {}", config_clone))?,
-            rustls_config,
-        )
-        .handle(handle)
-        .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .await
-        .context("HTTPS server error")?;
+    let tls: Option<tokio_rustls::TlsAcceptor> = match &config.tls_config {
+        Some((cert_path, key_path)) => Some(load_tls_config(cert_path, key_path).await?.into()),
+        None => None,
+    };
+    let listener = match prebound_listener {
+        Some(listener) => listener,
+        None => tokio::net::TcpListener::bind(&config.listen_addr)
+            .await
+            .with_context(|| format!("failed to bind to {}", config.listen_addr))?,
+    };
+    let bound_addr = listener
+        .local_addr()
+        .context("failed to read bound HTTP listener address")?;
+    if tls.is_some() {
+        tracing::info!(addr = %bound_addr, "HTTPS server listening (TLS)");
     } else {
-        // ── HTTP mode ───────────────────────────────────────────────────
-        let listener = match prebound_listener {
-            Some(listener) => listener,
-            None => tokio::net::TcpListener::bind(&config.listen_addr)
-                .await
-                .with_context(|| format!("failed to bind to {}", config.listen_addr))?,
-        };
-        let bound_addr = listener
-            .local_addr()
-            .context("failed to read bound HTTP listener address")?;
-
         tracing::info!(addr = %bound_addr, "HTTP server listening");
-
-        // `axum::serve(...).with_graceful_shutdown` stops accepting new
-        // connections once the signal fires and waits for in-flight requests to
-        // finish. We bound that wait with the grace window so a stuck handler
-        // can never block process exit indefinitely.
-        let serve_fut = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown_signal(shutdown_rx.clone()));
-
-        let grace_rx = shutdown_rx.clone();
-        tokio::select! {
-            result = serve_fut => result.context("HTTP server error")?,
-            _ = async {
-                shutdown_signal(grace_rx).await;
-                tokio::time::sleep(shutdown_grace).await;
-            } => {
-                tracing::warn!(
-                    grace_secs = shutdown_grace.as_secs(),
-                    "graceful shutdown grace window elapsed — forcing HTTP server stop"
-                );
-            }
-        }
     }
+    let asked_at = http_server::serve(
+        listener,
+        tls,
+        app,
+        config.connection_limits,
+        shutdown_rx.clone(),
+        shutdown_grace,
+    )
+    .await;
+    // Everything below started to wind down at the same signal, so the waits
+    // share one deadline instead of each getting a window of its own.
+    let stop_by = asked_at + shutdown_grace + SHUTDOWN_DRAIN;
 
     // ── Drain the CI-log queue ─────────────────────────────────────────
-    // The server has stopped accepting work; give the log-write consumer the
-    // remaining grace window to flush its buffered writes before we return
-    // (and the runtime is torn down).
-    match tokio::time::timeout(shutdown_grace, log_consumer_handle).await {
+    // The server has stopped accepting work; give the log-write consumer what
+    // is left of the time to flush its buffered writes before we return (and
+    // the runtime is torn down).
+    match tokio::time::timeout_at(stop_by, log_consumer_handle).await {
         Ok(Ok(())) => tracing::info!("CI-log queue drained on shutdown"),
         Ok(Err(join_err)) => tracing::warn!(%join_err, "CI-log queue consumer join failed"),
-        Err(_) => tracing::warn!("CI-log queue drain timed out within grace window"),
+        Err(_) => tracing::warn!("CI-log queue did not drain before the shutdown deadline"),
     }
 
     // ── Drain detached delivery tasks ──────────────────────────────────
@@ -1178,19 +1256,20 @@ async fn run_with_listener(
     // (`ws::push_notification`) and the post-push hooks of a `receive-pack`
     // (`git_http`) are spawned detached so handlers don't block on them. The
     // shared tracker lets us await the outstanding
-    // ones — bounded by the grace window — so a SIGTERM under load doesn't
+    // ones — bounded by the same deadline — so a SIGTERM under load doesn't
     // sever an in-flight delivery or leave a half-written `webhook_delivery`
     // row. Each delivery already carries its own outbound-HTTP timeout, so a
     // wedged remote can't hold the drain past that bound either.
     let delivery_tracker = rg_core::task_tracker::delivery_tracker();
     delivery_tracker.close();
     if !delivery_tracker.is_empty() {
-        match tokio::time::timeout(shutdown_grace, delivery_tracker.wait()).await {
+        match tokio::time::timeout_at(stop_by, delivery_tracker.wait()).await {
             Ok(()) => tracing::info!("detached delivery tasks drained on shutdown"),
-            Err(_) => tracing::warn!(
-                grace_secs = shutdown_grace.as_secs(),
-                "detached delivery task drain timed out within grace window"
-            ),
+            Err(_) => {
+                tracing::warn!(
+                    "detached delivery tasks did not finish before the shutdown deadline"
+                )
+            }
         }
     }
 
@@ -1198,7 +1277,7 @@ async fn run_with_listener(
 }
 
 /// Resolve when the graceful-shutdown signal fires (or the coordinator is
-/// dropped). Used as the future handed to `with_graceful_shutdown`.
+/// dropped).
 async fn shutdown_signal(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
     // Already signalled? return immediately.
     if *shutdown_rx.borrow() {
@@ -1207,20 +1286,6 @@ async fn shutdown_signal(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
     if shutdown_rx.changed().await.is_err() {
         // Coordinator dropped: graceful shutdown should still proceed.
     }
-}
-
-/// Bridge the `watch` shutdown signal to an `axum_server::Handle`: once the
-/// signal fires, ask the handle to shut down gracefully with the grace window.
-fn spawn_graceful_shutdown_trigger(
-    handle: axum_server::Handle<std::net::SocketAddr>,
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    grace: std::time::Duration,
-) {
-    tokio::spawn(async move {
-        shutdown_signal(shutdown_rx).await;
-        tracing::info!("shutdown signal received — draining HTTPS connections");
-        handle.graceful_shutdown(Some(grace));
-    });
 }
 
 /// Load TLS certificate and private key, return a rustls ServerConfig.
@@ -1305,19 +1370,27 @@ pub fn create_router_for_test_with_rate_limits(
         rate_limiter,
         auth_rate_limiter,
         rate_limit::RateLimiter::new(0, 60),
+        rate_limit::RateLimiter::new(0, 60),
     )
 }
 
-/// [`create_router_for_test_with_rate_limits`] with the anonymous-search
-/// limiter too, for the test that proves it is mounted.
+/// [`create_router_for_test_with_rate_limits`] with the anonymous-search and
+/// registry-token limiters too, for the tests that prove they are mounted.
 #[cfg(feature = "test-support")]
 pub fn create_router_for_test_with_all_rate_limits(
     state: AppState,
     rate_limiter: rate_limit::RateLimiter,
     auth_rate_limiter: rate_limit::RateLimiter,
     search_rate_limiter: rate_limit::RateLimiter,
+    registry_token_rate_limiter: rate_limit::RateLimiter,
 ) -> Router {
-    routes::create_router(state, rate_limiter, auth_rate_limiter, search_rate_limiter)
+    routes::create_router(
+        state,
+        rate_limiter,
+        auth_rate_limiter,
+        search_rate_limiter,
+        registry_token_rate_limiter,
+    )
 }
 
 /// The test router plus the declared access level of every route in it.
@@ -1453,9 +1526,9 @@ const FIRST_PULL_REQUEST_PASS: std::time::Duration = std::time::Duration::from_s
 /// Repositories read from the database at a time.
 const PULL_REQUEST_PASS_PAGE: u64 = 200;
 
-/// Finish what a pull request's own operations could not: an interrupted merge
-/// every few minutes, and once a day the commits that are on no ref of their
-/// pull request and the heads that lag behind their branch.
+/// Finish what a pull request's own operations could not: every few minutes the
+/// interrupted merges and the merge queues, and once a day the commits that are
+/// on no ref of their pull request and the heads that lag behind their branch.
 async fn run_pull_request_upkeep(
     state: AppState,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -1473,6 +1546,10 @@ async fn run_pull_request_upkeep(
             Err(error) => {
                 tracing::error!(error = %format!("{error:#}"), "could not look for interrupted merges");
             }
+        }
+        tokio::select! {
+            _ = state.run_merge_queues() => {}
+            _ = shutdown_rx.changed() => return,
         }
         if tokio::time::Instant::now() >= next_pass {
             tokio::select! {
@@ -1534,9 +1611,127 @@ async fn keep_pull_request_commits(state: &AppState) {
     }
 }
 
+/// Put the jobs nothing was heard of for ten minutes back in the queue, or, when
+/// an external runner had started one, end it: that runner may have run it.
+///
+/// This converges on its own: a job whose reset fails keeps both the status and
+/// the stale `updated_at` that `find_stuck_jobs` selects on, so the next tick
+/// picks it up again sixty seconds later.
+pub async fn sweep_stuck_jobs(state: &AppState) {
+    match rg_db::ops::pipeline_ops::find_stuck_jobs(&state.db, 600).await {
+        Ok(stuck) => {
+            for job in &stuck {
+                let job_id = job.id;
+                if job.status == "running" && job.runner_id.is_some() {
+                    crate::api::runners::end_stuck_runner_job(state, job).await;
+                    continue;
+                }
+                tracing::warn!(
+                    job_id,
+                    status = %job.status,
+                    "Runner watchdog: resetting stuck job"
+                );
+                // A runner may have started the job since it was listed: then it
+                // is left alone, or it would run twice.
+                let reset = if job.runner_id.is_some() {
+                    rg_db::ops::pipeline_ops::hand_back_unstarted_job(&state.db, job)
+                        .await
+                        .map(|_| ())
+                } else {
+                    rg_db::ops::pipeline_ops::reset_stuck_job(&state.db, job_id).await
+                };
+                if let Err(e) = reset {
+                    tracing::error!(job_id, error = %format!("{e:#}"), "Failed to reset stuck job");
+                } else if job.status == "running" {
+                    // Count the attempt's outcome. The job goes back to
+                    // `pending` and will be attempted again, so this is one
+                    // attempt that ended in a timeout, not one job that
+                    // ended — which is what `ci_jobs_total` counts.
+                    //
+                    // It used to also decrement the running gauge, which
+                    // was wrong in both directions: the embedded runner
+                    // never incremented, so this walked the gauge below
+                    // zero, and the bulk reset in `reset_runner_jobs` is
+                    // not itemised, so its running jobs were never settled
+                    // at all. The gauge is sampled from the rows now
+                    // (card_e309fbb5a3fd), so neither asymmetry can reach
+                    // it.
+                    crate::metrics::recorder::ci_job_finished("timeout", None);
+                }
+            }
+            if !stuck.is_empty() {
+                tracing::info!(
+                    count = stuck.len(),
+                    "Runner watchdog: reset {} stuck jobs",
+                    stuck.len()
+                );
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "Runner watchdog: failed to find stuck jobs");
+        }
+    }
+}
+
+/// Take the runners without a heartbeat for 90 seconds out of rotation: what they
+/// had started ends with the reason, what they had not goes back to the queue.
+pub async fn retire_silent_runners(state: &AppState) {
+    match rg_db::ops::pipeline_ops::find_offline_runners(&state.db, 90).await {
+        Ok(offline) => {
+            let mut retired = 0usize;
+            for runner in &offline {
+                tracing::warn!(
+                    runner_id = runner.id,
+                    name = %runner.name,
+                    "Runner watchdog: marking runner as offline"
+                );
+                // First what it had started. A job that could not be ended, or
+                // was heard of just now, leaves the runner to the next tick.
+                if !crate::api::runners::end_jobs_of_silent_runner(state, runner.id).await {
+                    continue;
+                }
+                // Releasing the jobs and marking the runner offline are one
+                // write, not two. Done separately — status first — a failed
+                // reset left the jobs pinned to a runner that
+                // `find_offline_runners` no longer selects, so this branch
+                // never retried it and the rows waited on the ten-minute
+                // stuck-job sweep above instead (card_4d1d8b9fba56). Now
+                // either both land or neither does, and a runner whose
+                // retirement failed is still `online`/`busy` for the next
+                // tick, sixty seconds later.
+                match rg_db::ops::runner_ops::retire_unreachable_runner(&state.db, runner.id).await
+                {
+                    Ok(_) => retired += 1,
+                    Err(e) => tracing::error!(
+                        runner_id = runner.id,
+                        error = %format!("{e:#}"),
+                        "Failed to retire an unreachable runner — it keeps its status and \
+                         its jobs, and the next watchdog tick will try again"
+                    ),
+                }
+            }
+            // The runners actually retired, not the ones the query offered:
+            // the whole point of the pair above is that a failure leaves the
+            // runner where it was, and a summary counting the candidates
+            // would report that as work done.
+            if retired > 0 {
+                tracing::info!(
+                    count = retired,
+                    candidates = offline.len(),
+                    "Runner watchdog: marked {retired} runners offline"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "Runner watchdog: failed to find offline runners");
+        }
+    }
+}
+
 /// Background task that periodically checks for:
-/// 1. Stuck jobs (assigned/running for too long) → reset to pending
-/// 2. Offline runners (no heartbeat) → mark as offline
+/// 1. Stuck jobs (assigned/running for too long) → reset to pending, or ended
+///    when an external runner had started them ([`sweep_stuck_jobs`])
+/// 2. Offline runners (no heartbeat) → mark as offline ([`retire_silent_runners`])
 async fn run_runner_watchdog(state: AppState, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
     let db = state.db.clone();
     // Startup one-shot: recover import tasks orphaned by the *previous* process.
@@ -1563,107 +1758,18 @@ async fn run_runner_watchdog(state: AppState, mut shutdown_rx: tokio::sync::watc
             }
         }
 
-        // 1. Reset stuck jobs (assigned/running > 10 min)
-        //
-        // This branch converges on its own: `reset_stuck_job` is one statement,
-        // and a job whose reset fails keeps both the status and the stale
-        // `updated_at` that `find_stuck_jobs` selects on — so the next tick
-        // picks it up again sixty seconds later. Nothing here is delegated.
-        match rg_db::ops::pipeline_ops::find_stuck_jobs(&db, 600).await {
-            Ok(stuck) => {
-                for job in &stuck {
-                    let job_id = job.id;
-                    tracing::warn!(
-                        job_id,
-                        status = %job.status,
-                        "Runner watchdog: resetting stuck job"
-                    );
-                    if let Err(e) = rg_db::ops::pipeline_ops::reset_stuck_job(&db, job_id).await {
-                        tracing::error!(job_id, error = %format!("{e:#}"), "Failed to reset stuck job");
-                    } else if job.status == "running" {
-                        // Count the attempt's outcome. The job goes back to
-                        // `pending` and will be attempted again, so this is one
-                        // attempt that ended in a timeout, not one job that
-                        // ended — which is what `ci_jobs_total` counts.
-                        //
-                        // It used to also decrement the running gauge, which
-                        // was wrong in both directions: the embedded runner
-                        // never incremented, so this walked the gauge below
-                        // zero, and the bulk reset in `reset_runner_jobs` is
-                        // not itemised, so its running jobs were never settled
-                        // at all. The gauge is sampled from the rows now
-                        // (card_e309fbb5a3fd), so neither asymmetry can reach
-                        // it.
-                        crate::metrics::recorder::ci_job_finished("timeout", None);
-                    }
-                }
-                if !stuck.is_empty() {
-                    tracing::info!(
-                        count = stuck.len(),
-                        "Runner watchdog: reset {} stuck jobs",
-                        stuck.len()
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::error!(error = %format!("{e:#}"), "Runner watchdog: failed to find stuck jobs");
-            }
-        }
+        // 1. Stuck jobs (assigned/running > 10 min), 2. silent runners (> 90 s).
+        sweep_stuck_jobs(&state).await;
+        retire_silent_runners(&state).await;
 
-        // 2. Mark runners as offline if no heartbeat for 90 seconds
-        match rg_db::ops::pipeline_ops::find_offline_runners(&db, 90).await {
-            Ok(offline) => {
-                let mut retired = 0usize;
-                for runner in &offline {
-                    tracing::warn!(
-                        runner_id = runner.id,
-                        name = %runner.name,
-                        "Runner watchdog: marking runner as offline"
-                    );
-                    // Releasing the jobs and marking the runner offline are one
-                    // write, not two. Done separately — status first — a failed
-                    // reset left the jobs pinned to a runner that
-                    // `find_offline_runners` no longer selects, so this branch
-                    // never retried it and the rows waited on the ten-minute
-                    // stuck-job sweep above instead (card_4d1d8b9fba56). Now
-                    // either both land or neither does, and a runner whose
-                    // retirement failed is still `online`/`busy` for the next
-                    // tick, sixty seconds later.
-                    match rg_db::ops::runner_ops::retire_unreachable_runner(&db, runner.id).await {
-                        Ok(_) => retired += 1,
-                        Err(e) => tracing::error!(
-                            runner_id = runner.id,
-                            error = %format!("{e:#}"),
-                            "Failed to retire an unreachable runner — it keeps its status and \
-                             its jobs, and the next watchdog tick will try again"
-                        ),
-                    }
-                }
-                // The runners actually retired, not the ones the query offered:
-                // the whole point of the pair above is that a failure leaves the
-                // runner where it was, and a summary counting the candidates
-                // would report that as work done.
-                if retired > 0 {
-                    tracing::info!(
-                        count = retired,
-                        candidates = offline.len(),
-                        "Runner watchdog: marked {retired} runners offline"
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::error!(error = %format!("{e:#}"), "Runner watchdog: failed to find offline runners");
-            }
-        }
-
-        // 2b. An agent run's job is never handed back: the two branches above
+        // 2b. An agent run's job is never handed back: the two sweeps above
         // failed it instead, and the run ends now, its token with it
         // (card_4e61d764c20c).
         crate::api::runners::settle_lost_agent_runs(&state).await;
 
         // 3. Restart the pipelines whose embedded runner died in this process.
         //
-        // The reset above only renames the row: `pending` means "waiting for an
+        // The reset in step 1 only renames the row: `pending` means "waiting for an
         // executor", and on an instance with no external runner nobody is
         // waiting to take it. This is the step that produces one.
         recover_abandoned_pipelines(
@@ -1761,6 +1867,9 @@ async fn recover_stuck_imports(db: &DatabaseConnection, older_than_secs: i64) {
 /// This is a startup one-shot on purpose, and not a watchdog tick: mid-life
 /// there is no way to tell a pipeline whose runner died from one whose runner
 /// is still working, and re-spawning the second runs somebody's deploy twice.
+///
+/// A pipeline that has finished may have left containers too: see
+/// [`remove_containers_of_finished_pipelines`].
 pub async fn recover_interrupted_pipelines(
     state: &AppState,
     created_before: chrono::NaiveDateTime,
@@ -1771,6 +1880,7 @@ pub async fn recover_interrupted_pipelines(
         // it would be the double execution this sweep exists to avoid.
         return;
     }
+    remove_containers_of_finished_pipelines(state).await;
 
     let pipelines =
         match rg_db::ops::pipeline_ops::find_interrupted_pipelines(&state.db, created_before).await
@@ -1791,7 +1901,8 @@ pub async fn recover_interrupted_pipelines(
     let mut resumed = 0usize;
     for pipeline in &pipelines {
         match recover_one_pipeline(state, pipeline).await {
-            Ok(()) => resumed += 1,
+            Ok(true) => resumed += 1,
+            Ok(false) => {}
             Err(error) => tracing::error!(
                 pipeline_id = pipeline.id,
                 repo_id = pipeline.repo_id,
@@ -1861,6 +1972,7 @@ pub async fn recover_abandoned_pipelines(
         // this recovery exists to avoid.
         return;
     }
+    remove_containers_of_finished_pipelines(state).await;
 
     let pipelines =
         match rg_db::ops::pipeline_ops::find_interrupted_pipelines(&state.db, unclaimed_before)
@@ -1882,16 +1994,22 @@ pub async fn recover_abandoned_pipelines(
         if rg_core::ci::embedded_runners::has_embedded_runner(pipeline.id) {
             continue;
         }
-        abandoned += 1;
         match recover_one_pipeline(state, pipeline).await {
-            Ok(()) => resumed += 1,
-            Err(error) => tracing::error!(
-                pipeline_id = pipeline.id,
-                repo_id = pipeline.repo_id,
-                error = %format!("{error:#}"),
-                "CI recovery: could not restart a pipeline whose runner died — it keeps its \
-                 status and no runner is holding it"
-            ),
+            Ok(true) => {
+                abandoned += 1;
+                resumed += 1;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                abandoned += 1;
+                tracing::error!(
+                    pipeline_id = pipeline.id,
+                    repo_id = pipeline.repo_id,
+                    error = %format!("{error:#}"),
+                    "CI recovery: could not restart a pipeline whose runner died — it keeps its \
+                     status and no runner is holding it"
+                );
+            }
         }
     }
 
@@ -1908,11 +2026,114 @@ pub async fn recover_abandoned_pipelines(
     }
 }
 
-/// Hand one interrupted pipeline back to the embedded runner.
+/// Come back for the containers of pipelines that are not going on.
+///
+/// A container belongs to the Docker daemon and outlives the server. Its pipeline
+/// may be canceled before anybody has stopped it, and then the pipeline is not an
+/// unfinished one, so the recovery of those never reaches it. The record on disk
+/// is there for as long as a container may be: whoever has one gets a runner,
+/// which stops them and runs nothing. Docker may not answer yet, so the minute
+/// tick asks again.
+async fn remove_containers_of_finished_pipelines(state: &AppState) {
+    let storage_root = state.repo_root.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        rg_core::ci::workspaces::pipelines_with_containers(&storage_root)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|found| found.context("list the CI workspaces"));
+    let found = match found {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "CI recovery: failed to look for containers of finished pipelines"
+            );
+            return;
+        }
+    };
+    for (repo_id, pipeline_id) in found {
+        if rg_core::ci::embedded_runners::has_embedded_runner(pipeline_id) {
+            continue;
+        }
+        if let Err(error) = remove_containers_of(state, repo_id, pipeline_id).await {
+            tracing::error!(
+                pipeline_id,
+                repo_id,
+                error = %format!("{error:#}"),
+                "CI recovery: could not start a runner to remove the containers of a finished \
+                 pipeline"
+            );
+        }
+    }
+}
+
+/// Start a runner for `pipeline_id`, which has containers written down, unless
+/// the pipeline is unfinished or somebody is still at work on it.
+async fn remove_containers_of(state: &AppState, repo_id: i64, pipeline_id: i64) -> Result<()> {
+    let unfinished = rg_db::ops::pipeline_ops::get_pipeline(&state.db, pipeline_id)
+        .await
+        .context("read a pipeline that has containers")?
+        .is_some_and(|pipeline| rg_db::ops::pipeline_ops::is_runnable_pipeline(&pipeline.status));
+    if unfinished {
+        return Ok(());
+    }
+    let free = rg_core::ci::embedded_runners::take_left_over(&state.repo_root, pipeline_id)
+        .await
+        .context("ask whether somebody is still at work on the pipeline")?
+        .is_some();
+    if !free {
+        return Ok(());
+    }
+    let repo = rg_db::ops::repo_ops::find_by_id(&state.db, repo_id)
+        .await
+        .context("load the repository of a finished pipeline")?;
+    let repo_path = match &repo {
+        Some(repo) => {
+            let storage_owner = recovery_storage_owner(state, repo).await?;
+            state
+                .repo_root
+                .join(format!("{storage_owner}/{}.git", repo.name))
+        }
+        // A repository can be deleted once its pipelines are canceled. There is
+        // no worktree of it to take off a list, only the directory.
+        None => rg_core::ci::workspaces::of_repository(&state.repo_root, repo_id),
+    };
+    resume(state, repo_id, pipeline_id, &repo_path)
+        .await
+        .context("start a runner for a finished pipeline")
+}
+
+/// Hand one interrupted pipeline back to the embedded runner. `false` when there
+/// is nothing to hand back: somebody is executing it after all, or it ended.
+///
+/// Neither the age of the pipeline nor this process's leases know of another
+/// server on the same database, or of a job whose shell outlived the server that
+/// started it. The pipeline's file lock does: whoever is at work holds it, and
+/// nothing of theirs is touched. The minute tick asks again.
 async fn recover_one_pipeline(
     state: &AppState,
     pipeline: &rg_db::entities::pipeline::Model,
-) -> Result<()> {
+) -> Result<bool> {
+    let Some(lock) = rg_core::ci::embedded_runners::take_left_over(&state.repo_root, pipeline.id)
+        .await
+        .context("ask whether somebody is still executing the pipeline")?
+    else {
+        tracing::info!(
+            pipeline_id = pipeline.id,
+            "CI recovery: the pipeline is still being executed, by another server or by a job \
+             that outlived one — left alone"
+        );
+        return Ok(false);
+    };
+    // The listing is older than the lock: whoever had it may have finished.
+    let unfinished = rg_db::ops::pipeline_ops::get_pipeline(&state.db, pipeline.id)
+        .await
+        .context("read an interrupted pipeline again")?
+        .is_some_and(|pipeline| rg_db::ops::pipeline_ops::is_runnable_pipeline(&pipeline.status));
+    if !unfinished {
+        return Ok(false);
+    }
     let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&state.db, pipeline.id)
         .await
         .context("list the jobs of an interrupted pipeline")?;
@@ -1928,6 +2149,8 @@ async fn recover_one_pipeline(
                 })?;
         }
     }
+    // The runner takes it again for itself.
+    drop(lock);
 
     let repo = rg_db::ops::repo_ops::find_by_id(&state.db, pipeline.repo_id)
         .await
@@ -1938,14 +2161,27 @@ async fn recover_one_pipeline(
         .repo_root
         .join(format!("{storage_owner}/{}.git", repo.name));
 
+    resume(state, repo.id, pipeline.id, &repo_path)
+        .await
+        .context("resume an interrupted pipeline")?;
+    Ok(true)
+}
+
+/// Give `pipeline_id` a runner.
+async fn resume(
+    state: &AppState,
+    repo_id: i64,
+    pipeline_id: i64,
+    repo_path: &std::path::Path,
+) -> Result<()> {
     state
         .ci_engine
         .resume_pipeline(rg_core::ci::ResumePipelineParams {
             db: &state.db,
             repo_root: &state.repo_root,
-            repo_path: &repo_path,
-            repo_id: repo.id,
-            pipeline_id: pipeline.id,
+            repo_path,
+            repo_id,
+            pipeline_id,
             docker_enabled: state.docker_enabled,
             external_runners: state.external_runners,
             allow_host_runner: state.allow_host_runner,
@@ -1954,7 +2190,6 @@ async fn recover_one_pipeline(
             external_url: state.external_url.as_deref(),
         })
         .await
-        .context("resume an interrupted pipeline")
 }
 
 /// The on-disk owner directory of a repository, resolved without a route to

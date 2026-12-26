@@ -25,10 +25,13 @@
 //! `Gem::Source#dependency_resolver_set` asks the source for `versions`, and
 //! what it does next depends only on whether that file is there: on a hit it
 //! resolves through the *compact index* (`info/<gem>`), on a miss it falls back
-//! to the legacy Marshal index (`specs.4.8.gz` + `quick/Marshal.4.8/…`), which
-//! Plombir Git does not serve. So `versions` is the switch, and the three files
-//! built below — `versions`, `info/<gem>`, `names` — are the whole read side:
+//! to the older Marshal lists. So `versions` is the switch, and the three files
+//! built below — `versions`, `info/<gem>`, `names` — are what it resolves with:
 //! <https://guides.rubygems.org/rubygems-org-compact-index-api/>
+//!
+//! `gem install` reads `quick/Marshal.4.8/<gem>.gemspec.rz` as well, for the
+//! gem it was asked for, and `gem search` reads `specs.4.8.gz`: see
+//! [`crate::package_registry::rubygems_marshal`].
 //!
 //! The download URL is not part of that negotiation and is not configurable the
 //! way Cargo's `dl` is: `Gem::RemoteFetcher#download` glues `gems/<file>` onto
@@ -38,7 +41,8 @@
 use flate2::read::GzDecoder;
 
 use crate::package_registry::adapter::{ExtractedMetadata, PackageAdapter};
-use crate::package_registry::artifact::{read_manifest, read_manifest_to_string, PackageArtifact};
+use crate::package_registry::artifact::{read_manifest_to_string, PackageArtifact};
+use crate::package_registry::own_manifest::{read_own_manifest, Container, Place};
 
 pub struct RubyGemsAdapter;
 
@@ -95,25 +99,8 @@ impl PackageAdapter for RubyGemsAdapter {
 
 /// Extract metadata from a .gem file (tar containing metadata.gz).
 fn extract_from_gem(artifact: &PackageArtifact) -> Result<ExtractedMetadata, anyhow::Error> {
-    let mut archive = tar::Archive::new(artifact.reader()?);
-
-    let mut metadata_gz = None;
-
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.to_path_buf();
-        if path
-            .file_name()
-            .map(|n| n == "metadata.gz")
-            .unwrap_or(false)
-        {
-            metadata_gz = Some(read_manifest(&mut entry, "metadata.gz")?);
-            break;
-        }
-    }
-
-    let gz_data =
-        metadata_gz.ok_or_else(|| anyhow::anyhow!("invalid .gem: no metadata.gz found"))?;
+    let gz_data = read_own_manifest(artifact, Container::Tar, Place::Root("metadata.gz"))?
+        .ok_or_else(|| anyhow::anyhow!("invalid .gem: no metadata.gz found"))?;
 
     // Decompress metadata.gz
     let mut decoder = GzDecoder::new(&gz_data[..]);

@@ -22,7 +22,8 @@
 //!   `GET /api/v1/repos/{owner}/{repo}/packages/composer/packages.json`
 
 use crate::package_registry::adapter::{ExtractedMetadata, PackageAdapter};
-use crate::package_registry::artifact::{read_manifest_to_string, PackageArtifact};
+use crate::package_registry::artifact::PackageArtifact;
+use crate::package_registry::own_manifest::{read_own_manifest_text, Container, Place};
 use crate::package_registry::url_path::encode_path_segment;
 use rg_db::package_version_key::composer_version_normalized;
 use serde_json::Value;
@@ -40,22 +41,22 @@ impl PackageAdapter for ComposerAdapter {
         artifact: &PackageArtifact,
     ) -> anyhow::Result<ExtractedMetadata> {
         // Composer packages are ZIP archives with a composer.json at the root
-        // or in a subdirectory named after the package
+        // or directly in its top directory
         let json_str = extract_composer_json(artifact)?;
         let json: Value = serde_json::from_str(&json_str)
             .map_err(|e| anyhow::anyhow!("invalid composer.json: {e}"))?;
 
-        let name = json
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("composer.json missing 'name' field"))?
-            .to_string();
-
-        let version = json
-            .get("version")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("composer.json missing 'version' field"))?
-            .to_string();
+        // Composer takes the version from the tag, so a manifest normally has
+        // none. Left empty, it has to come with the request; what a client
+        // resolves and loads by is read either way.
+        let stated = |field: &str| {
+            json.get(field)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let name = stated("name");
+        let version = stated("version");
 
         let description = json
             .get("description")
@@ -138,9 +139,8 @@ impl PackageAdapter for ComposerAdapter {
         Ok(())
     }
 
-    /// Extraction only succeeds when `composer.json` declares both `name` and
-    /// `version`; an archive that leaves the version to the VCS tag fails it and
-    /// takes the query-parameter path instead.
+    /// For the coordinates `composer.json` states. The ones it leaves out come
+    /// back empty, and the request supplies them.
     fn manifest_is_authoritative(&self) -> bool {
         true
     }
@@ -160,36 +160,20 @@ impl PackageAdapter for ComposerAdapter {
 
 /// Extract the `composer.json` content from a ZIP archive.
 ///
-/// Searches for `composer.json` at the archive root or in the first
-/// subdirectory matching the Composer convention (`vendor/package/`).
+/// It is at the root, where `composer archive` puts it, or in the one directory
+/// an archive of a repository has there. Composer looks no deeper: a file of
+/// this name below belongs to a package the archive carries.
 fn extract_composer_json(artifact: &PackageArtifact) -> anyhow::Result<String> {
-    let mut archive = zip::ZipArchive::new(artifact.reader()?)
-        .map_err(|e| anyhow::anyhow!("failed to open ZIP archive: {e}"))?;
-
-    // First try: look for a top-level composer.json
-    if let Ok(mut entry) = archive.by_name("composer.json") {
-        return read_manifest_to_string(&mut entry, "composer.json");
-    }
-
-    // Second try: look in a subdirectory (e.g., vendor/package/composer.json)
-    for i in 0..archive.len() {
-        let entry = archive
-            .by_index(i)
-            .map_err(|e| anyhow::anyhow!("failed to read ZIP entry: {e}"))?;
-        // A name the archive cannot decode is not `composer.json`.
-        let Ok(name) = entry.name().map(|name| name.into_owned()) else {
-            continue;
-        };
-
-        // Match: any path ending with /composer.json
-        if name.ends_with("/composer.json") {
-            drop(entry);
-            let mut entry = archive.by_index(i)?;
-            return read_manifest_to_string(&mut entry, "composer.json");
-        }
-    }
-
-    anyhow::bail!("composer.json not found in archive (looked at root and subdirectories)")
+    read_own_manifest_text(
+        artifact,
+        Container::Zip,
+        Place::RootOrTopDirectory("composer.json"),
+    )?
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "composer.json not found in archive (looked at the root and in its top directory)"
+        )
+    })
 }
 
 /// The `composer.json` keys a repository entry has to carry, because a Composer

@@ -63,9 +63,25 @@ Everything before it is metadata and is never shown in the issue.
 | `title` | string | empty | Text pre-filled into the issue title field. |
 | `about` | string | see below | One-line description under the name in the chooser. |
 | `description` | string | empty | Accepted as a synonym of `about`, for templates written for GitHub. `about` wins when both are present. |
-| `labels` | string or list of strings | none | Labels applied to the new issue. A plain string is split on commas. |
-| `assignees` | string or list of strings | none | Users assigned to the new issue. Same two spellings as `labels`. |
-| `ref` | string | repository default | Branch the issue is filed against. |
+| `labels` | string or list of strings | none | Labels applied to the new issue, whoever files it: see below. A plain string is split on commas. |
+| `assignees` | string or list of strings | none | Accepted, and not applied: nobody is assigned. Same two spellings as `labels`. |
+| `ref` | string | empty | Accepted, and not applied: an issue here is not tied to a branch. |
+
+**Labels are applied by the server**, from the template as it stands on the
+default branch when the issue is filed. So they reach issues filed by people
+without write access too, who cannot set a label themselves. A name the
+repository has no label for is passed over. Someone with write access sees the
+labels ticked in the form and may change them; what they leave ticked is what
+the issue gets. Over the API, name the template by its `file_name`:
+
+```json
+{"title": "It crashes", "template": ".gitea/ISSUE_TEMPLATE/bug.md"}
+```
+
+`labels` in the same request replaces the template's and takes write access.
+
+`assignees` and `ref` are read so that a template written for GitHub or Gitea
+is not refused for having them, and `GET …/issue_templates` returns them.
 
 `about` falls back through `description` and then to the first 80 characters of
 the template body (with an ellipsis when it was cut). So a template with no

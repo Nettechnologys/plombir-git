@@ -300,6 +300,7 @@ pub(crate) fn stamp_security(
         crate::api::agent_runs::list_issue_agent_runs,
         crate::api::agent_runs::cancel_agent_run,
         crate::api::agent_runs::list_bot_agent_runs,
+        crate::api::agent_runs::cancel_bot_agent_run,
         // MCP over HTTP
         crate::api::mcp::mcp_endpoint,
         crate::api::ssh_keys::list_ssh_keys,

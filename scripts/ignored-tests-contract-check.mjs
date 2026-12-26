@@ -58,6 +58,8 @@ export const NOT_RUN_BY_CI = new Map([
   // Not assertions.
   ['rg-http session_gate_cost_tests::session_gate_lookup_cost',
     'a measurement that prints a cost and asserts nothing; run by hand when tuning the session gate'],
+  ['rg-http repo_write_without_clone_tests::measure_an_edit_by_the_size_of_the_history',
+    'a measurement of an edit beside a short and a long history; prints, asserts no time; run by hand'],
   // External services the CI runner does not provide.
   ['rg-http npm_live_client_tests::npm_publish_beta_and_install_by_tag_round_trip',
     'drives the stock npm client; the CI image has no npm on the Rust job and the registry contract is covered by the in-process npm tests'],

@@ -115,7 +115,7 @@ pub async fn list_by_package_and_versions(
 
 /// Find a version by id.
 pub async fn find_by_id(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i64,
 ) -> Result<Option<package_version::Model>, DbErr> {
     PackageVersion::find_by_id(id).one(db).await
@@ -183,7 +183,7 @@ pub async fn add_size(db: &impl ConnectionTrait, id: i64, delta: i64) -> Result<
 /// concurrent DELETE can win before this write. `None` reports that ordinary
 /// absence without leaking SeaORM's backend-shaped `RecordNotUpdated` error.
 pub async fn set_yanked(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i64,
     yanked: bool,
 ) -> Result<Option<package_version::Model>, DbErr> {
@@ -200,6 +200,21 @@ pub async fn set_yanked(
             "package version yank update affected {rows} rows for id {id}"
         ))),
     }
+}
+
+/// Replace the protocol metadata of a version. `false` when it is gone.
+pub async fn set_metadata(
+    db: &impl ConnectionTrait,
+    id: i64,
+    metadata: &str,
+) -> Result<bool, DbErr> {
+    let result = PackageVersion::update_many()
+        .col_expr(package_version::Column::Metadata, Expr::value(metadata))
+        .filter(package_version::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    // MySQL may count a row that was already so as none.
+    Ok(result.rows_affected > 0 || find_by_id(db, id).await?.is_some())
 }
 
 /// Delete a version by id.

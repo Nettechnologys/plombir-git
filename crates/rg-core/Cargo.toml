@@ -21,6 +21,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 futures = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
+unicode-normalization = { workspace = true }
 semver = { workspace = true }
 argon2 = { workspace = true }
 password-hash = { workspace = true }
@@ -74,6 +75,8 @@ libc = { workspace = true }
 # Lets a test assert on the log line an operator would actually have seen —
 # the only channel a background consumer has (see `log_write_queue` tests).
 tracing-subscriber = { workspace = true }
+# `test-util`: a paused clock for waits that are counted in minutes.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -261,6 +261,44 @@ async fn docker_pushes_and_pulls_a_private_repository() {
     forget(config, &registry.reference);
 }
 
+/// card_f6487c4558ac: an image that shares a layer with one pushed before to a
+/// neighbouring repository takes the layer from there. Docker asks for one
+/// token with a scope for each of the two repositories.
+// Multi-threaded for the reason the push/pull test above is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a working Docker daemon; run with --ignored"]
+async fn docker_push_mounts_a_layer_of_a_neighbouring_repository() {
+    let (base_url, _db) = spawn_test_app_with_db().await;
+    let registry = private_repo(&base_url, "ocilivemount").await;
+    let config = registry.logged_in.path();
+    let created = reqwest::Client::new()
+        .post(format!("{base_url}/api/v1/repos"))
+        .bearer_auth(&registry.token)
+        .json(&serde_json::json!({"name": "neighbour", "is_private": true}))
+        .send()
+        .await
+        .expect("create the second repository");
+    assert_eq!(created.status(), 201);
+    let neighbour = format!("{}/ocilivemount/neighbour:v1", registry.host);
+
+    tiny_image(config, &registry.reference);
+    docker_ok(config, &["push", &registry.reference]);
+    docker_ok(config, &["tag", &registry.reference, &neighbour]);
+    let pushed = docker_ok(config, &["push", &neighbour]);
+    assert!(
+        pushed
+            .combined()
+            .contains("Mounted from ocilivemount/images"),
+        "the layer was uploaded again:\n{}",
+        pushed.combined()
+    );
+
+    forget(config, &registry.reference);
+    forget(config, &neighbour);
+    docker_ok(config, &["pull", &neighbour]);
+    forget(config, &neighbour);
+}
+
 /// card_7383819049c9: Docker refuses an upper-case letter anywhere in an image
 /// path, so for an owner and a repository spelled with capitals the only
 /// address the stock client can send is the lowercase one — and it has to

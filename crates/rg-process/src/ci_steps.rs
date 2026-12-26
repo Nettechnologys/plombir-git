@@ -86,8 +86,15 @@ pub const EGRESS_PROTOCOL: u32 = 7;
 /// ([`takes_an_output`]).
 pub const TEXT_OUTPUTS_PROTOCOL: u32 = 8;
 
+/// The protocol in which a runner names the jobs it holds and the attempt each
+/// of its reports is for ([`crate::claimed_job`]), so the server ends a job its
+/// runner lost instead of keeping it `running` on the runner's heartbeat. It
+/// decides nothing about which jobs a runner is handed: one below it is served
+/// as before, and its jobs live and die with the runner.
+pub const HELD_JOBS_PROTOCOL: u32 = 9;
+
 /// What this build's runner speaks, and sends with every poll.
-pub const RUNNER_PROTOCOL: u32 = TEXT_OUTPUTS_PROTOCOL;
+pub const RUNNER_PROTOCOL: u32 = HELD_JOBS_PROTOCOL;
 
 /// Where a containerised job's workspace is mounted.
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
@@ -640,6 +647,11 @@ pub enum StepBackend<'a> {
 pub trait StepReporter {
     fn started(&mut self, number: usize) -> impl std::future::Future<Output = ()>;
     fn finished(&mut self, result: &StepResult) -> impl std::future::Future<Output = ()>;
+    /// The last step has ended and the job is decided: `exit_code` and
+    /// `outputs` are what [`StepsResult`] will carry. Told ahead of that step's
+    /// own [`finished`](Self::finished), which may wait on a server, and of
+    /// everything that is cleaned up after the steps.
+    fn job_ended(&mut self, exit_code: i32, outputs: &BTreeMap<String, String>);
 }
 
 /// A reporter for a caller that only wants the result.
@@ -648,6 +660,7 @@ pub struct Silent;
 impl StepReporter for Silent {
     async fn started(&mut self, _number: usize) {}
     async fn finished(&mut self, _result: &StepResult) {}
+    fn job_ended(&mut self, _exit_code: i32, _outputs: &BTreeMap<String, String>) {}
 }
 
 /// Everything one job's steps run with.
@@ -985,12 +998,13 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
                     finished_at: None,
                     outputs: BTreeMap::new(),
                 };
-                reporter.finished(&result).await;
                 status.failed = true;
                 if exit_code == 0 {
                     exit_code = -1;
                 }
                 remember(&mut states, step, &result);
+                tell_if_last(run, number, &states, &added, exit_code, reporter);
+                reporter.finished(&result).await;
                 results.push(result);
                 continue;
             }
@@ -1007,8 +1021,9 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
                 finished_at: None,
                 outputs: BTreeMap::new(),
             };
-            reporter.finished(&result).await;
             remember(&mut states, step, &result);
+            tell_if_last(run, number, &states, &added, exit_code, reporter);
+            reporter.finished(&result).await;
             results.push(result);
             continue;
         }
@@ -1120,43 +1135,81 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             finished_at: Some(finished_at),
             outputs,
         };
-        reporter.finished(&result).await;
         remember(&mut states, step, &result);
+        tell_if_last(run, number, &states, &added, exit_code, reporter);
+        reporter.finished(&result).await;
         results.push(result);
     }
 
     let mut log = combined_log(&results, run.steps.len());
+    let end = steps_end(run, &states, &added, exit_code);
+    if let Some(notice) = &end.notice {
+        push_line(&mut log, notice);
+    }
+    StepsResult {
+        exit_code: end.exit_code,
+        log,
+        steps: results,
+        outputs: end.outputs,
+    }
+}
+
+/// How a job is decided once every step has ended.
+struct StepsEnd {
+    exit_code: i32,
+    outputs: BTreeMap<String, String>,
+    /// Why the outputs were not kept.
+    notice: Option<String>,
+}
+
+/// Resolve the job's `outputs:` from what its steps left. Past the limit none
+/// are kept, and a job that was a success until then is not one.
+fn steps_end(
+    run: &StepRun<'_>,
+    states: &HashMap<String, StepState>,
+    added: &[String],
+    exit_code: i32,
+) -> StepsEnd {
     let runtime = RuntimeContext {
-        steps: &states,
+        steps: states,
         needs: run.needs,
     };
     let mut outputs = BTreeMap::new();
     let mut total = 0usize;
     for (name, template) in run.outputs {
-        let value = mask_values(&(run.mask)(&runtime.resolve(template)), &added);
+        let value = mask_values(&(run.mask)(&runtime.resolve(template)), added);
         total += name.len() + value.len();
         if total > MAX_JOB_OUTPUT_BYTES {
-            push_line(
-                &mut log,
-                &format!(
+            return StepsEnd {
+                exit_code: if exit_code == 0 { -1 } else { exit_code },
+                outputs: BTreeMap::new(),
+                notice: Some(format!(
                     "[plombir-git-runner] the job's outputs pass {MAX_JOB_OUTPUT_BYTES} bytes at \
                      `{name}`; none of them are kept"
-                ),
-            );
-            outputs.clear();
-            if exit_code == 0 {
-                exit_code = -1;
-            }
-            break;
+                )),
+            };
         }
         outputs.insert(name.clone(), value);
     }
-
-    StepsResult {
+    StepsEnd {
         exit_code,
-        log,
-        steps: results,
         outputs,
+        notice: None,
+    }
+}
+
+/// [`StepReporter::job_ended`], when step `number` was the last one.
+fn tell_if_last(
+    run: &StepRun<'_>,
+    number: usize,
+    states: &HashMap<String, StepState>,
+    added: &[String],
+    exit_code: i32,
+    reporter: &mut impl StepReporter,
+) {
+    if number == run.steps.len() {
+        let end = steps_end(run, states, added, exit_code);
+        reporter.job_ended(end.exit_code, &end.outputs);
     }
 }
 
@@ -1731,7 +1784,7 @@ async fn materialize_action(run: &StepRun<'_>, action: &ActionStep) -> Result<()
             let result = {
                 let (archive, unpacked, directory) =
                     (archive.clone(), unpacked.clone(), directory.clone());
-                tokio::task::spawn_blocking(move || {
+                crate::work_lock::run_blocking(move || {
                     std::fs::File::open(&archive)
                         .and_then(|file| crate::workspace_archive::unpack_into(file, &unpacked))
                         .and_then(|()| std::fs::rename(&unpacked, &directory))
@@ -2187,6 +2240,8 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         events: Vec<String>,
+        /// Each end of the job, and how many events came before it.
+        ends: Vec<(usize, i32, BTreeMap<String, String>)>,
     }
 
     impl StepReporter for Recorder {
@@ -2200,6 +2255,10 @@ mod tests {
                 result.outcome.as_str(),
                 result.conclusion.as_str()
             ));
+        }
+        fn job_ended(&mut self, exit_code: i32, outputs: &BTreeMap<String, String>) {
+            self.ends
+                .push((self.events.len(), exit_code, outputs.clone()));
         }
     }
 
@@ -2889,6 +2948,67 @@ mod tests {
         );
     }
 
+    /// W5B-L1: the end of the job is told before the last step is reported, and
+    /// it is the end the result carries, whichever way the last step went.
+    #[tokio::test]
+    async fn the_end_of_the_job_is_told_ahead_of_its_last_report() {
+        let env = job_env();
+        let mask = |log: &str| log.replace("hunter2", "***");
+        let mut deploy = step("Deploy", "echo url=hunter2.example >> \"$GITHUB_OUTPUT\"");
+        deploy.id = Some("deploy".into());
+        let mut skipped = step("On failure", "exit 1");
+        skipped.condition = Some("failure()".into());
+        let failing = step("Fails", "exit 7");
+        let mut unreadable = step("Unreadable", "true");
+        unreadable.condition = Some("((".into());
+        let huge = "x".repeat(MAX_JOB_OUTPUT_BYTES);
+
+        for (last, template, exit_code, outputs) in [
+            (None, "${{ steps.deploy.outputs.url }}", 0, 1),
+            (Some(skipped), "${{ steps.deploy.outputs.url }}", 0, 1),
+            (Some(failing), "${{ steps.deploy.outputs.url }}", 7, 1),
+            (Some(unreadable), "${{ steps.deploy.outputs.url }}", -1, 1),
+            (None, huge.as_str(), -1, 0),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let steps: Vec<_> = std::iter::once(deploy.clone()).chain(last).collect();
+            let declared = BTreeMap::from([("url".to_string(), template.to_string())]);
+            let mut recorder = Recorder::default();
+            let result = run_steps(
+                &StepRun {
+                    steps: &steps,
+                    job_env: &env,
+                    workspace: root.path(),
+                    temp: root.path(),
+                    backend: StepBackend::Local,
+                    mask: &mask,
+                    minute: MINUTE,
+                    needs: &BTreeMap::new(),
+                    outputs: &declared,
+                    secrets: None,
+                    support: JobSupport::default(),
+                },
+                &mut recorder,
+            )
+            .await;
+            assert_eq!(result.exit_code, exit_code, "{}", result.log);
+            assert_eq!(result.outputs.len(), outputs, "{}", result.log);
+            assert_eq!(
+                recorder.ends,
+                [(
+                    recorder.events.len() - 1,
+                    result.exit_code,
+                    result.outputs.clone()
+                )],
+                "{:?}",
+                recorder.events
+            );
+            if let Some(url) = result.outputs.get("url") {
+                assert_eq!(url, "***.example");
+            }
+        }
+    }
+
     /// The step log is masked before it leaves the engine, in the step's own
     /// record and in the job log.
     #[tokio::test]
@@ -3564,6 +3684,7 @@ mod services_docker_tests {
             }
         }
         async fn finished(&mut self, _result: &StepResult) {}
+        fn job_ended(&mut self, _exit_code: i32, _outputs: &BTreeMap<String, String>) {}
     }
 
     /// A job cancelled mid-step — its future dropped, as a timeout or a

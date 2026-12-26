@@ -15,22 +15,39 @@ export type FileDiff = {
   additions: number;
   deletions: number;
   patch: string | null;
+  /** Why the patch and its lines were left out. */
+  patch_omitted?: DiffTruncation | null;
   lines: DiffLine[];
 };
 
-export type PrDiff = {
+export type DiffTruncation = 'too_many_files' | 'diff_too_large' | 'file_too_large';
+
+/** What a diff answers with besides its commits, whoever asks for it. */
+export type DiffContent = {
+  /** The first ones by path; see `files_complete`. */
+  files_changed: FileDiff[];
+  /** `files_changed` counts every file, listed or not. */
+  stats: { total_additions: number; total_deletions: number; files_changed: number };
+  /** A file or a patch was left out. */
+  truncated?: boolean;
+  truncation_reason?: DiffTruncation | null;
+  /** Whether every changed file is listed. */
+  files_complete?: boolean;
+};
+
+export type PrDiff = DiffContent & {
   /** Only a previously fetched snapshot can be read after source revocation. */
   head_source_unavailable?: boolean;
   base_branch: string;
   head_branch: string;
+  /** The commit the changes are read against: where the head left the base. */
+  base_sha?: string;
   /**
    * The commit the changes are read from: what a reader of this diff has seen.
    * Approving and merging send it back, and a head that has moved since is
    * `409` with `reason: "head_moved"` (`isHeadMoved`, card_c9e98b4c8bf4).
    */
   head_sha: string;
-  files_changed: FileDiff[];
-  stats: { total_additions: number; total_deletions: number; files_changed: number };
 };
 
 /** One commit of a compare, in the shape `GET /log` already answers with. */

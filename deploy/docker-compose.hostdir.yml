@@ -48,6 +48,9 @@ services:
         PLOMBIR_GIT_SOURCE_COMMIT: ${PLOMBIR_GIT_SOURCE_COMMIT:-}
     container_name: plombir-git
     restart: unless-stopped
+    # More than the server takes to stop: [server].shutdown_grace_secs, 30 by
+    # default, and 5 seconds. Docker would kill it after 10.
+    stop_grace_period: 45s
     # Hardening. No entrypoint in the image chowns or drops privileges: /data's
     # owner is fixed at build time (the uid/gid args above) and the server runs
     # as that non-root user on unprivileged ports, so it needs no capability —
@@ -96,10 +99,28 @@ services:
       - plombir-git-net
 
   # ── Optional: CI Runner ─────────────────────────────────
-  # Needs an identity, and only `plombir-git-runner register` mints one — the
-  # server has no subcommand that does. Run it once against an admin JWT (see
-  # "CI runner" in the repository README), then put the issued id and token in
-  # .env as PLOMBIR_GIT_RUNNER_ID / PLOMBIR_GIT_RUNNER_TOKEN.
+  # Runs the jobs of one repository that name no `image:`. They run inside this
+  # container as the runner's own user, so a pushed job can read whatever the
+  # container has. Keep it as it is: an id and a token, and nothing of the
+  # server — no `env_file`, no data volume, no Docker socket (root on the host).
+  # For jobs with an `image:` run `plombir-git-runner` on a separate machine
+  # with Docker, see docs/runner.md.
+  #
+  # 1. Add `external_runners = true` under [ci] in plombir-git.toml and restart
+  #    the server. Until then it runs the jobs itself and hands out none.
+  # 2. Register the runner, as an administrator (docs/runner.md, "Register"):
+  #      docker compose -f docker-compose.hostdir.yml exec \
+  #        -e PLOMBIR_GIT_AUTH_TOKEN="$ADMIN_JWT" plombir-git \
+  #        plombir-git-runner register --repository owner/project --name compose
+  #    and put the ID and token it prints into .env as PLOMBIR_GIT_RUNNER_ID
+  #    and PLOMBIR_GIT_RUNNER_TOKEN.
+  # 3. Uncomment the service and start it.
+  #
+  # --allow-insecure-http is for this one address: the runner refuses plain HTTP
+  # to another host, and here the other host is the container next door, over a
+  # network that does not leave the machine. Drop the flag together with the
+  # http:// address if the runner moves elsewhere.
+  #
   # runner:
   #   build:
   #     context: ..
@@ -109,19 +130,18 @@ services:
   #       PLOMBIR_GIT_GID: ${PLOMBIR_GIT_GID:-1000}
   #   container_name: plombir-git-runner
   #   restart: unless-stopped
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   cap_drop:
+  #     - ALL
   #   command: >
   #     plombir-git-runner run
   #     --server http://plombir-git:8080
-  #     --runner-id ${PLOMBIR_GIT_RUNNER_ID}
-  #     --token ${PLOMBIR_GIT_RUNNER_TOKEN}
-  #   env_file:
-  #     - .env
-  #   volumes:
-  #     # Docker-mode CI jobs drive the host daemon — this grants the container
-  #     # root-equivalent access to the host, so only enable it on a machine you
-  #     # are willing to hand over.
-  #     - /var/run/docker.sock:/var/run/docker.sock
-  #     - ./data:/data
+  #     --allow-insecure-http
+  #     --runner-id ${PLOMBIR_GIT_RUNNER_ID:?register the runner first}
+  #     --token ${PLOMBIR_GIT_RUNNER_TOKEN:?register the runner first}
+  #   healthcheck:
+  #     disable: true
   #   depends_on:
   #     - plombir-git
   #   networks:

@@ -70,6 +70,26 @@ pub async fn list_by_version(
         .await
 }
 
+/// List all files of several versions, those of one version in the order they
+/// were added.
+pub async fn list_by_versions(
+    db: &impl ConnectionTrait,
+    version_ids: &[i64],
+) -> Result<Vec<package_file::Model>, DbErr> {
+    let mut files = Vec::new();
+    // A database takes only so many parameters in one statement.
+    for ids in version_ids.chunks(500) {
+        files.extend(
+            PackageFile::find()
+                .filter(package_file::Column::VersionId.is_in(ids.iter().copied()))
+                .order_by_asc(package_file::Column::Id)
+                .all(db)
+                .await?,
+        );
+    }
+    Ok(files)
+}
+
 /// The versions of every package `repo_id` publishes, as a subquery:
 /// repo → package_registry → packages → package_versions.
 fn version_ids_of_repo(repo_id: i64) -> sea_query::SelectStatement {

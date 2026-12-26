@@ -12,9 +12,10 @@
 //! of a comparison is how the three `shape()` helpers this directory used to
 //! carry drifted apart.
 
+use futures::StreamExt;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Request;
-use tokio_tungstenite::tungstenite::Error;
+use tokio_tungstenite::tungstenite::{Error, Message};
 
 use super::answer::Answer;
 
@@ -36,6 +37,24 @@ pub fn handshake_request(base: &str, path: &str, token: Option<&str>) -> Request
         );
     }
     request
+}
+
+/// A client's end of an accepted handshake.
+#[allow(dead_code)]
+pub type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Read `socket` for `period` and say whether it stayed open and silent.
+///
+/// The server's ping is not something said: it asks whether anybody is there,
+/// and the client library answers by itself.
+#[allow(dead_code)]
+pub async fn stays_open_and_silent(socket: &mut Socket, period: std::time::Duration) -> bool {
+    tokio::time::timeout(period, async {
+        while let Some(Ok(Message::Ping(_))) = socket.next().await {}
+    })
+    .await
+    .is_err()
 }
 
 /// Everything a caller learns from a handshake the server refused.

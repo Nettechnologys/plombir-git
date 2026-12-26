@@ -1075,7 +1075,9 @@ async fn stream_upload_pack_response(
 /// A credential of this server that names nothing live — a revoked or expired
 /// token, an expired session — is the client's to fix, and is answered `401`
 /// with the challenge that makes `git` ask its credential helper again,
-/// rather than served as anonymous (card_a4af86811bd9). Anything else is a
+/// rather than served as anonymous (card_a4af86811bd9). A live token that may
+/// not touch repositories is answered `403` with the reason and no challenge:
+/// a `401` would have `git` forget a token that is good. Anything else is a
 /// failure to look the credential up, and keeps its 5xx.
 fn git_credential_failure(
     e: &anyhow::Error,
@@ -1087,6 +1089,13 @@ fn git_credential_failure(
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Basic realm=\"Plombir Git\"")],
             crate::pat_auth::DeadCredential.to_string(),
+        );
+    }
+    if let Some(refused) = e.downcast_ref::<crate::pat_auth::RepoScopeMissing>() {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/plain")],
+            refused.to_string(),
         );
     }
     (
@@ -1871,12 +1880,27 @@ pub(crate) async fn handle_git_receive_pack(
                         );
                     }
 
+                    // The refs may be on their way right now: that step is not
+                    // cancelled with the handler (card_bad1d1a2ca97).
+                    applied.settled().await;
                     let (landed, response) = split_failed_receive_pack(failure, &applied);
                     if let Some(ref_updates) = landed {
                         tracing::warn!(
                             %owner, %repo, refs = ref_updates.len(),
                             "git receive-pack came back empty-handed after its refs landed — running the post-push hooks anyway"
                         );
+                        // What the same push was refused is as settled as what
+                        // landed, and the client was told of neither
+                        // (card_ed95e4c333e3).
+                        record_token_push_denials(
+                            credential.as_ref(),
+                            &headers,
+                            &owner,
+                            &repo,
+                            repo_model.id,
+                            &ref_updates,
+                        )
+                        .await;
                         state.spawn_post_push_hooks(
                             repo_path.clone(),
                             owner.clone(),

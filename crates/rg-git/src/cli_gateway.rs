@@ -85,6 +85,11 @@ pub enum GitCliError {
         bytes_read: u64,
     },
 
+    /// The sink of [`GitCommandGateway::run_into`] had enough, and git was
+    /// stopped for that. It is an answer there and leaves this module nowhere.
+    #[error("git command was stopped by the reader of its output: {command}")]
+    StoppedByReader { command: String },
+
     #[error("I/O error running git: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -186,12 +191,12 @@ pub const DEFAULT_STDERR_LIMIT_BYTES: u64 = 1024 * 1024;
 
 /// Everything `run_inner` bounds besides time: the two captured pipes, and —
 /// for a command that fills a directory with content somebody else chose —
-/// the bytes it may write there.
-#[derive(Clone, Copy)]
+/// the bytes it may write there. A `stdout_sink` takes the output instead.
 struct Capture<'a> {
     stdout_limit_bytes: u64,
     stderr_limit_bytes: u64,
     disk_budget: Option<&'a rg_process::DiskBudget>,
+    stdout_sink: Option<rg_process::StdoutSink>,
 }
 
 impl Capture<'_> {
@@ -199,6 +204,7 @@ impl Capture<'_> {
         stdout_limit_bytes: DEFAULT_STDOUT_LIMIT_BYTES,
         stderr_limit_bytes: DEFAULT_STDERR_LIMIT_BYTES,
         disk_budget: None,
+        stdout_sink: None,
     };
 }
 
@@ -540,6 +546,44 @@ impl GitCommandGateway {
         )
     }
 
+    /// Run a git command and hand its stdout to `stdout_sink` as it arrives, for
+    /// output of any size of which the caller keeps only a part. The answer has
+    /// no stdout, and is `None` when git was stopped because the sink broke off.
+    /// Git that ended by itself is answered for, even if the sink had enough: a
+    /// failure in it is git's own.
+    ///
+    /// Crate-private like [`Self::run_with_env_removed`]: `invocation` states
+    /// the policy it runs under.
+    pub(crate) fn run_into(
+        &self,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        stdout_sink: rg_process::StdoutSink,
+    ) -> Result<Option<GitOutput>> {
+        let answer = self.run_inner(
+            args,
+            repo_path,
+            None,
+            &[],
+            Capture {
+                stdout_sink: Some(stdout_sink),
+                ..Capture::DEFAULT
+            },
+        );
+        match answer {
+            Ok(output) => Ok(Some(output)),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<GitCliError>(),
+                    Some(GitCliError::StoppedByReader { .. })
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Run a git command with extra environment variables.
     ///
     /// Like [`Self::run`], but additionally sets the provided environment
@@ -653,6 +697,7 @@ impl GitCommandGateway {
             capture.stdout_limit_bytes,
             capture.stderr_limit_bytes,
             capture.disk_budget,
+            capture.stdout_sink,
         )
         .map_err(|error| match error {
             rg_process::ProcessOutputError::Spawn(error)
@@ -668,6 +713,12 @@ impl GitCommandGateway {
                 return Err(GitCliError::Timeout {
                     command: command_str,
                     timeout: self.timeout,
+                }
+                .into());
+            }
+            rg_process::TimedOutput::StoppedByReader => {
+                return Err(GitCliError::StoppedByReader {
+                    command: command_str,
                 }
                 .into());
             }

@@ -1755,7 +1755,7 @@ const UNBORN_BRANCH_SAMPLE: usize = 10;
 /// import then replaces the repository wholesale, and `git clone --bare` brings
 /// the upstream's `HEAD` with it. For an upstream on `master` (or `trunk`, or
 /// `devel`) the two disagree from that moment on, and nothing else ever writes
-/// the column: `resolve_content_ref` is handed `main`, finds neither
+/// the column: `resolve_client_ref` is handed `main`, finds neither
 /// `refs/heads/main` nor `refs/tags/main`, and the repository page of a
 /// repository holding the entire upstream history answers `404` — while
 /// `classify_repo_emptiness` says `NotEmpty`, so not even the empty-repository view renders

@@ -414,11 +414,20 @@ pub async fn list_repos(
         Err(error) => return AppError::from(error).into_response(),
     };
     if let Some(org) = org {
+        let seen = match super::orgs::may_see_org(&state.db, &org, viewer_id).await {
+            Ok(seen) => seen,
+            Err(error) => return error.into_response(),
+        };
         match rg_db::ops::repo_ops::list_by_org_visible_to(
             &state.db, org.id, viewer_id, offset, limit,
         )
         .await
         {
+            // A private organization is not there for an outsider, and an
+            // empty page would say it is (audit finding F9). One who was let
+            // into a repository of it, or a public repository in it, already
+            // says so.
+            Ok((_, 0)) if !seen => {}
             Ok((data, total)) => {
                 let data = repos_with_html_urls(&state, &owner, data);
                 return (
@@ -1284,6 +1293,9 @@ pub struct CreateCommitStatusRequest {
     pub target_url: Option<String>,
 }
 
+/// Report one check of a commit. A branch protection rule that names the check
+/// (`required_status_checks`) counts it.
+///
 /// POST /api/v1/repos/:owner/:name/statuses/:sha
 #[utoipa::path(
     post,
@@ -1297,8 +1309,9 @@ pub struct CreateCommitStatusRequest {
     request_body(content = serde_json::Value),
     responses(
         (status = 201, description = "Created", body = serde_json::Value),
-        (status = 400, description = "Bad request", body = serde_json::Value),
+        (status = 400, description = "Bad request, or a `context` that reads like another name", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 409, description = "The database cannot tell `context` from another check of the commit", body = serde_json::Value),
     ),
 )]
 pub async fn create_commit_status(
@@ -1322,7 +1335,10 @@ pub async fn create_commit_status(
     )
     .await
     {
-        Ok(status) => (StatusCode::CREATED, Json(serde_json::json!(status))).into_response(),
+        Ok(status) => {
+            state.spawn_merges_a_status_releases(&status);
+            (StatusCode::CREATED, Json(serde_json::json!(status))).into_response()
+        }
         // An unknown status state is the only thing the caller can get wrong here
         // and keeps its 400; the upsert behind it is ours.
         Err(e) => AppError::from(e).into_response(),

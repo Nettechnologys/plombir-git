@@ -237,7 +237,9 @@
       "confirm_password": "Repeat the new password",
       "set_password": "Set password and sign in",
       "remember_me": "Remember me for 30 days",
-      "remember_hint": "Renews when you use the site; sign in again after 90 days. Signing out ends sessions on all devices."
+      "remember_hint": "Renews when you use the site; sign in again after 90 days. Signing out ends sessions on all devices.",
+      "maintenance_notice": "The instance is in maintenance mode. Only an administrator can sign in until it ends.",
+      "maintenance_refused": "Maintenance is under way, and only an administrator can sign in. If you are an administrator, check your username and password."
     },
     "register": {
       "title": "Create your account",
@@ -304,6 +306,7 @@
       "email_not_verified": "{provider} creates accounts here only for confirmed addresses, and it did not confirm yours. Confirm it with {provider}, or sign in to an existing account and link {provider} under Settings → Security.",
       "account_disabled": "This account is disabled.",
       "account_locked": "This account is temporarily locked after too many failed attempts. Try again later.",
+      "maintenance": "The instance is in maintenance mode. Only an administrator can sign in, and nothing can be changed until it ends. If you are an administrator, sign in with your username and password.",
       "linked_elsewhere": "This {provider} identity is already linked to another account.",
       "provider_already_linked": "Your account is already linked to a {provider} identity. Unlink it first to link a different one.",
       "session_ended": "Your session ended before the link finished. Sign in and start linking again.",
@@ -463,6 +466,7 @@
     }
   },
   "left_access": {
+    "runs_stopping": "An agent run started with that access is still going. It stops within a minute.",
     "title": "These were set up by this person and will keep working:",
     "revoke": "Also take these away",
     "unknown": "What this person set up could not be checked. If the box below is ticked, whatever is found is taken away.",
@@ -582,12 +586,16 @@
       "branch": "Branch",
       "branch_placeholder": "Branch name...",
       "branch_required": "Branch is required",
+      "branch_missing": "Branch \"{branch}\" does not exist. Correct the name, or tick the box to create the branch.",
+      "create_branch": "Create the branch \"{branch}\", starting from {from}",
+      "not_a_branch": "You are looking at {ref}, which is a tag or a commit, not a branch. Name the branch to commit to; a new one will start from {ref}.",
       "tabs_label": "File editor views",
       "edit_tab": "Edit",
       "preview_tab": "Preview",
       "diff_tab": "Diff",
       "no_changes": "No changes.",
       "conflict": "This file changed since you opened it. Reload the latest version before saving.",
+      "conflict_other_branch": "Branch \"{branch}\" has another version of this file, so it was not overwritten. Save to the branch you opened the file from, or to a new one.",
       "reload_latest": "Reload latest",
       "save_failed": "Save failed: {message}",
       "saving": "Saving...",
@@ -610,6 +618,7 @@
       "deleting": "Deleting...",
       "delete_failed": "Delete failed: {message}",
       "delete_conflict": "This file changed since this page loaded. Reload before deleting.",
+      "delete_needs_branch": "You are looking at {ref}, which is a tag or a commit, not a branch. Open the file on a branch to delete it there.",
       "binary_file": "Binary file preview is not available in the browser.",
       "large_file": "Large files can be viewed but not edited in the browser.",
       "not_utf8": "This file is not UTF-8 text. Characters that could not be decoded are shown as �, and editing in the browser is off because saving would destroy them. Download the file or edit it with git.",
@@ -813,7 +822,8 @@
     },
     "commits": {
       "history_for": "History for {path}",
-      "copy_sha": "Copy full commit hash"
+      "copy_sha": "Copy full commit hash",
+      "incomplete": "The search stopped after many commits; older ones were not searched."
     },
     "copy_name": "Copy repository name"
   },
@@ -962,7 +972,11 @@
         "modified": "modified",
         "deleted": "deleted"
       },
-      "no_text_diff": "Binary file — no line diff to show."
+      "no_text_diff": "Binary file — no line diff to show.",
+      "file_too_large": "This file is too large to show here. Look at it in a clone.",
+      "diff_too_large": "Not shown: the changes before this file already fill the page. Look at it in a clone.",
+      "files_left_out": "Showing the first {shown} of {count} changed files. Look at the others in a clone.",
+      "patches_left_out": "Some of the changes are too large to show here."
     },
     "empty": "No {state} pull requests.",
     "state_label": {
@@ -977,7 +991,16 @@
     "state": {
       "open": "⑂ Open",
       "closed": "✓ Closed",
-      "merged": "⊛ Merged"
+      "merged": "⊛ Merged",
+      "merging": "⊛ Merging"
+    },
+    "unfinished": {
+      "under_way_title": "This pull request is being merged",
+      "under_way": "The page shows the result once it is loaded again. If the server was stopped during the merge, it finds out what became of it within about ten minutes.",
+      "undecided_title": "It is not known whether this pull request was merged",
+      "undecided": "The server was stopped while it was moving the base branch, and the branch does not contain the merge now. Look at the base branch. If the changes got there, or were taken off it on purpose, close the pull request. If they never got there, open it again and merge it.",
+      "close": "Close it: it was merged",
+      "reopen": "Open it again: it was not merged"
     },
     "fork_ci": {
       "reapprove": "Reapprove CI for this commit",
@@ -1250,6 +1273,7 @@
     "search_button": "Search",
     "help_title": "Search Tips",
     "help_desc": "Use qualifiers to refine your search:",
+    "help_phrase": "Words together; without quotes, every word in any order",
     "help_repo": "Search in a specific repository",
     "help_author": "Search by author",
     "help_state": "Filter by issue state",
@@ -1783,6 +1807,7 @@
     "error": "Error",
     "pending": "Pending",
     "no_status": "No status checks reported yet.",
+    "status_unavailable": "Status checks could not be loaded.",
     "context": "Context",
     "description": "Description",
     "details": "Details"
@@ -1795,6 +1820,8 @@
       "title": "User Management",
       "desc": "View and manage all users on this instance",
       "total": "{count} users total",
+      "search_placeholder": "Search by name or email",
+      "none_found": "No users found",
       "edit": "Edit User: {username}",
       "is_admin": "Site Admin",
       "is_active": "Active",
@@ -1946,6 +1973,7 @@
         "oauth2_hint_before": "Plain OAuth2 recognises",
         "oauth2_hint_and": "and",
         "oauth2_hint_after": ". Anything else needs the OIDC type and a discovery URL.",
+        "oauth2_taken": "Both are already in the list above: edit the one you need instead of adding it.",
         "type": "Type",
         "type_oauth2": "OAuth2 (GitHub / GitLab)",
         "type_oidc": "OIDC (discovery URL)",
@@ -2053,6 +2081,7 @@
     "unyank": "Unyank",
     "yanked": "Yanked",
     "yanked_hint": "This version is withdrawn: installers no longer select it, but it is still listed and can be restored.",
+    "public_dependencies": "These commands ask this registry only. If a gem depends on public ones, add {option}.",
     "yank_hint": "Withdraw this version without deleting it. Reversible, and recorded in the audit log.",
     "delete_confirm": "Delete {name} {version}? This cannot be undone — yank instead to withdraw it reversibly.",
     "page_info": "Page {page} of {total}",

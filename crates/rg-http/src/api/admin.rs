@@ -111,24 +111,43 @@ impl axum::extract::FromRequestParts<AppState> for InstanceAdmin {
 
 // ── User management endpoints ─────────────────────────────────────────
 
+#[derive(Debug, serde::Deserialize)]
+pub struct ListUsersQuery {
+    /// Words to find in the username, display name or address.
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(flatten)]
+    pub pagination: PaginationParams,
+}
+
 /// GET /api/v1/admin/users
 #[utoipa::path(
     get,
     path = "/admin/users",
     tag = "Admin",
-    params(PaginationParams),
+    params(
+        PaginationParams,
+        ("q" = Option<String>, Query, description = "Only users whose username, display name or email contains every word"),
+    ),
     responses(
         (status = 200, description = "Success", body = serde_json::Value),
+        (status = 400, description = "A search of more than 50 words or 1000 characters", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
 pub async fn list_users(
     State(state): State<AppState>,
     _admin: InstanceAdmin,
-    Query(params): Query<PaginationParams>,
+    Query(query): Query<ListUsersQuery>,
 ) -> impl IntoResponse {
-    let params = params.clamp();
-    match rg_core::user::service::list_users_admin(&state.db, params.offset(), params.limit()).await
+    let params = query.pagination.clamp();
+    match rg_core::user::service::list_users_admin(
+        &state.db,
+        query.q.as_deref(),
+        params.offset(),
+        params.limit(),
+    )
+    .await
     {
         Ok(paginated) => {
             let resp = PaginatedResponse::new(paginated.users, &params, paginated.total as u64);
@@ -174,6 +193,8 @@ pub async fn get_user(
     request_body(content = serde_json::Value),
     responses(
         (status = 200, description = "Updated", body = serde_json::Value),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Admin required, or a session outside its sudo window (`reason: sudo_required`)", body = serde_json::Value),
         (status = 409, description = "The change would leave the instance without an active administrator", body = serde_json::Value),
@@ -215,9 +236,11 @@ pub async fn update_user(
     .await
     {
         Ok(user) => {
-            if is_active == Some(false) {
-                rg_core::left_access::end_runs(&state.db_pools(), &[user_id], current_id).await;
-            }
+            let runs = if is_active == Some(false) {
+                rg_core::left_access::end_runs(&state.db_pools(), &[user_id], current_id).await
+            } else {
+                rg_core::left_access::RunsEnded::Now
+            };
             let details = serde_json::json!({
                 "target_user_id": user_id,
                 "display_name": display_name_for_audit,
@@ -235,7 +258,7 @@ pub async fn update_user(
                 Some(details),
             )
             .await;
-            (StatusCode::OK, Json(serde_json::json!(user))).into_response()
+            super::agent_runs::withdrawn_answer(runs, serde_json::json!(user))
         }
         // The service reports an unknown target user as `NotFound`, so that is a
         // 404 here; the update itself is ours and a failed one is a 5xx. Both used

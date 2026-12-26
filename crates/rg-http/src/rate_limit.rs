@@ -2,7 +2,8 @@
 //!
 //! Limits requests per client address — resolved by [`crate::client_ip`] and
 //! aggregated to a /64 for IPv6. Configurable requests-per-minute.
-//! Returns 429 Too Many Requests when the limit is exceeded.
+//! Returns 429 Too Many Requests, with a `Retry-After`, when the limit is
+//! exceeded.
 
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::Request;
@@ -76,6 +77,16 @@ struct ClientState {
     tokens: u32,
     /// When the current window resets.
     reset_at: Instant,
+}
+
+impl ClientState {
+    fn spend(&mut self, now: Instant) -> Result<(), Duration> {
+        if self.tokens == 0 {
+            return Err(self.reset_at.saturating_duration_since(now));
+        }
+        self.tokens -= 1;
+        Ok(())
+    }
 }
 
 /// The client map plus bookkeeping for the amortized inline sweep.
@@ -176,10 +187,14 @@ impl RateLimiter {
         limiter
     }
 
-    /// Check if a request is allowed. Returns true if the request should proceed.
-    fn allow(&self, key: &str) -> bool {
+    /// Spend one request from `key`'s budget. `Err` is a refusal, and how long
+    /// until the budget is whole again.
+    ///
+    /// The key is a client address, or an identity for a limiter that has one,
+    /// such as the bot-account limiter the PAT middleware drives.
+    pub(crate) fn spend(&self, key: &str) -> Result<(), Duration> {
         if !self.enabled {
-            return true;
+            return Ok(());
         }
 
         let mut guard = match self.clients.lock() {
@@ -188,7 +203,7 @@ impl RateLimiter {
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
                 guard.entries.clear();
-                return true;
+                return Ok(());
             }
         };
         let now = self.clock.now();
@@ -201,12 +216,7 @@ impl RateLimiter {
                 entry.tokens = self.max_requests;
                 entry.reset_at = now + window;
             }
-            return if entry.tokens > 0 {
-                entry.tokens -= 1;
-                true
-            } else {
-                false
-            };
+            return entry.spend(now);
         }
 
         // New client key. Enforce the max_keys cap BEFORE inserting so a
@@ -235,12 +245,7 @@ impl RateLimiter {
                         "rate limiter is tracking as many clients as it may; new clients share one overflow budget"
                     );
                 }
-                return if overflow.tokens > 0 {
-                    overflow.tokens -= 1;
-                    true
-                } else {
-                    false
-                };
+                return overflow.spend(now);
             }
         }
 
@@ -252,14 +257,7 @@ impl RateLimiter {
                 reset_at: now + window,
             },
         );
-        true
-    }
-
-    /// Spend one request from `key`'s budget — for a limiter keyed by an
-    /// identity rather than by the client address, such as the bot-account
-    /// limiter the PAT middleware drives. `true` when the request may proceed.
-    pub(crate) fn allow_key(&self, key: &str) -> bool {
-        self.allow(key)
+        Ok(())
     }
 
     /// Clean up expired entries. Called periodically by the background task.
@@ -350,6 +348,10 @@ impl ManualClock {
 
 #[cfg(test)]
 impl RateLimiter {
+    fn allow(&self, key: &str) -> bool {
+        self.spend(key).is_ok()
+    }
+
     /// Drive this limiter from `clock` instead of the system clock.
     ///
     /// Also re-seeds the sweep bookkeeping, which `new()` anchored to a real
@@ -379,28 +381,94 @@ pub async fn rate_limit_middleware(
     let resolved = request.extensions().get::<ClientIp>().copied();
     let key = limiter.client_key(resolved, &headers, addr);
 
-    if limiter.allow(&key) {
-        next.run(request).await
-    } else {
-        too_many_requests(request.uri().path())
+    match limiter.spend(&key) {
+        Ok(()) => next.run(request).await,
+        Err(wait) => too_many_requests(asked_path(&request), wait),
     }
+}
+
+/// The credential budget of the client behind a request, for a handler that
+/// finds out only by reading the credential whether it is a password.
+#[derive(Clone)]
+pub struct PasswordBudget {
+    limiter: RateLimiter,
+    client: String,
+}
+
+impl PasswordBudget {
+    /// Spend one password check. `Err` when the client has none left, and how
+    /// long until it has.
+    pub(crate) fn spend(&self) -> Result<(), Duration> {
+        self.limiter.spend(&self.client)
+    }
+}
+
+/// The two limits of the registry's token endpoint (card_f6487c4558ac).
+///
+/// A client asks it for a token for every image it pulls, most of the time
+/// with no credential or with an access token. Those requests are bounded by a
+/// budget of their own, `tokens`. The endpoint checks account passwords too,
+/// and that is what `passwords` bounds, the budget of the web login: the
+/// handler spends it through [`PasswordBudget`] right before it verifies one.
+/// Only the handler can tell — what looks like an access token and is none is
+/// tried as a password.
+pub async fn registry_token_rate_limit(
+    axum::extract::State((tokens, passwords)): axum::extract::State<(RateLimiter, RateLimiter)>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let resolved = request.extensions().get::<ClientIp>().copied();
+    if let Err(wait) = tokens.spend(&tokens.client_key(resolved, &headers, addr)) {
+        return too_many_requests(asked_path(&request), wait);
+    }
+    let client = passwords.client_key(resolved, &headers, addr);
+    request.extensions_mut().insert(PasswordBudget {
+        limiter: passwords,
+        client,
+    });
+    next.run(request).await
+}
+
+/// The path the client asked for. A limiter on one route of the API runs inside
+/// the nested router, which has cut `/api/v1` off the request's own URI, and
+/// the path decides which envelope the refusal wears.
+fn asked_path(request: &Request) -> &str {
+    request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or(request.uri(), |original| &original.0)
+        .path()
 }
 
 /// The 429 every per-client limiter answers with, so a refusal reads the same
 /// whichever budget ran out.
-fn too_many_requests(path: &str) -> Response {
-    // Record metric for observability
-    if let Some(c) = crate::metrics::rate_limit::BLOCKED.get() {
-        c.inc();
-    }
+pub(crate) fn too_many_requests(path: &str, wait: Duration) -> Response {
     let message = "Too many requests. Please try again later.";
-    crate::refusal::pre_router_refusal_response(
+    let refusal = crate::refusal::pre_router_refusal_response(
         path,
         axum::http::StatusCode::TOO_MANY_REQUESTS,
         || crate::error::AppError::rate_limited(message).into_response(),
         rg_core::package_registry::oci::types::error_codes::TOO_MANY_REQUESTS,
         message,
-    )
+    );
+    blocked(refusal, wait)
+}
+
+/// Count a limiter's refusal and tell its caller when to come back.
+pub(crate) fn blocked(mut refusal: Response, wait: Duration) -> Response {
+    // Record metric for observability
+    if let Some(c) = crate::metrics::rate_limit::BLOCKED.get() {
+        c.inc();
+    }
+    // Rounded up: a client that comes back within the last second is refused
+    // again.
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    refusal
+        .headers_mut()
+        .insert(axum::http::header::RETRY_AFTER, seconds.max(1).into());
+    refusal
 }
 
 /// The budget for anonymous global search: spent per client by requests that
@@ -430,10 +498,9 @@ pub async fn anonymous_search_rate_limit(
     }
     let resolved = request.extensions().get::<ClientIp>().copied();
     let key = limiter.client_key(resolved, &headers, addr);
-    if limiter.allow(&key) {
-        next.run(request).await
-    } else {
-        too_many_requests(request.uri().path())
+    match limiter.spend(&key) {
+        Ok(()) => next.run(request).await,
+        Err(wait) => too_many_requests(asked_path(&request), wait),
     }
 }
 
@@ -448,6 +515,26 @@ mod tests {
         for _ in 0..5 {
             assert!(limiter.allow("client_a"));
         }
+    }
+
+    #[test]
+    fn a_refusal_says_how_long_the_window_still_runs() {
+        let clock = ManualClock::new();
+        let limiter = RateLimiter::new(1, 60)
+            .with_max_keys(1)
+            .with_clock(clock.clone());
+        assert_eq!(limiter.spend("client_a"), Ok(()));
+        clock.advance(Duration::from_millis(15_500));
+        let wait = limiter.spend("client_a").expect_err("over budget");
+        assert_eq!(wait, Duration::from_millis(44_500));
+        let refusal = blocked(().into_response(), wait);
+        assert_eq!(refusal.headers()["retry-after"], "45");
+
+        // The budget shared by clients the map has no room for says so too.
+        for _ in 0..OVERFLOW_BUDGETS {
+            assert_eq!(limiter.spend("client_b"), Ok(()));
+        }
+        assert_eq!(limiter.spend("client_b"), Err(Duration::from_secs(60)));
     }
 
     #[test]

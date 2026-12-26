@@ -95,6 +95,12 @@ in that one host directory. Logs go to stdout, so `docker compose logs` and
 your log driver work as usual; set `[logging].file` if you want them in
 `data/logs/` instead.
 
+On `docker compose stop` the server lets the requests under way finish for
+`[server].shutdown_grace_secs` (30) and is gone within 5 seconds after that.
+The compose files set `stop_grace_period: 45s` for it; without the line, and
+under plain `docker stop`, Docker kills the server after 10 seconds. Raise the
+two together.
+
 ```bash
 cd deploy
 
@@ -488,19 +494,21 @@ passwords) cannot be recovered by anyone and have to be cleared and re-entered. 
 never affected; its config pins `[server].host_key` under `/data`.
 
 If the encryption key itself leaks, move the database onto a new one with the
-server stopped. The `docker compose stop` below is not advisory: on a
-file-backed SQLite database the command refuses to start while a Plombir Git
-server holds it — `--dry-run` too, since the dry run walks the same rows under
-the same write lock and only rolls back at the end.
+server stopped. The `docker compose stop` below is not advisory: the command
+refuses to start while a Plombir Git server runs on the database, on SQLite,
+PostgreSQL and MySQL alike, and `--dry-run` too. With several servers on one
+database, stop all of them.
 
 ```bash
 docker compose stop plombir-git
 docker compose run --rm plombir-git plombir-git rotate-encryption-key \
     --db-url "sqlite:///data/plombir-git.db?mode=rwc" \
-    --old "$OLD_KEY" --new "$NEW_KEY" --dry-run   # reports, changes nothing
+    --host-key /data/ssh_host_key \
+    --new "$NEW_KEY" --dry-run   # reports, changes nothing
 docker compose run --rm plombir-git plombir-git rotate-encryption-key \
     --db-url "sqlite:///data/plombir-git.db?mode=rwc" \
-    --old "$OLD_KEY" --new "$NEW_KEY" --yes
+    --host-key /data/ssh_host_key \
+    --new "$NEW_KEY" --yes
 # then replace /data/encryption_key with the new value (mode 0600),
 # or update PLOMBIR_GIT_ENCRYPTION_KEY in .env for an external key source
 docker compose up -d plombir-git
@@ -548,7 +556,9 @@ Several servers can share one PostgreSQL or MySQL database under two conditions:
   or deletes a repository, deletes an account or an organization, or merges a pull
   request holds a lock file in `<repo root>/.locks` meanwhile. The others leave whatever is locked
   alone, and finish an operation once its lock is free, which is when the server
-  that ran it has died.
+  that ran it has died. Each server also holds a file of its own there while it
+  runs. Once that lock is free, the mirrors, LFS uploads and registry pushes it
+  was working on are free within a minute as well.
 
 Servers on one host with a local disk meet both. On NFS or SMB, check the second
 one: a lock that was granted does not prove it. NFS mounted with `nolock` or
@@ -582,6 +592,9 @@ there, on SQLite either:
   again by hand, as described under **Upgrading** below, and delete it once more.
 - A pull request whose merge was interrupted stays `merging` until somebody
   merges, closes or opens it.
+- On PostgreSQL and MySQL, what a server was working on when it was killed stays
+  locked for a while: a mirror for six hours, a push mirror for one, an LFS object
+  or a registry blob for 15 minutes.
 
 If a lock fails for any other reason, such as an NFS server whose lock manager
 does not answer, the request is refused before it changes anything, and the
@@ -590,6 +603,7 @@ error is in the server log. Recovery tries again within the hour.
 Do not delete `.locks` or anything in it while a server is running. The files are
 empty: one for each repository, account or organization that was ever moved or
 deleted, and one for each pull request that was ever merged, closed or reopened.
+The file of a server is deleted by the others, or at the next start.
 
 A server that hangs in the middle of such an operation keeps its lock, and
 requests for that repository are answered `409` until you stop that server.
@@ -699,12 +713,15 @@ docker compose up -d plombir-git
 ```
 
 The backup is copied beside the database and checked there before anything else
-is touched: a file that is not SQLite, is damaged, belongs to another program or
-was written by a newer version of Plombir Git is refused, and the current
+is touched: a file that is not SQLite, is damaged, belongs to another program
+or was written by a newer version of Plombir Git is refused, and the current
 database stays as it was. A backup of an older version is taken; the next start
-migrates it. A database copied by hand together with a non-empty `-wal` is
-refused too, because the file alone is missing what is still in the log; make
-the backup with `backup-db`.
+migrates it. A server that was stopped with `docker compose stop` or `SIGTERM`
+has moved everything into the `.db` file, so a copy of that one file is
+complete. After `SIGKILL` or a crash it is not: a `-wal` file is left beside it
+then, and belongs to it. A database copied by hand together with a non-empty
+`-wal` is refused too, because the file alone is missing what is still in the
+log; make the backup with `backup-db`.
 
 The replaced database is not deleted. It stays beside the restored one as
 `plombir-git.db.before-restore-<UTC time>`, with its `-wal` under the same name,
@@ -728,7 +745,8 @@ If you deploy with a config file, pass `--config /app/plombir-git.toml` instead 
 `--db-url`: every DB-touching subcommand (`migrate`, `rebuild-fts`, `backup-db`,
 `restore-db`, `rotate-instance-key`, `revoke-instance-key`, `instance-key-status`,
 `rotate-encryption-key`, `create-admin`,
-`import`, `index-repo`, `reset-mfa`, `package list`) reads `[database].url` from it, so the admin
+`import`, `index-repo`, `reset-mfa`, `disable-maintenance`, `package list`,
+`package check`) reads `[database].url` from it, so the admin
 command and the server cannot end up pointed at two different databases.
 Passing **neither** falls back to `sqlite://./plombir-git.db?mode=rwc` relative to
 the current directory — the container's `WORKDIR /app` unless `docker exec -w`
@@ -911,7 +929,7 @@ The server logs a warning at startup while `/metrics` is open to anyone.
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `ci_pipelines_total` | Counter | status | Pipeline count by terminal status |
-| `ci_jobs_total` | Counter | status | Job count by outcome (success/failure/error) |
+| `ci_jobs_total` | Counter | status | Job count by outcome (success/failed/error) |
 | `ci_jobs_running` | Gauge | - | Currently running jobs — **sampled** from the `running` rows every 60s by the gauge sink, so a job shorter than one sampling interval may never appear in it (`ci_jobs_total` is the throughput series) |
 | `ci_job_duration_seconds` | Histogram | - | Job execution duration (runner start→finish) |
 
@@ -939,6 +957,23 @@ The server logs a warning at startup while `/metrics` is open to anyone.
 | `plombir_git_ws_connections` | Gauge | Active WS connections |
 | `plombir_git_users` | Gauge | Total registered users |
 | `plombir_git_repositories` | Gauge | Total non-deleted repos |
+| `plombir_git_db_backups_total` | Counter (labels: status) | Scheduled database backup runs |
+| `plombir_git_db_backup_last_success_timestamp_seconds` | Gauge | When the last scheduled backup was written; read from `[backup].dir` at start, 0 while there is none, absent without `[backup].enabled` |
+| `plombir_git_ssh_up` | Gauge | 1 while the SSH server accepts connections, 0 when it failed to start, stopped, or cannot take one now (out of file descriptors); the last passes by itself |
+
+### Health Endpoints
+
+All three are public and name what failed, never why; the reason is in the
+server log.
+
+| Endpoint | Answers `503` when |
+|----------|--------------------|
+| `/livez` | never, while the process answers |
+| `/readyz` | the database or the repository storage cannot be used |
+| `/health` | as `/readyz`, or git cannot be run. Its `checks` also report `smtp` and `ssh` (`ok`, `starting` or `down`), which do not change the status |
+
+A busy SSH port therefore leaves the instance in the load balancer: HTTP works
+without SSH. Watch `checks.ssh` or `plombir_git_ssh_up`.
 
 ## 🔔 Alert Rules
 
@@ -961,6 +996,7 @@ The server logs a warning at startup while `/metrics` is open to anyone.
 
 ### Health Alerts
 - **PlombirGitDown**: Target down for 2+ minutes (critical, pages on-call)
+- **SshServerDown**: Git over SSH is not served for 5+ minutes while HTTP is (critical)
 - **HighMemoryUsage**: Memory > 90% for 10+ minutes (warning)
 - **LowDiskSpace**: Disk > 85% for 10+ minutes (warning)
 

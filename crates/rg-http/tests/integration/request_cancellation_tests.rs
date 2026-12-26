@@ -283,16 +283,41 @@ impl Fixture {
     }
 
     fn api_request(&self, method: &str, path: &str, body: serde_json::Value) -> Request<Body> {
+        self.api_request_of(&self.owner_token, method, path, body)
+    }
+
+    fn api_request_of(
+        &self,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Request<Body> {
         Request::builder()
             .method(method)
             .uri(format!("/api/v1/repos/cutter/work/{path}"))
-            .header(
-                header::AUTHORIZATION,
-                format!("Bearer {}", self.owner_token),
-            )
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    /// Send a request of the owner that has to succeed, and return its answer.
+    async fn done(&self, method: &str, path: &str, body: serde_json::Value) -> serde_json::Value {
+        let answer = rg_http::create_router_for_test(self.state.clone())
+            .oneshot(self.api_request(method, path, body))
+            .await
+            .unwrap();
+        let status = answer.status();
+        let answer = axum::body::to_bytes(answer.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            status.is_success(),
+            "{method} {path}: {status} {}",
+            String::from_utf8_lossy(&answer)
+        );
+        serde_json::from_slice(&answer).unwrap_or_default()
     }
 
     /// Take the whole connection pool: until the result is dropped, nobody else
@@ -404,6 +429,16 @@ impl Fixture {
 
     /// The webhook and the watch notification a moved `main` owes.
     async fn assert_followers_were_told(&self, before: &str, after: &str) {
+        self.assert_followers_of_branch_were_told("refs/heads/main", before, after)
+            .await;
+    }
+
+    async fn assert_followers_of_branch_were_told(
+        &self,
+        ref_name: &str,
+        before: &str,
+        after: &str,
+    ) {
         let deliveries = rg_core::webhook::service::list_deliveries(&self.db, self.webhook_id)
             .await
             .expect("list webhook deliveries");
@@ -416,7 +451,7 @@ impl Fixture {
                 )
                 .expect("delivery payload is JSON")
             })
-            .filter(|payload| payload["ref"] == "refs/heads/main")
+            .filter(|payload| payload["ref"] == ref_name)
             .collect();
         assert_eq!(payloads.len(), 1, "the moved branch owes one push webhook");
         assert_eq!(payloads[0]["before"], before);
@@ -543,6 +578,159 @@ async fn a_merge_made_by_enabling_auto_merge_outlives_its_client() {
     let after = fixture.tip("main");
     assert_eq!(fixture.pull_request().await.state, "merged");
     fixture.assert_push_automation_ran(&before, &after).await;
+}
+
+/// The approval a pull request waited for merges it, and owes the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_made_by_an_approval_outlives_the_reviewer() {
+    let fixture = Fixture::new().await;
+    let (reviewer, reviewer_id) =
+        register_full(&fixture.base, "approver", "approver@example.com").await;
+    fixture
+        .done(
+            "POST",
+            "collaborators",
+            serde_json::json!({"username": "approver", "permission": "write"}),
+        )
+        .await;
+    fixture
+        .done(
+            "POST",
+            "branches/protection",
+            serde_json::json!({
+                "branch_name": "main",
+                "require_pr": true,
+                "require_approval": true,
+                "require_status_check": false,
+                "allow_force_push": false,
+            }),
+        )
+        .await;
+    fixture.open_pull_request().await;
+    let waiting = fixture
+        .done(
+            "PUT",
+            "pulls/1/auto-merge",
+            serde_json::json!({"strategy": "merge"}),
+        )
+        .await;
+    fixture.drain().await;
+    fixture.ci.triggered.lock().unwrap().clear();
+    let pull_request = fixture.pull_request().await;
+    assert_eq!(
+        pull_request.state, "open",
+        "fixture: the approval must be what is missing: {waiting}"
+    );
+    let before = fixture.tip("main");
+
+    let request = fixture.api_request_of(
+        &reviewer,
+        "POST",
+        "pulls/1/reviews",
+        serde_json::json!({
+            "action": "approve",
+            "body": "fine",
+            "commit_id": pull_request.head_sha,
+        }),
+    );
+    fixture.cut_once_moved(request, "main", &before).await;
+    fixture.drain().await;
+
+    let after = fixture.tip("main");
+    let pull_request = fixture.pull_request().await;
+    assert_eq!(pull_request.state, "merged");
+    assert_eq!(
+        pull_request.merge_commit_sha.as_deref(),
+        Some(after.as_str())
+    );
+    fixture.assert_push_automation_ran(&before, &after).await;
+    let reviews = rg_db::ops::pr_review_ops::list_by_pr(&fixture.db, pull_request.id)
+        .await
+        .expect("list the reviews");
+    assert_eq!(
+        reviews
+            .iter()
+            .map(|review| (review.reviewer_id, review.action.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(reviewer_id, "approve")]
+    );
+}
+
+/// An applied suggestion is a commit on the head branch, and owes what a push of
+/// it would. Both ways to apply one are the same operation.
+async fn assert_applied_suggestion_outlives_its_client(together: bool) {
+    let fixture = Fixture::new().await;
+    fixture.open_pull_request().await;
+    let before = fixture.tip("feature");
+    let comment = fixture
+        .done(
+            "POST",
+            "pulls/1/comments",
+            serde_json::json!({
+                "path": "feature.txt", "line": 1, "side": "RIGHT",
+                "body": "like this", "suggestion": "feature, but better",
+                "commit_id": before,
+            }),
+        )
+        .await;
+    fixture.drain().await;
+    fixture.ci.triggered.lock().unwrap().clear();
+    let comment_id = comment["id"].as_i64().expect("a comment");
+
+    let request = if together {
+        fixture.api_request(
+            "POST",
+            "pulls/1/suggestions/apply",
+            serde_json::json!({"comment_ids": [comment_id]}),
+        )
+    } else {
+        fixture.api_request(
+            "POST",
+            &format!("pulls/1/comments/{comment_id}/suggestion/apply"),
+            serde_json::json!({}),
+        )
+    };
+    fixture.cut_once_moved(request, "feature", &before).await;
+    fixture.drain().await;
+
+    let after = fixture.tip("feature");
+    assert_eq!(
+        fixture.pull_request().await.head_sha.as_deref(),
+        Some(after.as_str()),
+        "the branch holds the commit and the pull request does not know it"
+    );
+    let comment = rg_db::ops::review_comment_ops::find_by_id(&fixture.db, comment_id)
+        .await
+        .expect("read the comment")
+        .expect("the comment is there");
+    assert!(
+        comment.suggestion_applied_at.is_some(),
+        "the suggestion is applied and the page still offers to apply it"
+    );
+    let pipelines = fixture
+        .ci
+        .triggered
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(sha, ref_name, trigger)| {
+            *sha == after && ref_name == "refs/heads/feature" && trigger == "push"
+        })
+        .count();
+    assert_eq!(pipelines, 1, "the new commit owes exactly one pipeline");
+    fixture
+        .assert_followers_of_branch_were_told("refs/heads/feature", &before, &after)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_applied_suggestion_outlives_the_client_that_applied_it() {
+    assert_applied_suggestion_outlives_its_client(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suggestions_applied_together_outlive_the_client_that_applied_them() {
+    assert_applied_suggestion_outlives_its_client(true).await;
 }
 
 /// Enqueueing runs the queue, so it merges as well.

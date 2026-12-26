@@ -23,6 +23,10 @@ pub struct CreateIssueRequest {
     pub labels: Option<Vec<String>>,
     #[serde(default)]
     pub milestone_id: Option<i64>,
+    /// The `file_name` of the issue template this was started from. When
+    /// `labels` is absent, the issue gets the template's.
+    #[serde(default)]
+    pub template: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -517,9 +521,9 @@ pub async fn get_issue(
 /// path (`/milestones/{id}`) and in the request body of `create_issue` /
 /// `update_issue` alike — while the gate above it only ever proves something
 /// about `{owner}/{name}`. Attaching an issue to a foreign milestone is a write
-/// into someone else's repository: `count_open_by_milestone` then never reaches
-/// zero there, so the victim's `notify_milestone_closed` never fires — and the
-/// ids are guessable, private repositories included.
+/// into someone else's repository — their milestone counts and lists an issue
+/// that is not theirs — and the ids are guessable, private repositories
+/// included.
 ///
 /// A mismatch answers 404 rather than 403: a 403 would still confirm that the
 /// id exists, which is most of what an id-walking caller wants to learn.
@@ -574,6 +578,27 @@ async fn require_assignee_in_repo(
     }
 }
 
+/// The labels an issue started from `template` gets.
+async fn template_labels(
+    state: &AppState,
+    owner: &str,
+    repo: &str,
+    repo_model: &rg_db::entities::repository::Model,
+    template: String,
+) -> Result<Vec<String>, AppError> {
+    let path = state.repo_root.join(format!("{owner}/{repo}.git"));
+    let default_branch = repo_model.default_branch.clone();
+    let template = tokio::task::spawn_blocking(move || {
+        rg_core::issue_template::read_issue_template(&path, &default_branch, &template)
+    })
+    .await
+    .map_err(AppError::internal)?
+    .map_err(AppError::from)?;
+    rg_core::label::service::known_label_names(&state.db, repo_model.id, template.labels)
+        .await
+        .map_err(AppError::from)
+}
+
 #[utoipa::path(
     post,
     path = "/repos/{owner}/{name}/issues",
@@ -616,13 +641,27 @@ pub async fn create_issue(
         }
     }
 
+    // A template's labels are the repository's own choice — whoever can push to
+    // its default branch wrote them there — so they need no write access from
+    // the reporter. That is why they are read here, by the template's name, and
+    // not taken from the request.
+    let labels = match (req.labels, req.template) {
+        (None, Some(template)) => {
+            match template_labels(&state, &owner, &repo, &repo_model, template).await {
+                Ok(labels) => Some(labels),
+                Err(e) => return e.into_response(),
+            }
+        }
+        (labels, _) => labels,
+    };
+
     match rg_core::issue::create_issue(
         &state.db_pools(),
         repo_model.id,
         user_id,
         req.title,
         req.body,
-        req.labels,
+        labels,
         req.milestone_id,
     )
     .await
@@ -756,7 +795,6 @@ pub async fn update_issue(
         req.labels,
         assignee_id,
         req.milestone_id,
-        Some(&state.delivery_tracker),
         Some(user_id),
         Some(&state.agent_run_launcher()),
     )
@@ -1187,7 +1225,7 @@ pub struct UpdateMilestoneRequest {
 pub async fn update_milestone(
     State(state): State<AppState>,
     Path((_, _, id)): Path<(String, String, i64)>,
-    RepoWrite { repo, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
     Json(body): Json<UpdateMilestoneRequest>,
 ) -> impl IntoResponse {
     // The write check the extractor ran was about `owner/name`, so the milestone it guards
@@ -1202,7 +1240,25 @@ pub async fn update_milestone(
     match update_milestone_after_read(&state.db, existing, body, || std::future::ready(Ok(())))
         .await
     {
-        Ok(m) => (StatusCode::OK, Json(serde_json::json!(m))).into_response(),
+        Ok(updated) => {
+            let milestone = updated.milestone;
+            if updated.state_changed
+                && milestone.state == rg_core::issue::MilestoneState::Closed.as_str()
+            {
+                if let Err(e) = rg_core::issue::notify_milestone_closed(
+                    &state.db_pools(),
+                    repo.id,
+                    milestone.id,
+                    Some(actor_id),
+                    Some(&state.delivery_tracker),
+                )
+                .await
+                {
+                    tracing::warn!(milestone_id = %milestone.id, error = %format!("{e:#}"), "failed to announce the closed milestone");
+                }
+            }
+            (StatusCode::OK, Json(serde_json::json!(milestone))).into_response()
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -1214,7 +1270,7 @@ async fn update_milestone_after_read<F, Fut>(
     existing: rg_db::entities::milestone::Model,
     body: UpdateMilestoneRequest,
     after_read: F,
-) -> Result<rg_db::entities::milestone::Model, AppError>
+) -> Result<rg_db::ops::milestone_ops::MilestoneUpdate, AppError>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(), AppError>>,

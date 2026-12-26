@@ -521,6 +521,10 @@ pub trait TargetNamespace: TargetOwner {
 /// still free is decided by [`require_namespace_create`]. Both answers come
 /// from this module, so a body-named target is not a second dialect of the
 /// rule.
+///
+/// A repository the caller may not read is answered as the free name it looks
+/// like to them: the two gates refuse with different codes, and the difference
+/// said which of a stranger's names were taken (audit finding F9).
 pub(crate) async fn require_namespace_write(
     state: &AppState,
     actor_id: i64,
@@ -532,7 +536,13 @@ pub(crate) async fn require_namespace_write(
         .map_err(AppError::from)?;
 
     match existing {
-        Some(repo) => check_write_for(state, &repo, Some(actor_id)).await,
+        Some(repo) => match check_write_for(state, &repo, Some(actor_id)).await {
+            Err(hidden @ AppError::NotFound(_)) => {
+                require_namespace_create(state, actor_id, Some(owner), name).await?;
+                Err(hidden)
+            }
+            decided => decided,
+        },
         None => require_namespace_create(state, actor_id, Some(owner), name)
             .await
             .map(|_| ()),
@@ -750,6 +760,24 @@ async fn route_repo(parts: &mut Parts, state: &AppState) -> Result<(String, Stri
     }
 }
 
+/// The refusal a gate in front of the package registries sends.
+///
+/// A package client that has not signed in is asked to, because it holds its
+/// credentials back until it is (`crate::registry_challenge`). The gate's
+/// `404` covers a hidden repository and an absent one alike, and it is that
+/// `404` this translates, so the `401` tells them apart no better. Everybody
+/// else, and every other address, keeps the gate's own answer.
+fn registry_refusal(parts: &Parts, state: &AppState, error: AppError) -> AppError {
+    let unanswered = matches!(error, AppError::NotFound(_))
+        && crate::registry_challenge::addresses_a_registry(parts)
+        && super::auth::extract_user_id(&parts.headers, &state.jwt_secret).is_none();
+    if unanswered {
+        AppError::unauthorized("authentication required")
+    } else {
+        error
+    }
+}
+
 /// Read access to the repository, anonymous callers included — a public
 /// repository stays readable without a token, a private one does not.
 ///
@@ -808,7 +836,9 @@ impl<S: CiScope> FromRequestParts<AppState> for CiRead<S> {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let (owner, name) = route_repo(parts, state).await?;
-        let repo = require_read_with_ci(state, &parts.headers, &owner, &name, S::SCOPE).await?;
+        let repo = require_read_with_ci(state, &parts.headers, &owner, &name, S::SCOPE)
+            .await
+            .map_err(|error| registry_refusal(parts, state, error))?;
         Ok(Self {
             repo,
             _scope: PhantomData,
@@ -856,7 +886,9 @@ impl FromRequestParts<AppState> for RepoWrite {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let (owner, name) = route_repo(parts, state).await?;
-        let (repo, actor_id) = require_write(state, &parts.headers, &owner, &name).await?;
+        let (repo, actor_id) = require_write(state, &parts.headers, &owner, &name)
+            .await
+            .map_err(|error| registry_refusal(parts, state, error))?;
         Ok(Self { repo, actor_id })
     }
 }
@@ -1306,8 +1338,10 @@ where
 /// a collaborator of a private parent is not a reader of somebody's private
 /// fork of it. So the fork passes [`check_read`], the very gate its own pages
 /// pass, for every caller, and a token's repository confinement on top. An
-/// unreadable fork answers exactly like one that does not exist: `400`, so the
-/// gate is no existence oracle (card_bb2ef2307588).
+/// unreadable repository answers exactly like one that does not exist: `400`,
+/// so the gate is no existence oracle (card_bb2ef2307588). That is asked before
+/// the head is resolved, because the resolver tells "no such repository" from
+/// "not a fork of this one" (audit finding F9).
 ///
 /// `E` is the extractor carrying the head — `Json<_>` or `Query<_>` — and is
 /// handed back whole. Being a body extractor, it must be the *last* argument.
@@ -1339,28 +1373,42 @@ where
             .map_err(|rejection| AppError::bad_request(rejection.to_string()))?;
 
         let head_ref = inner.head_ref().to_string();
-        // A token confined to repositories is asked first, by name, before the
-        // head is resolved: an absent and a disallowed head read alike, so the
-        // resolver is no existence oracle for it.
-        if let (Some(grant), Some((head_owner, _))) = (
-            grant.as_ref().filter(|grant| grant.is_repo_restricted()),
-            head_ref.split_once(':'),
-        ) {
+        // The very words `resolve_head_ref` refuses an unknown head with.
+        let absent = || {
+            AppError::from(rg_core::error::invalid_request(format!(
+                "no repository '{}/{}' found for head owner",
+                head_ref.split_once(':').map_or("", |(owner, _)| owner),
+                base.name
+            )))
+        };
+        if let Some((head_owner, _)) = head_ref.split_once(':') {
             let named =
                 rg_core::repo::service::find_repo_by_owner_name(&state.db, head_owner, &base.name)
                     .await?;
-            if !named.is_some_and(|named| grant.admits_repository(named.id)) {
-                return Err(grant
-                    .deny(
-                        &headers,
-                        "this token may not access the pull request head repository",
-                        serde_json::json!({
-                            "reason": "repository_not_allowed",
-                            "path": parts_path,
-                            "base_repo_id": base.id,
-                        }),
-                    )
-                    .await);
+            // A token confined to repositories is asked first: an absent and a
+            // disallowed head read alike.
+            if let Some(grant) = grant.as_ref().filter(|grant| grant.is_repo_restricted()) {
+                if !named
+                    .as_ref()
+                    .is_some_and(|named| grant.admits_repository(named.id))
+                {
+                    return Err(grant
+                        .deny(
+                            &headers,
+                            "this token may not access the pull request head repository",
+                            serde_json::json!({
+                                "reason": "repository_not_allowed",
+                                "path": parts_path,
+                                "base_repo_id": base.id,
+                            }),
+                        )
+                        .await);
+                }
+            }
+            if let Some(named) = named.filter(|named| named.id != base.id) {
+                if !decided(check_read(state, &headers, &named).await)? {
+                    return Err(absent());
+                }
             }
         }
         let (branch, fork_id) =
@@ -1371,12 +1419,6 @@ where
                 fork: None,
                 inner,
             });
-        };
-        let absent = || {
-            AppError::from(rg_core::error::invalid_request(format!(
-                "no repository found for head owner '{}'",
-                head_ref.split_once(':').map_or("", |(owner, _)| owner)
-            )))
         };
         let fork = rg_db::ops::repo_ops::find_by_id(&state.db, fork_id)
             .await?
@@ -1394,16 +1436,15 @@ where
                 )
                 .await);
         }
-        match check_read(state, &headers, &fork).await {
-            Ok(()) => Ok(Self {
-                branch,
-                fork: Some(fork),
-                inner,
-            }),
-            Err(AppError::NotFound(_) | AppError::Forbidden(_) | AppError::Unauthorized(_)) => {
-                Err(absent())
-            }
-            Err(other) => Err(other),
+        // The row the pull request will use, judged itself: the name may have
+        // passed to another repository since it was looked up above.
+        if !decided(check_read(state, &headers, &fork).await)? {
+            return Err(absent());
         }
+        Ok(Self {
+            branch,
+            fork: Some(fork),
+            inner,
+        })
     }
 }

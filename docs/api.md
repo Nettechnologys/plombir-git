@@ -24,6 +24,23 @@ The response never supplies another private name or clone URL. Permission to
 read does not imply permission to write: a reader denied a write/admin action
 still receives `403`. Backend outages remain `5xx`.
 
+The same holds where a repository is named outside the path. A pull request or
+comparison whose `head` is `owner:branch` gets one `400` for an owner without
+such a repository and for one whose repository the caller cannot read;
+`POST /imports` gets the `403` of a namespace that is not the caller's, whether
+or not the target exists; `GET /repos/{owner}` answers `404` for a private
+organization the caller can see nothing of. `GET /artifacts/{id}` is `404` once
+the repository is deleted, and no longer carries `file_path`. The lists of
+one's own tokens, agent profiles and agent runs leave out the name of a
+repository the reader can no longer read. A token confined to repositories is
+not redirected to the new address of one outside its list.
+
+On a public repository, who has access is told only to those who can write to
+it: `GET …/collaborators` needs write access, and the branch and tag protection
+rules and the deployment environments, which every reader may list, come without
+`allowed_push_users`, `allowed_push_user_ids`, `allowed_users`, `allowed_user_ids`,
+`allowed_approvers` and `allowed_approver_ids` for anyone else.
+
 A credential of this server that names nothing live — a revoked, expired or
 unknown personal access token (`ifp_…`, an agent run's token after the run
 ended among them), or a session token past its expiry — is answered
@@ -34,6 +51,12 @@ repository does not answer `200` with anonymous rights and a private one does
 not look missing. A request with no credential is anonymous as before, and so
 is a stale session cookie: the browser sends it to every page, and the server
 drops it rather than lock the browser out.
+
+A live personal access token without the scope a door needs is answered `403`
+with the reason, on public and private repositories alike. Over Git smart HTTP
+that is the `repo` scope: a token without it does not read even a public
+repository, which needs no token at all. Each such refusal is in the audit log
+as `agent.scope_denied`.
 
 `POST /repos` and `PATCH /repos/{owner}/{name}` take the visibility as
 `is_private`; `private`, the name GitHub and Gitea use, means the same, and a
@@ -52,6 +75,73 @@ credential helper. An authenticated outsider gets `404`. SSH user/deploy keys
 receive the same non-zero failure and `repository not found` message for a
 hidden or missing target. These rules conceal existence through response
 status/body; they do not promise indistinguishable network timing.
+
+So do the package registries, because `mvn`, `dotnet` and `cargo` send their
+credentials only after they are asked. On the addresses a package client reads
+under `/repos/{owner}/{name}/packages/` — the index of each format and the file
+downloads — an anonymous request, or one whose credentials are not valid, gets
+the same `401` for a hidden and for a missing repository, with
+`WWW-Authenticate: Basic`, or `Cargo login_url="…"` for cargo; an authenticated
+outsider gets `404`. The JSON API of the web interface beside them (`/packages`,
+`…/{type}/list`, `…/{type}/{package}` and its versions) keeps the `404`, except
+`…/npm/{package}`, which is the npm client's own address. A browser gets the
+`401` without the header, so that it does not open a password window. The
+container registry under `/v2/` follows the distribution specification: `401`
+with a `Bearer` challenge both for an anonymous client and for a token that does
+not cover the repository, whether or not it exists.
+
+A client asks `/v2/auth/token` for a registry token at every pull and push. One
+request may name up to 64 scopes, in several `scope` parameters or in one with
+spaces, and each is granted on its own. Requests without a credential or with
+an access token are limited to 300 a minute per client
+(`[rate_limit].registry_token_max`). An account password checked there counts
+as a login and shares the budget of the web login, so use an access token for
+`docker login` on a build host.
+
+A package client signs in with a personal access token with the `repo` scope as
+the password; the account password is not accepted. For cargo the token is the
+whole credential, and a registry that requires signing in — the `config.json` of
+a private repository says `"auth-required": true` — also needs a credential
+provider in `.cargo/config.toml`:
+
+```toml
+[registry]
+global-credential-providers = ["cargo:token"]
+```
+
+`dotnet nuget push` and `dotnet nuget delete` may send the token as the API key
+(`--api-key`); it is read on the publish addresses only, and only when the
+request has no `Authorization` of its own. `dotnet nuget delete`, `gem yank` and
+`npm unpublish` take a version off the lists without deleting it: its number
+stays taken, and the package page can bring it back. If the package has changed
+since npm read it, `npm unpublish` and `npm deprecate` get a `409`; run the
+command again.
+
+On the addresses of the npm protocol an error is `{"error": "<message>",
+"code": "<code>"}`, because npm prints `error` as it is. A browser gets the
+envelope of the rest of the API there.
+
+Composer has no command that publishes. Send the archive with any HTTP client,
+and name the version in the request when `composer.json` leaves it to the tag:
+
+```bash
+composer archive --format=zip --file=package
+curl --fail-with-body -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Disposition: attachment; filename="lib-1.0.0.zip"' \
+  --data-binary @package.zip \
+  "$HOST/api/v1/repos/$OWNER/$REPO/packages/composer/publish?name=vendor/lib&version=1.0.0"
+```
+
+A manifest is read from the root of the archive or from its one top directory,
+never from a directory below.
+
+A Maven deployment may upload any file named after its version, as
+`{artifactId}-{version}[-{classifier}].{extension}`. A POM and a `jar`, `war`,
+`aar` or `ear` is read and refused when it is not one; any other file, such as
+Gradle's `.module`, a signature or an SBOM, is stored as it came. The checksums
+beside a file are compared with it and not stored. `maven-metadata.xml` is
+always made from what the registry holds, and for a `-SNAPSHOT` version it
+names the newest build.
 
 ### Links to the web app (`html_url`)
 
@@ -112,6 +202,12 @@ curl -H "Authorization: Bearer ${TOKEN}" "$BASE_URL/api-docs/openapi.json"
 ```
 
 
+A request over the rate limit answers `429` with `Retry-After`, the seconds until
+the budget is whole again. The limit of a bot account answers the same way.
+
+A personal or bot token with an `expires_at` in the past, and a webhook with no
+events, are refused with `400`: neither would ever have worked.
+
 ### Fresh proof for access administration (0.4.1)
 
 Repository collaborator, organization membership/team, webhook (repository,
@@ -143,6 +239,105 @@ answer is a `400` that names the field:
   `Content-Type` it is sent with. Its name may not, and neither may the
   description or another field read out of a package.
 
+### Downloading a stored file
+
+A package file, a release asset, a layer of an OCI image and an LFS object are
+sent the same way:
+
+- the digest recorded at upload comes in `ETag` and `X-Checksum-Sha256`, and the
+  file is checked against it while it is sent. If the file on disk is damaged,
+  the connection breaks before the last bytes, so a download that ended normally
+  is a good one. A file of up to 64 KiB is checked first and answers `500`;
+- `Range` with one range answers `206`, so `curl -C -` goes on where a download
+  stopped. With `If-Range: <ETag>` the whole file comes if it is not the same
+  any more. A range past the end answers `416`, several ranges the whole file.
+  Before the first part of a file goes out, the server reads the whole file once
+  to check it; after that it remembers the file until it changes or the server
+  restarts;
+- a package or an asset uploaded before digests were recorded is sent whole and
+  without these headers.
+
+### Reports from an external CI
+
+A CI that runs elsewhere reports its verdict on a commit with a token of an
+account that may write to the repository:
+
+```bash
+curl -X POST "$BASE_URL/api/v1/repos/you/app/webhooks/external/ci" \
+  -H "Authorization: Bearer $YOUR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"sha": "<full commit id>", "context": "jenkins/build", "state": "success"}'
+```
+
+`state` is `pending`, `success`, `failure` or `error`; `description` and
+`target_url` are optional. A second report of the same `context` on the same
+commit replaces the first. A `context` with an invisible character, with a space at
+either end or not in Unicode's NFC is a `400`. `sha` is required: a report without a full commit id
+is a `400`, and one about a commit that no branch or tag of the repository
+reaches and no open pull request into it proposes is a `404`. For a pull request
+from a fork, report to the repository the pull request is in.
+
+The pull request shows the report, and a [branch protection
+rule](branch-protection.md#which-status-checks-count) that names the `context`
+counts it: the last one that turns green lets auto-merge and the merge queue go
+on. So the token is the permission. `X-Hub-Signature-256`, checked when
+`[webhooks] external_secret` is set, only proves that the body came from
+somebody who knows the one secret of the instance: it opens no repository, and a
+captured request cannot be repeated without the token.
+
+### What a search looks for
+
+`GET /api/v1/search?q=…` finds what holds **every** word of `q`, in any order,
+whatever the case of the letters and on any of the three databases. Words in
+double quotes have to stand together: `q="login page" crash`. Qualifiers —
+`repo:owner/name`, `state:`, `author:`, `label:"good first issue"` — narrow the
+result and are not looked for. A query takes at most 50 words and 1000
+characters; a longer one is a `400`.
+
+Repositories, issues, wiki pages and code are matched by whole words: `log` does
+not find `login`, and `login-page` is the words `login page` together. Pull
+requests and users are matched by any part of the title, text or name.
+
+Two differences are left. On MySQL, a code search made up only of words that
+MySQL does not index — shorter than three letters, or as common as `for` — finds
+nothing; add a longer word. On PostgreSQL, a file name or an address inside a
+text, `src/login.rs`, is one word: search for it as it is written.
+
+### Writing and deleting a file
+
+`POST` and `DELETE /repos/{owner}/{name}/contents/{path}` make one commit each.
+What cannot be committed is refused with the reason:
+
+- `400` for an empty commit message; for a path that ends in `/`, has an empty,
+  `.` or `..` part, a name over 255 bytes or a name git reserves (`.git`); and
+  for a path that is a folder or goes through a file;
+- `409` when the file is no longer the one `sha` names, when a file created
+  without a `sha` is already there, and when the edit changes nothing. The last
+  includes a change that git does not store, such as the line ends of a file
+  `.gitattributes` calls text.
+
+`content` is the UTF-8 text git is to store, the same a read gives back. The line
+ends and `$Id$` marks that `.gitattributes` asks for are applied to it;
+`working-tree-encoding` is for a checkout and is not. The file keeps its mode. A
+symbolic link can be deleted but not written over (`400`).
+
+The commit goes to `branch`, the default branch when it is absent:
+
+- a branch that does not exist is a `409` for a write and a `404` for a
+  deletion, so a misspelt name creates nothing;
+- a write creates its branch when `from` says what it starts from — a branch, a
+  tag or a commit id. `sha` and "already there" are then judged by what the file
+  is at `from`. `400` when `from` names nothing, `409` when `branch` exists
+  already;
+- a new branch is not named like a tag (`409`) or like a full commit id
+  (`400`). `POST .../branches` holds to the same;
+- the first commit of an empty repository needs no `from`.
+
+Wherever a ref is read, a full commit id means the commit, even if there is a
+branch of that name.
+
+A path that `.gitignore` covers is written like any other: `.gitignore` is about
+files nobody named. The path is a name and not a pattern.
+
 ### Repository overview (0.4.4)
 
 Four read endpoints serve the repository home page. Each takes `?ref=` (a
@@ -150,6 +345,16 @@ branch, tag or commit; `HEAD` by default), needs read access to the
 repository like `GET .../tree`, answers `400` for a malformed ref and `404` for
 an unknown one, and is bounded: when it stops at its limit it says
 `"complete": false` instead of reading the whole history or tree.
+
+`GET /repos/{owner}/{name}/log?path=` is bounded the same way: changes of a path
+are searched in the newest 100 000 commits, and `"complete": false` beside
+`commits` says that older ones were not looked at. Without `path` it is always
+`true`.
+
+These answers are kept in memory by repository and commit, so asking again costs
+no second walk; access is checked and the ref resolved on every request. Only so
+many walks run at once (half of the processors, at least two), and one whose
+client has disconnected stops.
 
 - `GET /repos/{owner}/{name}/tree/commits?path=` — the commit that last gave
   each entry of a directory its current content, as
@@ -180,7 +385,16 @@ While maintenance mode is on, a leaked credential can still be withdrawn:
 `DELETE /users/tokens/{id}`, `DELETE /users/bots/{bot}/tokens/{id}`,
 `DELETE /users/ssh-keys/{id}`, `DELETE /repos/{owner}/{name}/keys/{id}` and
 `POST /users/logout` (which ends every session of the caller) pass, with their
-usual authorization. Every other write, sign-in included, still answers `503`.
+usual authorization. An administrator can sign in through every door; anybody
+else gets `503 MAINTENANCE_MODE`, or `sso_error=maintenance` from an identity
+provider. A wrong password, first password or passkey gets the same `503` instead
+of its usual `401`, so the answer does not confirm a guess. `POST /mcp` is served, and a
+tool that writes answers with an error. Every other write still answers `503`.
+What stays open, and how to end the mode without a session, is in
+[Maintenance mode](install.md#maintenance-mode).
+
+`GET /admin/users?q=` lists only the users whose username, display name or email
+contains every word of `q`, whatever its case; `pagination.total` counts those.
 
 `PATCH /admin/users/{id}` and account deletion answer `409` when they would
 leave the instance without an active administrator — an administrator account
@@ -209,7 +423,12 @@ answer `409` when they would leave the organization without an owner.
 behind: `left` is what a removal can take along, `unattributed` what has no recorded
 author and stays. `?revoke_left_access=true` on the matching `DELETE` removes the
 person and everything in `left` in one transaction and answers `200` with `revoked`.
-Without the parameter both `DELETE`s behave as before. Webhooks and mirrors carry
+Without the parameter both `DELETE`s behave as before. Any change that takes access
+away (these two, a lowered permission or role, leaving an organization, a deleted
+team or team member, a deactivated account, a changed or deleted agent profile) also
+ends the agent runs that rested on it. If one of them could not be ended with the
+change, the answer is `202` with `agent_runs_stopping: true` beside its usual body:
+the change is made, and the run ends within a minute. Webhooks and mirrors carry
 `created_by_id`, `null` when their author is not known. The right to remove a member
 or change a role is decided when the change is made: a role that changed while the
 request was on its way answers `403` or `409`.
