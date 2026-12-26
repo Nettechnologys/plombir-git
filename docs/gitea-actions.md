@@ -195,6 +195,12 @@ named by each of them in file order — `Deploy staging · CI` — a workflow wi
 names keeps no name. The `run-name:` of a reusable workflow is ignored, as on
 GitHub: a called workflow is part of its caller's run.
 
+The workflows stay apart inside it, as separate runs do on GitHub: a failure in
+one file skips nothing of another. The files are run one after the other, so a
+job waiting for an approval in one holds back the files after it. The jobs of
+every file but the first carry `when_condition: always` for this; a job is still
+skipped after a failure in its own file.
+
 ## `on:` — triggers
 
 Three spellings, all accepted — a bare event name, a list of them, or a mapping
@@ -565,6 +571,12 @@ The same small expression language the native format uses, documented under
 [`if` in the pipeline reference](ci.md#if): `==`, `!=`, `&&`, `||`, `!`,
 parentheses, single-quoted strings (a quote inside one doubled: `'it''s'`), and
 `startsWith` / `endsWith` / `contains`; the status functions are described below.
+Text is compared without regard to case, by the operators and the functions
+alike, as on GitHub: `contains(github.ref_name, 'Release')` is true for
+`release/1.2`. The `if:` of a step is read by the runner, and a
+`plombir-git-runner` from before this rule still tells `Release` from `release`
+in `contains`, `startsWith` and `endsWith`: upgrade the runners together with
+the server, or a step may answer such a condition differently from its job.
 Contexts are `github.ref`, `github.ref_name`, `github.event_name`, `github.sha`,
 `github.repository`, `github.repository_owner`, `github.event.schedule`,
 `github.head_ref`, `github.base_ref`, `env.NAME`, `inputs.NAME` and
@@ -605,6 +617,18 @@ jobs:
     steps:
       - run: ./deploy.sh
 ```
+
+**`env.NAME` in a job's `if:`** is more than GitHub allows there: the variable of
+the workflow's, the container's or the job's own `env:`, by its value —
+`${{ github.ref_name }}`, an input or a `matrix.*` value in it included. A
+variable that takes `secrets.*`, `needs.*` or `steps.*` has no value before the
+job starts, and a job whose `if:` reads one is refused, naming both. The `if:`
+of `actions/cache` and `actions/upload-artifact` is read the same way, for each
+variant of a matrix by itself, and may read `matrix.NAME` too:
+`if: matrix.os == 'linux'` caches in that variant alone, and so does
+`if: env.PLATFORM == 'linux'` with `PLATFORM: ${{ matrix.os }}` in the job's
+`env:`. Of several caches in a job, the last whose `if:` holds is the one it
+has.
 
 A **job**'s `if:` is evaluated once and may also read `matrix.NAME`. A job
 without `needs:` is decided when the pipeline is built: nothing ran before it,
@@ -685,14 +709,13 @@ A job with `needs:` whose `if:` names `always()`, `failure()` or `!cancelled()`
 is the one job a failure does not skip: every other job in the stages after a
 failed one is `skipped` as before, and this one is decided once those stages
 have finished — its row carries `when_condition: always`. The pipeline stays `failed` however
-green the clean-up is. Its matrix may not be read from a needed job's outputs
-([A matrix from a needed job's outputs](#a-matrix-from-a-needed-jobs-outputs)):
-a failed job leaves none, and such a job is refused.
+green the clean-up is. It may read its matrix from a needed job's outputs
+([A matrix from a needed job's outputs](#a-matrix-from-a-needed-jobs-outputs)).
 
 A **step**'s `if:` is read by the runner between steps — see [Steps](#steps) —
-so it has all four status functions and no `matrix.`, and reads `steps.*` and
-`needs.*` ([Outputs](#outputs)). `steps.*` is not available in a job's `if:`,
-which is read before the job's first step runs.
+so it has all four status functions and, on a `run:`, no `matrix.`, and reads
+`steps.*` and `needs.*` ([Outputs](#outputs)). `steps.*` is not available in a
+job's `if:`, which is read before the job's first step runs.
 
 ## Steps
 
@@ -772,9 +795,11 @@ bash. `cmd` and `powershell` are refused — the runners are Linux.
 `failure()` its opposite, `always()` runs regardless and `cancelled()` is false
 (a canceled job stops where it stands). A condition that names none of them
 means `success() && <condition>`. A step whose condition says no is shown as
-skipped. `matrix.` is not available to a step condition, and a status function
-other than `success()` on `actions/cache` or `actions/upload-artifact` is
-refused: those run once, after a job that succeeded, not in the sequence.
+skipped. `matrix.` is not available to the condition of a `run:` step — set a
+variable from it in the job's `env:` and read that; `actions/cache` and
+`actions/upload-artifact` [may read it](#if). A status function other than
+`success()` on either of the two is refused: they run once, after a job that
+succeeded, not in the sequence.
 
 **A failure stops the job.** After a step fails, the steps after it are
 skipped, unless their condition asks for `failure()` or `always()`. A failing
@@ -1205,7 +1230,7 @@ contexts.
 | `github.event.schedule` | `${CI_EVENT_SCHEDULE}` — the `- cron:` entry of a `schedule` run; empty for any other event. |
 | `github.head_ref` | `${CI_HEAD_REF}` — the branch a pull request comes from; empty for any other event. |
 | `github.base_ref` | `${CI_BASE_REF}` — the branch a pull request targets; empty for any other event. |
-| `env.NAME` | The variable's value. |
+| `env.NAME` | The variable's value, as the workflow's `env:` maps give it: the step's over the job's over the workflow's over the container's. What a step wrote to `$GITHUB_ENV` is read as `$NAME`. |
 | `secrets.NAME` | The secret: the environment's value when the job declares an environment that sets the name, the repository-wide one otherwise. Naming it is also what gives the step — and the job — the secret at all (see [Composite actions](#composite-actions)). |
 | `matrix.NAME` | The variant's coordinate. |
 | `inputs.NAME` | The dispatch or call input; a name the workflow does not declare is refused. |
@@ -1240,6 +1265,56 @@ A `run:` is a script. `${{ inputs.NAME }}` and `${{ matrix.NAME }}` are read the
 from the environment by the shell, but an output — `steps.*`, `needs.*` — and a
 `vars.*` value are written into the script itself, as on GitHub: one that
 somebody else may have shaped belongs in the step's `env:`.
+
+The value arrives however the script quotes the expression. In single quotes
+and in a here-document with a quoted delimiter (`<<'EOF'`) a shell reads no
+variable, so the script is stored with the quotes closed around the reference,
+or with the document open and everything else in it escaped. Inside `bash -c
+'…'` the value becomes part of the inner script and is run as code, as on
+GitHub: pass it through `env:`.
+
+A step whose `shell:` is another language — `python`, `pwsh`, or a command line
+of your own that ends in one, such as `node {0}` — reads no `${NAME}` at all.
+There the values are written into the script itself, and so they are in a
+quoted here-document that also reads an output. A secret would be stored with
+the script, so `secrets.*` is refused in both, by name: hand it over in the
+step's `env:`.
+
+**A value that could be code is not written into such a script.** Only letters
+and digits of any alphabet, spaces and `_ - . / : @ + ,` are. With any other
+character in it — a quote, a backslash, `$`, `%`, `` ` ``, a bracket, `;`, `#`,
+`=`, `<`, `>`, `&`, `|`, a line break — or when it is the line that ends the
+here-document, the value would be read as part of the program, so the job fails
+before it starts and its log names the expression and the step. The other jobs
+are not affected, and neither is a job its `if:` skips. Hand such a value over
+in the step's `env:` and read the variable with the language's own means:
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        type: string
+jobs:
+  greet:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: python
+        env:
+          TITLE: ${{ inputs.title }}
+        run: |
+          import os
+          print(os.environ["TITLE"])
+```
+
+Two things are still written into the script as they are, as on GitHub: a
+`vars.*` value, which those who configure the repository set, and an output —
+`steps.*`, `needs.*` — which the runner puts there. Where somebody else may have
+shaped an output, use `env:` for it as well.
+
+A here-document handed to another program — `python - <<'EOF'` — is still the
+shell's: it reads the value from a variable, and the program then finds it in
+its source. Use `env:` there too.
 
 Every job has the variable `PLOMBIR_GIT_DOLLAR`, which is a `$`: it is how such
 a value travels to the runner. The name is the runner's own: a workflow that
@@ -1515,6 +1590,11 @@ and are documented under [Matrix](ci.md#matrix); `matrix.NAME` reads a
 variant's coordinate in `runs-on`, `container.image`, `environment` and the
 job's `if:`, also for a key such as `node-version` that is no variable name.
 
+A value may read `github.*`, `inputs.*`, `github.event.inputs.*` and `vars.*`:
+`ref: ["${{ github.ref_name }}", dev]`. Any other expression — `secrets.*`,
+`env.*`, `needs.*` outside `fromJSON` — has no value when the variants are made
+and is refused by name.
+
 ### `include` and `exclude`
 
 ```yaml
@@ -1579,7 +1659,10 @@ expanded when the workflow is read: until its stage is reached the pipeline
 shows it as one pending job under its own name, which is then replaced by its
 variants. What the needed job left is checked like a matrix in the file; when
 it is not one — empty, not JSON, the wrong shape, more than 256 variants — that
-job fails with the reason in its log, and the pipeline fails with it.
+job fails with the reason in its log, and the pipeline fails with it. With
+`if: always()` or `failure()` the variants are made after another job it needs
+failed or was skipped as well; when the job the matrix is read from was skipped,
+there is nothing to make them of, and the job is skipped.
 
 ### `fail-fast` and `max-parallel`
 
@@ -1615,7 +1698,8 @@ values job fields read; anything else (`secrets.*`, `steps.*`) is refused by job
 and expression when the file is read, and a variant whose value is not `true`
 or `false` is refused by job name when the pipeline is written.
 - `max-parallel` — at most that many variants of the job are handed to
-  runners at once; the next one waits until one of them finishes. The built-in
+  runners at once; the next one waits until one of them finishes. Any whole
+  number from 1 is taken; one past the 256 variants limits nothing. The built-in
   runner runs the jobs of a stage one after another anyway.
 
 Both must be literal values: an expression has no value when the graph is

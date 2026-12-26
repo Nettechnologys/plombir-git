@@ -275,6 +275,40 @@ impl Shell {
         }
     }
 
+    /// Whether a script of this shell reads `${NAME}` as the variable `NAME`
+    /// of its environment. The interpreters of other languages do not; a
+    /// program this engine does not know is taken for a shell — `nix-shell
+    /// {0}`, a wrapper of the author's own.
+    pub fn reads_variables(&self) -> bool {
+        const SHELLS: [&str; 7] = ["sh", "bash", "dash", "ash", "ksh", "mksh", "zsh"];
+        const OTHER_LANGUAGES: [&str; 17] = [
+            "python", "pypy", "pwsh", "node", "nodejs", "deno", "bun", "ruby", "perl", "php",
+            "rscript", "lua", "julia", "tclsh", "expect", "nu", "fish",
+        ];
+        match self {
+            Self::Unspecified | Self::Bash | Self::Sh => true,
+            Self::Python | Self::Pwsh => false,
+            // `uv run python3.12 {0}`, `sudo -E bash {0}`: the last program
+            // named is the one that reads the script.
+            Self::Custom(argv) => argv
+                .iter()
+                .rev()
+                .find_map(|word| {
+                    let program = word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase();
+                    let program =
+                        program.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == '.');
+                    if SHELLS.contains(&program) {
+                        Some(true)
+                    } else if OTHER_LANGUAGES.contains(&program) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(true),
+        }
+    }
+
     /// The extension the script file is written with: `python` and `pwsh`
     /// look at it.
     fn extension(&self) -> &'static str {
@@ -2099,6 +2133,27 @@ async fn remove_container(program: &std::ffi::OsStr, name: &str) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Only a shell reads `${NAME}`; the last program a command line names is
+    /// the one that reads the script.
+    #[test]
+    fn a_script_of_another_language_reads_no_variables() {
+        for (shell, reads) in [
+            (None, true),
+            (Some("bash"), true),
+            (Some("sh"), true),
+            (Some("/usr/bin/zsh -e {0}"), true),
+            (Some("sudo -E bash {0}"), true),
+            (Some("my-wrapper {0}"), true),
+            (Some("python"), false),
+            (Some("pwsh"), false),
+            (Some("node {0}"), false),
+            (Some("uv run python3.12 {0}"), false),
+        ] {
+            let parsed = Shell::parse(shell).unwrap();
+            assert_eq!(parsed.reads_variables(), reads, "{shell:?}");
+        }
+    }
 
     fn step(name: &str, run: &str) -> StepSpec {
         StepSpec {

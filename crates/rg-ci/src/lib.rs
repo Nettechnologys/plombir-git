@@ -37,6 +37,7 @@ pub mod gitea_actions;
 mod matrix;
 mod permissions;
 pub mod runner;
+mod shell_text;
 
 use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
@@ -1539,7 +1540,10 @@ async fn create_variant_jobs(
         trigger_type,
         ..
     } = *rows;
+    let written_for_all = job_config;
     for variant in variants {
+        let of_the_variant = with_actions_of_variant(rows, written_for_all, &variant)?;
+        let job_config = of_the_variant.as_ref().unwrap_or(written_for_all);
         let fields = resolve_action_job_fields(
             job_name,
             job_config,
@@ -1695,7 +1699,10 @@ async fn create_variant_jobs(
             )
             .await?;
         }
+        // Why the job must not start: a value a script of its cannot be given.
+        let mut refused = None;
         if let Some(steps) = &job_config.steps {
+            let event = job_condition_context(rows, &Default::default(), &Default::default());
             // `- name: Test on ${{ matrix.os }}` is this variant's label.
             let context = ActionTemplateContext {
                 variant: &variant,
@@ -1707,8 +1714,27 @@ async fn create_variant_jobs(
             let steps = steps
                 .iter()
                 .cloned()
-                .map(|mut step| {
+                .enumerate()
+                .map(|(index, mut step)| {
                     step.name = step_label(&step.name, &context);
+                    if gitea_actions::awaits_values(&step.run) {
+                        match with_values_written_in(rows, &variant, &step.run) {
+                            Ok(run) => step.run = run,
+                            // The script is kept as the workflow has it.
+                            Err(expressions) => {
+                                let left_out = step.condition.as_deref().is_some_and(|condition| {
+                                    gitea_actions::never_runs(condition, &event)
+                                });
+                                if refused.is_none() && !left_out {
+                                    refused = Some(value_refused(
+                                        index + 1,
+                                        step.shell.as_deref(),
+                                        &expressions,
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     data.step(step)
                 })
                 .collect::<Vec<_>>();
@@ -1740,7 +1766,11 @@ async fn create_variant_jobs(
         // The job's own `if:` and that of every call it came through, each
         // answered now or kept for when the jobs it asks about have finished.
         let needs = condition_needs(job_config);
-        let condition_context = job_condition_context(rows, &variant.texts(), &variant.coordinates);
+        let condition_context = job_condition_context(
+            rows,
+            &condition_variables(rows, job_config, &variant)?,
+            &variant.coordinates,
+        );
         let own =
             condition_when_written(job_config.condition.as_deref(), &needs, &condition_context)?;
         let call_context = job_condition_context(rows, &Default::default(), &Default::default());
@@ -1757,9 +1787,10 @@ async fn create_variant_jobs(
         }
         let waits =
             !job_needs(job_config).is_empty() || calls.iter().any(|call| !call.needs.is_empty());
-        if should_run && waits {
+        if should_run && (waits || refused.is_some()) {
             // Held until its stage is reached: then it runs, or is skipped
-            // because its condition is false or a job it needs was skipped.
+            // because its condition is false or a job it needs was skipped, or
+            // fails for a value its script cannot be given.
             // Its environment is attached only if it runs, so a job that is
             // skipped never asks anyone for an approval.
             let condition = job_config.condition.clone().filter(|_| own.is_none());
@@ -1775,6 +1806,7 @@ async fn create_variant_jobs(
                     Default::default()
                 },
                 environment: environment.as_ref().map(|(name, _)| (*name).to_owned()),
+                refused,
             };
             rg_db::ops::pipeline_condition_ops::set_deferred_condition(
                 tx,
@@ -1981,16 +2013,7 @@ impl JobData {
                     texts.insert(name.clone(), value.clone());
                 }
             }
-            // An expression in a matrix the file spells out is the workflow's
-            // own text; one in a matrix a job left is not.
-            let left_by_a_job = job_config
-                .actions_matrix
-                .as_ref()
-                .is_some_and(|spec| !spec.needs_outputs().is_empty());
             for (key, value) in &variant.coordinates {
-                if value.contains("${{") && !left_by_a_job {
-                    continue;
-                }
                 texts.insert(matrix_variable_name(key), value.clone());
                 if rg_process::job_environment::valid_environment_name(key) {
                     texts.insert(key.clone(), value.clone());
@@ -2164,6 +2187,8 @@ struct DeferredMatrixJob {
     #[serde(default)]
     needs_of_caller: bool,
     #[serde(default)]
+    after_other_workflows: bool,
+    #[serde(default)]
     input_variables: std::collections::BTreeSet<String>,
     matrix: matrix::MatrixSpec,
     strategy: Option<matrix::MatrixStrategy>,
@@ -2178,6 +2203,7 @@ impl DeferredMatrixJob {
             job_context: job_config.job_context.clone(),
             calls: job_config.calls.clone(),
             needs_of_caller: job_config.needs_of_caller,
+            after_other_workflows: job_config.after_other_workflows,
             input_variables: job_config.input_variables.clone(),
             matrix: spec.clone(),
             strategy: job_config.matrix_strategy,
@@ -2191,6 +2217,7 @@ impl DeferredMatrixJob {
             job_context: self.job_context,
             calls: self.calls,
             needs_of_caller: self.needs_of_caller,
+            after_other_workflows: self.after_other_workflows,
             input_variables: self.input_variables,
             actions_matrix: Some(self.matrix),
             matrix_strategy: self.strategy,
@@ -2222,7 +2249,7 @@ async fn create_deferred_matrix_job(
         None,
         job_config.allow_failure.unwrap_or(DEFAULT_ALLOW_FAILURE),
         job_config.timeout_seconds,
-        None,
+        job_when(job_config),
         shown_condition(job_config).as_deref(),
     )
     .await?;
@@ -2277,9 +2304,19 @@ pub async fn expand_deferred_matrix(
         .map(|context| context.needs.clone())
         .unwrap_or_default();
     let needed = rg_db::ops::pipeline_step_ops::needs_context(db, pipeline.id, &needs).await?;
+    // `always()` and `failure()` are each variant's to answer, once it has a
+    // row: only a job the matrix itself is read from is asked about here.
+    let runs_after_failure = condition_after_failure(&job_config).is_some();
+    let sources = spec
+        .needs_outputs()
+        .into_iter()
+        .map(|reference| reference.job.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut asked = needs.clone();
+    asked.retain(|alias, _| !runs_after_failure || sources.contains(alias));
     // A matrix job whose needed job was skipped is skipped whole: its matrix
     // would be read from outputs nobody wrote.
-    if let Some(alias) = skipped_need(&needs, &needed) {
+    if let Some(alias) = skipped_need(&asked, &needed) {
         let log = format!("Skipped: `{alias}`, a job this one needs, was skipped.\n");
         return rg_db::ops::pipeline_condition_ops::settle_held_job(
             db,
@@ -2288,6 +2325,32 @@ pub async fn expand_deferred_matrix(
             &log,
         )
         .await;
+    }
+    if !runs_after_failure {
+        if let Some(failed) = failed_before_in_its_file(db, &stage).await? {
+            let log = format!("Skipped: `{failed}`, a stage before this job's, failed.\n");
+            return rg_db::ops::pipeline_condition_ops::settle_held_job(
+                db,
+                placeholder,
+                "skipped",
+                &log,
+            )
+            .await;
+        }
+    } else if !names_a_status(&job_config) {
+        // Reached after a failure for the sake of the call it came through. Its
+        // own `if:` still means `success()`, and a job that failed may have
+        // left no matrix to make the variants of that would say so.
+        if let Some(alias) = unsuccessful_need(&condition_needs(&job_config), &needed) {
+            let log = format!("Skipped: `{alias}`, a job this one needs, did not succeed.\n");
+            return rg_db::ops::pipeline_condition_ops::settle_held_job(
+                db,
+                placeholder,
+                "skipped",
+                &log,
+            )
+            .await;
+        }
     }
     let combinations = spec
         .resolve(|reference| {
@@ -2423,11 +2486,14 @@ fn condition_after_failure(job_config: &config::JobConfig) -> Option<&str> {
 }
 
 /// The `when_condition` a job's row is written with: its own `when:`, or —
-/// for a job with a [`condition_after_failure`] —
+/// for a job with a [`condition_after_failure`], and for one whose workflow
+/// file comes after another in the pipeline —
 /// [`rg_db::ops::pipeline_ops::RUNS_AFTER_FAILURE_WHEN`], which keeps it from
-/// being skipped with the rest of the stages after a failed one.
+/// being skipped with the rest of the stages after a failed one. The second
+/// kind is still skipped after a failure in its own file
+/// ([`failed_before_in_its_file`]).
 fn job_when(job_config: &config::JobConfig) -> Option<&str> {
-    if condition_after_failure(job_config).is_some() {
+    if job_config.after_other_workflows || condition_after_failure(job_config).is_some() {
         Some(rg_db::ops::pipeline_ops::RUNS_AFTER_FAILURE_WHEN)
     } else {
         job_config.when.as_deref()
@@ -2478,6 +2544,10 @@ struct HeldJob {
     context: std::collections::BTreeMap<String, String>,
     /// The environment the job names, attached only once it may run.
     environment: Option<String>,
+    /// Why the job fails instead of running, once nothing skips it
+    /// ([`value_refused`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
 }
 
 /// The first job of `needs` that was skipped, by the alias the job reads it
@@ -2496,6 +2566,30 @@ fn skipped_need(
                 .is_some_and(|job| job.result == "skipped")
         })
         .cloned()
+}
+
+/// The first of `needs` that did not succeed: what `success()` is false for.
+fn unsuccessful_need(
+    needs: &std::collections::BTreeMap<String, String>,
+    needed: &std::collections::BTreeMap<String, rg_db::ops::pipeline_step_ops::NeededJob>,
+) -> Option<String> {
+    needs
+        .keys()
+        .find(|alias| {
+            needed
+                .get(*alias)
+                .is_some_and(|job| job.result != "success")
+        })
+        .cloned()
+}
+
+/// Whether a job's own `if:` names a status function; one that does not means
+/// `success() && …`.
+fn names_a_status(job_config: &config::JobConfig) -> bool {
+    job_config
+        .condition
+        .as_deref()
+        .is_some_and(|condition| !condition::status_functions(condition).is_empty())
 }
 
 /// One of the conditions a held job waits for: its own, or that of a call it
@@ -2628,10 +2722,44 @@ async fn decide_scope(
     })
 }
 
+/// The stage of `stage`'s own workflow file that failed before it, if any.
+///
+/// The files of one event share a pipeline and nothing else. A stage is named
+/// `<file>/stage-<n>`, and a job of a later file is marked to run after a
+/// failure ([`job_when`]) for the sake of the files before it, so a failure in
+/// its own is asked about here.
+async fn failed_before_in_its_file(
+    db: &sea_orm::DatabaseConnection,
+    stage: &rg_db::entities::pipeline_stage::Model,
+) -> Result<Option<String>> {
+    let Some((file, _)) = stage.name.rsplit_once('/') else {
+        return Ok(None);
+    };
+    let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(db, stage.pipeline_id).await?;
+    Ok(stages
+        .into_iter()
+        .filter(|before| before.stage_order < stage.stage_order)
+        .filter(|before| {
+            before
+                .name
+                .rsplit_once('/')
+                .is_some_and(|(of, _)| of == file)
+        })
+        .find(|before| {
+            matches!(
+                before.status.as_str(),
+                "failed" | "failure" | "error" | "canceled"
+            )
+        })
+        .map(|before| before.name))
+}
+
 /// Decide a job held until the jobs it needs have finished, now that its stage
-/// is reached: skip it when one of them was skipped, or when its `if:` or that
-/// of a call it came through is false, and otherwise release it to run,
-/// attaching its environment.
+/// is reached: skip it when one of them was skipped, when an earlier stage of
+/// its workflow file failed and no `if:` of its asks to run then, or when its
+/// `if:` or that of a call it came through is false; fail it when a script of
+/// its cannot be given a value; and otherwise release it to run, attaching its
+/// environment.
 ///
 /// A condition with no answer, or an environment that is gone, is the
 /// workflow's to fix: the job fails with the reason in its log, rather than the
@@ -2654,6 +2782,17 @@ pub async fn decide_deferred_condition(
     let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, stage.pipeline_id)
         .await?
         .with_context(|| format!("pipeline {} of a held job is gone", stage.pipeline_id))?;
+    let runs_after_failure = held
+        .scopes()
+        .iter()
+        .filter_map(|scope| scope.condition)
+        .any(condition::runs_after_failure);
+    if !runs_after_failure {
+        if let Some(failed) = failed_before_in_its_file(db, &stage).await? {
+            let log = format!("Skipped: `{failed}`, a stage before this job's, failed.\n");
+            return pipeline_condition_ops::settle_held_job(db, job, "skipped", &log).await;
+        }
+    }
     for scope in held.scopes() {
         let (settled, log) = match decide_scope(db, pipeline.id, &scope, &held.context).await? {
             ScopeVerdict::Run => continue,
@@ -2661,6 +2800,9 @@ pub async fn decide_deferred_condition(
             ScopeVerdict::Fail(log) => ("failed", log),
         };
         return pipeline_condition_ops::settle_held_job(db, job, settled, &log).await;
+    }
+    if let Some(reason) = &held.refused {
+        return pipeline_condition_ops::settle_held_job(db, job, "failed", reason).await;
     }
     let environment = held.environment.as_deref();
     let released = pipeline_condition_ops::release_deferred_job(db, job, |tx| async move {
@@ -3165,21 +3307,6 @@ fn validate_execution_semantics(config: &CiConfig) -> Result<()> {
                 )));
             }
         }
-        // A matrix read from a needed job's outputs is expanded only once
-        // that job succeeded; after a failure it has no variants to run.
-        if job
-            .actions_matrix
-            .as_ref()
-            .is_some_and(|spec| !spec.needs_outputs().is_empty())
-        {
-            if let Some(condition) = condition_after_failure(job) {
-                return Err(rg_core::error::invalid_request(format!(
-                    "job '{name}' has an unsupported if condition: {condition} asks it to run \
-                     after a job it needs failed, and its matrix is read from the outputs of a \
-                     job it needs, which a failed job does not leave"
-                )));
-            }
-        }
         if let Some(artifacts) = job.artifacts.as_ref() {
             // Refused here rather than at upload time. The artifact is
             // published *after* the script has already run: a rule broken in
@@ -3283,6 +3410,263 @@ pub(crate) fn artifact_spec(
         }
     }
     Ok((name, artifacts.paths.clone()))
+}
+
+/// The variables of a variant as its job's `if:` reads them, `env.NAME`: with
+/// the values of the run, of its inputs and of its matrix in them, where the
+/// translation wrote `${CI_REF_NAME}` for the runner to fill in.
+///
+/// What only the runner has never gets here: a condition that asks for it is
+/// refused when the workflow is read (`expressions_without_a_value`).
+fn condition_variables(
+    rows: &JobRowContext<'_>,
+    job_config: &config::JobConfig,
+    variant: &MatrixVariant,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let read = job_config
+        .condition
+        .as_deref()
+        .is_some_and(|condition| condition.contains("env."));
+    if job_config.steps.is_none() || !read {
+        return Ok(variant.texts());
+    }
+    let mut read = variable_values(rows, variant)?;
+    read.retain(|name, _| variant.variables.contains_key(name));
+    Ok(read)
+}
+
+/// Every variable of a variant and of its run by its value, none left as the
+/// `${NAME}` the runner would fill in.
+fn variable_values(
+    rows: &JobRowContext<'_>,
+    variant: &MatrixVariant,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut known = run_variables(rows);
+    for name in &variant.data {
+        if let Some(value) = variant.variables.get(name) {
+            known.insert(name.clone(), value.clone());
+        }
+    }
+    let written = variant
+        .variables
+        .iter()
+        .filter(|(name, _)| !known.contains_key(*name))
+        .map(|(name, value)| (name.as_str(), value.replace(SEALED_PERCENT, "%")))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let written = written
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    with_texts_filled_in(&variant.name, &written, known, |_| true)
+}
+
+/// The job as this variant has it: with the cache and the artifact whose `if:`
+/// holds for it. `None` when no built-in action of the job asks about a variant.
+fn with_actions_of_variant(
+    rows: &JobRowContext<'_>,
+    job_config: &config::JobConfig,
+    variant: &MatrixVariant,
+) -> Result<Option<config::JobConfig>> {
+    let actions = job_config
+        .action_templates
+        .as_ref()
+        .map(|templates| templates.variant_actions.as_slice())
+        .unwrap_or_default();
+    if actions.is_empty() {
+        return Ok(None);
+    }
+    let values = variable_values(rows, variant)?;
+    let mut chosen = job_config.clone();
+    let mut templates = chosen.action_templates.take().unwrap_or_default();
+    for action in actions {
+        let env = action
+            .env
+            .iter()
+            .map(|(name, value)| {
+                let value = value.replace(SEALED_PERCENT, "%");
+                let value = rg_process::ci_steps::fill_placeholders(&value, &values);
+                (name.clone(), value)
+            })
+            .collect();
+        let context = job_condition_context(rows, &env, &variant.coordinates);
+        let status = condition::StepStatus::default();
+        let holds = condition::evaluate_step_condition(&action.condition, &context, status)
+            .map_err(|error| {
+                rg_core::error::invalid_request(format!(
+                    "job '{}': the if: of a built-in action, `{}`, cannot be read: {error:#}",
+                    variant.name, action.condition
+                ))
+            })?;
+        if !holds {
+            continue;
+        }
+        if let Some(cache) = &action.cache {
+            chosen.cache = Some(cache.clone());
+            templates.cache_paths = action.cache_paths.clone();
+        }
+        if let Some(artifacts) = &action.artifacts {
+            chosen.artifacts = Some(artifacts.clone());
+            templates.artifact_name = action.artifact_name.clone();
+            templates.artifact_paths = action.artifact_paths.clone();
+        }
+    }
+    chosen.action_templates = Some(templates);
+    Ok(Some(chosen))
+}
+
+/// The variables of the run a `github.*` expression is translated to, by name,
+/// and the one a `$` of somebody's text is.
+fn run_variables(rows: &JobRowContext<'_>) -> std::collections::BTreeMap<String, String> {
+    let dollar = (
+        rg_process::ci_steps::DOLLAR_PLACEHOLDER.to_owned(),
+        "$".to_owned(),
+    );
+    job_condition_context(rows, &Default::default(), &Default::default())
+        .into_iter()
+        .filter_map(|(key, value)| Some((gitea_actions::github_variable(&key)?.to_owned(), value)))
+        .chain([dollar])
+        .collect()
+}
+
+/// A `run:` with the values of this variant written into it, as on GitHub,
+/// where nothing reads a `${NAME}`: the translation left an expression in it
+/// there (`script_for`). What a step or a needed job leaves stays one, for the
+/// runner.
+///
+/// A value is somebody's text, and no language's quoting is known here, so only
+/// one that is code in none of them is written in ([`is_no_code`]). `Err` names
+/// the expressions with any other.
+fn with_values_written_in(
+    rows: &JobRowContext<'_>,
+    variant: &MatrixVariant,
+    run: &str,
+) -> std::result::Result<String, std::collections::BTreeSet<String>> {
+    let run_values = job_condition_context(rows, &Default::default(), &Default::default());
+    let variables = run_variables(rows);
+    let input = |name: &str| {
+        let value = variant.variables.get(name).map(String::as_str);
+        let value = value.unwrap_or_default();
+        if variant.data.contains(name) {
+            value.to_owned()
+        } else {
+            // An input a call passed on as an expression of its own.
+            rg_process::ci_steps::fill_placeholders(&value.replace(SEALED_PERCENT, "%"), &variables)
+        }
+    };
+    let mut out = String::with_capacity(run.len());
+    let mut written = Vec::new();
+    let mut refused = std::collections::BTreeSet::new();
+    let mut rest = run;
+    while let Some(open) = rest.find("${{") {
+        let after = &rest[open + 3..];
+        let Some(close) = after.find("}}") else {
+            break;
+        };
+        let key = after[..close].trim();
+        out.push_str(&rest[..open]);
+        rest = &after[close + 2..];
+        if rg_process::ci_steps::RuntimeKey::parse(key).is_some() {
+            out.push_str(&format!("${{{{ {key} }}}}"));
+            continue;
+        }
+        let value = match (run_values.get(key), key.strip_prefix("matrix.")) {
+            (Some(value), _) => value.clone(),
+            (None, Some(name)) => variant.coordinates.get(name).cloned().unwrap_or_default(),
+            (None, None) => gitea_actions::variable_read_by(key)
+                .map(|name| input(&name))
+                .unwrap_or_default(),
+        };
+        if !is_no_code(&value) {
+            refused.insert(key.to_owned());
+        }
+        written.push((out.len(), key));
+        out.push_str(&value);
+    }
+    out.push_str(rest);
+    // `EOF` is made of letters, and still ends a document.
+    for (at, key) in written {
+        let start = out[..at].rfind('\n').map_or(0, |end| end + 1);
+        let end = out[at..].find('\n').map_or(out.len(), |end| at + end);
+        if ends_a_document(run, &out[start..end]) {
+            refused.insert(key.to_owned());
+        }
+    }
+    if refused.is_empty() {
+        Ok(out)
+    } else {
+        Err(refused)
+    }
+}
+
+/// Whether `value` can be written into a program of any language: letters and
+/// digits of every alphabet, a space and `_ - . / : @ + ,`. None of them ends a
+/// string or a line, or starts a reference or a command.
+fn is_no_code(value: &str) -> bool {
+    value.chars().all(|ch| {
+        ch.is_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.' | '/' | ':' | '@' | '+' | ',')
+    })
+}
+
+/// Whether `line` is the delimiter of a here-document `script` has. Any `<<`
+/// counts as one: a script this mistakes is not run, and says why.
+fn ends_a_document(script: &str, line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty()
+        && script.split("<<").skip(1).any(|after| {
+            let declared = after.lines().next().unwrap_or_default();
+            let declared = declared.replace(['\'', '"', '\\'], "");
+            declared
+                .trim_start_matches(['<', '-', '~', ' ', '\t'])
+                .strip_prefix(line)
+                .is_some_and(|rest| !rest.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_'))
+        })
+}
+
+/// Why a job does not start whose step `number` would have the values of
+/// `expressions` in the text of its script, and what to write instead. The
+/// values themselves are not shown.
+fn value_refused(
+    number: usize,
+    shell: Option<&str>,
+    expressions: &std::collections::BTreeSet<String>,
+) -> String {
+    let named = expressions
+        .iter()
+        .map(|key| format!("`{key}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let example = expressions.first().map(String::as_str).unwrap_or_default();
+    let (reader, reading) = if gitea_actions::reads_variables(shell) {
+        (
+            "a here-document in which the shell reads no variable".to_owned(),
+            "`$VALUE`, in a document whose delimiter is not quoted".to_owned(),
+        )
+    } else {
+        let shell = shell.unwrap_or_default();
+        let runs = |programs: &[&str]| {
+            shell
+                .split(|ch: char| ch.is_whitespace() || ch == '/')
+                .map(|word| word.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == '.'))
+                .any(|word| programs.contains(&word))
+        };
+        let reading = if runs(&["python", "pypy"]) {
+            "`os.environ[\"VALUE\"]`".to_owned()
+        } else if runs(&["pwsh"]) {
+            "`$env:VALUE`".to_owned()
+        } else if runs(&["node", "nodejs", "bun"]) {
+            "`process.env.VALUE`".to_owned()
+        } else {
+            "the environment variable `VALUE`".to_owned()
+        };
+        (format!("a script `{shell}` reads"), reading)
+    };
+    format!(
+        "The job was not started: step {number} writes {named} into the text of {reader}, and the \
+         value it has in this run could be read there as code. Only letters, digits, spaces and \
+         `_ - . / : @ + ,` are written into such a text, and never a line that ends it. Hand the \
+         value over in the step's `env:` — `VALUE: ${{{{ {example} }}}}` — and read it in the \
+         script as {reading}.\n"
+    )
 }
 
 fn job_condition_context(
@@ -4450,9 +4834,11 @@ fn try_read_gitea_workflows(
 
         // Prefix job names with workflow filename to avoid collisions
         let wf_prefix = workflow_prefix(&name);
+        let after_other_workflows = !all_jobs.is_empty();
         let mut renamed_jobs = std::collections::HashMap::new();
         for (job_name, mut job) in wf_config.jobs {
             let new_name = format!("{}/{}", wf_prefix, job_name);
+            job.after_other_workflows = after_other_workflows;
             // The jobs a job needs are renamed with it, so the names its steps
             // resolve `needs.*` against are the names the pipeline carries.
             if let Some(context) = job.job_context.as_mut() {
@@ -5207,10 +5593,55 @@ mod matrix_tests {
             job_context: None,
             calls: Vec::new(),
             needs_of_caller: false,
+            after_other_workflows: false,
             input_variables: Default::default(),
             actions_matrix: None,
             matrix_strategy: None,
         }
+    }
+
+    /// C-RR1: a condition nobody can answer is said, with the variant it was
+    /// asked for — not read as a job that has no cache.
+    #[test]
+    fn a_condition_of_a_built_in_action_that_cannot_be_read_is_an_error() {
+        let mut job = config(BTreeMap::new());
+        job.action_templates = Some(config::ActionJobTemplates {
+            variant_actions: vec![config::VariantAction {
+                condition: "github.nobody == 'x'".into(),
+                cache: Some(config::CacheConfig {
+                    key: "k".into(),
+                    paths: vec!["target".into()],
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let variants = expand_matrix("build/a", &job).unwrap();
+        let rows = JobRowContext {
+            repo_id: 1,
+            repository: RepositoryName {
+                owner: "acme",
+                name: "api",
+            },
+            commit_sha: "abc123",
+            ref_name: "refs/heads/main",
+            trigger_type: "push",
+            schedule_cron: None,
+            head_ref: "",
+            base_ref: "",
+        };
+        let error = with_actions_of_variant(&rows, &job, &variants[0])
+            .expect_err("the condition names a context nobody has");
+        assert!(
+            error
+                .downcast_ref::<rg_core::error::InvalidRequest>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert!(
+            format!("{error:#}").contains("github.nobody == 'x'"),
+            "{error:#}"
+        );
     }
 
     /// A matrix key that is no variable name (`node-version`) still has a
@@ -15318,6 +15749,966 @@ jobs:
         }
     }
 
+    /// card_9430b5af79cd (F54): `env.*` and `matrix.*` in a job's `if:` are the
+    /// values its steps read, not the `${CI_REF_NAME}` the translation wrote
+    /// for them — whether the workflow or the job sets the variable, out of
+    /// `github.*`, `matrix.*`, an input or another variable, and whether the
+    /// condition is answered with the graph or once the needed jobs finished.
+    /// A `${HOME}` the author typed is text.
+    #[tokio::test]
+    async fn a_job_condition_reads_a_variable_by_its_value() {
+        const WORKFLOW: &str = r#"on:
+  workflow_dispatch:
+    inputs:
+      target:
+        type: string
+env:
+  BRANCH: ${{ github.ref_name }}
+jobs:
+  first:
+    if: env.BRANCH == 'main'
+    steps:
+      - run: echo
+  other:
+    if: env.BRANCH == 'dev'
+    steps:
+      - run: echo
+  alias:
+    env:
+      ALIAS: on-${{ env.BRANCH }}
+    if: env.ALIAS == 'on-main'
+    steps:
+      - run: echo
+  typed:
+    env:
+      TARGET: ${{ inputs.target }}
+      HOME_TEXT: ${HOME}
+    if: env.TARGET == 'staging' && env.HOME_TEXT == '${HOME}'
+    steps:
+      - run: echo
+  held:
+    needs: first
+    if: needs.first.result == 'success' && env.BRANCH == 'main'
+    steps:
+      - run: echo
+  variant:
+    env:
+      OS: ${{ matrix.os }}
+    if: env.OS == 'linux'
+    strategy:
+      matrix:
+        os: [linux, mac]
+    steps:
+      - run: echo
+  listed:
+    if: matrix.ref == 'main'
+    strategy:
+      matrix:
+        ref: ["${{ github.ref_name }}", dev]
+    steps:
+      - run: echo
+"#;
+        let (jobs, _status, _db, _temp) = run_pipeline_on(
+            WORKFLOW,
+            rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+            Some(&[("target", "staging")]),
+        )
+        .await;
+        for (name, expected) in [
+            ("first", "success"),
+            ("other", "skipped"),
+            ("alias", "success"),
+            ("typed", "success"),
+            ("held", "success"),
+            ("variant [os=linux]", "success"),
+            ("variant [os=mac]", "skipped"),
+            ("listed [ref=main]", "success"),
+            ("listed [ref=dev]", "skipped"),
+        ] {
+            let job = jobs
+                .get(&format!("build/{name}"))
+                .unwrap_or_else(|| panic!("{name}: {:?}", jobs.keys()));
+            assert_eq!(job.status, expected, "{name}: {:?}", job.log);
+        }
+    }
+
+    /// A variable whose value only the runner learns — a secret, what a needed
+    /// job left — has no answer where a job's `if:` is read. It was compared as
+    /// the text `${TOKEN}`; it is refused by name.
+    #[tokio::test]
+    async fn a_job_condition_on_a_value_only_the_runner_has_is_refused() {
+        for (job, variable, source) in [
+            (
+                "    env:\n      TOKEN: ${{ secrets.DEPLOY_KEY }}\n    if: env.TOKEN != ''\n",
+                "env.TOKEN",
+                "secrets.DEPLOY_KEY",
+            ),
+            (
+                "    needs: first\n    env:\n      LEFT: ${{ needs.first.outputs.x }}\n    if: env.LEFT == 'yes'\n",
+                "env.LEFT",
+                "needs.first.outputs.x",
+            ),
+        ] {
+            let workflow = format!(
+                "on: push\njobs:\n  first:\n    outputs:\n      x: ${{{{ steps.s.outputs.x }}}}\n    steps:\n      - id: s\n        run: echo x=yes >> \"$GITHUB_OUTPUT\"\n  ship:\n{job}    steps:\n      - run: echo\n"
+            );
+            let error = publish_pipeline_on(&workflow, &[], "push", None)
+                .await
+                .map(|_| ())
+                .expect_err("a condition nothing can answer");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("ship") && message.contains(variable) && message.contains(source),
+                "{message}"
+            );
+            assert!(
+                error
+                    .downcast_ref::<rg_core::error::InvalidRequest>()
+                    .is_some(),
+                "{message}"
+            );
+        }
+    }
+
+    /// The same of the `if:` of an action the engine runs itself, which is
+    /// read when the workflow is: `env.*` by its value, and refused by name
+    /// where the value is a secret's.
+    #[tokio::test]
+    async fn the_condition_of_a_built_in_action_reads_a_variable_by_its_value() {
+        let workflow = |os: &str, condition: &str| {
+            format!(
+                "on: push\nenv:\n  BRANCH: ${{{{ github.ref_name }}}}\njobs:\n  a:\n    strategy:\n      matrix:\n        os: [linux]\n    env:\n      OS: {os}\n    steps:\n      - uses: actions/cache@v4\n        if: {condition}\n        with:\n          path: target\n          key: k\n      - run: echo\n"
+            )
+        };
+        for (condition, cached) in [
+            ("env.BRANCH == 'main'", true),
+            ("env.BRANCH == 'dev'", false),
+        ] {
+            let (db, pipeline_id, _repo, _temp) =
+                publish_pipeline_on(&workflow("linux", condition), &[], "push", None)
+                    .await
+                    .unwrap();
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                .await
+                .unwrap();
+            assert_eq!(jobs[0].cache_key.is_some(), cached, "{condition}");
+        }
+        let error = publish_pipeline_on(
+            &workflow("${{ secrets.DEPLOY_KEY }}", "env.OS == 'linux'"),
+            &[],
+            "push",
+            None,
+        )
+        .await
+        .map(|_| ())
+        .expect_err("a condition nothing can answer");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("actions/cache")
+                && message.contains("env.OS")
+                && message.contains("secrets.DEPLOY_KEY"),
+            "{message}"
+        );
+    }
+
+    /// card_9430b5af79cd (F54): an expression in a `run:` is its value however
+    /// the shell quotes it. In single quotes, and in a here-document whose
+    /// delimiter is quoted, a shell reads no variable, and the script got the
+    /// text `${CI_REF_NAME}`. What is around the expression stays as written.
+    #[tokio::test]
+    async fn an_expression_in_a_script_is_its_value_however_it_is_quoted() {
+        const WORKFLOW: &str = r#"on: push
+env:
+  BRANCH: ${{ github.ref_name }}
+jobs:
+  a:
+    strategy:
+      matrix:
+        os: [linux]
+    steps:
+      - name: Quoted
+        run: |
+          # don't let this apostrophe confuse anybody
+          echo 'single [${{ github.ref_name }}] [${{ matrix.os }}]'
+          echo '{"ref":"${{ github.ref_name }}","cost":"$5 ${HOME}"}'
+          echo "double [${{ github.ref_name }}] it's [${{ matrix.os }}]"
+          echo "nested [$(echo 'in [${{ env.BRANCH }}]')]"
+          echo bare [${{ github.ref_name }}] it\'s [${{ matrix.os }}]
+          echo 'env [${{ env.BRANCH }}]' $'\'ansi [${{ matrix.os }}]'
+          sh -c 'echo "inner [${{ github.ref_name }}]"'
+          case x in (x) echo 'case [${{ matrix.os }}]' ;; esac
+      - name: Documents
+        run: |
+          cat <<'EOF'
+          quoted [${{ github.ref_name }}] $HOME `id` \n it's
+          EOF
+          text=$(cat <<-"END"
+          TABtabs [${{ matrix.os }}] $(id)
+          TABEND
+          )
+          echo "$text"
+          cat <<EOF
+          open [${{ github.ref_name }}] it's $((1 + 2))
+          EOF
+          cat <<'EOF'
+          plain ${CI_REF_NAME}
+          EOF
+"#;
+        let workflow = WORKFLOW.replace("TAB", "\t");
+        let (jobs, _status, db, _temp) = run_pipeline_on(&workflow, "push", None).await;
+        let job = &jobs["build/a [os=linux]"];
+        assert_eq!(job.status, "success", "{:?}", job.log);
+        for (number, lines) in [
+            (
+                1,
+                &[
+                    "single [main] [linux]",
+                    r#"{"ref":"main","cost":"$5 ${HOME}"}"#,
+                    "double [main] it's [linux]",
+                    "nested [in [main]]",
+                    "bare [main] it's [linux]",
+                    "env [main] 'ansi [linux]",
+                    "inner [main]",
+                    "case [linux]",
+                ][..],
+            ),
+            (
+                2,
+                &[
+                    r"quoted [main] $HOME `id` \n it's",
+                    "tabs [linux] $(id)",
+                    "open [main] it's 3",
+                    "plain ${CI_REF_NAME}",
+                ][..],
+            ),
+        ] {
+            let log = rg_db::ops::pipeline_step_ops::find_job_step(&db, job.id, number)
+                .await
+                .unwrap()
+                .unwrap()
+                .log
+                .unwrap_or_default();
+            for line in lines {
+                assert!(
+                    log.contains(line),
+                    "step {number} did not print {line:?}: {log}"
+                );
+            }
+        }
+    }
+
+    /// A secret in single quotes arrives as well, and its value is read by no
+    /// shell again: a `'` or a `$(…)` in it is text.
+    #[tokio::test]
+    async fn a_secret_in_a_quoted_text_is_its_value() {
+        let workflow = "on: push\njobs:\n  a:\n    steps:\n      - run: |\n          test 'k=${{ secrets.DEPLOY_KEY }}' = \"k=$WANT\" && echo quoted-ok\n          test \"$(cat <<'EOF'\n          k=${{ secrets.DEPLOY_KEY }}\n          EOF\n          )\" = \"k=$WANT\" && echo document-ok\n        env:\n          WANT: ${{ secrets.DEPLOY_KEY }}\n";
+        let jobs =
+            run_workflows_with_a_secret(&[("build.yml", workflow)], TestEvent::on("push", None))
+                .await;
+        let log = jobs["build/a"].log.clone().unwrap_or_default();
+        assert!(
+            log.contains("quoted-ok") && log.contains("document-ok"),
+            "{log}"
+        );
+    }
+
+    /// card_9430b5af79cd (C-R1): what somebody typed into a form is no part of
+    /// a program. Python, PowerShell and the like read no `${NAME}`, so a value
+    /// goes into their script as text — unless it has a character that could
+    /// end a string there or start a command. Then nothing runs: the job fails
+    /// with the expression's name, and with what to write instead.
+    ///
+    /// Every case is a job of its own with an input of its own, in one pipeline
+    /// per verdict: a pipeline per case took minutes.
+    #[tokio::test]
+    async fn a_value_that_could_be_code_fails_its_job_before_the_script_runs() {
+        /// A `workflow_dispatch` declares no more inputs than this.
+        const MOST_INPUTS: usize = 25;
+        /// The jobs of `cases`, `job-<n>` for the case `n`.
+        fn workflow(cases: &[(&str, &str, &str)]) -> String {
+            let inputs = (0..cases.len())
+                .map(|n| format!("      v{n}:\n        type: string\n"))
+                .collect::<String>();
+            let jobs = cases
+                .iter()
+                .enumerate()
+                .map(|(n, (shell, _, _))| {
+                    format!(
+                        "  job-{n}:\n    steps:\n      - name: Greet\n        shell: {shell}\n        run: print('hello ${{{{ inputs.v{n} }}}}')\n"
+                    )
+                })
+                .collect::<String>();
+            format!(
+                "on:\n  workflow_dispatch:\n    inputs:\n{inputs}jobs:\n{jobs}  beside:\n    steps:\n      - run: echo beside\n"
+            )
+        }
+        let shells = [
+            ("python", "os.environ["),
+            ("pwsh", "$env:"),
+            ("node {0}", "process.env."),
+            ("uv run python3.12 {0}", "os.environ["),
+        ];
+        let refused = [
+            "O'Reilly",
+            "a\"b",
+            "a\\b",
+            "a$b",
+            "a%b",
+            "a`b",
+            "a(b",
+            "a)b",
+            "a{b",
+            "a}b",
+            "a[b",
+            "a]b",
+            "a;b",
+            "a#b",
+            "a=b",
+            "a<b",
+            "a>b",
+            "a&b",
+            "a|b",
+            "a*b",
+            "a!b",
+            "a\nb",
+            "a\tb",
+            "${CI_SHA}",
+        ];
+        // Letters of any alphabet, digits, a space and `_ - . / : @ + ,`.
+        let plain = [
+            "",
+            "Анна Ким-2",
+            "https://a.example:80/b_c",
+            "a@b.example, c+d",
+        ];
+        let mut cases = Vec::new();
+        let mut written = Vec::new();
+        for (shell, hint) in shells {
+            // The rule is one for every program; the list is gone through once.
+            let tried = if shell == "python" { refused.len() } else { 3 };
+            cases.extend(refused[..tried].iter().map(|value| (shell, hint, *value)));
+            written.extend(plain.map(|value| (shell, hint, value)));
+        }
+
+        let names = (0..MOST_INPUTS)
+            .map(|n| format!("v{n}"))
+            .collect::<Vec<_>>();
+        for cases in cases.chunks(MOST_INPUTS) {
+            let inputs = names
+                .iter()
+                .zip(cases)
+                .map(|(name, (_, _, value))| (name.as_str(), *value))
+                .collect::<Vec<_>>();
+            let (jobs, status, db, _temp) =
+                run_pipeline_on(&workflow(cases), "workflow_dispatch", Some(&inputs)).await;
+            for (n, (shell, hint, value)) in cases.iter().enumerate() {
+                let job = &jobs[&format!("build/job-{n}")];
+                let log = job.log.clone().unwrap_or_default();
+                assert_eq!(job.status, "failed", "{shell} {value:?}: {log}");
+                assert!(
+                    log.contains(&format!("`inputs.v{n}`"))
+                        && log.contains("`env:`")
+                        && log.contains(hint),
+                    "{shell} {value:?}: {log}"
+                );
+                assert!(!log.contains(value), "{shell} {value:?}: {log}");
+                assert_eq!(step_log(&db, job.id, 1).await, "", "{shell} {value:?}");
+                let steps: serde_json::Value =
+                    serde_json::from_str(job.steps.as_deref().unwrap()).unwrap();
+                assert_eq!(
+                    steps[0]["run"],
+                    format!("print('hello ${{{{ inputs.v{n} }}}}')"),
+                    "{shell} {value:?}"
+                );
+            }
+            assert_eq!(jobs["build/beside"].status, "success");
+            assert_eq!(status, "failed");
+        }
+
+        // Published only: the programs themselves need not be installed here.
+        let inputs = names
+            .iter()
+            .zip(&written)
+            .map(|(name, (_, _, value))| (name.as_str(), *value))
+            .collect::<Vec<_>>();
+        let (db, pipeline_id, _repo, _temp) =
+            publish_pipeline_on(&workflow(&written), &[], "workflow_dispatch", Some(&inputs))
+                .await
+                .unwrap();
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap();
+        for (n, (shell, _, value)) in written.iter().enumerate() {
+            let name = format!("build/job-{n}");
+            let job = jobs.iter().find(|job| job.name == name).unwrap();
+            let steps: serde_json::Value =
+                serde_json::from_str(job.steps.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                steps[0]["run"],
+                format!("print('hello {value}')"),
+                "{shell} {value:?}"
+            );
+            assert!(job.deferred_condition.is_none(), "{shell} {value:?}");
+        }
+    }
+
+    /// The same of a here-document that cannot be opened, because the runner
+    /// writes an output into it: a value is written in as text, and one that
+    /// could be code — or that is the document's own last line — is not. A
+    /// document the shell reads a variable in takes any value, as before.
+    #[tokio::test]
+    async fn a_value_does_not_end_the_document_it_is_written_into() {
+        let workflow = |line: &str| {
+            format!(
+                "on:\n  workflow_dispatch:\n    inputs:\n      who:\n        type: string\njobs:\n  a:\n    steps:\n      - id: s\n        run: echo x=left >> \"$GITHUB_OUTPUT\"\n      - run: |\n          cat <<'END'\n          {line}\n          echo was-data\n          END\n"
+            )
+        };
+        let mixed = "${{ inputs.who }}\n          ${{ steps.s.outputs.x }}";
+        for (line, value, expected) in [
+            (mixed, "main-1", Some("main-1\nleft\necho was-data")),
+            (mixed, "it's", None),
+            (mixed, "$(id)", None),
+            (mixed, "END", None),
+            (
+                "${{ inputs.who }}",
+                "it's $(id) `id` ${HOME}",
+                Some("it's $(id) `id` ${HOME}\necho was-data"),
+            ),
+            ("${{ inputs.who }}", "END", Some("END\necho was-data")),
+        ] {
+            let inputs = [("who", value)];
+            let (jobs, _status, db, _temp) =
+                run_pipeline_on(&workflow(line), "workflow_dispatch", Some(&inputs)).await;
+            let job = &jobs["build/a"];
+            let log = job.log.clone().unwrap_or_default();
+            match expected {
+                Some(printed) => {
+                    assert_eq!(job.status, "success", "{line} {value:?}: {log}");
+                    let printed_by_step = step_log(&db, job.id, 2).await;
+                    assert!(
+                        printed_by_step.contains(printed),
+                        "{line} {value:?}: {printed_by_step}"
+                    );
+                }
+                None => {
+                    assert_eq!(job.status, "failed", "{line} {value:?}: {log}");
+                    assert!(
+                        log.contains("`inputs.who`") && log.contains("`env:`"),
+                        "{line} {value:?}: {log}"
+                    );
+                    assert_eq!(step_log(&db, job.id, 1).await, "", "{line} {value:?}");
+                }
+            }
+        }
+    }
+
+    /// A job that is not to run is skipped, whatever its script would have
+    /// been given, and a step the event leaves out fails nobody.
+    #[tokio::test]
+    async fn a_value_that_could_be_code_fails_only_a_job_that_would_run_it() {
+        const WORKFLOW: &str = r#"on: push
+jobs:
+  first:
+    steps:
+      - run: echo first
+  never:
+    if: github.ref_name == 'other'
+    strategy: &names
+      matrix:
+        who: ["it's"]
+    steps: &greet
+      - shell: python
+        run: print("${{ matrix.who }}")
+  after:
+    needs: never
+    strategy: *names
+    steps: *greet
+  held:
+    needs: first
+    strategy: *names
+    steps: *greet
+  left-out:
+    needs: first
+    strategy: *names
+    steps:
+      - if: github.event_name == 'pull_request'
+        shell: python
+        run: print("${{ matrix.who }}")
+      - run: echo went-on
+"#;
+        let (jobs, status, _db, _temp) = run_pipeline_on(WORKFLOW, "push", None).await;
+        for (name, expected) in [
+            ("build/first", "success"),
+            ("build/never [who=it's]", "skipped"),
+            ("build/after [who=it's]", "skipped"),
+            ("build/held [who=it's]", "failed"),
+            ("build/left-out [who=it's]", "success"),
+        ] {
+            let job = jobs
+                .get(name)
+                .unwrap_or_else(|| panic!("{name}: {:?}", jobs.keys()));
+            assert_eq!(job.status, expected, "{name}: {:?}", job.log);
+        }
+        assert!(jobs["build/held [who=it's]"]
+            .log
+            .as_deref()
+            .is_some_and(|log| log.contains("`matrix.who`")));
+        assert_eq!(status, "failed");
+    }
+
+    /// A runner that polls is never handed such a job, and the poll that finds
+    /// it finishes the pipeline.
+    #[tokio::test]
+    async fn a_polling_runner_never_gets_a_script_with_a_value_that_could_be_code() {
+        let workflow = "on: push\njobs:\n  a:\n    strategy:\n      matrix:\n        who: [\"it's\"]\n    steps:\n      - shell: python\n        run: print('${{ matrix.who }}')\n";
+        let (db, pipeline_id, repo_id, _temp) = publish_pipeline(workflow).await;
+        assert!(matches!(
+            rg_db::ops::pipeline_ops::find_pending_job_for_runner(&db, repo_id, &[], true)
+                .await
+                .unwrap(),
+            rg_db::ops::pipeline_ops::PendingPick::Nothing
+        ));
+        let ready = rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(&db, repo_id)
+            .await
+            .unwrap();
+        assert_eq!(ready.len(), 1);
+        let finished =
+            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &ready[0])
+                .await
+                .unwrap()
+                .expect("the pipeline has nothing left to run");
+        assert_eq!(
+            (finished.id, finished.status.as_str()),
+            (pipeline_id, "failed")
+        );
+    }
+
+    /// card_9430b5af79cd (C-R2): the `if:` of an action the engine runs itself
+    /// may read a variable that is one variant's — a workflow that did was
+    /// refused whole. Each variant answers for itself.
+    #[tokio::test]
+    async fn the_condition_of_a_built_in_action_is_answered_for_each_variant() {
+        const CACHE: &str =
+            "uses: actions/cache@v4\n        with:\n          path: target\n          key: k";
+        const UPLOAD: &str =
+            "uses: actions/upload-artifact@v4\n        with:\n          name: n\n          path: out";
+        // Every case is a job of its own in one pipeline.
+        let mut cases = Vec::new();
+        for (systems, condition, expected) in [
+            (["linux", "mac"], "env.PLATFORM != ''", [true, true]),
+            (["", "mac"], "env.PLATFORM != ''", [false, true]),
+            (["linux", "mac"], "env.PLATFORM == 'mac'", [false, true]),
+            (
+                ["linux", "mac"],
+                "env.PLATFORM == 'mac' && github.ref_name == 'other'",
+                [false, false],
+            ),
+            (
+                ["linux", "mac"],
+                "env.NAMED == 'on-linux/main'",
+                [true, false],
+            ),
+        ] {
+            for condition in [condition.to_owned(), format!("${{{{ {condition} }}}}")] {
+                for action in [CACHE, UPLOAD] {
+                    cases.push((systems, condition.clone(), action, expected));
+                }
+            }
+        }
+        let jobs = cases
+            .iter()
+            .enumerate()
+            .map(|(n, (systems, condition, action, _))| {
+                format!(
+                    "  job-{n}:\n    strategy:\n      matrix:\n        os: ['{}', '{}']\n    env:\n      PLATFORM: ${{{{ matrix.os }}}}\n    steps:\n      - run: echo\n      - {action}\n        if: {condition}\n        env:\n          NAMED: on-${{{{ env.PLATFORM }}}}/${{{{ github.ref_name }}}}\n",
+                    systems[0], systems[1]
+                )
+            })
+            .collect::<String>();
+        let (db, pipeline_id, _repo, _temp) =
+            publish_pipeline_on(&format!("on: push\njobs:\n{jobs}"), &[], "push", None)
+                .await
+                .unwrap_or_else(|error| panic!("{error:#}"));
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap();
+        for (n, (systems, condition, action, expected)) in cases.iter().enumerate() {
+            let has = systems.map(|os| {
+                let name = format!("build/job-{n} [os={os}]");
+                let job = jobs.iter().find(|job| job.name == name).unwrap();
+                if *action == CACHE {
+                    assert_eq!(job.cache_key.is_some(), job.cache_paths.is_some());
+                    job.cache_key.is_some()
+                } else {
+                    job.artifacts.is_some()
+                }
+            });
+            assert_eq!(has, *expected, "{condition} {systems:?} {action}");
+        }
+    }
+
+    /// Of several caches the last whose condition holds is the job's, as it was
+    /// for conditions the variants agree on — and a matrix a needed job left
+    /// answers the same way.
+    #[tokio::test]
+    async fn each_variant_takes_the_last_cache_its_conditions_leave() {
+        const WORKFLOW: &str = r#"on: push
+jobs:
+  list:
+    outputs:
+      os: ${{ steps.s.outputs.os }}
+    steps:
+      - id: s
+        run: echo 'os=["linux","mac"]' >> "$GITHUB_OUTPUT"
+  known:
+    strategy:
+      matrix:
+        os: [linux, mac]
+    env: &platform
+      PLATFORM: ${{ matrix.os }}
+    steps: &caches
+      - uses: actions/cache@v4
+        with: { path: "any", key: "any" }
+      - uses: actions/cache@v4
+        if: env.PLATFORM == 'mac'
+        with: { path: "for-${{ matrix.os }}", key: "mine" }
+      - run: mkdir -p any for-mac
+  left:
+    needs: list
+    strategy:
+      matrix:
+        os: ${{ fromJSON(needs.list.outputs.os) }}
+    env: *platform
+    steps: *caches
+"#;
+        let (jobs, _status, _db, _temp) = run_pipeline_on(WORKFLOW, "push", None).await;
+        for job in ["known", "left"] {
+            for (os, key, paths) in [
+                ("linux", "any", r#"["any"]"#),
+                ("mac", "mine", r#"["for-mac"]"#),
+            ] {
+                let name = format!("build/{job} [os={os}]");
+                let row = jobs
+                    .get(&name)
+                    .unwrap_or_else(|| panic!("{name}: {:?}", jobs.keys()));
+                assert_eq!(row.cache_key.as_deref(), Some(key), "{name}");
+                assert_eq!(row.cache_paths.as_deref(), Some(paths), "{name}");
+            }
+        }
+    }
+
+    /// C-RR1: the `if:` of a cache or an artifact reads the variant's own
+    /// coordinates beside a variable that takes one, whether the matrix is in
+    /// the file or a needed job left it.
+    #[tokio::test]
+    async fn the_condition_of_a_built_in_action_reads_the_matrix_itself() {
+        for (condition, expected) in [
+            (
+                "env.PLATFORM == 'linux' && matrix.os == 'linux'",
+                [true, false],
+            ),
+            (
+                "env.PLATFORM == 'linux' && matrix.os == 'mac'",
+                [false, false],
+            ),
+            // Without its coordinates a variant would read `''` here.
+            ("env.PLATFORM == 'mac' && matrix.os != ''", [false, true]),
+            ("env.PLATFORM == 'mac' && matrix.os == ''", [false, false]),
+            ("matrix.os == 'mac'", [false, true]),
+        ] {
+            let workflow = format!(
+                r#"on: push
+jobs:
+  list:
+    outputs:
+      os: ${{{{ steps.s.outputs.os }}}}
+    steps:
+      - id: s
+        run: echo 'os=["linux","mac"]' >> "$GITHUB_OUTPUT"
+  known:
+    strategy:
+      matrix:
+        os: [linux, mac]
+    env: &platform
+      PLATFORM: ${{{{ matrix.os }}}}
+    steps: &steps
+      - uses: actions/cache@v4
+        if: {condition}
+        with: {{ path: "kept", key: "k" }}
+      - run: mkdir -p kept out && echo x > out/file
+      - uses: actions/upload-artifact@v4
+        if: {condition}
+        with: {{ name: "n", path: "out" }}
+  left:
+    needs: list
+    strategy:
+      matrix:
+        os: ${{{{ fromJSON(needs.list.outputs.os) }}}}
+    env: *platform
+    steps: *steps
+"#
+            );
+            let (jobs, _status, _db, _temp) = run_pipeline_on(&workflow, "push", None).await;
+            for job in ["known", "left"] {
+                let has = ["linux", "mac"].map(|os| {
+                    let name = format!("build/{job} [os={os}]");
+                    let row = jobs
+                        .get(&name)
+                        .unwrap_or_else(|| panic!("{name}: {:?}", jobs.keys()));
+                    (row.cache_key.is_some(), row.artifacts.is_some())
+                });
+                assert_eq!(has, expected.map(|has| (has, has)), "{job}: {condition}");
+            }
+        }
+    }
+
+    /// C-N1: `always()` and `failure()` are asked of a job whose matrix a needed
+    /// job left as they are of any other. It was skipped once anything before
+    /// it in its file had failed, its `if:` unread.
+    #[tokio::test]
+    async fn a_matrix_a_needed_job_left_is_asked_its_status_functions() {
+        const WORKFLOW: &str = r#"on: push
+jobs:
+  produce:
+    outputs:
+      list: ${{ steps.s.outputs.list }}
+    steps:
+      - id: s
+        run: echo 'list=["x"]' >> "$GITHUB_OUTPUT"
+  broken:
+    steps:
+      - run: exit 1
+  unwanted:
+    if: github.ref_name == 'other'
+    outputs:
+      list: ${{ steps.s.outputs.list }}
+    steps:
+      - id: s
+        run: echo
+  always:
+    needs: [produce, broken, unwanted]
+    if: always()
+    strategy: &left
+      matrix:
+        v: ${{ fromJSON(needs.produce.outputs.list) }}
+    steps: &each
+      - run: echo "for ${{ matrix.v }}"
+  failure:
+    needs: [produce, broken]
+    if: failure()
+    strategy: *left
+    steps: *each
+  plain:
+    needs: [produce, broken]
+    strategy: *left
+    steps: *each
+  sourceless:
+    needs: unwanted
+    if: always()
+    strategy:
+      matrix:
+        v: ${{ fromJSON(needs.unwanted.outputs.list) }}
+    steps: *each
+"#;
+        let (jobs, _pipeline, _db, _temp) = run_workflows_for(
+            &[("a.yml", WORKFLOW), ("b.yml", WORKFLOW)],
+            TestEvent::on("push", None),
+        )
+        .await;
+        for file in ["a", "b"] {
+            for (name, expected) in [
+                ("always [v=x]", "success"),
+                ("failure [v=x]", "success"),
+                ("plain", "skipped"),
+                ("sourceless", "skipped"),
+            ] {
+                let name = format!("{file}/{name}");
+                let job = jobs
+                    .get(&name)
+                    .unwrap_or_else(|| panic!("{name}: {:?}", jobs.keys()));
+                assert_eq!(job.status, expected, "{name}: {:?}", job.log);
+            }
+        }
+    }
+
+    /// Python, PowerShell and the like read no `${NAME}`, so there a value goes
+    /// into the script as text, as on GitHub. A secret would be stored with the
+    /// script, so it is refused by name.
+    #[tokio::test]
+    async fn an_expression_in_another_language_is_text() {
+        for shell in ["python", "pwsh", "python3 -u {0}", "uv run python3.12 {0}"] {
+            let workflow = |text: &str| {
+                format!(
+                    "on: push\nenv:\n  BRANCH: ${{{{ github.ref_name }}}}\njobs:\n  a:\n    strategy:\n      matrix:\n        os: [linux]\n    defaults:\n      run:\n        shell: {shell}\n    steps:\n      - run: print('{text}')\n"
+                )
+            };
+            let (db, pipeline_id, _repo, _temp) = publish_pipeline_on(
+                &workflow("${{ github.ref_name }} ${{ env.BRANCH }} ${{ matrix.os }}"),
+                &[],
+                "push",
+                None,
+            )
+            .await
+            .unwrap();
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                .await
+                .unwrap();
+            let steps = jobs[0].steps.clone().unwrap_or_default();
+            assert!(
+                steps.contains("print('main main linux')"),
+                "{shell}: {steps}"
+            );
+            let error =
+                publish_pipeline_on(&workflow("${{ secrets.DEPLOY_KEY }}"), &[], "push", None)
+                    .await
+                    .map(|_| ())
+                    .expect_err("a secret must not be written into a stored script");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("secrets.DEPLOY_KEY") && message.contains(shell),
+                "{message}"
+            );
+        }
+    }
+
+    /// card_9430b5af79cd (F54): each workflow file is a run of its own on
+    /// GitHub, so what fails in one skips nothing of another — neither its
+    /// first jobs, nor one held for a job it needs, nor a matrix read from an
+    /// output. Inside each file a failure skips the stages after it, as before.
+    #[tokio::test]
+    async fn a_failure_in_one_workflow_file_skips_nothing_of_another() {
+        let first = "on: push\njobs:\n  test:\n    steps:\n      - run: exit 1\n  deploy:\n    needs: test\n    steps:\n      - run: echo deploy\n";
+        let second = "on: push\njobs:\n  build:\n    outputs:\n      os: ${{ steps.s.outputs.os }}\n    steps:\n      - id: s\n        run: echo 'os=[\"linux\"]' >> \"$GITHUB_OUTPUT\"\n  ship:\n    needs: build\n    steps:\n      - run: echo ship\n  each:\n    needs: build\n    strategy:\n      matrix:\n        os: ${{ fromJSON(needs.build.outputs.os) }}\n    steps:\n      - run: echo each\n";
+        let third = "on: push\njobs:\n  fine:\n    outputs:\n      os: ${{ steps.s.outputs.os }}\n    steps:\n      - id: s\n        run: echo fine\n  broken:\n    steps:\n      - run: exit 1\n  after:\n    needs: broken\n    steps:\n      - run: echo after\n  beside:\n    needs: fine\n    steps:\n      - run: echo beside\n  listed:\n    needs: fine\n    strategy:\n      matrix:\n        os: ${{ fromJSON(needs.fine.outputs.os) }}\n    steps:\n      - run: echo listed\n  cleanup:\n    needs: broken\n    if: always()\n    steps:\n      - run: echo cleanup\n";
+        let (jobs, pipeline, _db, _temp) = run_workflows_for(
+            &[("a.yml", first), ("b.yml", second), ("c.yml", third)],
+            TestEvent::on("push", None),
+        )
+        .await;
+        for (name, expected) in [
+            ("a/test", "failed"),
+            ("a/deploy", "skipped"),
+            ("b/build", "success"),
+            ("b/ship", "success"),
+            ("b/each [os=linux]", "success"),
+            ("c/fine", "success"),
+            ("c/broken", "failed"),
+            ("c/after", "skipped"),
+            ("c/beside", "skipped"),
+            ("c/listed", "skipped"),
+            ("c/cleanup", "success"),
+        ] {
+            let job = jobs
+                .get(name)
+                .unwrap_or_else(|| panic!("{name}: {:?}", jobs.keys()));
+            assert_eq!(job.status, expected, "{name}: {:?}", job.log);
+        }
+        assert_eq!(pipeline.status, "failed");
+    }
+
+    /// card_9430b5af79cd (F64): a `max-parallel` no matrix can reach limits
+    /// nothing. The push was accepted and no pipeline appeared.
+    #[tokio::test]
+    async fn a_max_parallel_past_every_matrix_still_publishes() {
+        for limit in ["3000000000", "5000000000"] {
+            let (jobs, status, _db, _temp) = run_pipeline_on(
+                &format!(
+                    "on: push\njobs:\n  a:\n    strategy:\n      max-parallel: {limit}\n      matrix:\n        os: [linux, mac]\n    steps:\n      - run: echo\n"
+                ),
+                "push",
+                None,
+            )
+            .await;
+            assert_eq!(jobs.len(), 2, "{limit}");
+            assert_eq!(status, "success", "{limit}");
+        }
+    }
+
+    /// A here-document that stays quoted — it reads an output as well, which
+    /// must not become code — has the values themselves written into it, and a
+    /// secret is refused there by name.
+    #[tokio::test]
+    async fn a_quoted_document_that_reads_an_output_takes_values_as_text() {
+        let workflow = |last: &str| {
+            format!(
+                "on: push\njobs:\n  a:\n    strategy:\n      matrix:\n        os: [linux]\n    steps:\n      - id: s\n        run: echo 'v=$(id)' >> \"$GITHUB_OUTPUT\"\n      - run: |\n          cat <<'EOF'\n          [${{{{ steps.s.outputs.v }}}}] [${{{{ github.ref_name }}}}] [{last}] $HOME\n          EOF\n"
+            )
+        };
+        let (jobs, _status, _db, _temp) =
+            run_pipeline_on(&workflow("${{ matrix.os }}"), "push", None).await;
+        let log = jobs["build/a [os=linux]"].log.clone().unwrap_or_default();
+        assert!(log.contains("[$(id)] [main] [linux] $HOME"), "{log}");
+
+        let error = publish_pipeline_on(&workflow("${{ secrets.DEPLOY_KEY }}"), &[], "push", None)
+            .await
+            .map(|_| ())
+            .expect_err("a secret must not be written into a stored script");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("secrets.DEPLOY_KEY") && message.contains("here-document"),
+            "{message}"
+        );
+    }
+
+    /// A matrix reads `vars.*` by its value, and a `$` in that value is text.
+    /// What has no value when the variants are made is refused by name, and so
+    /// are variables that read each other in a ring — and a `vars.*` value that
+    /// holds `${{`, here as wherever a workflow reads one.
+    #[tokio::test]
+    async fn a_matrix_reads_what_is_known_and_refuses_the_rest() {
+        let workflow = |env: &str, value: &str| {
+            format!(
+                "on: push\n{env}jobs:\n  a:\n    strategy:\n      matrix:\n        os: [\"{value}\"]\n    env:\n      OS: ${{{{ matrix.os }}}}\n    steps:\n      - run: printf '%s\\n' \"[$OS]\" '[${{{{ matrix.os }}}}]'\n"
+            )
+        };
+        let file = workflow("", "${{ vars.OS }}");
+        let (jobs, _pipeline, _db, _temp) = run_workflows_for(
+            &[("build.yml", file.as_str())],
+            TestEvent {
+                vars: &[("OS", "100% ${DEPLOY_KEY}")],
+                ..TestEvent::on("push", None)
+            },
+        )
+        .await;
+        let (name, job) = jobs.iter().next().unwrap();
+        assert_eq!(name, "build/a [os=100% ${DEPLOY_KEY}]");
+        let log = job.log.clone().unwrap_or_default();
+        // Two lines of output; the header of the step names the value as well.
+        let printed = log.lines().filter(|line| *line == "[100% ${DEPLOY_KEY}]");
+        assert_eq!(printed.count(), 2, "{log}");
+
+        let error = publish_workflows_for(
+            &[("build.yml", file.as_str())],
+            &[],
+            TestEvent {
+                vars: &[("OS", "${{ secrets.DEPLOY_KEY }}")],
+                ..TestEvent::on("push", None)
+            },
+        )
+        .await
+        .map(|_| ())
+        .expect_err("a variable that would be read as an expression");
+        let message = format!("{error:#}");
+        assert!(message.contains("vars.OS holds `${{`"), "{message}");
+
+        for (env, value, named) in [
+            ("", "${{ secrets.DEPLOY_KEY }}", "secrets.DEPLOY_KEY"),
+            ("env:\n  X: linux\n", "${{ env.X }}", "env.X"),
+            (
+                "env:\n  X: ${{ env.Y }}\n  Y: ${{ env.X }}\n",
+                "linux",
+                "reads itself through",
+            ),
+        ] {
+            let error = publish_pipeline_on(&workflow(env, value), &[], "push", None)
+                .await
+                .map(|_| ())
+                .expect_err("a value nothing has");
+            let message = format!("{error:#}");
+            assert!(message.contains(named), "{named}: {message}");
+        }
+    }
+
     /// `needs.*` has no answer in such a job, so it is refused there by name,
     /// whether or not the call has something to wait for.
     #[tokio::test]
@@ -15407,25 +16798,35 @@ jobs:
         );
     }
 
-    /// A matrix read from a sibling's outputs cannot run after a failure, and
-    /// a call that may is refused like a job that says so itself.
+    /// A call that runs after a failure brings a job whose matrix is read from
+    /// a sibling's outputs: the variants are made once the sibling has finished,
+    /// and run. When the sibling fails the job is skipped, as its own `if:`
+    /// says nothing of a failure — it has no matrix to fail for.
     #[tokio::test]
-    async fn a_call_after_a_failure_brings_no_matrix_read_from_outputs() {
-        let called = "on: workflow_call\njobs:\n  setup:\n    outputs:\n      os: ${{ steps.s.outputs.os }}\n    steps:\n      - id: s\n        run: echo 'os=[\"a\"]' >> \"$GITHUB_OUTPUT\"\n  build:\n    needs: setup\n    strategy:\n      matrix:\n        os: ${{ fromJSON(needs.setup.outputs.os) }}\n    steps:\n      - run: echo\n";
-        let caller = "on: push\njobs:\n  probe:\n    steps:\n      - run: echo\n  deploy:\n    needs: probe\n    if: always()\n    uses: ./.gitea/workflows/called.yml\n";
-        let error = publish_workflows_for(
-            &[("build.yml", caller), ("called.yml", called)],
-            &[],
-            TestEvent::on("push", None),
-        )
-        .await
-        .map(|_| ())
-        .expect_err("a matrix nobody can expand after a failure");
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("deploy/build") && message.contains("always()"),
-            "{message}"
-        );
+    async fn a_call_after_a_failure_brings_a_matrix_read_from_outputs() {
+        let caller = "on: push\njobs:\n  probe:\n    steps:\n      - run: exit 1\n  deploy:\n    needs: probe\n    if: always()\n    uses: ./.gitea/workflows/called.yml\n";
+        for (setup, build, status) in [
+            (
+                "echo 'os=[\"a\"]' >> \"$GITHUB_OUTPUT\"",
+                "build/deploy/build [os=a]",
+                "success",
+            ),
+            ("exit 1", "build/deploy/build", "skipped"),
+        ] {
+            let called = format!(
+                "on: workflow_call\njobs:\n  setup:\n    outputs:\n      os: ${{{{ steps.s.outputs.os }}}}\n    steps:\n      - id: s\n        run: {setup}\n  build:\n    needs: setup\n    strategy:\n      matrix:\n        os: ${{{{ fromJSON(needs.setup.outputs.os) }}}}\n    steps:\n      - run: echo\n"
+            );
+            let (jobs, pipeline, _db, _temp) = run_workflows_for(
+                &[("build.yml", caller), ("called.yml", called.as_str())],
+                TestEvent::on("push", None),
+            )
+            .await;
+            assert_eq!(pipeline.status, "failed", "{setup}: `probe` failed");
+            let job = jobs
+                .get(build)
+                .unwrap_or_else(|| panic!("{setup}: {build} is not in {:?}", jobs.keys()));
+            assert_eq!(job.status, status, "{setup}: {:?}", job.log);
+        }
     }
 
     /// A row a server wrote before calls were read is still decided.

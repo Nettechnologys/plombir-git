@@ -762,6 +762,7 @@ pub async fn finalize_ci_job_token_job(
 /// this job. Keeping `updated_at` in the same write prevents the watchdog from
 /// handing a healthy, long-running job to a second runner.
 pub async fn update_job_log(db: &DatabaseConnection, id: i64, log: &str) -> Result<()> {
+    let log = &*storable_output(log);
     let tx = db.begin().await.context("db: begin job log replacement")?;
     // MySQL reports changed rows, not matched rows. Replacing the same log
     // twice within one timestamp tick must still be acknowledged as success.
@@ -816,12 +817,24 @@ pub async fn stream_job_log(db: &DatabaseConnection, id: i64, text: &str) -> Res
     append_job_log_text(db, id, text, false).await
 }
 
+/// What a job printed, as every backend can store it: PostgreSQL's `text` has
+/// no NUL, and one byte of a binary on the output must not cost the job its
+/// log. Character for character, so an offset means the same in both.
+pub(super) fn storable_output(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\0') {
+        text.replace('\0', "\u{fffd}").into()
+    } else {
+        text.into()
+    }
+}
+
 async fn append_job_log_text<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     id: i64,
     text: &str,
     on_its_own_line: bool,
 ) -> Result<()> {
+    let text = &*storable_output(text);
     let tx = db.begin().await.context("db: begin job log append")?;
     let now = chrono::Utc::now().naive_utc();
     let updated = pipeline_job::Entity::update_many()
@@ -2791,6 +2804,7 @@ pub async fn settle_job_if_active(
         .col_expr(pipeline_job::Column::ExitCode, Expr::value(exit_code))
         .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now));
     if let Some(log) = log {
+        let log = &*storable_output(log);
         update = update.col_expr(pipeline_job::Column::Log, Expr::value(log));
         update = update.col_expr(
             pipeline_job::Column::LogLength,
