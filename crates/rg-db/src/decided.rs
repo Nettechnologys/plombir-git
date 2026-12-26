@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result};
 use sea_orm::{
-    ConnectionTrait as _, DatabaseBackend, DatabaseConnection, EntityTrait, IsolationLevel,
-    PrimaryKeyTrait, QuerySelect as _, TransactionTrait as _,
+    ConnectionTrait as _, DatabaseBackend, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    IsolationLevel, PrimaryKeyTrait, QuerySelect as _, TransactionTrait as _,
 };
 
 /// The row `id` as every transaction that has changed it so far has left it,
@@ -19,7 +19,8 @@ use sea_orm::{
 /// An error, a wait that ran out included, says nothing about the row, and the
 /// caller has to leave everything as it is. PostgreSQL would wait for ever, so
 /// it is told not to; MySQL gives up after `innodb_lock_wait_timeout`, 50
-/// seconds unless configured, and SQLite after its `busy_timeout`.
+/// seconds unless configured, and SQLite is asked again for as long as a request
+/// may take ([`crate::contention::REQUEST_WRITE_BUDGET`]).
 ///
 /// The answer holds for as long as nobody else may write the row. Keeping other
 /// writers out is the caller's business.
@@ -28,6 +29,41 @@ where
     E: EntityTrait,
     E::PrimaryKey: PrimaryKeyTrait<ValueType = i64>,
 {
+    let transaction = begin_deciding(db).await?;
+    let row = E::find_by_id(id)
+        .lock_exclusive()
+        .one(&transaction)
+        .await
+        .context("db: read a row once every change to it is decided")?;
+    transaction
+        .rollback()
+        .await
+        .context("db: finish reading a decided row")?;
+    Ok(row)
+}
+
+/// A transaction that reads what is committed by the time of each statement, and
+/// does not wait for ever.
+///
+/// On SQLite the wait of its first statement is not to be relied on. A table
+/// with a full-text index has triggers that write to it, and a connection that
+/// is new, or meets a changed schema, opens that index while it prepares the
+/// statement. That reads, inside the transaction, and SQLite lets nobody who
+/// has read wait for the writer: it refuses at once, whatever `busy_timeout`
+/// says. So a refused transaction is begun again; by then the index is open.
+async fn begin_deciding(db: &DatabaseConnection) -> Result<DatabaseTransaction> {
+    match db.get_database_backend() {
+        DatabaseBackend::Sqlite => {
+            crate::contention::retry_transaction("wait for the writer before a read", || {
+                begin_deciding_once(db)
+            })
+            .await
+        }
+        DatabaseBackend::Postgres | DatabaseBackend::MySql => begin_deciding_once(db).await,
+    }
+}
+
+async fn begin_deciding_once(db: &DatabaseConnection) -> Result<DatabaseTransaction> {
     let backend = db.get_database_backend();
     // A stricter level would answer from a snapshot, or refuse, where this has
     // to see what was just committed. SQLite has no levels to choose from.
@@ -57,14 +93,5 @@ where
         }
         DatabaseBackend::MySql => {}
     }
-    let row = E::find_by_id(id)
-        .lock_exclusive()
-        .one(&transaction)
-        .await
-        .context("db: read a row once every change to it is decided")?;
-    transaction
-        .rollback()
-        .await
-        .context("db: finish reading a decided row")?;
-    Ok(row)
+    Ok(transaction)
 }
