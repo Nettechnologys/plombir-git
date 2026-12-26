@@ -1021,7 +1021,11 @@ mod org_retirement_race_tests {
                 assert!(
                     !repo_root.join(format!("{org_name}/moving.git")).exists(),
                     "attempt {attempt}: the deleted organization left the transferred \
-                     repository's Git tree on disk"
+                     repository's Git tree on disk (transfer: {:?})",
+                    transferred
+                        .as_ref()
+                        .map(|repo| repo.id)
+                        .map_err(|e| format!("{e:#}")),
                 );
             }
             // And a transfer that lost must have put the repository back where
