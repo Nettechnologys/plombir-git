@@ -809,82 +809,58 @@ pub async fn merge_pr(
         return AppError::from(e).into_response();
     }
 
-    match rg_core::pull_request::merge_pr(
-        &state.db_pools(),
-        &state.repo_root,
-        &owner,
-        &repo,
-        number,
-        actor_id,
-        strategy,
-        // The REST path pins nothing *of its own*: a person pressed "merge" on
-        // the pull request, and what they asked to merge is the branch as it
-        // stands. Where a protected base branch is involved that is not the last
-        // word — `merge_pr` pins the head its protection check judged, so a row
-        // still lagging the branch answers `409` instead of merging a commit
-        // whose approvals and status checks belong to an earlier one
-        // (card_9ff26bb95dc9).
-        None,
-        Some(&state.delivery_tracker),
-        &state.storage_limits,
-    )
-    .await
-    {
-        // `pr_merged` is recorded inside `rg_core::pull_request::merge_pr` so the
-        // REST, auto-merge, and merge-queue paths all count through one site.
-        Ok(result) => {
+    // One operation from here to the last thing the merge owes: the base branch
+    // moves early in it, on a thread nothing can cancel, so a client that hangs
+    // up must not take the pull request row, the hooks or the branch deletion
+    // it asked for along (F76).
+    let operation_state = state.clone();
+    let delete_head_branch = req.delete_head_branch;
+    let merged = state
+        .tracked_ref_operation(async move {
+            let state = operation_state;
+            // `pr_merged` is recorded inside `rg_core::pull_request::merge_pr` so
+            // the REST, auto-merge, and merge-queue paths all count through one
+            // site.
+            let result = rg_core::pull_request::merge_pr(
+                &state.db_pools(),
+                &state.repo_root,
+                &owner,
+                &repo,
+                number,
+                actor_id,
+                strategy,
+                // The REST path pins nothing *of its own*: a person pressed
+                // "merge" on the pull request, and what they asked to merge is
+                // the branch as it stands. Where a protected base branch is
+                // involved that is not the last word — `merge_pr` pins the head
+                // its protection check judged, so a row still lagging the branch
+                // answers `409` instead of merging a commit whose approvals and
+                // status checks belong to an earlier one (card_9ff26bb95dc9).
+                None,
+                Some(&state.delivery_tracker),
+                &state.storage_limits,
+            )
+            .await?;
             spawn_hooks_for_merge(&state, actor_id, result.base_ref_update.clone());
+            let head_branch = if delete_head_branch {
+                Some(delete_head_branch_of_merged(&state, pr, actor_id).await)
+            } else {
+                None
+            };
+            Ok((result, head_branch))
+        })
+        .await;
+
+    match merged {
+        Ok((result, head_branch)) => {
             let mut body = match serde_json::to_value(&result) {
                 Ok(body) => body,
                 Err(e) => return AppError::from(anyhow::Error::from(e)).into_response(),
             };
-            if req.delete_head_branch {
-                // The merge has landed whatever happens here: a branch that
-                // must stay is reported beside the merge, never as its failure.
-                let owned_state = state.clone();
-                let pr_for_task = pr.clone();
-                let (deleted, kept) = match state
-                    .tracked_ref_operation(async move {
-                        let (head_owner, head_repo, head_path, update) =
-                            rg_core::repo::refs::delete_merged_head_branch(
-                                &owned_state.db,
-                                &owned_state.repo_root,
-                                &pr_for_task,
-                                actor_id,
-                            )
-                            .await?;
-                        owned_state.spawn_post_push_hooks(
-                            head_path,
-                            head_owner,
-                            head_repo,
-                            Some(actor_id),
-                            rg_core::push_hooks::PushOrigin::of_current_credential(),
-                            vec![update],
-                        );
-                        Ok(())
-                    })
-                    .await
-                {
-                    Ok(()) => (true, None),
-                    Err(e) => match rg_core::error::client_facing_message(&e) {
-                        Some(reason) => (false, Some(reason)),
-                        None => {
-                            tracing::error!(
-                                error = %format!("{e:#}"),
-                                "deleting a merged head branch failed"
-                            );
-                            (
-                                false,
-                                Some("the head branch could not be deleted".to_string()),
-                            )
-                        }
-                    },
-                };
-                if let Some(fields) = body.as_object_mut() {
-                    fields.insert("head_branch_deleted".into(), deleted.into());
-                    if let Some(kept) = kept {
-                        fields.insert("head_branch_kept".into(), kept.into());
-                    }
+            if let (Some((deleted, kept)), Some(fields)) = (head_branch, body.as_object_mut()) {
+                fields.insert("head_branch_deleted".into(), deleted.into());
+                if let Some(kept) = kept {
+                    fields.insert("head_branch_kept".into(), kept.into());
                 }
             }
             (StatusCode::OK, Json(body)).into_response()
@@ -896,6 +872,57 @@ pub async fn merge_pr(
         // carry `rg_core::error::Conflict` (409); everything else falls through
         // to the funnel, which classifies and sanitizes it.
         Err(e) => AppError::from(e).into_response(),
+    }
+}
+
+/// Delete the head branch of a pull request that has just been merged: whether
+/// it went, and why it stayed.
+///
+/// The merge has landed whatever happens here: a branch that must stay is
+/// reported beside the merge, never as its failure. A task of its own inside
+/// the merge's, so that a panic is reported the same way.
+async fn delete_head_branch_of_merged(
+    state: &AppState,
+    pr: rg_db::entities::pull_request::Model,
+    actor_id: i64,
+) -> (bool, Option<String>) {
+    let owned_state = state.clone();
+    let deleted = state
+        .tracked_ref_operation(async move {
+            let (head_owner, head_repo, head_path, update) =
+                rg_core::repo::refs::delete_merged_head_branch(
+                    &owned_state.db,
+                    &owned_state.repo_root,
+                    &pr,
+                    actor_id,
+                )
+                .await?;
+            owned_state.spawn_post_push_hooks(
+                head_path,
+                head_owner,
+                head_repo,
+                Some(actor_id),
+                rg_core::push_hooks::PushOrigin::of_current_credential(),
+                vec![update],
+            );
+            Ok(())
+        })
+        .await;
+    match deleted {
+        Ok(()) => (true, None),
+        Err(e) => match rg_core::error::client_facing_message(&e) {
+            Some(reason) => (false, Some(reason)),
+            None => {
+                tracing::error!(
+                    error = %format!("{e:#}"),
+                    "deleting a merged head branch failed"
+                );
+                (
+                    false,
+                    Some("the head branch could not be deleted".to_string()),
+                )
+            }
+        },
     }
 }
 
@@ -962,55 +989,67 @@ pub async fn enable_auto_merge(
     {
         return AppError::from(error).into_response();
     }
-    let enabled = match rg_core::pull_request::enable_auto_merge(
-        &state.db, &owner, &repo, number, strategy, actor_id,
-    )
-    .await
-    {
-        Ok(enabled) => enabled,
-        // A closed PR, a draft or a queue run in progress are typed `Conflict`
-        // and answer 409; an unknown PR is 404; the update behind them is ours.
-        Err(error) => return AppError::from(error).into_response(),
-    };
-    match rg_core::pull_request::try_auto_merge(
-        &state.db_pools(),
-        &state.repo_root,
-        &owner,
-        &repo,
-        number,
-        &state.storage_limits,
-    )
-    .await
-    {
-        Ok(outcome) => {
-            // Enabling auto-merge on a PR whose conditions are already met
-            // merges it right here, moving the base branch — same debt as the
-            // explicit merge above.
-            spawn_hooks_for_merge(
-                &state,
-                actor_id,
-                outcome
-                    .merge
-                    .as_ref()
-                    .and_then(|merge| merge.base_ref_update.clone()),
-            );
-            (StatusCode::OK, Json(outcome)).into_response()
-        }
-        // `try_auto_merge` returns every *unsatisfied* condition as a pending
-        // `Ok(outcome)`, so an `Err` here is only ever a git or database failure
-        // — precisely the thing that must never be reported as a bad request.
-        // A branch-protection rule the server could not read is on this side of
-        // that line and not on the pending one: the check never ran, so there is
-        // no condition to wait for (card_af2abe7904bd).
-        Err(error) => {
-            if let Err(clear_error) =
-                rg_db::ops::pull_request_ops::clear_auto_merge_attempt(&state.db, &enabled).await
+    // Enabling and the merge it may make on the spot are one operation: cut
+    // between the two, the pull request would wait for an event that has
+    // already happened, and cut after the merge it would owe its hooks (F76).
+    let operation_state = state.clone();
+    let evaluated = state
+        .tracked_ref_operation(async move {
+            let state = operation_state;
+            // A closed PR, a draft or a queue run in progress are typed
+            // `Conflict` and answer 409; an unknown PR is 404; the update behind
+            // them is ours.
+            let enabled = rg_core::pull_request::enable_auto_merge(
+                &state.db, &owner, &repo, number, strategy, actor_id,
+            )
+            .await?;
+            match rg_core::pull_request::try_auto_merge(
+                &state.db_pools(),
+                &state.repo_root,
+                &owner,
+                &repo,
+                number,
+                &state.storage_limits,
+            )
+            .await
             {
-                tracing::error!(pr_id = enabled.id, %clear_error,
-                    "failed to clear auto-merge after a rejected enable request");
+                Ok(outcome) => {
+                    // Enabling auto-merge on a PR whose conditions are already
+                    // met merges it right here, moving the base branch — same
+                    // debt as the explicit merge above.
+                    spawn_hooks_for_merge(
+                        &state,
+                        actor_id,
+                        outcome
+                            .merge
+                            .as_ref()
+                            .and_then(|merge| merge.base_ref_update.clone()),
+                    );
+                    Ok(outcome)
+                }
+                // `try_auto_merge` returns every *unsatisfied* condition as a
+                // pending `Ok(outcome)`, so an `Err` here is only ever a git or
+                // database failure — precisely the thing that must never be
+                // reported as a bad request. A branch-protection rule the server
+                // could not read is on this side of that line and not on the
+                // pending one: the check never ran, so there is no condition to
+                // wait for (card_af2abe7904bd).
+                Err(error) => {
+                    if let Err(clear_error) =
+                        rg_db::ops::pull_request_ops::clear_auto_merge_attempt(&state.db, &enabled)
+                            .await
+                    {
+                        tracing::error!(pr_id = enabled.id, %clear_error,
+                            "failed to clear auto-merge after a rejected enable request");
+                    }
+                    Err(error)
+                }
             }
-            AppError::from(error).into_response()
-        }
+        })
+        .await;
+    match evaluated {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(error) => AppError::from(error).into_response(),
     }
 }
 
@@ -1239,43 +1278,52 @@ pub async fn enqueue_merge_queue(
     {
         return AppError::from(error).into_response();
     }
-    let entry = match rg_core::pull_request::merge_queue::enqueue(
-        &state.db,
-        &repository,
-        &pr,
-        actor_id,
-        strategy,
-    )
-    .await
-    {
-        Ok(entry) => entry,
-        Err(error) => return AppError::from(error).into_response(),
-    };
-    let rg_core::pull_request::merge_queue::MergeQueueRun {
-        done: process,
-        error,
-    } = rg_core::pull_request::merge_queue::process_repository_with_ci(
-        &state.db,
-        &state.repo_root,
-        &repository,
-        &state.pipeline_ci(),
-    )
-    .await;
-    // Enqueueing runs the queue, and a queue run merges: the branches it moved
-    // owe the hooks just like any other merge does (card_73a1ec5b32f3).
-    //
-    // Before the error, not after it: a pass that failed on the third entry
-    // still merged the first two, and those merges are on the base branch
-    // whatever this request answers about the third (card_94dbd5fd4bce).
-    state.spawn_merge_push_hooks(Some(actor_id), process.merged_ref_updates.clone());
-    if let Some(error) = error {
-        return AppError::from(error).into_response();
+    // Enqueueing runs the queue, and a queue run merges, so the entry, the pass
+    // and the hooks its merges owe are one operation (F76).
+    let operation_state = state.clone();
+    let queued = state
+        .tracked_ref_operation(async move {
+            let state = operation_state;
+            let entry = rg_core::pull_request::merge_queue::enqueue(
+                &state.db,
+                &repository,
+                &pr,
+                actor_id,
+                strategy,
+            )
+            .await?;
+            let rg_core::pull_request::merge_queue::MergeQueueRun {
+                done: process,
+                error,
+            } = rg_core::pull_request::merge_queue::process_repository_with_ci(
+                &state.db,
+                &state.repo_root,
+                &repository,
+                &state.pipeline_ci(),
+            )
+            .await;
+            // The branches the pass moved owe the hooks just like any other
+            // merge does (card_73a1ec5b32f3).
+            //
+            // Before the error, not after it: a pass that failed on the third
+            // entry still merged the first two, and those merges are on the base
+            // branch whatever this request answers about the third
+            // (card_94dbd5fd4bce).
+            state.spawn_merge_push_hooks(Some(actor_id), process.merged_ref_updates.clone());
+            match error {
+                Some(error) => Err(error),
+                None => Ok((entry, process)),
+            }
+        })
+        .await;
+    match queued {
+        Ok((entry, process)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"entry": entry, "process": process})),
+        )
+            .into_response(),
+        Err(error) => AppError::from(error).into_response(),
     }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({"entry": entry, "process": process})),
-    )
-        .into_response()
 }
 
 #[utoipa::path(
