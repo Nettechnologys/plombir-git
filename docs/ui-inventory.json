@@ -3344,6 +3344,7 @@
       "access": "RepoRead",
       "handler": "api::repo_content::list_branches",
       "testedIn": [
+        "rust",
         "web",
         "browser"
       ],
@@ -6484,6 +6485,7 @@
           "handler": "api::repo_content::list_branches",
           "matched": true,
           "testedIn": [
+            "rust",
             "web",
             "browser"
           ],
@@ -7992,6 +7994,7 @@
               "handler": "api::repo_content::list_branches",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             },
@@ -8095,6 +8098,7 @@
               "handler": "api::repo_content::list_branches",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             },
@@ -8671,6 +8675,7 @@
           "handler": "api::repo_content::list_branches",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
@@ -14427,6 +14432,7 @@
           "handler": "api::repo_content::list_branches",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
@@ -14640,6 +14646,7 @@
               "handler": "api::repo_content::list_branches",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }
@@ -14711,6 +14718,7 @@
               "handler": "api::repo_content::list_branches",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }
@@ -14735,6 +14743,7 @@
               "handler": "api::repo_content::list_branches",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }
@@ -19280,6 +19289,7 @@
           "handler": "api::repo_content::list_branches",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
@@ -19632,6 +19642,7 @@
           "handler": "api::repo_content::list_branches",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         }
