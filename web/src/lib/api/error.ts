@@ -25,3 +25,11 @@ export class ApiError extends Error {
 		this.reason = reason;
 	}
 }
+
+/**
+ * The refusal of an approval or a merge whose pull request got new commits after
+ * the page was loaded. Nothing was done; the reader has to see the new ones.
+ */
+export function isHeadMoved(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 409 && error.reason === 'head_moved';
+}

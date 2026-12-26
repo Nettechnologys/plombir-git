@@ -504,7 +504,9 @@ pub async fn deregister(
 /// rather than at the next agent run pass (card_4e61d764c20c). Logged, never
 /// the caller's failure: that pass does the same a minute later.
 pub(crate) async fn settle_lost_agent_runs(state: &AppState) {
-    match rg_core::agent::run::settle_runs_of_settled_pipelines(&state.db_pools()).await {
+    match rg_core::agent::run::settle_runs_of_settled_pipelines(&state.db_pools(), &state.repo_root)
+        .await
+    {
         Ok(0) => {}
         Ok(ended) => tracing::info!(ended, "ended the agent runs a released runner took with it"),
         Err(error) => tracing::warn!(
@@ -652,7 +654,8 @@ async fn pipeline_finished(
     if completed_now {
         crate::metrics::recorder::ci_pipeline_finished(&pipeline.status);
         if let Err(error) =
-            rg_core::agent::run::pipeline_settled(&state.db_pools(), pipeline.id).await
+            rg_core::agent::run::pipeline_settled(&state.db_pools(), &state.repo_root, pipeline.id)
+                .await
         {
             tracing::error!(pipeline_id = pipeline.id, error = %format!("{error:#}"), "an agent run's outcome could not be recorded; recovery will retry");
         }

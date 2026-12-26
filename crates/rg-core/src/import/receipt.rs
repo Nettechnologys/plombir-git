@@ -18,6 +18,7 @@
 //! GitHub's single-file issue template, which this server does not offer — the
 //! new-issue page otherwise just stops suggesting them.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -50,6 +51,15 @@ pub struct SourceInventory {
     /// Comments on lines of a pull request's diff, drafts left out.
     pub(crate) review_comments: Option<usize>,
     pub(crate) releases: Option<Vec<String>>,
+    /// Imported pull requests that are open at the source and come from a fork.
+    pub(crate) fork_heads: Option<usize>,
+    /// Issues and pull requests by number, and releases by tag, that the target
+    /// refused. It may well hold something else under the same number.
+    pub(crate) refused_issues: Vec<i64>,
+    pub(crate) refused_pull_requests: Vec<i64>,
+    pub(crate) refused_releases: Vec<String>,
+    /// Features the source has turned off, and so listed nothing of.
+    pub(crate) turned_off: Vec<&'static str>,
     /// `git ls-remote --heads --tags` of the source, taken with the clone, or
     /// why there is none.
     pub(crate) refs: Option<std::result::Result<String, String>>,
@@ -63,7 +73,7 @@ pub struct ImportReceipt {
     /// Branches and tags, by name and SHA.
     pub refs: RefsReceipt,
     /// What no import can bring, to be set up by hand.
-    pub not_transferable: Vec<&'static str>,
+    pub not_transferable: Vec<Cow<'static, str>>,
     /// CI the imported default branch defines and this server will not run.
     /// Absent when nothing was cloned, so there is no branch to look at.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -496,13 +506,26 @@ fn templates_not_read(repository: &Path) -> anyhow::Result<Vec<TemplateNotRead>>
     Ok(not_read)
 }
 
-/// The checklist of what no import brings, for `platform`.
-fn not_transferable(platform: &str) -> Vec<&'static str> {
-    match platform {
+/// The checklist of what no import brings, for `platform`, headed by what the
+/// source has turned off.
+fn not_transferable(platform: &str, turned_off: &[&'static str]) -> Vec<Cow<'static, str>> {
+    let never = match platform {
         "git" => vec![
             "Issues, pull requests, releases and the wiki: a plain Git source has none to give",
             "Branch protection rules: set them under the repository's settings",
             "Webhooks and deploy keys: register them again",
+        ],
+        "gitea" => vec![
+            "CI secret values: the source's API never returns them; add each under the \
+             repository's CI settings",
+            "Branch protection rules: set them under the repository's settings",
+            "Webhooks and deploy keys: register them again",
+            "Files attached to issues, pull requests and comments: the text still links to them \
+             at the source",
+            "Reactions on issues and comments",
+            "Tracked time and dependencies between issues",
+            "Projects and boards",
+            "Packages",
         ],
         _ => vec![
             "CI secret values: the source's API never returns them; add each under the \
@@ -513,7 +536,14 @@ fn not_transferable(platform: &str) -> Vec<&'static str> {
             "Projects and boards",
             "Discussions",
         ],
-    }
+    };
+    let off = turned_off.iter().map(|feature| -> Cow<'static, str> {
+        Cow::Owned(format!(
+            "{feature}: turned off at the source, which lists none; turn them on there and \
+             import again to bring what it has"
+        ))
+    });
+    off.chain(never.into_iter().map(Cow::Borrowed)).collect()
 }
 
 /// Build the receipt of a finished import into `<owner>/<name>.git` under
@@ -550,6 +580,7 @@ pub(crate) async fn build(
             let here = rg_db::ops::issue_ops::numbers_in_repo(db, repo_id)
                 .await?
                 .into_iter()
+                .filter(|number| !inventory.refused_issues.contains(number))
                 .map(|number| number.to_string())
                 .collect();
             objects.push(named("issues", &numbered(source), &here, hash));
@@ -558,9 +589,21 @@ pub(crate) async fn build(
             let here = rg_db::ops::pull_request_ops::numbers_in_repo(db, repo_id)
                 .await?
                 .into_iter()
+                .filter(|number| !inventory.refused_pull_requests.contains(number))
                 .map(|number| number.to_string())
                 .collect();
             objects.push(named("pull_requests", &numbered(source), &here, hash));
+        }
+        if let Some(source) = inventory.fork_heads {
+            objects.push(counted(
+                "fork_heads",
+                Some(source),
+                source.saturating_sub(stats.prs_without_head.len()),
+                stats
+                    .prs_without_head
+                    .iter()
+                    .map(|failure| failure.source.clone()),
+            ));
         }
         if let Some(source) = inventory.comments {
             let mut comments = counted(
@@ -610,6 +653,7 @@ pub(crate) async fn build(
             let here = rg_db::ops::release_ops::tag_names_in_repo(db, repo_id)
                 .await?
                 .into_iter()
+                .filter(|tag| !inventory.refused_releases.contains(tag))
                 .collect();
             objects.push(named("releases", source, &here, str::to_owned));
         }
@@ -704,7 +748,7 @@ pub(crate) async fn build(
     Ok(ImportReceipt {
         objects,
         refs,
-        not_transferable: not_transferable(platform),
+        not_transferable: not_transferable(platform, &inventory.turned_off),
         ci,
         templates,
     })

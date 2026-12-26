@@ -1580,6 +1580,7 @@ async fn portable_merge_queue_pr(
         auto_merge_enabled: Set(false),
         author_id: Set(author_id),
         head_branch: Set(format!("portable-feature-{number}")),
+        head_sha: Set(Some("a".repeat(40))),
         base_branch: Set("main".to_string()),
         created_at: Set(now),
         updated_at: Set(now),
@@ -1604,6 +1605,7 @@ async fn exercise_auto_merge_attempt_contract(
         pr.number,
         rg_core::pull_request::MergeStrategy::Merge,
         owner.id,
+        pr.head_sha.as_deref(),
     )
     .await
     .expect("enable using the backend's timestamp precision");
@@ -3867,9 +3869,9 @@ async fn a_pull_mirror_records_a_failure_longer_than_a_text_column() {
     model.next_sync_at = Set(Some(next_sync));
     model.last_sync_error = Set(Some(format!("remote: {}", "ё".repeat(50 * 1024))));
     model.status = Set(rg_db::entities::mirror::STATUS_ERROR.to_string());
-    mirror_ops::update(&db, model)
+    assert!(mirror_ops::finish_pass(&db, mirror.id, model)
         .await
-        .expect("a long failure must still be recorded");
+        .expect("a long failure must still be recorded"));
 
     let failed = mirror_ops::find_by_id(&db, mirror.id)
         .await
@@ -4694,6 +4696,9 @@ const NARROW_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
         "import_tasks",
         &["platform", "stage", "status", "target_name", "target_owner"],
     ),
+    // The address of another server, the name of an object there (its number,
+    // id or tag) and a branch: keys, and two of them under a unique index.
+    ("imported_objects", &["branch", "origin", "source_id"]),
     ("issue_comments", &["original_author", "original_service"]),
     (
         "issues",
@@ -4851,6 +4856,10 @@ const CASE_SENSITIVE_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
     ("commit_signing_keys", &["fingerprint"]),
     ("commit_statuses", &["context"]),
     ("deploy_keys", &["fingerprint"]),
+    (
+        "imported_objects",
+        &["branch", "branch_sha", "kind", "origin", "source_id"],
+    ),
     ("lfs_locks", &["path", "ref_name"]),
     ("npm_dist_tags", &["tag"]),
     ("oauth_accounts", &["provider_user_id"]),
@@ -4929,6 +4938,8 @@ const FOLDED_UNIQUE_MYSQL_COLUMNS: &[&str] = &[
     "seaql_migrations.version",
     "sso_providers.slug",
     "thread_subscriptions.subject_type",
+    "withheld_pushes.commit_sha",
+    "withheld_pushes.ref_key",
     "oauth_accounts.provider",
     // Labels a person reads, not names anything is looked up by across a
     // boundary.
@@ -5874,6 +5885,102 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         .expect("same group did not resume after commit")
         .expect("same-group probe task panicked");
 
+    // card_e7e839ab9027: the queue of a group is read from the rows alone, by a
+    // correlated subquery and a locking read each server spells its own way.
+    let mut queue = Vec::new();
+    for commit in ["a", "b"] {
+        let pipeline = rg_db::ops::pipeline_ops::create_pipeline_row(
+            &db,
+            rg_db::ops::pipeline_ops::NewPipeline {
+                repo_id: other_repo.id,
+                commit_sha: &commit.repeat(40),
+                ref_name: "refs/heads/main",
+                trigger_type: "push",
+                triggered_by: None,
+                concurrency_group: Some("queue"),
+                dispatch_inputs: None,
+                base_branch: None,
+                head_branch: None,
+                previous_sha: None,
+                schedule: None,
+                run_name: None,
+            },
+        )
+        .await
+        .expect("queue a pipeline");
+        let stage = rg_db::ops::pipeline_ops::create_stage(&db, pipeline.id, "build", 0)
+            .await
+            .expect("queue a stage");
+        let job = rg_db::ops::pipeline_ops::create_job(
+            &db,
+            stage.id,
+            "build",
+            "echo",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some("on_success"),
+            None,
+        )
+        .await
+        .expect("queue a job");
+        queue.push((pipeline, job.id));
+    }
+    let offered = || async {
+        rg_db::ops::pipeline_ops::find_pending_job_matching_labels(&db, other_repo.id, &[])
+            .await
+            .expect("poll for a job of the queue")
+            .map(|job| job.id)
+    };
+    assert_eq!(
+        offered().await,
+        Some(queue[0].1),
+        "the first holds the group"
+    );
+    let rows = [queue[0].0.clone(), queue[1].0.clone()];
+    assert_eq!(
+        rg_db::ops::pipeline_concurrency_ops::waits_for(&db, &rows)
+            .await
+            .expect("ask who waits"),
+        std::collections::HashMap::from([(rows[1].id, rows[0].id)])
+    );
+    rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, rows[0].id)
+        .await
+        .expect("free the group");
+    assert_eq!(offered().await, Some(queue[1].1), "the second has its turn");
+    let tx = db.begin().await.expect("begin a trigger");
+    rg_db::ops::pipeline_ops::acquire_pipeline_concurrency_lock(&tx, other_repo.id, "queue")
+        .await
+        .expect("lock the queue");
+    assert!(
+        rg_db::ops::pipeline_concurrency_ops::take_place_in_queue(&tx, other_repo.id, "queue")
+            .await
+            .expect("take a place")
+            .is_empty(),
+        "the one that holds the group was cancelled"
+    );
+    // While the place is taken the holder cannot finish, so nobody that waits
+    // behind it can start and be cancelled in the middle.
+    let finishing_db = db.clone();
+    let holder = rows[1].id;
+    let mut finishing = tokio::spawn(async move {
+        rg_db::ops::pipeline_ops::cancel_pipeline_chain(&finishing_db, holder)
+            .await
+            .expect("the holder finishes afterwards")
+    });
+    assert_probe_stays_blocked(
+        &mut finishing,
+        "the pipeline that holds the group finished under a trigger taking its place",
+    )
+    .await;
+    tx.commit().await.expect("take the place");
+    assert!(finishing.await.expect("the finishing task panicked"));
+
     // card_04db226ae9b3: the same normalized grant writer and lock sequence must
     // behave identically on PostgreSQL and MySQL. CI invokes this ignored smoke
     // once per disposable server database; SQLite has a dedicated deterministic
@@ -6175,6 +6282,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -6349,7 +6457,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     let personal_twin = rg_db::ops::repo_ops::create(&db, namespace_repo(user.id, None, &twin))
         .await
         .expect("create the personal repository");
-    rg_db::ops::repo_ops::create(&db, namespace_repo(user.id, Some(org.id), &twin))
+    let org_twin = rg_db::ops::repo_ops::create(&db, namespace_repo(user.id, Some(org.id), &twin))
         .await
         .expect(
             "the two namespaces still cannot hold the same name — the account-wide \
@@ -6370,7 +6478,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     )
     .await
     .expect("soft-delete the personal repository");
-    rg_db::ops::repo_ops::create(&db, namespace_repo(user.id, None, &twin))
+    let recreated_twin = rg_db::ops::repo_ops::create(&db, namespace_repo(user.id, None, &twin))
         .await
         .expect(
             "a soft-deleted repository still reserves its name: every lookup filters \
@@ -6831,6 +6939,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             last_sync_at: Set(None),
             last_sync_error: Set(None),
             status: Set(rg_db::entities::mirror::STATUS_ACTIVE.to_string()),
+            created_by_id: Set(None),
             created_at: Set(board_now),
             updated_at: Set(board_now),
         },
@@ -6897,6 +7006,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             secret_encrypted: Set(None),
             active: Set(true),
             events: Set("push".to_string()),
+            created_by_id: Set(None),
             created_at: Set(board_now),
             updated_at: Set(board_now),
         },
@@ -7231,6 +7341,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             last_sync_at: Set(None),
             last_sync_error: Set(None),
             status: Set(rg_db::entities::mirror::STATUS_ACTIVE.to_string()),
+            created_by_id: Set(None),
             created_at: Set(mirror_now),
             updated_at: Set(mirror_now),
         },
@@ -7439,6 +7550,17 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         .await
         .expect("delete smoke-test repository");
     assert_eq!(repo_fts_snapshot(&db, repo.id).await, None);
+    // An account that still owns repositories is not deleted.
+    for left in [
+        other_repo.id,
+        personal_twin.id,
+        org_twin.id,
+        recreated_twin.id,
+    ] {
+        rg_db::ops::repo_ops::delete_by_id(&db, left)
+            .await
+            .expect("delete a repository of the smoke-test user");
+    }
     // `organizations.owner_id` carries no foreign key, so deleting the user
     // below would leave this row behind.
     assert!(
@@ -8542,6 +8664,24 @@ async fn agent_run_launch_writes_are_race_free() {
             .unwrap(),
         "a second pipeline took an attempt another one carries"
     );
+    // An attempt that ended before it was queued takes no pipeline either
+    // (card_6a3d63af7ea7).
+    let ended_attempt = agent_run_attempt::ActiveModel {
+        run_id: Set(run.id),
+        attempt: Set(2),
+        created_at: Set(chrono::Utc::now()),
+        finished_at: Set(Some(chrono::Utc::now())),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .expect("the ended attempt");
+    assert!(
+        !rg_db::ops::agent_run_ops::link_attempt_pipeline(&db, ended_attempt.id, rival.id)
+            .await
+            .unwrap(),
+        "an attempt that ended was queued"
+    );
     let now = chrono::Utc::now();
     assert!(rg_db::ops::agent_run_ops::finish_run(
         &db,
@@ -8564,6 +8704,146 @@ async fn agent_run_launch_writes_are_race_free() {
         .unwrap()
         .unwrap();
     assert_eq!((ended.status.as_str(), ended.active), ("cancelled", None));
+
+    // The pipeline is queued while its run is being ended, after the ending
+    // transaction took its snapshot. MySQL keeps showing that transaction the
+    // rows as they were; the pipeline ends with the run all the same, and not
+    // only once somebody comes back to it.
+    let run = agent_run::ActiveModel {
+        bot_id: Set(bot_id),
+        repository_id: Set(repo.id),
+        iteration: Set(1),
+        triggered_by: Set(owner.id),
+        trigger_key: Set(format!("ending:{suffix}")),
+        status: Set("queued".to_string()),
+        active: Set(Some(true)),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .expect("the run that is ended");
+    let attempt = agent_run_attempt::ActiveModel {
+        run_id: Set(run.id),
+        attempt: Set(1),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .expect("its attempt");
+    let ending = db.begin().await.expect("begin ending the run");
+    assert!(agent_run::Entity::find_by_id(run.id)
+        .one(&ending)
+        .await
+        .expect("read the run that is ended")
+        .is_some());
+    let queueing = db.begin().await.expect("begin queueing its pipeline");
+    let late = rg_db::ops::pipeline_ops::create_pipeline(
+        &queueing,
+        repo.id,
+        "0000000000000000000000000000000000000000",
+        "refs/heads/main",
+        "agent_run",
+        Some(owner.id),
+    )
+    .await
+    .expect("the late pipeline");
+    let stage = rg_db::ops::pipeline_ops::create_stage(&queueing, late.id, "agent", 0)
+        .await
+        .expect("its stage");
+    let job = rg_db::ops::pipeline_ops::create_job(
+        &queueing,
+        stage.id,
+        "agent",
+        "echo",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        Some("on_success"),
+        None,
+    )
+    .await
+    .expect("its job");
+    assert!(
+        rg_db::ops::agent_run_ops::link_attempt_pipeline(&queueing, attempt.id, late.id)
+            .await
+            .expect("link the late pipeline")
+    );
+    queueing.commit().await.expect("queue the late pipeline");
+    assert!(
+        rg_core::agent::run::end_run_in(&ending, run.id, "cancelled", "unassigned")
+            .await
+            .expect("end the run")
+            .is_some()
+    );
+    ending.commit().await.expect("commit the end of the run");
+    let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&db, late.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let job = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (pipeline.status.as_str(), job.status.as_str()),
+        ("canceled", "canceled"),
+        "the run ended and its pipeline is still active"
+    );
+
+    // One approval lets a withheld push run. A second waits for the first to
+    // publish its pipeline, and finds it taken.
+    let (branch, commit) = ("refs/heads/agent/helper/1-fix", "1".repeat(40));
+    let publishing = db.begin().await.expect("begin letting a push run");
+    assert!(
+        rg_db::ops::withheld_push_ops::claim(&publishing, repo.id, branch, &commit)
+            .await
+            .expect("claim the push")
+    );
+    let mut second = {
+        let (db, commit, repo_id) = (db.clone(), commit.clone(), repo.id);
+        tokio::spawn(async move {
+            rg_db::ops::withheld_push_ops::claim(&db, repo_id, branch, &commit)
+                .await
+                .expect("ask for the push a second time")
+        })
+    };
+    assert_probe_stays_blocked(
+        &mut second,
+        "the second approval did not wait for the first one's pipeline",
+    )
+    .await;
+    rg_db::ops::withheld_push_ops::record_pipeline(
+        &publishing,
+        repo.id,
+        branch,
+        &commit,
+        carrier.id,
+    )
+    .await
+    .expect("name the pipeline");
+    publishing.commit().await.expect("publish the pipeline");
+    assert!(!second.await.expect("the second approval finished"));
+    let answered = rg_db::ops::withheld_push_ops::find(&db, repo.id, branch, &commit)
+        .await
+        .unwrap()
+        .expect("the push was let run");
+    assert_eq!(answered.pipeline_id, Some(carrier.id));
+    // Git tells these branches apart, whatever the database thinks.
+    assert!(rg_db::ops::withheld_push_ops::claim(
+        &db,
+        repo.id,
+        "refs/heads/agent/helper/1-Fix",
+        &commit
+    )
+    .await
+    .unwrap());
 }
 
 /// A free file lock says that the server which held it is gone, not that the
@@ -8582,4 +8862,5 @@ async fn recovery_waits_for_a_commit_under_way() {
     commit_in_flight::a_retirement_goes_on_from_the_outcome(&db).await;
     commit_in_flight::package_rows_wait_for_the_address(&db).await;
     commit_in_flight::images_wait_for_the_address(&db).await;
+    commit_in_flight::a_publication_is_not_taken_back(&db).await;
 }

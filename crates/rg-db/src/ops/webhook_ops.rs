@@ -330,37 +330,45 @@ pub async fn delete_webhook_by_id(db: &DatabaseConnection, id: i64) -> Result<bo
 
 async fn delete_webhook_by_id_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
     let transaction = db.begin().await.context("db: begin webhook delete")?;
-    if db.get_database_backend() != DatabaseBackend::Sqlite {
-        WebhookEntity::find_by_id(id)
-            .lock_exclusive()
-            .one(&transaction)
-            .await
-            .context("db: lock webhook for delete")?;
-    }
-    DeliveryEntity::delete_many()
-        .filter(crate::entities::webhook_delivery::Column::WebhookId.eq(id))
-        .exec(&transaction)
-        .await
-        .context("db: delete webhook deliveries")?;
-    let previous = WebhookEntity::find_by_id(id).one(&transaction).await?;
-    let result = WebhookEntity::delete_by_id(id)
-        .exec(&transaction)
-        .await
-        .context("db: delete webhook")?;
-    if result.rows_affected == 0 {
+    if !delete_in(&transaction, id).await? {
         transaction
             .rollback()
             .await
             .context("db: roll back missing webhook delete")?;
         return Ok(false);
     }
-    if let Some(previous) = previous {
-        notify(&transaction, &previous, "webhook_deleted").await?;
-    }
     transaction
         .commit()
         .await
         .context("db: commit webhook delete")?;
+    Ok(true)
+}
+
+/// [`delete_webhook_by_id`] as a step of the caller's transaction.
+pub async fn delete_in(txn: &impl ConnectionTrait, id: i64) -> Result<bool> {
+    if txn.get_database_backend() != DatabaseBackend::Sqlite {
+        WebhookEntity::find_by_id(id)
+            .lock_exclusive()
+            .one(txn)
+            .await
+            .context("db: lock webhook for delete")?;
+    }
+    DeliveryEntity::delete_many()
+        .filter(crate::entities::webhook_delivery::Column::WebhookId.eq(id))
+        .exec(txn)
+        .await
+        .context("db: delete webhook deliveries")?;
+    let previous = WebhookEntity::find_by_id(id).one(txn).await?;
+    let result = WebhookEntity::delete_by_id(id)
+        .exec(txn)
+        .await
+        .context("db: delete webhook")?;
+    if result.rows_affected == 0 {
+        return Ok(false);
+    }
+    if let Some(previous) = previous {
+        notify(txn, &previous, "webhook_deleted").await?;
+    }
     Ok(true)
 }
 

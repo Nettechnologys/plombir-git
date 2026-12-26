@@ -21,11 +21,12 @@
 //! - **Within one process** two holders exclude each other as well, and that does
 //!   not take a file: the process keeps a list of what it is working on.
 //! - **A step outlives its caller.** Aborting a task does not stop a change
-//!   already handed to a blocking thread, so [`rename`] and its neighbours take
-//!   the lock along and it is free only when that thread is done. A repository's
+//!   already handed to a blocking thread, so [`rename`] and its neighbours, and
+//!   [`crate::blocking::change_repository`] for what git writes, take the lock
+//!   along and it is free only when that thread is done. A repository's
 //!   lock taken while deleting an account holds the account's in the same way.
 //! - **Nobody waits.** A request that meets a held lock is refused, recovery
-//!   comes back later. The order is the account or organization first, then the
+//!   comes back later. An import, which nobody sits in front of, asks again. The order is the account or organization first, then the
 //!   repository.
 //!
 //! # What this rests on
@@ -91,8 +92,8 @@ impl Subject {
     fn busy(self) -> anyhow::Error {
         let refusal = crate::error::conflict(match self {
             Self::Repository(_) => {
-                "this repository is being moved or deleted right now; wait for that to finish and \
-                 try again"
+                "this repository is being moved, deleted or imported into right now; wait for that \
+                 to finish and try again"
             }
             Self::Account(_) => "this account is being deleted right now",
             Self::Organization(_) => "this organization is being deleted right now",
@@ -154,7 +155,7 @@ impl OperationLock {
         Self(Arc::new(Holding {
             file,
             _at_work: at_work,
-            _outer: HELD.try_with(Clone::clone).ok(),
+            _outer: held(),
         }))
     }
 
@@ -162,6 +163,12 @@ impl OperationLock {
     pub async fn scope<F: Future>(&self, operation: F) -> F::Output {
         HELD.scope(self.clone(), operation).await
     }
+}
+
+/// The lock the running operation works under, for a step that may outlive the
+/// task that asked for it.
+pub(crate) fn held() -> Option<OperationLock> {
+    HELD.try_with(Clone::clone).ok()
 }
 
 /// Whether the running operation holds a lock that other processes can ask about.
@@ -239,7 +246,7 @@ pub(crate) async fn remove_file(path: &Path) -> io::Result<()> {
 /// The thread that makes it holds the operation's lock until it is done, whatever
 /// becomes of the task that asked for it.
 async fn step(change: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Result<()> {
-    let held = HELD.try_with(Clone::clone).ok();
+    let held = held();
     tokio::task::spawn_blocking(move || {
         let changed = change();
         drop(held);

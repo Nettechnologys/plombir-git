@@ -99,6 +99,10 @@ pub enum AppError {
     SudoRequired(String),
     #[error("{0}")]
     Conflict(String),
+    /// 409 with `reason: "head_moved"` — the pull request's head is not the
+    /// commit the request is about. The client shows the new one and asks again.
+    #[error("{0}")]
+    HeadMoved(String),
     #[error("{0}")]
     HeadSourceUnavailable(String),
     #[error("{0}")]
@@ -138,7 +142,7 @@ impl AppError {
                 "UNAUTHORIZED"
             }
             Self::Forbidden(_) | Self::SudoRequired(_) => "FORBIDDEN",
-            Self::Conflict(_) | Self::HeadSourceUnavailable(_) => "CONFLICT",
+            Self::Conflict(_) | Self::HeadMoved(_) | Self::HeadSourceUnavailable(_) => "CONFLICT",
             Self::Gone(_) => "GONE",
             Self::TooManyRequests(_) => "RATE_LIMITED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
@@ -158,7 +162,9 @@ impl AppError {
                 StatusCode::UNAUTHORIZED
             }
             Self::Forbidden(_) | Self::SudoRequired(_) => StatusCode::FORBIDDEN,
-            Self::Conflict(_) | Self::HeadSourceUnavailable(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::HeadMoved(_) | Self::HeadSourceUnavailable(_) => {
+                StatusCode::CONFLICT
+            }
             Self::Gone(_) => StatusCode::GONE,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -208,6 +214,7 @@ impl IntoResponse for AppError {
                     Self::SudoRequired(_) => Some(SUDO_REQUIRED_REASON),
                     Self::SessionRevoked(_) => Some("session_revoked"),
                     Self::IdentityConflict(_) => Some("identity_conflict"),
+                    Self::HeadMoved(_) => Some("head_moved"),
                     Self::HeadSourceUnavailable(_) => Some("head_source_unavailable"),
                     _ => None,
                 },
@@ -479,7 +486,11 @@ impl From<anyhow::Error> for AppError {
         // something that was already correct, and answering 400 to the storage
         // failure sitting next to them hides it completely.
         if let Some(conflict) = e.downcast_ref::<rg_core::error::Conflict>() {
-            return Self::Conflict(conflict.to_string());
+            return if conflict.head_moved {
+                Self::HeadMoved(conflict.to_string())
+            } else {
+                Self::Conflict(conflict.to_string())
+            };
         }
         if let Some(error) = e.downcast_ref::<rg_core::error::HeadSourceUnavailable>() {
             return Self::HeadSourceUnavailable(error.to_string());

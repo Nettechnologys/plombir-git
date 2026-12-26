@@ -6,7 +6,8 @@ use sea_orm::*;
 
 use crate::entities::artifact::{ActiveModel, Column, Entity as ArtifactEntity, Model as Artifact};
 
-/// Create a new artifact record.
+/// Create a new artifact record. An error that is not
+/// [`crate::CommitOutcomeUnknown`] leaves no row.
 pub async fn create_artifact(
     db: &DatabaseConnection,
     job_id: i64,
@@ -28,7 +29,13 @@ pub async fn create_artifact(
         sha256: Set(sha256),
     };
 
-    active_model.insert(db).await.context("db: create artifact")
+    let transaction = db.begin().await.context("db: begin create artifact")?;
+    let created = active_model
+        .insert(&transaction)
+        .await
+        .context("db: create artifact")?;
+    crate::commit_transaction(transaction, "db: commit create artifact").await?;
+    Ok(created)
 }
 
 /// Check whether durable metadata owns an exact artifact blob key.
@@ -37,12 +44,8 @@ pub async fn create_artifact(
 /// request-private UUID key before inserting its row, so recovery must prove
 /// that exact row absent before it may delete an interrupted publication.
 pub async fn exists_by_file_path(db: &DatabaseConnection, file_path: &str) -> Result<bool> {
-    Ok(ArtifactEntity::find()
-        .select_only()
-        .column(Column::Id)
-        .filter(Column::FilePath.eq(file_path))
-        .into_tuple::<i64>()
-        .one(db)
+    let named = Condition::all().add(Column::FilePath.eq(file_path));
+    Ok(crate::find_decided::<ArtifactEntity>(db, named)
         .await
         .context("db: find artifact by file path")?
         .is_some())
@@ -122,7 +125,12 @@ pub async fn get_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Artifa
 
 /// Delete an artifact by ID.
 pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let result = ArtifactEntity::delete_by_id(id).exec(db).await?;
+    let transaction = db.begin().await.context("db: begin delete artifact")?;
+    let result = ArtifactEntity::delete_by_id(id)
+        .exec(&transaction)
+        .await
+        .context("db: delete artifact")?;
+    crate::commit_transaction(transaction, "db: commit delete artifact").await?;
     Ok(result.rows_affected > 0)
 }
 

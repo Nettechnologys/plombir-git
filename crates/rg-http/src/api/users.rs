@@ -645,7 +645,13 @@ pub async fn login(
             };
             let mut locked = refused_by_lock;
             if !locked && verdict == "invalid credentials" {
-                if let Some(user) = &user {
+                // Not for an account no password typed here could open: that is
+                // no guess, and a stranger must not lock its owner out of the
+                // identity provider's door by it (card_c478c7987695).
+                if let Some(user) = user
+                    .as_ref()
+                    .filter(|user| rg_core::auth::lockout::login_form_can_open(user))
+                {
                     // `false` means "not locked" — which is also what a failed
                     // write would report, so a silent error here degrades the
                     // brute-force protection into a no-op with nothing in the
@@ -840,7 +846,7 @@ pub async fn me(
                 // What the sudo prompt asks for: a second factor besides the
                 // password, or — with no password here — a provider sign-in.
                 "mfa_enabled": user.mfa_enabled,
-                "has_password": crate::api::mfa::has_local_password(&user),
+                "has_password": user.has_local_password(),
                 "is_admin": user.is_admin,
                 "created_at": user.created_at,
                 "email_verified_at": user.email_verified_at,

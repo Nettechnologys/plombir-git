@@ -136,6 +136,7 @@ async fn try_replacement(
         line: Set(Some(1)),
         side: Set(Some("RIGHT".into())),
         commit_id: Set(Some(head)),
+        commit_named: Set(true),
         suggestion: Set(Some(replacement.into())),
         created_at: Set(now),
         updated_at: Set(now),

@@ -22,6 +22,10 @@ use rg_process::job_environment::valid_environment_name;
 /// runner heartbeat.
 const JOB_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How often a pipeline that waits for its concurrency group asks whether its
+/// turn has come.
+const CONCURRENCY_GROUP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Poll an execution future and a scoped heartbeat loop together. The loop is
 /// canceled as soon as execution completes, so no detached task can keep a
 /// settled job alive. The callback seam keeps the timing contract directly
@@ -555,7 +559,12 @@ impl PipelineRunner {
     /// Run the pipeline: iterate stages in order, run jobs in each stage.
     ///
     /// If a non-allowed job in a stage fails, subsequent stages are skipped.
+    ///
+    /// Waits first until the pipeline's `concurrency.group` is free.
     pub async fn run(&self) -> Result<()> {
+        if !self.wait_for_concurrency_group().await {
+            return Ok(());
+        }
         if let Err(error) = self.prepare_workspace().await {
             // The whole graph, not just its root. Nothing below will run — the
             // workspace this pipeline needed does not exist — so a `failed`
@@ -599,6 +608,51 @@ impl PipelineRunner {
             );
         }
         result
+    }
+
+    /// Wait until no earlier pipeline of this one's concurrency group is
+    /// active. `false` when there is nothing left to run here: the pipeline was
+    /// cancelled while it waited, or the server is stopping — then the next
+    /// start picks it up as any other unfinished pipeline.
+    async fn wait_for_concurrency_group(&self) -> bool {
+        let mut announced = false;
+        loop {
+            match self.pipeline_ahead().await {
+                Ok(None) => return true,
+                Ok(Some(ahead)) => {
+                    if !std::mem::replace(&mut announced, true) {
+                        tracing::info!(
+                            pipeline_id = self.pipeline_id,
+                            ahead,
+                            "the pipeline waits for its concurrency group"
+                        );
+                    }
+                }
+                // Not known is not free: ask again.
+                Err(error) => tracing::warn!(
+                    pipeline_id = self.pipeline_id,
+                    error = %format!("{error:#}"),
+                    "could not tell whether the pipeline's concurrency group is free"
+                ),
+            }
+            tokio::select! {
+                () = tokio::time::sleep(CONCURRENCY_GROUP_POLL) => {}
+                () = self.shutdown_requested() => return false,
+            }
+            match pipeline_ops::pipeline_is_active(&self.db, self.pipeline_id).await {
+                Ok(true) | Err(_) => {}
+                Ok(false) => return false,
+            }
+        }
+    }
+
+    /// The pipeline this one waits for.
+    async fn pipeline_ahead(&self) -> Result<Option<i64>> {
+        let Some(pipeline) = pipeline_ops::get_pipeline(&self.db, self.pipeline_id).await? else {
+            return Ok(None);
+        };
+        let ahead = rg_db::ops::pipeline_concurrency_ops::waits_for(&self.db, &[pipeline]).await?;
+        Ok(ahead.get(&self.pipeline_id).copied())
     }
 
     async fn run_pipeline(&self) -> Result<()> {
@@ -2000,6 +2054,7 @@ impl PipelineRunner {
     async fn settle_agent_run(&self) {
         if let Err(error) = rg_core::agent::run::pipeline_settled(
             &rg_core::db::Db::new(self.db.clone(), self.db_write.clone()),
+            &self.storage_root,
             self.pipeline_id,
         )
         .await

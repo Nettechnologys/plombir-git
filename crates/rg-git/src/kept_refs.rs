@@ -9,28 +9,20 @@
 //!
 //! What does need care is a ref at a commit with a hole in its history: every
 //! later command that walks all refs fails on it, `git gc` first. So
-//! [`keep_all`] walks a commit's history before it writes the ref.
+//! [`keep_all_blocking`] walks a commit's history before it writes the ref.
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
-/// [`keep_all`] for one ref.
-pub async fn keep(repo_path: &Path, refname: &str, commit: &str) -> Result<()> {
-    keep_all(repo_path, vec![(refname.to_string(), commit.to_string())]).await
-}
-
 /// Point every `(refname, commit)` of `refs` at its commit, all or none.
 ///
 /// Refused when an object the commits reach is missing here, and for a name
 /// outside the server's own namespaces.
-pub async fn keep_all(repo_path: &Path, refs: Vec<(String, String)>) -> Result<()> {
-    let repo_path = repo_path.to_path_buf();
-    crate::ref_advertisement::run_blocking_ref_read(move || keep_all_blocking(&repo_path, &refs))
-        .await
-}
-
-/// [`keep_all`] for a caller that is already off the async workers.
+///
+/// Blocking, and so is [`release_blocking`]: the thread they run on goes on when
+/// its caller is gone, and has to keep the right to write to the repository for
+/// that long. Only the caller has that right to give.
 pub fn keep_all_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<()> {
     if refs.is_empty() {
         return Ok(());
@@ -78,14 +70,8 @@ pub async fn under(repo_path: &Path, prefix: &str) -> Result<Vec<(String, String
     .await
 }
 
-/// Delete refs written by [`keep_all`]. One that is already gone is no error.
-pub async fn release(repo_path: &Path, refnames: Vec<String>) -> Result<()> {
-    let repo_path = repo_path.to_path_buf();
-    crate::ref_advertisement::run_blocking_ref_read(move || release_blocking(&repo_path, &refnames))
-        .await
-}
-
-/// [`release`] for a caller that is already off the async workers.
+/// Delete refs written by [`keep_all_blocking`]. One that is already gone is no
+/// error.
 pub fn release_blocking(repo_path: &Path, refnames: &[String]) -> Result<()> {
     if refnames.is_empty() {
         return Ok(());
@@ -259,12 +245,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (bare, commit) = repository(temp.path());
 
-        keep(&bare, REF, &commit).await.unwrap();
+        keep_all_blocking(&bare, &[(REF.to_string(), commit.clone())]).unwrap();
         git(&bare, &["gc", "-q", "--prune=now"]);
         let held = present(&bare, vec![commit.clone()]).await.unwrap();
         assert!(held.contains(&commit));
 
-        release(&bare, vec![REF.to_string()]).await.unwrap();
+        release_blocking(&bare, &[REF.to_string()]).unwrap();
         git(&bare, &["gc", "-q", "--prune=now"]);
         let held = present(&bare, vec![commit.clone()]).await.unwrap();
         assert!(held.is_empty(), "the control: nothing else kept it");
@@ -279,25 +265,23 @@ mod tests {
         std::fs::remove_file(bare.join("objects").join(fanout).join(rest)).unwrap();
         let main = git(&bare, &["rev-parse", "refs/heads/main"]);
 
-        keep_all(
+        keep_all_blocking(
             &bare,
-            vec![
+            &[
                 (REF.to_string(), main),
                 ("refs/plombir/pr/1/base".to_string(), incomplete),
             ],
         )
-        .await
         .expect_err("one of the commits has no parent here");
 
         assert!(under(&bare, "refs/plombir/").await.unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn only_the_servers_own_refs_are_written() {
+    #[test]
+    fn only_the_servers_own_refs_are_written() {
         let temp = tempfile::tempdir().unwrap();
         let (bare, commit) = repository(temp.path());
-        keep(&bare, "refs/heads/kept", &commit)
-            .await
+        keep_all_blocking(&bare, &[("refs/heads/kept".to_string(), commit)])
             .expect_err("a branch is the user's");
     }
 }

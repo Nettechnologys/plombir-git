@@ -1,6 +1,6 @@
 //! REST API handlers for organizations and teams.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -645,6 +645,7 @@ pub async fn change_org_member_role(
         }
     };
     if previous != member.role {
+        rg_core::left_access::end_runs(&state.db_pools(), &[user_id], actor_id).await;
         rg_core::audit::record(
             &state.db,
             &audit_actor,
@@ -716,6 +717,7 @@ pub async fn leave_org(
     };
     match rg_core::org::remove_org_member(&state.db, org.id, user_id, user_id).await {
         Ok(()) => {
+            rg_core::left_access::end_runs(&state.db_pools(), &[user_id], user_id).await;
             rg_core::audit::record(
                 &state.db,
                 &audit_actor,
@@ -727,8 +729,46 @@ pub async fn leave_org(
                 Some(serde_json::json!({ "org_name": org.name })),
             )
             .await;
+            state.notification_hub.access_changed();
             Json(serde_json::json!({"left": true})).into_response()
         }
+        Err(error) => AppError::from(error).into_response(),
+    }
+}
+
+/// GET /api/v1/orgs/:name/members/:user_id/left-access
+///
+/// What somebody leaves in the organization and its repositories when they are
+/// removed: keys, webhooks and mirrors they set up, bots of theirs, and grants
+/// of their own on single repositories.
+#[utoipa::path(
+    get,
+    path = "/orgs/{name}/members/{user_id}/left-access",
+    tag = "Organizations",
+    params(
+        ("name" = String, Path, description = "name"),
+        ("user_id" = i64, Path, description = "user_id"),
+    ),
+    responses(
+        (status = 200, description = "`left`: what a removal with `revoke_left_access` takes \
+          along. `unattributed`: what is there without anybody's name on it, which it does not",
+          body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "Forbidden", body = serde_json::Value),
+        (status = 404, description = "Organization not found", body = serde_json::Value),
+    ),
+)]
+pub async fn org_member_leftovers(
+    State(state): State<AppState>,
+    OrgAdmin { org, .. }: OrgAdmin,
+    Path((_name, user_id)): Path<(String, i64)>,
+) -> impl IntoResponse {
+    let place = rg_core::left_access::Place::Organization {
+        id: org.id,
+        name: &org.name,
+    };
+    match rg_core::left_access::find(&state.db, place, user_id).await {
+        Ok(found) => Json(found).into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
 }
@@ -741,9 +781,13 @@ pub async fn leave_org(
     params(
         ("name" = String, Path, description = "name"),
         ("user_id" = i64, Path, description = "user_id"),
+        ("revoke_left_access" = Option<bool>, Query, description = "Also take away what the \
+          person left in the organization and its repositories (see …/left-access). Default: \
+          false"),
     ),
     responses(
-        (status = 200, description = "Deleted", body = serde_json::Value),
+        (status = 200, description = "Removed; with `revoke_left_access`, `revoked` lists what \
+          was taken away", body = serde_json::Value),
         (status = 204, description = "No content"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
@@ -757,6 +801,7 @@ pub async fn remove_org_member(
     super::auth::SudoUser(_): super::auth::SudoUser,
     headers: HeaderMap,
     Path((_name, user_id)): Path<(String, i64)>,
+    Query(query): Query<super::collaborators::RemovalQuery>,
 ) -> impl IntoResponse {
     // The organization is the *resource*, never the actor. This file used to
     // pass `&org.name` (and, on create, `&body.name`) into the actor column —
@@ -771,11 +816,24 @@ pub async fn remove_org_member(
     // Removing an owner takes away the power to dispose of the organization,
     // so it is an owner's to do, as handing it out is. Which of the two this is
     // is decided inside, on the roles as they are when the member is removed.
-    match rg_core::org::remove_org_member(&state.db, org.id, user_id, actor_id).await {
-        Ok(()) => {
+    let outcome = if query.revoke_left_access {
+        rg_core::left_access::remove_org_member(&state.db, &org, user_id, actor_id)
+            .await
+            .map(Some)
+    } else {
+        rg_core::org::remove_org_member(&state.db, org.id, user_id, actor_id)
+            .await
+            .map(|()| None)
+    };
+    match outcome {
+        Ok(revoked) => {
+            state.notification_hub.access_changed();
+            let people = rg_core::left_access::who_lost_access(user_id, revoked.as_deref());
+            rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
             let details = serde_json::json!({
                 "org_name": org.name,
-                "removed_user_id": user_id
+                "removed_user_id": user_id,
+                "revoked": revoked,
             });
             rg_core::audit::record(
                 &state.db,
@@ -798,7 +856,12 @@ pub async fn remove_org_member(
                 actor_id,
                 rg_core::collaborator::service::AccessChange::Revoked,
             );
-            Json(serde_json::json!({"removed": true})).into_response()
+            match revoked {
+                Some(revoked) => {
+                    Json(serde_json::json!({ "removed": true, "revoked": revoked })).into_response()
+                }
+                None => Json(serde_json::json!({"removed": true})).into_response(),
+            }
         }
         Err(e) => AppError::from(e).into_response(),
     }
@@ -1000,6 +1063,8 @@ pub async fn delete_team(
 
     match rg_core::org::delete_team(&state.db, team.id).await {
         Ok(()) => {
+            let people: Vec<i64> = members.iter().map(|member| member.user_id).collect();
+            rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
             for member in &members {
                 announce_membership_change(
                     &state,
@@ -1220,6 +1285,7 @@ pub async fn remove_team_member(
 
     match rg_core::org::remove_team_member(&state.db, team.id, user_id).await {
         Ok(()) => {
+            rg_core::left_access::end_runs(&state.db_pools(), &[user_id], actor_id).await;
             rg_core::audit::record(
                 &state.db,
                 &audit_actor,

@@ -215,6 +215,9 @@ pub async fn update_user(
     .await
     {
         Ok(user) => {
+            if is_active == Some(false) {
+                rg_core::left_access::end_runs(&state.db_pools(), &[user_id], current_id).await;
+            }
             let details = serde_json::json!({
                 "target_user_id": user_id,
                 "display_name": display_name_for_audit,

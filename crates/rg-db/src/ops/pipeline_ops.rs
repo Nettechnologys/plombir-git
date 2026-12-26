@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use sea_orm::sea_query::{Alias, Expr, Func, OnConflict, SimpleExpr};
 use sea_orm::*;
 
+use crate::concurrency_key::concurrency_key;
 use crate::entities::{
     job_log_chunk, pipeline, pipeline_concurrency_lock, pipeline_job, pipeline_stage,
 };
@@ -104,6 +105,7 @@ pub async fn create_pipeline_row(
         trigger_type: Set(new.trigger_type.to_string()),
         triggered_by: Set(new.triggered_by),
         concurrency_group: Set(new.concurrency_group.map(str::to_string)),
+        concurrency_key: Set(new.concurrency_group.map(concurrency_key)),
         dispatch_inputs: Set(new.dispatch_inputs.map(str::to_string)),
         base_branch: Set(new.base_branch.map(str::to_string)),
         head_branch: Set(new.head_branch.map(str::to_string)),
@@ -1632,7 +1634,9 @@ async fn first_runnable(
 /// `canceled` holds its jobs back, and so does a pipeline that has left
 /// `pending`/`running`. Those are filtered here rather than per job afterwards
 /// so the poll reads only rows it may hand out; what is left for Rust is the
-/// stage order, which needs the job's sibling stages.
+/// stage order, which needs the job's sibling stages. A pipeline that waits for
+/// its concurrency group holds every job back (`pipeline_concurrency_ops`); the
+/// claim need not ask again, because a turn that has come is not taken back.
 ///
 /// The `(status, runner_id)` index on `pipeline_jobs` lets the engine start
 /// from the handful of pending jobs instead of walking every pipeline the
@@ -1677,6 +1681,7 @@ pub(crate) fn active_pending_jobs_query(repo_id: i64) -> Select<pipeline_job::En
             "waiting_approval",
             "canceled",
         ]))
+        .filter(crate::ops::pipeline_concurrency_ops::has_its_turn())
         .order_by_asc(pipeline_job::Column::Id)
 }
 
@@ -2461,7 +2466,7 @@ pub async fn acquire_pipeline_concurrency_lock(
     pipeline_concurrency_lock::Entity::insert(pipeline_concurrency_lock::ActiveModel {
         id: NotSet,
         repo_id: Set(repo_id),
-        group_name: Set(group.to_string()),
+        group_name: Set(concurrency_key(group)),
         touched_at: Set(now),
     })
     .on_conflict(
@@ -2524,6 +2529,9 @@ pub async fn count_active_pipelines(db: &DatabaseConnection, repo_id: i64) -> Re
 /// cancelled. `Column::ConcurrencyGroup.eq(group)` is already `NULL`-safe in SQL
 /// — `NULL = 'x'` is unknown, not true — but the guarantee is stated here
 /// because it is the half of the fix that prevents *over*-cancelling.
+///
+/// Two spellings of one group have one [`concurrency_key`], which is what is
+/// compared.
 pub async fn find_active_pipelines_by_group(
     db: &impl ConnectionTrait,
     repo_id: i64,
@@ -2531,7 +2539,7 @@ pub async fn find_active_pipelines_by_group(
 ) -> Result<Vec<pipeline::Model>> {
     pipeline::Entity::find()
         .filter(pipeline::Column::RepoId.eq(repo_id))
-        .filter(pipeline::Column::ConcurrencyGroup.eq(group))
+        .filter(pipeline::Column::ConcurrencyKey.eq(concurrency_key(group)))
         .filter(pipeline::Column::Status.is_in([
             "pending",
             "running",
@@ -2542,6 +2550,25 @@ pub async fn find_active_pipelines_by_group(
         .all(db)
         .await
         .context("db: find active pipelines by concurrency group")
+}
+
+/// Whether a push of `commit_sha` to `ref_name` has had its pipeline, whatever
+/// became of it.
+pub async fn push_pipeline_exists(
+    db: &impl ConnectionTrait,
+    repo_id: i64,
+    ref_name: &str,
+    commit_sha: &str,
+) -> Result<bool> {
+    Ok(pipeline::Entity::find()
+        .filter(pipeline::Column::RepoId.eq(repo_id))
+        .filter(pipeline::Column::CommitSha.eq(commit_sha))
+        .filter(pipeline::Column::RefName.eq(ref_name))
+        .filter(pipeline::Column::TriggerType.eq("push"))
+        .one(db)
+        .await
+        .context("db: look for the push pipeline of a commit")?
+        .is_some())
 }
 
 /// Find active pipelines on a specific git ref (branch/tag).
@@ -2626,6 +2653,17 @@ pub async fn cancel_pipeline_chain_in_transaction(
     settle_pipeline_chain_in_transaction(db, pipeline_id, "canceled", None).await
 }
 
+/// Cancel, through the caller's transaction, a pipeline that never got its
+/// turn. `reason` goes to the log of each of its jobs, where a person looks for
+/// why nothing ran.
+pub(crate) async fn cancel_waiting_pipeline_in_transaction(
+    db: &impl ConnectionTrait,
+    pipeline_id: i64,
+    reason: &str,
+) -> Result<bool> {
+    settle_pipeline_chain_in_transaction(db, pipeline_id, "canceled", Some(reason)).await
+}
+
 /// Settle a pipeline graph that never got to run, as one transition.
 ///
 /// The runner reaches this when the reason for the work is gone before any of
@@ -2681,39 +2719,100 @@ pub async fn fail_pipeline_chain(
 /// left exactly as it is and the call answers `false`. That is what makes a
 /// replay — a second cancellation, a runner retried after its first failure —
 /// harmless rather than a second set of writes over somebody else's verdict.
+///
+/// Every row is read under its lock, the pipeline first, then its stages and
+/// their jobs, each by id: the order they are written in and every other
+/// transition of the graph locks them in. The lock is not only against others.
+/// On MySQL a plain read answers from the snapshot the caller's transaction
+/// took with its first one, where a graph published since is not there; only a
+/// locking read sees it (card_6a3d63af7ea7). So nothing here reads a row any
+/// other way, the writes included.
 async fn settle_pipeline_chain_in_transaction(
     db: &impl ConnectionTrait,
     pipeline_id: i64,
     status: &str,
     log: Option<&str>,
 ) -> Result<bool> {
-    let pipeline_model = match get_pipeline(db, pipeline_id).await? {
-        Some(p) => p,
-        None => return Ok(false),
-    };
-
-    if !is_active_pipeline_work(&pipeline_model.status) {
+    let pipeline = pipeline::Entity::find_by_id(pipeline_id)
+        .lock_exclusive()
+        .one(db)
+        .await
+        .context("db: lock the pipeline to settle")?;
+    if !pipeline.is_some_and(|pipeline| is_active_pipeline_work(&pipeline.status)) {
         return Ok(false);
     }
+    let stages: Vec<i64> = pipeline_stage::Entity::find()
+        .select_only()
+        .column(pipeline_stage::Column::Id)
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .order_by_asc(pipeline_stage::Column::Id)
+        .lock_exclusive()
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: lock the stages of the pipeline to settle")?;
+    let jobs: Vec<(i64, String)> = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .column(pipeline_job::Column::Status)
+        .filter(pipeline_job::Column::StageId.is_in(stages.iter().copied()))
+        .order_by_asc(pipeline_job::Column::Id)
+        .lock_exclusive()
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: lock the jobs of the pipeline to settle")?;
+    let active_jobs: Vec<i64> = jobs
+        .into_iter()
+        .filter(|(_, status)| is_active_pipeline_work(status))
+        .map(|(id, _)| id)
+        .collect();
 
-    let now = Some(chrono::Utc::now().naive_utc());
-
-    let stages = list_stages_by_pipeline(db, pipeline_id).await?;
-    for stage in &stages {
-        let jobs = list_jobs_by_stage(db, stage.id).await?;
-        for job in &jobs {
-            if is_active_pipeline_work(&job.status) {
-                update_job_result(db, job.id, status, None, log, None, now).await?;
-            }
-        }
-
-        if is_active_pipeline_work(&stage.status) {
-            update_stage_status(db, stage.id, status, None, now).await?;
-        }
+    let now = chrono::Utc::now().naive_utc();
+    let mut settled = pipeline_job::Entity::update_many()
+        .col_expr(pipeline_job::Column::Status, Expr::value(status))
+        .col_expr(
+            pipeline_job::Column::ExitCode,
+            Expr::value(Option::<i32>::None),
+        )
+        .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now))
+        .col_expr(pipeline_job::Column::FinishedAt, Expr::value(now));
+    if let Some(log) = log {
+        settled = settled
+            .col_expr(pipeline_job::Column::Log, Expr::value(log))
+            .col_expr(
+                pipeline_job::Column::LogLength,
+                Expr::value(i64::try_from(log.chars().count())?),
+            );
     }
-
-    update_pipeline_status(db, pipeline_id, status, None, now).await?;
-
+    settled
+        .filter(pipeline_job::Column::Id.is_in(active_jobs.iter().copied()))
+        .exec(db)
+        .await
+        .context("db: settle the jobs of a pipeline")?;
+    if log.is_some() {
+        // As in `settle_job_if_active`: the column is the whole log now.
+        job_log_chunk::Entity::delete_many()
+            .filter(job_log_chunk::Column::JobId.is_in(active_jobs))
+            .exec(db)
+            .await
+            .context("db: delete the streamed logs a settled pipeline replaced")?;
+    }
+    pipeline_stage::Entity::update_many()
+        .col_expr(pipeline_stage::Column::Status, Expr::value(status))
+        .col_expr(pipeline_stage::Column::FinishedAt, Expr::value(now))
+        .filter(pipeline_stage::Column::Id.is_in(stages))
+        .filter(pipeline_stage::Column::Status.is_in(ACTIVE_WORK_STATUSES))
+        .exec(db)
+        .await
+        .context("db: settle the stages of a pipeline")?;
+    pipeline::Entity::update_many()
+        .col_expr(pipeline::Column::Status, Expr::value(status))
+        .col_expr(pipeline::Column::FinishedAt, Expr::value(now))
+        .filter(pipeline::Column::Id.eq(pipeline_id))
+        .exec(db)
+        .await
+        .context("db: settle a pipeline")?;
     Ok(true)
 }
 

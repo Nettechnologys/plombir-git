@@ -285,6 +285,35 @@ pub async fn find_by_org_and_name(
     Ok(exactly_named(candidates, name))
 }
 
+/// The live repository `name` of one namespace, as [`find_by_org_and_name`] and
+/// [`find_personal_by_owner_and_name`] find it, once every transaction that may
+/// be creating it is decided ([`crate::find_decided`]).
+pub async fn find_decided_in_namespace(
+    db: &DatabaseConnection,
+    owner_id: i64,
+    org_id: Option<i64>,
+    name: &str,
+) -> Result<Option<Repo>> {
+    let namespace = match org_id {
+        Some(org_id) => Condition::all().add(repository::Column::OrgId.eq(org_id)),
+        None => Condition::all()
+            .add(repository::Column::OwnerId.eq(owner_id))
+            .add(repository::Column::OrgId.is_null()),
+    };
+    // For the wait only. What it finds can be spelled in another case.
+    crate::find_decided::<RepoEntity>(
+        db,
+        namespace
+            .add(repository::Column::Name.eq(name))
+            .add(repository::Column::DeletedAt.is_null()),
+    )
+    .await?;
+    match org_id {
+        Some(org_id) => find_by_org_and_name(db, org_id, name).await,
+        None => find_personal_by_owner_and_name(db, owner_id, name).await,
+    }
+}
+
 /// The live repository of one namespace whose name is `name` in any case —
 /// `org_id` for an organization, `owner_id`'s personal account otherwise.
 ///
@@ -529,23 +558,11 @@ pub async fn create(db: &DatabaseConnection, model: RepoActiveModel) -> Result<R
     create_with_lfs_objects(db, model, Vec::new()).await
 }
 
-/// The `COMMIT` of a transaction was sent and answered with an error, so its
-/// rows may be there: the server can have committed and lost the connection
-/// before it said so. Found on an error with `is::<CommitOutcomeUnknown>()`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CommitOutcomeUnknown;
-
-impl std::fmt::Display for CommitOutcomeUnknown {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("it is not known whether the transaction was committed")
-    }
-}
-
 /// [`create`] a repository together with the LFS objects it already stores,
 /// as `(oid, size)`. Nobody can find the repository without all of them, so
 /// nobody can fork it, or pull from it, half filled (card_a4d189b0974c).
 ///
-/// An error that is not [`CommitOutcomeUnknown`] leaves no row.
+/// An error that is not [`crate::CommitOutcomeUnknown`] leaves no row.
 pub async fn create_with_lfs_objects(
     db: &DatabaseConnection,
     model: RepoActiveModel,
@@ -618,11 +635,7 @@ async fn create_once(
         })
         .collect();
     super::lfs_object_ops::insert_many(&transaction, objects).await?;
-    transaction
-        .commit()
-        .await
-        .context("db: commit create repo")
-        .context(CommitOutcomeUnknown)?;
+    crate::commit_transaction(transaction, "db: commit create repo").await?;
     Ok(repo)
 }
 

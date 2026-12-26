@@ -90,6 +90,12 @@
 //! move, until a pass or the next operation on that repository settles it. No
 //! operation begins on a repository whose entry is still there.
 //!
+//! A request that lives on and only lost the answer to its `COMMIT` is in the same
+//! place. The error says so ([`rg_db::CommitOutcomeUnknown`]), and whoever gets it
+//! takes no bytes away and puts none back: a deletion asks for its row
+//! ([`row_deletion`]), and a publication leaves its entry to the next start
+//! ([`left_for_recovery`]).
+//!
 //! Repository and attachment creation are the inverse operations. They publish
 //! a final path or blob before they can insert the row, so an interrupted create
 //! leaves bytes to discard rather than bytes to restore. A marker alone cannot
@@ -97,7 +103,8 @@
 //! before the marker write. Creation entries therefore carry the database key,
 //! and the pass keeps the bytes whenever that live row exists. They hold no
 //! lock, so they are judged by age as well, and only at a start. Only a
-//! successful database read proving the row absent authorises removal.
+//! successful database read proving the row absent authorises removal, and it
+//! waits for whoever may still be inserting that row ([`rg_db::find_decided`]).
 //!
 //! A repository path needs one more read. Blob keys and cache paths are private
 //! to the request that wrote them, but `<namespace>/<name>.git` is spelled from
@@ -106,7 +113,7 @@
 //! repository there — whoever owns it — keeps its directory.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -115,6 +122,7 @@ use serde::{Deserialize, Serialize};
 use crate::blob_storage::{BlobKey, BlobStorage, LocalBlobStorage};
 use crate::operation_lock::{self, OperationLock, Subject};
 use rg_db::entities::repository::Entity as Repository;
+use sea_orm::{EntityTrait, PrimaryKeyTrait};
 
 /// How long an operation that holds no [`operation_lock`] must have gone
 /// unfinished before the pass at start acts on it: an upload, a creation, the
@@ -204,6 +212,12 @@ pub enum StagedBytes {
         owner_id: i64,
         org_id: Option<i64>,
         name: String,
+        /// The keys under which a fork stores copies of its source's LFS
+        /// objects, see [`record_lfs_copies`]. They go before the directory
+        /// does: it is what keeps the name, and these keys with it, from
+        /// everybody else.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lfs_objects: Vec<String>,
     },
     /// A final attachment blob published before its metadata row was inserted.
     AttachmentCreation { blob_key: String },
@@ -264,6 +278,7 @@ impl StagedBytes {
             owner_id,
             org_id,
             name: name.to_string(),
+            lfs_objects: Vec::new(),
         })
     }
 
@@ -508,6 +523,30 @@ pub async fn open_repository_creation(
     .await
 }
 
+/// Add to the entry of a fork the keys it is about to copy its source's LFS
+/// objects to. The rows of these objects come with the row of the fork, so a
+/// copy that was made for nothing is found by this entry or by nobody.
+///
+/// Before the first copy, like every entry: one that cannot be recorded is not
+/// made.
+pub(crate) async fn record_lfs_copies(
+    storage: &dyn BlobStorage,
+    creation_id: &str,
+    keys: &[BlobKey],
+) -> anyhow::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut entry = read_entry_if_there(storage, &journal_key(creation_id)?)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the recovery entry of repository {creation_id} is gone"))?;
+    let [StagedBytes::RepositoryCreation { lfs_objects, .. }] = entry.staged.as_mut_slice() else {
+        anyhow::bail!("recovery entry {creation_id} is not of a repository creation");
+    };
+    lfs_objects.extend(keys.iter().map(ToString::to_string));
+    write_entry(storage, &entry).await
+}
+
 /// Declare a final attachment blob immediately before publishing it.
 ///
 /// Like repository creation, recovery cannot decide from a commit marker
@@ -612,16 +651,24 @@ async fn declare(
         repo_id,
         locked: crate::operation_lock::is_held(),
     };
-    let body = serde_json::to_vec(&entry).map_err(|error| {
+    write_entry(storage, &entry).await
+}
+
+async fn write_entry(
+    storage: &dyn BlobStorage,
+    entry: &DeletionJournalEntry,
+) -> anyhow::Result<()> {
+    let body = serde_json::to_vec(entry).map_err(|error| {
         anyhow::anyhow!("failed to serialize a deletion journal entry: {error}")
     })?;
     storage
-        .put(&journal_key(deletion_id)?, &body)
+        .put(&journal_key(&entry.deletion_id)?, &body)
         .await
         .map_err(|error| {
             anyhow::Error::new(error).context(format!(
-                "failed to record the deletion journal entry of {what} — its bytes were left in \
-                 the live namespace rather than moved aside unrecorded"
+                "failed to record the deletion journal entry of {} — its bytes were left in the \
+                 live namespace rather than moved aside unrecorded",
+                entry.what
             ))
         })?;
     Ok(())
@@ -944,6 +991,17 @@ async fn run_pass(
     };
     let storage = journal_at(repo_root);
     let mut report = settle_journal(&storage, Some(db), &mut pass).await;
+    let bound = match mode {
+        Mode::Alone => Some(Duration::ZERO),
+        Mode::Start(bound) => Some(bound),
+        Mode::Between => None,
+    };
+    if let Some(bound) = bound {
+        remove_abandoned_stagings(repo_root, bound).await;
+        let copies = crate::attachment::settle_deletion_copies(db, repo_root, bound).await;
+        report.restored += copies.restored;
+        report.failed += copies.failed;
+    }
     // After the entries: one that was settled no longer speaks for its lease.
     match release_abandoned_transfer_leases(&storage, db, &mut pass).await {
         Ok(released) => report.released_leases += released,
@@ -1221,6 +1279,78 @@ struct Undecided;
 /// dropped: a conflict, say, would be told to the client as a refusal.
 pub(crate) fn undecided(error: &anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!("{error:#}").context(Undecided)
+}
+
+/// Whether a publication that failed with `error` has to keep its bytes, and the
+/// journal entry `creation_id` with them.
+///
+/// The row that names them may be there, or on its way: the `COMMIT` was sent and
+/// its answer was lost. Asking right now would get the answer of a database that
+/// has just failed to give one, so the entry is what asks, at the next start.
+pub(crate) fn left_for_recovery(error: &anyhow::Error, what: &str, creation_id: &str) -> bool {
+    if !error.is::<rg_db::CommitOutcomeUnknown>() {
+        return false;
+    }
+    tracing::error!(
+        what,
+        creation_id,
+        error = %format!("{error:#}"),
+        "it is not known whether the row of a publication was saved; its bytes were left in \
+         place for the recovery pass of the next start"
+    );
+    true
+}
+
+/// What became of a row that was to be deleted, and with it of the bytes that
+/// were set aside for the deletion.
+pub enum RowDeletion {
+    /// The row is gone, and so may the bytes be. `false` when there was none
+    /// to delete: somebody else's deletion took it.
+    Deleted(bool),
+    /// The row is as it was, and the error says why. The bytes go back.
+    Refused(anyhow::Error),
+    /// It could be either. Nothing moves, and the journal entry stays.
+    Undecided(anyhow::Error),
+}
+
+/// What the `answer` to the deletion of row `id` says about it.
+///
+/// An error does not say that the row is still there when it comes from the
+/// `COMMIT`. Bytes put back for a deleted row are named by nothing and never
+/// found again, so such an answer is followed by the question itself. No other
+/// writer may bring the row back meanwhile, which no one can: ids are not
+/// reused.
+pub async fn row_deletion<E>(
+    db: &rg_db::DatabaseConnection,
+    id: i64,
+    answer: anyhow::Result<bool>,
+) -> RowDeletion
+where
+    E: EntityTrait,
+    E::PrimaryKey: PrimaryKeyTrait<ValueType = i64>,
+{
+    let error = match answer {
+        Ok(deleted) => return RowDeletion::Deleted(deleted),
+        Err(error) => error,
+    };
+    if !error.is::<rg_db::CommitOutcomeUnknown>() {
+        return RowDeletion::Refused(error);
+    }
+    match rg_db::read_decided::<E>(db, id).await {
+        Ok(None) => RowDeletion::Deleted(true),
+        Ok(Some(_)) => RowDeletion::Refused(error),
+        Err(unanswered) => {
+            tracing::error!(
+                table = E::default().table_name(),
+                id,
+                error = %format!("{error:#}"),
+                unanswered = %format!("{unanswered:#}"),
+                "the deletion of a row ended with an error, and the database does not say whether \
+                 it was made; the bytes set aside for it stay there until recovery"
+            );
+            RowDeletion::Undecided(undecided(&error))
+        }
+    }
 }
 
 /// Whether the operation that failed with `error` left bytes where only its
@@ -1527,7 +1657,7 @@ async fn settle_creation(
             Settled::Kept
         }
         Ok(false) if is_repository => {
-            if discard_uncommitted_repository_creation(entry).await {
+            if discard_uncommitted_repository_creation(storage, entry).await {
                 Settled::DiscardedCreation
             } else {
                 Settled::Failed
@@ -1797,14 +1927,13 @@ async fn repository_creation_exists(
         owner_id,
         org_id,
         name,
+        ..
     }] = entry.staged.as_slice()
     else {
         anyhow::bail!("repository creation journal entry has an invalid payload");
     };
-    let repository = match org_id {
-        Some(org_id) => rg_db::ops::repo_ops::find_by_org_and_name(db, *org_id, name).await?,
-        None => rg_db::ops::repo_ops::find_personal_by_owner_and_name(db, *owner_id, name).await?,
-    };
+    let repository =
+        rg_db::ops::repo_ops::find_decided_in_namespace(db, *owner_id, *org_id, name).await?;
     if repository.is_some() {
         return Ok(true);
     }
@@ -1921,8 +2050,14 @@ async fn package_file_creation_exists(
     rg_db::ops::package_file_ops::exists_by_storage_path(db, blob_key).await
 }
 
-async fn discard_uncommitted_repository_creation(entry: &DeletionJournalEntry) -> bool {
-    let [StagedBytes::RepositoryCreation { path, .. }] = entry.staged.as_slice() else {
+async fn discard_uncommitted_repository_creation(
+    storage: &dyn BlobStorage,
+    entry: &DeletionJournalEntry,
+) -> bool {
+    let [StagedBytes::RepositoryCreation {
+        path, lfs_objects, ..
+    }] = entry.staged.as_slice()
+    else {
         return false;
     };
     let path = Path::new(path);
@@ -1949,6 +2084,12 @@ async fn discard_uncommitted_repository_creation(entry: &DeletionJournalEntry) -
         );
         return false;
     }
+    // While the directory is there nobody else can have the name. Once it is
+    // gone these keys can be somebody's, which is also why an entry without a
+    // directory leaves them alone.
+    if !discard_lfs_copies(storage, entry, lfs_objects).await {
+        return false;
+    }
     match operation_lock::remove_dir_all(path).await {
         Ok(()) => {
             tracing::info!(
@@ -1970,6 +2111,33 @@ async fn discard_uncommitted_repository_creation(entry: &DeletionJournalEntry) -
             false
         }
     }
+}
+
+/// Remove the LFS objects copied for a fork that was not made, and answer
+/// whether none is left.
+async fn discard_lfs_copies(
+    storage: &dyn BlobStorage,
+    entry: &DeletionJournalEntry,
+    keys: &[String],
+) -> bool {
+    let mut all_gone = true;
+    for key in keys {
+        let deleted = match BlobKey::new(key) {
+            Ok(key) => storage.delete(&key).await.map_err(anyhow::Error::from),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = deleted {
+            tracing::warn!(
+                deletion_id = entry.deletion_id,
+                what = entry.what,
+                key,
+                error = %format!("{error:#}"),
+                "failed to remove an LFS object copied for a fork that was not made"
+            );
+            all_gone = false;
+        }
+    }
+    all_gone
 }
 
 async fn discard_uncommitted_publication(
@@ -2237,6 +2405,66 @@ async fn restore_path(entry: &DeletionJournalEntry, live: &Path, staged: &Path) 
 /// Where the bytes of a repository being deleted are kept, as
 /// `<repository>/<deletion>/<what they are>`.
 const REPOSITORY_STAGING: &str = "_deleted/repositories";
+
+/// Remove the directories of repository deletions that hold nothing and have not
+/// been touched for `older_than`. Older versions left them, and no journal entry
+/// names them. One that cannot be read or removed is only listed to the operator
+/// for longer.
+async fn remove_abandoned_stagings(repo_root: &Path, older_than: Duration) {
+    for root in [repo_root.to_path_buf(), repo_root.join("_oci_uploads")] {
+        let staging = root.join(REPOSITORY_STAGING);
+        let abandoned =
+            tokio::task::spawn_blocking(move || remove_empty_stagings(&staging, older_than)).await;
+        for deletion in abandoned.unwrap_or_default() {
+            tracing::info!(path = %deletion.display(), "removed the empty directory of a deletion");
+            remove_emptied_staging(&deletion).await;
+        }
+    }
+}
+
+/// Remove what [`remove_abandoned_stagings`] is after, and name it.
+fn remove_empty_stagings(staging: &Path, older_than: Duration) -> Vec<PathBuf> {
+    let directories = |of: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(of)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect()
+    };
+    directories(staging)
+        .into_iter()
+        .flat_map(|repository| directories(&repository))
+        .filter(|deletion| {
+            let mut tree = Vec::new();
+            matches!(empty_tree(deletion, older_than, &mut tree), Ok(true))
+                && tree
+                    .iter()
+                    .all(|directory| std::fs::remove_dir(directory).is_ok())
+        })
+        .collect()
+}
+
+/// Whether there are only directories below `directory`, each untouched for
+/// `older_than`. Collects them, the innermost first.
+fn empty_tree(
+    directory: &Path,
+    older_than: Duration,
+    tree: &mut Vec<PathBuf>,
+) -> std::io::Result<bool> {
+    if !is_older_than(directory.metadata()?.modified()?.into(), older_than) {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || !empty_tree(&entry.path(), older_than, tree)? {
+            return Ok(false);
+        }
+    }
+    tree.push(directory.to_path_buf());
+    Ok(true)
+}
 
 /// Remove the directories that `vacated`, bytes of a deleted repository, was the
 /// last thing in. An empty one named by a deletion is listed to the operator as
@@ -3515,6 +3743,65 @@ mod tests {
             1,
             "a DB error must leave the only durable name of the blob intact"
         );
+    }
+
+    /// Versions before this one left the directory of a deletion behind once its
+    /// bytes were gone, and no journal entry names it any more.
+    #[tokio::test]
+    async fn the_empty_directory_of_an_old_deletion_goes_with_the_next_start() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, _) = repository_db().await;
+        let backdate = |path: &Path| {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - AN_HOUR_AND_A_HALF)
+                .unwrap();
+        };
+        for staging in [
+            "_deleted/repositories",
+            "_oci_uploads/_deleted/repositories",
+        ] {
+            let staging = root.path().join(staging);
+            let empty = staging.join("7/11111111111111111111111111111111");
+            let nested = staging.join("8/22222222222222222222222222222222");
+            let holding = staging.join("8/33333333333333333333333333333333");
+            let young = staging.join("9/44444444444444444444444444444444");
+            for directory in [&empty, &nested.join("artifacts/jobs"), &young] {
+                std::fs::create_dir_all(directory).unwrap();
+            }
+            write_file(&holding.join("packages/demo.tgz"), "bytes");
+            std::fs::create_dir_all(holding.join("lfs")).unwrap();
+            for directory in [
+                &empty,
+                &nested.join("artifacts/jobs"),
+                &nested.join("artifacts"),
+                &nested,
+                &holding.join("packages"),
+                &holding.join("lfs"),
+                &holding,
+            ] {
+                backdate(directory);
+            }
+
+            let report =
+                recover_interrupted_storage_at(&db, root.path(), INTERRUPTED_DELETION_AGE).await;
+
+            assert_eq!(report, RecoveryReport::default());
+            assert!(!empty.exists(), "an old empty directory stayed");
+            assert!(!staging.join("7").exists(), "so did the one it was in");
+            assert!(!nested.exists(), "an old tree without a file stayed");
+            assert!(holding.join("packages/demo.tgz").exists());
+            assert!(
+                holding.join("lfs").exists(),
+                "a deletion with bytes is whole"
+            );
+            assert!(young.exists(), "another server can be about to fill it");
+
+            recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await;
+
+            assert!(!young.exists(), "nobody else is here to fill it");
+            assert!(holding.join("packages/demo.tgz").exists());
+        }
     }
 
     /// The cache variant of the post-write/pre-upsert crash: the final archive

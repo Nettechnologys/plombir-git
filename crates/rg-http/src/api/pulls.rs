@@ -121,11 +121,13 @@ pub struct UpdatePrRequest {
     pub draft: Option<bool>,
 }
 
-/// The optional body of `POST …/pulls/{number}/ci-approval`.
+/// The body of `POST …/pulls/{number}/ci-approval`.
 #[derive(Deserialize)]
 pub struct ApproveCiRequest {
     /// The full SHA of the head the approver reviewed. When it is not the pull
-    /// request's head any more the answer is `409` and nothing is approved.
+    /// request's head any more the answer is `409`, and `400` without it;
+    /// nothing is approved either way. Optional here so that the refusal can say
+    /// what to send.
     #[serde(default)]
     pub head_sha: Option<String>,
 }
@@ -139,12 +141,21 @@ pub struct MergePrRequest {
     /// needs it (card_2060696224ff).
     #[serde(default)]
     pub delete_head_branch: bool,
+    /// The full SHA of the head whoever merges has seen. `sha` is what GitHub
+    /// calls it. Without it the current head is meant.
+    #[serde(default, alias = "sha")]
+    pub head_sha: Option<String>,
 }
 
+/// What `PUT …/auto-merge` and `PUT …/merge-queue` take.
 #[derive(Deserialize)]
 pub struct EnableAutoMergeRequest {
     /// merge / squash / rebase
     pub strategy: String,
+    /// The full SHA of the head whoever asks for the merge has seen. Without it
+    /// the current head is meant.
+    #[serde(default)]
+    pub head_sha: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -750,11 +761,13 @@ pub async fn compare(
         ("name" = String, Path, description = "name"),
         ("number" = i64, Path, description = "number"),
     ),
-    request_body(content = serde_json::Value),
+    request_body(content = serde_json::Value,
+        description = "`strategy` (`merge`, `squash` or `rebase`). Optional: `delete_head_branch`, and `head_sha` (or `sha`), the full id of the head commit you have seen. Send it: if somebody pushes after you looked, the answer is `409` instead of a merge of commits nobody read. Without it the head at the time of the request is taken"),
     responses(
-        (status = 201, description = "Created", body = serde_json::Value),
-        (status = 400, description = "Bad request", body = serde_json::Value),
+        (status = 200, description = "Merged", body = serde_json::Value),
+        (status = 400, description = "Bad request, or `head_sha` is not a full commit id", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 409, description = "The pull request is not in a state to be merged, or its head is not `head_sha` any more (`error.reason` is `head_moved`)", body = serde_json::Value),
         (status = 413, description = "The LFS objects a fork pull request brings do not fit the base repository's `[limits].repo_quota_mb` budget", body = serde_json::Value),
     ),
 )]
@@ -826,6 +839,13 @@ pub async fn merge_pr(
     {
         return AppError::from(e).into_response();
     }
+    // Before the rules: they would judge a commit the caller did not mean. A pull
+    // request that is over is refused for that below, whatever the request says.
+    if matches!(pr.state.as_str(), "open" | "merging") {
+        if let Err(e) = rg_core::pull_request::check_seen_head(&pr, req.head_sha.as_deref()) {
+            return AppError::from(e).into_response();
+        }
+    }
     if let Err(e) = rg_core::branch_protection::service::check_merge_allowed(
         &state.db,
         &state.repo_root,
@@ -847,6 +867,7 @@ pub async fn merge_pr(
     // it asked for along (F76).
     let operation_state = state.clone();
     let delete_head_branch = req.delete_head_branch;
+    let seen_head = req.head_sha;
     let merged = state
         .tracked_ref_operation(async move {
             let state = operation_state;
@@ -861,14 +882,11 @@ pub async fn merge_pr(
                 number,
                 actor_id,
                 strategy,
-                // The REST path pins nothing *of its own*: a person pressed
-                // "merge" on the pull request, and what they asked to merge is
-                // the branch as it stands. Where a protected base branch is
-                // involved that is not the last word — `merge_pr` pins the head
-                // its protection check judged, so a row still lagging the branch
-                // answers `409` instead of merging a commit whose approvals and
-                // status checks belong to an earlier one (card_9ff26bb95dc9).
-                None,
+                // What the person saw, when the request says it: a row still
+                // lagging a push answers `409`, and so does a push that lands
+                // from here on (card_9ff26bb95dc9, card_c9e98b4c8bf4). When it
+                // does not, `merge_pr` reads the branch once and stays with it.
+                seen_head.as_deref(),
                 Some(&state.delivery_tracker),
                 &state.storage_limits,
             )
@@ -962,13 +980,19 @@ async fn delete_head_branch_of_merged(
     put,
     path = "/repos/{owner}/{name}/pulls/{number}/auto-merge",
     tag = "Pull Requests",
-    request_body(content = serde_json::Value),
+    request_body(content = serde_json::Value,
+        description = "`strategy` (`merge`, `squash` or `rebase`). Optional: `head_sha`, the full id of the head commit you have seen. Send it: if somebody pushes after you looked, the answer is `409` instead of a merge of commits nobody read. Without it the head at the time of the request is taken"),
     params(
         ("owner" = String, Path),
         ("name" = String, Path),
         ("number" = i64, Path),
     ),
-    responses((status = 200, body = serde_json::Value), (status = 403, body = serde_json::Value))
+    responses(
+        (status = 200, body = serde_json::Value),
+        (status = 400, description = "Bad request, or `head_sha` is not a full commit id", body = serde_json::Value),
+        (status = 403, body = serde_json::Value),
+        (status = 409, description = "The pull request is closed or a draft, or its head is not `head_sha` any more (`error.reason` is `head_moved`)", body = serde_json::Value),
+    )
 )]
 pub async fn enable_auto_merge(
     State(state): State<AppState>,
@@ -1025,6 +1049,7 @@ pub async fn enable_auto_merge(
     // between the two, the pull request would wait for an event that has
     // already happened, and cut after the merge it would owe its hooks (F76).
     let operation_state = state.clone();
+    let seen_head = req.head_sha;
     let evaluated = state
         .tracked_ref_operation(async move {
             let state = operation_state;
@@ -1032,7 +1057,13 @@ pub async fn enable_auto_merge(
             // `Conflict` and answer 409; an unknown PR is 404; the update behind
             // them is ours.
             let enabled = rg_core::pull_request::enable_auto_merge(
-                &state.db, &owner, &repo, number, strategy, actor_id,
+                &state.db,
+                &owner,
+                &repo,
+                number,
+                strategy,
+                actor_id,
+                seen_head.as_deref(),
             )
             .await?;
             match rg_core::pull_request::try_auto_merge(
@@ -1120,13 +1151,14 @@ pub async fn disable_auto_merge(
         ("name" = String, Path),
         ("number" = i64, Path),
     ),
-    request_body(content = Option<serde_json::Value>,
-        description = "Optional `{\"head_sha\": \"<full sha>\"}`: the head the approver reviewed. Without it the current head is approved"),
+    request_body(content = serde_json::Value,
+        description = "`{\"head_sha\": \"<full sha>\"}`: the head the approver reviewed"),
     responses(
         (status = 200, description = "CI approved for the PR's current head", body = serde_json::Value),
+        (status = 400, description = "No `head_sha`, or the pull request has no head commit", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Write access or a human approver is required", body = serde_json::Value),
-        (status = 409, description = "The pull request is not open, its head is not the `head_sha` given, or it moved while the approval was being recorded", body = serde_json::Value),
+        (status = 409, description = "The pull request is not open, or its head is not the `head_sha` given any more (`error.reason` is `head_moved`)", body = serde_json::Value),
     ),
 )]
 /// POST /api/v1/repos/:owner/:name/pulls/:number/ci-approval
@@ -1138,9 +1170,9 @@ pub async fn disable_auto_merge(
 ///
 /// A human with `RepoWrite`, not the PR author: the whole point is that somebody
 /// already trusted to write here has looked at the diff. The approval is recorded
-/// against the head commit, so it does not survive the next push — and against
-/// the `head_sha` the body names, when it names one, so a push that lands while
-/// the person reads is not approved in place of what they read.
+/// against the head commit, so it does not survive the next push — and only if
+/// that is the `head_sha` the body names, so a push that lands while the person
+/// reads is not approved in place of what they read.
 pub async fn approve_pr_ci(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
@@ -1199,8 +1231,9 @@ pub async fn approve_pr_ci(
             (StatusCode::OK, Json(approved)).into_response()
         }
         // A PR that is not open and a head that moved under the approver, or
-        // is not the one they reviewed, are all `Conflict` → 409 — state the caller can wait out; a PR with no
-        // head commit to approve is `InvalidRequest` → 400; the reload behind
+        // is not the one they reviewed, are all `Conflict` → 409 — state the
+        // caller can wait out; a PR with no head commit to approve and a request
+        // that does not name one are `InvalidRequest` → 400; the reload behind
         // them is ours and stays a 5xx.
         Err(error) => AppError::from(error).into_response(),
     }
@@ -1251,13 +1284,15 @@ pub async fn list_merge_queue(
     put,
     path = "/repos/{owner}/{name}/pulls/{number}/merge-queue",
     tag = "Pull Requests",
-    request_body(content = serde_json::Value),
+    request_body(content = serde_json::Value,
+        description = "`strategy` (`merge`, `squash` or `rebase`). Optional: `head_sha`, the full id of the head commit you have seen. Send it: if somebody pushes after you looked, the answer is `409` instead of a merge of commits nobody read. Without it the head at the time of the request is taken"),
     params(("owner" = String, Path), ("name" = String, Path), ("number" = i64, Path)),
     responses(
         (status = 200, body = serde_json::Value),
+        (status = 400, description = "Bad request, or `head_sha` is not a full commit id", body = serde_json::Value),
         (status = 403, body = serde_json::Value),
         (status = 404, description = "The pull request or repository disappeared while it was being enqueued", body = serde_json::Value),
-        (status = 409, description = "The pull request is closed or a draft: state the caller can wait out, as on POST .../merge", body = serde_json::Value),
+        (status = 409, description = "The pull request is closed or a draft: state the caller can wait out, as on POST .../merge. Or its head is not `head_sha` any more (`error.reason` is `head_moved`)", body = serde_json::Value),
     )
 )]
 pub async fn enqueue_merge_queue(
@@ -1313,6 +1348,7 @@ pub async fn enqueue_merge_queue(
     // Enqueueing runs the queue, and a queue run merges, so the entry, the pass
     // and the hooks its merges owe are one operation (F76).
     let operation_state = state.clone();
+    let seen_head = req.head_sha;
     let queued = state
         .tracked_ref_operation(async move {
             let state = operation_state;
@@ -1322,6 +1358,7 @@ pub async fn enqueue_merge_queue(
                 &pr,
                 actor_id,
                 strategy,
+                seen_head.as_deref(),
             )
             .await?;
             let rg_core::pull_request::merge_queue::MergeQueueRun {

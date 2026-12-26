@@ -18,12 +18,14 @@ pub mod email_confirmation_ops;
 pub mod encryption_key_check_ops;
 pub mod import_task_ops;
 pub mod imported_assignment_ops;
+pub mod imported_object_ops;
 pub mod instance_settings_ops;
 pub mod instance_signing_key_ops;
 pub mod issue_comment_ops;
 pub mod issue_label_ops;
 pub mod issue_ops;
 pub mod label_ops;
+pub mod left_access_ops;
 pub mod lfs_lock_ops;
 pub mod lfs_object_ops;
 pub mod login_log_ops;
@@ -45,6 +47,7 @@ pub mod package_registry_ops;
 pub mod package_version_ops;
 pub mod passkey_credential_ops;
 pub mod password_reset_token_ops;
+pub mod pipeline_concurrency_ops;
 pub mod pipeline_condition_ops;
 pub mod pipeline_matrix_ops;
 pub mod pipeline_ops;
@@ -77,6 +80,7 @@ pub mod webauthn_ceremony_ops;
 pub mod webhook_ops;
 pub mod wiki_page_ops;
 pub mod wiki_revision_ops;
+pub mod withheld_push_ops;
 
 /// How far a credential's `last_used_at` may lag behind its latest use.
 ///

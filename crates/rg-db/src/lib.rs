@@ -33,7 +33,7 @@ pub mod test_support;
 pub mod token_digest;
 pub mod user_grants;
 
-pub use decided::read_decided;
+pub use decided::{commit_transaction, find_decided, read_decided, CommitOutcomeUnknown};
 pub use token_digest::token_digest;
 
 // The schema history lives in `rg-db-migration`, below this crate, so an edit
@@ -41,8 +41,8 @@ pub use token_digest::token_digest;
 // have always used.
 use rg_db_migration::serialized_user_grants;
 pub use rg_db_migration::{
-    migration_lock, migration_names, migrations, package_name_key, package_version_key,
-    prepare_sql, run_migrations,
+    concurrency_key, email_address, migration_lock, migration_names, migrations, package_name_key,
+    package_version_key, prepare_sql, run_migrations,
 };
 
 use std::any::Any;

@@ -598,6 +598,75 @@ async fn a_fork_whose_commit_was_not_confirmed_keeps_what_it_may_need() {
     );
 }
 
+/// And when the row turns out not to be there, all of the fork goes: the copies
+/// of its LFS objects have no row to be found by, so nothing else would ever
+/// take them away (card_8e7d85f9d48c).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_that_was_not_committed_is_taken_away_with_its_objects() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = fixture(directory.path()).await;
+    let payload = b"copied for a row that never came";
+    fixture.store(payload).await;
+    fixture
+        .commit("large.bin", &pointer_to(payload))
+        .await
+        .expect("commit the pointer");
+    fixture
+        .db
+        .execute_unprepared(
+            "CREATE TABLE commit_outage_parent (id INTEGER PRIMARY KEY); \
+             CREATE TABLE commit_outage (parent_id INTEGER \
+                 REFERENCES commit_outage_parent (id) DEFERRABLE INITIALLY DEFERRED); \
+             CREATE TRIGGER fork_commit_outage AFTER INSERT ON repositories \
+             WHEN NEW.origin_repo_id IS NOT NULL \
+             BEGIN INSERT INTO commit_outage VALUES (1); END;",
+        )
+        .await
+        .expect("install the fault");
+
+    let forker = person(&fixture.db, "forker").await;
+    let storage = LocalBlobStorage::new(&fixture.repo_root);
+    fixture
+        .fork("source", &fixture.repo, &forker, &storage)
+        .await
+        .expect_err("the commit failed");
+    let copy = lfs_object_key("forker", REPO, &oid_of(payload), false).unwrap();
+    assert!(
+        storage.exists(&copy).await.unwrap(),
+        "nobody knew yet whether the fork is there, and its object was gone"
+    );
+
+    fixture
+        .db
+        .execute_unprepared("DROP TRIGGER fork_commit_outage")
+        .await
+        .expect("remove the fault");
+    let report = rg_core::deletion_recovery::recover_interrupted_storage_at(
+        &fixture.db,
+        &fixture.repo_root,
+        std::time::Duration::ZERO,
+    )
+    .await;
+
+    assert_eq!(report.discarded_creations, 1, "{report:?}");
+    assert!(
+        !storage.exists(&copy).await.unwrap(),
+        "the fork is not there, and the copy of its object stayed"
+    );
+    let clone = fixture.repo_root.join(format!("forker/{REPO}.git"));
+    assert!(!clone.exists(), "the directory of the fork stayed");
+    let source = lfs_object_key("source", REPO, &oid_of(payload), false).unwrap();
+    assert!(
+        storage.exists(&source).await.unwrap(),
+        "the source lost an object of its own"
+    );
+    let forked = fixture
+        .fork("source", &fixture.repo, &forker, &storage)
+        .await
+        .expect("the fork can be made again");
+    assert!(fixture.serves("forker", forked.id, payload).await);
+}
+
 /// The other side of it: an error before the `COMMIT` leaves no row, so the
 /// fork is taken back at once and can be made again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

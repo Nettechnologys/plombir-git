@@ -273,13 +273,36 @@ pub async fn user_namespace_is_open(db: &DatabaseConnection, id: i64) -> Result<
     Ok(count > 0)
 }
 
-/// Find a user by email.
+/// Find the account whose address `email` is, however it was typed: with other
+/// capitals, spaces around it, or as `Name <address>`.
+///
+/// Every account is stored under [`crate::email_address::email_lookup_key`] of
+/// its address, except those that shared a mailbox before there was one
+/// spelling: they keep the address as they registered it, and an exact match is
+/// preferred so that typing it still finds them.
 pub async fn find_by_email(db: &DatabaseConnection, email: &str) -> Result<Option<User>> {
-    UserEntity::find()
-        .filter(user::Column::Email.eq(email))
-        .one(db)
+    let typed = email.trim();
+    let key = crate::email_address::email_lookup_key(email);
+    let mut found = UserEntity::find()
+        .filter(user::Column::Email.is_in([typed, key.as_str()]))
+        .order_by_asc(user::Column::Id)
+        .all(db)
         .await
-        .context("db: find user by email")
+        .context("db: find user by email")?;
+    let best = found
+        .iter()
+        .position(|user| user.email == typed)
+        .or_else(|| found.iter().position(|user| user.email == key))
+        // The column's own collation found it: MySQL's may ignore accents.
+        .unwrap_or(0);
+    Ok((!found.is_empty()).then(|| found.swap_remove(best)))
+}
+
+/// `email` as an account is stored with it. The doors refuse what is not a bare
+/// address, with a message for the person; whatever passes them is written in
+/// the one spelling [`find_by_email`] looks for.
+fn stored_email(email: &str) -> String {
+    crate::email_address::canonical_email(email).unwrap_or_else(|| email.to_string())
 }
 
 /// The one account whose e-mail is `email` in any case of letters; `None` also
@@ -443,7 +466,10 @@ pub async fn list_users(
 }
 
 /// Create a new user and return the persisted model.
-pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<User> {
+pub async fn create(db: &DatabaseConnection, mut model: ActiveModel) -> Result<User> {
+    if let ActiveValue::Set(email) = &model.email {
+        model.email = Set(stored_email(email));
+    }
     let txn = db.begin().await?;
     let user = model.insert(&txn).await.context("db: create user")?;
     // A new administrator is an instance trust change like a promotion: the
@@ -647,7 +673,7 @@ pub(crate) fn oauth_user_model(
     user::ActiveModel {
         id: NotSet,
         username: Set(username.to_string()),
-        email: Set(email.to_string()),
+        email: Set(stored_email(email)),
         password_hash: Set(if password_hash.is_empty() {
             "".into()
         } else {
@@ -2150,6 +2176,8 @@ async fn write_confirmed_email(
     before: &User,
     email: &str,
 ) -> Result<Option<User>> {
+    let email = stored_email(email);
+    let email = email.as_str();
     let now = chrono::Utc::now();
     UserEntity::update_many()
         .col_expr(user::Column::Email, Expr::value(email.to_string()))

@@ -148,6 +148,11 @@ impl Person {
         pr["number"].as_i64().unwrap()
     }
 
+    async fn head_of(&self, number: i64) -> String {
+        let pull = format!("{}/api/v1/repos/held_owner/proj/pulls/{number}", self.base);
+        crate::common::head_of(&pull, &self.session).await
+    }
+
     async fn close(&self, number: i64) {
         let (status, body) = self
             .api(
@@ -305,11 +310,12 @@ async fn a_merged_pull_request_shows_its_diff_after_the_base_was_rewritten() {
     in_work(&work, &["reset", "-q", "--hard", "origin/main"]).await;
     push(&work, "main", "main.txt", &[]).await;
 
+    let head = owner.head_of(number).await;
     let (status, merged) = owner
         .api(
             reqwest::Method::POST,
             &format!("/repos/held_owner/proj/pulls/{number}/merge"),
-            Some(serde_json::json!({ "strategy": "squash" })),
+            Some(serde_json::json!({ "strategy": "squash", "head_sha": head })),
         )
         .await;
     assert_eq!(status, 200, "{merged}");
@@ -480,10 +486,11 @@ impl Person {
     }
 
     async fn merge(&self, number: i64, strategy: &str) -> (u16, serde_json::Value) {
+        let head = self.head_of(number).await;
         self.api(
             reqwest::Method::POST,
             &format!("/repos/held_owner/proj/pulls/{number}/merge"),
-            Some(serde_json::json!({ "strategy": strategy })),
+            Some(serde_json::json!({ "strategy": strategy, "head_sha": head })),
         )
         .await
     }

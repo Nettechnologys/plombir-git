@@ -1260,6 +1260,7 @@ const repoCollaborators = privileged(
       method: 'PATCH',
       json: { permission: 'write' },
     }],
+    [settingsApi(context, `/collaborators/${context.fixture.collaboratorUserId}/left-access`)],
     [settingsApi(context, `/collaborators/${context.fixture.collaboratorUserId}`), { method: 'DELETE' }],
   ]),
 );
@@ -1632,6 +1633,7 @@ const organizationAdmin = privileged(
       method: 'PATCH',
       json: { role: 'admin' },
     }],
+    [`/api/v1/orgs/${context.fixture.managedOrg}/members/${context.fixture.resourceUserId}/left-access`],
     [`/api/v1/orgs/${context.fixture.managedOrg}/members/${context.fixture.resourceUserId}`, { method: 'DELETE' }],
     [`/api/v1/orgs/${context.fixture.managedOrg}/teams`, {
       method: 'POST',

@@ -760,7 +760,7 @@ pub async fn unwatch_repo(
     responses(
         (status = 200, description = "Deleted", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
-        (status = 409, description = "Repository still has active CI pipelines, or is being moved or deleted right now", body = serde_json::Value),
+        (status = 409, description = "Repository still has active CI pipelines, or is being moved, deleted or imported into right now", body = serde_json::Value),
     ),
 )]
 pub async fn delete_repo_handler(
@@ -1038,7 +1038,7 @@ impl TargetOwner for TransferRequest {
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden (source not owned, or destination namespace is someone else's)", body = serde_json::Value),
-        (status = 409, description = "The destination namespace already holds a repository of that name, or the repository is being moved or deleted right now", body = serde_json::Value),
+        (status = 409, description = "The destination namespace already holds a repository of that name, or the repository is being moved, deleted or imported into right now", body = serde_json::Value),
     ),
 )]
 pub async fn transfer_repo_handler(
@@ -1161,7 +1161,7 @@ pub struct UpdateRepoRequest {
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
         (status = 404, description = "Repository not found", body = serde_json::Value),
-        (status = 409, description = "The namespace already holds a repository of that name, or the repository is being moved or deleted right now", body = serde_json::Value),
+        (status = 409, description = "The namespace already holds a repository of that name, or the repository is being moved, deleted or imported into right now", body = serde_json::Value),
     ),
 )]
 pub async fn update_repo_handler(
@@ -1219,6 +1219,7 @@ pub async fn update_repo_handler(
         Err(e) => return AppError::from(e).into_response(),
     };
     if updated.is_private != was_private {
+        state.notification_hub.access_changed();
         rg_core::audit::record(
             &state.db,
             &audit_actor,

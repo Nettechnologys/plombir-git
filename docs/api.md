@@ -204,6 +204,16 @@ nothing. `PATCH /orgs/{name}/members/{user_id}` with `{"role": "owner" | "admin"
 Both ask for the same recent sign-in as the other membership writes, and both
 answer `409` when they would leave the organization without an owner.
 
+`GET /repos/{owner}/{name}/collaborators/{id}/left-access` and
+`GET /orgs/{name}/members/{user_id}/left-access` list what a person would leave
+behind: `left` is what a removal can take along, `unattributed` what has no recorded
+author and stays. `?revoke_left_access=true` on the matching `DELETE` removes the
+person and everything in `left` in one transaction and answers `200` with `revoked`.
+Without the parameter both `DELETE`s behave as before. Webhooks and mirrors carry
+`created_by_id`, `null` when their author is not known. The right to remove a member
+or change a role is decided when the change is made: a role that changed while the
+request was on its way answers `403` or `409`.
+
 `GET /orgs` lists the caller's organizations with `viewer_role` and
 `viewer_can_create_repositories`, and `GET /orgs/{name}` answers a member the same
 two; `POST /repos`, a fork, a transfer or an import into an organization where the

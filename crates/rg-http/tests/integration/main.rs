@@ -135,6 +135,7 @@ mod job_websocket_tests;
 mod label_duplicate_tests;
 mod label_lookup_failure_status_tests;
 mod ldap_outage_status_tests;
+mod left_access_tests;
 mod lfs_download_failure_status_tests;
 mod lfs_endpoint_discovery_tests;
 mod lfs_file_view_tests;
@@ -345,3 +346,5 @@ mod request_cancellation_tests;
 mod interrupted_operation_tests;
 
 mod repository_name_key_tests;
+
+mod seen_commit_tests;

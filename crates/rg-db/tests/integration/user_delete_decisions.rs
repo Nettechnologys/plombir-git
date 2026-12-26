@@ -252,6 +252,27 @@ const DECISIONS: &[(&str, &str, &str, &str)] = &[
          credential",
     ),
     (
+        "webhooks",
+        "created_by_id",
+        "SET NULL",
+        "card_1a06eda8bb7e: the repository's configuration, like a deploy key; the name is only \
+         there to say what somebody leaves",
+    ),
+    (
+        "mirrors",
+        "created_by_id",
+        "SET NULL",
+        "card_1a06eda8bb7e: the repository's configuration, like a deploy key; the name is only \
+         there to say what somebody leaves",
+    ),
+    (
+        "push_mirrors",
+        "created_by_id",
+        "SET NULL",
+        "card_1a06eda8bb7e: the repository's configuration, like a deploy key; the name is only \
+         there to say what somebody leaves",
+    ),
+    (
         "commit_statuses",
         "creator_id",
         "SET NULL",

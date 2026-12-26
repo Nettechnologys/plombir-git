@@ -141,7 +141,8 @@ impl rg_core::ci::CiTrigger for RecordingCiEngine {
                 .await?
             {
                 tx.rollback().await?;
-                anyhow::bail!("attempt {attempt_id} is already carried by a pipeline");
+                // As the engine answers.
+                return Err(rg_core::ci::AttemptNotWaiting { attempt_id }.into());
             }
             tx.commit().await?;
             self.enqueued.lock().unwrap().push(entry);
@@ -1473,6 +1474,506 @@ async fn reassigning_the_issue_to_a_person_cancels_the_bots_run() {
     f.assign_issue("app", 1, Some(f.alice_id)).await;
     let run = f.runs().await.remove(0);
     assert_eq!((run.status.as_str(), run.active), ("cancelled", None));
+}
+
+/// Taking the issue off the bot stops its run, so it answers to the people a
+/// cancel answers to (card_6a3d63af7ea7): a writer who is none of them can
+/// neither unassign the bot nor hand its issue to somebody else, and the
+/// refusal says whose run it is. Everything else on the issue is still theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_who_may_cancel_a_run_takes_its_issue_from_the_bot() {
+    let f = fixture().await;
+    let (carol, _) = f.collaborator("carol", "write").await;
+    let (dave, dave_id) = f.collaborator("dave", "admin").await;
+    let (run, attempt, token) = f.launched_with_token(f.alice_id).await;
+    let pipeline_id = attempt.pipeline_id.unwrap();
+
+    for (change, body) in [
+        ("unassigned it", serde_json::json!({ "assignee": null })),
+        (
+            "gave its issue away",
+            serde_json::json!({ "assignee": "carol", "title": "Mine now" }),
+        ),
+    ] {
+        let refused = f.patch_issue(&carol, 1, body).await;
+        let status = refused.status();
+        let said = refused.text().await.unwrap();
+        assert_eq!(status, 403, "a bystander writer {change}: {said}");
+        assert!(said.contains(BOT), "{said}");
+        let issue = f.issue_model("app", 1).await;
+        assert_eq!(issue.assignee_id, Some(f.bot.id), "{change}");
+        assert_eq!(issue.title, "Fix the thing", "half of a refused edit");
+        assert_eq!(f.run_row(run.id).await.active, Some(true), "{change}");
+        assert_eq!(f.pipeline(pipeline_id).await.status, "pending");
+    }
+    let relabelled = f
+        .patch_issue(&carol, 1, serde_json::json!({ "title": "Fix it well" }))
+        .await;
+    assert_eq!(relabelled.status(), 200);
+
+    let taken = f
+        .patch_issue(&dave, 1, serde_json::json!({ "assignee": null }))
+        .await;
+    assert_eq!(taken.status(), 200, "{}", taken.text().await.unwrap());
+    assert_eq!(f.run_row(run.id).await.status, "cancelled");
+    f.assert_token_dead(&token).await;
+    let ended = rg_db::entities::audit_log::Entity::find()
+        .filter(rg_db::entities::audit_log::Column::Action.eq("agent.run_finished"))
+        .one(&f.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ended.user_id,
+        Some(dave_id),
+        "the audit does not name who ended the run"
+    );
+
+    // With no run under way there is nothing to stop, and any writer may
+    // change the assignee.
+    f.assign_issue("app", 1, Some(f.bob_id)).await;
+    let freed = f
+        .patch_issue(&carol, 1, serde_json::json!({ "assignee": null }))
+        .await;
+    assert_eq!(freed.status(), 200, "{}", freed.text().await.unwrap());
+}
+
+/// One save that rewrites the issue and assigns the bot gives the agent the
+/// issue as saved, not as it read before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_that_also_assigns_the_bot_hands_it_the_saved_text() {
+    let f = fixture().await;
+    let saved = f
+        .patch_issue(
+            &f.alice,
+            1,
+            serde_json::json!({
+                "title": "Rename the button",
+                "body": "It should say Save.",
+                "assignee": BOT,
+            }),
+        )
+        .await;
+    assert_eq!(saved.status(), 200, "{}", saved.text().await.unwrap());
+    let task = f.runs().await.remove(0).task.expect("the run has its task");
+    for new in ["Rename the button", "It should say Save."] {
+        assert!(task.contains(new), "the task lacks {new:?}:\n{task}");
+    }
+    for old in ["Fix the thing", "It is broken."] {
+        assert!(!task.contains(old), "the task still says {old:?}:\n{task}");
+    }
+    assert!(
+        task.contains("agent/alice-agent/1-rename-the-button"),
+        "the branch is named after the old title:\n{task}"
+    );
+}
+
+/// A run cancelled between the assignment's commit and its place in the queue
+/// gets no pipeline: nothing is left for a runner to take, the bot does not
+/// say it started, and the run ends once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_cancelled_before_it_was_queued_gets_no_pipeline() {
+    let f = fixture().await;
+    let plan = f.plan("app", 1).await;
+    let reserved = f.reserve(&plan, "app", 1).await;
+    let run = f.runs().await.remove(0);
+    let pools = f.state.db_pools();
+    assert_eq!(
+        rg_core::agent::run::cancel(&pools, run.id, f.alice_id, true)
+            .await
+            .unwrap(),
+        rg_core::agent::run::CancelOutcome::Cancelled
+    );
+
+    let issue = f.issue_model("app", 1).await;
+    let outcome = rg_core::agent::run::launch(
+        &pools,
+        &f.state.agent_run_launcher(),
+        &issue,
+        plan,
+        Some(reserved),
+    )
+    .await;
+
+    assert!(
+        !matches!(
+            outcome,
+            rg_core::agent::run::AssignmentOutcome::Started { .. }
+        ),
+        "a cancelled run was queued: {outcome:?}"
+    );
+    assert!(f.ci.take().is_empty(), "a cancelled run got a pipeline");
+    assert_eq!(f.attempts(run.id).await[0].pipeline_id, None);
+    assert_eq!(
+        rg_db::entities::pipeline::Entity::find()
+            .all(&f.db)
+            .await
+            .unwrap()
+            .len(),
+        0,
+        "a pipeline waits for a runner"
+    );
+    assert!(f.bot_started_comments().await.is_empty());
+    assert_eq!(f.run_row(run.id).await.status, "cancelled");
+    assert_eq!(f.audited("agent.run_finished").await.len(), 1);
+}
+
+/// Two requests may reach one attempt: the assignment's own and the recovery
+/// that found it still waiting. The second queues nothing and leaves the run
+/// that is on its way alone (card_6a3d63af7ea7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_launch_of_a_queued_attempt_leaves_its_run_alone() {
+    let f = fixture().await;
+    let plan = f.plan("app", 1).await;
+    let reserved = f.reserve(&plan, "app", 1).await;
+    let run = f.runs().await.remove(0);
+    let pools = f.state.db_pools();
+    let issue = f.issue_model("app", 1).await;
+    let mut outcomes = Vec::new();
+    for _ in 0..2 {
+        outcomes.push(
+            rg_core::agent::run::launch(
+                &pools,
+                &f.state.agent_run_launcher(),
+                &issue,
+                plan.clone(),
+                Some(reserved.clone()),
+            )
+            .await,
+        );
+    }
+
+    assert!(
+        matches!(
+            outcomes[..],
+            [
+                rg_core::agent::run::AssignmentOutcome::Started { .. },
+                rg_core::agent::run::AssignmentOutcome::NoLongerWaiting { .. }
+            ]
+        ),
+        "{outcomes:?}"
+    );
+    assert_eq!(f.run_row(run.id).await.active, Some(true));
+    assert_eq!(f.ci.take().len(), 1);
+    assert_eq!(
+        rg_db::entities::pipeline::Entity::find()
+            .all(&f.db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(f.audited("agent.run_finished").await.is_empty());
+}
+
+/// A run works on the word of the person who started it and with its bot's own
+/// access, and stops when either is gone — whichever path took it, since
+/// recovery asks (card_6a3d63af7ea7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_stops_when_its_starter_or_its_bot_loses_access() {
+    for lost in [
+        "the starter was removed",
+        "the starter may only read",
+        "the starter's account was suspended",
+        "the bot was removed",
+    ] {
+        let f = fixture().await;
+        let (_, carol_id) = f.collaborator("carol", "write").await;
+        let (run, attempt, token) = f.launched_with_token(carol_id).await;
+        let recover = || async {
+            rg_core::agent::run::recover(
+                &f.state.db_pools(),
+                &f.state.agent_run_launcher(),
+                std::time::Duration::ZERO,
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            recover().await,
+            rg_core::agent::run::Recovered::default(),
+            "a run whose people have access was touched"
+        );
+
+        match lost {
+            "the starter was removed" => f.remove_collaborator(carol_id).await,
+            "the starter may only read" => {
+                f.remove_collaborator(carol_id).await;
+                let response = f
+                    .http
+                    .post(format!("{}/api/v1/repos/alice/app/collaborators", f.base))
+                    .bearer_auth(&f.alice)
+                    .json(&serde_json::json!({ "username": "carol", "permission": "read" }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(response.status().is_success());
+            }
+            "the starter's account was suspended" => {
+                rg_db::entities::user::Entity::update_many()
+                    .col_expr(
+                        rg_db::entities::user::Column::IsActive,
+                        sea_orm::sea_query::Expr::value(false),
+                    )
+                    .filter(rg_db::entities::user::Column::Id.eq(carol_id))
+                    .exec(&f.db)
+                    .await
+                    .unwrap();
+            }
+            _ => f.remove_collaborator(f.bot.id).await,
+        }
+        assert_eq!(recover().await.ended, 1, "{lost}");
+
+        let ended = f.run_row(run.id).await;
+        assert_eq!(
+            (ended.status.as_str(), ended.active),
+            ("cancelled", None),
+            "{lost}"
+        );
+        assert_eq!(
+            f.pipeline(attempt.pipeline_id.unwrap()).await.status,
+            "canceled",
+            "{lost}"
+        );
+        f.assert_token_dead(&token).await;
+        let finished = f.audited("agent.run_finished").await;
+        assert_eq!(finished.len(), 1, "{lost}: {finished:?}");
+    }
+}
+
+impl Fixture {
+    /// Save `body` on issue `#number` of `alice/app` through the route the
+    /// issue page saves with.
+    async fn patch_issue(
+        &self,
+        token: &str,
+        number: i64,
+        body: serde_json::Value,
+    ) -> reqwest::Response {
+        self.http
+            .patch(format!(
+                "{}/api/v1/repos/alice/app/issues/{number}",
+                self.base
+            ))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// Take `user_id`'s access to `alice/app` away.
+    async fn remove_collaborator(&self, user_id: i64) {
+        rg_core::collaborator::service::remove_collaborator(&self.db, self.repo_id, user_id)
+            .await
+            .expect("remove the collaborator");
+    }
+}
+
+impl Fixture {
+    /// An active run of `bot_id` in `alice/app` that `starter` asked for.
+    async fn active_run(&self, bot_id: i64, starter: i64) -> i64 {
+        let attempt = self.run_attempt(self.repo_id, bot_id).await;
+        let run_id = rg_db::entities::agent_run_attempt::Entity::find_by_id(attempt)
+            .one(&self.db)
+            .await
+            .unwrap()
+            .expect("the attempt")
+            .run_id;
+        rg_db::entities::agent_run::Entity::update_many()
+            .col_expr(
+                rg_db::entities::agent_run::Column::TriggeredBy,
+                sea_orm::sea_query::Expr::value(starter),
+            )
+            .filter(rg_db::entities::agent_run::Column::Id.eq(run_id))
+            .exec(&self.db)
+            .await
+            .unwrap();
+        run_id
+    }
+
+    async fn send(
+        &self,
+        token: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        let response = self
+            .http
+            .request(method.clone(), format!("{}/api/v1/{path}", self.base))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "{method} {path}: {status} {text}");
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// Recovery comes by once a minute, and in a minute an agent pushes. So every
+/// route that takes access away asks at once about the runs that rest on it
+/// (card_1a06eda8bb7e).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_route_that_takes_access_away_ends_the_runs_at_once() {
+    use reqwest::Method;
+    use serde_json::{json, Value};
+
+    let f = fixture().await;
+    rg_db::entities::user::Entity::update_many()
+        .col_expr(
+            rg_db::entities::user::Column::IsAdmin,
+            sea_orm::sea_query::Expr::value(true),
+        )
+        .filter(rg_db::entities::user::Column::Id.eq(f.alice_id))
+        .exec(&f.db)
+        .await
+        .unwrap();
+    let (carol, carol_id) = f.collaborator("carol", "write").await;
+    let grant = rg_db::entities::repo_collaborator::Entity::find()
+        .filter(rg_db::entities::repo_collaborator::Column::UserId.eq(carol_id))
+        .one(&f.db)
+        .await
+        .unwrap()
+        .expect("the grant")
+        .id;
+    f.send(&f.alice, Method::POST, "orgs", json!({ "name": "guild" }))
+        .await;
+    let join = json!({ "username": "carol", "role": "admin" });
+    f.send(&f.alice, Method::POST, "orgs/guild/members", join.clone())
+        .await;
+    let crew = json!({ "name": "crew", "permission": "write" });
+    let team = f
+        .send(&f.alice, Method::POST, "orgs/guild/teams", crew)
+        .await["id"]
+        .as_i64()
+        .expect("the team");
+    let on_team = format!("orgs/guild/teams/{team}/members");
+    f.send(
+        &f.alice,
+        Method::POST,
+        &on_team,
+        json!({ "username": "carol" }),
+    )
+    .await;
+
+    // What is given back before the next route, and the route.
+    let routes = vec![
+        (
+            None,
+            f.alice.as_str(),
+            Method::PATCH,
+            format!("repos/alice/app/collaborators/{grant}"),
+            json!({ "permission": "read" }),
+        ),
+        (
+            None,
+            f.alice.as_str(),
+            Method::DELETE,
+            format!("repos/alice/app/collaborators/{carol_id}"),
+            Value::Null,
+        ),
+        (
+            None,
+            f.alice.as_str(),
+            Method::DELETE,
+            format!("{on_team}/{carol_id}"),
+            Value::Null,
+        ),
+        (
+            Some((on_team.clone(), json!({ "username": "carol" }))),
+            f.alice.as_str(),
+            Method::DELETE,
+            format!("orgs/guild/teams/{team}"),
+            Value::Null,
+        ),
+        (
+            None,
+            f.alice.as_str(),
+            Method::PATCH,
+            format!("orgs/guild/members/{carol_id}"),
+            json!({ "role": "member" }),
+        ),
+        (
+            None,
+            f.alice.as_str(),
+            Method::DELETE,
+            format!("orgs/guild/members/{carol_id}"),
+            Value::Null,
+        ),
+        (
+            Some(("orgs/guild/members".to_string(), join)),
+            carol.as_str(),
+            Method::DELETE,
+            "orgs/guild/membership".to_string(),
+            Value::Null,
+        ),
+        (
+            None,
+            f.alice.as_str(),
+            Method::PATCH,
+            format!("admin/users/{carol_id}"),
+            json!({ "is_active": false }),
+        ),
+    ];
+    for (given_back, token, method, path, body) in routes {
+        if let Some((path, body)) = given_back {
+            f.send(&f.alice, Method::POST, &path, body).await;
+        }
+        let run = f.active_run(f.bot.id, carol_id).await;
+        f.send(token, method.clone(), &path, body).await;
+        let ended = f.run_row(run).await;
+        assert_eq!(
+            (ended.status.as_str(), ended.active),
+            ("cancelled", None),
+            "{method} {path} left a run going that rests on what it took away"
+        );
+    }
+}
+
+/// A bot that is taken along with its owner stops too, whoever asked it to work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_taken_along_with_its_owner_stops_at_once() {
+    use reqwest::Method;
+    use serde_json::{json, Value};
+
+    let f = fixture().await;
+    let (carol, carol_id) = f.collaborator("carol", "write").await;
+    f.send(
+        &carol,
+        Method::POST,
+        "users/bots",
+        json!({ "username": "carol-agent", "display_name": "Carol's agent" }),
+    )
+    .await;
+    f.send(
+        &f.alice,
+        Method::POST,
+        "repos/alice/app/collaborators",
+        json!({ "username": "carol-agent", "permission": "write" }),
+    )
+    .await;
+    let bot = rg_db::ops::user_ops::find_by_username(&f.db, "carol-agent")
+        .await
+        .unwrap()
+        .expect("the bot exists");
+    let run = f.active_run(bot.id, f.alice_id).await;
+
+    let answer = f
+        .send(
+            &f.alice,
+            Method::DELETE,
+            &format!("repos/alice/app/collaborators/{carol_id}?revoke_left_access=true"),
+            Value::Null,
+        )
+        .await;
+
+    assert_eq!(answer["revoked"][0]["kind"], "bot", "{answer}");
+    let ended = f.run_row(run).await;
+    assert_eq!((ended.status.as_str(), ended.active), ("cancelled", None));
 }
 
 /// The owner switching the profile off, or taking the repository off it,
@@ -3618,7 +4119,7 @@ async fn a_finish_racing_a_cancel_leaves_one_outcome_and_one_comment() {
         .unwrap();
     let pools = f.state.db_pools();
     let (finished, cancelled) = tokio::join!(
-        rg_core::agent::run::pipeline_settled(&pools, pipeline_id),
+        rg_core::agent::run::pipeline_settled(&pools, &f.state.repo_root, pipeline_id),
         rg_core::agent::run::cancel(&pools, run.id, f.alice_id, true),
     );
     let finished = finished.unwrap();
@@ -3658,11 +4159,13 @@ async fn a_run_whose_job_timed_out_ends_timed_out_and_its_token_with_it() {
     .await
     .unwrap());
 
-    assert!(
-        rg_core::agent::run::pipeline_settled(&f.state.db_pools(), pipeline_id)
-            .await
-            .unwrap()
-    );
+    assert!(rg_core::agent::run::pipeline_settled(
+        &f.state.db_pools(),
+        &f.state.repo_root,
+        pipeline_id
+    )
+    .await
+    .unwrap());
     let ended = f.runs().await.remove(0);
     assert_eq!(ended.id, run.id);
     assert_eq!((ended.status.as_str(), ended.active), ("timed_out", None));
@@ -3737,9 +4240,12 @@ async fn a_lost_runner_fails_the_agent_run_instead_of_restarting_it() {
         .unwrap();
     assert_eq!(other_job.status, "pending");
 
-    let ended = rg_core::agent::run::settle_runs_of_settled_pipelines(&f.state.db_pools())
-        .await
-        .unwrap();
+    let ended = rg_core::agent::run::settle_runs_of_settled_pipelines(
+        &f.state.db_pools(),
+        &f.state.repo_root,
+    )
+    .await
+    .unwrap();
     assert_eq!(ended, 1);
     let run = f
         .runs()
@@ -3948,16 +4454,15 @@ impl Fixture {
         body: &str,
         suggestion: Option<&str>,
     ) -> i64 {
+        let pull = format!("{}/api/v1/repos/alice/app/pulls/{number}", self.base);
+        let head = crate::common::head_of(&pull, &self.alice).await;
         let response = self
             .http
-            .post(format!(
-                "{}/api/v1/repos/alice/app/pulls/{number}/comments",
-                self.base
-            ))
+            .post(format!("{pull}/comments"))
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "path": "FIXED.md", "line": 1, "side": "RIGHT", "body": body,
-                "suggestion": suggestion,
+                "suggestion": suggestion, "commit_id": head,
             }))
             .send()
             .await
@@ -4014,7 +4519,19 @@ impl Fixture {
     async fn run_to_the_end(&self, run_id: i64) -> serde_json::Value {
         let (runner_id, runner_token, polled) = self.hand_out_to_a_runner(run_id).await;
         assert_eq!(self.execute(runner_id, &runner_token, &polled).await, 0);
+        self.pushes_are_followed_up().await;
         polled
+    }
+
+    /// Wait for the work a push leaves for after its answer: its pull request
+    /// still names the old head until then.
+    async fn pushes_are_followed_up(&self) {
+        let tracker = &self.state.delivery_tracker;
+        tracker.close();
+        tokio::time::timeout(std::time::Duration::from_secs(120), tracker.wait())
+            .await
+            .expect("the work after the push ended");
+        tracker.reopen();
     }
 }
 
@@ -4080,6 +4597,66 @@ async fn a_mention_of_the_bot_in_its_pull_request_starts_a_round_on_its_branch()
         head,
         "the round did not push to the branch"
     );
+    assert!(f
+        .bot_said_on_pr(pr.id)
+        .await
+        .iter()
+        .any(|body| body.contains(&format!("I pushed changes to #{}", pr.number))));
+}
+
+/// The job of a round can end before its pull request hears of the push: that is
+/// written after the push was answered. The round did push, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_that_pushed_succeeds_before_its_pull_request_hears_of_it() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    f.line_comment(&f.alice, pr.number, "@alice-agent again")
+        .await;
+    let round = f.runs_by_id().await.remove(1);
+    let pipeline_id = f.attempts(round.id).await.remove(0).pipeline_id.unwrap();
+    f.pushes_are_followed_up().await;
+
+    // The branch moves, and nobody is told.
+    let head = f.pr_row(pr.id).await.head_sha.unwrap();
+    let bare = f.state.repo_root.join("alice/app.git");
+    let tree = format!("{head}^{{tree}}");
+    let pushed = git(
+        &[
+            "-c",
+            "user.name=agent",
+            "-c",
+            "user.email=agent@example.test",
+            "commit-tree",
+            "-p",
+            &head,
+            "-m",
+            "more",
+            &tree,
+        ],
+        Some(&bare),
+    );
+    let branch = format!("refs/heads/{}", pr.head_branch);
+    git(&["update-ref", &branch, &pushed, &head], Some(&bare));
+    rg_db::entities::pipeline::Entity::update_many()
+        .col_expr(
+            rg_db::entities::pipeline::Column::Status,
+            sea_orm::sea_query::Expr::value("success"),
+        )
+        .filter(rg_db::entities::pipeline::Column::Id.eq(pipeline_id))
+        .exec(&f.db)
+        .await
+        .unwrap();
+
+    assert!(rg_core::agent::run::pipeline_settled(
+        &f.state.db_pools(),
+        &f.state.repo_root,
+        pipeline_id
+    )
+    .await
+    .unwrap());
+    let ended = f.run_row(round.id).await;
+    assert_eq!(ended.status, "succeeded", "{:?}", ended.failure_reason);
+    assert_eq!(f.pr_row(pr.id).await.head_sha.as_deref(), Some(&*head));
     assert!(f
         .bot_said_on_pr(pr.id)
         .await
@@ -4719,6 +5296,7 @@ async fn the_whole_cycle_from_assignment_to_a_persons_merge() {
             f.base, pr.number
         ))
         .bearer_auth(&f.alice)
+        .json(&serde_json::json!({ "head_sha": head }))
         .send()
         .await
         .unwrap();
@@ -4750,7 +5328,7 @@ async fn the_whole_cycle_from_assignment_to_a_persons_merge() {
             f.base, pr.number
         ))
         .bearer_auth(&f.alice)
-        .json(&serde_json::json!({ "strategy": "merge" }))
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
         .send()
         .await
         .unwrap();

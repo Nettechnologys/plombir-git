@@ -22,7 +22,8 @@ use rg_core::package_registry::oci::storage::OciStorage;
 use rg_db::entities::repository;
 use rg_db::DatabaseConnection;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveValue::Set, ColumnTrait as _, EntityTrait as _, QueryFilter as _};
+use sea_orm::{ActiveModelTrait as _, ActiveValue::Set};
+use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
 use sea_orm::{DatabaseTransaction, TransactionTrait as _};
 
 /// How long the other server is watched with the outcome still open. Without a
@@ -193,6 +194,32 @@ impl Instance {
         })
         .await;
         staged
+    }
+
+    /// The key under which `what` was published, one for each instance.
+    fn published_key(&self, what: &str) -> BlobKey {
+        BlobKey::from_segments(["published", self.owner.as_str(), what]).unwrap()
+    }
+
+    /// Make every entry one of a server that died long ago: a pass beside
+    /// other servers leaves a publication alone that may still be under way.
+    async fn age_the_journal(&self) {
+        let ids = deletion_recovery::journalled_deletion_ids(&self.storage)
+            .await
+            .expect("read the journal");
+        let long_ago = chrono::Utc::now()
+            - chrono::Duration::from_std(2 * deletion_recovery::INTERRUPTED_DELETION_AGE).unwrap();
+        for id in ids {
+            let key = BlobKey::from_segments(["_deleted", "journal", id.as_str()]).unwrap();
+            let body = self.storage.get(&key).await.expect("read the entry");
+            let mut entry: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            entry["staged_at"] = serde_json::to_value(long_ago).unwrap();
+            let body = serde_json::to_vec(&entry).unwrap();
+            self.storage
+                .put(&key, &body)
+                .await
+                .expect("rewrite the entry");
+        }
     }
 
     async fn lock(&self, subject: Subject) -> operation_lock::OperationLock {
@@ -477,8 +504,204 @@ pub async fn images_wait_for_the_address(db: &DatabaseConnection) {
     }
 }
 
-/// A package file of `repo_id` whose row still names `recorded_under`.
-async fn package_file_row(instance: &Instance, repo_id: i64, recorded_under: &str) -> i64 {
+/// Bytes published before their row, whose row is on its way into the database.
+/// No row is there to wait for, on a server that shows an insert to nobody
+/// before its `COMMIT`: the pass has to find out all the same.
+pub async fn a_publication_is_not_taken_back(db: &DatabaseConnection) {
+    for end in [End::Commit, End::Rollback] {
+        let instance = Instance::new(db).await;
+        let repo_id = instance.repository("assets").await;
+        let published = Published::by(&instance, repo_id).await;
+        let in_flight = published.recording(&instance, repo_id).await;
+
+        let pass = instance.recover();
+        tokio::time::sleep(UNDECIDED).await;
+        assert_eq!(
+            published.missing(),
+            Vec::<&str>::new(),
+            "{end:?}: bytes were taken back while the row that names them could still commit"
+        );
+
+        let at = instance.finish(end, in_flight, pass).await;
+        let missing = published.missing();
+        match end {
+            End::Commit => assert!(missing.is_empty(), "{at}: {missing:?} are gone"),
+            End::Rollback => assert_eq!(
+                missing.len(),
+                published.bytes.len(),
+                "{at}: only {missing:?} were taken back"
+            ),
+        }
+        instance.assert_journal_is_empty(&at).await;
+    }
+}
+
+/// One of everything that is published before its row is written.
+struct Published {
+    /// What it is, and where its bytes are.
+    bytes: Vec<(&'static str, PathBuf)>,
+    issue_id: i64,
+    version_id: i64,
+}
+
+const NEW_REPOSITORY: &str = "fresh";
+
+impl Published {
+    async fn by(instance: &Instance, repo_id: i64) -> Self {
+        let now = chrono::Utc::now();
+        let issue = rg_db::entities::issue::ActiveModel {
+            repo_id: Set(repo_id),
+            number: Set(1),
+            title: Set("with a file".to_string()),
+            body: Set(None),
+            state: Set("open".to_string()),
+            author_id: Set(instance.owner_id),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&instance.db)
+        .await
+        .expect("create the issue");
+        let version_id = package_version_row(instance, repo_id).await;
+        let mut published = Self {
+            bytes: Vec::new(),
+            issue_id: issue.id,
+            version_id,
+        };
+
+        let storage = &instance.storage;
+        let directory = instance.git_dir(NEW_REPOSITORY);
+        deletion_recovery::open_repository_creation(
+            storage,
+            &journal_id(),
+            "repository creation",
+            &directory,
+            instance.owner_id,
+            None,
+            NEW_REPOSITORY,
+        )
+        .await
+        .expect("declare the repository");
+        std::fs::create_dir_all(&directory).expect("create its directory");
+        published.bytes.push(("repository", directory));
+
+        let archive = published.cache_archive(instance, repo_id);
+        deletion_recovery::open_cache_creation(storage, &journal_id(), repo_id, &archive)
+            .await
+            .expect("declare the archive");
+        std::fs::create_dir_all(archive.parent().expect("its directory")).unwrap();
+        std::fs::write(&archive, b"archive").expect("store the archive");
+        published.bytes.push(("cache", archive));
+
+        for what in ["attachment", "artifact", "package"] {
+            let key = instance.published_key(what);
+            let id = journal_id();
+            match what {
+                "attachment" => {
+                    deletion_recovery::open_attachment_creation(storage, &id, &key).await
+                }
+                "artifact" => deletion_recovery::open_artifact_creation(storage, &id, &key).await,
+                _ => deletion_recovery::open_package_file_creation(storage, &id, &key).await,
+            }
+            .expect("declare the blob");
+            storage.put(&key, b"bytes").await.expect("store the blob");
+            let path = storage.local_path(&key).expect("a local blob");
+            published.bytes.push((what, path));
+        }
+        instance.age_the_journal().await;
+        published
+    }
+
+    fn cache_archive(&self, instance: &Instance, repo_id: i64) -> PathBuf {
+        rg_core::ci_cache::archive_dir(instance.root.path(), repo_id).join("key.tar")
+    }
+
+    /// The dead server's transaction, which has written all the rows.
+    async fn recording(&self, instance: &Instance, repo_id: i64) -> DatabaseTransaction {
+        use rg_db::entities::{artifact, attachment, ci_cache_entry};
+        let now = chrono::Utc::now();
+        let in_flight = instance.db.begin().await.expect("begin");
+        repository::ActiveModel {
+            owner_id: Set(instance.owner_id),
+            name: Set(NEW_REPOSITORY.to_string()),
+            is_private: Set(false),
+            default_branch: Set("main".to_string()),
+            stars_count: Set(0),
+            forks_count: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&in_flight)
+        .await
+        .expect("write the repository");
+        ci_cache_entry::ActiveModel {
+            repo_id: Set(repo_id),
+            key_hash: Set("key".to_string()),
+            file_path: Set(self.cache_archive(instance, repo_id).display().to_string()),
+            size: Set(7),
+            created_at: Set(now),
+            expires_at: Set(now + chrono::Duration::days(1)),
+            ..Default::default()
+        }
+        .insert(&in_flight)
+        .await
+        .expect("write the cache entry");
+        attachment::ActiveModel {
+            uuid: Set(uuid::Uuid::new_v4().to_string()),
+            repo_id: Set(repo_id),
+            uploader_id: Set(Some(instance.owner_id)),
+            issue_id: Set(Some(self.issue_id)),
+            filename: Set("notes.txt".to_string()),
+            blob_key: Set(instance.published_key("attachment").to_string()),
+            content_type: Set("text/plain".to_string()),
+            size: Set(5),
+            download_count: Set(0),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&in_flight)
+        .await
+        .expect("write the attachment");
+        artifact::ActiveModel {
+            job_id: Set(42),
+            name: Set("report".to_string()),
+            file_path: Set(instance.published_key("artifact").to_string()),
+            size: Set(5),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&in_flight)
+        .await
+        .expect("write the artifact");
+        rg_db::ops::package_file_ops::create(
+            &in_flight,
+            self.version_id,
+            "tool.bin",
+            5,
+            Default::default(),
+            instance.published_key("package").as_str(),
+        )
+        .await
+        .expect("write the package file");
+        in_flight
+    }
+
+    fn missing(&self) -> Vec<&'static str> {
+        self.bytes
+            .iter()
+            .filter(|(_, path)| !path.exists())
+            .map(|(what, _)| *what)
+            .collect()
+    }
+}
+
+fn journal_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+async fn package_version_row(instance: &Instance, repo_id: i64) -> i64 {
     use rg_db::ops;
     let (db, owner_id) = (&instance.db, instance.owner_id);
     let registry = ops::package_registry_ops::find_or_create(db, repo_id, "generic")
@@ -488,7 +711,7 @@ async fn package_file_row(instance: &Instance, repo_id: i64, recorded_under: &st
         ops::package_ops::find_or_create(db, registry.id, owner_id, "demo", None, None, None)
             .await
             .expect("create the package");
-    let version = ops::package_version_ops::create(
+    ops::package_version_ops::create(
         db,
         package.id,
         "1.0.0",
@@ -500,10 +723,16 @@ async fn package_file_row(instance: &Instance, repo_id: i64, recorded_under: &st
         Some(owner_id),
     )
     .await
-    .expect("create the version");
-    ops::package_file_ops::create(
-        db,
-        version.id,
+    .expect("create the version")
+    .id
+}
+
+/// A package file of `repo_id` whose row still names `recorded_under`.
+async fn package_file_row(instance: &Instance, repo_id: i64, recorded_under: &str) -> i64 {
+    let version_id = package_version_row(instance, repo_id).await;
+    rg_db::ops::package_file_ops::create(
+        &instance.db,
+        version_id,
         "package.bin",
         13,
         Default::default(),

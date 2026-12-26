@@ -172,6 +172,10 @@ pub async fn upsert_cache_entry(
             conflict.update_column(ci_cache_entry::Column::Sha256);
         }
 
+        let transaction = db
+            .begin()
+            .await
+            .context("db: begin upsert CI cache entry")?;
         ci_cache_entry::Entity::insert(ci_cache_entry::ActiveModel {
             repo_id: Set(repo_id),
             key_hash: Set(key_hash.to_string()),
@@ -183,11 +187,16 @@ pub async fn upsert_cache_entry(
             ..Default::default()
         })
         .on_conflict(conflict.to_owned())
-        .exec_without_returning(db)
+        .exec_without_returning(&transaction)
         .await
         .context("db: upsert CI cache entry")?;
+        crate::commit_transaction(transaction, "db: commit CI cache entry").await?;
 
-        if let Some(entry) = find_cache_entry(db, repo_id, key_hash).await? {
+        // The entry is there by now, whether or not it can be read back.
+        if let Some(entry) = find_cache_entry(db, repo_id, key_hash)
+            .await
+            .context(crate::CommitOutcomeUnknown)?
+        {
             return Ok(entry);
         }
         if attempt == 0 {
@@ -286,13 +295,10 @@ pub async fn exists_by_file_path(
     repo_id: i64,
     file_path: &str,
 ) -> Result<bool> {
-    Ok(ci_cache_entry::Entity::find()
-        .select_only()
-        .column(ci_cache_entry::Column::Id)
-        .filter(ci_cache_entry::Column::RepoId.eq(repo_id))
-        .filter(ci_cache_entry::Column::FilePath.eq(file_path))
-        .into_tuple::<i64>()
-        .one(db)
+    let named = Condition::all()
+        .add(ci_cache_entry::Column::RepoId.eq(repo_id))
+        .add(ci_cache_entry::Column::FilePath.eq(file_path));
+    Ok(crate::find_decided::<ci_cache_entry::Entity>(db, named)
         .await
         .context("db: find CI cache entry by file path")?
         .is_some())
@@ -307,21 +313,25 @@ pub async fn delete_cache_entry_if_expired(
     db: &DatabaseConnection,
     observed: &ci_cache_entry::Model,
 ) -> Result<bool> {
+    let transaction = db
+        .begin()
+        .await
+        .context("db: begin delete CI cache entry")?;
     let result = ci_cache_entry::Entity::delete_many()
         .filter(ci_cache_entry::Column::Id.eq(observed.id))
         .filter(ci_cache_entry::Column::RepoId.eq(observed.repo_id))
         .filter(ci_cache_entry::Column::KeyHash.eq(observed.key_hash.clone()))
         .filter(ci_cache_entry::Column::FilePath.eq(observed.file_path.clone()))
         .filter(ci_cache_entry::Column::ExpiresAt.lte(Utc::now()))
-        .exec(db)
+        .exec(&transaction)
         .await
         .context("db: delete CI cache entry")?;
-    match result.rows_affected {
-        0 => Ok(false),
-        1 => Ok(true),
-        rows => anyhow::bail!(
-            "db: expired CI cache delete affected {rows} rows for id {}",
-            observed.id
-        ),
-    }
+    anyhow::ensure!(
+        result.rows_affected <= 1,
+        "db: expired CI cache delete affected {} rows for id {}",
+        result.rows_affected,
+        observed.id
+    );
+    crate::commit_transaction(transaction, "db: commit delete CI cache entry").await?;
+    Ok(result.rows_affected == 1)
 }

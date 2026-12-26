@@ -377,7 +377,7 @@ describe('CI approval of an agent’s head', () => {
 			auto_merge_strategy: 'merge',
 			...overrides,
 		});
-		pulls.diff.mockResolvedValue(null);
+		pulls.diff.mockResolvedValue({ head_sha: 'agenthead', files_changed: [], stats: {} });
 		pulls.mergeQueue.mockResolvedValue([]);
 		reviews.list.mockResolvedValue([]);
 		reviews.timeline.mockResolvedValue([]);

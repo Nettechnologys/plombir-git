@@ -2,6 +2,7 @@ import { request } from './_base.svelte';
 import { NO_TIMEOUT } from './timeouts';
 import { buildUserRef } from './userRef';
 import { pathSegment } from './repoPath';
+import type { LeftAccess } from './leftAccess';
 
 export type OrganizationVisibility = 'public' | 'private';
 export type OrganizationMemberRole = 'owner' | 'admin' | 'member';
@@ -103,6 +104,15 @@ export const orgs = {
     request<{ left: boolean }>(`/orgs/${pathSegment(name)}/membership`, { method: 'DELETE' }),
   removeMember: (name: string, userId: number) =>
     request<{ removed: boolean }>(`/orgs/${pathSegment(name)}/members/${userId}`, { method: 'DELETE' }),
+  /** What `userId` leaves behind in the organization and its repositories. */
+  memberLeftAccess: (name: string, userId: number) =>
+    request<LeftAccess>(`/orgs/${pathSegment(name)}/members/${userId}/left-access`),
+  /** `removeMember`, taking along what `memberLeftAccess` lists. */
+  removeMemberWithLeftAccess: (name: string, userId: number) =>
+    request<{ removed: boolean; revoked: LeftAccess['left'] }>(
+      `/orgs/${pathSegment(name)}/members/${userId}?revoke_left_access=true`,
+      { method: 'DELETE' },
+    ),
   listTeams: (name: string) =>
     request<OrganizationTeam[]>(`/orgs/${pathSegment(name)}/teams`),
   createTeam: (name: string, teamName: string, description?: string, permission?: TeamPermission) =>

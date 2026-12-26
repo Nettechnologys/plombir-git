@@ -210,6 +210,7 @@ function listedPipeline(id: number, fields: Partial<PipelineSummary>): PipelineS
 		triggered_by: null,
 		run_name: null,
 		commit_message: null,
+		waits_for: null,
 		started_at: null,
 		finished_at: null,
 		created_at: '2026-08-24T10:00:00Z',
@@ -234,5 +235,29 @@ describe('pipeline list rows', () => {
 			row.textContent?.trim(),
 		);
 		expect(labels).toEqual(['Deploy staging', 'Ship the parser', '#1']);
+	});
+});
+
+// card_e7e839ab9027: a run that waits for its concurrency group is `pending`
+// like one no runner has taken yet; the page says which run it waits for.
+describe('a pipeline waiting for its concurrency group', () => {
+	it('names the pipeline it waits for, and only while it waits', async () => {
+		const open = async (waits_for: number | null) => {
+			const pipeline = listedPipeline(8, { status: 'pending', waits_for });
+			routePipelines.list.mockResolvedValue({ data: [pipeline], pagination: { total_pages: 1 } });
+			routePipelines.get.mockResolvedValue({ pipeline, stages: [] });
+			rendered = await renderComponent(PipelinesPage);
+			rendered.container.querySelector<HTMLElement>('.pipeline-msg')?.click();
+			await vi.waitFor(() =>
+				expect(rendered?.container.querySelector('.detail-info')).not.toBeNull(),
+			);
+			const line = rendered.container.querySelector('.waits-for')?.textContent ?? null;
+			await rendered.destroy();
+			rendered = undefined;
+			return line;
+		};
+
+		expect(await open(7)).toContain('#7');
+		expect(await open(null)).toBeNull();
 	});
 });

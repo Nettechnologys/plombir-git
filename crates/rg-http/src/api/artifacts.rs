@@ -10,6 +10,9 @@ use sha2::{Digest, Sha256};
 use std::path::{Path as FsPath, PathBuf};
 use uuid::Uuid;
 
+use rg_core::deletion_recovery::{row_deletion, RowDeletion};
+use rg_db::entities::artifact::Entity as ArtifactRow;
+
 use crate::api::ci::pipeline_in_repo;
 use crate::api::repo_access::{AnchoredRead, AnchoredWrite, RepoAnchor, RepoRead};
 use crate::error::AppError;
@@ -725,23 +728,25 @@ pub async fn delete_artifact(
             Err(error) => return AppError::from(error).into_response(),
         };
 
-    match rg_db::ops::artifact_ops::delete_by_id(&state.db, artifact.id).await {
-        Ok(true) => {}
+    let deleted = rg_db::ops::artifact_ops::delete_by_id(&state.db, artifact.id).await;
+    match row_deletion::<ArtifactRow>(&state.db, artifact.id, deleted).await {
+        RowDeletion::Deleted(true) => {}
         // The lookup and this statement are separate, so a concurrent delete can
         // take the row in between. That request owns the deletion, so this one
         // must not report a success it did not perform — but the staged bytes
         // are still retired rather than restored: the row is gone either way,
         // and putting them back would leave them with nothing pointing at them.
-        Ok(false) => {
+        RowDeletion::Deleted(false) => {
             if let Err(error) = staging.retire(&state).await {
                 return AppError::from(error).into_response();
             }
             return AppError::not_found("artifact not found").into_response();
         }
-        Err(error) => {
+        RowDeletion::Refused(error) => {
             staging.restore(&state).await;
             return AppError::from(error).into_response();
         }
+        RowDeletion::Undecided(error) => return AppError::from(error).into_response(),
     }
 
     match staging.retire(&state).await {

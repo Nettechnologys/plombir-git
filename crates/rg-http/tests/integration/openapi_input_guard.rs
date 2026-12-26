@@ -179,6 +179,16 @@ async fn handler_inputs_reach_the_published_openapi_document() {
             "/repos/{owner}/{name}/contents/{*path}",
             &["branch", "message", "sha"][..],
         ),
+        (
+            "delete",
+            "/repos/{owner}/{name}/collaborators/{id}",
+            &["revoke_left_access"][..],
+        ),
+        (
+            "delete",
+            "/orgs/{name}/members/{user_id}",
+            &["revoke_left_access"][..],
+        ),
         ("get", "/repos/{owner}/{name}/blob/{*path}", &["ref"][..]),
         ("get", "/repos/{owner}/{name}/tree", &["path", "ref"][..]),
         (

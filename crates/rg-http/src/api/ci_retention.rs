@@ -6,6 +6,8 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use rg_core::deletion_recovery::{row_deletion, RowDeletion};
+use rg_db::entities::{artifact::Entity as ArtifactRow, ci_cache_entry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path as FsPath, PathBuf};
@@ -138,9 +140,15 @@ pub async fn cleanup_expired_storage(
             }
         };
 
-        let deleted = match rg_db::ops::artifact_ops::delete_by_id(&state.db, artifact.id).await {
-            Ok(deleted) => deleted,
-            Err(error) => {
+        let answer = rg_db::ops::artifact_ops::delete_by_id(&state.db, artifact.id).await;
+        let deleted = match row_deletion::<ArtifactRow>(&state.db, artifact.id, answer).await {
+            RowDeletion::Deleted(deleted) => deleted,
+            // Said by `row_deletion`; the bytes wait where they are.
+            RowDeletion::Undecided(_) => {
+                summary.failures += 1;
+                continue;
+            }
+            RowDeletion::Refused(error) => {
                 staging.restore(state).await;
                 summary.failures += 1;
                 tracing::error!(
@@ -185,12 +193,16 @@ pub async fn cleanup_expired_storage(
             }
         };
 
+        let answer =
+            rg_db::ops::ci_retention_ops::delete_cache_entry_if_expired(&state.db, &cache).await;
         let deleted =
-            match rg_db::ops::ci_retention_ops::delete_cache_entry_if_expired(&state.db, &cache)
-                .await
-            {
-                Ok(deleted) => deleted,
-                Err(error) => {
+            match row_deletion::<ci_cache_entry::Entity>(&state.db, cache.id, answer).await {
+                RowDeletion::Deleted(deleted) => deleted,
+                RowDeletion::Undecided(_) => {
+                    summary.failures += 1;
+                    continue;
+                }
+                RowDeletion::Refused(error) => {
                     staging.restore(state).await;
                     summary.failures += 1;
                     tracing::error!(

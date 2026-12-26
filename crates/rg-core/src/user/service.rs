@@ -5,7 +5,9 @@ use anyhow::{bail, Context, Result};
 use chrono::{Duration, Utc};
 use sea_orm::{ActiveValue::Set, DatabaseConnection};
 
-use rg_db::{entities::user::ActiveModel as UserActiveModel, ops::user_ops};
+use rg_db::{
+    email_address::canonical_email, entities::user::ActiveModel as UserActiveModel, ops::user_ops,
+};
 
 use crate::auth::{jwt, password};
 use crate::deletion_recovery::{RecoveryPass, WhenBusy};
@@ -221,11 +223,7 @@ pub async fn register(
     validate_username(username)?;
 
     // ── Email validation ─────────────────────────────────────────
-    if !valid_email(email) {
-        return Err(crate::error::invalid_request(
-            "email must contain '@' with a non-empty local and domain part",
-        ));
-    }
+    let email = &bare_email(email)?;
 
     // ── Password validation ──────────────────────────────────────
     let password_validator = password::PasswordValidator::standard();
@@ -853,11 +851,10 @@ async fn resolve_ldap_identity(
     // silently creating an account with no page is what this refusal replaces.
     validate_username(username)
         .context("LDAP username cannot be provisioned as a new Plombir Git account")?;
-    let email = ldap_user
+    let email = &ldap_user
         .email
         .as_deref()
-        .map(str::trim)
-        .filter(|email| valid_email(email))
+        .and_then(canonical_email)
         .context("LDAP account does not have a valid email address")?;
 
     // Everything above this line concerns an account that already exists; from
@@ -992,12 +989,16 @@ async fn resolve_raced_ldap_identity(
     Ok(None)
 }
 
-/// The shape every stored address must have, wherever it enters Plombir Git:
-/// self-registration, an LDAP directory entry, or an SSO provider's profile.
-/// One rule in one place — the three call sites used to spell it out
-/// separately, and an address is an account lookup key in all three.
-pub(crate) fn valid_email(email: &str) -> bool {
-    matches!(email.split_once('@'), Some((local, domain)) if !local.is_empty() && !domain.is_empty())
+/// The address a person typed, in the one spelling an account may hold — or the
+/// refusal they are shown. The same rule reads an LDAP entry and an SSO profile
+/// ([`canonical_email`]): an address is an account lookup key wherever it
+/// enters Plombir Git.
+pub(crate) fn bare_email(email: &str) -> Result<String> {
+    canonical_email(email).ok_or_else(|| {
+        crate::error::invalid_request(
+            "email must be a plain address such as name@example.com, without a name around it",
+        )
+    })
 }
 
 // ── Admin user management ───────────────────────────────────────

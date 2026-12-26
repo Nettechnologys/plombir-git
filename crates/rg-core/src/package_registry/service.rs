@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use anyhow::Context as _;
+use rg_db::entities::package_version;
 use rg_db::package_version_key::{
     cargo_version_key, composer_version_key, helm_version_key, npm_version_key,
     rubygems_platform_from_metadata, rubygems_version_key, NuGetVersion, Pep440Version,
@@ -14,6 +15,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, SqlErr, 
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 
+use crate::deletion_recovery::{row_deletion, RowDeletion};
 use crate::error::not_found;
 use crate::package_registry::artifact::PackageArtifact;
 use crate::package_registry::storage::{PackageFileSource, PackageStorage, StoredFile};
@@ -755,22 +757,9 @@ pub async fn publish(
             }
         }
 
-        if let Err(error) = transaction.commit().await {
-            // A commit error has an ambiguous outcome when the connection dies:
-            // deleting these private objects could turn a commit that reached
-            // the database into live rows pointing at missing bytes. Prefer an
-            // observable orphan over data loss; the keys are request-private and
-            // can be reconciled later.
-            tracing::warn!(
-                package = %format!("{}/{}", info.owner, info.repo),
-                package_type = %info.package_type,
-                name = %info.name,
-                version = %info.version,
-                error = %format!("{error:#}"),
-                "package publish transaction commit failed with an ambiguous outcome — uploaded request-private files were left in storage rather than risk deleting files referenced by a commit that may have succeeded"
-            );
-            return Err(error.into());
-        }
+        rg_db::commit_transaction(transaction, "db: commit package publish")
+            .await
+            .inspect_err(|error| leave_for_recovery(error, &stored_files))?;
 
         storage.finish_publication(&stored_files).await;
 
@@ -898,6 +887,15 @@ async fn rollback_publish_transaction(
             error = %format!("{cleanup_error:#}"),
             "package publish DB transaction could not be rolled back"
         );
+    }
+}
+
+/// The files of a publish whose `COMMIT` failed stay, each with the journal entry
+/// that finds out whether a row names it: they may be all that a version which
+/// was published after all has.
+fn leave_for_recovery(error: &anyhow::Error, files: &[StoredFile]) {
+    for file in files {
+        crate::deletion_recovery::left_for_recovery(error, "package file", &file.publication_id);
     }
 }
 
@@ -1061,17 +1059,9 @@ async fn add_files_to_version(
         return Err(error.into());
     }
 
-    if let Err(error) = transaction.commit().await {
-        tracing::warn!(
-            package = %format!("{}/{}", info.owner, info.repo),
-            package_type = %info.package_type,
-            name = %info.name,
-            version = %info.version,
-            error = %format!("{error:#}"),
-            "existing-version package publish transaction commit failed with an ambiguous outcome — uploaded request-private files were left in storage rather than risk deleting files referenced by a commit that may have succeeded"
-        );
-        return Err(error.into());
-    }
+    rg_db::commit_transaction(transaction, "db: commit files of a published version")
+        .await
+        .inspect_err(|error| leave_for_recovery(error, &stored_files))?;
 
     storage.finish_publication(&stored_files).await;
 
@@ -1927,20 +1917,22 @@ pub async fn delete_version(
     // cascade — a version carrying no files legitimately matches zero of them —
     // but a failure between the two used to leave a live version whose files
     // had already been removed, which no rollback of the bytes could repair.
-    match delete_version_metadata(db, v.id, storage_paths.len()).await {
+    let deleted = delete_version_metadata(db, v.id, storage_paths.len()).await;
+    match row_deletion::<package_version::Entity>(db, v.id, deleted).await {
         // `get_version` above ran as a separate statement, so a concurrent
         // delete can take the row in between. That request owns the deletion, so
         // this one must not answer 204 for it — the staged bytes are still
         // retired rather than restored, since the metadata is gone either way.
-        Ok(false) => {
+        RowDeletion::Deleted(false) => {
             staging.retire(storage).await?;
             return Err(not_found("package version"));
         }
-        Ok(true) => {}
-        Err(error) => {
+        RowDeletion::Deleted(true) => {}
+        RowDeletion::Refused(error) => {
             staging.restore(storage).await;
             return Err(error).context("failed to delete package version metadata");
         }
+        RowDeletion::Undecided(error) => return Err(error),
     }
 
     staging.retire(storage).await
@@ -1984,10 +1976,7 @@ async fn delete_version_metadata(
              try again",
         ));
     }
-    transaction
-        .commit()
-        .await
-        .context("db: commit package version delete")?;
+    rg_db::commit_transaction(transaction, "db: commit package version delete").await?;
     Ok(true)
 }
 

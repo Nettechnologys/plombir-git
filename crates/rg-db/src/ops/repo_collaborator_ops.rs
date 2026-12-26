@@ -246,24 +246,30 @@ async fn delete_by_repo_and_user_once(
     repo_id: i64,
     user_id: i64,
 ) -> Result<bool> {
-    use sea_orm::QueryFilter;
     let transaction = db.begin().await?;
+    let removed = delete_in(&transaction, repo_id, user_id).await?;
+    transaction.commit().await?;
+    Ok(removed)
+}
+
+/// [`delete_by_repo_and_user`] as a step of the caller's transaction.
+pub async fn delete_in(txn: &impl ConnectionTrait, repo_id: i64, user_id: i64) -> Result<bool> {
     let result = CollabEntity::delete_many()
         .filter(repo_collaborator::Column::RepoId.eq(repo_id))
         .filter(repo_collaborator::Column::UserId.eq(user_id))
-        .exec(&transaction)
+        .exec(txn)
         .await
         .context("db: delete collaborator by repo and user")?;
-    if result.rows_affected > 0 {
-        super::security_notification_ops::repo_event(
-            &transaction,
-            repo_id,
-            crate::notification::Event::RepositoryAccessChanged,
-            "collaborator_removed",
-            &[user_id],
-        )
-        .await?;
+    if result.rows_affected == 0 {
+        return Ok(false);
     }
-    transaction.commit().await?;
-    Ok(result.rows_affected > 0)
+    super::security_notification_ops::repo_event(
+        txn,
+        repo_id,
+        crate::notification::Event::RepositoryAccessChanged,
+        "collaborator_removed",
+        &[user_id],
+    )
+    .await?;
+    Ok(true)
 }

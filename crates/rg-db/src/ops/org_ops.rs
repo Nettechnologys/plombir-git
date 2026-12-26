@@ -549,7 +549,7 @@ async fn role_lacking(
     by: i64,
     an_owners: bool,
 ) -> Result<Option<RoleNeeded>> {
-    let role = find_member(transaction, org_id, by)
+    let role = find_org_member(transaction, org_id, by)
         .await?
         .map(|member| member.role);
     Ok(match role.as_deref() {
@@ -558,19 +558,6 @@ async fn role_lacking(
         Some("admin") => Some(RoleNeeded::Owner),
         _ => Some(RoleNeeded::AdminOrOwner),
     })
-}
-
-async fn find_member(
-    db: &impl ConnectionTrait,
-    org_id: i64,
-    user_id: i64,
-) -> Result<Option<organization_member::Model>> {
-    organization_member::Entity::find()
-        .filter(organization_member::Column::OrgId.eq(org_id))
-        .filter(organization_member::Column::UserId.eq(user_id))
-        .one(db)
-        .await
-        .context("db: read the org member")
 }
 
 /// The other people holding the `owner` role of `org_id`, the longest-standing
@@ -680,7 +667,7 @@ pub async fn remove_org_member(
 ) -> Result<RemoveOrgMemberOutcome> {
     crate::contention::retry_transaction("remove org member", || async move {
         let transaction = db.begin().await.context("db: begin org member removal")?;
-        let outcome = remove_member_locked(&transaction, org_id, user_id, by).await?;
+        let outcome = remove_org_member_in(&transaction, org_id, user_id, by).await?;
         if outcome == RemoveOrgMemberOutcome::Removed {
             transaction
                 .commit()
@@ -697,7 +684,9 @@ pub async fn remove_org_member(
     .await
 }
 
-async fn remove_member_locked(
+/// [`remove_org_member`] as a step of the caller's transaction. Anything but
+/// `Removed` has changed nothing.
+pub async fn remove_org_member_in(
     transaction: &DatabaseTransaction,
     org_id: i64,
     user_id: i64,
@@ -706,15 +695,16 @@ async fn remove_member_locked(
     if !lock_org(transaction, org_id).await? {
         return Ok(RemoveOrgMemberOutcome::NotMember);
     }
-    let Some(member) = find_member(transaction, org_id, user_id).await? else {
-        return Ok(RemoveOrgMemberOutcome::NotMember);
-    };
-    let is_owner = member.role == "owner";
+    let member = find_org_member(transaction, org_id, user_id).await?;
+    let is_owner = member.as_ref().is_some_and(|member| member.role == "owner");
     if by != user_id {
         if let Some(needed) = role_lacking(transaction, org_id, by, is_owner).await? {
             return Ok(RemoveOrgMemberOutcome::NotAllowed(needed));
         }
     }
+    let Some(member) = member else {
+        return Ok(RemoveOrgMemberOutcome::NotMember);
+    };
     let remaining = lock_remaining(transaction, org_id, user_id).await?;
     if is_owner && remaining.owner.is_none() {
         return Ok(RemoveOrgMemberOutcome::LastOwner);
@@ -837,7 +827,7 @@ async fn change_role_locked(
     if !lock_org(transaction, org_id).await? {
         return Ok(ChangeOrgMemberRoleOutcome::NotMember);
     }
-    let Some(member) = find_member(transaction, org_id, user_id).await? else {
+    let Some(member) = find_org_member(transaction, org_id, user_id).await? else {
         return Ok(ChangeOrgMemberRoleOutcome::NotMember);
     };
     if member.role != from {
@@ -1002,7 +992,7 @@ pub async fn is_org_member(db: &DatabaseConnection, org_id: i64, user_id: i64) -
 
 /// Find a specific org member (returns the membership model).
 pub async fn find_org_member(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     org_id: i64,
     user_id: i64,
 ) -> Result<Option<organization_member::Model>> {
@@ -1269,7 +1259,7 @@ fn decode_count(row: Option<QueryResult>, what: &str) -> Result<i64> {
 /// Check if a user is a member of any team with write/admin permission in an org.
 /// Single query replacement for the N+1 pattern (list teams + is_team_member per team).
 pub async fn is_member_of_write_team(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     org_id: i64,
     user_id: i64,
 ) -> Result<bool> {
@@ -1295,7 +1285,7 @@ pub async fn is_member_of_write_team(
 
 /// Check whether a user belongs to an admin-permission team in an organization.
 pub async fn is_member_of_admin_team(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     org_id: i64,
     user_id: i64,
 ) -> Result<bool> {

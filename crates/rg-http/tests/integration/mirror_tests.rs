@@ -540,7 +540,7 @@ async fn a_sync_reports_a_credential_it_cannot_decrypt() {
         .expect("the mirror row");
     let mut model: rg_db::entities::mirror::ActiveModel = stored.into();
     model.password_encrypted = sea_orm::ActiveValue::Set(Some("hunter2".to_string()));
-    rg_db::ops::mirror_ops::update(&db, model)
+    sea_orm::ActiveModelTrait::update(model, &db)
         .await
         .expect("plant the legacy value");
 
@@ -627,7 +627,7 @@ async fn a_due_mirror_is_synced_by_the_scheduler_with_no_manual_trigger() {
     model.next_sync_at =
         sea_orm::ActiveValue::Set(Some(chrono::Utc::now() - chrono::Duration::seconds(60)));
     model.password_encrypted = sea_orm::ActiveValue::Set(Some("hunter2".to_string()));
-    rg_db::ops::mirror_ops::update(&db, model)
+    sea_orm::ActiveModelTrait::update(model, &db)
         .await
         .expect("make the mirror due");
 
@@ -912,7 +912,7 @@ async fn make_due(db: &sea_orm::DatabaseConnection, repo_id: i64, break_credenti
     if break_credential {
         model.password_encrypted = sea_orm::ActiveValue::Set(Some("hunter2".to_string()));
     }
-    rg_db::ops::mirror_ops::update(db, model)
+    sea_orm::ActiveModelTrait::update(model, db)
         .await
         .expect("make the mirror due");
 }
@@ -1000,7 +1000,7 @@ async fn sync_now_refuses_a_switched_off_mirror_instead_of_reporting_success() {
     let mut model: rg_db::entities::mirror::ActiveModel = untouched.into();
     model.status = sea_orm::ActiveValue::Set("error".to_string());
     model.password_encrypted = sea_orm::ActiveValue::Set(Some("hunter2".to_string()));
-    rg_db::ops::mirror_ops::update(&db, model)
+    sea_orm::ActiveModelTrait::update(model, &db)
         .await
         .expect("plant a failed mirror");
 

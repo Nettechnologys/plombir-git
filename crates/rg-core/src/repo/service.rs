@@ -15,7 +15,7 @@ use rg_db::{
 use super::templates;
 use crate::blob_storage::{BlobKey, BlobStorage};
 use crate::branch_protection::server_side::ServerSideCommitPolicy;
-use crate::deletion_recovery;
+use crate::deletion_recovery::{self, RowDeletion};
 use crate::operation_lock::{self, Subject};
 use crate::platform::fs::discard_dir;
 
@@ -870,6 +870,40 @@ pub async fn can_admin_repo(
     rg_db::ops::org_ops::is_member_of_admin_team(db, org_id, actor_id).await
 }
 
+/// What `user_id` may do in `repo` without a collaborator row of their own, in
+/// the words of one: `admin`, `write`, `read`, or nothing.
+///
+/// The rules are those of [`can_read_repo`], [`can_write_repo`] and
+/// [`can_admin_repo`], less the grant, and have to stay the same: this is what
+/// a person keeps when the grant is taken away. That a public repository is
+/// everybody's to read is not a right of theirs and is not counted.
+pub async fn held_without_a_grant<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    repo: &rg_db::entities::repository::Model,
+    user_id: i64,
+) -> Result<Option<&'static str>> {
+    use rg_db::ops::org_ops;
+
+    if owns_personally(repo, user_id) {
+        return Ok(Some("admin"));
+    }
+    let Some(org_id) = repo.org_id else {
+        return Ok(None);
+    };
+    let Some(member) = org_ops::find_org_member(db, org_id, user_id).await? else {
+        return Ok(None);
+    };
+    if matches!(member.role.as_str(), "owner" | "admin")
+        || org_ops::is_member_of_admin_team(db, org_id, user_id).await?
+    {
+        return Ok(Some("admin"));
+    }
+    if org_ops::is_member_of_write_team(db, org_id, user_id).await? {
+        return Ok(Some("write"));
+    }
+    Ok(Some("read"))
+}
+
 /// Whether `actor_id` may dispose of `repo` itself — delete it, or transfer it
 /// to another namespace. Stronger than [`can_admin_repo`].
 ///
@@ -1334,8 +1368,14 @@ where
     // is answered in that check's words rather than as a server fault. Only
     // that one loss is folded; every other write failure stays an error, and
     // the directory is discarded either way.
+    //
+    // Except for a COMMIT nobody confirmed: the row may be there and name it
+    // (card_8e7d85f9d48c).
     let repo = match repo_ops::create(db, model).await {
         Ok(repo) => repo,
+        Err(error) if deletion_recovery::left_for_recovery(&error, "repository", &creation_id) => {
+            return Err(error);
+        }
         Err(error) => {
             if discard_unreferenced_repo_dir_blocking(&git_path, &recreate_blocked_by(name)).await {
                 crate::deletion_recovery::close(&creation_journal, &creation_id).await;
@@ -2796,7 +2836,7 @@ async fn delete_locked_repository(
     }
 
     match retire_repository_row(db, repo.id).await {
-        RowDeletion::Deleted => {}
+        RowDeletion::Deleted(_) => {}
         RowDeletion::Refused(error) => {
             return Err(staged
                 .unwind(blob_storage, oci_storage, repo.id, error)
@@ -3123,15 +3163,6 @@ fn remove_staged_repository_directory(staged_path: &std::path::Path, repo_id: i6
     }
 }
 
-/// What became of the row of a repository being deleted.
-enum RowDeletion {
-    Deleted,
-    /// The row is as it was, and the error says why.
-    Refused(anyhow::Error),
-    /// It could be either.
-    Undecided(anyhow::Error),
-}
-
 /// Take the repository row out of the live set — the last step of a deletion
 /// that can still be taken back.
 ///
@@ -3148,14 +3179,16 @@ async fn retire_repository_row(db: &DatabaseConnection, repo_id: i64) -> RowDele
     )
     .await
     {
-        Ok(rg_db::ops::repo_ops::RepositoryRetirement::Deleted) => return RowDeletion::Deleted,
+        Ok(rg_db::ops::repo_ops::RepositoryRetirement::Deleted) => {
+            return RowDeletion::Deleted(true)
+        }
         Ok(rg_db::ops::repo_ops::RepositoryRetirement::MirrorSyncInFlight) => {
             return RowDeletion::Refused(mirror_sync_in_flight());
         }
         Err(error) => error,
     };
     match row_after_error(db, repo_id, &error).await {
-        Some(repo) if repo.deleted_at.is_some() => RowDeletion::Deleted,
+        Some(repo) if repo.deleted_at.is_some() => RowDeletion::Deleted(true),
         Some(_) => RowDeletion::Refused(error),
         None => RowDeletion::Undecided(error),
     }
@@ -3473,7 +3506,11 @@ pub async fn fork_repo(
             owner: source_owner,
             name: repo_name,
         },
-        &destination_namespace,
+        crate::lfs::service::CopyDestination {
+            owner: &destination_namespace,
+            journal: &creation_journal,
+            creation_id: &creation_id,
+        },
         stored_before_clone,
         limits,
     )
@@ -3525,14 +3562,9 @@ pub async fn fork_repo(
     // way, since nothing here is undone by being dropped.
     let forked = match repo_ops::create_with_lfs_objects(db, model, copied.rows()).await {
         Ok(forked) => forked,
-        Err(error) if error.is::<repo_ops::CommitOutcomeUnknown>() => {
-            tracing::error!(
-                path = %target_path.display(),
-                creation_id = %creation_id,
-                error = %format!("{error:#}"),
-                "it is not known whether a fork was recorded; its directory and its LFS objects \
-                 were left in place for the recovery pass of the next start"
-            );
+        Err(error)
+            if deletion_recovery::left_for_recovery(&error, "repository fork", &creation_id) =>
+        {
             return Err(error);
         }
         Err(error) => {
@@ -5478,11 +5510,15 @@ fn new_branch_base(repo_path: &std::path::Path, branch: &str) -> Result<NewBranc
 /// Look up a branch SHA without collapsing an absent ref into a repository
 /// failure. Callers that hold a persisted branch name can report the former as
 /// stale resource state while keeping an unreadable ref store as an operation
-/// failure.
+/// failure. A name git allows no branch to have names none: an imported pull
+/// request records the head of a fork as `owner:branch`.
 pub fn try_get_branch_sha(repo_path: &std::path::Path, branch: &str) -> Result<Option<String>> {
     let repo = rg_git::repository::open(repo_path)
         .with_context(|| format!("failed to open repository: {:?}", repo_path))?;
     let ref_name = format!("refs/heads/{branch}");
+    if gix::refs::FullName::try_from(ref_name.as_str()).is_err() {
+        return Ok(None);
+    }
     let Some(mut reference) = repo
         .try_find_reference(ref_name.as_str())
         .with_context(|| {
@@ -9914,6 +9950,71 @@ mod permission_matrix_tests {
         assert!(personal_readers.contains(&collaborator) && !personal_readers.contains(&stranger));
         let org_readers = readers_among(&db, &org_repo, &everyone).await.unwrap();
         assert!(org_readers.contains(&org_member) && !org_readers.contains(&owner));
+    }
+
+    /// `held_without_a_grant` restates what the three single checks decide, less
+    /// the collaborator row. For everybody without such a row, on a private
+    /// repository, the two have to say the same; a row changes nothing in it.
+    #[tokio::test]
+    async fn what_is_held_without_a_grant_agrees_with_the_single_checks() {
+        let db = setup_db().await;
+        let owner = mk_user(&db).await;
+        let org_owner = mk_user(&db).await;
+        let org_name = format!("org_{}", uuid::Uuid::new_v4().simple());
+        let org = org_ops::create_org(&db, &org_name, None, None, org_owner, "private")
+            .await
+            .unwrap();
+        let mut everyone = vec![owner, org_owner, mk_user(&db).await];
+        for (role, team) in [
+            ("member", None),
+            ("admin", None),
+            ("member", Some("read")),
+            ("member", Some("write")),
+            ("member", Some("admin")),
+        ] {
+            let user = mk_user(&db).await;
+            org_ops::add_org_member(&db, org.id, user, role)
+                .await
+                .unwrap();
+            if let Some(permission) = team {
+                let team = org_ops::create_team(&db, org.id, permission, None, permission)
+                    .await
+                    .unwrap();
+                org_ops::add_team_member(&db, team.id, user, "member")
+                    .await
+                    .unwrap();
+            }
+            everyone.push(user);
+        }
+
+        let personal = mk_repo(&db, owner, None, true).await;
+        let org_repo = mk_repo(&db, org_owner, Some(org.id), true).await;
+        let mut seen = std::collections::BTreeSet::new();
+        for repo in [&personal, &org_repo] {
+            for user in &everyone {
+                let held = held_without_a_grant(&db, repo, *user).await.unwrap();
+                let checked = if can_admin_repo(&db, repo, Some(*user)).await.unwrap() {
+                    Some("admin")
+                } else if can_write_repo(&db, repo, Some(*user)).await.unwrap() {
+                    Some("write")
+                } else if can_read_repo(&db, repo, Some(*user)).await.unwrap() {
+                    Some("read")
+                } else {
+                    None
+                };
+                assert_eq!(held, checked, "user {user} on repo {}", repo.id);
+                seen.insert(held);
+            }
+        }
+        assert_eq!(seen.len(), 4, "not every answer was met: {seen:?}");
+
+        let guest = everyone[2];
+        add_collab(&db, org_repo.id, guest, "admin").await;
+        assert_eq!(
+            held_without_a_grant(&db, &org_repo, guest).await.unwrap(),
+            None,
+            "the grant itself was counted"
+        );
     }
 
     /// Revocation must be effective even when no cache invalidation ran.

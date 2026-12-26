@@ -1916,16 +1916,20 @@ async fn put_manifest_under_lease(
                 error = %format!("{e:#}"),
                 "failed to record OCI manifest"
             );
-            rollback_unrecorded_manifest(
-                state,
-                owner,
-                repo,
-                oci_repo_id,
-                &parsed.digest,
-                &stored_manifest,
-                lease,
-            )
-            .await;
+            // After a COMMIT nobody confirmed the row may be there and name the
+            // object. If it is not, the collector of unused objects finds it.
+            if !e.is::<rg_db::CommitOutcomeUnknown>() {
+                rollback_unrecorded_manifest(
+                    state,
+                    owner,
+                    repo,
+                    oci_repo_id,
+                    &parsed.digest,
+                    &stored_manifest,
+                    lease,
+                )
+                .await;
+            }
             return oci_err(oci_status_for(&e), "UNKNOWN", "failed to record manifest");
         }
     }

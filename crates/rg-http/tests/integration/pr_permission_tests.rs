@@ -164,6 +164,7 @@ async fn reviewer_requests_and_thread_resolution_enforce_permissions() {
             suggestion_applied_by_id: Set(None),
             suggestion_commit_sha: Set(None),
             commit_id: Set(None),
+            commit_named: Set(false),
             reply_to_id: Set(None),
             resolved_at: Set(None),
             resolved_by_id: Set(None),
@@ -325,6 +326,7 @@ async fn insert_pr(
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -498,6 +500,7 @@ async fn review_and_parent_ids_in_the_body_are_scoped_to_their_pull_request() {
             suggestion_applied_by_id: Set(None),
             suggestion_commit_sha: Set(None),
             commit_id: Set(None),
+            commit_named: Set(false),
             reply_to_id: Set(None),
             resolved_at: Set(None),
             resolved_by_id: Set(None),
@@ -796,12 +799,16 @@ async fn creating_pr_requests_matching_codeowner_user() {
         .unwrap();
     assert_eq!(protection.status(), 201);
 
+    let pull = |number: i64| format!("{base}/api/v1/repos/owners-owner/owned-code/pulls/{number}");
+    let head = crate::common::head_of(&pull(1), &owner_token).await;
     let first_approval = client
         .post(format!(
             "{base}/api/v1/repos/owners-owner/owned-code/pulls/1/reviews"
         ))
         .bearer_auth(&reviewer_token)
-        .json(&serde_json::json!({"action": "approve", "body": "First revision looks good"}))
+        .json(&serde_json::json!({
+            "action": "approve", "body": "First revision looks good", "commit_id": head,
+        }))
         .send()
         .await
         .unwrap();
@@ -846,7 +853,7 @@ async fn creating_pr_requests_matching_codeowner_user() {
             "{base}/api/v1/repos/owners-owner/owned-code/pulls/1/auto-merge"
         ))
         .bearer_auth(&owner_token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&serde_json::json!({"strategy": "merge", "head_sha": new_head}))
         .send()
         .await
         .unwrap();
@@ -861,7 +868,9 @@ async fn creating_pr_requests_matching_codeowner_user() {
             "{base}/api/v1/repos/owners-owner/owned-code/pulls/1/reviews"
         ))
         .bearer_auth(&reviewer_token)
-        .json(&serde_json::json!({"action": "approve", "body": "Current revision looks good"}))
+        .json(&serde_json::json!({
+            "action": "approve", "body": "Current revision looks good", "commit_id": new_head,
+        }))
         .send()
         .await
         .unwrap();
@@ -921,6 +930,7 @@ async fn creating_pr_requests_matching_codeowner_user() {
         .await
         .unwrap();
     assert_eq!(queued_pr.status(), 201);
+    let head = crate::common::head_of(&pull(2), &owner_token).await;
 
     let suggestion = client
         .post(format!(
@@ -934,7 +944,8 @@ async fn creating_pr_requests_matching_codeowner_user() {
             "line": 2,
             "side": "RIGHT",
             "body": "Make the queued behavior explicit",
-            "suggestion": "pub fn queued() -> bool {\n    let enabled = false;"
+            "suggestion": "pub fn queued() -> bool {\n    let enabled = false;",
+            "commit_id": head,
         }))
         .send()
         .await
@@ -955,7 +966,8 @@ async fn creating_pr_requests_matching_codeowner_user() {
             "line": 3,
             "side": "RIGHT",
             "body": "Remove the body line",
-            "suggestion": ""
+            "suggestion": "",
+            "commit_id": head,
         }))
         .send()
         .await
@@ -980,7 +992,8 @@ async fn creating_pr_requests_matching_codeowner_user() {
             "line": 3,
             "side": "RIGHT",
             "body": "This overlaps the other suggestions",
-            "suggestion": "    false"
+            "suggestion": "    false",
+            "commit_id": head,
         }))
         .send()
         .await
@@ -1084,7 +1097,7 @@ async fn creating_pr_requests_matching_codeowner_user() {
             "{base}/api/v1/repos/owners-owner/owned-code/pulls/2/merge-queue"
         ))
         .bearer_auth(&owner_token)
-        .json(&serde_json::json!({"strategy": "squash"}))
+        .json(&serde_json::json!({"strategy": "squash", "head_sha": applied_sha}))
         .send()
         .await
         .unwrap();
@@ -1116,7 +1129,9 @@ async fn creating_pr_requests_matching_codeowner_user() {
             "{base}/api/v1/repos/owners-owner/owned-code/pulls/2/reviews"
         ))
         .bearer_auth(&reviewer_token)
-        .json(&serde_json::json!({"action": "approve", "body": "Ready from the queue"}))
+        .json(&serde_json::json!({
+            "action": "approve", "body": "Ready from the queue", "commit_id": applied_sha,
+        }))
         .send()
         .await
         .unwrap();

@@ -232,6 +232,7 @@ async fn a_pull_mirror_refuses_pushes_edits_and_merges_until_it_is_switched_off(
             last_sync_at: sea_orm::Set(None),
             last_sync_error: sea_orm::Set(None),
             status: sea_orm::Set(rg_db::entities::mirror::STATUS_ACTIVE.to_string()),
+            created_by_id: sea_orm::Set(None),
             created_at: sea_orm::Set(now),
             updated_at: sea_orm::Set(now),
         },
@@ -272,10 +273,12 @@ async fn a_pull_mirror_refuses_pushes_edits_and_merges_until_it_is_switched_off(
         .await
         .unwrap();
     assert_eq!(edit.status(), 409, "{}", edit.text().await.unwrap());
+    let pull = format!("{base}/api/v1/repos/{OWNER}/{REPO}/pulls/1");
+    let head = crate::common::head_of(&pull, &session).await;
     let merge = client
-        .post(format!("{base}/api/v1/repos/{OWNER}/{REPO}/pulls/1/merge"))
+        .post(format!("{pull}/merge"))
         .bearer_auth(&session)
-        .json(&serde_json::json!({ "strategy": "merge" }))
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
         .send()
         .await
         .unwrap();
@@ -291,7 +294,7 @@ async fn a_pull_mirror_refuses_pushes_edits_and_merges_until_it_is_switched_off(
     // Switched off, the repository is an ordinary one again.
     let mut switched_off: rg_db::entities::mirror::ActiveModel = mirror.into();
     switched_off.status = sea_orm::Set(rg_db::entities::mirror::STATUS_INACTIVE.to_string());
-    rg_db::ops::mirror_ops::update(&db, switched_off)
+    sea_orm::ActiveModelTrait::update(switched_off, &db)
         .await
         .unwrap();
     let accepted = {
@@ -511,13 +514,13 @@ async fn a_path_someone_else_has_locked_cannot_be_changed_by_a_web_edit_or_a_for
     let number = pr.json::<serde_json::Value>().await.unwrap()["number"]
         .as_i64()
         .unwrap();
+    let pull = format!("{base}/api/v1/repos/{ALICE}/{REPO}/pulls/{number}");
+    let head = crate::common::head_of(&pull, &alice_session).await;
     let merge = |session: &str| {
         client
-            .post(format!(
-                "{base}/api/v1/repos/{ALICE}/{REPO}/pulls/{number}/merge"
-            ))
+            .post(format!("{pull}/merge"))
             .bearer_auth(session)
-            .json(&serde_json::json!({ "strategy": "squash" }))
+            .json(&serde_json::json!({ "strategy": "squash", "head_sha": head }))
             .send()
     };
 

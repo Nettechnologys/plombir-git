@@ -51,23 +51,61 @@ pub async fn find_by_id(db: &impl ConnectionTrait, id: i64) -> Result<Option<Mod
         .context("db: find mirror by id")
 }
 
-/// Update a mirror record.
+/// Record how a sync pass ended, unless the mirror was switched off or deleted
+/// while the pass ran. Whether it did.
+///
+/// A pass reads the row before it fetches and writes after, minutes later. Its
+/// verdict and the switch are one column, so an unconditional write turned a
+/// mirror switched off meanwhile back on.
 ///
 /// `last_sync_error` is cut to [`super::MAX_SYNC_ERROR_BYTES`] here, at the
 /// write, rather than by each caller: the pass that records a failure carries
 /// git's stderr, and a reason too long for MySQL's `TEXT` failed the whole
 /// statement — status, `last_sync_at` and `next_sync_at` with it — so the
 /// mirror kept its old state and stayed due on every tick (card_a3336549de13).
-pub async fn update(db: &DatabaseConnection, mut model: ActiveModel) -> Result<Model> {
+pub async fn finish_pass(db: &DatabaseConnection, id: i64, mut model: ActiveModel) -> Result<bool> {
     if let ActiveValue::Set(Some(error)) = &model.last_sync_error {
         model.last_sync_error = ActiveValue::Set(Some(super::bounded_sync_error(error)));
     }
-    model.update(db).await.context("db: update mirror")
+    let recorded = MirrorEntity::update_many()
+        .set(model)
+        .filter(mirror::Column::Id.eq(id))
+        .filter(mirror::Column::Status.ne(mirror::STATUS_INACTIVE))
+        .exec(db)
+        .await
+        .context("db: record how a mirror pass ended")?;
+    Ok(recorded.rows_affected > 0)
+}
+
+/// Switch a mirror off as a step of the caller's transaction. `false` when it
+/// was off already or is gone.
+pub async fn switch_off_in(txn: &impl ConnectionTrait, repo_id: i64, id: i64) -> Result<bool> {
+    let switched = MirrorEntity::update_many()
+        .col_expr(mirror::Column::Status, Expr::value(mirror::STATUS_INACTIVE))
+        .col_expr(mirror::Column::UpdatedAt, Expr::value(Utc::now()))
+        .filter(mirror::Column::Id.eq(id))
+        .filter(mirror::Column::RepoId.eq(repo_id))
+        .filter(mirror::Column::Status.ne(mirror::STATUS_INACTIVE))
+        .exec(txn)
+        .await
+        .context("db: switch a mirror off")?;
+    if switched.rows_affected == 0 {
+        return Ok(false);
+    }
+    super::security_notification_ops::repo_event(
+        txn,
+        repo_id,
+        crate::notification::Event::MirrorChanged,
+        "pull_mirror_updated",
+        &[],
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Update operator-owned mirror settings in one conditional statement.
 ///
-/// Background sync writes keep using [`update`]. This narrower primitive is
+/// A background pass writes through [`finish_pass`]. This narrower primitive is
 /// for PATCH: the service has already read the row, and a concurrent DELETE is
 /// reported as `None` instead of leaking SeaORM's `RecordNotUpdated`.
 #[allow(clippy::too_many_arguments)]

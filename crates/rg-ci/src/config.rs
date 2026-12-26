@@ -26,8 +26,8 @@ pub struct ConcurrencyConfig {
     pub cancel_in_progress: bool,
 }
 
-/// What an omitted `cancel_in_progress:` means: refuse the new pipeline while
-/// the group is busy rather than cancel what is already running.
+/// What an omitted `cancel_in_progress:` means: the new pipeline waits while the
+/// group is busy, rather than cancel what is already running.
 ///
 /// Cancelling is the destructive reading of an unwritten key, so the absence
 /// has to mean the other one.

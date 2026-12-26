@@ -192,7 +192,12 @@ pub mod m20261128_000004_agent_profile_egress_allow;
 pub mod m20261226_000001_organization_members_create_repos;
 pub mod m20261226_000002_branch_pushes;
 pub mod m20261226_000003_identifiers_keep_their_case_mysql;
+pub mod m20261226_000004_integrations_name_their_author;
 pub mod m20261226_000005_package_name_key;
+pub mod m20261226_000006_one_spelling_per_email_address;
+pub mod m20261226_000007_imported_objects;
+pub mod m20261226_000008_suggestions_name_their_commit;
+pub mod m20261226_000013_withheld_pushes_and_concurrency_keys;
 #[cfg(test)]
 mod occupied_names_tests;
 mod resumable;
@@ -510,7 +515,12 @@ impl MigratorTrait for Migrator {
             Box::new(m20261226_000001_organization_members_create_repos::Migration),
             Box::new(m20261226_000002_branch_pushes::Migration),
             Box::new(m20261226_000003_identifiers_keep_their_case_mysql::Migration),
+            Box::new(m20261226_000004_integrations_name_their_author::Migration),
             Box::new(m20261226_000005_package_name_key::Migration),
+            Box::new(m20261226_000006_one_spelling_per_email_address::Migration),
+            Box::new(m20261226_000007_imported_objects::Migration),
+            Box::new(m20261226_000008_suggestions_name_their_commit::Migration),
+            Box::new(m20261226_000013_withheld_pushes_and_concurrency_keys::Migration),
         ]
     }
 }

@@ -86,37 +86,53 @@ pub async fn touch_last_used(
 pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
     crate::contention::retry_transaction("notification deploy_key_ops delete", || async {
         let txn = db.begin().await?;
-        let before = DeployKeyEntity::find_by_id(id).one(&txn).await?;
-        let result = DeployKeyEntity::delete_by_id(id)
-            .exec(&txn)
-            .await
-            .context("db: delete deploy key")?;
-        if result.rows_affected > 0 {
-            if let Some(key) = before {
-                record(
-                    &txn,
-                    &key,
-                    crate::notification::Event::DeployKeyRemoved,
-                    crate::notification::current_actor_id(),
-                )
-                .await?;
-            }
-        }
+        let deleted = delete_in(&txn, id).await?;
         txn.commit().await?;
-        Ok(result.rows_affected > 0)
+        Ok(deleted)
     })
     .await
 }
 
+/// [`delete_by_id`] as a step of the caller's transaction.
+pub async fn delete_in(txn: &impl ConnectionTrait, id: i64) -> Result<bool> {
+    let before = DeployKeyEntity::find_by_id(id).one(txn).await?;
+    let result = DeployKeyEntity::delete_by_id(id)
+        .exec(txn)
+        .await
+        .context("db: delete deploy key")?;
+    if result.rows_affected == 0 {
+        return Ok(false);
+    }
+    if let Some(key) = before {
+        record(
+            txn,
+            &key,
+            crate::notification::Event::DeployKeyRemoved,
+            crate::notification::current_actor_id(),
+        )
+        .await?;
+    }
+    Ok(true)
+}
+
+/// Tell the owners of the repository, and whoever did it. Anybody who
+/// administers a repository can add a key that opens it, so its owners hear of
+/// a key they did not add.
 async fn record(
     db: &impl ConnectionTrait,
     key: &DeployKey,
     event: crate::notification::Event,
     actor: Option<i64>,
 ) -> Result<()> {
-    if let Some(actor) = actor {
+    let mut recipients: std::collections::BTreeSet<i64> =
+        super::security_notification_ops::repo_owners(db, key.repo_id)
+            .await?
+            .into_iter()
+            .collect();
+    recipients.extend(actor);
+    for recipient in recipients {
         let mut event = super::notification_delivery_ops::QueueEvent::security(
-            actor,
+            recipient,
             event,
             Some(key.title.clone()),
         );

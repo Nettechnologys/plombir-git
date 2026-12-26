@@ -69,6 +69,9 @@ pub struct MirrorResponse {
     /// pass failed — the mirror is still scheduled, and `last_sync_error` says
     /// why.
     pub status: String,
+    /// The account that configured it; `null` where that was not recorded or
+    /// the account is gone.
+    pub created_by_id: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -86,6 +89,7 @@ impl From<rg_db::entities::mirror::Model> for MirrorResponse {
             last_sync_at: m.last_sync_at,
             last_sync_error: m.last_sync_error,
             status: m.status,
+            created_by_id: m.created_by_id,
             created_at: m.created_at,
             updated_at: m.updated_at,
         }

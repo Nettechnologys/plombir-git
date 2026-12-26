@@ -18,7 +18,7 @@
 | Notifications | In-app, per-event email (SMTP) and Telegram, security alerts, and real-time WebSocket delivery | [Notification delivery](../crates/rg-core/src/notification/thread.rs) |
 | Registries | Package registry and OCI container registry; a package name is one package by the rule of its protocol — NuGet ids and crates whatever their case, PyPI projects whatever their case and separators — and two spellings from before that rule are both kept, listed apart and offered to clients together | [Package API](../crates/rg-http/src/api/packages/mod.rs) |
 | Search | Global search of repositories, issues, wiki, PRs, users and indexed code; repository code search in the browser and AI API (build a code index explicitly before the first search) | [Search API](../crates/rg-http/src/api/search.rs) |
-| Import | Pull repositories, issues, PRs, labels, milestones, release records and wiki from GitHub / GitLab / Gitea / Forgejo; issues and PRs keep their source numbers, and every PR head commit is kept even when its branch is gone; a PR's comments on lines of the diff come over under the review they were written in, on the line, side and commit the source placed them; who an issue or PR was assigned to, and whose review it asked for, is kept as the source's logins beside it; a GitHub, Gitea or Forgejo release brings its files, each stored under the SHA-256 of what arrived (checked against the one GitHub lists) and paid for out of the repository's `[limits]` and the import's clone budget, and a file that could not be brought is named in the task's stats with the reason — a GitLab release's links are not fetched; imported release authorship belongs to the importing account; the repository an import creates is private unless the request says otherwise; a finished import answers a `receipt` (`GET /api/v1/imports/{id}`) that sets the source's listing beside what the repository holds — branches and tags by SHA, the default branch by its head commit, issues, PRs, labels, milestones, releases, comments, reviews and LFS objects — names what is missing, and lists what no import can bring (secret values, branch protection, webhooks, reactions) | [Import service](../crates/rg-core/src/import/service.rs) |
+| Import | Pull repositories, issues, PRs, labels, milestones, release records and wiki from GitHub / GitLab / Gitea / Forgejo; issues and PRs keep their source numbers; an import the source cut off — its request quota was spent — says when to start it again, and started again into the same repository goes on where it stopped: each issue, PR and release is recorded with the server and repository it came from, so another source's object of the same number is a conflict and not "already here"; an issue or PR is written with everything on it or not at all, and one that was refused is named and tried again by the next import; imports into one repository take turns; every PR head commit is kept even when its branch is gone; an open PR from a fork is opened here from a branch of its own, `pr-<number>/<branch>`, never from this repository's branch of the same name, and CI of that branch waits for a writer to approve the exact commit, as a fork's does; one whose commit the source did not give is closed here and named in the receipt; a feature the source repository has turned off is named there too; a PR's comments on lines of the diff come over under the review they were written in, on the line, side and commit the source placed them; who an issue or PR was assigned to, and whose review it asked for, is kept as the source's logins beside it; a GitHub, Gitea or Forgejo release brings its files, each stored under the SHA-256 of what arrived (checked against the one GitHub lists) and paid for out of the repository's `[limits]` and the import's clone budget, and a file that could not be brought is named in the task's stats with the reason — a GitLab release's links are not fetched; imported release authorship belongs to the importing account; the repository an import creates is private unless the request says otherwise; a finished import answers a `receipt` (`GET /api/v1/imports/{id}`) that sets the source's listing beside what the repository holds — branches and tags by SHA, the default branch by its head commit, issues, PRs, labels, milestones, releases, comments, reviews and LFS objects — names what is missing, and lists what no import can bring (secret values, branch protection, webhooks, reactions) | [Import service](../crates/rg-core/src/import/service.rs) |
 | Operations | TLS/HTTPS, TOML config, rate limiting, log rotation, unified pagination, registered GPG/SSH commit-signature verification, audit log, health checks | [Server startup](../crates/rg-cli/src/serve.rs) |
 | AI agents | Model Context Protocol built into the server (`POST /api/v1/mcp`) and as a stdio binary (`plombir-git-mcp`); bot accounts, narrowed tokens, per-bot rate limits and audit ([details](mcp.md#mcp-over-http-and-agent-accounts)) | [MCP API](../crates/rg-http/src/api/mcp.rs) |
 | Releases | Release assets with optional in-toto / DSSE attestations signed by the instance key | [Release API](../crates/rg-http/src/api/releases.rs) |
@@ -39,6 +39,44 @@ image includes GnuPG and checks signatures with a temporary, instance-owned
 keyring and SSH allowed-signers file; the host account's keyring is never a
 source of trust. Configure email confirmation before enabling the rule on a
 fresh instance, then register at least one signing key.
+
+## Approving and merging what you have seen
+
+A push can land between opening a pull request and pressing a button on it. So
+whoever approves or merges can say which commit they looked at, by its full id:
+
+| Request | Field | Without it |
+|---------|-------|------------|
+| `POST …/pulls/{number}/merge` | `head_sha` (or `sha`, as on GitHub) | the current head |
+| `PUT …/pulls/{number}/auto-merge`, `PUT …/pulls/{number}/merge-queue` | `head_sha` | the current head |
+| `POST …/pulls/{number}/reviews` with `"action": "approve"` | `commit_id` | the current head |
+| `POST …/pulls/{number}/ci-approval` | `head_sha` | HTTP 400 |
+| `POST …/pulls/{number}/comments` with a `suggestion` | `commit_id` | a remark that cannot be applied |
+
+It is the `head_sha` of the pull request or of its diff (`GET
+…/pulls/{number}/diff`). If the head is another commit by now, an approval or a
+merge returns HTTP 409 with `error.reason` set to `head_moved`, and nothing is
+approved, merged or queued. The web page always sends the commit it showed, and
+offers to load the new changes when it is refused.
+
+A client that leaves the field out, as clients of GitHub and Gitea may, approves
+or merges the head there is when the request arrives, whether or not anybody has
+seen it. Approving the CI of a head hands it the secrets of the repository, so
+that request has to name the commit.
+
+The web page sends the commit of the changes it shows. If they could not be loaded,
+it does not offer to approve or merge until they are.
+
+A suggestion replaces lines by their number in the file of its `commit_id`. Once
+the head is another commit it is refused with HTTP 409 when applied, and the file
+stays as it is. Without `commit_id` the server cannot tell which lines were meant:
+the proposed text is quoted in the comment, whose `suggestion` is `null`.
+
+A comment says in `commit_named` whether its author named the commit. It is
+`false` for every comment written before this version: earlier servers filled in
+the current head, which may not be the commit the lines were counted in. The
+suggestions among them can still be read, but applying one returns HTTP 409; make
+the suggestion again on the current changes.
 
 ## Merge queue
 
@@ -149,6 +187,20 @@ previous address. Link issuance rechecks the account snapshot under the same
 lock, so a request already in flight cannot recreate an invalidated link.
 Signing out alone does not cancel pending address changes.
 
+An address identifies one account. It is stored bare and in lower case, and
+looked up the same way, so `Alice@Example.com` and ` alice@example.com` are the
+address `alice@example.com` already has; `Alice <alice@example.com>` is refused.
+Upgrading rewrites existing addresses. Accounts that turn out to share a mailbox
+are never merged: one holds the address, the others keep their old spelling,
+sign in by username or by that exact spelling, and are named in the server log
+and in the audit log as `user.email_shared`.
+
+Five wrong passwords lock an account for 15 minutes on every door at once. An
+account without a password here — one that signs in through an identity
+provider, or a bot — is refused with the same `401` as an unknown name and is
+never locked by it. A directory account is locked by wrong passwords only where
+the directory is asked: the web login and the confirmation dialog.
+
 An operator factor reset revokes sessions, enrolled and pending TOTP material,
 unused backup codes, passkeys and pending address changes in one commit with
 its notifications. A failure rolls back the whole reset. Passkey login and
@@ -230,6 +282,19 @@ as an owner: a bot cannot create an organization or hold the `owner` role in one
 because managing an organization asks for a signed-in session. An organization a
 bot already owned before this rule has nobody to manage it unless a person holds
 the `owner` role too; an instance administrator can still delete it.
+
+A deploy key, a webhook, a mirror and a bot keep working after the person who set
+them up is gone. Removing a collaborator or an organization member therefore shows
+what that person leaves behind — in the repository, or in the organization and all
+its repositories — and takes it away in the same step unless the box is cleared:
+deploy keys, webhooks and push mirrors are deleted, a pull mirror is switched off,
+and the person's own bots lose their access. A person who still has the same access
+to the repository some other way, as its owner, through their role or through a
+team, keeps what they set up there. Webhooks and mirrors created before their
+author was recorded are pointed out in the dialog and stay; look through them in
+the settings. Access goes at once for open connections too: a running `git-lfs-transfer`
+session and an open job log ask for it again. Leaving on one's own, losing a team
+and being given a lower role do not take anything away.
 
 Removing an organization member clears that organization's team grants in the same
 transaction. A later invitation cannot restore old team privileges. Adding someone

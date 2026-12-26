@@ -69,6 +69,7 @@ async fn fixture(owner: &'static str, repo_name: &'static str) -> Fixture {
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -141,7 +142,7 @@ async fn failed_queue_insert_restores_auto_merge_ownership() {
             fixture.base, fixture.owner, fixture.repo_name
         ))
         .bearer_auth(&fixture.token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&serde_json::json!({"strategy": "merge", "head_sha": fixture.pr.head_sha}))
         .send()
         .await
         .expect("request queue handoff");
@@ -198,7 +199,7 @@ async fn failed_auto_merge_update_restores_queue_ownership() {
             fixture.base, fixture.owner, fixture.repo_name
         ))
         .bearer_auth(&fixture.token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&serde_json::json!({"strategy": "merge", "head_sha": fixture.pr.head_sha}))
         .send()
         .await
         .expect("request auto-merge handoff");

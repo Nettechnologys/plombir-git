@@ -16,7 +16,9 @@
 //!
 //! Each test drives the bot with a plain token first, through the same door:
 //! that one must start a pipeline, so a door that starts none for everybody
-//! cannot pass for a gate.
+//! cannot pass for a gate. It does so while no pull request of a run comes from
+//! the branch: from then on the branch is the agent's, and a push to it waits
+//! for the approval whoever makes it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -67,6 +69,23 @@ impl rg_core::ci::CiTrigger for RecordingCiEngine {
             let mut triggered = self.triggered.lock().unwrap();
             triggered.push(entry);
             Ok(i64::try_from(triggered.len()).unwrap())
+        })
+    }
+
+    /// Claims the push as the real engine does, and publishes nothing.
+    fn trigger_withheld_push<'a>(
+        &'a self,
+        params: rg_core::ci::TriggerPipelineParams<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<i64>> + Send + 'a>> {
+        Box::pin(async move {
+            rg_core::ci::WithheldPushTaken::unless_claimed(
+                params.db,
+                params.repo_id,
+                params.ref_name,
+                params.commit_sha,
+            )
+            .await?;
+            self.trigger_pipeline(params).await
         })
     }
 
@@ -373,7 +392,9 @@ impl Fixture {
         .is_some()
     }
 
+    /// Approve the head the pull request has now.
     async fn approve(&self, number: i64) {
+        let head = self.pr(number).await.head_sha;
         let response = self
             .http
             .post(format!(
@@ -381,6 +402,7 @@ impl Fixture {
                 self.base
             ))
             .bearer_auth(&self.alice)
+            .json(&serde_json::json!({ "head_sha": head }))
             .send()
             .await
             .unwrap();
@@ -393,6 +415,7 @@ impl Fixture {
 
     /// Alice suggests `text` for the first line of `notes.txt` on PR #1.
     async fn suggest(&self, text: &str) -> i64 {
+        let head = self.pr(1).await.head_sha;
         let response = self
             .http
             .post(format!(
@@ -402,7 +425,7 @@ impl Fixture {
             .bearer_auth(&self.alice)
             .json(&serde_json::json!({
                 "path": "notes.txt", "line": 1, "side": "RIGHT",
-                "body": "Change it", "suggestion": text,
+                "body": "Change it", "suggestion": text, "commit_id": head,
             }))
             .send()
             .await
@@ -429,6 +452,7 @@ impl Fixture {
     }
 
     async fn set_auto_merge(&self, number: i64) -> serde_json::Value {
+        let head = self.pr(number).await.head_sha;
         let response = self
             .http
             .put(format!(
@@ -436,7 +460,7 @@ impl Fixture {
                 self.base
             ))
             .bearer_auth(&self.alice)
-            .json(&serde_json::json!({ "strategy": "merge" }))
+            .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
             .send()
             .await
             .unwrap();
@@ -466,20 +490,13 @@ impl Fixture {
 
 /// `git push`: the agent's push starts nothing, and its pull request's head
 /// follows it. The same push with a plain token of the bot is a `push`
-/// pipeline.
+/// pipeline, until the branch is that of a run's pull request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_push_starts_no_pipeline_and_still_moves_the_head() {
     let f = fixture().await;
     let (_, attempt) = f.run_attempt("push").await;
     let (_, agent) = f.token(Some(attempt)).await;
     let (_, plain) = f.token(None).await;
-    let response = f.open_pr(&agent, "agent work").await;
-    assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
-    f.settle().await;
-    assert!(
-        f.ci.take().is_empty(),
-        "opening the agent's pull request ran CI"
-    );
 
     let control = f.push_commit(&plain, "plain.txt");
     f.settle().await;
@@ -489,19 +506,36 @@ async fn an_agent_push_starts_no_pipeline_and_still_moves_the_head() {
             .any(|(event, _, sha)| event == "push" && *sha == control),
         "the control push with a plain token started no push pipeline"
     );
-
-    let sha = f.push_commit(&agent, "agent.txt");
+    f.push_commit(&agent, "first.txt");
     f.settle().await;
     let triggered = f.ci.take();
     assert!(
         triggered.is_empty(),
         "an agent's push started CI: {triggered:?}"
     );
-    assert_eq!(
-        f.pr(1).await.head_sha.as_deref(),
-        Some(sha.as_str()),
-        "the agent's push did not move its pull request's head"
+
+    let response = f.open_pr(&agent, "agent work").await;
+    assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
+    f.settle().await;
+    assert!(
+        f.ci.take().is_empty(),
+        "opening the agent's pull request ran CI"
     );
+
+    for (who, token) in [("an agent", &agent), ("a plain token", &plain)] {
+        let sha = f.push_commit(token, &format!("{who}.txt"));
+        f.settle().await;
+        let triggered = f.ci.take();
+        assert!(
+            triggered.is_empty(),
+            "the push of {who} to an agent's branch started CI: {triggered:?}"
+        );
+        assert_eq!(
+            f.pr(1).await.head_sha.as_deref(),
+            Some(sha.as_str()),
+            "the push of {who} did not move the pull request's head"
+        );
+    }
 }
 
 /// The contents editor — the route MCP `write_file` calls.
@@ -511,9 +545,6 @@ async fn an_agent_editor_commit_starts_no_pipeline_and_still_moves_the_head() {
     let (_, attempt) = f.run_attempt("write-file").await;
     let (_, agent) = f.token(Some(attempt)).await;
     let (_, plain) = f.token(None).await;
-    assert_eq!(f.open_pr(&agent, "agent work").await.status(), 201);
-    f.settle().await;
-    f.ci.take();
 
     let control = f.commit_file(&plain, "plain.txt").await;
     f.settle().await;
@@ -523,7 +554,17 @@ async fn an_agent_editor_commit_starts_no_pipeline_and_still_moves_the_head() {
             .any(|(event, _, sha)| event == "push" && *sha == control),
         "the control commit with a plain token started no push pipeline"
     );
+    f.commit_file(&agent, "first.txt").await;
+    f.settle().await;
+    let triggered = f.ci.take();
+    assert!(
+        triggered.is_empty(),
+        "an agent's editor commit started CI: {triggered:?}"
+    );
 
+    assert_eq!(f.open_pr(&agent, "agent work").await.status(), 201);
+    f.settle().await;
+    f.ci.take();
     let sha = f.commit_file(&agent, "agent.txt").await;
     f.settle().await;
     let triggered = f.ci.take();
@@ -534,16 +575,18 @@ async fn an_agent_editor_commit_starts_no_pipeline_and_still_moves_the_head() {
     assert_eq!(f.pr(1).await.head_sha.as_deref(), Some(sha.as_str()));
 }
 
-/// A review suggestion the agent applies to its own pull request.
+/// A review suggestion the agent applies to the pull request its run iterates
+/// on. The control comes before the run takes that pull request up: afterwards
+/// nobody's commit there starts a pipeline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_applied_suggestion_starts_no_pipeline_and_still_moves_the_head() {
     let f = fixture().await;
-    let (_, attempt) = f.run_attempt("suggestion").await;
+    let (run_id, attempt) = f.run_attempt("suggestion").await;
     let (_, agent) = f.token(Some(attempt)).await;
     let (_, plain) = f.token(None).await;
     // Something on the branch to suggest against.
     f.commit_file(&plain, "notes.txt").await;
-    assert_eq!(f.open_pr(&agent, "agent work").await.status(), 201);
+    assert_eq!(f.open_pr(&f.alice, "a person's").await.status(), 201);
     f.settle().await;
     f.ci.take();
 
@@ -557,6 +600,15 @@ async fn an_agent_applied_suggestion_starts_no_pipeline_and_still_moves_the_head
             .any(|(event, _, sha)| event == "push" && *sha == control),
         "the control suggestion with a plain token started no push pipeline"
     );
+
+    rg_db::entities::agent_run::ActiveModel {
+        id: Set(run_id),
+        pull_request_id: Set(Some(f.pr(1).await.id)),
+        ..Default::default()
+    }
+    .update(&f.db)
+    .await
+    .expect("the run takes the pull request up");
 
     let second = f.suggest("second\n").await;
     f.apply_suggestion(&agent, second).await;
@@ -603,10 +655,15 @@ async fn the_agents_pull_request_runs_ci_only_for_an_approved_head() {
     let released = f.ci.take();
     assert_eq!(
         Fixture::events(&released),
-        ["pull_request"],
+        ["push", "pull_request"],
         "approving the agent's head did not run its CI"
     );
-    assert_eq!(released[0].2, pr.head_sha.clone().unwrap());
+    let head = pr.head_sha.clone().unwrap();
+    assert_eq!(released[0].1, format!("refs/heads/{BRANCH}"));
+    assert!(
+        released.iter().all(|(_, _, sha)| *sha == head),
+        "{released:?}"
+    );
 
     // A new head is a new question.
     f.push_commit(&agent, "more.txt");
@@ -626,6 +683,30 @@ async fn the_agents_pull_request_runs_ci_only_for_an_approved_head() {
         !f.pull_request_ci_runs(1).await,
         "the gate went with the token"
     );
+    f.approve(1).await;
+    f.settle().await;
+    assert_eq!(Fixture::events(&f.ci.take()), ["push", "pull_request"]);
+
+    // The branch's own pipeline runs once for a commit, whatever asks for the
+    // pull request's again.
+    assert!(f.pull_request_ci_runs(1).await);
+    assert_eq!(Fixture::events(&f.ci.take()), ["pull_request"]);
+
+    // So it does for a commit whose push had its pipeline before the branch was
+    // an agent's.
+    f.push_commit_as("alice", &f.alice, BRANCH, "last.txt");
+    f.settle().await;
+    rg_db::entities::pipeline::ActiveModel {
+        repo_id: Set(f.repo_id),
+        commit_sha: Set(f.pr(1).await.head_sha.unwrap()),
+        ref_name: Set(format!("refs/heads/{BRANCH}")),
+        status: Set("success".to_string()),
+        trigger_type: Set("push".to_string()),
+        ..Default::default()
+    }
+    .insert(&f.db)
+    .await
+    .unwrap();
     f.approve(1).await;
     f.settle().await;
     assert_eq!(Fixture::events(&f.ci.take()), ["pull_request"]);
@@ -811,12 +892,14 @@ async fn an_agent_push_takes_its_pull_request_out_of_the_merge_queue() {
         .unwrap()
         .unwrap()
         .id;
+    let pr = f.pr(1).await;
     let entry = rg_core::pull_request::merge_queue::enqueue(
         &f.db,
         &repository,
-        &f.pr(1).await,
+        &pr,
         alice_id,
         rg_core::pull_request::MergeStrategy::Merge,
+        pr.head_sha.as_deref(),
     )
     .await
     .expect("enqueue the agent's pull request");
@@ -902,7 +985,7 @@ async fn a_pull_request_a_person_opens_from_an_agents_branch_waits_for_approval(
 
     f.approve(2).await;
     f.settle().await;
-    assert_eq!(Fixture::events(&f.ci.take()), ["pull_request"]);
+    assert_eq!(Fixture::events(&f.ci.take()), ["push", "pull_request"]);
 }
 
 /// A person's push onto a branch an agent run writes starts no `push`
@@ -2558,4 +2641,151 @@ async fn a_push_is_recorded_with_its_pusher_and_leaves_with_the_repository() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// The approval that started an agent's withheld `push` pipeline has to stand
+/// whenever that branch is built again: by a retry, by letting a manual job go
+/// on, by a run started by hand. The branch is named in the pipeline, and no
+/// pull request, so the branch has to say whose code it holds. One nobody
+/// opened a pull request from has no approval at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_branch_is_built_again_only_while_its_commit_is_approved() {
+    use rg_db::ops::pipeline_ops;
+
+    let f = fixture().await;
+    let (_, attempt) = f.run_attempt_under("built-again", Some(PREFIX)).await;
+    let (_, agent) = f.token(Some(attempt)).await;
+    let head = f.push_commit(&agent, "agent.txt");
+    f.settle().await;
+    assert!(
+        rg_core::auth::access_token::revoke_for_agent_run_attempt(&f.db, attempt)
+            .await
+            .unwrap()
+    );
+    f.ci.take();
+
+    let run = async || {
+        pipeline_ops::create_pipeline(
+            &f.db,
+            f.repo_id,
+            &head,
+            &format!("refs/heads/{BRANCH}"),
+            "push",
+            None,
+        )
+        .await
+        .unwrap()
+        .id
+    };
+    let failed = run().await;
+    let gated = run().await;
+    let stage = pipeline_ops::create_stage(&f.db, gated, "deploy", 0)
+        .await
+        .unwrap();
+    let manual_job = pipeline_ops::create_job(
+        &f.db,
+        stage.id,
+        "deploy",
+        "true",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        Some("manual"),
+        None,
+    )
+    .await
+    .unwrap();
+    pipeline_ops::update_pipeline_status(&f.db, gated, "manual", None, None)
+        .await
+        .unwrap();
+
+    let post = async |token: &str, path: &str, body: serde_json::Value| {
+        f.api(token, reqwest::Method::POST, path, body).await
+    };
+    let none = || serde_json::json!({});
+    let ways = [
+        ("a retry", format!("/pipelines/{failed}/retry"), none()),
+        (
+            "a run by hand",
+            "/pipelines".to_string(),
+            serde_json::json!({ "ref_name": BRANCH }),
+        ),
+        (
+            "a manual job",
+            format!("/pipelines/{gated}/jobs/{}/play", manual_job.id),
+            none(),
+        ),
+    ];
+    let refuses_all = async |when: &str| {
+        for (what, path, body) in &ways {
+            let (status, answer) = post(&f.alice, path, body.clone()).await;
+            assert_eq!(status, 409, "{what} {when}: {answer}");
+            assert!(
+                answer.to_string().contains("approve CI"),
+                "{what}: {answer}"
+            );
+        }
+        let ran = f.ci.take();
+        assert!(ran.is_empty(), "{when}: {ran:?}");
+    };
+    refuses_all("with no pull request").await;
+
+    // The owner's own branch, for a gate that lets nothing through.
+    let (status, body) = post(
+        &f.alice,
+        "/pipelines",
+        serde_json::json!({ "ref_name": "main" }),
+    )
+    .await;
+    assert_eq!(status, 201, "a run of main: {body}");
+
+    assert_eq!(f.open_pr(&f.alice, "the agent's").await.status(), 201);
+    f.settle().await;
+    f.ci.take();
+    refuses_all("before anybody approved the commit").await;
+
+    let (writer, _) = register_full(&f.base, "bob", "bob@example.test").await;
+    let (status, added) = post(
+        &f.alice,
+        "/collaborators",
+        serde_json::json!({ "username": "bob", "permission": "write" }),
+    )
+    .await;
+    assert_eq!(status, 201, "{added}");
+    let approval = || serde_json::json!({ "head_sha": head });
+    let (status, body) = post(&writer, "/pulls/1/ci-approval", approval()).await;
+    assert_eq!(status, 200, "{body}");
+    f.settle().await;
+    // The pipelines above are the push's: the approval starts no other.
+    assert_eq!(Fixture::events(&f.ci.take()), ["pull_request"]);
+    let (status, body) = post(&f.alice, &ways[0].1, none()).await;
+    assert_eq!(status, 201, "a retry of the approved commit: {body}");
+
+    // Whoever approved it may no longer write here, so the approval is void;
+    // that the owner asks makes no difference.
+    let (status, body) = f
+        .api(
+            &f.alice,
+            reqwest::Method::PATCH,
+            &format!("/collaborators/{}", added["id"]),
+            serde_json::json!({ "permission": "read" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    f.ci.take();
+    refuses_all("after the approver lost write access").await;
+
+    let (status, body) = post(&f.alice, "/pulls/1/ci-approval", approval()).await;
+    assert_eq!(status, 200, "{body}");
+    f.settle().await;
+    for (what, path, body) in &ways {
+        let (status, answer) = post(&f.alice, path, body.clone()).await;
+        let expected = if path.ends_with("/play") { 200 } else { 201 };
+        assert_eq!(status, expected, "{what} of the approved commit: {answer}");
+    }
 }

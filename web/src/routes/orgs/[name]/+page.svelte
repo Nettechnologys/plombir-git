@@ -20,6 +20,7 @@
   import { getUser } from '#lib/stores/auth.svelte';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import { askingAboutLeftAccess } from '#lib/leftAccess';
   import { pathSegment } from '#lib/api/repoPath';
 
   const t = createT();
@@ -395,23 +396,30 @@
   }
 
   async function removeOrganizationMember(member: OrganizationMember) {
-    if (
-      busyAction !== null ||
-      !(await confirmer.ask({
+    if (busyAction !== null) return;
+    const expectedName = name;
+    const expectedRoute = routeGeneration;
+    const question = await askingAboutLeftAccess(
+      t,
+      {
         title: t('orgs.remove_member_confirm_title'),
         message: t('orgs.remove_member_confirm', { user: memberName(member) }),
         confirmLabel: t('common.remove'),
-      }))
-    ) {
-      return;
-    }
-    const expectedName = name;
-    const expectedRoute = routeGeneration;
+      },
+      () => orgs.memberLeftAccess(expectedName, member.user_id),
+    );
+    if (!isCurrentRoute(expectedName, expectedRoute)) return;
+    if (!(await confirmer.ask(question)) || busyAction !== null) return;
+    const withLeftAccess = confirmer.optionChecked;
     memberRequests.begin(expectedName);
     busyAction = `remove-org-member-${member.user_id}`;
     error = '';
     try {
-      await orgs.removeMember(expectedName, member.user_id);
+      if (withLeftAccess) {
+        await orgs.removeMemberWithLeftAccess(expectedName, member.user_id);
+      } else {
+        await orgs.removeMember(expectedName, member.user_id);
+      }
       if (!isCurrentRoute(expectedName, expectedRoute)) return;
       await refreshMembers(expectedName, expectedRoute);
     } catch (cause: unknown) {

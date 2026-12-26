@@ -735,6 +735,7 @@ mod tests {
             merge_commit_sha: Some(result.to_string()),
             base_sha: Some(base.to_string()),
             head_repo_id: None,
+            head_is_external: false,
             ci_approved_sha: None,
             ci_approved_by: None,
             ci_approved_at: None,

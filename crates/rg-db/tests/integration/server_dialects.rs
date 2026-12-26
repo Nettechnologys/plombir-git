@@ -7,7 +7,7 @@
 //! file.
 
 use rg_db::entities::{
-    commit_status, oauth_account, pipeline, protected_branch, pull_request, release, repository,
+    commit_status, oauth_account, protected_branch, pull_request, release, repository,
 };
 use rg_db::ops::lfs_lock_ops::{self, LockAttempt};
 use rg_db::ops::oci_ops::{self, ManifestInsertOutcome};
@@ -315,25 +315,26 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
         mixed.push("a push to `Feature` finds the pull request of `feature`".into());
     }
 
-    // So does a pipeline, and so does its concurrency group.
-    let run = pipeline_ops::create_pipeline(
+    // So does a pipeline.
+    pipeline_ops::create_pipeline_row(
         db,
-        repo_id,
-        "3333333333333333333333333333333333333333",
-        "refs/heads/feature",
-        "push",
-        None,
+        pipeline_ops::NewPipeline {
+            repo_id,
+            commit_sha: "3333333333333333333333333333333333333333",
+            ref_name: "refs/heads/feature",
+            trigger_type: "push",
+            triggered_by: None,
+            concurrency_group: Some("deploy"),
+            dispatch_inputs: None,
+            base_branch: None,
+            head_branch: None,
+            previous_sha: None,
+            schedule: None,
+            run_name: None,
+        },
     )
     .await
     .expect("create a pipeline");
-    pipeline::ActiveModel {
-        id: Set(run.id),
-        concurrency_group: Set(Some("deploy".to_string())),
-        ..Default::default()
-    }
-    .update(db)
-    .await
-    .expect("put the pipeline in a group");
     for (ref_name, expected) in [("refs/heads/feature", 1), ("refs/heads/Feature", 0)] {
         let found = pipeline_ops::find_active_pipelines_by_ref(db, repo_id, ref_name)
             .await
@@ -343,7 +344,9 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
             mixed.push(format!("{found} pipelines on {ref_name}, not {expected}"));
         }
     }
-    for (group, expected) in [("deploy", 1), ("Deploy", 0)] {
+    // Its concurrency group is the exception: as on GitHub, the case of that name
+    // does not count, on any of the databases (card_e7e839ab9027).
+    for (group, expected) in [("deploy", 1), ("Deploy", 1), ("deploys", 0)] {
         let found = pipeline_ops::find_active_pipelines_by_group(db, repo_id, group)
             .await
             .expect("find the pipelines of a group")

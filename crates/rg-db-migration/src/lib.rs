@@ -7,11 +7,15 @@
 //! callers use — `rg_db::run_migrations`, `rg_db::migrations`,
 //! `rg_db::migration_lock`, `rg_db::package_name_key`,
 //! `rg_db::package_version_key`, `rg_db::prepare_sql` — so no caller had to change its path.
+//! [`email_address`] is shared the same way: what a migration rewrote and what
+//! the lookups expect must be one rule.
 //!
 //! A migration describes the schema as it was on its date. It therefore never
 //! reaches for `rg-db`'s live entities: a data migration that needs typed
 //! columns declares the few it reads ([`grant_tables`]).
 
+pub mod concurrency_key;
+pub mod email_address;
 pub mod grant_tables;
 pub mod migration_lock;
 pub mod migrations;

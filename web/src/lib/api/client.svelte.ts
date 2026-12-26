@@ -82,6 +82,7 @@ export { pipelines } from './pipelines';
 export { artifacts, type CiArtifact } from './artifacts';
 export { wiki } from './wiki';
 export { collaborators, type Collaborator } from './collaborators';
+export type { LeftAccess, LeftItem } from './leftAccess';
 export { labels, type LabelPayload } from './labels';
 export { buildLabelPayload, type LabelFormState } from './labelForm';
 export {

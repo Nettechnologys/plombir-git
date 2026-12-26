@@ -251,6 +251,7 @@ async fn an_enabled_pull_mirror_refuses_an_ssh_push_and_a_switched_off_one_takes
             last_sync_at: Set(None),
             last_sync_error: Set(None),
             status: Set(rg_db::entities::mirror::STATUS_ACTIVE.to_string()),
+            created_by_id: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
         },
@@ -267,7 +268,7 @@ async fn an_enabled_pull_mirror_refuses_an_ssh_push_and_a_switched_off_one_takes
 
     let mut switched_off: rg_db::entities::mirror::ActiveModel = mirror.into();
     switched_off.status = Set(rg_db::entities::mirror::STATUS_INACTIVE.to_string());
-    rg_db::ops::mirror_ops::update(&fixture.db, switched_off)
+    sea_orm::ActiveModelTrait::update(switched_off, &fixture.db)
         .await
         .unwrap();
     let accepted = fixture.push(&fixture.owner, &["main"]).await;

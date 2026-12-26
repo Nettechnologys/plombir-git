@@ -170,6 +170,9 @@ pub async fn create_pr(
     }
     .context("hold the head of a new pull request")?;
 
+    let head_is_external = head_repo_id.is_none()
+        && super::external_head::is_external(db, repo_id, &head_branch).await?;
+
     let model = pull_request::ActiveModel {
         id: sea_orm::NotSet,
         repo_id: Set(repo_id),
@@ -193,6 +196,7 @@ pub async fn create_pr(
         merge_commit_sha: Set(None),
         base_sha: Set(None),
         head_repo_id: Set(head_repo_id),
+        head_is_external: Set(head_is_external),
         ci_approved_sha: Set(None),
         ci_approved_by: Set(None),
         ci_approved_at: Set(None),
@@ -349,10 +353,9 @@ pub(crate) fn pr_subject(pr: &PullRequest) -> crate::notification::thread::Subje
 ///
 /// `model.number` is set here; whatever the caller left in it is overwritten.
 ///
-/// This is also where a pull request is *counted*, for the same reason the
-/// issue allocator counts issues: `create_pr` behind `POST .../pulls` and the
-/// import subsystem's `import_github_pr` / `import_gitlab_mr` both come through
-/// here and nothing else is common to them.
+/// This is also where a pull request is *counted* ([`count_opened`]), for the
+/// same reason the issue allocator counts issues. The import, which writes a
+/// pull request under the number it already has, counts it by the same function.
 ///
 /// A pull request that arrives already merged is counted as merged as well.
 /// [`merge_pr`] records the merges *it* performs, and it is never reached by an
@@ -366,7 +369,9 @@ pub(crate) async fn insert_with_repo_number(
     repo_id: i64,
     model: pull_request::ActiveModel,
 ) -> Result<PullRequest> {
-    insert_counted(db, repo_id, model, Numbering::Next).await
+    let pr = insert_with_repo_number_gated(db, repo_id, model, |_| std::future::ready(())).await?;
+    count_opened(&pr);
+    Ok(pr)
 }
 
 /// Insert one pull request under exactly `number` — the number it had on the
@@ -376,40 +381,38 @@ pub(crate) async fn insert_with_repo_number(
 /// A number someone already holds is final, not a race to re-read past: the
 /// insert fails with the UNIQUE violation ([`rg_db::is_unique_violation_anyhow`]
 /// tells it apart) instead of taking another number. Renumbering it quietly is
-/// exactly what sends every reference to the wrong object. Busy-backend
-/// outcomes are still retried, as for any create.
+/// exactly what sends every reference to the wrong object.
+///
+/// One statement of the transaction the import writes the whole pull request
+/// in. The import retries that as a whole, and calls [`count_opened`] once it
+/// is committed.
 pub(crate) async fn insert_with_source_number(
-    db: &DatabaseConnection,
-    repo_id: i64,
+    db: &impl ConnectionTrait,
     number: i64,
-    model: pull_request::ActiveModel,
+    mut model: pull_request::ActiveModel,
 ) -> Result<PullRequest> {
-    insert_counted(db, repo_id, model, Numbering::Source(number)).await
+    use sea_orm::ActiveModelTrait as _;
+
+    model.number = Set(number);
+    model.insert(db).await.map_err(|error| {
+        let taken = rg_db::is_unique_violation(&error);
+        let error = anyhow::Error::new(error).context("db: create PR");
+        if taken {
+            error.context(format!(
+                "pull request #{number} already exists in this repository"
+            ))
+        } else {
+            error
+        }
+    })
 }
 
-/// Which number the insert loop writes.
-#[derive(Clone, Copy, Debug)]
-enum Numbering {
-    /// The next free one, `MAX(number) + 1`, re-read after every lost race.
-    Next,
-    /// Exactly this one; see [`insert_with_source_number`].
-    Source(i64),
-}
-
-async fn insert_counted(
-    db: &DatabaseConnection,
-    repo_id: i64,
-    model: pull_request::ActiveModel,
-    numbering: Numbering,
-) -> Result<PullRequest> {
-    let pr =
-        insert_with_repo_number_gated(db, repo_id, model, numbering, |_| std::future::ready(()))
-            .await?;
+/// Count a pull request that was just created.
+pub(crate) fn count_opened(pr: &PullRequest) {
     crate::metrics_hook::record_pr_opened();
     if pr.state == "merged" {
         crate::metrics_hook::record_pr_merged();
     }
-    Ok(pr)
 }
 
 /// The bounded allocate-then-insert loop behind [`insert_with_repo_number`].
@@ -422,7 +425,6 @@ async fn insert_with_repo_number_gated<F, Fut>(
     db: &DatabaseConnection,
     repo_id: i64,
     model: pull_request::ActiveModel,
-    numbering: Numbering,
     after_allocate: F,
 ) -> Result<PullRequest>
 where
@@ -438,10 +440,7 @@ where
         // lookup because someone else is mid-write has said "ask again", not
         // "this create is impossible".
         let numbered: Result<PullRequest> = async {
-            let number = match numbering {
-                Numbering::Next => pull_request_ops::next_number(db, repo_id).await?,
-                Numbering::Source(number) => number,
-            };
+            let number = pull_request_ops::next_number(db, repo_id).await?;
             after_allocate(attempt).await;
 
             let mut candidate = model.clone();
@@ -453,13 +452,6 @@ where
         match numbered {
             Ok(pr) => return Ok(pr),
             Err(error) => {
-                if let Numbering::Source(number) = numbering {
-                    if rg_db::is_unique_violation_anyhow(&error) {
-                        return Err(error).context(format!(
-                            "pull request #{number} already exists in this repository"
-                        ));
-                    }
-                }
                 let retry = crate::db_retry::classify_anyhow(&error);
                 if retry.is_worthwhile() && budget.may_retry() {
                     retry.wait(attempt).await;
@@ -947,6 +939,9 @@ pub async fn update_pr(
 pub struct PrDiff {
     pub base_branch: String,
     pub head_branch: String,
+    /// The commit the changes are read from: what a reader of this diff has
+    /// seen, and names when approving or merging ([`check_seen_head`]).
+    pub head_sha: String,
     pub files_changed: Vec<FileDiff>,
     pub stats: DiffStats,
     /// The source no longer permits publication; this is only a held snapshot.
@@ -1508,6 +1503,7 @@ fn diff_between(
     Ok(PrDiff {
         base_branch: pr.base_branch.clone(),
         head_branch: pr.head_branch.clone(),
+        head_sha: new_rev,
         stats,
         files_changed: files,
         head_source_unavailable: false,
@@ -1541,6 +1537,7 @@ fn compute_cross_repo_diff(
     Ok(PrDiff {
         base_branch: pr.base_branch.clone(),
         head_branch: pr.head_branch.clone(),
+        head_sha: new_rev,
         stats,
         files_changed: files,
         head_source_unavailable: false,
@@ -1821,6 +1818,7 @@ fn compare_in(
         diff: PrDiff {
             base_branch: base.to_string(),
             head_branch: head_branch.to_string(),
+            head_sha: new_rev,
             files_changed: files,
             stats,
             head_source_unavailable: false,
@@ -3232,6 +3230,7 @@ mod diff_tests {
             merge_commit_sha: None,
             base_sha: None,
             head_repo_id: None,
+            head_is_external: false,
             ci_approved_sha: None,
             ci_approved_by: None,
             ci_approved_at: None,
@@ -4449,6 +4448,73 @@ pub struct AutoMergeOutcome {
     pub merge: Option<MergeResult>,
 }
 
+/// Refuse `seen`, the commit somebody says they looked at, unless it is a full
+/// commit id: an abbreviation is not compared with anything.
+fn require_full_commit_id(seen: &str) -> Result<()> {
+    let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    if matches!(seen.len(), 40 | 64) && seen.bytes().all(hex) {
+        return Ok(());
+    }
+    Err(crate::error::invalid_request(
+        "the commit you have seen must be a full commit id in lower case",
+    ))
+}
+
+/// The commit somebody consents to, where the current head is no substitute for
+/// saying which.
+pub(super) fn require_named_head(seen_head: Option<&str>) -> Result<&str> {
+    let seen = seen_head.ok_or_else(|| {
+        crate::error::invalid_request(
+            "say which commit you have reviewed: send the `head_sha` of the pull request or of \
+             its diff as `head_sha`",
+        )
+    })?;
+    require_full_commit_id(seen)?;
+    Ok(seen)
+}
+
+/// Refuse to act on `pr` for somebody who looked at `seen_head` when that is not
+/// its head any more.
+///
+/// Who does not say what they looked at means the head there is, as on GitHub
+/// and Gitea, whose clients leave it out. The caller has read that head by now,
+/// and has to stay with it ([`check_same_head`]).
+pub fn check_seen_head(pr: &PullRequest, seen_head: Option<&str>) -> Result<()> {
+    let Some(seen) = seen_head else {
+        return Ok(());
+    };
+    require_full_commit_id(seen)?;
+    match pr.head_sha.as_deref() {
+        Some(head) if head == seen => Ok(()),
+        Some(_) => Err(crate::error::head_moved(
+            "the pull request has new commits since the one you have seen; look at them and try \
+             again",
+        )),
+        None => Err(crate::error::conflict(
+            "the server has not recorded the head commit of this pull request yet",
+        )),
+    }
+}
+
+/// [`check_seen_head`] of a row read again on the way: `current` is the pull
+/// request now, `asked` as the request found it. Without `seen_head` the request
+/// is about the head of `asked`, however often its transaction starts again.
+pub(super) fn check_same_head(
+    current: &PullRequest,
+    asked: &PullRequest,
+    seen_head: Option<&str>,
+) -> Result<()> {
+    check_seen_head(current, seen_head)?;
+    if seen_head.is_none() && current.head_sha != asked.head_sha {
+        return Err(crate::error::head_moved(
+            "the pull request got new commits in the meantime; look at them and try again",
+        ));
+    }
+    Ok(())
+}
+
+/// Merge the pull request once its rules allow it. `seen_head` is the commit
+/// `actor_id` looked at ([`check_same_head`]).
 pub async fn enable_auto_merge(
     db: &DatabaseConnection,
     owner: &str,
@@ -4456,6 +4522,7 @@ pub async fn enable_auto_merge(
     number: i64,
     strategy: MergeStrategy,
     actor_id: i64,
+    seen_head: Option<&str>,
 ) -> Result<PullRequest> {
     let pr = get_pr(db, owner, repo_name, number).await?;
     let updated = rg_db::contention::retry_transaction(
@@ -4490,6 +4557,7 @@ pub async fn enable_auto_merge(
                     "auto-merge cannot be enabled for a draft pull request",
                 ));
             }
+            check_same_head(&current, &pr, seen_head)?;
 
             let canceled = if sqlite {
                 canceled_on_sqlite
@@ -5048,8 +5116,8 @@ fn base_ref_update(base_branch: &str, before: &str, after: &str) -> Option<RefUp
 /// the head it judged, and when a rule counted approvals or status checks for a
 /// commit, that commit pins the merge on its own: permission was granted to it
 /// and to no other. Only when nobody judged a head — an unprotected base branch
-/// — is the current tip merged, which is what the person pressing "merge" asked
-/// for and all a caller holding no verified commit can honestly ask for.
+/// — is the current tip merged, which is all a caller that names no commit can
+/// ask for. The branch is read once: what lands on it later is not merged.
 ///
 /// Gix merge operations (tree merge, commit creation) are offloaded to
 /// `spawn_blocking` to avoid blocking the tokio async runtime.
@@ -6264,7 +6332,7 @@ fn reconcile_pinned_head(
                 judged_head_sha = %judged,
                 "refusing to merge: the verified head and the head branch protection judged are different commits"
             );
-            Err(crate::error::conflict(
+            Err(crate::error::head_moved(
                 "the pull request head moved after it was verified; retry the merge",
             ))
         }
@@ -6300,7 +6368,7 @@ fn require_pinned_head(pr: &PullRequest, expected: Option<&str>, actual: &str) -
         actual_head_sha = %actual,
         "refusing to merge: the pull request head moved after it was verified"
     );
-    Err(crate::error::conflict(
+    Err(crate::error::head_moved(
         "the pull request head moved after it was verified; retry the merge",
     ))
 }
@@ -6319,6 +6387,9 @@ pub(super) fn resolve_ref_sha(repo_path: &std::path::Path, ref_name: &str) -> Re
         .with_context(|| format!("failed to resolve {ref_name} in repository: {repo_path:?}"))?;
     Ok(id.to_string())
 }
+
+/// How long a merge waits for somebody else's lock on the ref it moves.
+const REF_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Rebase a PR head in an isolated worktree and fast-forward the bare repository's base ref.
 ///
@@ -6384,9 +6455,23 @@ fn git_rebase_merge(
     let target_ref = format!("{rebased}:refs/heads/{base_branch}");
     // Not a leave to overwrite anything: the replay is on top of that tip.
     let lease = format!("--force-with-lease=refs/heads/{base_branch}:{upstream_before}");
+    // Git waits a tenth of a second for the lock of a ref, and one merge can hold
+    // it for longer than that against another. The setting is for the side that
+    // moves the branch, which a `-c` of the push does not reach.
+    let receive_pack = format!(
+        "--receive-pack=git -c core.filesRefLockTimeout={} receive-pack",
+        REF_LOCK_WAIT.as_millis()
+    );
     marks.begin(&rebased)?;
     let push = git.run(
-        &["push", "--porcelain", &lease, "origin", &target_ref],
+        &[
+            "push",
+            "--porcelain",
+            &receive_pack,
+            &lease,
+            "origin",
+            &target_ref,
+        ],
         Some(worktree.path()),
     )?;
     if !push.success() {
@@ -6529,9 +6614,14 @@ enum RebaseReplay {
 /// unique temporary worktree also keeps an interrupted/conflicting rebase from
 /// leaving mutable index state in the served repository.
 ///
-/// The head is addressed by object id rather than by ref because a clone from a
-/// local path brings the whole object store with it: the merge queue rehearses a
-/// fork head it fetched by object id, which no ref in this repository names.
+/// The clone borrows the objects of the served repository. Copied, they are read
+/// file by file from a directory others write to, and git gives up on the first
+/// temporary object that is gone before its turn: another merge at the same
+/// moment made this one a server failure.
+///
+/// The head is addressed by object id rather than by ref because every object is
+/// within reach that way: the merge queue rehearses a fork head it fetched by
+/// object id, which no ref in this repository names.
 ///
 /// Every step runs through [`rg_git::invocation::local`], the subprocess twin of the isolated
 /// open the `gix` strategies use: what a replay produces has to be a property of Plombir Git and
@@ -6552,9 +6642,18 @@ fn replay_rebase(
 ) -> Result<RebaseReplay> {
     let repo_arg = canonical_repo.to_string_lossy();
     let worktree_arg = worktree.to_string_lossy();
-    git.run(&["clone", "--no-checkout", &repo_arg, &worktree_arg], None)?
-        .ensure_success()
-        .context("failed to create temporary rebase worktree")?;
+    git.run(
+        &[
+            "clone",
+            "--shared",
+            "--no-checkout",
+            &repo_arg,
+            &worktree_arg,
+        ],
+        None,
+    )?
+    .ensure_success()
+    .context("failed to create temporary rebase worktree")?;
 
     git.run(&["checkout", "--detach", head_sha], Some(worktree))?
         .ensure_success()
@@ -7370,6 +7469,7 @@ mod number_allocation_tests {
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -7409,14 +7509,12 @@ mod number_allocation_tests {
             &db,
             repo_id,
             pr_model(repo_id, user_id, "first"),
-            Numbering::Next,
             gate(same_read.clone()),
         );
         let second = insert_with_repo_number_gated(
             &db,
             repo_id,
             pr_model(repo_id, user_id, "second"),
-            Numbering::Next,
             gate(same_read.clone()),
         );
 
@@ -7442,19 +7540,15 @@ mod number_allocation_tests {
         let (_dir, db, user_id, repo_id) = repo_fixture("prsource").await;
 
         let imported =
-            insert_with_source_number(&db, repo_id, 61, pr_model(repo_id, user_id, "from GitHub"))
+            insert_with_source_number(&db, 61, pr_model(repo_id, user_id, "from GitHub"))
                 .await
                 .expect("a free source number is written");
         assert_eq!(imported.number, 61);
 
-        let error = insert_with_source_number(
-            &db,
-            repo_id,
-            61,
-            pr_model(repo_id, user_id, "imported twice"),
-        )
-        .await
-        .expect_err("a held source number is not renumbered");
+        let error =
+            insert_with_source_number(&db, 61, pr_model(repo_id, user_id, "imported twice"))
+                .await
+                .expect_err("a held source number is not renumbered");
         assert!(rg_db::is_unique_violation_anyhow(&error), "{error:#}");
         assert!(
             format!("{error:#}").contains("pull request #61 already exists"),
@@ -7486,7 +7580,6 @@ mod number_allocation_tests {
             &db,
             repo_id,
             pr_model(repo_id, user_id, "mine"),
-            Numbering::Next,
             |attempt| {
                 let db = db.clone();
                 let planted = planted.clone();
@@ -8536,6 +8629,7 @@ mod merge_conflict_gate_tests {
             merge_commit_sha: None,
             base_sha: None,
             head_repo_id: None,
+            head_is_external: false,
             ci_approved_sha: None,
             ci_approved_by: None,
             ci_approved_at: None,
@@ -8768,6 +8862,74 @@ mod rebase_merge_status_tests {
         );
     }
 
+    /// Others write to the served repository while a replay clones it, and a clone
+    /// that copies the objects fails on a temporary one that is gone before its
+    /// turn. This one has none of its own to begin with.
+    #[test]
+    fn a_replay_borrows_the_objects_of_the_repository() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let worktree = content_merge_fixture(dir.path());
+        let bare = dir.path().join("served.git");
+        serve_bare(&worktree, &bare);
+        let bare = std::fs::canonicalize(&bare).expect("served repository");
+        let replay = dir.path().join("replay");
+        let gateway = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .expect("git gateway must initialize");
+
+        super::replay_rebase(
+            &rg_git::invocation::local(gateway),
+            &bare,
+            &replay,
+            "origin/main",
+            &git_stdout(&bare, &["rev-parse", "refs/heads/feature"]),
+            &super::GitPerson::server(),
+        )
+        .expect("the replay");
+
+        let borrowed = std::fs::read_to_string(replay.join(".git/objects/info/alternates"))
+            .expect("the clone copied the objects");
+        assert_eq!(Path::new(borrowed.trim()), bare.join("objects"));
+        let base = git_stdout(&bare, &["rev-parse", "refs/heads/main"]);
+        let (folder, file) = base.split_at(2);
+        assert!(!replay.join(".git/objects").join(folder).join(file).exists());
+    }
+
+    /// Whoever moves a ref holds its lock file for a moment. A merge that meets it
+    /// there waits, whichever its strategy; git by itself gives up after 100 ms.
+    #[test]
+    fn a_rebase_waits_for_the_lock_of_the_base_branch() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let worktree = content_merge_fixture(dir.path());
+        let bare = dir.path().join("served.git");
+        serve_bare(&worktree, &bare);
+        let lock = bare.join("refs/heads/main.lock");
+        let released = std::cell::OnceCell::new();
+
+        // Called between the replay and the push, so the push is what meets it.
+        let merged = super::git_rebase_merge(
+            &bare,
+            "main",
+            "refs/heads/feature",
+            &super::GitPerson::server(),
+            &|_, _| {
+                std::fs::write(&lock, "").expect("lock the base branch");
+                let lock = lock.clone();
+                let release = std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    std::fs::remove_file(lock).expect("the lock was not respected");
+                });
+                assert!(released.set(release).is_ok(), "held twice");
+                Ok(())
+            },
+            &super::MergeMarks::of(&bare, 1),
+        )
+        .expect("the lock was gone after a second");
+
+        released.into_inner().expect("held").join().expect("unlock");
+        assert_eq!(git_stdout(&bare, &["rev-parse", "refs/heads/main"]), merged);
+    }
+
     /// The base branch moves while the replay is running and the fast-forward is
     /// rejected. The request was correct and is worth retrying — a `409`, not an
     /// incident.
@@ -8969,6 +9131,7 @@ mod merge_message_tests {
             merge_commit_sha: None,
             base_sha: None,
             head_repo_id: None,
+            head_is_external: false,
             ci_approved_sha: None,
             ci_approved_by: None,
             ci_approved_at: None,

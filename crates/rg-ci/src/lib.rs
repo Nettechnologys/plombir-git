@@ -374,6 +374,15 @@ impl rg_core::ci::CiTrigger for CiEngine {
         Box::pin(trigger_pipeline_with_engine(params, self))
     }
 
+    fn trigger_withheld_push<'a>(
+        &'a self,
+        params: rg_core::ci::TriggerPipelineParams<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64>> + Send + 'a>> {
+        Box::pin(trigger_pipeline_with_barrier_and_engine(
+            params, self, None, true,
+        ))
+    }
+
     fn resume_pipeline<'a>(
         &'a self,
         params: rg_core::ci::ResumePipelineParams<'a>,
@@ -482,17 +491,18 @@ async fn enqueue_agent_run_with_engine(
     .create(&tx)
     .await;
     // The attempt names its pipeline in the transaction that writes it: an
-    // attempt with a pipeline always says so, and an attempt another caller
-    // already queued refuses this second pipeline whole (card_b391e92474a0).
+    // attempt with a pipeline always says so, and an attempt that ended or
+    // another caller already queued refuses this pipeline whole
+    // (card_b391e92474a0).
     let created = match created {
         Ok(pipeline_id) => {
             match rg_db::ops::agent_run_ops::link_attempt_pipeline(&tx, attempt_id, pipeline_id)
                 .await
             {
                 Ok(true) => Ok(pipeline_id),
-                Ok(false) => Err(anyhow::anyhow!(
-                    "agent run attempt {attempt_id} is already carried by another pipeline"
-                )),
+                Ok(false) => Err(anyhow::Error::new(rg_core::ci::AttemptNotWaiting {
+                    attempt_id,
+                })),
                 Err(error) => Err(error),
             }
         }
@@ -826,7 +836,7 @@ async fn trigger_pipeline_with_engine(
     params: TriggerPipelineParams<'_>,
     engine: &CiEngine,
 ) -> Result<i64> {
-    trigger_pipeline_with_barrier_and_engine(params, engine, None).await
+    trigger_pipeline_with_barrier_and_engine(params, engine, None, false).await
 }
 
 /// Internal entrypoint with a rendezvous immediately before a grouped trigger
@@ -840,7 +850,7 @@ async fn trigger_pipeline_with_barrier(
     before_concurrency_lock: Option<&tokio::sync::Barrier>,
 ) -> Result<i64> {
     let engine = CiEngine::with_notifications(notifications.clone());
-    trigger_pipeline_with_barrier_and_engine(params, &engine, before_concurrency_lock).await
+    trigger_pipeline_with_barrier_and_engine(params, &engine, before_concurrency_lock, false).await
 }
 
 /// The repository of this instance `owner/repo` names, for
@@ -867,10 +877,13 @@ async fn instance_action_repository(
     }))
 }
 
+/// With `withheld_push`, the pipeline is the one this push may have
+/// ([`rg_core::ci::CiTrigger::trigger_withheld_push`]).
 async fn trigger_pipeline_with_barrier_and_engine(
     params: TriggerPipelineParams<'_>,
     engine: &CiEngine,
     before_concurrency_lock: Option<&tokio::sync::Barrier>,
+    withheld_push: bool,
 ) -> Result<i64> {
     let TriggerPipelineParams {
         db,
@@ -1012,13 +1025,19 @@ async fn trigger_pipeline_with_barrier_and_engine(
         .await
         .context("db: begin pipeline concurrency/publication transaction")?;
     let pipeline_id = match async {
+        // Before the group's lock, like every claim: two requests for one push
+        // meet here and nowhere else.
+        if withheld_push {
+            rg_core::ci::WithheldPushTaken::unless_claimed(&tx, repo_id, ref_name, commit_sha)
+                .await?;
+        }
         if let (Some(concurrency), Some(group)) = (config.concurrency.as_ref(), &concurrency_group)
         {
             if let Some(barrier) = before_concurrency_lock {
                 barrier.wait().await;
             }
             // An absent pipeline row cannot lock an empty group. The stable
-            // `(repo_id, group)` row can: its UPSERT is the first statement in
+            // `(repo_id, group)` row can: its UPSERT comes before every read of
             // this transaction, so another process targeting the same group
             // cannot perform the active read until this transaction commits.
             // Different groups use different rows on server databases; SQLite
@@ -1026,12 +1045,11 @@ async fn trigger_pipeline_with_barrier_and_engine(
             // process-global mutex.
             rg_db::ops::pipeline_ops::acquire_pipeline_concurrency_lock(&tx, repo_id, group)
                 .await?;
-            let active =
-                rg_db::ops::pipeline_ops::find_active_pipelines_by_group(&tx, repo_id, group)
-                    .await?;
-
-            if !active.is_empty() {
-                if concurrency.cancel_in_progress {
+            if concurrency.cancel_in_progress {
+                let active =
+                    rg_db::ops::pipeline_ops::find_active_pipelines_by_group(&tx, repo_id, group)
+                        .await?;
+                if !active.is_empty() {
                     tracing::info!(
                         concurrency_group = %group,
                         "Cancelling {} in-progress pipeline(s) for concurrency group",
@@ -1055,25 +1073,28 @@ async fn trigger_pipeline_with_barrier_and_engine(
                             )
                         })?;
                     }
-                } else {
-                    // A busy group is a *state* the caller can do something
-                    // about: wait for the running pipeline, or set
-                    // `cancel_in_progress`.
-                    return Err(rg_core::error::conflict(format!(
-                        "Concurrency group '{}' has {} active pipeline(s). \
-                         Set cancel_in_progress: true to auto-cancel, or wait for them to finish.",
-                        group,
-                        active.len()
-                    )));
+                }
+            } else {
+                // The new pipeline waits behind the one that holds the group,
+                // in the place of any that waited before it.
+                let replaced =
+                    rg_db::ops::pipeline_concurrency_ops::take_place_in_queue(&tx, repo_id, group)
+                        .await?;
+                if !replaced.is_empty() {
+                    tracing::info!(
+                        concurrency_group = %group,
+                        ?replaced,
+                        "a newer pipeline took the place of those waiting for the group"
+                    );
                 }
             }
         }
 
-        // Every job row here is immediately schedulable work. Keeping the
-        // entire graph under this transaction makes it visible all at once; for
-        // grouped workflows the same commit also publishes the concurrency
-        // decision that admitted it.
-        PipelineGraph {
+        // Every job row here is schedulable work, at once or when the group's
+        // turn comes. Keeping the entire graph under this transaction makes it
+        // visible all at once; for grouped workflows the same commit also
+        // publishes the concurrency decision that admitted it.
+        let pipeline_id = PipelineGraph {
             repo_id,
             repository: RepositoryName {
                 owner: &repo_owner,
@@ -1092,7 +1113,18 @@ async fn trigger_pipeline_with_barrier_and_engine(
             config: &config,
         }
         .create(&tx)
-        .await
+        .await?;
+        if withheld_push {
+            rg_db::ops::withheld_push_ops::record_pipeline(
+                &tx,
+                repo_id,
+                ref_name,
+                commit_sha,
+                pipeline_id,
+            )
+            .await?;
+        }
+        Ok::<i64, anyhow::Error>(pipeline_id)
     }
     .await
     {
@@ -6746,10 +6778,10 @@ mod matrix_tests {
     }
 
     /// card_61e4278d15e3: two producers rendezvous at the old empty-group
-    /// check. The database lock admits one complete graph and makes the other
-    /// producer observe it as a typed conflict; no loser rows are ever written.
+    /// check. The database lock admits them one after the other: both graphs
+    /// are published whole, and only the first one's job is anyone's to run.
     #[tokio::test]
-    async fn concurrent_free_group_without_cancellation_publishes_one_complete_graph() {
+    async fn concurrent_triggers_of_a_free_group_run_one_and_queue_the_other() {
         let (temp, sha, db, user, repo) = concurrency_fixture(
             b"concurrency:\n  group: deploy-production\nstages: [build]\nbuild:\n  stage: build\n  script: [echo one]\n",
             "atomic-refusal.db",
@@ -6771,46 +6803,504 @@ mod matrix_tests {
             )
         );
 
-        let outcomes = [first, second];
-        assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
-        let loser = outcomes
-            .iter()
-            .find_map(|result| result.as_ref().err())
-            .expect("one producer must lose the group");
-        assert!(
-            loser.downcast_ref::<rg_core::error::Conflict>().is_some(),
-            "the loser must receive the same typed 409 as any busy group: {loser:#}"
+        let mut ids = [
+            first.expect("one producer takes the group"),
+            second.expect("the other queues behind it"),
+        ];
+        ids.sort_unstable();
+        for id in ids {
+            let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(&db, id)
+                .await
+                .unwrap();
+            assert_eq!(stages.len(), 1, "a published pipeline has its stage");
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, stages[0].id)
+                .await
+                .unwrap();
+            assert_eq!(jobs.len(), 1, "a published pipeline has its job");
+        }
+        assert_eq!(
+            offered_pipeline(&db, repo.id).await,
+            Some(ids[0]),
+            "two pipelines of one group may not run together"
         );
+    }
 
-        let pipelines =
-            rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo.id, 0, 100)
+    /// The pipeline whose job the next polling runner is offered.
+    async fn offered_pipeline(db: &rg_db::DatabaseConnection, repo_id: i64) -> Option<i64> {
+        let job = rg_db::ops::pipeline_ops::find_pending_job_matching_labels(db, repo_id, &[])
+            .await
+            .unwrap()?;
+        let stage = rg_db::ops::pipeline_ops::get_stage_by_id(db, job.stage_id)
+            .await
+            .unwrap()
+            .unwrap();
+        Some(stage.pipeline_id)
+    }
+
+    /// card_e7e839ab9027: a push while the group was busy used to leave no
+    /// pipeline and no word of it. As on GitHub it waits; a newer one takes its
+    /// place in the queue, and the one replaced says why it never ran.
+    #[tokio::test]
+    async fn a_busy_group_keeps_the_newest_run_waiting_and_tells_the_one_it_replaced() {
+        // On GitHub the name of a group is read without regard to its case.
+        let (temp, sha, db, user, repo) = trigger_fixture(
+            &[
+                (
+                    ".gitea/workflows/deploy.yml",
+                    b"on: push\nconcurrency:\n  group: Deploy\njobs:\n  ship:\n    steps:\n      - run: echo ship\n" as &[u8],
+                ),
+                (
+                    ".gitea/workflows/nightly.yml",
+                    b"on: workflow_dispatch\nconcurrency:\n  group: deploy\njobs:\n  ship:\n    steps:\n      - run: echo ship\n" as &[u8],
+                ),
+            ],
+            "busy-group-queue.db",
+        )
+        .await;
+        let (repo_id, user_id) = (repo.id, user.id);
+        let trigger = |event: &'static str| {
+            let (db, path, sha) = (db.clone(), temp.path().to_path_buf(), sha.clone());
+            async move {
+                trigger_pipeline(
+                    concurrency_trigger(&db, &path, repo_id, &sha, user_id, event),
+                    &CiNotifications::default(),
+                )
+                .await
+            }
+        };
+        let status = |id: i64| {
+            let db = db.clone();
+            async move {
+                rg_db::ops::pipeline_ops::get_pipeline(&db, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+            }
+        };
+
+        let running = trigger("push").await.expect("the group is free");
+        let replaced = trigger("push")
+            .await
+            .expect("a run of a busy group waits, it is not lost");
+        assert_eq!(status(replaced).await, "pending");
+        assert_eq!(offered_pipeline(&db, repo.id).await, Some(running));
+
+        let newest = trigger(rg_core::ci::WORKFLOW_DISPATCH_EVENT)
+            .await
+            .expect("the newest run waits in the place of the older");
+        assert_eq!(
+            status(running).await,
+            "pending",
+            "nothing asked to cancel it"
+        );
+        assert_eq!(status(replaced).await, "canceled", "one run waits, not two");
+        assert_eq!(status(newest).await, "pending");
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, replaced)
+            .await
+            .unwrap();
+        let reason = jobs[0].log.clone().unwrap_or_default();
+        assert!(
+            reason.contains("newer") && reason.contains("'deploy'"),
+            "the replaced run does not say why it never ran: {reason:?}"
+        );
+        assert_eq!(offered_pipeline(&db, repo.id).await, Some(running));
+
+        assert!(
+            rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, running)
                 .await
                 .unwrap()
-                .0;
-        assert_eq!(pipelines.len(), 1, "the loser must leave no pipeline row");
-        let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(&db, pipelines[0].id)
-            .await
-            .unwrap();
-        assert_eq!(
-            stages.len(),
-            1,
-            "the winner publishes its complete stage set"
         );
-        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, stages[0].id)
-            .await
-            .unwrap();
-        assert_eq!(jobs.len(), 1, "the winner publishes its complete job set");
         assert_eq!(
-            rg_db::ops::pipeline_ops::find_active_pipelines_by_group(
+            offered_pipeline(&db, repo.id).await,
+            Some(newest),
+            "the group is free and the waiting run did not start"
+        );
+    }
+
+    /// The case of a group did not count from one release to the next. A
+    /// pipeline the older one left unfinished still holds its group: before the
+    /// runners, in the queue, and for whoever asks what a run waits for.
+    #[tokio::test]
+    async fn a_pipeline_of_an_older_release_still_holds_its_group() {
+        use sea_orm::ConnectionTrait;
+
+        for (written, group) in [("Deploy", "deploy"), ("Деплой", "деплой")] {
+            let config = format!("concurrency:\n  group: {group}\nbuild:\n  script: [echo one]\n");
+            let (temp, sha, db, user, repo) = trigger_fixture(
+                &[(".plombir-git-ci.yml", config.as_bytes())],
+                "older-release.db",
+            )
+            .await;
+            let trigger = || async {
+                trigger_pipeline(
+                    concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push"),
+                    &CiNotifications::default(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{written}: {error:#}"))
+            };
+            // A run in the middle of its work, as the older release wrote it.
+            let holder =
+                rg_db::ops::pipeline_ops::create_pipeline(&db, repo.id, &sha, "main", "push", None)
+                    .await
+                    .unwrap()
+                    .id;
+            for statement in [
+                format!(
+                    "UPDATE pipelines SET status = 'running', concurrency_group = '{written}' \
+                     WHERE id = {holder}"
+                ),
+                format!(
+                    "INSERT INTO pipeline_concurrency_locks (repo_id, group_name, touched_at) \
+                     VALUES ({repo}, '{written}', '2026-12-01 00:00:00+00:00'), \
+                            ({repo}, '{group}', '2026-12-01 00:00:00+00:00')",
+                    repo = repo.id
+                ),
+                "DELETE FROM seaql_migrations WHERE version LIKE 'm20261226_000013%'".to_string(),
+            ] {
+                db.execute_unprepared(&statement).await.unwrap();
+            }
+            rg_db::run_migrations(&db).await.unwrap();
+
+            let waiting = trigger().await;
+            assert_eq!(
+                offered_pipeline(&db, repo.id).await,
+                None,
+                "{group} was offered to a runner while {written} runs"
+            );
+            let row = |id: i64| {
+                let db = db.clone();
+                async move {
+                    rg_db::ops::pipeline_ops::get_pipeline(&db, id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                }
+            };
+            let ahead = rg_db::ops::pipeline_concurrency_ops::waits_for(&db, &[row(waiting).await])
+                .await
+                .unwrap();
+            assert_eq!(ahead.get(&waiting), Some(&holder), "{written}");
+
+            let newest = trigger().await;
+            assert_eq!(row(holder).await.status, "running", "{written}");
+            assert_eq!(row(waiting).await.status, "canceled", "{written}");
+            rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, holder)
+                .await
+                .unwrap();
+            assert_eq!(offered_pipeline(&db, repo.id).await, Some(newest));
+        }
+    }
+
+    /// The engine, for two requests that both have to be past the question
+    /// whether there is a pipeline yet before either writes one.
+    struct MeetingEngine {
+        engine: CiEngine,
+        meeting: tokio::sync::Barrier,
+    }
+
+    impl rg_core::ci::CiTrigger for MeetingEngine {
+        fn has_ci_config(&self, repo_path: &std::path::Path, commit_sha: &str) -> bool {
+            self.engine.has_ci_config(repo_path, commit_sha)
+        }
+
+        fn has_ci_config_checked_async<'a>(
+            &'a self,
+            repo_path: &'a std::path::Path,
+            commit_sha: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.meeting.wait().await;
+                self.engine
+                    .has_ci_config_checked_async(repo_path, commit_sha)
+                    .await
+            })
+        }
+
+        fn has_workflow_for_event(&self, query: rg_core::ci::WorkflowEventQuery<'_>) -> bool {
+            self.engine.has_workflow_for_event(query)
+        }
+
+        fn trigger_pipeline<'a>(
+            &'a self,
+            params: TriggerPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64>> + Send + 'a>> {
+            self.engine.trigger_pipeline(params)
+        }
+
+        fn trigger_withheld_push<'a>(
+            &'a self,
+            params: TriggerPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64>> + Send + 'a>> {
+            self.engine.trigger_withheld_push(params)
+        }
+
+        fn resume_pipeline<'a>(
+            &'a self,
+            params: ResumePipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            self.engine.resume_pipeline(params)
+        }
+    }
+
+    /// An open pull request from an agent's branch, both of whose branches are
+    /// at `sha`.
+    async fn agents_pull_request(
+        db: &rg_db::DatabaseConnection,
+        repo_path: &std::path::Path,
+        repo_id: i64,
+        user_id: i64,
+        sha: &str,
+    ) -> rg_db::entities::pull_request::Model {
+        use sea_orm::ActiveModelTrait;
+
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        for branch in ["main", "agent/helper/1-fix"] {
+            assert!(git
+                .run(
+                    &["update-ref", &format!("refs/heads/{branch}"), sha],
+                    Some(repo_path)
+                )
+                .unwrap()
+                .success());
+        }
+        let now = chrono::Utc::now();
+        rg_db::entities::agent_run::ActiveModel {
+            bot_id: Set(user_id),
+            repository_id: Set(repo_id),
+            iteration: Set(1),
+            triggered_by: Set(user_id),
+            trigger_key: Set("withheld-push".into()),
+            status: Set("succeeded".into()),
+            active: Set(None),
+            write_ref_prefix: Set(Some("refs/heads/agent/helper/".into())),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        rg_db::entities::pull_request::ActiveModel {
+            repo_id: Set(repo_id),
+            number: Set(1),
+            title: Set("agent work".into()),
+            state: Set("open".into()),
+            is_draft: Set(false),
+            auto_merge_enabled: Set(false),
+            author_id: Set(user_id),
+            head_branch: Set("agent/helper/1-fix".into()),
+            base_branch: Set("main".into()),
+            head_sha: Set(Some(sha.into())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    /// Two approvals of one head at once, on one server or on two, start the
+    /// push that waited for them once: one pipeline, whether the workflow runs
+    /// or cannot be read.
+    #[tokio::test]
+    async fn two_approvals_at_once_start_the_withheld_push_once() {
+        for (workflow, status) in [
+            (
+                "on: push\njobs:\n  build:\n    steps:\n      - run: echo one\n",
+                "pending",
+            ),
+            ("on: push\njobs: nothing\n", "failed"),
+        ] {
+            let (temp, sha, db, user, repo) = trigger_fixture(
+                &[(".gitea/workflows/ci.yml", workflow.as_bytes())],
+                "withheld-push.db",
+            )
+            .await;
+            let pr = agents_pull_request(&db, temp.path(), repo.id, user.id, &sha).await;
+            let engine = MeetingEngine {
+                engine: CiEngine::with_notifications(CiNotifications::default()),
+                meeting: tokio::sync::Barrier::new(2),
+            };
+            let ci = rg_core::pull_request::ci::PipelineCi {
+                trigger: &engine,
+                write_pool: None,
+                notifier: None,
+                docker_enabled: false,
+                external_runners: true,
+                allow_host_runner: false,
+                jwt_secret: Some("secret"),
+                encryption_key: Some("secret"),
+                external_url: None,
+                storage_limits: Default::default(),
+            };
+            let approve = || {
+                rg_core::agent::branch_ci::start_withheld_push(
+                    &db,
+                    temp.path(),
+                    &repo,
+                    temp.path(),
+                    &pr,
+                    &sha,
+                    Some(user.id),
+                    &ci,
+                )
+            };
+            let (first, second) = tokio::join!(approve(), approve());
+            let (first, second) = (first.unwrap(), second.unwrap());
+            let pipelines =
+                rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo.id, 0, 100)
+                    .await
+                    .unwrap()
+                    .0;
+            assert_eq!(pipelines.len(), 1, "{status}: {pipelines:?}");
+            assert_eq!(pipelines[0].status, status);
+            assert_eq!(pipelines[0].ref_name, "refs/heads/agent/helper/1-fix");
+            assert_eq!(first, Some(pipelines[0].id));
+            assert_eq!(second, first, "both are told the same pipeline");
+        }
+    }
+
+    /// Every approval after the first gets the answer of the first, also when it
+    /// was that nothing runs on the push. The server's own failure is no answer:
+    /// the next approval asks again.
+    #[tokio::test]
+    async fn a_later_approval_gets_the_answer_of_the_first() {
+        use sea_orm::ConnectionTrait;
+
+        for (workflow, pipelines) in [
+            (
+                "on: push\njobs:\n  build:\n    steps:\n      - run: echo one\n",
+                1,
+            ),
+            ("on: push\njobs: nothing\n", 1),
+            (
+                "on: pull_request\njobs:\n  build:\n    steps:\n      - run: echo one\n",
+                0,
+            ),
+        ] {
+            let (temp, sha, db, user, repo) = trigger_fixture(
+                &[(".gitea/workflows/ci.yml", workflow.as_bytes())],
+                "withheld-again.db",
+            )
+            .await;
+            let pr = agents_pull_request(&db, temp.path(), repo.id, user.id, &sha).await;
+            let engine = CiEngine::with_notifications(CiNotifications::default());
+            let ci = rg_core::pull_request::ci::PipelineCi {
+                trigger: &engine,
+                write_pool: None,
+                notifier: None,
+                docker_enabled: false,
+                external_runners: true,
+                allow_host_runner: false,
+                jwt_secret: Some("secret"),
+                encryption_key: Some("secret"),
+                external_url: None,
+                storage_limits: Default::default(),
+            };
+            let approve = || {
+                rg_core::agent::branch_ci::start_withheld_push(
+                    &db,
+                    temp.path(),
+                    &repo,
+                    temp.path(),
+                    &pr,
+                    &sha,
+                    Some(user.id),
+                    &ci,
+                )
+            };
+            if pipelines > 0 {
+                db.execute_unprepared(
+                    "CREATE TRIGGER refuse_pipeline BEFORE INSERT ON pipelines \
+                     BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END",
+                )
+                .await
+                .unwrap();
+                approve().await.expect_err("the storage refused it");
+                db.execute_unprepared("DROP TRIGGER refuse_pipeline")
+                    .await
+                    .unwrap();
+            }
+            let first = approve().await.unwrap();
+            assert_eq!(first.is_some(), pipelines == 1, "{workflow}");
+            assert_eq!(approve().await.unwrap(), first, "{workflow}");
+            let kept = rg_db::ops::withheld_push_ops::find(
                 &db,
                 repo.id,
-                "deploy-production",
+                "refs/heads/agent/helper/1-fix",
+                &sha,
             )
             .await
             .unwrap()
-            .len(),
-            1
+            .expect("the answer is written down");
+            assert_eq!(kept.pipeline_id, first);
+            let started =
+                rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo.id, 0, 100)
+                    .await
+                    .unwrap()
+                    .0;
+            assert_eq!(started.len(), pipelines, "{workflow}");
+        }
+    }
+
+    /// The embedded runner waits as well: nothing of the pipeline runs while
+    /// the group is busy, and it runs by itself once the group is free.
+    #[tokio::test]
+    async fn the_embedded_runner_waits_for_its_concurrency_group() {
+        let (temp, sha, db, user, repo) = concurrency_fixture(
+            b"concurrency:\n  group: deploy\nbuild:\n  script: [echo one]\n",
+            "embedded-queue.db",
+        )
+        .await;
+        let ahead = trigger_pipeline(
+            concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push"),
+            &CiNotifications::default(),
+        )
+        .await
+        .expect("the group is free");
+        let waiting = trigger_pipeline(
+            TriggerPipelineParams {
+                external_runners: false,
+                allow_host_runner: true,
+                ..concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push")
+            },
+            &CiNotifications::default(),
+        )
+        .await
+        .expect("a run of a busy group waits, it is not lost");
+
+        let row = |id: i64| {
+            let db = db.clone();
+            async move {
+                rg_db::ops::pipeline_ops::get_pipeline(&db, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let held = row(waiting).await;
+        assert_eq!(
+            (held.status.as_str(), held.started_at),
+            ("pending", None),
+            "the runner started a pipeline whose group is busy"
         );
+
+        rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, ahead)
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while row(waiting).await.finished_at.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the group is free and the waiting pipeline never ran"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(row(waiting).await.started_at.is_some());
     }
 
     /// With `cancel_in_progress`, both triggers are valid: the second admitted
@@ -7047,14 +7537,11 @@ mod matrix_tests {
     }
 
     /// The other half of the same branch: with `cancel_in_progress: false` a
-    /// busy group is a refusal the caller can act on, and it must not answer
-    /// with the code a crashed server uses. The test keeps both halves apart —
-    /// a busy group is a `Conflict` (409), a storage failure on the very same
-    /// call path is not — because that split is the whole point: a 500 tells a
-    /// retrying client "this will pass on its own", and a busy group only
-    /// passes when the pipeline ahead of it finishes.
+    /// busy group is an ordinary answer — the run is published and waits, a
+    /// manual one too — while a storage failure on the very same call path is
+    /// the server's own, and leaves nothing behind.
     #[tokio::test]
-    async fn a_busy_concurrency_group_is_a_conflict_not_a_server_failure() {
+    async fn a_busy_concurrency_group_queues_the_run_and_a_storage_failure_does_not() {
         use sea_orm::ConnectionTrait;
 
         let (temp, sha) = commit_repo(&[(
@@ -7127,7 +7614,7 @@ mod matrix_tests {
         .await
         .unwrap();
 
-        let error = trigger_pipeline(
+        let waiting = trigger_pipeline(
             TriggerPipelineParams {
                 db: &db,
                 repo_root: temp.path(),
@@ -7152,40 +7639,21 @@ mod matrix_tests {
             &CiNotifications::default(),
         )
         .await
-        .unwrap_err();
-
-        let conflict = error
-            .downcast_ref::<rg_core::error::Conflict>()
-            .unwrap_or_else(|| {
-                panic!("a busy concurrency group must be a Conflict (409), got: {error:#}")
-            });
-        // `Conflict`'s message is the one the HTTP layer renders verbatim, so
-        // the instruction has to live *in it* — not in a `.context(...)` layer
-        // the sanitizer drops.
-        let message = conflict.to_string();
-        assert!(
-            message.contains("has 1 active pipeline"),
-            "the refusal must say what is holding the group: {message}"
-        );
-        assert!(
-            message.contains("cancel_in_progress: true"),
-            "the way out has to reach the client, not just the log: {message}"
-        );
-
-        // The refusal is a refusal: nothing was started.
+        .expect("a run of a busy group is queued, not refused");
+        assert_ne!(waiting, in_progress.id);
         assert_eq!(
             rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo.id, 0, 100)
                 .await
                 .unwrap()
                 .0
                 .len(),
-            1
+            2
         );
 
         // Second half of the split. A ref with no active pipeline clears the
         // concurrency check, and only the pipeline write fails — that is a
-        // server-side failure and must NOT be dressed up as a busy group, or
-        // the 409 stops meaning "wait for the one ahead of you".
+        // server-side failure and must not be dressed up as a state of the
+        // group.
         db.execute_unprepared(
             "CREATE TRIGGER refuse_pipeline_insert BEFORE INSERT ON pipelines \
              FOR EACH ROW BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;",
@@ -7231,7 +7699,7 @@ mod matrix_tests {
                 .unwrap()
                 .0
                 .len(),
-            1,
+            2,
             "the failed write left nothing behind"
         );
         assert_eq!(in_progress.status, "pending");
@@ -13172,6 +13640,7 @@ jobs:
                 last_sync_at: Set(None),
                 last_sync_error: Set(None),
                 status: Set("active".into()),
+                created_by_id: Set(None),
                 created_at: Set(now),
                 updated_at: Set(now),
             },
@@ -13193,6 +13662,82 @@ jobs:
                 .is_empty(),
             "a mirror is not even read for schedules"
         );
+    }
+
+    /// The default branch may be one an import made for a fork's pull request.
+    /// Its workflows are that fork's, so they wait for an approval there too
+    /// (card_e0da85bcaa76).
+    #[tokio::test]
+    async fn a_schedule_of_code_from_outside_waits_for_its_approval() {
+        use sea_orm::ActiveValue::{NotSet, Set};
+
+        let fixture = fixture(&[(".gitea/workflows/nightly.yml", NIGHTLY)]).await;
+        let owner = rg_db::ops::user_ops::find_by_username(&fixture.db, OWNER)
+            .await
+            .unwrap()
+            .unwrap();
+        let head = fixture.git(&["rev-parse", "HEAD"]);
+        let now = chrono::Utc::now();
+        let pr = rg_db::ops::pull_request_ops::create(
+            &fixture.db,
+            rg_db::entities::pull_request::ActiveModel {
+                id: NotSet,
+                repo_id: Set(fixture.repo_id),
+                number: Set(1),
+                title: Set("from a fork".into()),
+                body: Set(None),
+                state: Set("open".into()),
+                is_draft: Set(false),
+                auto_merge_enabled: Set(false),
+                auto_merge_strategy: Set(None),
+                auto_merge_enabled_by_id: Set(None),
+                auto_merge_enabled_at: Set(None),
+                author_id: Set(owner.id),
+                reviewer_id: Set(None),
+                head_branch: Set("main".into()),
+                base_branch: Set("release".into()),
+                head_sha: Set(Some(head.clone())),
+                merge_strategy: Set(None),
+                merge_commit_sha: Set(None),
+                base_sha: Set(None),
+                head_repo_id: Set(None),
+                head_is_external: Set(true),
+                ci_approved_sha: Set(None),
+                ci_approved_by: Set(None),
+                ci_approved_at: Set(None),
+                milestone_id: Set(None),
+                labels: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+                merged_at: Set(None),
+                closed_at: Set(None),
+                original_author: NotSet,
+                original_author_id: NotSet,
+                original_service: NotSet,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut cache = rg_core::ci::schedule::ScheduleCache::default();
+        for now in ["2026-10-20T02:00:00Z", "2026-10-20T03:00:00Z"] {
+            fixture.pass(&mut cache, default_config(), now).await;
+        }
+        assert!(
+            fixture.pipelines().await.is_empty(),
+            "nobody approved this commit"
+        );
+
+        let mut approved: rg_db::entities::pull_request::ActiveModel = pr.into();
+        approved.ci_approved_sha = Set(Some(head));
+        approved.ci_approved_by = Set(Some(owner.id));
+        rg_db::ops::pull_request_ops::update(&fixture.db, approved)
+            .await
+            .unwrap();
+        fixture
+            .pass(&mut cache, default_config(), "2026-10-21T03:00:00Z")
+            .await;
+        assert_eq!(fixture.pipelines().await.len(), 1);
     }
 
     /// A tick whose run cannot be built leaves a failed `schedule` pipeline
@@ -17828,6 +18373,7 @@ mod composite_action_tests {
             },
             &engine,
             None,
+            false,
         )
         .await
     }

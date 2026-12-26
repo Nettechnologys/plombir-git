@@ -139,7 +139,10 @@ if (removeCollaborator === null) {
   // accepted. What stays pinned is that `NO_CONTENT.into_response()` is the
   // arm's *value*: it has to sit immediately before the arm ends (`}` or `,`),
   // which a body that later answers `200` cannot satisfy.
-  !/Ok\(\(\)\)\s*=>\s*(?:\{[\s\S]*?)?StatusCode::NO_CONTENT\.into_response\(\)\s*(?:\}|,)/.test(
+  // Since card_1a06eda8bb7e a removal can also list what it took along; that one
+  // answers 200. The plain one is the `None` of that list, and is pinned as such.
+  !/\bremove_collaborator\([^;]*\.map\(\|\(\)\|\s*None\)/.test(removeCollaborator.body) ||
+  !/\bNone\s*=>\s*StatusCode::NO_CONTENT\.into_response\(\)\s*(?:\}|,)/.test(
     removeCollaborator.body,
   )
 ) {

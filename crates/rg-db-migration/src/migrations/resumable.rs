@@ -98,16 +98,28 @@ pub(super) async fn has_this_column(
     column: &ColumnDef,
     follows: Option<&str>,
 ) -> Result<bool, DbErr> {
+    let reference = follows.map(|parent| format!("{parent}(id) ON DELETE CASCADE"));
+    has_column_with(manager, table, column, reference.as_deref()).await
+}
+
+/// Whether `table` already has `column`, as defined here and with `reference`,
+/// such as `users(id) ON DELETE SET NULL`. Anything else of that name is an
+/// error.
+pub(super) async fn has_column_with(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    column: &ColumnDef,
+    reference: Option<&str>,
+) -> Result<bool, DbErr> {
     let backend = manager.get_database_backend();
     let name = column.get_column_name();
     let Some(mut found) = column_shape_of(manager, table, &name).await? else {
         return Ok(false);
     };
     let mut wanted = wanted_column_shape(backend, column);
-    if let Some(parent) = follows {
-        let reference = format!("{parent}(id) ON DELETE CASCADE");
+    if let Some(reference) = reference {
         let references = references_of(manager, table, &name).await?;
-        if !references.contains(&reference) {
+        if !references.iter().any(|found| found == reference) {
             found.push_str(" with ");
             found.push_str(if references.is_empty() {
                 "no reference"
@@ -116,7 +128,7 @@ pub(super) async fn has_this_column(
             });
             found.push_str(&references.join(", "));
             wanted.push_str(" with a reference to ");
-            wanted.push_str(&reference);
+            wanted.push_str(reference);
         }
     }
     if found == wanted {

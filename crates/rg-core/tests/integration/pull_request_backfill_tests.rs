@@ -128,6 +128,7 @@ impl Fixture {
         rg_db::ops::pull_request_ops::create(
             &self.db,
             pull_request::ActiveModel {
+                head_is_external: Set(false),
                 id: sea_orm::NotSet,
                 repo_id: Set(self.repo.id),
                 number: Set(number),

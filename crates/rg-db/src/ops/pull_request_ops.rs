@@ -137,6 +137,58 @@ pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<PullR
     model.insert(db).await.context("db: create PR")
 }
 
+/// Whether a pull request of `repo_id`, open or not, has the branch
+/// `head_branch` of that repository as its head.
+pub async fn names_head_branch(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    head_branch: &str,
+) -> Result<bool> {
+    let named = with_head_branch(repo_id, head_branch)
+        .count(db)
+        .await
+        .context("db: look up the pull requests of a branch")?;
+    Ok(named > 0)
+}
+
+/// Whether a pull request of `repo_id`, open or not, has its branch
+/// `head_branch` as its head and says that it was written on another server.
+pub async fn has_external_with_head(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    head_branch: &str,
+) -> Result<bool> {
+    let external = with_head_branch(repo_id, head_branch)
+        .filter(pull_request::Column::HeadIsExternal.eq(true))
+        .count(db)
+        .await
+        .context("db: look up the external pull requests of a branch")?;
+    Ok(external > 0)
+}
+
+/// The pull requests of `repo_id`, open or not, whose head is its branch
+/// `head_branch` and whose CI somebody approved for the commit `head_sha`.
+pub async fn list_ci_approved_with_head(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    head_branch: &str,
+    head_sha: &str,
+) -> Result<Vec<PullRequest>> {
+    with_head_branch(repo_id, head_branch)
+        .filter(pull_request::Column::CiApprovedSha.eq(head_sha))
+        .all(db)
+        .await
+        .context("db: list the approved pull requests of a branch")
+}
+
+/// The pull requests of `repo_id` whose head is its own branch `head_branch`.
+pub(super) fn with_head_branch(repo_id: i64, head_branch: &str) -> Select<PrEntity> {
+    PrEntity::find()
+        .filter(pull_request::Column::RepoId.eq(repo_id))
+        .filter(pull_request::Column::HeadBranch.eq(head_branch))
+        .filter(pull_request::Column::HeadRepoId.is_null())
+}
+
 /// Update a PR.
 pub async fn update(db: &DatabaseConnection, model: ActiveModel) -> Result<PullRequest> {
     model.update(db).await.context("db: update PR")
@@ -903,6 +955,7 @@ mod head_sha_refresh_tests {
                 merge_commit_sha: Set(None),
                 base_sha: Set(None),
                 head_repo_id: Set(None),
+                head_is_external: Set(false),
                 ci_approved_sha: Set(None),
                 ci_approved_by: Set(None),
                 ci_approved_at: Set(None),

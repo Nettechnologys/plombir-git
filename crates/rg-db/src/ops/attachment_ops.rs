@@ -9,11 +9,19 @@ use crate::entities::attachment::{
     Model as AttachmentModel,
 };
 
+/// Record an attachment. An error that is not [`crate::CommitOutcomeUnknown`]
+/// leaves no row.
 pub async fn create(
     db: &DatabaseConnection,
     model: AttachmentActiveModel,
 ) -> Result<AttachmentModel> {
-    model.insert(db).await.context("db: create attachment")
+    let transaction = db.begin().await.context("db: begin create attachment")?;
+    let created = model
+        .insert(&transaction)
+        .await
+        .context("db: create attachment")?;
+    crate::commit_transaction(transaction, "db: commit create attachment").await?;
+    Ok(created)
 }
 
 /// Read an attachment by its instance-wide primary key.
@@ -41,15 +49,27 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Attac
 /// prove the row absent before deleting an interrupted publication. The blob
 /// key is instance-wide unique and indexed by the attachment migration.
 pub async fn exists_by_blob_key(db: &DatabaseConnection, blob_key: &str) -> Result<bool> {
-    Ok(AttachmentEntity::find()
-        .select_only()
-        .column(attachment::Column::Id)
-        .filter(attachment::Column::BlobKey.eq(blob_key))
-        .into_tuple::<i64>()
-        .one(db)
+    let named = Condition::all().add(attachment::Column::BlobKey.eq(blob_key));
+    Ok(crate::find_decided::<AttachmentEntity>(db, named)
         .await
         .context("db: find attachment by blob key")?
         .is_some())
+}
+
+/// The attachment whose file is kept under `uuid` in repository `repo_id`, once
+/// every transaction that may be changing it is decided. For recovery, which
+/// finds files and asks whose they are.
+pub async fn find_decided(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    uuid: &str,
+) -> Result<Option<AttachmentModel>> {
+    let named = Condition::all()
+        .add(attachment::Column::RepoId.eq(repo_id))
+        .add(attachment::Column::Uuid.eq(uuid));
+    crate::find_decided::<AttachmentEntity>(db, named)
+        .await
+        .context("db: find the attachment of a file")
 }
 
 pub async fn list_by_issue(
@@ -160,9 +180,11 @@ pub async fn increment_download_count(db: &DatabaseConnection, id: i64) -> Resul
 /// `rows_affected` is what stops a route from confirming a deletion that a
 /// concurrent request had already performed.
 pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    let transaction = db.begin().await.context("db: begin delete attachment")?;
     let result = AttachmentEntity::delete_by_id(id)
-        .exec(db)
+        .exec(&transaction)
         .await
         .context("db: delete attachment")?;
+    crate::commit_transaction(transaction, "db: commit delete attachment").await?;
     Ok(result.rows_affected > 0)
 }

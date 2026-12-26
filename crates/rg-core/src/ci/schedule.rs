@@ -44,6 +44,7 @@ use std::path::PathBuf;
 
 use super::cron::CronSchedule;
 use super::{ScheduledRun, TriggerPipelineParams, SCHEDULE_EVENT};
+use crate::pull_request::external_head;
 use crate::push_hooks::PostPushContext;
 use rg_db::ops::ci_schedule_ops::{self, TickClaim};
 
@@ -231,13 +232,26 @@ async fn schedule_repository(
         if claim != TickClaim::Claimed {
             continue;
         }
+        let ref_name = format!("refs/heads/{}", repository.default_branch);
+        // The tick is spent either way: an approval does not run the nights
+        // before it.
+        if external_head::is_held(db, repository, &ref_name, &declared.head).await? {
+            tracing::info!(
+                repo_id = repository.id,
+                workflow = %entry.workflow,
+                commit_sha = %declared.head,
+                "scheduled run held: {}",
+                external_head::HELD
+            );
+            continue;
+        }
         let pipeline_id = trigger(
             db,
             context,
             repository.id,
             &repo_path,
             &declared.head,
-            &format!("refs/heads/{}", repository.default_branch),
+            &ref_name,
             ScheduledRun {
                 workflow: &entry.workflow,
                 cron: &entry.cron,

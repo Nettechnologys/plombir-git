@@ -50,12 +50,15 @@ pub struct MergeQueueRun<T> {
     pub error: Option<anyhow::Error>,
 }
 
+/// Put `pr`, as the request found it, into the merge queue. `seen_head` is the
+/// commit `actor_id` looked at ([`service::check_same_head`]).
 pub async fn enqueue(
     db: &DatabaseConnection,
     repository: &repository::Model,
     pr: &pull_request::Model,
     actor_id: i64,
     strategy: MergeStrategy,
+    seen_head: Option<&str>,
 ) -> Result<merge_queue_entry::Model> {
     let handoff = rg_db::contention::retry_transaction(
         "handoff PR from auto-merge to merge queue",
@@ -86,6 +89,7 @@ pub async fn enqueue(
                     "a draft pull request cannot enter the merge queue",
                 ));
             }
+            service::check_same_head(&current, pr, seen_head)?;
 
             let auto_merge_disabled =
                 pull_request_ops::disable_auto_merge_for_queue(&transaction, current.id).await?;
@@ -408,6 +412,9 @@ async fn finish_entry(
     Ok(true)
 }
 
+/// Where the commit of a merge group is kept, by the id of its queue entry.
+pub(super) const GROUP_REF_PREFIX: &str = "refs/merge-queue/";
+
 /// Opening of every log line the cleanup below emits, so an operator can grep
 /// one phrase for the whole family instead of four different wordings.
 const STALE_REF: &str = "merge-group ref left behind";
@@ -515,7 +522,7 @@ async fn cleanup_merge_group_ref(
         }
     };
     let repo_path = repo_root.join(format!("{namespace}/{}.git", repository.name));
-    let group_ref = format!("refs/merge-queue/{}", entry.id);
+    let group_ref = format!("{GROUP_REF_PREFIX}{}", entry.id);
     let git = match rg_git::cli_gateway::global_gateway().as_ref() {
         Ok(git) => git,
         Err(error) => {
@@ -750,7 +757,7 @@ async fn retire_losing_merge_group_pipeline(
         }
     };
     let repo_path = repo_root.join(format!("{namespace}/{}.git", repository.name));
-    let group_ref = format!("refs/merge-queue/{}", entry.id);
+    let group_ref = format!("{GROUP_REF_PREFIX}{}", entry.id);
     let gateway = match rg_git::cli_gateway::global_gateway().as_ref() {
         Ok(gateway) => gateway,
         Err(error) => {
@@ -1675,7 +1682,7 @@ async fn ensure_merge_group_ci(
             return Ok(MergeGroupState::Failed);
         }
     };
-    let group_ref = format!("refs/merge-queue/{}", entry.id);
+    let group_ref = format!("{GROUP_REF_PREFIX}{}", entry.id);
 
     // Reaching here with a different group commit than the entry recorded means
     // the PR's head (or its base) moved while it sat in the queue: the pipeline
@@ -2188,6 +2195,7 @@ mod merge_group_ref_cleanup_tests {
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -3008,6 +3016,7 @@ mod enqueue_state_refusal_tests {
             &pr,
             fixture.owner.id,
             MergeStrategy::Merge,
+            pr.head_sha.as_deref(),
         )
         .await
         .expect_err("a closed pull request must not enter the queue");
@@ -3040,6 +3049,7 @@ mod enqueue_state_refusal_tests {
             &pr,
             fixture.owner.id,
             MergeStrategy::Merge,
+            pr.head_sha.as_deref(),
         )
         .await
         .expect_err("a draft pull request must not enter the queue");
@@ -3084,6 +3094,7 @@ mod enqueue_state_refusal_tests {
             &fixture.pr,
             fixture.owner.id,
             MergeStrategy::Merge,
+            fixture.pr.head_sha.as_deref(),
         )
         .await
         .expect_err("a foreign pull request must not enter this repository's queue");
@@ -3663,14 +3674,18 @@ mod merge_failure_reason_tests {
         }
 
         // And the diagnostic is not lost — it is where an operator can read it.
-        // Asserted whole, path included: the best-effort ref cleanup that runs
+        // Asked of the merge's own line: the best-effort ref cleanup that runs
         // right after names the same directory, so a check for the path alone
         // would pass with this log line gone.
         let rendered = logs.rendered();
-        let logged = format!("repository path does not exist: {repo_path:?}");
+        let logged = rendered
+            .lines()
+            .find(|line| line.contains("the merge queue could not merge the pull request"))
+            .unwrap_or_else(|| panic!("the failed merge is not in the operator log: {rendered}"));
+        let cause = format!("failed to open repository: {}", repo_path.display());
         assert!(
-            rendered.contains(&logged),
-            "the merge's own error must survive in the operator log as {logged:?}: {rendered}"
+            logged.contains(&cause),
+            "the merge's own error must survive in the operator log as {cause:?}: {logged}"
         );
     }
 

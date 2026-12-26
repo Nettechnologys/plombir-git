@@ -533,6 +533,74 @@ async fn an_administrator_cannot_create_a_taken_name() {
     assert_eq!(reserved.status(), StatusCode::BAD_REQUEST);
 }
 
+// ── card_c478c7987695 ────────────────────────────────────────────────────
+
+/// One mailbox, written four other ways. Mail to any of them reaches
+/// `root@example.com`, so none of them may hold an account of its own.
+const OTHER_SPELLINGS: [&str; 4] = [
+    "Root <root@example.com>",
+    "\"Root, Jr.\" <root@example.com>",
+    " root@example.com",
+    "Root@Example.COM",
+];
+
+#[tokio::test]
+async fn one_mailbox_cannot_hold_two_accounts_however_it_is_written() {
+    let (base, db) = spawn_test_app_with_overrides(StateOverrides::default()).await;
+    let admin = register_user(&base, "root", "root@example.com", PW).await;
+
+    for (index, email) in OTHER_SPELLINGS.into_iter().enumerate() {
+        let (status, body) = register(&base, &format!("twin{index}"), email).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "registration took {email:?}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let created = client()
+            .post(format!("{base}/api/v1/admin/users"))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({ "username": format!("made{index}"), "email": email }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            created.status(),
+            StatusCode::CONFLICT,
+            "an administrator created a second account for {email:?}"
+        );
+    }
+    assert_eq!(
+        rg_db::entities::user::Entity::find()
+            .count(&db)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+/// The address is kept bare, in lower case and without the spaces around it,
+/// and its owner signs in however they type it.
+#[tokio::test]
+async fn an_address_is_kept_and_found_in_one_spelling() {
+    let (base, db) = spawn_test_app_with_overrides(StateOverrides::default()).await;
+    let (status, _) = register(&base, "nora", " Nora@Example.COM ").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let nora = rg_db::ops::user_ops::find_by_username(&db, "nora")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(nora.email, "nora@example.com");
+
+    for typed in ["nora@example.com", "NORA@example.com", " Nora@Example.com"] {
+        assert_eq!(login(&base, typed, PW).await.0, StatusCode::OK, "{typed:?}");
+    }
+
+    // A name around the address is not an address.
+    let (status, _) = register(&base, "otto", "Otto <otto@example.com>").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 // ── card_45f98ab2fe1a ────────────────────────────────────────────────────
 
 fn verify_email_instance() -> StateOverrides {

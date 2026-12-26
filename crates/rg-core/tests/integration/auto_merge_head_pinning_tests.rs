@@ -106,6 +106,7 @@ async fn fixture(name: &str) -> Fixture {
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -176,6 +177,11 @@ fn move_the_head_branch(fixture: &Fixture) -> String {
 
 /// Enable auto-merge on the pull request, the way `PUT .../auto-merge` does.
 async fn enable_auto_merge(fixture: &Fixture) {
+    enable_auto_merge_of(fixture, &fixture.head_sha).await;
+}
+
+/// [`enable_auto_merge`] by somebody who has seen `head`.
+async fn enable_auto_merge_of(fixture: &Fixture, head: &str) {
     rg_core::pull_request::enable_auto_merge(
         &fixture.db,
         &fixture.owner.username,
@@ -183,6 +189,7 @@ async fn enable_auto_merge(fixture: &Fixture) {
         1,
         rg_core::pull_request::MergeStrategy::Merge,
         fixture.owner.id,
+        Some(head),
     )
     .await
     .expect("enable auto-merge");
@@ -378,6 +385,85 @@ async fn a_head_that_stayed_put_still_merges_on_both_paths() {
     );
 }
 
+/// Who names no commit agrees to the head there was when they asked. A
+/// transaction that starts again, or that waited for another writer, reads the
+/// row anew, and what it finds there by then is not what they agreed to.
+#[tokio::test]
+async fn a_request_that_names_no_commit_stays_with_the_head_it_began_with() {
+    use rg_core::pull_request::{enable_auto_merge, merge_queue, MergeStrategy};
+    use sea_orm::{ConnectionTrait, EntityTrait};
+
+    let fixture = fixture("pin-one-request").await;
+    let db = &fixture.db;
+    let row = || async {
+        rg_db::entities::pull_request::Entity::find()
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let queued = || async {
+        rg_db::ops::merge_queue_ops::list_by_repo(db, fixture.repo.id)
+            .await
+            .unwrap()
+            .len()
+    };
+    let refused = |error: anyhow::Error| {
+        let conflict = error
+            .downcast_ref::<rg_core::error::Conflict>()
+            .unwrap_or_else(|| panic!("{error:?}"));
+        assert!(conflict.head_moved, "{conflict:?}");
+    };
+    let enqueue = |pr| {
+        merge_queue::enqueue(
+            db,
+            &fixture.repo,
+            pr,
+            fixture.owner.id,
+            MergeStrategy::Merge,
+            None,
+        )
+    };
+    let auto_merge = || {
+        enable_auto_merge(
+            db,
+            &fixture.owner.username,
+            &fixture.repo.name,
+            1,
+            MergeStrategy::Merge,
+            fixture.owner.id,
+            None,
+        )
+    };
+
+    let at_the_start = row().await;
+    let moved = format!("UPDATE pull_requests SET head_sha = '{}'", "b".repeat(40));
+    db.execute_unprepared(&moved).await.unwrap();
+    refused(enqueue(&at_the_start).await.expect_err("the head moved"));
+    assert_eq!(queued().await, 0);
+    let now = row().await;
+    enqueue(&now).await.expect("the control: nothing moved");
+    assert_eq!(queued().await, 1);
+
+    // Its first statement takes the pull request out of the queue; the row is
+    // read after that.
+    db.execute_unprepared(&format!(
+        "CREATE TRIGGER move_the_head AFTER UPDATE ON merge_queue_entries BEGIN \
+         UPDATE pull_requests SET head_sha = '{}'; END",
+        "c".repeat(40)
+    ))
+    .await
+    .unwrap();
+    refused(auto_merge().await.expect_err("the head moved"));
+    assert!(!row().await.auto_merge_enabled);
+    assert_eq!(queued().await, 1, "it stays where it was");
+    db.execute_unprepared("DROP TRIGGER move_the_head")
+        .await
+        .unwrap();
+    auto_merge().await.expect("the control: nothing moved");
+    assert!(row().await.auto_merge_enabled);
+}
+
 /// The third site of the same root, one step upstream of the merge: the diff a
 /// reviewer approves.
 ///
@@ -516,7 +602,7 @@ mod fork_auto_merge_approval_tests {
             Some(path),
         );
         let before = rev_parse(&bare_path(&f), "refs/heads/main");
-        enable_auto_merge(&f).await;
+        enable_auto_merge_of(&f, &h1).await;
         let Err(error) = try_auto_merge(&f).await else {
             panic!("approved H1 must actually conflict");
         };
@@ -617,6 +703,7 @@ mod fork_auto_merge_approval_tests {
             1,
             rg_core::pull_request::MergeStrategy::Squash,
             f.owner.id,
+            canceled.head_sha.as_deref(),
         )
         .await
         .unwrap();

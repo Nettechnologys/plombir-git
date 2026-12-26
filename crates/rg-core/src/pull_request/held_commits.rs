@@ -40,6 +40,7 @@ use rg_db::ops::pull_request_ops::{self, CommitRole, NamedCommit};
 use rg_git::kept_refs;
 use sea_orm::DatabaseConnection;
 
+use crate::blocking::change_repository;
 use crate::operation_lock::OperationLock;
 
 use super::service::{
@@ -74,6 +75,30 @@ fn reviewed_ref(pr_id: i64, sha: &str) -> String {
     format!("{}review/{sha}", refs_of(pr_id))
 }
 
+/// [`keep_all`] for one ref.
+async fn keep(repo_path: &Path, refname: &str, commit: &str) -> Result<()> {
+    keep_all(repo_path, vec![(refname.to_string(), commit.to_string())]).await
+}
+
+/// [`kept_refs::keep_all_blocking`] on a thread of its own, which keeps the lock
+/// of the running operation until it is done.
+async fn keep_all(repo_path: &Path, refs: Vec<(String, String)>) -> Result<()> {
+    let repo_path = repo_path.to_path_buf();
+    change_repository("keeping the commits of a pull request", move || {
+        kept_refs::keep_all_blocking(&repo_path, &refs)
+    })
+    .await
+}
+
+/// [`kept_refs::release_blocking`], in the same way.
+async fn release(repo_path: &Path, refnames: Vec<String>) -> Result<()> {
+    let repo_path = repo_path.to_path_buf();
+    change_repository("letting go of the commits of a pull request", move || {
+        kept_refs::release_blocking(&repo_path, &refnames)
+    })
+    .await
+}
+
 /// A commit of a pull request that has no row yet, and so no id to file its ref
 /// under. Held by a ref of its own until [`Self::settle`] or [`Self::discard`];
 /// one a crash leaves behind holds its commit and nothing else.
@@ -87,7 +112,7 @@ impl PendingCommit {
     /// Hold `sha`, a commit of the repository itself.
     pub(super) async fn local(repo_path: &Path, sha: String) -> Result<Self> {
         let refname = format!("refs/plombir/pending/{}", uuid::Uuid::new_v4().simple());
-        kept_refs::keep(repo_path, &refname, &sha).await?;
+        keep(repo_path, &refname, &sha).await?;
         Ok(Self {
             repo_path: repo_path.to_path_buf(),
             refname,
@@ -103,7 +128,7 @@ impl PendingCommit {
     /// The row stands whatever happens here. A failure leaves the temporary ref
     /// in place, so the commit stays held until [`reconcile`] files it.
     async fn file_under(self, refname: String) {
-        match kept_refs::keep(&self.repo_path, &refname, &self.sha).await {
+        match keep(&self.repo_path, &refname, &self.sha).await {
             Ok(()) => self.discard().await,
             Err(error) => tracing::error!(
                 %refname,
@@ -124,7 +149,7 @@ impl PendingCommit {
     }
 
     pub(super) async fn discard(self) {
-        if let Err(error) = kept_refs::release(&self.repo_path, vec![self.refname]).await {
+        if let Err(error) = release(&self.repo_path, vec![self.refname]).await {
             tracing::warn!(
                 error = %format!("{error:#}"),
                 "failed to remove the temporary ref of a pull request's commit"
@@ -276,7 +301,7 @@ pub(super) async fn bring_from_fork(
         format!("refs/heads/{branch}"),
         scratch.clone(),
     );
-    let tip = crate::blocking::run_blocking_git("fetching a fork's head", move || {
+    let tip = change_repository("fetching a fork's head", move || {
         let git = rg_git::cli_gateway::global_gateway()
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -292,8 +317,11 @@ pub(super) async fn bring_from_fork(
     .await?;
     let held = PendingCommit::local(repo_path, sha.map_or(tip, str::to_string)).await;
     let into = repo_path.to_path_buf();
-    if let Err(error) = tokio::task::spawn_blocking(move || discard_fork_ref(&into, &scratch)).await
-    {
+    let discarded = change_repository("discarding a fork's head", move || {
+        discard_fork_ref(&into, &scratch);
+        Ok(())
+    });
+    if let Err(error) = discarded.await {
         tracing::warn!(%error, "failed to discard a scratch fork ref");
     }
     held
@@ -333,7 +361,7 @@ pub(super) async fn replace_head(
         }
     }
     let with_old_heads = refs.len() > 1;
-    let kept = kept_refs::keep_all(repo_path, refs).await;
+    let kept = keep_all(repo_path, refs).await;
     let Err(error) = kept else {
         return Ok(());
     };
@@ -342,7 +370,7 @@ pub(super) async fn replace_head(
     }
     // An old head that git has already taken apart must not keep the pull
     // request from ever getting a new one.
-    kept_refs::keep(repo_path, &head, sha).await?;
+    keep(repo_path, &head, sha).await?;
     tracing::error!(
         pr_id,
         error = %format!("{error:#}"),
@@ -615,6 +643,10 @@ impl HeldCommit {
         Err(refusal())
     }
 
+    pub(crate) fn sha(&self) -> &str {
+        &self.0
+    }
+
     pub fn into_sha(self) -> String {
         self.0
     }
@@ -662,7 +694,7 @@ async fn pushed_since(
 pub(crate) async fn forget(repo_path: &Path, pr_id: i64) {
     let released = async {
         let refs = kept_refs::under(repo_path, &refs_of(pr_id)).await?;
-        kept_refs::release(repo_path, refs.into_iter().map(|(name, _)| name).collect()).await
+        release(repo_path, refs.into_iter().map(|(name, _)| name).collect()).await
     }
     .await;
     if let Err(error) = released {
@@ -821,14 +853,14 @@ async fn hold_rows_of(
             .iter()
             .map(|(commit, name)| (name.clone(), commit.sha.clone()))
             .collect();
-        if kept_refs::keep_all(repo_path, refs.clone()).await.is_ok() {
+        if keep_all(repo_path, refs.clone()).await.is_ok() {
             settled.held += refs.len();
             continue;
         }
         // One commit with a hole in its history must not leave the others
         // without refs.
         for ((commit, _), (name, sha)) in batch.iter().zip(&refs) {
-            match kept_refs::keep(repo_path, name, sha).await {
+            match keep(repo_path, name, sha).await {
                 Ok(()) => settled.held += 1,
                 Err(error) => settled.fail(commit.number, &error),
             }
@@ -1000,6 +1032,61 @@ mod tests {
         );
     }
 
+    /// The blocking pool is full, so the ref waits in its queue while the task
+    /// that asked for it is aborted. It is still going to be written, and until
+    /// then nobody may move or delete the repository.
+    #[test]
+    fn a_ref_still_to_be_written_keeps_the_lock_of_its_operation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let bare = root.path().join("repo.git");
+            git(
+                root.path(),
+                &["init", "--bare", "-q", bare.to_str().unwrap()],
+            );
+            let head = commit(&bare, None, "the head");
+            let subject = crate::operation_lock::Subject::Repository(5);
+            let lock = crate::operation_lock::take(root.path(), subject)
+                .await
+                .unwrap();
+
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || wait.recv());
+            let task = tokio::spawn({
+                let bare = bare.clone();
+                async move {
+                    let held = lock.scope(PendingCommit::local(&bare, head)).await;
+                    held.map(PendingCommit::leave)
+                }
+            });
+            tokio::task::yield_now().await;
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+
+            // Asked without the pool, which has no thread to spare.
+            let file =
+                std::fs::File::open(root.path().join(".locks").join("repository-5.lock")).unwrap();
+            assert!(
+                file.try_lock().is_err(),
+                "the lock was free with a ref still to come"
+            );
+            let refs = || git(&bare, &["for-each-ref", "refs/plombir/pending/"]);
+            assert_eq!(refs(), "");
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            // The pool has one thread, so this runs after the ref is written.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(refs().lines().count(), 1);
+            assert!(file.try_lock().is_ok(), "nobody is left to hold the lock");
+        });
+    }
+
     async fn repository_and_author(db: &DatabaseConnection) -> (i64, i64) {
         let owner =
             rg_db::ops::user_ops::create_user(db, "held", "held@example.invalid", "", "held")
@@ -1040,6 +1127,7 @@ mod tests {
     ) -> i64 {
         let now = chrono::Utc::now();
         rg_db::entities::pull_request::ActiveModel {
+            head_is_external: Set(false),
             id: NotSet,
             repo_id: Set(repo_id),
             number: Set(number),

@@ -206,7 +206,9 @@ pub async fn publish_from_spool(
     let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(error) => {
-            cleanup_uncommitted(&journal, &publication_id, repo_id, key_hash, &archive).await;
+            if !crate::deletion_recovery::left_for_recovery(&error, "CI cache", &publication_id) {
+                cleanup_uncommitted(&journal, &publication_id, repo_id, key_hash, &archive).await;
+            }
             return Err(error).context("failed to persist CI cache metadata");
         }
     };

@@ -27,6 +27,7 @@ pub mod collaborator;
 pub mod issue;
 pub mod issue_template;
 pub mod label;
+pub mod left_access; // What somebody removed leaves working behind them
 pub mod notification;
 pub mod pull_request;
 pub mod push_hooks; // Transport-neutral post-push hooks (HTTP + SSH both call these)

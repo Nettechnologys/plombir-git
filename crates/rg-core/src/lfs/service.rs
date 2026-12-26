@@ -46,7 +46,7 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
-use sea_orm::{ActiveModelTrait, DatabaseConnection};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 #[cfg(test)]
@@ -1192,12 +1192,43 @@ async fn mark_uploaded(
     // behind for the next attempt. Written while the lease is still held, so
     // [`crate::lfs::gc::prune`] cannot take the row in between.
     model.last_claimed_at = sea_orm::Set(Some(Utc::now()));
-    if let Err(error) = model.update(db).await {
-        discard_stored_blob(db, storage, request, publication, lease).await;
+    if let Err(error) = save_uploaded(db, model).await {
+        discard_unless_committed(db, storage, request, publication, lease, &error).await;
         return Err(error).context("db: update LFS object after store");
     }
 
     Ok(())
+}
+
+async fn save_uploaded(db: &DatabaseConnection, row: lfs_object::ActiveModel) -> Result<()> {
+    let transaction = db.begin().await?;
+    row.update(&transaction).await?;
+    rg_db::commit_transaction(transaction, "db: commit a stored LFS object").await
+}
+
+/// [`discard_stored_blob`] after `error`, unless that came from a `COMMIT` which
+/// may have gone through. The row is there either way, so the bytes are not
+/// lost sight of: the next upload finds them, and so does the clean-up of the
+/// repository's objects.
+async fn discard_unless_committed(
+    db: &DatabaseConnection,
+    storage: &dyn BlobStorage,
+    request: &PublicationRequest<'_>,
+    publication: BlobPublication,
+    lease: &PublicationLease,
+    error: &anyhow::Error,
+) {
+    if error.is::<rg_db::CommitOutcomeUnknown>() {
+        tracing::warn!(
+            oid = %request.oid,
+            repo_id = request.repo_id,
+            blob_key = %request.key,
+            error = %format!("{error:#}"),
+            "kept an LFS blob: it is not known whether its row was saved as uploaded"
+        );
+        return;
+    }
+    discard_stored_blob(db, storage, request, publication, lease).await;
 }
 
 /// Roll back a blob whose row will never claim it as uploaded.
@@ -1576,6 +1607,14 @@ pub struct LfsRepository<'a> {
     pub name: &'a str,
 }
 
+/// The repository that receives the copies: the namespace it is in, and the
+/// journal entry of its creation, which has to know of them.
+pub(crate) struct CopyDestination<'a> {
+    pub owner: &'a str,
+    pub journal: &'a dyn BlobStorage,
+    pub creation_id: &'a str,
+}
+
 /// The objects [`copy_repository_objects`] put in place for a repository that
 /// has no row yet.
 #[derive(Debug, Default)]
@@ -1645,10 +1684,11 @@ pub(crate) async fn copy_repository_objects(
     storage: &dyn BlobStorage,
     repo_root: &std::path::Path,
     source: LfsRepository<'_>,
-    owner: &str,
+    destination: CopyDestination<'_>,
     mut seen: SeenObjects,
     limits: &crate::storage_quota::StorageLimits,
 ) -> Result<CopiedObjects> {
+    let owner = destination.owner;
     let clone = repo_root.join(format!("{owner}/{}.git", source.name));
     seen.look_again(db).await?;
     let needed = crate::lfs::gc::referenced_oids(&clone, seen.oids().clone()).await?;
@@ -1666,6 +1706,21 @@ pub(crate) async fn copy_repository_objects(
             )));
         }
     }
+
+    // Under which of its two keys an object goes is known only once its bytes
+    // are found, and both are this repository's.
+    let mut keys = Vec::with_capacity(2 * objects.len());
+    for object in &objects {
+        for compressed in [true, false] {
+            keys.push(lfs_object_key(owner, source.name, &object.oid, compressed)?);
+        }
+    }
+    crate::deletion_recovery::record_lfs_copies(
+        destination.journal,
+        destination.creation_id,
+        &keys,
+    )
+    .await?;
 
     let legacy_root = lfs_root(repo_root, source.owner, source.name);
     let mut copied = CopiedObjects::default();
@@ -3335,12 +3390,27 @@ mod fork_copy_tests {
         .await
         .unwrap();
 
+        crate::deletion_recovery::open_repository_creation(
+            &storage,
+            "fork",
+            "repository fork",
+            &root.join("forker/assets.git"),
+            1,
+            None,
+            source.name,
+        )
+        .await
+        .unwrap();
         let error = copy_repository_objects(
             &db,
             &storage,
             root,
             source,
-            "forker",
+            CopyDestination {
+                owner: "forker",
+                journal: &storage,
+                creation_id: "fork",
+            },
             before_clone,
             &Default::default(),
         )

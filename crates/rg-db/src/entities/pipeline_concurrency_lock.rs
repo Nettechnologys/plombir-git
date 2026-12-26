@@ -15,7 +15,8 @@ pub struct Model {
     pub id: i64,
     /// Repository scope of the resolved `concurrency.group`.
     pub repo_id: i64,
-    /// Resolved group name. Unique together with `repo_id` in the migration.
+    /// [`crate::concurrency_key::concurrency_key`] of the resolved group.
+    /// Unique together with `repo_id` in the migration.
     pub group_name: String,
     /// Last acquisition time, updated so a conflicting UPSERT always performs
     /// a real row write and therefore holds the row lock until commit.

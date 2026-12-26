@@ -9,7 +9,9 @@
 //! changed only by removing the member first, and a member had no way out.
 
 use reqwest::Method;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
+};
 use serde_json::{json, Value};
 
 use crate::common::{register_full, spawn_test_app_with_db};
@@ -793,7 +795,15 @@ async fn a_member_leaves_on_their_own_and_the_last_owner_does_not() {
     let (member, member_id) = org.member("member", "member").await;
     let (outsider, _) =
         register_full(&org.base, "exits-outsider", "exits-outsider@example.com").await;
-    let (status, body) = org.create_repo(&org.owner, "vault").await;
+    // Private, or leaving takes nothing away: anybody reads a public one.
+    let (status, body) = org
+        .call(
+            Method::POST,
+            "/repos",
+            &org.owner,
+            Some(json!({ "name": "vault", "org": "exits", "is_private": true })),
+        )
+        .await;
     assert_eq!(status, 201, "baseline: {body}");
     let read = |token: String| {
         let org = &org;
@@ -812,6 +822,11 @@ async fn a_member_leaves_on_their_own_and_the_last_owner_does_not() {
 
     // Outside, twice over: the one who left and the one who never came get the
     // answer a name nobody uses gets.
+    let told = |mut answer: (u16, Value)| {
+        // Fresh on every answer.
+        answer.1["error"]["request_id"].take();
+        answer
+    };
     let absent = org
         .call(
             Method::DELETE,
@@ -820,9 +835,10 @@ async fn a_member_leaves_on_their_own_and_the_last_owner_does_not() {
             None,
         )
         .await;
+    let absent = told(absent);
     assert_eq!(absent.0, 404, "{}", absent.1);
     for token in [&member, &outsider] {
-        assert_eq!(org.leave(token).await, absent);
+        assert_eq!(told(org.leave(token).await), absent);
     }
 
     let (status, body) = org.leave(&org.owner).await;
@@ -845,16 +861,22 @@ async fn a_right_that_changed_on_the_way_is_not_acted_on() {
     let meanwhile = |user_id: i64, role: &'static str| {
         let db = org.db.clone();
         async move {
-            db.execute_unprepared("DROP TRIGGER IF EXISTS meanwhile")
+            // On one connection: another one of the pool may still remember the
+            // trigger dropped here, and refuses to create it a second time.
+            let transaction = db.begin().await.expect("take one connection");
+            transaction
+                .execute_unprepared("DROP TRIGGER IF EXISTS meanwhile")
                 .await
                 .expect("drop the previous change");
-            db.execute_unprepared(&format!(
-                "CREATE TRIGGER meanwhile AFTER UPDATE ON organizations BEGIN \
-                 UPDATE organization_members SET role = '{role}' \
-                 WHERE org_id = OLD.id AND user_id = {user_id}; END"
-            ))
-            .await
-            .expect("plant the change");
+            transaction
+                .execute_unprepared(&format!(
+                    "CREATE TRIGGER meanwhile AFTER UPDATE ON organizations BEGIN \
+                     UPDATE organization_members SET role = '{role}' \
+                     WHERE org_id = OLD.id AND user_id = {user_id}; END"
+                ))
+                .await
+                .expect("plant the change");
+            transaction.commit().await.expect("keep the change");
         }
     };
 

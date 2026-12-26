@@ -418,22 +418,28 @@ async fn a_merge_deletes_its_head_branch_only_when_nothing_else_reads_it() {
             .success()
     };
 
+    let head = crate::common::head_of(&format!("{pulls}/1"), &owner).await;
     let (status, body) = api(
         reqwest::Method::POST,
         format!("{pulls}/1/merge"),
         &owner,
-        Some(serde_json::json!({ "strategy": "merge", "delete_head_branch": false })),
+        Some(serde_json::json!({
+            "strategy": "merge", "head_sha": head, "delete_head_branch": false,
+        })),
     )
     .await;
     assert_eq!(status, 200, "{body}");
     assert!(body.get("head_branch_deleted").is_none(), "{body}");
     assert!(exists("solo"), "the branch went without being asked");
 
+    let head = crate::common::head_of(&format!("{pulls}/2"), &owner).await;
     let (status, body) = api(
         reqwest::Method::POST,
         format!("{pulls}/2/merge"),
         &owner,
-        Some(serde_json::json!({ "strategy": "merge", "delete_head_branch": true })),
+        Some(serde_json::json!({
+            "strategy": "merge", "head_sha": head, "delete_head_branch": true,
+        })),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -446,11 +452,14 @@ async fn a_merge_deletes_its_head_branch_only_when_nothing_else_reads_it() {
     );
     assert!(exists("shared"));
 
+    let head = crate::common::head_of(&format!("{pulls}/3"), &owner).await;
     let (status, body) = api(
         reqwest::Method::POST,
         format!("{pulls}/3/merge"),
         &owner,
-        Some(serde_json::json!({ "strategy": "merge", "delete_head_branch": true })),
+        Some(serde_json::json!({
+            "strategy": "merge", "head_sha": head, "delete_head_branch": true,
+        })),
     )
     .await;
     assert_eq!(status, 200, "{body}");

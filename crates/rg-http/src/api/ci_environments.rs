@@ -605,6 +605,10 @@ async fn authorize_approval(
             );
         }
     }
+    // To let a deployment through is not to vouch for the code it runs.
+    crate::api::ci::refuse_held_code(state, &repo, &pipeline.ref_name, &pipeline.commit_sha)
+        .await
+        .map_err(IntoResponse::into_response)?;
     Ok(ApprovalContext {
         repo,
         actor_id,

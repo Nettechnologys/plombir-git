@@ -473,13 +473,13 @@ fn bot_owner_refusal() -> anyhow::Error {
     crate::error::invalid_request("a bot cannot own an organization; give it another role")
 }
 
-fn last_owner_refusal() -> anyhow::Error {
+pub(crate) fn last_owner_refusal() -> anyhow::Error {
     crate::error::conflict(
         "this is the organization's last owner; give the owner role to another person first",
     )
 }
 
-fn role_needed_refusal(needed: org_ops::RoleNeeded) -> anyhow::Error {
+pub(crate) fn role_needed_refusal(needed: org_ops::RoleNeeded) -> anyhow::Error {
     crate::error::forbidden(match needed {
         org_ops::RoleNeeded::Owner => "only organization owners can do this",
         org_ops::RoleNeeded::AdminOrOwner => "only organization owners and admins can do this",

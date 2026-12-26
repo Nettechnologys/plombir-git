@@ -197,6 +197,7 @@ pub async fn create_mirror(
         last_sync_at: Set(None),
         last_sync_error: Set(None),
         status: Set(STATUS_ACTIVE.to_string()),
+        created_by_id: Set(rg_db::notification::current_actor_id()),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
@@ -892,7 +893,13 @@ async fn finish_pass(
         }
     }
 
-    rg_db::ops::mirror_ops::update(db, model).await?;
+    if !rg_db::ops::mirror_ops::finish_pass(db, mirror.id, model).await? {
+        tracing::info!(
+            repo_id = mirror.repo_id,
+            mirror_id = mirror.id,
+            "a mirror was switched off or deleted while its last pass ran"
+        );
+    }
 
     // A branch the pass moved moves for the open pull requests on it too: a
     // head SHA left on a commit the branch no longer has is what review, the
@@ -1478,6 +1485,7 @@ mod tests {
             status: "active".to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            created_by_id: None,
         }
     }
 
@@ -1533,6 +1541,7 @@ mod tests {
                 status: Set(STATUS_ACTIVE.to_string()),
                 created_at: Set(now),
                 updated_at: Set(now),
+                created_by_id: Set(None),
             },
         )
         .await
@@ -1830,6 +1839,7 @@ mod tests {
                 merge_commit_sha: Set(None),
                 base_sha: Set(None),
                 head_repo_id: Set(None),
+                head_is_external: Set(false),
                 ci_approved_sha: Set(None),
                 ci_approved_by: Set(None),
                 ci_approved_at: Set(None),

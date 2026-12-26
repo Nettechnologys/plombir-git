@@ -45,6 +45,8 @@ export interface PipelineSummary {
   run_name: string | null;
   /** First line of the commit's message; `null` once the repository no longer holds it. */
   commit_message: string | null;
+  /** The pipeline of the same concurrency group this one waits for. */
+  waits_for: number | null;
   started_at: string | null;
   finished_at: string | null;
   created_at: string;

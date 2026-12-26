@@ -982,6 +982,13 @@ async fn run_ref_move_hooks(
                 refname = %update.refname,
                 "Post-push: no push pipeline for a branch an agent run writes; CI goes through its pull request"
             );
+        } else if external_code_move(params, &target, &update).await {
+            tracing::info!(
+                repo_id = target.repo_id,
+                refname = %update.refname,
+                "Post-push: no push pipeline for a branch of an imported pull request from outside; \
+                 CI waits for a person to approve this commit there"
+            );
         } else {
             trigger_ci_for_push(params, &target, &update).await;
         }
@@ -1599,6 +1606,38 @@ async fn agent_branch_move(
             true
         }
     }
+}
+
+/// Whether `update` moved a branch that holds code from outside the repository
+/// to a commit nobody approved for CI ([`crate::pull_request::external_head`]).
+///
+/// Fails closed, for the reason [`agent_branch_move`] does.
+async fn external_code_move(
+    params: &PostPushParams<'_>,
+    target: &HookTarget,
+    update: &RefUpdate,
+) -> bool {
+    let held = async {
+        let repository = rg_db::ops::repo_ops::find_by_id(params.db, target.repo_id)
+            .await?
+            .context("the repository is gone")?;
+        crate::pull_request::external_head::is_held(
+            params.db,
+            &repository,
+            &update.refname,
+            &update.new_sha,
+        )
+        .await
+    };
+    held.await.unwrap_or_else(|error: anyhow::Error| {
+        tracing::warn!(
+            repo_id = target.repo_id,
+            refname = %update.refname,
+            error = %format!("{error:#}"),
+            "CI gate: cannot tell whether this branch holds imported code; starting no push pipeline"
+        );
+        true
+    })
 }
 
 /// Section 1 of the post-push hook: trigger a CI pipeline when a
@@ -2852,6 +2891,7 @@ mod tests {
                 merge_commit_sha: Set(None),
                 base_sha: Set(None),
                 head_repo_id: Set(None),
+                head_is_external: Set(false),
                 ci_approved_sha: Set(None),
                 ci_approved_by: Set(None),
                 ci_approved_at: Set(None),

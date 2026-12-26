@@ -190,6 +190,14 @@ impl rg_core::ci::CiTrigger for DelayedMergeGroupCi {
     }
 }
 
+/// What a merge of the pull request at `url`, its merge-queue or auto-merge
+/// address, asks for: the head the server names now.
+async fn merge_of(url: &str, token: &str) -> serde_json::Value {
+    let (pull, _) = url.rsplit_once('/').expect("a pull request route");
+    let head = crate::common::head_of(pull, token).await;
+    serde_json::json!({ "strategy": "merge", "head_sha": head })
+}
+
 /// A repository with `main`, a `feature` branch one commit ahead, and an open
 /// PR between them — the state every merge-queue question starts from.
 struct QueueFixture {
@@ -370,7 +378,7 @@ async fn a_cancellation_compensates_even_when_its_timeline_write_fails() {
     let queued = client
         .put(&queue_url)
         .bearer_auth(&fixture.token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&merge_of(&queue_url, &fixture.token).await)
         .send()
         .await
         .unwrap();
@@ -436,7 +444,7 @@ async fn a_moved_head_cancels_the_merge_group_pipeline_it_left_behind() {
     let queued = client
         .put(&queue_url)
         .bearer_auth(&fixture.token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&merge_of(&queue_url, &fixture.token).await)
         .send()
         .await
         .unwrap();
@@ -478,7 +486,7 @@ async fn a_moved_head_cancels_the_merge_group_pipeline_it_left_behind() {
     let second = client
         .put(&queue_url)
         .bearer_auth(&fixture.token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&merge_of(&queue_url, &fixture.token).await)
         .send()
         .await
         .unwrap();
@@ -524,7 +532,7 @@ async fn leaving_the_queue_cancels_the_merge_group_pipeline() {
     let queued = client
         .put(&queue_url)
         .bearer_auth(&fixture.token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&merge_of(&queue_url, &fixture.token).await)
         .send()
         .await
         .unwrap();
@@ -577,9 +585,9 @@ async fn a_delayed_merge_group_producer_cannot_publish_after_its_attempt_was_can
         let token = fixture.token.clone();
         async move {
             client
-                .put(queue_url)
-                .bearer_auth(token)
-                .json(&serde_json::json!({"strategy": "merge"}))
+                .put(&queue_url)
+                .bearer_auth(&token)
+                .json(&merge_of(&queue_url, &token).await)
                 .send()
                 .await
                 .unwrap()
@@ -617,7 +625,7 @@ async fn a_delayed_merge_group_producer_cannot_publish_after_its_attempt_was_can
     let requeued = client
         .put(&queue_url)
         .bearer_auth(&fixture.token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&merge_of(&queue_url, &fixture.token).await)
         .send()
         .await
         .unwrap();
@@ -718,9 +726,9 @@ async fn concurrent_queue_passes_keep_one_pipeline_for_the_same_attempt() {
 
     let request = |client: reqwest::Client, token: String, queue_url: String| async move {
         client
-            .put(queue_url)
-            .bearer_auth(token)
-            .json(&serde_json::json!({"strategy": "merge"}))
+            .put(&queue_url)
+            .bearer_auth(&token)
+            .json(&merge_of(&queue_url, &token).await)
             .send()
             .await
             .unwrap()
@@ -932,7 +940,7 @@ async fn queue_waits_for_speculative_merge_group_ci_before_updating_base() {
     let queued = client
         .put(&queue_url)
         .bearer_auth(&token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&merge_of(&queue_url, &token).await)
         .send()
         .await
         .unwrap();
@@ -978,7 +986,7 @@ async fn queue_waits_for_speculative_merge_group_ci_before_updating_base() {
     let processed = client
         .put(&queue_url)
         .bearer_auth(&token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&merge_of(&queue_url, &token).await)
         .send()
         .await
         .unwrap();
@@ -1149,7 +1157,7 @@ async fn a_queue_pass_adopts_the_merge_group_pipeline_instead_of_triggering_anot
         client
             .put(&queue_url)
             .bearer_auth(&token)
-            .json(&serde_json::json!({"strategy": "merge"}))
+            .json(&merge_of(&queue_url, &token).await)
             .send()
             .await
             .unwrap()
@@ -1202,7 +1210,7 @@ async fn a_queue_pass_adopts_the_merge_group_pipeline_instead_of_triggering_anot
     let second = client
         .put(&queue_url)
         .bearer_auth(&token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&merge_of(&queue_url, &token).await)
         .send()
         .await
         .unwrap();
@@ -1340,7 +1348,7 @@ async fn a_failed_merge_persists_the_missing_head_branch_reason() {
         client
             .put(&queue_url)
             .bearer_auth(&token)
-            .json(&serde_json::json!({"strategy": "merge"}))
+            .json(&merge_of(&queue_url, &token).await)
             .send()
             .await
             .unwrap()
@@ -1387,7 +1395,7 @@ async fn a_failed_merge_persists_the_missing_head_branch_reason() {
         client
             .put(&queue_url)
             .bearer_auth(&token)
-            .json(&serde_json::json!({"strategy": "merge"}))
+            .json(&merge_of(&queue_url, &token).await)
             .send()
             .await
             .unwrap()
@@ -1544,10 +1552,11 @@ mod fork_approval_at_enqueue_tests {
                 .run(&["rev-parse", "refs/heads/main"], Some(&f.bare))
                 .unwrap();
             before.ensure_success().unwrap();
+            let queue_url = f.queue_url("queueowner", "base");
             let response = reqwest::Client::new()
-                .put(f.queue_url("queueowner", "base"))
+                .put(&queue_url)
                 .bearer_auth(token)
-                .json(&serde_json::json!({"strategy": "merge"}))
+                .json(&merge_of(&queue_url, &f.token).await)
                 .send()
                 .await
                 .unwrap();
@@ -1606,13 +1615,14 @@ async fn rejected_auto_merge_enable_does_not_leave_an_armed_request() {
             .ensure_success()
             .unwrap();
     }
+    let url = format!(
+        "{}/api/v1/repos/autofailure/base/pulls/1/auto-merge",
+        f.base
+    );
     let response = reqwest::Client::new()
-        .put(format!(
-            "{}/api/v1/repos/autofailure/base/pulls/1/auto-merge",
-            f.base
-        ))
+        .put(&url)
         .bearer_auth(&f.token)
-        .json(&serde_json::json!({"strategy": "merge"}))
+        .json(&merge_of(&url, &f.token).await)
         .send()
         .await
         .unwrap();

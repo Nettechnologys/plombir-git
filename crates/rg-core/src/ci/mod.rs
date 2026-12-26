@@ -272,6 +272,44 @@ pub struct NoMatchingCiJobs {
     reason: String,
 }
 
+/// An agent run's attempt waits for no pipeline: its run ended before it was
+/// queued, or another request queued it first. [`CiTrigger::enqueue_agent_run`]
+/// writes nothing then, and nothing went wrong with the run.
+#[derive(Debug, thiserror::Error)]
+#[error("agent run attempt {attempt_id} has ended or is already carried by a pipeline")]
+pub struct AttemptNotWaiting {
+    pub attempt_id: i64,
+}
+
+/// Another request has let this withheld push run
+/// ([`CiTrigger::trigger_withheld_push`]). Nothing was written; what that one
+/// started is in [`rg_db::ops::withheld_push_ops`].
+#[derive(Debug, thiserror::Error)]
+#[error("the withheld push of {commit_sha} to {ref_name} has been let run already")]
+pub struct WithheldPushTaken {
+    pub ref_name: String,
+    pub commit_sha: String,
+}
+
+impl WithheldPushTaken {
+    /// Claim the push in `tx`, the transaction that publishes its pipeline, or
+    /// fail with this error.
+    pub async fn unless_claimed(
+        tx: &impl sea_orm::ConnectionTrait,
+        repo_id: i64,
+        ref_name: &str,
+        commit_sha: &str,
+    ) -> Result<()> {
+        if rg_db::ops::withheld_push_ops::claim(tx, repo_id, ref_name, commit_sha).await? {
+            return Ok(());
+        }
+        Err(anyhow::Error::new(Self {
+            ref_name: ref_name.to_string(),
+            commit_sha: commit_sha.to_string(),
+        }))
+    }
+}
+
 impl NoMatchingCiJobs {
     /// Every job of a native config was excluded by `only:`.
     pub fn new(ref_name: impl Into<String>) -> Self {
@@ -588,8 +626,9 @@ pub struct AgentRunPipelineParams<'a> {
     /// The attempt the pipeline carries. The engine points it at the pipeline
     /// in the transaction that writes the pipeline
     /// ([`rg_db::ops::agent_run_ops::link_attempt_pipeline`]), and refuses the
-    /// whole pipeline when another one already carries the attempt — so an
-    /// attempt is queued at most once, however many callers try.
+    /// whole pipeline with [`AttemptNotWaiting`] when another one already
+    /// carries the attempt, or the attempt has ended — so an attempt is queued
+    /// at most once, however many callers try, and never after a cancel.
     pub attempt_id: i64,
     pub docker_enabled: bool,
     pub external_runners: bool,
@@ -779,6 +818,23 @@ pub async fn publish_configuration_failure(
     params: ConfigurationFailureParams<'_>,
     error: &anyhow::Error,
 ) -> Result<Option<i64>> {
+    publish_failure(params, error, false).await
+}
+
+/// [`publish_configuration_failure`] for a push that was withheld: written once
+/// for a commit of a branch, and refused with [`WithheldPushTaken`] after that.
+pub async fn publish_withheld_push_failure(
+    params: ConfigurationFailureParams<'_>,
+    error: &anyhow::Error,
+) -> Result<Option<i64>> {
+    publish_failure(params, error, true).await
+}
+
+async fn publish_failure(
+    params: ConfigurationFailureParams<'_>,
+    error: &anyhow::Error,
+    withheld_push: bool,
+) -> Result<Option<i64>> {
     let Some(reason) = error
         .downcast_ref::<crate::error::InvalidRequest>()
         .map(|invalid| invalid.message.clone())
@@ -807,6 +863,9 @@ pub async fn publish_configuration_failure(
         .await
         .context("db: begin CI configuration failure transaction")?;
     let pipeline_id = match async {
+        if withheld_push {
+            WithheldPushTaken::unless_claimed(&tx, repo_id, ref_name, commit_sha).await?;
+        }
         let pipeline = rg_db::ops::pipeline_ops::create_pipeline_row(
             &tx,
             rg_db::ops::pipeline_ops::NewPipeline {
@@ -870,6 +929,16 @@ pub async fn publish_configuration_failure(
             Some(now),
         )
         .await?;
+        if withheld_push {
+            rg_db::ops::withheld_push_ops::record_pipeline(
+                &tx,
+                repo_id,
+                ref_name,
+                commit_sha,
+                pipeline.id,
+            )
+            .await?;
+        }
         Ok::<i64, anyhow::Error>(pipeline.id)
     }
     .await
@@ -1053,6 +1122,22 @@ pub trait CiTrigger: Send + Sync {
         &'a self,
         params: TriggerPipelineParams<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<i64>> + Send + 'a>>;
+
+    /// [`Self::trigger_pipeline`] for a push that was withheld until a person
+    /// approved its commit: at most one pipeline for a commit of a branch,
+    /// whoever asks and however many at once. The claim of the push
+    /// ([`WithheldPushTaken::unless_claimed`]) and the pipeline are one
+    /// transaction; when the push is taken, nothing is written and the answer is
+    /// that error.
+    ///
+    /// Fails loudly by default: an engine that inherited [`Self::trigger_pipeline`]
+    /// here would start the push once more with every approval.
+    fn trigger_withheld_push<'a>(
+        &'a self,
+        _params: TriggerPipelineParams<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<i64>> + Send + 'a>> {
+        Box::pin(async { anyhow::bail!("this CI engine cannot start a withheld push") })
+    }
 
     /// Resume an existing pipeline whose manual job has been released.
     fn resume_pipeline<'a>(

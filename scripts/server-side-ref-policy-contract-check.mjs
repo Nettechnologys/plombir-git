@@ -95,6 +95,10 @@ const CLASSIFIED_MOVERS = new Map(
     // it is installed. Only into the server-private `refs/imported-pulls/`:
     // `refs/pull/*` is the pipelines' name and holds no refs (card_03ed757463d4).
     ['crates/rg-core/src/import/service.rs', 'fetch_source_pull_heads', 'git:fetch', 'imported_pull_heads'],
+    // A branch of its own, `pr-<n>/<branch>`, for an open pull request imported
+    // from a fork: created only where there is none, deleted only while it is
+    // where the import put it (card_e0da85bcaa76).
+    ['crates/rg-core/src/import/pull_heads.rs', 'change_own_branch', 'git:update-ref', 'imported_pull_branch'],
     // The upstream action cache (`_ci_actions/`) is a private clone like a
     // mirror's: no client is served from it, and the ref only keeps a fetched
     // action's commit from being pruned.

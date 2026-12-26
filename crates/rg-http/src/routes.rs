@@ -2203,6 +2203,11 @@ pub(crate) fn build_all_routes(
             "/repos/{owner}/{name}/collaborators/{id}",
             api::collaborators::remove_collaborator,
         )
+        .get(
+            RepoAdmin,
+            "/repos/{owner}/{name}/collaborators/{id}/left-access",
+            api::collaborators::collaborator_leftovers,
+        )
         // ── Repository content ─────────────────────────────────────────────
         .get(
             RepoRead,
@@ -2490,6 +2495,11 @@ pub(crate) fn build_all_routes(
             OrgAdmin,
             "/orgs/{name}/members/{user_id}",
             api::orgs::remove_org_member,
+        )
+        .get(
+            OrgAdmin,
+            "/orgs/{name}/members/{user_id}/left-access",
+            api::orgs::org_member_leftovers,
         )
         .delete(User, "/orgs/{name}/membership", api::orgs::leave_org)
         .get(OrgRead, "/orgs/{name}/teams", api::orgs::list_org_teams)

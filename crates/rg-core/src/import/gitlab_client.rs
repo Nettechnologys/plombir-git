@@ -507,12 +507,10 @@ impl GitLabClient {
     // ── helpers ─────────────────────────────────────────────────────────
 
     async fn handle_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
-        let status = resp.status();
-        if status.is_success() {
-            resp.json().await.context("parse response body")
+        if resp.status().is_success() {
+            super::read_answer("GitLab", resp).await
         } else {
-            let body = resp.text().await.unwrap_or_default();
-            Err(super::source_api_refusal("GitLab", status, &body))
+            Err(super::refused_answer("GitLab", resp).await)
         }
     }
 
@@ -532,17 +530,14 @@ impl GitLabClient {
             };
 
             let resp = client.get(&url).send().await?;
-            let status = resp.status();
-
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(super::source_api_refusal("GitLab", status, &body));
+            if !resp.status().is_success() {
+                return Err(super::refused_answer("GitLab", resp).await);
             }
 
             // Extract pagination headers BEFORE consuming resp
             let next = next_page_from(resp.headers(), page, &url)?;
 
-            let page_data: Vec<T> = resp.json().await?;
+            let page_data: Vec<T> = super::read_answer("GitLab", resp).await?;
             let is_empty = page_data.is_empty();
             results.extend(page_data);
 

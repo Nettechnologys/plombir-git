@@ -955,6 +955,26 @@ pub async fn create_initialised_repo(base: &str, token: &str, name: &str) -> i64
     body["id"].as_i64().unwrap()
 }
 
+/// The head commit the server names for the pull request at `pull`, its full
+/// address `…/api/v1/repos/<owner>/<name>/pulls/<number>`: what a client that
+/// has just read the pull request says it approves or merges.
+#[allow(dead_code)]
+pub async fn head_of(pull: &str, token: &str) -> String {
+    let response = reqwest::Client::new()
+        .get(pull)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(status, 200, "read {pull}: {body}");
+    body["head_sha"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{pull} names no head commit: {body}"))
+        .to_string()
+}
+
 /// Create an issue and return (id, number).
 #[allow(dead_code)]
 pub async fn create_issue(

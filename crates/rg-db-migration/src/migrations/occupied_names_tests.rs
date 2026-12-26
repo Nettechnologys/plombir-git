@@ -43,7 +43,9 @@ const RUNNER_SCOPE: &str = "m20260901_000001_scope_runners_to_repositories";
 const LFS_COMPRESSION: &str = "m20260427_000001_add_lfs_compression";
 const USER_AUTH: &str = "m20260607_000006_alter_users_auth";
 const OAUTH_UNIQUE: &str = "m20260608_000002_oauth_accounts_unique";
+const INTEGRATION_AUTHOR: &str = "m20261226_000004_integrations_name_their_author";
 const PACKAGE_NAME_KEY: &str = "m20261226_000005_package_name_key";
+const IMPORTED_OBJECTS: &str = "m20261226_000007_imported_objects";
 
 const FOREIGN: &[Occupied] = &[
     Occupied {
@@ -68,6 +70,19 @@ const FOREIGN: &[Occupied] = &[
             "CREATE INDEX idx_pull_requests_head_repo_id ON pull_requests (repo_id)",
         ],
         named: "idx_pull_requests_head_repo_id",
+    },
+    Occupied {
+        migration: IMPORTED_OBJECTS,
+        by: &["ALTER TABLE pull_requests ADD COLUMN head_is_external VARCHAR(20) NULL"],
+        named: "head_is_external",
+    },
+    Occupied {
+        migration: IMPORTED_OBJECTS,
+        by: &[
+            "CREATE TABLE imported_objects (id BIGINT NOT NULL PRIMARY KEY, \
+               repo_id BIGINT NOT NULL)",
+        ],
+        named: "imported_objects",
     },
     // Text that reads like something else once its quotes are off: like having
     // no default, like a cast, like the same word without the quotes in it.
@@ -117,6 +132,21 @@ const FOREIGN: &[Occupied] = &[
         migration: RUNNER_SCOPE,
         by: &["ALTER TABLE runners ADD COLUMN repo_id BIGINT NULL REFERENCES repositories(id)"],
         named: "repo_id",
+    },
+    // An author that is no account, and one whose deletion would take the
+    // integration along. (MySQL reads the second as the first.)
+    Occupied {
+        migration: INTEGRATION_AUTHOR,
+        by: &["ALTER TABLE webhooks ADD COLUMN created_by_id BIGINT NULL"],
+        named: "created_by_id",
+    },
+    Occupied {
+        migration: INTEGRATION_AUTHOR,
+        by: &[
+            "ALTER TABLE push_mirrors ADD COLUMN created_by_id BIGINT NULL \
+             REFERENCES users(id) ON DELETE CASCADE",
+        ],
+        named: "created_by_id",
     },
     Occupied {
         migration: PACKAGE_NAME_KEY,

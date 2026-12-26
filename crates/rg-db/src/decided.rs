@@ -1,10 +1,48 @@
-//! Reading a row whose last writer may not be finished with it.
+//! Whether a transaction was committed, asked by those who wrote it and by those
+//! who find what it was about to name.
+//!
+//! Bytes and the row that names them are in two stores, so one is always there
+//! before the other, and whoever removes bytes has to know that no row names
+//! them. The writer is told by the kind of its error: [`commit_transaction`]
+//! marks the one that leaves the outcome open. Everybody else asks the database
+//! and waits for its answer, [`read_decided`] for a row they know and
+//! [`find_decided`] for one that may be on its way.
 
 use anyhow::{Context, Result};
 use sea_orm::{
-    ConnectionTrait as _, DatabaseBackend, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    IsolationLevel, PrimaryKeyTrait, QuerySelect as _, TransactionTrait as _,
+    Condition, ConnectionTrait as _, DatabaseBackend, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, IsolationLevel, PrimaryKeyTrait, QueryFilter as _, QuerySelect as _,
+    TransactionTrait as _,
 };
+
+/// The `COMMIT` of a transaction was sent and answered with an error, so what it
+/// wrote may be there: the server can have committed and lost the connection
+/// before it said so. Found on an error with `is::<CommitOutcomeUnknown>()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitOutcomeUnknown;
+
+impl std::fmt::Display for CommitOutcomeUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("it is not known whether the transaction was committed")
+    }
+}
+
+/// Commit `transaction`, whose rows somebody else's bytes depend on.
+///
+/// Its error is a [`CommitOutcomeUnknown`]. An error of any statement before it
+/// is not, and says that nothing was written. A single statement outside a
+/// transaction commits itself, and its error does not say which of the two it
+/// is; that is why such a write needs a transaction of its own.
+pub async fn commit_transaction(
+    transaction: DatabaseTransaction,
+    what: &'static str,
+) -> Result<()> {
+    transaction
+        .commit()
+        .await
+        .context(what)
+        .context(CommitOutcomeUnknown)
+}
 
 /// The row `id` as every transaction that has changed it so far has left it,
 /// deleted or not.
@@ -39,6 +77,56 @@ where
         .rollback()
         .await
         .context("db: finish reading a decided row")?;
+    Ok(row)
+}
+
+/// A row that meets `condition`, once every transaction that may be adding one
+/// is decided.
+///
+/// The question of whoever finds bytes with a journal entry and no row: is there
+/// none, or not yet? A row that is seen answers it. One that is still being
+/// inserted is locked and can be waited for on MySQL, but PostgreSQL shows it to
+/// nobody, not even as a lock, so there the table is asked for instead, in the
+/// mode that lets readers pass and waits for every writer. Meant for recovery,
+/// not for the way of a request: until the wait is over, new writers of the
+/// table wait behind it.
+///
+/// An error says nothing about the row, as in [`read_decided`].
+pub async fn find_decided<E>(
+    db: &DatabaseConnection,
+    condition: Condition,
+) -> Result<Option<E::Model>>
+where
+    E: EntityTrait,
+{
+    let seen = E::find()
+        .filter(condition.clone())
+        .one(db)
+        .await
+        .context("db: look for a row")?;
+    if seen.is_some() {
+        return Ok(seen);
+    }
+    let transaction = begin_deciding(db).await?;
+    if transaction.get_database_backend() == DatabaseBackend::Postgres {
+        transaction
+            .execute_unprepared(&format!(
+                "LOCK TABLE \"{}\" IN SHARE MODE",
+                E::default().table_name()
+            ))
+            .await
+            .context("db: wait for the writers of a table")?;
+    }
+    let row = E::find()
+        .filter(condition)
+        .lock_exclusive()
+        .one(&transaction)
+        .await
+        .context("db: look for a row once every writer is decided")?;
+    transaction
+        .rollback()
+        .await
+        .context("db: finish looking for a decided row")?;
     Ok(row)
 }
 
@@ -80,7 +168,7 @@ async fn begin_deciding_once(db: &DatabaseConnection) -> Result<DatabaseTransact
             transaction
                 .execute_unprepared("SET LOCAL lock_timeout = '10s'")
                 .await
-                .context("db: limit the wait for a row lock")?;
+                .context("db: limit the wait for a lock")?;
         }
         // There are no row locks to ask for, and one writer at a time. A write
         // that changes nothing waits for the one before it, and as the first

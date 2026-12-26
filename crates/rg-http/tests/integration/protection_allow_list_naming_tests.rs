@@ -350,7 +350,7 @@ async fn an_environment_takes_the_names_of_its_approvers_and_gives_them_back() {
                 "name": "production",
                 "protected": true,
                 "required_approvals": 2,
-                "allowed_approvers": ["namedenv-alice", alice_id.to_string()]
+                "allowed_approvers": ["namedenv-alice", format!("#{alice_id}")]
             }))
             .send()
             .await

@@ -25,6 +25,8 @@ pub struct SubmitReviewRequest {
     pub action: String,
     #[serde(default)]
     pub body: Option<String>,
+    /// The commit the review is about: the current head without it. An approval
+    /// of a commit that is not the head any more is refused.
     #[serde(default)]
     pub commit_id: Option<String>,
 }
@@ -45,6 +47,8 @@ pub struct CreateReviewCommentRequest {
     pub body: String,
     #[serde(default)]
     pub suggestion: Option<String>,
+    /// The commit whose diff was commented on. A `suggestion` replaces lines by
+    /// their number in that commit's file, and is only a remark without it.
     #[serde(default)]
     pub commit_id: Option<String>,
     #[serde(default)]
@@ -482,11 +486,13 @@ async fn commit_of_pull_request(
         ("name" = String, Path, description = "name"),
         ("number" = i64, Path, description = "number"),
     ),
-    request_body(content = serde_json::Value),
+    request_body(content = serde_json::Value,
+        description = "`action` (`comment`, `approve` or `request_changes`), optional `body`, and optional `commit_id`: the full id of the commit reviewed. Send it with `approve`: if somebody pushes after you looked, the answer is `409` instead of an approval of commits nobody read. Without it the review is about the head at the time of the request"),
     responses(
         (status = 201, description = "Created", body = serde_json::Value),
-        (status = 400, description = "Bad request", body = serde_json::Value),
+        (status = 400, description = "Bad request, or `commit_id` is not the full id of a commit of the pull request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 409, description = "The pull request is not open, or the head of it is not the `commit_id` of the approval any more (`error.reason` is `head_moved`)", body = serde_json::Value),
     ),
 )]
 pub async fn submit_review(
@@ -1198,7 +1204,8 @@ impl TimelineBuilder {
         ("name" = String, Path, description = "name"),
         ("number" = i64, Path, description = "number"),
     ),
-    request_body(content = serde_json::Value),
+    request_body(content = serde_json::Value,
+        description = "`path` and `body`, the place in the diff, and `commit_id`: the full id of the commit whose diff was commented on. Without it a `suggestion` cannot be applied: nobody knows which file's lines were counted, so its text is quoted in the body and the `suggestion` of the comment is `null`"),
     responses(
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
@@ -1214,6 +1221,26 @@ pub async fn create_review_comment(
     }: RepoAuthRead,
     Json(req): Json<CreateReviewCommentRequest>,
 ) -> impl IntoResponse {
+    // Clients of earlier servers do not say which commit's lines a suggestion
+    // replaces. Taken for the current one, it would be applied to whatever line
+    // has that number now, so it becomes a remark. A malformed one is refused
+    // like any other.
+    let (body, suggestion) = match req.suggestion {
+        Some(suggestion) if req.commit_id.is_none() && !req.body.trim().is_empty() => {
+            if let Err(e) = rg_core::review::service::check_suggestion_range(
+                req.reply_to_id,
+                req.line,
+                req.start_line,
+                req.side.as_deref(),
+                req.start_side.as_deref(),
+            ) {
+                return AppError::from(e).into_response();
+            }
+            let body = rg_core::review::service::quote_suggestion(&req.body, &suggestion);
+            (body, None)
+        }
+        suggestion => (req.body, suggestion),
+    };
     let commit_id = match req.commit_id {
         None => None,
         commit_id => {
@@ -1238,8 +1265,8 @@ pub async fn create_review_comment(
         req.start_line,
         req.side,
         req.start_side,
-        req.body,
-        req.suggestion,
+        body,
+        suggestion,
         commit_id,
         req.reply_to_id,
     )

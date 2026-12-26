@@ -1433,6 +1433,14 @@ the repository (`contents`) and its packages (`packages`), and nothing else. So:
   does not replace this check.
   Auto-merge also checks that approval immediately before merging and waits
   pending when the current fork head lacks it, including after a new push.
+- An open pull request imported from a fork has its head in a branch of this
+  repository, `pr-<number>/<branch>`. That code is held the same way: its
+  pull request, a push to the branch, a schedule and a run by hand wait until a
+  maintainer approves the exact commit.
+- A pipeline that exists already is asked again when somebody retries it, plays
+  a manual job or approves a deployment. The approval has to be of the commit
+  in that pipeline and still hold: when the maintainer who gave it has lost
+  write access, the answer is `409` until another one approves.
 
 ## Defaults
 
@@ -1745,8 +1753,8 @@ jobs:
       - run: ./deploy.sh ${{ inputs.environment }}
 ```
 
-A dispatch with `staging` and one with `production` run side by side; two with
-`staging` wait for each other. In a run that was not dispatched the input is
+A dispatch with `staging` and one with `production` run side by side; of two with
+`staging` the second waits for the first. In a run that was not dispatched the input is
 `''`, as on GitHub, so every push shares the group `deploy-`. An input the
 workflow does not declare is refused by name, as in `if:`, and so is an input
 value that holds `${{`. A group may compute its value —
@@ -1771,6 +1779,14 @@ jobs:
 A pull request is grouped by the branch it comes from, so a new push to it
 cancels the run for the old head; a push to a branch, where `github.head_ref`
 is `''`, is grouped by its ref.
+
+Without `cancel-in-progress: true` a run whose group is busy waits, `pending`,
+until the one before it has finished, and its page names the pipeline it waits
+for. As on GitHub, one run waits at most: a newer one takes the place of the one
+that waited, which is `canceled` with the reason in the log of its jobs. The name
+of a group is compared without regard to case. A run that stopped at an approval
+still holds its group. GitHub's `queue:` is not supported and is refused by name,
+and `cancel-in-progress` is `true` or `false`, not an expression.
 
 A group that still contains an unresolved expression after substitution is
 refused: left alone it would be one literal group shared by every ref of the

@@ -120,6 +120,11 @@ treat an agent as a participant of its own rather than as its owner:
   recording of the whole loop (`asciinema play docs/demo/agent-review.cast`);
   `STAND_USER=alice scripts/ephemeral-stand.sh -- scripts/agent-review-demo.sh`
   runs it against a throwaway instance.
+- **It merges what it has read.** `merge_pr` takes the `head_sha` of the pull
+  request, `create_review` with `approve` and `create_review_comment` with a
+  `suggestion` the same as `commit_id`; `get_pr` and `get_pr_diff` return it. If
+  somebody has pushed since, the merge or approval is refused, and the agent has
+  to read the new changes first.
 - **Limits and audit.** Every token of one bot shares a request budget,
   `[rate_limit].agent_max` per `agent_window_secs` (600 a minute by default).
   Every tool call is written to the audit log as `agent.mcp_tool_call`; a
