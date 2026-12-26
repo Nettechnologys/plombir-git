@@ -198,6 +198,7 @@ impl Fixture {
     }
 
     async fn set_auto_merge(&self) -> serde_json::Value {
+        let head = self.pr().await.head_sha;
         let response = self
             .http
             .put(format!(
@@ -205,7 +206,7 @@ impl Fixture {
                 self.base
             ))
             .bearer_auth(&self.alice)
-            .json(&serde_json::json!({ "strategy": "merge" }))
+            .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
             .send()
             .await
             .unwrap();
@@ -214,6 +215,7 @@ impl Fixture {
     }
 
     async fn approve_ci(&self) {
+        let head = self.pr().await.head_sha;
         let response = self
             .http
             .post(format!(
@@ -221,6 +223,7 @@ impl Fixture {
                 self.base
             ))
             .bearer_auth(&self.alice)
+            .json(&serde_json::json!({ "head_sha": head }))
             .send()
             .await
             .unwrap();
@@ -345,12 +348,14 @@ async fn a_fork_authors_push_takes_the_pull_request_out_of_the_merge_queue() {
         .unwrap()
         .unwrap();
     let enqueue = || async {
+        let pr = f.pr().await;
         rg_core::pull_request::merge_queue::enqueue(
             &f.db,
             &repository,
-            &f.pr().await,
+            &pr,
             f.alice_id,
             rg_core::pull_request::MergeStrategy::Merge,
+            pr.head_sha.as_deref(),
         )
         .await
         .expect("enqueue the fork pull request")

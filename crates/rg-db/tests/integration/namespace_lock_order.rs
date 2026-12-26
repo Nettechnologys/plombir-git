@@ -1,0 +1,528 @@
+//! Organizations, then accounts, then the repository: every transaction takes
+//! them in that order, a repository transfer included (W3D-RR1).
+//!
+//! The order only exists on a server, where rows are locked one by one, so the
+//! test of it is `#[ignore]`d and runs in the PostgreSQL and MySQL smoke jobs.
+//! What the locks are for — deciding on the rows as they are and not as the
+//! caller read them — is checked on every backend.
+
+use std::time::Duration;
+
+use rg_db::entities::{notification_delivery, organization, repository, user};
+use rg_db::ops::org_ops::{self, RemoveOrgMemberOutcome};
+use rg_db::ops::repo_ops::{self, MovedKeyPrefix, TransferLeaseBid, TransferOwnerOutcome};
+use rg_db::ops::user_ops;
+use rg_db::sea_orm::sea_query::Expr;
+use rg_db::sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, NotSet, PaginatorTrait, QueryFilter, QuerySelect,
+    Set, TransactionTrait,
+};
+
+/// Long enough for a statement that is not waiting to have finished.
+const SETTLED: Duration = Duration::from_millis(700);
+/// How long a statement nobody blocks may take on a busy machine.
+const PROMPT: Duration = Duration::from_secs(5);
+
+/// A throwaway SQLite database file, removed with its WAL siblings on drop.
+struct TempDb {
+    path: std::path::PathBuf,
+}
+
+impl Drop for TempDb {
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "cleanup must not mask the assertion that failed the test"
+    )]
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+        }
+    }
+}
+
+async fn setup() -> (DatabaseConnection, Option<TempDb>, String) {
+    let (url, temp) = match std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL") {
+        Ok(url) if !url.is_empty() => (url, None),
+        _ => {
+            let temp = TempDb {
+                path: std::env::temp_dir().join(format!(
+                    "plombir-git-namespace-lock-order-{}.db",
+                    uuid::Uuid::new_v4().simple()
+                )),
+            };
+            (
+                format!("sqlite://{}?mode=rwc", temp.path.display()),
+                Some(temp),
+            )
+        }
+    };
+    // One connection for each side of a race, one for what holds it and one to
+    // look from outside.
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 5)
+        .await
+        .expect("connect to throwaway database");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..10].to_string();
+    (db, temp, suffix)
+}
+
+async fn account(db: &DatabaseConnection, name: &str) -> i64 {
+    user_ops::create_user(db, name, &format!("{name}@example.invalid"), "", name)
+        .await
+        .expect("create account")
+        .id
+}
+
+async fn repo(db: &DatabaseConnection, owner_id: i64, org_id: Option<i64>, name: &str) -> i64 {
+    let now = chrono::Utc::now();
+    repo_ops::create(
+        db,
+        repository::ActiveModel {
+            id: NotSet,
+            owner_id: Set(owner_id),
+            name: Set(name.to_string()),
+            description: Set(None),
+            is_private: Set(true),
+            default_branch: Set("main".to_string()),
+            fork_id: Set(None),
+            stars_count: Set(0),
+            forks_count: Set(0),
+            org_id: Set(org_id),
+            created_at: Set(now),
+            updated_at: Set(now),
+            deleted_at: Set(None),
+            origin_repo_id: Set(None),
+        },
+    )
+    .await
+    .expect("create repository")
+    .id
+}
+
+/// An organization with two owners and a member, one repository of its own and
+/// an account outside it.
+struct Fixture {
+    /// An owner, and the account with the lowest id.
+    older: i64,
+    /// The owner the organization and its repository name.
+    recorded: i64,
+    member: i64,
+    outsider: i64,
+    org: i64,
+    repo: i64,
+    name: String,
+}
+
+impl Fixture {
+    async fn create(db: &DatabaseConnection, prefix: &str, suffix: &str) -> Self {
+        let older = account(db, &format!("{prefix}a{suffix}")).await;
+        let recorded = account(db, &format!("{prefix}b{suffix}")).await;
+        let member = account(db, &format!("{prefix}c{suffix}")).await;
+        let outsider = account(db, &format!("{prefix}d{suffix}")).await;
+        let name = format!("{prefix}org{suffix}");
+        let org = org_ops::create_org(db, &name, None, None, recorded, "public")
+            .await
+            .expect("create organization")
+            .id;
+        for (id, role) in [(older, "owner"), (member, "member")] {
+            org_ops::add_org_member(db, org, id, role).await.unwrap();
+        }
+        let repo = repo(db, recorded, Some(org), &name).await;
+        Self {
+            older,
+            recorded,
+            member,
+            outsider,
+            org,
+            repo,
+            name,
+        }
+    }
+}
+
+/// The two transactions of a transfer that lock the namespaces it moves
+/// between.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// Before the first byte moves.
+    Lease,
+    /// After the last one.
+    Ownership,
+}
+
+/// A transfer of one repository, as its caller read the two ends of it.
+#[derive(Clone)]
+struct Transfer {
+    repo: i64,
+    source_owner: i64,
+    source_org: Option<i64>,
+    owner: i64,
+    org: Option<i64>,
+    name: String,
+}
+
+impl Transfer {
+    /// Out of the organization of `fixture`, to the account outside it.
+    fn out_of(fixture: &Fixture) -> Self {
+        Self {
+            repo: fixture.repo,
+            source_owner: fixture.recorded,
+            source_org: Some(fixture.org),
+            owner: fixture.outsider,
+            org: None,
+            name: fixture.name.clone(),
+        }
+    }
+
+    async fn bid(&self, db: &DatabaseConnection) -> anyhow::Result<TransferLeaseBid> {
+        repo_ops::bid_for_transfer_lease(
+            db,
+            self.repo,
+            self.source_owner,
+            self.source_org,
+            "source",
+            "destination",
+            &format!("token-{}", self.name),
+            chrono::Utc::now() - repo_ops::TRANSFER_LEASE_STALE_AFTER,
+        )
+        .await
+    }
+
+    async fn commit(&self, db: &DatabaseConnection) -> anyhow::Result<TransferOwnerOutcome> {
+        repo_ops::transfer_owner(
+            db,
+            self.repo,
+            self.owner,
+            self.org,
+            self.source_owner,
+            self.source_org,
+            "source",
+            "destination",
+            &self.name,
+            &self.name,
+            MovedKeyPrefix {
+                source: "packages/source/",
+                destination: "packages/destination/",
+            },
+            MovedKeyPrefix {
+                source: "oci/source/",
+                destination: "oci/destination/",
+            },
+        )
+        .await
+    }
+
+    /// Whether `step` was admitted.
+    async fn run(&self, db: &DatabaseConnection, step: Step) -> anyhow::Result<bool> {
+        Ok(match step {
+            Step::Lease => self.bid(db).await? == TransferLeaseBid::Granted,
+            Step::Ownership => {
+                matches!(self.commit(db).await?, TransferOwnerOutcome::Transferred(_))
+            }
+        })
+    }
+}
+
+/// Whether nobody holds the row of account `id`.
+async fn account_is_free(db: &DatabaseConnection, id: i64) -> bool {
+    let touch = user::Entity::update_many()
+        .col_expr(
+            user::Column::SessionVersion,
+            Expr::col(user::Column::SessionVersion).into(),
+        )
+        .filter(user::Column::Id.eq(id))
+        .exec(db);
+    match tokio::time::timeout(PROMPT, touch).await {
+        Ok(touched) => {
+            touched.expect("touch the account");
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// W3D-RR1. A member leaves while a repository of the organization is
+/// transferred, with either of them ahead.
+///
+/// The transfer took the accounts first, so it held one while it waited for
+/// the organization, and the removal, holding the organization, went on to
+/// wait for that account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn a_member_leaving_and_a_transfer_wait_for_each_other_on_a_server() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    assert!(
+        !url.starts_with("sqlite"),
+        "SQLite has one writer and no order to keep"
+    );
+    let (db, _temp, suffix) = setup().await;
+
+    for (step, removal_first, transfer_first) in
+        [(Step::Lease, "nla", "nlb"), (Step::Ownership, "nlc", "nld")]
+    {
+        // The removal first. It is held between the organization, which it has,
+        // and the recorded owner, which it wants next: it takes the accounts
+        // that stay by id, and the lower one is taken.
+        let fixture = Fixture::create(&db, removal_first, &suffix).await;
+        let holder = db.begin().await.unwrap();
+        user::Entity::find_by_id(fixture.older)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap();
+        let (leaving_db, org, member) = (db.clone(), fixture.org, fixture.member);
+        let leaving = tokio::spawn(async move {
+            org_ops::remove_org_member(&leaving_db, org, member, member).await
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(!leaving.is_finished(), "baseline: the removal is held");
+        let (moving_db, transfer) = (db.clone(), Transfer::out_of(&fixture));
+        let moving = tokio::spawn(async move { transfer.run(&moving_db, step).await });
+        tokio::time::sleep(SETTLED).await;
+        assert!(
+            !moving.is_finished(),
+            "{step:?}: a transfer did not wait for the organization"
+        );
+        for held in [fixture.recorded, fixture.outsider] {
+            assert!(
+                account_is_free(&db, held).await,
+                "{step:?}: a transfer waiting for an organization already holds an account"
+            );
+        }
+        holder.rollback().await.unwrap();
+        assert_eq!(
+            leaving.await.unwrap().unwrap(),
+            RemoveOrgMemberOutcome::Removed
+        );
+        assert!(
+            moving.await.unwrap().expect("the transfer after a removal"),
+            "{step:?}: a member leaving refused a transfer"
+        );
+
+        // The transfer first, held at the repository with everything before it
+        // taken.
+        let fixture = Fixture::create(&db, transfer_first, &suffix).await;
+        let holder = db.begin().await.unwrap();
+        repository::Entity::find_by_id(fixture.repo)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap();
+        let (moving_db, transfer) = (db.clone(), Transfer::out_of(&fixture));
+        let moving = tokio::spawn(async move { transfer.run(&moving_db, step).await });
+        tokio::time::sleep(SETTLED).await;
+        assert!(!moving.is_finished(), "baseline: the transfer is held");
+        let (leaving_db, org, member) = (db.clone(), fixture.org, fixture.member);
+        let leaving = tokio::spawn(async move {
+            org_ops::remove_org_member(&leaving_db, org, member, member).await
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(
+            !leaving.is_finished(),
+            "{step:?}: a transfer reached the repository without the organization"
+        );
+        holder.rollback().await.unwrap();
+        assert!(
+            moving
+                .await
+                .unwrap()
+                .expect("the transfer before a removal"),
+            "{step:?}: a member leaving refused a transfer"
+        );
+        assert_eq!(
+            leaving.await.unwrap().unwrap(),
+            RemoveOrgMemberOutcome::Removed
+        );
+    }
+}
+
+/// W3D-RRR1. The recorded owner leaves an organization while the visibility of
+/// its repository is changed.
+///
+/// The change has the repository when it tells the owners about it, and a
+/// delivery names an account, so it goes back to a step the removal has already
+/// taken. The database ends one of the two, and whichever that is has to come
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn an_owner_leaving_does_not_refuse_a_change_of_visibility_on_a_server() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    assert!(
+        !url.starts_with("sqlite"),
+        "SQLite has one writer and no order to keep"
+    );
+    let (db, _temp, suffix) = setup().await;
+    let fixture = Fixture::create(&db, "nlg", &suffix).await;
+
+    // Both want the account that stays: the removal first, so that it gets it
+    // and goes on to the repository, which the change has by then.
+    let holder = db.begin().await.unwrap();
+    user::Entity::find_by_id(fixture.older)
+        .lock_exclusive()
+        .one(&holder)
+        .await
+        .unwrap();
+    let (leaving_db, org, recorded) = (db.clone(), fixture.org, fixture.recorded);
+    let leaving = tokio::spawn(async move {
+        org_ops::remove_org_member(&leaving_db, org, recorded, recorded).await
+    });
+    tokio::time::sleep(SETTLED).await;
+    assert!(!leaving.is_finished(), "baseline: the removal is held");
+    let (settings_db, changed) = (db.clone(), fixture.repo);
+    let changing = tokio::spawn(async move {
+        repo_ops::update_settings(&settings_db, changed, None, Some(false)).await
+    });
+    tokio::time::sleep(SETTLED).await;
+    assert!(
+        !changing.is_finished(),
+        "baseline: the change waits to tell the owner who stays"
+    );
+    holder.rollback().await.unwrap();
+
+    assert!(
+        changing
+            .await
+            .unwrap()
+            .expect("a member leaving refused a change of visibility"),
+        "the repository was there to change"
+    );
+    assert_eq!(
+        leaving.await.unwrap().unwrap(),
+        RemoveOrgMemberOutcome::Removed
+    );
+    let stored = repository::Entity::find_by_id(fixture.repo)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stored.is_private, stored.owner_id),
+        (false, fixture.older),
+        "one of the two changes was lost"
+    );
+    let told = notification_delivery::Entity::find()
+        .filter(notification_delivery::Column::UserId.eq(fixture.older))
+        .filter(notification_delivery::Column::RepoId.eq(fixture.repo))
+        .count(&db)
+        .await
+        .unwrap();
+    assert_eq!(told, 1, "the owner who stays is told once");
+}
+
+/// The owner a transfer read for the organization it goes to has left by the
+/// time the transfer is recorded. The organization is there, and the row names
+/// who answers for it now.
+#[tokio::test]
+async fn a_transfer_into_an_organization_names_its_current_owner() {
+    let (db, _temp, suffix) = setup().await;
+    let fixture = Fixture::create(&db, "nle", &suffix).await;
+    let personal = repo(&db, fixture.outsider, None, &format!("nlemoving{suffix}")).await;
+    let transfer = Transfer {
+        repo: personal,
+        source_owner: fixture.outsider,
+        source_org: None,
+        owner: fixture.recorded,
+        org: Some(fixture.org),
+        name: format!("nlemoving{suffix}"),
+    };
+    assert_eq!(
+        org_ops::remove_org_member(&db, fixture.org, fixture.recorded, fixture.recorded)
+            .await
+            .unwrap(),
+        RemoveOrgMemberOutcome::Removed
+    );
+
+    let outcome = transfer.commit(&db).await.unwrap();
+    let TransferOwnerOutcome::Transferred(moved) = outcome else {
+        panic!("a transfer into an open organization was refused: {outcome:?}");
+    };
+    assert_eq!(
+        (moved.owner_id, moved.org_id),
+        (fixture.older, Some(fixture.org))
+    );
+    let stored = repository::Entity::find_by_id(personal)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stored.owner_id, stored.org_id),
+        (fixture.older, Some(fixture.org))
+    );
+    let org = organization::Entity::find_by_id(fixture.org)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(org.owner_id, fixture.older, "baseline: the handover");
+}
+
+/// The same, with the former owner's account deleted as well. Nothing may be
+/// written under that account on the way, not even to be corrected later: the
+/// database refuses a row that names nobody.
+#[tokio::test]
+async fn a_transfer_into_an_organization_outlives_its_former_owner() {
+    let (db, _temp, suffix) = setup().await;
+    let fixture = Fixture::create(&db, "nlh", &suffix).await;
+    let personal = repo(&db, fixture.outsider, None, &format!("nlhmoving{suffix}")).await;
+    let transfer = Transfer {
+        repo: personal,
+        source_owner: fixture.outsider,
+        source_org: None,
+        owner: fixture.recorded,
+        org: Some(fixture.org),
+        name: format!("nlhmoving{suffix}"),
+    };
+    assert_eq!(
+        org_ops::remove_org_member(&db, fixture.org, fixture.recorded, fixture.recorded)
+            .await
+            .unwrap(),
+        RemoveOrgMemberOutcome::Removed
+    );
+    assert!(user_ops::begin_user_retirement(&db, fixture.recorded)
+        .await
+        .unwrap());
+    assert!(user_ops::delete_by_id(&db, fixture.recorded).await.unwrap());
+
+    let outcome = transfer
+        .commit(&db)
+        .await
+        .expect("the organization is open, whoever used to own it");
+    assert!(
+        matches!(&outcome, TransferOwnerOutcome::Transferred(moved)
+            if (moved.owner_id, moved.org_id) == (fixture.older, Some(fixture.org))),
+        "{outcome:?}"
+    );
+}
+
+/// The namespace an organization's repository leaves is the organization. The
+/// account its row named when the transfer read it may be gone since.
+#[tokio::test]
+async fn an_organizations_repository_moves_though_its_former_owner_is_being_deleted() {
+    let (db, _temp, suffix) = setup().await;
+    let fixture = Fixture::create(&db, "nlf", &suffix).await;
+    let transfer = Transfer::out_of(&fixture);
+    assert_eq!(
+        org_ops::remove_org_member(&db, fixture.org, fixture.recorded, fixture.recorded)
+            .await
+            .unwrap(),
+        RemoveOrgMemberOutcome::Removed
+    );
+    assert!(user_ops::begin_user_retirement(&db, fixture.recorded)
+        .await
+        .unwrap());
+
+    assert_eq!(
+        transfer.bid(&db).await.unwrap(),
+        TransferLeaseBid::Granted,
+        "the organization is open, and the account no longer has anything to do with it"
+    );
+    let outcome = transfer.commit(&db).await.unwrap();
+    assert!(
+        matches!(&outcome, TransferOwnerOutcome::Transferred(moved)
+            if (moved.owner_id, moved.org_id) == (fixture.outsider, None)),
+        "{outcome:?}"
+    );
+}

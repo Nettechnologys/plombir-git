@@ -13,13 +13,15 @@
 // out of `packages.ts` so a test can build the same call the page builds
 // without pulling in the `$state`-bearing fetch client.
 
+import { packageVersionParts, type PackageVersionAddress } from './packageVersion';
+
 /** The version a yank control acts on, addressed the way the API addresses it. */
 export interface PackageVersionRef {
   owner: string;
   repo: string;
   pkg_type: string;
   pkg_name: string;
-  version: string;
+  version: PackageVersionAddress;
 }
 
 /** The body `yank_version` reads — a target state, not a direction. */
@@ -55,6 +57,7 @@ export function buildPackageYankPayload(yank: boolean): PackageYankPayload {
 export function packageYankPath(ref: PackageVersionRef): string {
   const pkgType = encodeURIComponent(ref.pkg_type);
   const pkgName = encodeURIComponent(ref.pkg_name);
-  const version = encodeURIComponent(ref.version);
-  return `/repos/${ref.owner}/${ref.repo}/packages/${pkgType}/${pkgName}/${version}/yank`;
+  const version = encodeURIComponent(packageVersionParts(ref.version).version);
+  const query = packageVersionParts(ref.version).query;
+  return `/repos/${ref.owner}/${ref.repo}/packages/${pkgType}/${pkgName}/${version}/yank${query}`;
 }

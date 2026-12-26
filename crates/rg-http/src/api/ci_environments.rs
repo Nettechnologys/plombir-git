@@ -24,7 +24,7 @@ pub struct EnvironmentRequest {
     /// still sends. See [`allowed_approvers`](Self::allowed_approvers).
     #[serde(default)]
     pub allowed_approver_ids: Option<Vec<i64>>,
-    /// The same approvers, named: a `username` or a bare id (an e-mail is refused, see `user_ref`), one
+    /// The same approvers, named: a `username` or an id as `#42` (an e-mail is refused, see `user_ref`), one
     /// entry per person. This is the field the settings form fills.
     ///
     /// Approving a deployment *is* handing out access, and this route asked for
@@ -605,6 +605,10 @@ async fn authorize_approval(
             );
         }
     }
+    // To let a deployment through is not to vouch for the code it runs.
+    crate::api::ci::refuse_held_code(state, &repo, &pipeline.ref_name, &pipeline.commit_sha)
+        .await
+        .map_err(IntoResponse::into_response)?;
     Ok(ApprovalContext {
         repo,
         actor_id,

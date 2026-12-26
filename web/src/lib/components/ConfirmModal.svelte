@@ -28,6 +28,24 @@
   <Modal onclose={() => confirmer.answer(false)} labelledby="confirm-modal-title">
     <h2 id="confirm-modal-title" class="confirm-modal-title">{request.title}</h2>
     <p class="confirm-modal-message">{request.message}</p>
+    {#if request.details}
+      <p class="confirm-modal-details-title">{request.details.title}</p>
+      <ul class="confirm-modal-details">
+        {#each request.details.lines as line}
+          <li>{line}</li>
+        {/each}
+      </ul>
+    {/if}
+    {#if request.option}
+      <label class="confirm-modal-option">
+        <input
+          type="checkbox"
+          checked={confirmer.optionChecked}
+          onchange={(event) => confirmer.setOption(event.currentTarget.checked)}
+        />
+        {request.option.label}
+      </label>
+    {/if}
     <div class="confirm-modal-actions">
       <button
         type="button"
@@ -53,6 +71,25 @@
     margin: 0;
     white-space: pre-line;
     overflow-wrap: anywhere;
+  }
+
+  .confirm-modal-details-title {
+    margin: 0.75rem 0 0.25rem;
+  }
+
+  .confirm-modal-details {
+    max-height: 12rem;
+    margin: 0;
+    padding-left: 1.25rem;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+  }
+
+  .confirm-modal-option {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    margin-top: 0.75rem;
   }
 
   .confirm-modal-actions {

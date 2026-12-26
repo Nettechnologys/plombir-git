@@ -24,6 +24,7 @@ function functions(source) {
 
 const SERVICE = 'crates/rg-core/src/pull_request/service.rs';
 const SOURCE = 'crates/rg-core/src/pull_request/fork_source.rs';
+const HELD = 'crates/rg-core/src/pull_request/held_commits.rs';
 const QUEUE = 'crates/rg-core/src/pull_request/merge_queue.rs';
 
 export function checkPrivateForkSources(production) {
@@ -32,12 +33,14 @@ export function checkPrivateForkSources(production) {
     const relative = path.relative(process.cwd(), path.resolve(file)).split(path.sep).join('/');
     const fns = functions(source);
     for (const fn of fns) entries.set(`${relative}:${fn.name}`, fn.body);
-    for (const call of source.matchAll(/\b(run_fork_fetch|compare_and_swap_open_head_sha|update_open_head_sha|advance_open_head_sha)\s*\(/g)) {
+    for (const call of source.matchAll(/\b(run_fork_fetch|bring_from_fork|compare_and_swap_open_head_sha|update_open_head_sha|advance_open_head_sha)\s*\(/g)) {
       if (/\bfn\s+$/.test(source.slice(0, call.index))) continue;
       const fn = fns.find(f => f.open < call.index && f.end > call.index);
       const key = `${relative}:${fn?.name ?? '<unclassified>'}`;
       const allowed = call[1] === 'run_fork_fetch'
-        ? [`${SERVICE}:compute_diff`, `${SERVICE}:compare_branches`, `${SERVICE}:merge_claimed_pr`]
+        ? [`${SERVICE}:compute_diff`, `${SERVICE}:compare_branches`, `${SERVICE}:merge_claimed_pr`, `${HELD}:bring_from_fork`]
+        : call[1] === 'bring_from_fork'
+          ? [`${SERVICE}:create_pr`, `${HELD}:follow_with`]
         : call[1] === 'compare_and_swap_open_head_sha'
           ? [`${SOURCE}:refresh_open_heads`, `${SOURCE}:advance_open_heads`] : [];
       if (!allowed.includes(key)) failures.push(`${key}: unreviewed ${call[1]} source-publication path`);
@@ -50,10 +53,15 @@ export function checkPrivateForkSources(production) {
     if (at < 0 || until === undefined || until < 0 || at >= until) failures.push(`${key}: ${guard} must precede ${sink ?? 'completion'}`);
   };
   requireBefore(`${SERVICE}:create_pr`, 'fork_source::may_publish(', 'try_get_branch_sha(');
+  // The fork's head is copied into the base for good: by whoever opens the pull
+  // request, and afterwards by whatever follows its branch.
+  requireBefore(`${SERVICE}:create_pr`, 'fork_source::may_publish(', 'bring_from_fork(');
+  requireBefore(`${HELD}:follow_with`, 'fork_source::resolve(', 'bring_from_fork(');
+  requireBefore(`${HELD}:follow_with`, 'Source::Unavailable => Err(', 'bring_from_fork(');
   requireBefore(`${SERVICE}:compute_diff`, 'fork_source::resolve(', 'run_blocking_git(');
   requireBefore(`${SERVICE}:compute_diff`, 'if frozen', 'require_pull_request_branch(');
   requireBefore(`${SERVICE}:compute_diff`, 'recorded_diff_revs(', 'require_pull_request_branch(');
-  requireBefore(`${SERVICE}:merge_pr`, 'fork_source::is_live(', 'claim_merge(');
+  requireBefore(`${SERVICE}:merge_pr`, 'fork_source::is_live(', 'ops::claim_merge(');
   requireBefore(`${SERVICE}:merge_claimed_pr`, 'fork_source::resolve(', 'require_pull_request_branch(');
   requireBefore(`${SERVICE}:try_auto_merge`, 'fork_source::is_live(', 'claim_auto_merge(');
   requireBefore(`${QUEUE}:ensure_merge_group_ci`, 'fork_source::resolve(', 'fork_head_ci_is_approved(');
@@ -61,7 +69,8 @@ export function checkPrivateForkSources(production) {
   requireBefore('crates/rg-core/src/push_hooks.rs:synchronize_open_pr_heads', 'fork_source::refresh_open_heads(');
   requireBefore('crates/rg-core/src/review/service.rs:apply_suggestions', 'fork_source::advance_open_heads(');
   for (const name of ['refresh_open_heads', 'advance_open_heads']) {
-    requireBefore(`${SOURCE}:${name}`, 'cached_is_live(', 'compare_and_swap_open_head_sha(');
+    requireBefore(`${SOURCE}:${name}`, 'cached_is_live(', 'hold(pr)');
+    requireBefore(`${SOURCE}:${name}`, 'held(hold(pr)', 'compare_and_swap_open_head_sha(');
   }
   requireBefore(`${SOURCE}:cached_is_live`, 'is_live(', 'verdicts.insert(');
   for (const check of ['deleted_at.is_some()', 'is_usable()', 'can_write_repo(']) {
@@ -82,9 +91,9 @@ export function checkDirectForkFetches(production, originals) {
     for (const match of strings.matchAll(/"fetch"/g)) {
       const fn = fns.find(f => f.open < match.index && f.end > match.index);
       const key = `${relative}:${fn?.name ?? '<unclassified>'}`;
-      // Rebase rehearsal fetches from its own temporary worktree, built solely
+      // A replay is fetched from its own temporary worktree, built solely
       // from already-held base objects; it never reads a foreign repository.
-      if (![`${SERVICE}:run_fork_fetch`, `${QUEUE}:ensure_merge_group_ci`, `${SERVICE}:rebase_group_tree`].includes(key)) failures.push(`${key}: unreviewed direct fork fetch`);
+      if (![`${SERVICE}:run_fork_fetch`, `${QUEUE}:ensure_merge_group_ci`, `${SERVICE}:bring_replay_home`].includes(key)) failures.push(`${key}: unreviewed direct fork fetch`);
     }
   }
   return failures;

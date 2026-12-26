@@ -48,6 +48,46 @@ pub async fn current_approvers(
     pr_id: i64,
     head_sha: Option<&str>,
 ) -> Result<Vec<user::Model>> {
+    let latest = latest_verdicts(db, pr_id).await?;
+    let candidate_reviewers = latest
+        .values()
+        .filter(|review| {
+            review.action == "approve"
+                && review.dismissed_at.is_none()
+                && match head_sha {
+                    Some(sha) => review.commit_id.as_deref() == Some(sha),
+                    None => review.commit_id.is_none(),
+                }
+        })
+        .map(|review| review.reviewer_id)
+        .collect::<Vec<_>>();
+    live_accounts(db, candidate_reviewers).await
+}
+
+/// The live accounts whose latest verdict on the pull request is a request for
+/// changes nobody dismissed, ordered by account id.
+///
+/// On any commit, not only the head: a push answers a request for changes no
+/// more than a comment does. The reviewer says whether it did.
+pub async fn current_change_requesters(
+    db: &DatabaseConnection,
+    pr_id: i64,
+) -> Result<Vec<user::Model>> {
+    let requesters = latest_verdicts(db, pr_id)
+        .await?
+        .into_values()
+        .filter(|review| review.action == "request_changes" && review.dismissed_at.is_none())
+        .map(|review| review.reviewer_id)
+        .collect();
+    live_accounts(db, requesters).await
+}
+
+/// Each reviewer's latest verdict — an approval or a request for changes; a
+/// plain comment is neither.
+async fn latest_verdicts(
+    db: &DatabaseConnection,
+    pr_id: i64,
+) -> Result<std::collections::HashMap<i64, PrReview>> {
     let reviews = list_by_pr(db, pr_id).await?;
     let mut latest = std::collections::HashMap::new();
     for review in reviews {
@@ -65,30 +105,22 @@ pub async fn current_approvers(
             latest.insert(review.reviewer_id, review);
         }
     }
-    let candidate_reviewers = latest
-        .values()
-        .filter(|review| {
-            review.action == "approve"
-                && review.dismissed_at.is_none()
-                && match head_sha {
-                    Some(sha) => review.commit_id.as_deref() == Some(sha),
-                    None => review.commit_id.is_none(),
-                }
-        })
-        .map(|review| review.reviewer_id)
-        .collect::<Vec<_>>();
-    if candidate_reviewers.is_empty() {
+    Ok(latest)
+}
+
+/// The accounts of `ids` that can still act.
+async fn live_accounts(db: &DatabaseConnection, ids: Vec<i64>) -> Result<Vec<user::Model>> {
+    if ids.is_empty() {
         return Ok(Vec::new());
     }
-
     UserEntity::find()
-        .filter(user::Column::Id.is_in(candidate_reviewers))
+        .filter(user::Column::Id.is_in(ids))
         .filter(user::Column::IsActive.eq(true))
         .filter(user::Column::DeletedAt.is_null())
         .order_by_asc(user::Column::Id)
         .all(db)
         .await
-        .context("db: load live PR approvers")
+        .context("db: load live PR reviewers")
 }
 
 /// Create a new review.

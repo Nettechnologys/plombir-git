@@ -2445,7 +2445,7 @@ async fn a_fork_whose_row_was_lost_can_be_retried() {
 /// a tree no row names — a repository that is broken for both and that nothing
 /// repairs on its own.
 ///
-/// The destination is an organization the owner belongs to rather than another
+/// The destination is an organization the owner administers rather than another
 /// account, because since card_934b6037bcda a transfer only reaches the service
 /// when the caller may put a repository in the destination namespace at all —
 /// handing one to a stranger is `403` at the route. The rollback under test is
@@ -2474,7 +2474,7 @@ async fn a_transfer_whose_row_was_lost_leaves_the_tree_with_its_owner() {
     let joined = client
         .post(format!("{}/api/v1/orgs/xfercorp/members", app.base))
         .bearer_auth(&org_owner_token)
-        .json(&serde_json::json!({ "user_id": owner_id, "role": "member" }))
+        .json(&serde_json::json!({ "user_id": owner_id, "role": "admin" }))
         .send()
         .await
         .unwrap();

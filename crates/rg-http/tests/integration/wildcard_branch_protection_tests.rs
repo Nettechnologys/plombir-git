@@ -119,13 +119,12 @@ impl Fixture {
     }
 
     async fn merge(&self, number: u32) -> reqwest::Response {
+        let pull = format!("{}/api/v1/repos/{OWNER}/{REPO}/pulls/{number}", self.base);
+        let head = crate::common::head_of(&pull, &self.token).await;
         reqwest::Client::new()
-            .post(format!(
-                "{}/api/v1/repos/{OWNER}/{REPO}/pulls/{number}/merge",
-                self.base
-            ))
+            .post(format!("{pull}/merge"))
             .bearer_auth(&self.token)
-            .json(&serde_json::json!({ "strategy": "merge" }))
+            .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
             .send()
             .await
             .unwrap()

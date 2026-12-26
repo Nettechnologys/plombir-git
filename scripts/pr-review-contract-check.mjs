@@ -34,8 +34,8 @@ if (!/value="approve"/.test(page)) {
   failures.push('PR review approve radio must use value="approve".');
 }
 
-if (!/body:\s*JSON\.stringify\(\{\s*body,\s*action:\s*verdict\s*\}\)/.test(client)) {
-  failures.push('API client must send PR review verdict as the backend action field.');
+if (!/body:\s*JSON\.stringify\(\{\s*body,\s*action:\s*verdict,\s*commit_id:\s*commitId\s*\}\)/.test(client)) {
+  failures.push('API client must send PR review verdict as the backend action field, with the commit it is about.');
 }
 
 // The dedicated review list was folded into the unified PR timeline: review

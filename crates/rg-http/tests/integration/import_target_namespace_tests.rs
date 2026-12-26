@@ -141,13 +141,13 @@ async fn the_owner_imports_into_their_own_namespace() {
     );
 }
 
-/// Organization membership is the same rule `create_repo` applies to its `org`
-/// field — a member may import into the organization, a stranger may not.
+/// The role in the organization is the same rule `create_repo` applies to its
+/// `org` field — an admin may import into the organization, a stranger may not.
 #[tokio::test]
-async fn an_org_member_imports_into_the_org_and_a_stranger_does_not() {
+async fn an_org_admin_imports_into_the_org_and_a_stranger_does_not() {
     let base = spawn_test_app().await;
     let (owner_token, _) = register_full(&base, "ns5-owner", "ns5-owner@example.com").await;
-    let (member_token, member_id) = register_full(&base, "ns5-member", "ns5-mem@example.com").await;
+    let (admin_token, admin_id) = register_full(&base, "ns5-admin", "ns5-adm@example.com").await;
     let (stranger_token, _) = register_full(&base, "ns5-stranger", "ns5-str@example.com").await;
 
     let client = reqwest::Client::new();
@@ -163,16 +163,16 @@ async fn an_org_member_imports_into_the_org_and_a_stranger_does_not() {
     let added = client
         .post(format!("{base}/api/v1/orgs/ns5corp/members"))
         .bearer_auth(&owner_token)
-        .json(&serde_json::json!({ "user_id": member_id, "role": "member" }))
+        .json(&serde_json::json!({ "user_id": admin_id, "role": "admin" }))
         .send()
         .await
-        .expect("add org member");
-    assert_eq!(added.status(), 201, "baseline: the member is in the org");
+        .expect("add org admin");
+    assert_eq!(added.status(), 201, "baseline: the admin is in the org");
 
     assert_eq!(
-        start_import(&base, &member_token, "ns5corp", "org-import").await,
+        start_import(&base, &admin_token, "ns5corp", "org-import").await,
         201,
-        "an organization member may import into the organization"
+        "an organization admin may import into the organization"
     );
     assert_eq!(
         start_import(&base, &stranger_token, "ns5corp", "sneaked").await,

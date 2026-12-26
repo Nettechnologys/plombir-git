@@ -85,7 +85,7 @@ Paths below are relative to `crates/` unless stated otherwise.
 | AI tree endpoint | ✅ 🔒 | `rg-http/src/api/ai.rs` `ai_repo_tree`, same listing as `GET /repos/{owner}/{name}/tree`; MCP `ai_repo_tree` calls it |
 | Bot accounts and scoped tokens | ✅ 🔒 | `rg-core/src/user/bots.rs`, `rg-http/src/agent_scope.rs` |
 | Agent activity audit | ✅ 🔒 | `rg-core/src/audit/audit.rs` |
-| Human approval for bot-authored PRs | ✅ 🔒 | `rg-core/src/branch_protection/service.rs` |
+| Human approval for bot-authored PRs | ✅ 🔒 | `rg-core/src/branch_protection/service.rs`; whose change it is: `rg-core/src/branch_protection/authorship.rs` |
 
 ## Deliberately out of scope
 

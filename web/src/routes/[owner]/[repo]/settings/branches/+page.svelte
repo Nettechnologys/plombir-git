@@ -5,6 +5,8 @@
     branchProtections,
     buildBranchProtectionPayload,
     parseStoredStringList,
+    requirementsAreBypassed,
+    storedRequiredApprovals,
     type BranchProtectionPayload,
     type BranchProtectionRule
   } from '#lib/api/client.svelte';
@@ -140,7 +142,7 @@
       require_status_check: rule.require_status_check,
       required_status_checks: statusChecks.kind === 'parsed' ? statusChecks.value : [],
       require_approval: rule.require_approval,
-      required_approvals: rule.required_approvals || 1,
+      required_approvals: storedRequiredApprovals(rule.required_approvals),
       allow_force_push: rule.allow_force_push,
       require_signed_commits: rule.require_signed_commits,
       allowed_push_users: (rule.allowed_push_users ?? []).map(allowedUserLabel).join(', ')
@@ -157,6 +159,10 @@
 
     if (!form.branch_name.trim()) {
       error = t('settings.branch_protection.branch_required');
+      return;
+    }
+    if (requirementsAreBypassed(form)) {
+      error = t('settings.branch_protection.requires_pull_request');
       return;
     }
     const expectedOwner = owner;
@@ -389,10 +395,11 @@
                 <td>
                   <div class="rule-list">
                     {#if rule.require_pr}<span>{t('settings.branch_protection.require_pr')}</span>{/if}
-                    {#if rule.require_approval}<span>{t('settings.branch_protection.approvals_count', { count: rule.required_approvals || 1 })}</span>{/if}
+                    {#if rule.require_approval}<span>{t('settings.branch_protection.approvals_count', { count: storedRequiredApprovals(rule.required_approvals) })}</span>{/if}
                     {#if rule.require_status_check}<span>{t('settings.branch_protection.status_checks_enabled')}</span>{/if}
                     {#if rule.allow_force_push}<span>{t('settings.branch_protection.force_push_allowed')}</span>{/if}
                     {#if rule.require_signed_commits}<span>{t('settings.branch_protection.signed_commits_required', 'Signed commits required')}</span>{/if}
+                    {#if requirementsAreBypassed(rule)}<span class="rule-bypassed">{t('settings.branch_protection.bypassed_without_pr')}</span>{/if}
                   </div>
                 </td>
                 <td>{formatDate(rule.updated_at)}</td>
@@ -624,6 +631,11 @@
     background: var(--bg-secondary);
     color: var(--text-secondary);
     font-size: 0.8rem;
+  }
+
+  .rule-list .rule-bypassed {
+    background: var(--warning-bg);
+    color: var(--warning-text);
   }
 
   .btn {

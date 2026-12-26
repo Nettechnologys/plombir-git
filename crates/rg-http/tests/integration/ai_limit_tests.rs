@@ -377,6 +377,7 @@ async fn seed_pull_request(
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),

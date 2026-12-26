@@ -1952,7 +1952,8 @@ async fn package_rows_corrected_during_a_rename_follow_it() {
         assert_eq!(renamed, 200);
     }
 
-    let row = rg_db::ops::package_file_ops::find_by_id(&fixture.state.db, file_id)
+    let row = <rg_db::entities::package_file::Entity as sea_orm::EntityTrait>::find_by_id(file_id)
+        .one(&fixture.state.db)
         .await
         .unwrap()
         .expect("the file row");

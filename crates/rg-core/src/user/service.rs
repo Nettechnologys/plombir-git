@@ -5,7 +5,9 @@ use anyhow::{bail, Context, Result};
 use chrono::{Duration, Utc};
 use sea_orm::{ActiveValue::Set, DatabaseConnection};
 
-use rg_db::{entities::user::ActiveModel as UserActiveModel, ops::user_ops};
+use rg_db::{
+    email_address::canonical_email, entities::user::ActiveModel as UserActiveModel, ops::user_ops,
+};
 
 use crate::auth::{jwt, password};
 use crate::deletion_recovery::{RecoveryPass, WhenBusy};
@@ -221,11 +223,7 @@ pub async fn register(
     validate_username(username)?;
 
     // ── Email validation ─────────────────────────────────────────
-    if !valid_email(email) {
-        return Err(crate::error::invalid_request(
-            "email must contain '@' with a non-empty local and domain part",
-        ));
-    }
+    let email = &bare_email(email)?;
 
     // ── Password validation ──────────────────────────────────────
     let password_validator = password::PasswordValidator::standard();
@@ -853,11 +851,10 @@ async fn resolve_ldap_identity(
     // silently creating an account with no page is what this refusal replaces.
     validate_username(username)
         .context("LDAP username cannot be provisioned as a new Plombir Git account")?;
-    let email = ldap_user
+    let email = &ldap_user
         .email
         .as_deref()
-        .map(str::trim)
-        .filter(|email| valid_email(email))
+        .and_then(canonical_email)
         .context("LDAP account does not have a valid email address")?;
 
     // Everything above this line concerns an account that already exists; from
@@ -992,12 +989,16 @@ async fn resolve_raced_ldap_identity(
     Ok(None)
 }
 
-/// The shape every stored address must have, wherever it enters Plombir Git:
-/// self-registration, an LDAP directory entry, or an SSO provider's profile.
-/// One rule in one place — the three call sites used to spell it out
-/// separately, and an address is an account lookup key in all three.
-pub(crate) fn valid_email(email: &str) -> bool {
-    matches!(email.split_once('@'), Some((local, domain)) if !local.is_empty() && !domain.is_empty())
+/// The address a person typed, in the one spelling an account may hold — or the
+/// refusal they are shown. The same rule reads an LDAP entry and an SSO profile
+/// ([`canonical_email`]): an address is an account lookup key wherever it
+/// enters Plombir Git.
+pub(crate) fn bare_email(email: &str) -> Result<String> {
+    canonical_email(email).ok_or_else(|| {
+        crate::error::invalid_request(
+            "email must be a plain address such as name@example.com, without a name around it",
+        )
+    })
 }
 
 // ── Admin user management ───────────────────────────────────────
@@ -1201,8 +1202,26 @@ async fn finish_claimed_user_deletion(
         Ok(false) => Err(crate::error::not_found("user")),
         Err(error) => {
             release_user_retirement_claim(db, user_id).await;
-            Err(error)
+            Err(what_arrived_late_is_a_conflict(error))
         }
+    }
+}
+
+/// [`user_ops::StillOwns`] as a refusal: something reached the account after
+/// the last look at what it owns. Asking again retires it, or names it.
+fn what_arrived_late_is_a_conflict(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<user_ops::StillOwns>() {
+        Some(owned) => crate::error::conflict(format!(
+            "the account came to own something while it was being deleted ({}); nothing was \
+             deleted with it, try again",
+            [
+                owned.organizations.as_slice(),
+                owned.repositories.as_slice()
+            ]
+            .concat()
+            .join(", ")
+        )),
+        None => error,
     }
 }
 
@@ -2717,6 +2736,65 @@ mod account_retirement_race_tests {
         )
         .await
         .expect("the reopened namespace still refuses new repositories");
+    }
+
+    /// card_67f40facacf8: an organization's repository that comes to name the
+    /// account after the last look at what it owns stops the deletion, and the
+    /// account is open again.
+    ///
+    /// It arrives with the first write of the final transaction, the lock on
+    /// the organization the account belongs to.
+    #[tokio::test]
+    async fn a_handover_after_the_last_inventory_stops_the_deletion() {
+        use sea_orm::ConnectionTrait;
+
+        let db = setup_db().await;
+        let (owner_id, _owner_sandbox, repo_root) = seed_account(&db, "handing-over").await;
+        let (leaving_id, _sandbox, _) = seed_account(&db, "being-deleted").await;
+        let org = rg_db::ops::org_ops::create_org(&db, "handed", None, None, owner_id, "public")
+            .await
+            .expect("create the organization");
+        rg_db::ops::org_ops::add_org_member(&db, org.id, leaving_id, "member")
+            .await
+            .expect("add the member");
+        let repo = crate::repo::service::create_repo(
+            &db,
+            owner_id,
+            "shared",
+            None,
+            false,
+            &repo_root,
+            Some(org.id),
+        )
+        .await
+        .expect("create the organization's repository");
+        db.execute_unprepared(&format!(
+            "CREATE TRIGGER late_handover AFTER UPDATE ON organizations BEGIN \
+             UPDATE repositories SET owner_id = {leaving_id} WHERE id = {}; END",
+            repo.id
+        ))
+        .await
+        .expect("plant the handover");
+
+        let blob_storage = LocalBlobStorage::new(&repo_root);
+        let refused = delete_user(
+            &db,
+            &repo_root,
+            &blob_storage,
+            &oci_storage_for(&repo_root),
+            leaving_id,
+        )
+        .await
+        .expect_err("the account was deleted together with an organization's repository");
+        assert!(
+            refused.downcast_ref::<crate::error::Conflict>().is_some(),
+            "{refused:#}"
+        );
+        assert!(refused.to_string().contains("shared"), "{refused:#}");
+        assert!(user_ops::user_namespace_is_open(&db, leaving_id)
+            .await
+            .unwrap());
+        assert!(repo_ops::find_by_id(&db, repo.id).await.unwrap().is_some());
     }
 
     /// The invariant under real concurrency, both orderings included: whichever

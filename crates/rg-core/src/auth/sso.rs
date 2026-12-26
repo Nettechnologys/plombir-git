@@ -206,7 +206,7 @@ impl SsoUserInfo {
         if email.is_empty() {
             return Err(SsoIdentityDefect::MissingEmail);
         }
-        if !crate::user::service::valid_email(email) {
+        if rg_db::email_address::canonical_email(email).is_none() {
             return Err(SsoIdentityDefect::MalformedEmail);
         }
         // Only an explicit denial refuses the login. A provider that says
@@ -242,6 +242,10 @@ impl SsoUserInfo {
         self.provider_username = sanitize_username(&self.provider_username)
             .or_else(|| username_from_email(&self.email))
             .ok_or(SsoIdentityDefect::UnusableUsername)?;
+
+        // The spelling the account lookup and the stored row share.
+        self.email = rg_db::email_address::canonical_email(&self.email)
+            .ok_or(SsoIdentityDefect::MalformedEmail)?;
 
         Ok(SsoIdentity(self))
     }
@@ -1454,7 +1458,7 @@ mod tests {
 
     #[test]
     fn surrounding_whitespace_never_reaches_the_stored_account() {
-        let identity = profile(" provider-uid-1 ", " alice ", " alice@example.com ")
+        let identity = profile(" provider-uid-1 ", " alice ", " Alice@Example.com ")
             .into_identity()
             .expect("trimmed values are usable");
 

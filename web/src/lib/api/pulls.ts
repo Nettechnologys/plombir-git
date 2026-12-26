@@ -23,6 +23,12 @@ export type PrDiff = {
   head_source_unavailable?: boolean;
   base_branch: string;
   head_branch: string;
+  /**
+   * The commit the changes are read from: what a reader of this diff has seen.
+   * Approving and merging send it back, and a head that has moved since is
+   * `409` with `reason: "head_moved"` (`isHeadMoved`, card_c9e98b4c8bf4).
+   */
+  head_sha: string;
   files_changed: FileDiff[];
   stats: { total_additions: number; total_deletions: number; files_changed: number };
 };
@@ -117,31 +123,40 @@ export const pulls = {
    * merge has landed and reports it beside the merge: `head_branch_deleted`,
    * and when the branch had to stay, the reason in `head_branch_kept`
    * (card_2060696224ff). A kept branch is not a failed merge.
+   *
+   * `headSha`, here and in the two calls below, is the head the page showed.
    */
+  merge: (
+    owner: string,
+    repo: string,
+    number: number,
+    strategy: string,
+    headSha: string | null,
+    opts: { deleteHeadBranch?: boolean } = {},
+  ) =>
+    request<MergeOutcome>(`${repoPath(owner, repo)}/pulls/${number}/merge`, {
+      method: 'POST',
+      body: JSON.stringify({ strategy, head_sha: headSha, delete_head_branch: opts.deleteHeadBranch ?? false }),
+    }),
   /**
    * Delete an open or closed pull request — repository administrators only
    * (card_ee4f318c50f1). A merged one, or one the queue is merging, is `409`.
    */
   delete: (owner: string, repo: string, number: number) =>
     request<void>(`${repoPath(owner, repo)}/pulls/${number}`, { method: 'DELETE' }),
-  merge: (owner: string, repo: string, number: number, strategy: string, opts: { deleteHeadBranch?: boolean } = {}) =>
-    request<MergeOutcome>(`${repoPath(owner, repo)}/pulls/${number}/merge`, {
-      method: 'POST',
-      body: JSON.stringify({ strategy, delete_head_branch: opts.deleteHeadBranch ?? false }),
-    }),
-  enableAutoMerge: (owner: string, repo: string, number: number, strategy: string) =>
+  enableAutoMerge: (owner: string, repo: string, number: number, strategy: string, headSha: string | null) =>
     request<{ status: 'disabled' | 'pending' | 'merged'; reason?: string; merge?: any }>(
       `${repoPath(owner, repo)}/pulls/${number}/auto-merge`,
-      { method: 'PUT', body: JSON.stringify({ strategy }) },
+      { method: 'PUT', body: JSON.stringify({ strategy, head_sha: headSha }) },
     ),
   disableAutoMerge: (owner: string, repo: string, number: number) =>
     request<any>(`${repoPath(owner, repo)}/pulls/${number}/auto-merge`, { method: 'DELETE' }),
   mergeQueue: (owner: string, repo: string) =>
     request<MergeQueueEntry[]>(`${repoPath(owner, repo)}/merge-queue`),
-  enqueueMerge: (owner: string, repo: string, number: number, strategy: string) =>
+  enqueueMerge: (owner: string, repo: string, number: number, strategy: string, headSha: string | null) =>
     request<any>(`${repoPath(owner, repo)}/pulls/${number}/merge-queue`, {
       method: 'PUT',
-      body: JSON.stringify({ strategy }),
+      body: JSON.stringify({ strategy, head_sha: headSha }),
     }),
   cancelQueuedMerge: (owner: string, repo: string, number: number) =>
     request<void>(`${repoPath(owner, repo)}/pulls/${number}/merge-queue`, { method: 'DELETE' }),
@@ -170,10 +185,11 @@ export const pulls = {
 export const reviews = {
   list: (owner: string, repo: string, number: number) =>
     request<any[]>(`${repoPath(owner, repo)}/pulls/${number}/reviews`),
-  submit: (owner: string, repo: string, number: number, body: string, verdict: string) =>
+  /** `commitId` is the head the page showed; the server would take the current one without it. */
+  submit: (owner: string, repo: string, number: number, body: string, verdict: string, commitId: string | null) =>
     request<any>(`${repoPath(owner, repo)}/pulls/${number}/reviews`, {
       method: 'POST',
-      body: JSON.stringify({ body, action: verdict }),
+      body: JSON.stringify({ body, action: verdict, commit_id: commitId }),
     }),
   /**
    * Withdraw a standing review.
@@ -212,6 +228,7 @@ export const reviews = {
     side?: 'LEFT' | 'RIGHT';
     start_side?: 'LEFT' | 'RIGHT';
     review_id?: number;
+    /** `head_sha` of the diff the line was picked in; a `suggestion` cannot be applied without it. */
     commit_id?: string;
     reply_to_id?: number;
     suggestion?: string;

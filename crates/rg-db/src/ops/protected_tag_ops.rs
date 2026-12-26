@@ -54,6 +54,17 @@ pub async fn create_with_push_grants(
     model: ActiveModel,
     allowed_user_ids: Option<Vec<i64>>,
 ) -> Result<Model> {
+    crate::contention::retry_transaction("create a tag rule", || {
+        create_with_push_grants_once(db, model.clone(), allowed_user_ids.clone())
+    })
+    .await
+}
+
+async fn create_with_push_grants_once(
+    db: &DatabaseConnection,
+    model: ActiveModel,
+    allowed_user_ids: Option<Vec<i64>>,
+) -> Result<Model> {
     let transaction = db
         .begin()
         .await
@@ -103,6 +114,17 @@ pub async fn create_with_push_grants(
     }
 }
 pub async fn update_with_push_grants(
+    db: &DatabaseConnection,
+    model: Model,
+    allowed_user_ids: Vec<i64>,
+) -> Result<Option<Model>> {
+    crate::contention::retry_transaction("update a tag rule", || {
+        update_with_push_grants_once(db, model.clone(), allowed_user_ids.clone())
+    })
+    .await
+}
+
+async fn update_with_push_grants_once(
     db: &DatabaseConnection,
     model: Model,
     allowed_user_ids: Vec<i64>,
@@ -219,6 +241,10 @@ pub async fn update_with_push_grants(
 /// `rows_affected` is what stops a route from confirming a deletion that a
 /// concurrent request had already performed.
 pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a tag rule", || delete_by_id_once(db, id)).await
+}
+
+async fn delete_by_id_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
     let transaction = db.begin().await?;
     Entity::update_many()
         .col_expr(

@@ -24,6 +24,32 @@ This project records user-facing changes here. The format follows
   longer written into a Python, PowerShell or Node script, nor into a quoted
   here-document: the job fails before it starts and names the expression to pass
   through `env:`.
+- An approval counts only from somebody who did not make the change: not from
+  whoever pushed, authored or committed it, or started the agent run behind it.
+  Work brought in by a merge commit that somebody else approved or merged is
+  accepted; squashed and rebased work keeps its authors. When the server cannot
+  tell who made a release (more than 200 merged pull requests, 20,000 commits,
+  or commits that are gone) no approval counts, and the refused merge says why.
+  A push is refused when the server cannot record who made it.
+- A push between opening a pull request and pressing Approve or Merge no longer
+  gets the approval or the merge; the page says so and offers the new changes.
+- CI of a pull request imported from a fork, and of an agent's branch, waits for
+  a maintainer to approve the exact commit. A retry, a manual job, a manual run,
+  an environment approval and a schedule wait for it as the first run does.
+- A manual run and its form take a branch or a tag only; the server's own refs
+  are answered like refs that do not exist.
+- An agent run is no longer taken for a status check of a commit, and its token
+  no longer reaches the job log in base64. A credential that a Git remote
+  repeats in its error is masked.
+- An agent run ends when the person who started it, or its bot, loses write
+  access; only those who may cancel a run can unassign its bot.
+- Removing a collaborator or an organization member can also take back what they
+  leave behind: deploy keys, webhooks, mirrors and bots. The dialog lists it
+  first. Sessions that were already open lose access too.
+- An account without a password can no longer be locked by password attempts,
+  and a registry login to one is refused with `401` instead of `500`.
+- A username made of digits names its account, no longer the account with that
+  id.
 
 ### Changed
 
@@ -44,6 +70,31 @@ This project records user-facing changes here. The format follows
 - Repositories cannot be moved or deleted while another such operation is at
   work on them, in any process that shares the storage. On a file system
   without file locks run a single server; see `deploy/README.md`.
+- **Breaking (API):** approving a pull request's CI (`POST …/ci-approval`)
+  requires `head_sha`, the full id of the commit that was reviewed.
+- Merging, auto-merge and the merge queue accept `head_sha`, and an approving
+  review checks `commit_id`: `409` with `error.reason` `head_moved` if the head
+  has moved. Without the field the current head is taken, as before. The MCP
+  tools `merge_pr`, `create_review` (to approve) and `create_review_comment`
+  (with a suggestion) require the commit.
+- Suggestions written before this version can be read but not applied (`409`):
+  earlier servers may have recorded the wrong commit for them. A suggestion sent
+  without `commit_id` is kept as an ordinary comment.
+- A protection rule takes 1 to 100 approvals, and approvals or status checks
+  only together with "require pull request". While approvals are required, a
+  writer's request for changes holds the merge until they approve or it is
+  dismissed.
+- In an organization its owners and admins create repositories; an owner can
+  allow members to do so in the organization's settings. Roles can be changed.
+- E-mail addresses are kept in one spelling, so one mailbox cannot hold two
+  accounts. Accounts that already share an address are left as they are and
+  recorded in the audit log as `user.email_shared`.
+- A NuGet id, a crate or a PyPI project published under another spelling of its
+  name is the same package; spellings that already exist side by side are kept.
+- A pull request into a branch that does not exist is refused with `400`.
+- An import tells what it brought before by a record of the source server. A
+  repository imported by an earlier version has no such record, so importing it
+  again reports conflicts instead of updating it.
 
 ### Fixed
 
@@ -95,6 +146,41 @@ This project records user-facing changes here. The format follows
   no longer returns the start of the log on SQLite.
 - On MySQL mentions, assignments and comments on issues and pull requests
   notify people again, and taking part in a thread subscribes to it.
+- A pull request keeps its commits when its branch or fork is deleted,
+  force-pushed or merged.
+- An interrupted merge is finished or left alone, never made a second time, even
+  if the base branch was rewritten meanwhile. If the server cannot learn how it
+  ended, the pull request stays `merging` until a person decides.
+- A suggestion written on an older diff is refused instead of replacing whatever
+  line has that number now.
+- A merge-queue pass no longer runs forever when a finished merge cannot be
+  recorded in the database.
+- Every build of a gem has an address of its own, so deleting or downloading one
+  platform's build no longer touches the others.
+- A crate with dependencies from crates.io or another registry can be used from
+  this registry.
+- An import from GitHub brings milestones and keeps merged pull requests merged;
+  one from Gitea and Forgejo brings issues, pull requests and labels. An issue or
+  pull request is written with everything on it or not at all, an interrupted
+  import goes on where it stopped, and imports into one repository take turns.
+- A run whose concurrency group is busy waits for its turn instead of being
+  dropped; a newer run replaces the one waiting. Groups that differ only in case
+  are one group.
+- Approving an agent's head also runs the branch's `on: push` workflows, once.
+  An agent works from the issue text as saved, and a run cancelled before it was
+  queued starts nothing.
+- On MySQL branch and package names that differ only in case are different names:
+  a push to `Feature` no longer changes the pull request of `feature`.
+- A lost answer to a database commit no longer deletes published bytes or puts
+  deleted ones back; recovery asks the database first.
+- Deleting an attachment can no longer lose its file when the database refuses
+  the deletion. Copies left by an interrupted deletion in v0.4.6 are put back or
+  removed at start.
+- Deleting an account no longer takes repositories of an organization with it.
+- An owner leaving an organization, a repository transfer and a change of
+  settings no longer deadlock on PostgreSQL and MySQL.
+- `list-tombstones` no longer reports empty directories of finished repository
+  deletions.
 
 ## [0.4.6] - 2026-12-25
 

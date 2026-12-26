@@ -29,6 +29,18 @@ pub async fn find_by_pr_in_transaction(
     find_by_pr_with(transaction, pr_id).await
 }
 
+pub async fn find_by_id(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    entry_id: i64,
+) -> Result<Option<QueueEntry>> {
+    QueueEntity::find_by_id(entry_id)
+        .filter(merge_queue_entry::Column::RepoId.eq(repo_id))
+        .one(db)
+        .await
+        .context("db: find merge-queue entry")
+}
+
 pub async fn find_by_merge_group_sha(
     db: &DatabaseConnection,
     repo_id: i64,

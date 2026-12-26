@@ -1,4 +1,5 @@
 import { withApiBase, request, qs, type PaginationMeta } from './_base.svelte';
+import { packageVersionParts, type PackageVersionAddress } from './packageVersion';
 import { buildPackageYankPayload, packageYankPath } from './packageYank';
 import { repoPath } from './repoPath';
 
@@ -26,6 +27,10 @@ interface PackageListByTypeResponse {
 interface PackageVersionResponse {
   id: number;
   version: string;
+  /** Names one platform build of a gem, `1.0.0-java`; otherwise the version. */
+  version_ref: string;
+  /** Sent only where `version_ref` names several builds: which one this is. */
+  version_id?: number;
   semver: string | null;
   metadata: string | null;
   size: number;
@@ -188,10 +193,14 @@ export const packages = {
     request<any>(`${repoPath(owner, repo)}/packages/${encodeURIComponent(pkg_type)}/${encodeURIComponent(pkg_name)}`),
   getVersions: (owner: string, repo: string, pkg_type: string, pkg_name: string) =>
     request<VersionListByTypeResponse>(`${repoPath(owner, repo)}/packages/${encodeURIComponent(pkg_type)}/${encodeURIComponent(pkg_name)}/versions`),
-  getVersion: (owner: string, repo: string, pkg_type: string, pkg_name: string, version: string) =>
-    request<any>(`${repoPath(owner, repo)}/packages/${encodeURIComponent(pkg_type)}/${encodeURIComponent(pkg_name)}/${encodeURIComponent(version)}`),
-  downloadUrl: (owner: string, repo: string, pkg_type: string, pkg_name: string, version: string, file: string) =>
-    withApiBase(`${repoPath(owner, repo)}/packages/${encodeURIComponent(pkg_type)}/${encodeURIComponent(pkg_name)}/${encodeURIComponent(version)}/${encodeRepoPath(file)}`),
+  getVersion: (owner: string, repo: string, pkg_type: string, pkg_name: string, address: PackageVersionAddress) => {
+    const { version, query } = packageVersionParts(address);
+    return request<any>(`${repoPath(owner, repo)}/packages/${encodeURIComponent(pkg_type)}/${encodeURIComponent(pkg_name)}/${encodeURIComponent(version)}${query}`);
+  },
+  downloadUrl: (owner: string, repo: string, pkg_type: string, pkg_name: string, address: PackageVersionAddress, file: string) => {
+    const { version, query } = packageVersionParts(address);
+    return withApiBase(`${repoPath(owner, repo)}/packages/${encodeURIComponent(pkg_type)}/${encodeURIComponent(pkg_name)}/${encodeURIComponent(version)}/${encodeRepoPath(file)}${query}`);
+  },
   publish: (owner: string, repo: string, pkg_type: string, body: Blob | string, metadata?: { name?: string; version?: string; description?: string; homepage?: string; repository_url?: string; semver?: string }) => {
     const query = qs({
       name: metadata?.name,
@@ -227,8 +236,10 @@ export const packages = {
       semver: data.semver,
     });
   },
-  delete: (owner: string, repo: string, pkg_type: string, pkg_name: string, version: string) =>
-    request<void>(`${repoPath(owner, repo)}/packages/${encodeURIComponent(pkg_type)}/${encodeURIComponent(pkg_name)}/${encodeURIComponent(version)}`, { method: 'DELETE' }),
+  delete: (owner: string, repo: string, pkg_type: string, pkg_name: string, address: PackageVersionAddress) => {
+    const { version, query } = packageVersionParts(address);
+    return request<void>(`${repoPath(owner, repo)}/packages/${encodeURIComponent(pkg_type)}/${encodeURIComponent(pkg_name)}/${encodeURIComponent(version)}${query}`, { method: 'DELETE' });
+  },
   /**
    * Set a version's yank state — the reversible counterpart of `delete`.
    *
@@ -236,7 +247,7 @@ export const packages = {
    * for: a deleted version is gone along with its publisher attribution, a
    * yanked one can be put back. See `./packageYank` for the request itself.
    */
-  yank: (owner: string, repo: string, pkg_type: string, pkg_name: string, version: string, yank: boolean) =>
+  yank: (owner: string, repo: string, pkg_type: string, pkg_name: string, version: PackageVersionAddress, yank: boolean) =>
     request<YankResponse>(packageYankPath({ owner, repo, pkg_type, pkg_name, version }), {
       method: 'PATCH',
       body: JSON.stringify(buildPackageYankPayload(yank)),

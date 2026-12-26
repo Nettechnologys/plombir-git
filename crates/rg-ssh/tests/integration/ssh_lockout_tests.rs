@@ -181,6 +181,44 @@ async fn a_lock_from_elsewhere_closes_the_ssh_door() {
     h.server.abort();
 }
 
+/// An account that signs in through an identity provider has no password for
+/// this door to check, so a wrong one is no guess at it (card_c478c7987695).
+/// Counting it let anyone who knew the name lock its owner out of the web too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_without_a_password_is_never_locked_over_ssh() {
+    let h = harness("ssh_local").await;
+    let sso = rg_db::ops::user_ops::create_user(
+        &h.db,
+        "ssh_sso",
+        "ssh_sso@example.com",
+        "",
+        "Signs in elsewhere",
+    )
+    .await
+    .expect("create an account that signs in through a provider");
+
+    for _ in 0..rg_core::auth::lockout::MAX_FAILED_PASSWORD_ATTEMPTS {
+        assert!(!h.try_password("ssh_sso", "a-guess").await);
+    }
+
+    let account = rg_db::ops::user_ops::find_by_id(&h.db, sso.id)
+        .await
+        .expect("load user")
+        .expect("user exists");
+    assert_eq!(
+        (account.login_attempts, account.locked_until),
+        (0, None),
+        "a stranger's SSH passwords were counted against an account that has no password"
+    );
+    assert_eq!(
+        h.failed_log_rows("ssh_sso").await.len(),
+        rg_core::auth::lockout::MAX_FAILED_PASSWORD_ATTEMPTS as usize,
+        "the refused attempts are still in the login log"
+    );
+
+    h.server.abort();
+}
+
 /// Every rejection reaches `login_log`, attributed to the SSH door and to the
 /// account when there is one — an unknown username is recorded too, since a
 /// sweep across invented logins is the shape a scan actually has.

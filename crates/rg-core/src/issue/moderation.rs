@@ -249,10 +249,10 @@ const MERGED_PR_IS_NOT_DELETABLE: &str =
 /// The final state check happens under the row lock in the deleting
 /// transaction, so a merge that wins the race keeps its record.
 ///
-/// The server keeps no git ref of its own per pull request — `refs/pull/N/head`
-/// is only the name its pipelines are recorded under, and the namespace is
-/// reserved against pushes — so the one ref to remove is a queued entry's
-/// `refs/merge-queue/<id>`, which cancelling the entry does.
+/// Two kinds of refs go with it: a queued entry's `refs/merge-queue/<id>`, which
+/// cancelling the entry removes, and the ones that keep its commits
+/// ([`crate::pull_request::held_commits`]), removed once the row is gone.
+/// `refs/pull/N/head` is only the name its pipelines are recorded under.
 pub async fn delete_pull_request(
     db: &DatabaseConnection,
     storage: &dyn BlobStorage,
@@ -294,6 +294,10 @@ pub async fn delete_pull_request(
         crate::attachment::delete_attachment(db, storage, repo_id, target, attachment.id).await?;
     }
 
+    let namespace =
+        crate::repo::service::repository_namespace_name(db, repository.owner_id, repository.org_id)
+            .await?;
+    let repo_path = repo_root.join(format!("{namespace}/{}.git", repository.name));
     match rg_db::ops::pull_request_ops::delete_with_dependents(db, pr.id).await? {
         PrDeletion::Deleted => {}
         PrDeletion::Gone => return Err(crate::error::not_found("pull request")),
@@ -301,6 +305,7 @@ pub async fn delete_pull_request(
             return Err(crate::error::conflict(MERGED_PR_IS_NOT_DELETABLE))
         }
     }
+    crate::pull_request::held_commits::forget(&repo_path, pr.id).await;
     crate::notification::thread::forget_subject(
         db,
         crate::notification::thread::SubjectKind::PullRequest,

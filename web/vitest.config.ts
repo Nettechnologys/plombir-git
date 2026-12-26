@@ -22,6 +22,9 @@ export default defineConfig({
 		// `undefined`. The image builds the frontend on Node 26, so the tests run
 		// with Node's Web Storage switched off and jsdom's in its place.
 		execArgv: ['--no-experimental-webstorage'],
+		// Some tests read the source of every page, and take seconds on a machine that
+		// is busy with builds. The limit is there to end a test that hangs.
+		testTimeout: 20_000,
 		include: ['src/**/*.test.ts'],
 		setupFiles: ['src/lib/test/setup.ts'],
 	}

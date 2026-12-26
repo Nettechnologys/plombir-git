@@ -706,11 +706,11 @@ async fn authorize_mfa_change(
     password: Option<Option<&str>>,
     channel: &'static str,
 ) -> Result<(), AppError> {
-    if user.mfa_enabled || !has_local_password(user) {
+    if user.mfa_enabled || !user.has_local_password() {
         require_sudo_for_user(claims, user, &state.jwt_secret)?;
         // Older API clients may still explicitly confirm a local password.
         // Honour it if present; the SPA uses the shared sudo dialog instead.
-        return match password.flatten().filter(|_| has_local_password(user)) {
+        return match password.flatten().filter(|_| user.has_local_password()) {
             Some(password) => {
                 confirm_account_password(state, user, password, channel, headers).await?;
                 // Current-factor sudo was checked above; password proof alone
@@ -729,13 +729,6 @@ async fn authorize_mfa_change(
     }
 }
 
-/// Whether the account has a password of its own here. An account created
-/// through an SSO provider or a directory has an empty hash: its password, if
-/// any, lives with the provider.
-pub(crate) fn has_local_password(user: &rg_db::entities::user::Model) -> bool {
-    !user.password_hash.is_empty()
-}
-
 pub(crate) async fn confirm_account_password(
     state: &AppState,
     user: &rg_db::entities::user::Model,
@@ -747,7 +740,7 @@ pub(crate) async fn confirm_account_password(
     // with no password is malformed, and an account whose password lives with
     // its identity provider has nothing here to compare it to (and used to be
     // answered `500` for it, by a verifier handed an empty hash).
-    if !has_local_password(user) {
+    if !user.has_local_password() {
         return Err(AppError::bad_request(format!(
             "this account signs in through {} and has no password here",
             user.auth_provider

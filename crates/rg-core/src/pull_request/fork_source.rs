@@ -2,7 +2,8 @@
 //!
 //! Reading a private repository permits a personal snapshot, not an ongoing
 //! subscription that publishes later commits into another repository.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 
 use anyhow::Result;
 use rg_db::entities::{pull_request, repository};
@@ -77,25 +78,42 @@ async fn cached_is_live(
     Ok(verdict)
 }
 
+/// Move the open pull requests from `head_branch` to `head_sha`.
+///
+/// `hold` puts the new head of one pull request on a ref that keeps it, right
+/// before its row is moved. A row whose head could not be held stays at the one
+/// it had and is returned as `unheld`, for the caller to try again.
+///
 /// Frozen rows owe no synchronize event/CI and must not keep the caller's
-/// convergence loop retrying. Return only currently authorized PRs.
-pub async fn refresh_open_heads(
+/// convergence loop retrying; neither do unheld ones. Return only the others.
+pub async fn refresh_open_heads<H, F>(
     db: &DatabaseConnection,
     source_repo_id: i64,
     head_branch: &str,
     head_sha: Option<&str>,
-) -> Result<pull_request_ops::OpenHeadShaRefresh> {
+    hold: H,
+) -> Result<pull_request_ops::OpenHeadShaRefresh>
+where
+    H: Fn(pull_request::Model) -> F,
+    F: Future<Output = Result<()>>,
+{
     let prs = pull_request_ops::list_open_with_head(db, source_repo_id, head_branch).await?;
     let mut stale_rows = 0;
+    let mut unheld = HashSet::new();
     let mut verdicts = HashMap::new();
     for pr in prs {
         if !cached_is_live(db, &pr, &mut verdicts).await? || pr.head_sha.as_deref() == head_sha {
             continue;
         }
+        let (pr_id, recorded) = (pr.id, pr.head_sha.clone());
+        if head_sha.is_some() && !held(hold(pr).await, pr_id) {
+            unheld.insert(pr_id);
+            continue;
+        }
         if !pull_request_ops::compare_and_swap_open_head_sha(
             db,
-            pr.id,
-            pr.head_sha.as_deref(),
+            pr_id,
+            recorded.as_deref(),
             head_sha,
         )
         .await?
@@ -105,33 +123,53 @@ pub async fn refresh_open_heads(
     }
     let mut open_prs = Vec::new();
     for pr in pull_request_ops::list_open_with_head(db, source_repo_id, head_branch).await? {
-        if cached_is_live(db, &pr, &mut verdicts).await? {
+        if !unheld.contains(&pr.id) && cached_is_live(db, &pr, &mut verdicts).await? {
             open_prs.push(pr);
         }
     }
     Ok(pull_request_ops::OpenHeadShaRefresh {
         open_prs,
         stale_rows,
+        unheld,
     })
 }
 
+fn held(outcome: Result<()>, pr_id: i64) -> bool {
+    if let Err(error) = &outcome {
+        tracing::error!(
+            pr_id,
+            error = %format!("{error:#}"),
+            "could not keep a pull request's new head; its row stays at the head it had"
+        );
+    }
+    outcome.is_ok()
+}
+
 /// A suggestion can move a branch shared by several PRs. The actor's access
-/// says nothing about each other PR author's publication authority.
-pub(crate) async fn advance_open_heads(
+/// says nothing about each other PR author's publication authority. `hold` as
+/// for [`refresh_open_heads`].
+pub(crate) async fn advance_open_heads<H, F>(
     db: &DatabaseConnection,
     source_repo_id: i64,
     head_branch: &str,
     expected_head: &str,
     new_head: &str,
-) -> Result<u64> {
+    hold: H,
+) -> Result<u64>
+where
+    H: Fn(pull_request::Model) -> F,
+    F: Future<Output = Result<()>>,
+{
     let mut changed = 0;
     let mut verdicts = HashMap::new();
     for pr in pull_request_ops::list_open_with_head(db, source_repo_id, head_branch).await? {
+        let pr_id = pr.id;
         if pr.head_sha.as_deref() == Some(expected_head)
             && cached_is_live(db, &pr, &mut verdicts).await?
+            && held(hold(pr).await, pr_id)
             && pull_request_ops::compare_and_swap_open_head_sha(
                 db,
-                pr.id,
+                pr_id,
                 Some(expected_head),
                 Some(new_head),
             )

@@ -456,6 +456,7 @@ pub async fn create_scoped_webhook(
         secret_encrypted: sea_orm::Set(seal_secret(req.secret.as_deref(), encryption_key)?),
         active: sea_orm::Set(req.active.unwrap_or(true)),
         events: sea_orm::Set(events_str),
+        created_by_id: sea_orm::Set(rg_db::notification::current_actor_id()),
         created_at: sea_orm::Set(now),
         updated_at: sea_orm::Set(now),
     };

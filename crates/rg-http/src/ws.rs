@@ -27,7 +27,7 @@ use futures::{SinkExt, StreamExt};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, watch, RwLock};
 
 use crate::api::auth::{ws_session, WsSession, WsSessionUser};
 use crate::AppState;
@@ -180,6 +180,9 @@ struct NotificationHubInner {
     /// Per-job channels prevent logs from unrelated jobs from being fanned
     /// out to every connected client.
     job_channels: RwLock<HashMap<i64, broadcast::Sender<NotificationEvent>>>,
+    /// Counts the times somebody's access was taken away, so that an open
+    /// socket asks again at once instead of at its next interval.
+    access: watch::Sender<u64>,
 }
 
 /// Global notification hub with per-user isolation.
@@ -203,6 +206,7 @@ impl NotificationHub {
             inner: Arc::new(NotificationHubInner {
                 user_channels: RwLock::new(HashMap::new()),
                 job_channels: RwLock::new(HashMap::new()),
+                access: watch::channel(0).0,
             }),
         }
     }
@@ -247,6 +251,12 @@ impl NotificationHub {
         {
             channels.remove(&user_id);
         }
+    }
+
+    /// Somebody may have lost access to something. Whoever holds a stream open
+    /// on the strength of it looks again; everybody else is left alone.
+    pub fn access_changed(&self) {
+        self.inner.access.send_modify(|times| *times += 1);
     }
 
     /// Subscribe to one job's log stream, creating its channel on demand.
@@ -583,10 +593,21 @@ async fn handle_job_log_connection(
     }
 
     let mut recheck = session_recheck_interval(&state);
+    // Access taken away between the handshake's check and this subscription
+    // would otherwise go unnoticed until the first tick.
+    let mut access = hub.inner.access.subscribe();
+    access.mark_changed();
 
     loop {
+        let due = async {
+            tokio::select! {
+                _ = recheck.tick() => {}
+                // `Err` needs the hub gone, and this task holds it.
+                _ = access.changed() => {}
+            }
+        };
         tokio::select! {
-            _ = recheck.tick() => {
+            () = due => {
                 if !job_log_access_still_stands(&state, repo_id, session).await {
                     tracing::warn!(
                         job_id,

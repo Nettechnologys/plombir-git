@@ -699,9 +699,22 @@ impl GitCommandGateway {
             }
         };
 
+        // Its text is the remote's as much as git's, and a remote can repeat
+        // the credential it was given.
+        let password = env
+            .into_iter()
+            .flatten()
+            .find(|(key, _)| *key == crate::credentials::PASSWORD_ENV);
+        let stderr = match password {
+            Some((_, password)) => rg_process::log_mask::LogMask::new(&[(*password).to_owned()])
+                .mask(&String::from_utf8_lossy(&output.stderr))
+                .into_bytes(),
+            None => output.stderr,
+        };
+
         let result = GitOutput {
             stdout: output.stdout,
-            stderr: output.stderr,
+            stderr,
             status: output.status,
             command: command_str,
         };

@@ -126,6 +126,22 @@ const SEEDS: &[Seed] = &[
                      '2026-01-01 00:00:00')",
         ],
     },
+    // Pipelines of one group in two spellings, a finished one, and the locks of
+    // both spellings.
+    Seed {
+        before: "m20261226_000013_withheld_pushes_and_concurrency_keys",
+        planted: "SELECT id FROM pipelines WHERE id = 3",
+        rows: &[
+            "INSERT INTO pipelines (id, repo_id, commit_sha, ref_name, status, trigger_type, \
+                                    concurrency_group, created_at) \
+             VALUES (1, 1, 'aa', 'main', 'running', 'push', 'Деплой', '2026-01-01 00:00:00'), \
+                    (2, 1, 'aa', 'main', 'pending', 'push', 'деплой', '2026-01-01 00:00:00'), \
+                    (3, 1, 'aa', 'main', 'success', 'push', 'деплой', '2026-01-01 00:00:00')",
+            "INSERT INTO pipeline_concurrency_locks (id, repo_id, group_name, touched_at) \
+             VALUES (1, 1, 'Деплой', '2026-01-01 00:00:00'), \
+                    (2, 1, 'other', '2026-01-01 00:00:00')",
+        ],
+    },
 ];
 
 /// Put the rows for `next` in place, unless they already are. One transaction,
@@ -221,7 +237,8 @@ fn words(row: &QueryResult) -> String {
 }
 
 /// The rows migrations write or move, whole. Left out are the ids and dates a
-/// run makes up itself: they differ between two runs that did the same.
+/// run makes up itself: they differ between two runs that did the same. A table
+/// is read from the migration on that gave it the last of its columns here.
 const ROWS: &[(&str, &[&str])] = &[
     (
         "sso_providers",
@@ -300,6 +317,14 @@ const ROWS: &[(&str, &[&str])] = &[
             "updated_at",
         ],
     ),
+    (
+        "pipelines",
+        &["id", "status", "concurrency_group", "concurrency_key"],
+    ),
+    (
+        "pipeline_concurrency_locks",
+        &["id", "repo_id", "group_name"],
+    ),
 ];
 
 /// Everything about the database an interrupted run must not change: its
@@ -319,10 +344,13 @@ pub(super) async fn snapshot(db: &DatabaseConnection) -> Vec<String> {
         _ => "TEXT",
     };
     for (table, columns) in ROWS {
-        if !lines
-            .iter()
-            .any(|line| line.starts_with(&format!("table {table} ")))
-        {
+        let name = format!(" {table} ");
+        let has = |column: &&str| {
+            lines
+                .iter()
+                .any(|line| line.contains(&name) && line.contains(*column))
+        };
+        if !columns.iter().all(has) {
             continue;
         }
         let columns = columns

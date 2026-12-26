@@ -149,14 +149,16 @@ say "ci: $(mcp "${AGENT_TOKEN}" get_commit_status \
   "{\"owner\":\"${OWNER}\",\"repo\":\"app\",\"sha\":\"${HEAD}\"}" | field state)"
 
 step "${OWNER} approves the agent's PR — and tries to merge"
-api POST "/repos/${OWNER}/app/pulls/${NUMBER}/reviews" "${OWNER_TOKEN}" '{"action":"approve"}' >/dev/null
+api POST "/repos/${OWNER}/app/pulls/${NUMBER}/reviews" "${OWNER_TOKEN}" \
+  "{\"action\":\"approve\",\"commit_id\":\"${HEAD}\"}" >/dev/null
 say "$(ALLOW_FAILURE=1 api POST "/repos/${OWNER}/app/pulls/${NUMBER}/merge" "${OWNER_TOKEN}" \
-  '{"strategy":"merge"}' | field error.message)"
+  "{\"strategy\":\"merge\",\"head_sha\":\"${HEAD}\"}" | field error.message)"
 
 step "bob approves; the agent → merge_pr"
-api POST "/repos/${OWNER}/app/pulls/${NUMBER}/reviews" "${BOB_TOKEN}" '{"action":"approve"}' >/dev/null
+api POST "/repos/${OWNER}/app/pulls/${NUMBER}/reviews" "${BOB_TOKEN}" \
+  "{\"action\":\"approve\",\"commit_id\":\"${HEAD}\"}" >/dev/null
 REPLY="$(mcp "${AGENT_TOKEN}" merge_pr \
-  "{\"owner\":\"${OWNER}\",\"repo\":\"app\",\"number\":${NUMBER},\"strategy\":\"merge\"}")"
+  "{\"owner\":\"${OWNER}\",\"repo\":\"app\",\"number\":${NUMBER},\"strategy\":\"merge\",\"head_sha\":\"${HEAD}\"}")"
 if [[ "${REPLY}" == Error:* ]]; then
   say "refused: $(printf '%s' "${REPLY}" | refusal)"
 else
@@ -164,6 +166,7 @@ else
 fi
 
 step "${OWNER} merges"
-api POST "/repos/${OWNER}/app/pulls/${NUMBER}/merge" "${OWNER_TOKEN}" '{"strategy":"merge"}' >/dev/null
+api POST "/repos/${OWNER}/app/pulls/${NUMBER}/merge" "${OWNER_TOKEN}" \
+  "{\"strategy\":\"merge\",\"head_sha\":\"${HEAD}\"}" >/dev/null
 say "#${NUMBER} is $(api GET "/repos/${OWNER}/app/pulls/${NUMBER}" "${OWNER_TOKEN}" | field state);" \
   "main: $(api GET "/repos/${OWNER}/app/blob/src/answer.rs?ref=main" "${OWNER_TOKEN}" | field content)"

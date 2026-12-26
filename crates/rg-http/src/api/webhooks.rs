@@ -64,6 +64,9 @@ pub struct WebhookResponse {
     pub has_secret: bool,
     pub active: bool,
     pub events: String,
+    /// The account that configured it; `null` where that was not recorded or
+    /// the account is gone.
+    pub created_by_id: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -80,6 +83,7 @@ impl From<rg_db::entities::webhook::Model> for WebhookResponse {
             has_secret: hook.secret_encrypted.is_some_and(|s| !s.is_empty()),
             active: hook.active,
             events: hook.events,
+            created_by_id: hook.created_by_id,
             created_at: hook.created_at,
             updated_at: hook.updated_at,
         }

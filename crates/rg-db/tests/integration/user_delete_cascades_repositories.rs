@@ -13,7 +13,7 @@
 //! refusals become over-strict rather than load-bearing, and whoever changes it
 //! should find out here.
 
-use rg_db::sea_orm::{ActiveValue::Set, DatabaseConnection, EntityTrait};
+use rg_db::sea_orm::{ActiveValue::Set, ConnectionTrait, DatabaseConnection, EntityTrait};
 
 /// A throwaway SQLite database file, removed with its WAL siblings on drop.
 struct TempDb {
@@ -95,6 +95,10 @@ async fn seed_repo(db: &DatabaseConnection, owner_id: i64, org_id: Option<i64>, 
 /// Both namespaces, one statement. The personal repository and the
 /// organization's repository disappear together, which is why deleting an
 /// account has to retire storage first and refuse the organization outright.
+///
+/// `user_ops::delete_by_id` looks once more before that statement and leaves
+/// everything as it is when something is still there (card_67f40facacf8), so
+/// the cascade itself is shown with the bare `DELETE`.
 #[tokio::test]
 async fn deleting_a_user_row_destroys_every_repository_it_owns() {
     let (db, _temp) = setup("both-namespaces").await;
@@ -120,12 +124,27 @@ async fn deleting_a_user_row_destroys_every_repository_it_owns() {
     let organization_scoped = seed_repo(&db, owner, Some(org), "org-scoped").await;
     let untouched = seed_repo(&db, bystander, None, "untouched").await;
 
-    assert!(
-        rg_db::ops::user_ops::delete_by_id(&db, owner)
-            .await
-            .expect("delete the owner row"),
-        "the owner row was not there to delete"
-    );
+    for account in [owner, bystander] {
+        assert!(
+            rg_db::ops::user_ops::delete_by_id(&db, account)
+                .await
+                .is_err(),
+            "an account was deleted together with the repositories it still owns"
+        );
+    }
+    for repo_id in [personal, organization_scoped, untouched] {
+        assert!(
+            rg_db::ops::repo_ops::find_by_id(&db, repo_id)
+                .await
+                .expect("read repository row after a refused deletion")
+                .is_some(),
+            "a refused deletion changed something"
+        );
+    }
+
+    db.execute_unprepared(&format!("DELETE FROM users WHERE id = {owner}"))
+        .await
+        .expect("delete the owner row");
 
     for (repo_id, what) in [
         (personal, "personal repository"),

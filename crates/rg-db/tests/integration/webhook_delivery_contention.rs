@@ -79,6 +79,7 @@ fn hook(repo_id: i64) -> webhook::ActiveModel {
         secret_encrypted: Set(None),
         active: Set(true),
         events: Set("push".to_string()),
+        created_by_id: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }

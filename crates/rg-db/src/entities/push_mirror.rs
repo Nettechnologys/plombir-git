@@ -38,6 +38,9 @@ pub struct Model {
     pub last_sync_error: Option<String>,
     pub lease_token: Option<String>,
     pub lease_acquired_at: Option<DateTimeUtc>,
+    /// Who configured it; `NULL` for a row older than the column and once that
+    /// account is gone.
+    pub created_by_id: Option<i64>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

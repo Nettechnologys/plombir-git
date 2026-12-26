@@ -135,7 +135,7 @@ async fn plaintext_mirror_urls_are_refused_while_https_round_trips() {
         .expect("mirror row");
     let mut legacy: rg_db::entities::mirror::ActiveModel = legacy.into();
     legacy.url = sea_orm::ActiveValue::Set("http://example.com/legacy.git".to_string());
-    rg_db::ops::mirror_ops::update(&db, legacy)
+    sea_orm::ActiveModelTrait::update(legacy, &db)
         .await
         .expect("plant legacy plaintext row");
 
@@ -158,7 +158,7 @@ async fn plaintext_mirror_urls_are_refused_while_https_round_trips() {
         .expect("legacy HTTP row");
     let mut legacy: rg_db::entities::mirror::ActiveModel = legacy.into();
     legacy.url = sea_orm::ActiveValue::Set("git://example.com/legacy.git".to_string());
-    rg_db::ops::mirror_ops::update(&db, legacy)
+    sea_orm::ActiveModelTrait::update(legacy, &db)
         .await
         .expect("plant legacy native Git row");
 

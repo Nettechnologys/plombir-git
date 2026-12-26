@@ -313,6 +313,7 @@ async fn repository_inventory_walks_bind_one_value_however_long_the_history() {
         package_registry_id: Set(registry.id),
         owner_id: Set(owner.id),
         name: Set("walked".to_string()),
+        protocol_name_key: Set(Some("walked".to_string())),
         is_public: Set(true),
         download_count: Set(0),
         created_at: Set(now),

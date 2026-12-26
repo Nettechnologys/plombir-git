@@ -364,7 +364,10 @@ fn credit_burns(burned: usize) {
 /// [`PasswordWorkSaturated`] is the same kind of non-answer.
 ///
 /// With `stored_hash = None` the result is always `Ok(false)` once the work
-/// ran: there is nothing to verify, only work to spend.
+/// ran: there is nothing to verify, only work to spend. An empty hash is the
+/// same case, not an unusable one: it is how an account that signs in through
+/// an identity provider is stored, and answering it with an error told its name
+/// from one nobody owns (card_c478c7987695).
 pub async fn verify_password_or_dummy(
     password: &str,
     stored_hash: Option<&str>,
@@ -379,7 +382,7 @@ pub async fn verify_password_or_dummy(
 }
 
 fn verify_password_or_dummy_blocking(password: &str, stored_hash: Option<&str>) -> Result<bool> {
-    match stored_hash {
+    match stored_hash.filter(|hash| !hash.is_empty()) {
         Some(hash) => verify_password_blocking(password, hash),
         None => {
             burn_dummy_verification_blocking(password);
@@ -767,6 +770,9 @@ mod tests {
                 .unwrap()
         );
         // No account to verify against is a rejection, never an error.
+        assert!(!verify_password_or_dummy("hunter2", Some(""), None)
+            .await
+            .unwrap());
         assert!(!verify_password_or_dummy("hunter2", None, None)
             .await
             .unwrap());

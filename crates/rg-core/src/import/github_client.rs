@@ -29,6 +29,13 @@ pub enum ApiDialect {
 }
 
 impl ApiDialect {
+    fn platform(self) -> &'static str {
+        match self {
+            Self::GitHub => "GitHub",
+            Self::Gitea => "Gitea",
+        }
+    }
+
     /// The query parameter asking for a full page.
     fn page_size(self) -> &'static str {
         match self {
@@ -78,6 +85,12 @@ pub struct GitHubRepo {
     pub html_url: String,
     pub clone_url: String,
     pub owner: GitHubUser,
+    /// Which features the repository has turned on, where the server says.
+    /// GitHub has no answer for pull requests and releases, which cannot be
+    /// turned off there.
+    pub has_issues: Option<bool>,
+    pub has_pull_requests: Option<bool>,
+    pub has_releases: Option<bool>,
 }
 
 /// User from GitHub API.
@@ -118,6 +131,7 @@ pub struct GitHubPR {
     pub title: String,
     pub body: Option<String>,
     pub state: String,
+    /// Absent from GitHub's list, which only says when: [`Self::is_merged`].
     pub merged: Option<bool>,
     pub merged_at: Option<String>,
     #[serde(default)]
@@ -140,7 +154,7 @@ pub struct GitHubPR {
     /// The commit a merged pull request became on its base: the merge commit,
     /// the squash, or the last rebased commit. For one that is not merged GitHub
     /// fills it with a test merge nobody made, which is why the import reads it
-    /// only when `merged` is true.
+    /// only for one that [`Self::is_merged`].
     #[serde(default)]
     pub merge_commit_sha: Option<String>,
     /// Gitea's record of where the pull request branched off its base. Its
@@ -149,6 +163,12 @@ pub struct GitHubPR {
     /// such field.
     #[serde(default)]
     pub merge_base: Option<String>,
+}
+
+impl GitHubPR {
+    pub fn is_merged(&self) -> bool {
+        self.merged_at.is_some() || self.merged == Some(true)
+    }
 }
 
 /// Git reference in a PR.
@@ -172,9 +192,9 @@ pub struct GitHubLabel {
 
 /// Milestone from GitHub API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "MilestoneAnswer")]
 pub struct GitHubMilestone {
     /// GitHub's milestone number; Gitea has only the `id`.
-    #[serde(alias = "id")]
     pub number: i64,
     pub title: String,
     pub description: Option<String>,
@@ -182,9 +202,44 @@ pub struct GitHubMilestone {
     pub due_on: Option<String>,
     pub created_at: String,
     /// `null` on a Gitea milestone that was never edited.
-    #[serde(default)]
     pub updated_at: Option<String>,
     pub closed_at: Option<String>,
+}
+
+/// A milestone as it is sent. GitHub sends an `id` beside the `number`, so the
+/// two cannot be spellings of one field: serde takes that for the field given
+/// twice.
+#[derive(Deserialize)]
+struct MilestoneAnswer {
+    number: Option<i64>,
+    id: Option<i64>,
+    title: String,
+    description: Option<String>,
+    state: String,
+    due_on: Option<String>,
+    created_at: String,
+    updated_at: Option<String>,
+    closed_at: Option<String>,
+}
+
+impl TryFrom<MilestoneAnswer> for GitHubMilestone {
+    type Error = &'static str;
+
+    fn try_from(sent: MilestoneAnswer) -> std::result::Result<Self, Self::Error> {
+        Ok(Self {
+            number: sent
+                .number
+                .or(sent.id)
+                .ok_or("a milestone with neither a number nor an id")?,
+            title: sent.title,
+            description: sent.description,
+            state: sent.state,
+            due_on: sent.due_on,
+            created_at: sent.created_at,
+            updated_at: sent.updated_at,
+            closed_at: sent.closed_at,
+        })
+    }
 }
 
 /// Release from GitHub API.
@@ -381,11 +436,15 @@ impl GitHubClient {
             ApiDialect::GitHub => "Bearer",
             ApiDialect::Gitea => "token",
         };
-        headers.insert(
-            header::AUTHORIZATION,
-            header::HeaderValue::from_str(&format!("{scheme} {token}"))
-                .context("invalid import auth token: not a valid HTTP header value")?,
-        );
+        // GitHub refuses an empty credential, and answers a request without one
+        // about any public repository.
+        if !token.is_empty() {
+            headers.insert(
+                header::AUTHORIZATION,
+                header::HeaderValue::from_str(&format!("{scheme} {token}"))
+                    .context("invalid import auth token: not a valid HTTP header value")?,
+            );
+        }
         match dialect {
             ApiDialect::GitHub => {
                 headers.insert(
@@ -444,7 +503,7 @@ impl GitHubClient {
     pub async fn get_repo(&self, owner: &str, repo: &str) -> Result<GitHubRepo> {
         let url = format!("{}/repos/{}/{}", self.base_url, owner, repo);
         let resp = self.client.get(&url).send().await.context("get repo")?;
-        Self::handle_response(resp).await
+        self.handle_response(resp).await
     }
 
     /// List all labels for a repository.
@@ -616,44 +675,63 @@ impl GitHubClient {
     // ── helpers ─────────────────────────────────────────────────────────
 
     /// Handle a response, returning the parsed body or an error.
-    async fn handle_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
-        let status = resp.status();
-        if status.is_success() {
-            resp.json().await.context("parse response body")
+    async fn handle_response<T: serde::de::DeserializeOwned>(
+        &self,
+        resp: reqwest::Response,
+    ) -> Result<T> {
+        let platform = self.dialect.platform();
+        if resp.status().is_success() {
+            super::read_answer(platform, resp).await
         } else {
-            let body = resp.text().await.unwrap_or_default();
-            Err(super::source_api_refusal("GitHub", status, &body))
+            Err(super::refused_answer(platform, resp).await)
         }
     }
 
     /// Fetch all pages of a paginated GitHub API endpoint.
+    ///
+    /// The next page is the one `Link` names. Gitea sends no `Link` on some of
+    /// its lists — labels, milestones, reviews — and only says how many items
+    /// there are, so there the pages are counted up to that total. It counts
+    /// items it does not show, such as another person's draft review, so an
+    /// empty page ends the list as well.
     async fn paginate_all<T: serde::de::DeserializeOwned>(
         &self,
         initial_url: &str,
     ) -> Result<Vec<T>> {
         let mut results = Vec::new();
         let mut url = initial_url.to_string();
+        let mut read = std::collections::HashSet::new();
 
         loop {
             let resp = self.client.get(&url).send().await?;
-            let status = resp.status();
 
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(super::source_api_refusal("GitHub", status, &body));
-            }
+            // Extract the headers BEFORE consuming resp
+            let paging = resp.status().is_success().then(|| {
+                let link_header = link_header_from(resp.headers(), &url)?;
+                let total = total_count_from(resp.headers(), &url)?
+                    .filter(|_| !resp.headers().contains_key(header::LINK));
+                anyhow::Ok((next_page_url(&self.base_url, &link_header)?, total))
+            });
+            let (next_url, total) = paging.transpose()?.unwrap_or_default();
 
-            // Extract Link header BEFORE consuming resp
-            let link_header = link_header_from(resp.headers(), &url)?;
-            let next_url = next_page_url(&self.base_url, &link_header)?;
-
-            let page: Vec<T> = resp.json().await?;
+            let page: Vec<T> = self.handle_response(resp).await?;
+            let is_empty = page.is_empty();
             results.extend(page);
+            read.insert(url);
 
-            let Some(next_url) = next_url else {
-                break;
+            url = match (next_url, total) {
+                (Some(next_url), _) => next_url,
+                (None, Some(total)) if !is_empty && results.len() < total => {
+                    format!("{initial_url}&page={}", read.len() + 1)
+                }
+                _ => break,
             };
-            url = next_url;
+            if read.contains(&url) {
+                anyhow::bail!(
+                    "{} named {url} as the next page, and it was already read",
+                    self.dialect.platform()
+                );
+            }
         }
 
         Ok(results)
@@ -693,6 +771,22 @@ fn link_header_from(headers: &reqwest::header::HeaderMap, url: &str) -> Result<S
     value.to_str().map(str::to_string).map_err(|_| {
         anyhow::anyhow!("GitHub sent a `Link` header that is not valid text for {url}")
     })
+}
+
+/// How many items Gitea says the whole list has, or an error if it said
+/// something unreadable: a list of unknown length is not a single page.
+fn total_count_from(headers: &reqwest::header::HeaderMap, url: &str) -> Result<Option<usize>> {
+    let Some(value) = headers.get("x-total-count") else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .map(Some)
+        .ok_or_else(|| {
+            anyhow::anyhow!("the source sent an unreadable `X-Total-Count` header for {url}")
+        })
 }
 
 /// Extract the `rel="next"` URL from a GitHub Link header.
@@ -1179,5 +1273,315 @@ mod gitea_tests {
         .expect("a Gitea release deserializes");
         assert_eq!(releases[0].assets[0].content_type, "");
         assert_eq!(releases[0].author.as_ref().unwrap().id, 3);
+    }
+}
+
+/// card_60559aae16ba: what GitHub and Gitea really answer, where it differs
+/// from what the client expected. The GitHub objects are taken from its public
+/// API (a milestone and a pull request list item of two open-source
+/// repositories) with the people renamed and the `*_url` keys left out.
+#[cfg(test)]
+mod source_answer_tests {
+    use super::*;
+    use crate::import::pagination_test_server::{respond, serve};
+    use tokio::net::TcpListener;
+
+    const GITHUB_MILESTONE: &str = r#"{"url":"https://api.github.com/repos/octo/widgets/milestones/2",
+        "id":1892,"node_id":"MDk6TWlsZXN0b25lMTg5Mg==","number":2,"title":"self",
+        "description":"We're self-hosting!","creator":null,"open_issues":0,"closed_issues":4,
+        "state":"closed","created_at":"2011-04-11T23:11:46Z","updated_at":"2013-04-23T03:01:01Z",
+        "due_on":null,"closed_at":"2013-04-23T03:01:01Z"}"#;
+
+    const RELEASE: &str = r#"[{"id":1,"tag_name":"v1.0.0","name":null,"body":null,
+        "prerelease":false,"draft":false,"created_at":"2026-01-01T00:00:00Z",
+        "published_at":null}]"#;
+
+    async fn bound() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("address"));
+        (listener, origin)
+    }
+
+    fn github(origin: &str) -> GitHubClient {
+        GitHubClient::new_for_trusted_test("token".to_owned(), origin.to_owned())
+            .expect("build client")
+    }
+
+    fn gitea(origin: &str) -> GitHubClient {
+        GitHubClient::new_gitea_for_trusted_test("token".to_owned(), format!("{origin}/api/v1"))
+            .expect("build client")
+    }
+
+    fn refuse(status: &str, headers: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn gitea_labels(numbers: std::ops::RangeInclusive<usize>) -> String {
+        let labels = numbers
+            .map(|n| {
+                format!(
+                    r#"{{"id":{n},"name":"label-{n:02}","exclusive":false,"is_archived":false,
+                        "color":"00aabb","description":"","url":""}}"#
+                )
+            })
+            .collect::<Vec<_>>();
+        format!("[{}]", labels.join(","))
+    }
+
+    /// The object carries both an `id` and a `number`, and they differ.
+    #[tokio::test]
+    async fn github_milestones_are_listed_by_their_number() {
+        let (listener, origin) = bound().await;
+        let server = tokio::spawn(serve(
+            listener,
+            vec![respond(b"", &format!("[{GITHUB_MILESTONE}]"))],
+        ));
+
+        let milestones = github(&origin)
+            .list_milestones("octo", "widgets")
+            .await
+            .expect("GitHub's own milestone is readable");
+
+        assert_eq!(milestones[0].number, 2, "the number, not the global id");
+        assert_eq!(milestones[0].title, "self");
+        assert_eq!(server.await.expect("server").len(), 1);
+    }
+
+    /// The same object sits inside every issue and pull request that is on a
+    /// milestone, so one of those used to fail the whole list.
+    #[tokio::test]
+    async fn a_github_issue_on_a_milestone_is_listed() {
+        let (listener, origin) = bound().await;
+        let page = format!(
+            r#"[{{"id":1,"number":1347,"title":"Found a bug","body":null,"state":"open",
+                "labels":[],"milestone":{GITHUB_MILESTONE},"user":null,"assignees":[],"comments":0,
+                "created_at":"2011-04-22T13:33:48Z","updated_at":"2011-04-22T13:33:48Z",
+                "closed_at":null}}]"#
+        );
+        let server = tokio::spawn(serve(listener, vec![respond(b"", &page)]));
+
+        let issues = github(&origin)
+            .list_issues("octo", "widgets")
+            .await
+            .expect("an issue on a milestone does not fail the list");
+
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].milestone.as_ref().map(|m| m.number), Some(2));
+        assert_eq!(server.await.expect("server").len(), 1);
+    }
+
+    /// Gitea sends no `Link` on labels, milestones and reviews, only
+    /// `X-Total-Count`. The first page used to be taken for the whole list.
+    #[tokio::test]
+    async fn a_gitea_list_without_a_link_header_is_read_to_its_total() {
+        let (listener, origin) = bound().await;
+        let server = tokio::spawn(serve(
+            listener,
+            vec![
+                respond(b"X-Total-Count: 60\r\n", &gitea_labels(1..=50)),
+                respond(b"X-Total-Count: 60\r\n", &gitea_labels(51..=60)),
+            ],
+        ));
+
+        let labels = gitea(&origin)
+            .list_labels("team", "widgets")
+            .await
+            .expect("both pages");
+
+        assert_eq!(labels.len(), 60);
+        assert_eq!(labels[59].name, "label-60");
+        let requests = server.await.expect("server");
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].starts_with("GET /api/v1/repos/team/widgets/labels?limit=50&page=2 "),
+            "{}",
+            requests[1]
+        );
+    }
+
+    /// Gitea counts another person's draft review and does not show it, so the
+    /// total is never reached; the empty page after the last one ends the list.
+    #[tokio::test]
+    async fn a_total_that_counts_hidden_items_does_not_loop() {
+        let (listener, origin) = bound().await;
+        let server = tokio::spawn(serve(
+            listener,
+            vec![
+                respond(b"X-Total-Count: 3\r\n", &gitea_labels(1..=2)),
+                respond(b"X-Total-Count: 3\r\n", "[]"),
+            ],
+        ));
+        let labels = gitea(&origin)
+            .list_labels("team", "widgets")
+            .await
+            .expect("what the source shows");
+        assert_eq!(labels.len(), 2);
+        assert_eq!(server.await.expect("server").len(), 2);
+    }
+
+    /// The owner is told when the quota comes back, if the source says it.
+    #[tokio::test]
+    async fn a_spent_quota_names_the_time_it_comes_back() {
+        let reset = chrono::Utc::now().timestamp() + 1800;
+        let (listener, origin) = bound().await;
+        let _server = tokio::spawn(serve(
+            listener,
+            vec![refuse(
+                "403 Forbidden",
+                &format!("x-ratelimit-remaining: 0\r\nx-ratelimit-reset: {reset}\r\n"),
+                "{}",
+            )],
+        ));
+        let error = github(&origin)
+            .list_releases("octo", "widgets")
+            .await
+            .expect_err("a refused list is not a list");
+        let shown = crate::error::client_facing_message(&error).unwrap_or_default();
+        let at = chrono::DateTime::from_timestamp(reset + 60, 0).unwrap();
+        assert!(
+            shown.ends_with(&at.format("after %Y-%m-%d %H:%M UTC").to_string()),
+            "{shown:?}"
+        );
+    }
+
+    /// A count that cannot be read is not a count of one page.
+    #[tokio::test]
+    async fn an_unreadable_total_fails_the_list() {
+        let (listener, origin) = bound().await;
+        let _server = tokio::spawn(serve(
+            listener,
+            vec![respond(b"X-Total-Count: many\r\n", &gitea_labels(1..=2))],
+        ));
+
+        let error = gitea(&origin)
+            .list_labels("team", "widgets")
+            .await
+            .expect_err("a list of unknown length is not a whole list");
+        assert!(format!("{error:#}").contains("X-Total-Count"), "{error:#}");
+    }
+
+    /// A `Link` that leads back to a page already read would be followed until
+    /// the import ran out of memory.
+    #[tokio::test]
+    async fn a_link_that_leads_back_is_refused() {
+        let (listener, origin) = bound().await;
+        let back =
+            format!("Link: <{origin}/repos/octo/widgets/releases?per_page=100>; rel=\"next\"\r\n");
+        let server = tokio::spawn(serve(listener, vec![respond(back.as_bytes(), RELEASE)]));
+
+        let error = github(&origin)
+            .list_releases("octo", "widgets")
+            .await
+            .expect_err("a page that follows itself is not followed");
+        assert!(format!("{error:#}").contains("already read"), "{error:#}");
+        assert_eq!(server.await.expect("server").len(), 1);
+    }
+
+    /// GitHub says the quota is spent with `403` (or `429`): the primary one
+    /// with `x-ratelimit-remaining: 0`, the secondary one with `retry-after` or
+    /// with its message alone. None of them is a refused token.
+    #[tokio::test]
+    async fn a_spent_quota_is_not_called_a_refused_token() {
+        const PRIMARY: &str = r#"{"message":"API rate limit exceeded for user ID 1.",
+            "documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api"}"#;
+        const SECONDARY: &str = r#"{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}"#;
+        for (case, answer) in [
+            (
+                "primary",
+                refuse(
+                    "403 Forbidden",
+                    "x-ratelimit-limit: 5000\r\nx-ratelimit-remaining: 0\r\n",
+                    PRIMARY,
+                ),
+            ),
+            (
+                "secondary with a delay",
+                refuse("403 Forbidden", "retry-after: 60\r\n", "{}"),
+            ),
+            (
+                "secondary by its message",
+                refuse(
+                    "403 Forbidden",
+                    "x-ratelimit-remaining: 4000\r\n",
+                    SECONDARY,
+                ),
+            ),
+            ("429", refuse("429 Too Many Requests", "", "{}")),
+        ] {
+            let (listener, origin) = bound().await;
+            let _server = tokio::spawn(serve(listener, vec![answer]));
+            let error = github(&origin)
+                .list_releases("octo", "widgets")
+                .await
+                .expect_err("a refused list is not a list");
+            let shown = crate::error::client_facing_message(&error).unwrap_or_default();
+            assert!(shown.contains("rate-limiting"), "{case}: {shown:?}");
+        }
+    }
+
+    /// And a `403` that says nothing about a quota still is one.
+    #[tokio::test]
+    async fn a_refusal_with_quota_left_is_a_refused_token() {
+        let (listener, origin) = bound().await;
+        let _server = tokio::spawn(serve(
+            listener,
+            vec![refuse(
+                "403 Forbidden",
+                "x-ratelimit-remaining: 4999\r\n",
+                r#"{"message":"Resource not accessible by personal access token"}"#,
+            )],
+        ));
+        let error = github(&origin)
+            .list_releases("octo", "widgets")
+            .await
+            .expect_err("a refused list is not a list");
+        let shown = crate::error::client_facing_message(&error).unwrap_or_default();
+        assert!(shown.contains("refused the import token"), "{shown:?}");
+    }
+
+    /// GitHub answers `401` to an empty `Bearer`, and `200` to no header at
+    /// all: a public repository imported without a token never got past the
+    /// first request.
+    #[tokio::test]
+    async fn an_import_without_a_token_sends_no_authorization() {
+        let (listener, origin) = bound().await;
+        let server = tokio::spawn(serve(listener, vec![respond(b"", "[]")]));
+        GitHubClient::new_for_trusted_test(String::new(), origin)
+            .expect("build client")
+            .list_releases("octo", "widgets")
+            .await
+            .expect("a public repository");
+        let requests = server.await.expect("server");
+        assert!(
+            !requests[0].to_ascii_lowercase().contains("authorization:"),
+            "{}",
+            requests[0]
+        );
+    }
+
+    /// An answer of the wrong shape is reported without quoting it: the error
+    /// goes to the server's log, and the answer is a private repository's.
+    #[tokio::test]
+    async fn an_unreadable_answer_is_not_quoted() {
+        let (listener, origin) = bound().await;
+        let _server = tokio::spawn(serve(
+            listener,
+            vec![respond(b"", r#"[{"id":"the \"secret\" plan"}]"#)],
+        ));
+        let error = github(&origin)
+            .list_releases("octo", "widgets")
+            .await
+            .expect_err("not a release");
+        let chain = format!("{error:#}");
+        assert!(chain.contains("invalid type"), "{chain}");
+        assert!(
+            !chain.contains("secret") && !chain.contains("plan"),
+            "{chain}"
+        );
     }
 }

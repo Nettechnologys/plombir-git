@@ -524,6 +524,156 @@ async fn a_manual_run_builds_the_ref_the_caller_named() {
     );
 }
 
+/// card_11b94dc347ac: the server keeps commits of its own under other refs — the
+/// head of a fork's pull request among them. The form showed their workflow to
+/// every reader, and a run by hand built them with nobody's approval. A run takes
+/// a branch or a tag; any other name gets the answer of one that does not exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_by_hand_and_its_form_know_branches_and_tags_only() {
+    let h = harness("own-refs").await;
+    write_default_branch(&h, "README.md").await;
+    h.settle().await;
+    let client = reqwest::Client::new();
+    let repo = format!("{}/api/v1/repos/{}/trg-repo", h.base, h.owner);
+    let sha = ref_sha(&h.repo_path, "refs/heads/main");
+    let ask = |ref_name: &'static str| {
+        let (client, repo, token) = (&client, &repo, &h.token);
+        async move {
+            let form = client
+                .get(format!("{repo}/pipelines/workflow-dispatch"))
+                .query(&[("ref", ref_name)])
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("ask for the form");
+            let run = client
+                .post(format!("{repo}/pipelines"))
+                .bearer_auth(token)
+                .json(&serde_json::json!({ "ref": ref_name }))
+                .send()
+                .await
+                .expect("start a run");
+            let mut answers = Vec::new();
+            for answer in [form, run] {
+                let status = answer.status().as_u16();
+                let body: serde_json::Value = answer.json().await.expect("body");
+                let message = body["error"]["message"].as_str().map(str::to_owned);
+                answers.push((status, message));
+            }
+            answers
+        }
+    };
+    let absent = |ref_name: &str| {
+        let message = format!("cannot resolve commit SHA for ref {ref_name}");
+        vec![(400, Some(message)); 2]
+    };
+
+    assert_eq!(
+        ask("refs/heads/missing").await,
+        absent("refs/heads/missing")
+    );
+    for hidden in [
+        "refs/plombir/pr/1/head",
+        "refs/forks/7/head",
+        "refs/merge-queue/1",
+        "refs/imported-pulls/3/head",
+        "refs/pull/3/head",
+        "refs/notes/commits",
+    ] {
+        rg_git::cli_gateway::GitCommandGateway::new()
+            .expect("git must be installed")
+            .run_or_bail(&["update-ref", hidden, &sha], Some(&h.repo_path))
+            .expect("write a ref as the server does");
+        assert_eq!(ask(hidden).await, absent(hidden), "{hidden}");
+    }
+    assert!(h.engine.schema_queries.lock().unwrap().is_empty());
+    assert!(h.engine.triggered.lock().unwrap().is_empty());
+
+    rg_git::cli_gateway::GitCommandGateway::new()
+        .expect("git must be installed")
+        .run_or_bail(&["update-ref", "refs/tags/v1", &sha], Some(&h.repo_path))
+        .expect("tag the commit");
+    for known in ["refs/heads/main", "main", "refs/tags/v1"] {
+        let statuses: Vec<u16> = ask(known).await.iter().map(|(status, _)| *status).collect();
+        assert_eq!(statuses, [200, 201], "{known}");
+    }
+}
+
+/// A run somebody started on such a ref before that is history: it does not run
+/// again, and what waits in it for a person goes no further.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_run_of_a_ref_of_the_servers_goes_no_further() {
+    use rg_db::ops::pipeline_ops;
+
+    let h = harness("old-refs").await;
+    write_default_branch(&h, "README.md").await;
+    h.settle().await;
+    let ref_name = "refs/plombir/pr/1/head";
+    let sha = ref_sha(&h.repo_path, "refs/heads/main");
+    rg_git::cli_gateway::GitCommandGateway::new()
+        .expect("git must be installed")
+        .run_or_bail(&["update-ref", ref_name, &sha], Some(&h.repo_path))
+        .expect("keep a pull request's head");
+    let pipeline = pipeline_ops::create_pipeline(
+        &h.db,
+        h.repo_id,
+        &sha,
+        ref_name,
+        rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+        None,
+    )
+    .await
+    .expect("seed the old run");
+    let stage = pipeline_ops::create_stage(&h.db, pipeline.id, "deploy", 0)
+        .await
+        .expect("seed its stage");
+    let job = pipeline_ops::create_job(
+        &h.db,
+        stage.id,
+        "deploy",
+        "true",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        Some("manual"),
+        None,
+    )
+    .await
+    .expect("seed its manual job");
+    pipeline_ops::update_stage_status(&h.db, stage.id, "manual", None, None)
+        .await
+        .expect("park the stage");
+    pipeline_ops::update_pipeline_status(&h.db, pipeline.id, "manual", None, None)
+        .await
+        .expect("park the run");
+
+    let client = reqwest::Client::new();
+    let run = format!(
+        "{}/api/v1/repos/{}/trg-repo/pipelines/{}",
+        h.base, h.owner, pipeline.id
+    );
+    for action in [format!("jobs/{}/play", job.id), "retry".to_string()] {
+        let answer = client
+            .post(format!("{run}/{action}"))
+            .bearer_auth(&h.token)
+            .send()
+            .await
+            .expect("go on with the old run");
+        assert_eq!(answer.status(), 409, "{action}");
+    }
+    assert!(h.engine.triggered.lock().unwrap().is_empty());
+    let job = pipeline_ops::get_job(&h.db, job.id)
+        .await
+        .expect("read the job")
+        .expect("the job is there");
+    assert_eq!(job.status, "manual");
+}
+
 /// card_64804da48693: no ref asked for means *this repository's* default branch.
 ///
 /// The literal `refs/heads/main` answered `400 cannot resolve commit SHA for
@@ -1179,6 +1329,7 @@ async fn a_pull_request_pipeline_retries_while_its_pull_request_is_open() {
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -1357,4 +1508,72 @@ async fn the_pipeline_api_names_a_run_by_its_commit_subject() {
     );
     let detail = get(format!("{repo}/pipelines/{}", gone.id)).await;
     assert!(detail["pipeline"]["commit_message"].is_null(), "{detail}");
+}
+
+/// card_e7e839ab9027: a pipeline that waits for its concurrency group names the
+/// one it waits for, in the list and on its own page, for as long as it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_pipeline_names_the_one_it_waits_for() {
+    let h = harness("queued").await;
+    let client = reqwest::Client::new();
+    write_default_branch(&h, "README.md").await;
+    h.settle().await;
+    let commit_sha = ref_sha(&h.repo_path, "refs/heads/main");
+    let mut ids = Vec::new();
+    for group in [Some("deploy"), Some("deploy"), Some("nightly"), None] {
+        let pipeline = rg_db::ops::pipeline_ops::create_pipeline_row(
+            &h.db,
+            rg_db::ops::pipeline_ops::NewPipeline {
+                repo_id: h.repo_id,
+                commit_sha: &commit_sha,
+                ref_name: "refs/heads/main",
+                trigger_type: "push",
+                triggered_by: None,
+                concurrency_group: group,
+                dispatch_inputs: None,
+                base_branch: None,
+                head_branch: None,
+                previous_sha: None,
+                schedule: None,
+                run_name: None,
+            },
+        )
+        .await
+        .expect("seed a pipeline");
+        ids.push(pipeline.id);
+    }
+
+    let pipelines = format!("{}/api/v1/repos/{}/trg-repo/pipelines", h.base, h.owner);
+    let get = |path: String| {
+        let request = client.get(path).bearer_auth(&h.token);
+        async move {
+            let response = request.send().await.expect("GET");
+            assert_eq!(response.status(), 200);
+            response.json::<serde_json::Value>().await.unwrap()
+        }
+    };
+    let list = get(pipelines.clone()).await;
+    let waits_for = |id: i64| {
+        list["data"]
+            .as_array()
+            .expect("the pipeline list")
+            .iter()
+            .find(|pipeline| pipeline["id"] == id)
+            .unwrap_or_else(|| panic!("pipeline {id} is listed: {list}"))["waits_for"]
+            .clone()
+    };
+    assert_eq!(waits_for(ids[1]), ids[0], "{list}");
+    for free in [ids[0], ids[2], ids[3]] {
+        assert!(waits_for(free).is_null(), "pipeline {free} waits: {list}");
+    }
+    let detail = get(format!("{pipelines}/{}", ids[1])).await;
+    assert_eq!(detail["pipeline"]["waits_for"], ids[0], "{detail}");
+
+    assert!(
+        rg_db::ops::pipeline_ops::cancel_pipeline_chain(&h.db, ids[0])
+            .await
+            .unwrap()
+    );
+    let detail = get(format!("{pipelines}/{}", ids[1])).await;
+    assert!(detail["pipeline"]["waits_for"].is_null(), "{detail}");
 }

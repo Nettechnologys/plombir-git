@@ -57,6 +57,11 @@ pub struct Model {
     pub base_sha: Option<String>,
     /// For fork PRs: the repository where head_branch lives (null = same as repo_id)
     pub head_repo_id: Option<i64>,
+    /// The head was written in a repository of another server: an imported pull
+    /// request from a fork, whose branch the import keeps here. Nobody with
+    /// access to this repository has vouched for the code, so its CI waits for
+    /// an approval like a fork's (`rg_core::pull_request::external_head`).
+    pub head_is_external: bool,
     /// The head commit a maintainer has permitted CI to run for.
     ///
     /// Keyed on the SHA rather than on the PR so that the permission cannot

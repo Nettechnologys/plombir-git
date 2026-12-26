@@ -168,34 +168,6 @@ pub(crate) fn is_pypi_distribution(filename: &str) -> bool {
         || lower.ends_with(".zip")
 }
 
-/// Resolve the project a client asked for to the name it was published under.
-///
-/// PEP 503 has the *client* normalize the name before putting it in the URL, so
-/// `pip install Matrix_PyPI` asks for `matrix-pypi/`, while the registry stores
-/// whatever `Name:` the wheel metadata carried. Only reached after a lookup on
-/// the literal spelling missed, so the common case still costs one query.
-///
-/// `Ok(None)` is the answer "the scan ran and no published project normalizes to
-/// this name" — the only outcome that may become a `404`. A failed scan is an
-/// `Err` and stays one: swallowing it (`.ok()?`) told pip the project does not
-/// exist, which is precisely the answer it will not retry.
-pub(crate) async fn resolve_pypi_project(
-    db: &sea_orm::DatabaseConnection,
-    owner: &str,
-    repo: &str,
-    requested: &str,
-) -> anyhow::Result<Option<String>> {
-    let wanted = rg_core::package_registry::normalize_project_name(requested);
-
-    Ok(
-        rg_core::package_registry::service::list_packages(db, owner, repo, "pypi")
-            .await?
-            .into_iter()
-            .find(|pkg| rg_core::package_registry::normalize_project_name(&pkg.name) == wanted)
-            .map(|pkg| pkg.name),
-    )
-}
-
 /// GET /api/v1/repos/{owner}/{name}/packages/pypi/simple/{pkg_name}/
 /// GET /api/v1/repos/{owner}/{name}/packages/pypi/simple/{pkg_name}
 ///
@@ -211,37 +183,14 @@ pub async fn pypi_simple_index(
     Path((owner, name, pkg_name)): Path<(String, String, String)>,
     CiRead::<Packages> { .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    // The spelling in the URL first — one query, and the common case. Only a
-    // miss pays for the normalized scan.
-    let (project, versions) = match rg_core::package_registry::service::list_versions(
+    // A miss is the fixed "… not found"; an outage has to stay a 5xx, because
+    // "no such project" is an answer pip caches and never retries (H-05).
+    let (project, versions) = match rg_core::package_registry::service::list_versions_with_name(
         &state.db, &owner, &name, "pypi", &pkg_name,
     )
     .await
     {
-        Ok(versions) => (pkg_name.clone(), versions),
-        // Only a genuine absence earns the second, more expensive lookup. Any
-        // other failure — the database being down, above all — is ours, and
-        // retrying it under a different spelling would just fail again and then
-        // be reported as "no such project": an answer `pip`/`uv` cache and never
-        // retry. `AppError::from` keeps the outage a 5xx and the detail in the
-        // operator log rather than in the response body (H-05).
-        Err(miss) if miss.downcast_ref::<rg_core::error::NotFound>().is_some() => {
-            match resolve_pypi_project(&state.db, &owner, &name, &pkg_name).await {
-                Ok(Some(stored)) => match rg_core::package_registry::service::list_versions(
-                    &state.db, &owner, &name, "pypi", &stored,
-                )
-                .await
-                {
-                    Ok(versions) => (stored, versions),
-                    Err(e) => return AppError::from(e).into_response(),
-                },
-                // The scan ran and nothing normalizes to this name: the client's
-                // original miss was the truth, and it is a `NotFound`, so it
-                // renders as the fixed "… not found" with no `db: …` chain.
-                Ok(None) => return AppError::from(miss).into_response(),
-                Err(e) => return AppError::from(e).into_response(),
-            }
-        }
+        Ok(found) => found,
         Err(e) => return AppError::from(e).into_response(),
     };
 
@@ -250,8 +199,8 @@ pub async fn pypi_simple_index(
         Err(e) => return e.into_response(),
     };
 
-    // The download route matches on the *stored* package name, so the link has
-    // to carry that one and not the normalized spelling the client asked with.
+    // The link carries the name the project was published under, not the
+    // normalized spelling the client asked with.
     let link_to = |version: &str, filename: &str| {
         format!(
             "{}/api/v1/repos/{}/{}/packages/pypi/{}/{}/{}",

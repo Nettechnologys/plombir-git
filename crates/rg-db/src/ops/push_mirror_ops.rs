@@ -9,8 +9,8 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 
 use super::bounded_sync_error;
@@ -33,6 +33,11 @@ pub fn due_now() -> chrono::DateTime<Utc> {
 }
 
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
+    crate::contention::retry_transaction("create a push mirror", || create_once(db, model.clone()))
+        .await
+}
+
+async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
     let transaction = db.begin().await?;
     let created = model.insert(&transaction).await?;
     super::security_notification_ops::repo_event(
@@ -80,6 +85,11 @@ pub async fn find_for_repo(
 }
 
 pub async fn update(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
+    crate::contention::retry_transaction("update a push mirror", || update_once(db, model.clone()))
+        .await
+}
+
+async fn update_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
     let transaction = db.begin().await?;
     let id = *model.id.as_ref();
     Entity::update_many()
@@ -113,25 +123,39 @@ pub async fn update(db: &DatabaseConnection, model: ActiveModel) -> Result<Model
 
 /// Delete one push mirror of `repo_id`. `false` when there was none.
 pub async fn delete_for_repo(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a push mirror", || {
+        delete_for_repo_once(db, repo_id, id)
+    })
+    .await
+}
+
+async fn delete_for_repo_once(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<bool> {
     let transaction = db.begin().await?;
+    let deleted = delete_in(&transaction, repo_id, id).await?;
+    transaction.commit().await?;
+    Ok(deleted)
+}
+
+/// [`delete_for_repo`] as a step of the caller's transaction.
+pub async fn delete_in(txn: &impl ConnectionTrait, repo_id: i64, id: i64) -> Result<bool> {
     let deleted = Entity::delete_many()
         .filter(Column::Id.eq(id))
         .filter(Column::RepoId.eq(repo_id))
-        .exec(&transaction)
+        .exec(txn)
         .await
         .context("db: delete push mirror")?;
-    if deleted.rows_affected > 0 {
-        super::security_notification_ops::repo_event(
-            &transaction,
-            repo_id,
-            crate::notification::Event::MirrorChanged,
-            "push_mirror_deleted",
-            &[],
-        )
-        .await?;
+    if deleted.rows_affected == 0 {
+        return Ok(false);
     }
-    transaction.commit().await?;
-    Ok(deleted.rows_affected > 0)
+    super::security_notification_ops::repo_event(
+        txn,
+        repo_id,
+        crate::notification::Event::MirrorChanged,
+        "push_mirror_deleted",
+        &[],
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Record that `repo_id`'s refs moved: every enabled push mirror now has

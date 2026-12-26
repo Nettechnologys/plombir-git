@@ -684,7 +684,7 @@ pub async fn delete_account(
         Ok(user) => user,
         Err(error) => return error.into_response(),
     };
-    if user.mfa_enabled || !crate::api::mfa::has_local_password(&user) {
+    if user.mfa_enabled || !user.has_local_password() {
         if let Err(error) = require_sudo_for_user(&claims, &user, &state.jwt_secret) {
             return error.into_response();
         }

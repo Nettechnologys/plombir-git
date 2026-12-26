@@ -45,6 +45,7 @@ async fn seed_pr(
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -120,7 +121,7 @@ async fn pull_request_cascade_during_live_reenqueue_is_typed_not_found() {
     let response = reqwest::Client::new()
         .put(queue_url(&base, owner, repo_name))
         .bearer_auth(&token)
-        .json(&serde_json::json!({"strategy": "rebase"}))
+        .json(&serde_json::json!({"strategy": "rebase", "head_sha": pr.head_sha}))
         .send()
         .await
         .expect("race a live re-enqueue against PR deletion");
@@ -181,7 +182,7 @@ async fn repository_cascade_during_terminal_reenqueue_is_typed_not_found() {
     let response = reqwest::Client::new()
         .put(queue_url(&base, owner, repo_name))
         .bearer_auth(&token)
-        .json(&serde_json::json!({"strategy": "squash"}))
+        .json(&serde_json::json!({"strategy": "squash", "head_sha": pr.head_sha}))
         .send()
         .await
         .expect("race a terminal re-enqueue against repository deletion");

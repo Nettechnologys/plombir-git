@@ -34,6 +34,10 @@ pub struct Model {
     pub suggestion_commit_sha: Option<String>,
     /// Commit SHA
     pub commit_id: Option<String>,
+    /// Whoever wrote the comment said that `line` is a line of `commit_id`. In a
+    /// row of an earlier server that may be false and the commit the head of the
+    /// moment. A suggestion is applied only where this is true.
+    pub commit_named: bool,
     /// ID of the comment this is replying to (nullable for top-level)
     pub reply_to_id: Option<i64>,
     /// Resolution state lives on the top-level comment of a thread.

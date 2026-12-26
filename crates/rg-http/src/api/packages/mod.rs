@@ -304,6 +304,25 @@ pub struct PublishPackageQuery {
     pub semver: Option<String>,
 }
 
+/// Which of several versions a path means.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct VersionQuery {
+    /// The id of the version. Needed where the version in the path names several
+    /// builds of a gem; such a version is listed with a `version_id`.
+    #[serde(default)]
+    pub version_id: Option<i64>,
+}
+
+impl VersionQuery {
+    fn address<'a>(&self, written: &'a str) -> rg_core::package_registry::VersionAddress<'a> {
+        rg_core::package_registry::VersionAddress {
+            written,
+            id: self.version_id,
+        }
+    }
+}
+
 fn attachment_range_reader<'a>(
     body: &'a PackageArtifact,
     range: NpmAttachmentDataRange,
@@ -1510,12 +1529,15 @@ pub async fn list_versions(
     Path((owner, name, pkg_type, pkg_name)): Path<(String, String, String, String)>,
     CiRead::<Packages> { .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    match rg_core::package_registry::service::list_versions(
+    match rg_core::package_registry::service::get_package(
         &state.db, &owner, &name, &pkg_type, &pkg_name,
     )
     .await
     {
-        Ok(versions) => Json(VersionListResponse { versions }).into_response(),
+        Ok(package) => Json(VersionListResponse {
+            versions: package.versions,
+        })
+        .into_response(),
         Err(e) => package_error_response(e),
     }
 }
@@ -1530,11 +1552,16 @@ pub async fn list_versions(
         ("name" = String, Path, description = "repo name"),
         ("pkg_type" = String, Path, description = "package type"),
         ("pkg_name" = String, Path, description = "package name"),
-        ("version" = String, Path, description = "package version"),
+        ("version" = String, Path,
+         description = "package version; one platform build of a gem is `1.0.0-x86_64-linux`"),
+        VersionQuery,
     ),
     responses(
         (status = 200, description = "Success", body = serde_json::Value),
         (status = 404, description = "Package version not found", body = serde_json::Value),
+        (status = 409, description = "The version is a number shared by native builds of a gem; \
+                                     the message names them",
+         body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
     ),
 )]
@@ -1547,10 +1574,16 @@ pub async fn get_version(
         String,
         String,
     )>,
+    Query(query): Query<VersionQuery>,
     CiRead::<Packages> { .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     match rg_core::package_registry::service::get_version(
-        &state.db, &owner, &name, &pkg_type, &pkg_name, &version,
+        &state.db,
+        &owner,
+        &name,
+        &pkg_type,
+        &pkg_name,
+        query.address(&version),
     )
     .await
     {
@@ -1569,13 +1602,19 @@ pub async fn get_version(
         ("name" = String, Path, description = "repo name"),
         ("pkg_type" = String, Path, description = "package type"),
         ("pkg_name" = String, Path, description = "package name"),
-        ("version" = String, Path, description = "package version"),
+        ("version" = String, Path,
+         description = "package version; one platform build of a gem is `1.0.0-x86_64-linux`"),
+        VersionQuery,
     ),
     responses(
         (status = 204, description = "Deleted", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 404, description = "No such package version — including one a \
                                      concurrent request deleted first",
+         body = serde_json::Value),
+        (status = 409, description = "The version is a number shared by native builds of a gem, \
+                                     or its files changed meanwhile. The message names the \
+                                     builds, e.g. `1.0.0-x86_64-linux`",
          body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
     ),
@@ -1589,6 +1628,7 @@ pub async fn delete_version(
         String,
         String,
     )>,
+    Query(query): Query<VersionQuery>,
     RepoWrite { actor_id, .. }: RepoWrite,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
@@ -1605,7 +1645,13 @@ pub async fn delete_version(
     };
 
     match rg_core::package_registry::service::delete_version(
-        &state.db, &storage, &owner, &name, &pkg_type, &pkg_name, &version,
+        &state.db,
+        &storage,
+        &owner,
+        &name,
+        &pkg_type,
+        &pkg_name,
+        query.address(&version),
     )
     .await
     {
@@ -1626,6 +1672,7 @@ pub async fn delete_version(
                     "pkg_type": pkg_type,
                     "pkg_name": pkg_name,
                     "version": version,
+                    "version_id": query.version_id,
                 })),
             )
             .await;
@@ -1645,7 +1692,9 @@ pub async fn delete_version(
         ("name" = String, Path, description = "repo name"),
         ("pkg_type" = String, Path, description = "package type"),
         ("pkg_name" = String, Path, description = "package name"),
-        ("version" = String, Path, description = "package version"),
+        ("version" = String, Path,
+         description = "package version; one platform build of a gem is `1.0.0-x86_64-linux`"),
+        VersionQuery,
     ),
     request_body = YankRequest,
     responses(
@@ -1653,6 +1702,9 @@ pub async fn delete_version(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
         (status = 404, description = "Package version not found", body = serde_json::Value),
+        (status = 409, description = "The version is a number shared by native builds of a gem; \
+                                     the message names them",
+         body = serde_json::Value),
     ),
 )]
 pub async fn yank_version(
@@ -1664,6 +1716,7 @@ pub async fn yank_version(
         String,
         String,
     )>,
+    Query(query): Query<VersionQuery>,
     RepoWrite { actor_id, .. }: RepoWrite,
     headers: axum::http::HeaderMap,
     Json(body): Json<YankRequest>,
@@ -1679,7 +1732,13 @@ pub async fn yank_version(
     };
 
     match rg_core::package_registry::service::yank_version(
-        &state.db, &owner, &name, &pkg_type, &pkg_name, &version, body.yank,
+        &state.db,
+        &owner,
+        &name,
+        &pkg_type,
+        &pkg_name,
+        query.address(&version),
+        body.yank,
     )
     .await
     {
@@ -1704,6 +1763,7 @@ pub async fn yank_version(
                     "pkg_type": pkg_type,
                     "pkg_name": pkg_name,
                     "version": version,
+                    "version_id": query.version_id,
                     "yanked": body.yank,
                 })),
             )
@@ -1729,6 +1789,7 @@ pub async fn yank_version(
         ("pkg_type" = String, Path, description = "package type"),
         ("pkg_name" = String, Path, description = "package name"),
         ("version" = String, Path, description = "package version"),
+        VersionQuery,
     ),
     responses(
         (status = 200, description = "Stored package file", content_type = "application/octet-stream"),
@@ -1746,10 +1807,17 @@ pub async fn download_file(
         String,
         String,
     )>,
+    Query(query): Query<VersionQuery>,
     CiRead::<Packages> { .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     serve_package_file(
-        &state, &owner, &name, &pkg_type, &pkg_name, &version, &filename,
+        &state,
+        &owner,
+        &name,
+        &pkg_type,
+        &pkg_name,
+        query.address(&version),
+        &filename,
     )
     .await
 }
@@ -1766,7 +1834,7 @@ async fn serve_package_file(
     name: &str,
     pkg_type: &str,
     pkg_name: &str,
-    version: &str,
+    version: rg_core::package_registry::VersionAddress<'_>,
     filename: &str,
 ) -> axum::response::Response {
     let storage =
@@ -1945,7 +2013,7 @@ pub async fn npm_attestations(
         &repo,
         "npm",
         package_name,
-        version,
+        version.into(),
         &filename,
     )
     .await
@@ -2203,7 +2271,14 @@ async fn hash_package_file(
     let storage =
         rg_core::package_registry::PackageStorage::from_backend(state.blob_storage.clone());
     match rg_core::package_registry::service::download_file(
-        &state.db, &storage, owner, repo, "maven", pkg_name, version, filename,
+        &state.db,
+        &storage,
+        owner,
+        repo,
+        "maven",
+        pkg_name,
+        version.into(),
+        filename,
     )
     .await
     {

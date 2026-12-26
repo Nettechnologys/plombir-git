@@ -640,6 +640,11 @@ pub fn build_dependencies_json(entries: &[RubyGemsDependencyEntry]) -> serde_jso
 
 /// Gem info entry for the version info API.
 pub struct RubyGemsVersionEntry {
+    pub id: i64,
+    /// What names the build in a URL; see `VersionDetail::version_ref`.
+    pub version_ref: String,
+    /// The `?version_id=` that has to go with it; see `VersionDetail::version_id`.
+    pub version_id: Option<i64>,
     pub number: String,
     pub platform: String,
     pub summary: Option<String>,
@@ -647,19 +652,45 @@ pub struct RubyGemsVersionEntry {
     pub homepage: Option<String>,
     pub license: Option<String>,
     pub sha256: Option<String>,
-    pub download_url: String,
     pub gem_uri: String,
     pub created_at: String,
 }
 
 /// Build the RubyGems gem info JSON response.
+///
+/// `versions` is keyed by the number. Builds of one number for several
+/// platforms cannot share that key, so there a native one is listed under
+/// `1.0.0-x86_64-linux` — they used to overwrite each other, and all but one
+/// were missing from the answer. Builds whose keys come out the same are listed
+/// under the key and their id, `1.0.0-java?version_id=7`. The key only tells the
+/// builds apart; what names one in a URL is its `version_ref` and `version_id`.
 pub fn build_gem_info_json(name: &str, entries: &[RubyGemsVersionEntry]) -> serde_json::Value {
+    let mut builds_of: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for e in entries {
+        *builds_of.entry(e.number.as_str()).or_default() += 1;
+    }
+    let key_of = |e: &RubyGemsVersionEntry| {
+        let shares_its_number = builds_of[e.number.as_str()] > 1;
+        if shares_its_number && e.platform != "ruby" {
+            format!("{}-{}", e.number, e.platform)
+        } else {
+            e.number.clone()
+        }
+    };
+    let mut entries_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in entries {
+        *entries_of.entry(key_of(e)).or_default() += 1;
+    }
     let mut version_map = serde_json::Map::new();
     for e in entries {
         let mut ver = serde_json::Map::new();
         ver.insert("name".into(), name.into());
         ver.insert("number".into(), e.number.clone().into());
         ver.insert("platform".into(), e.platform.clone().into());
+        ver.insert("version_ref".into(), e.version_ref.clone().into());
+        if let Some(id) = e.version_id {
+            ver.insert("version_id".into(), id.into());
+        }
         if let Some(ref s) = e.summary {
             ver.insert("summary".into(), s.clone().into());
         }
@@ -679,7 +710,13 @@ pub fn build_gem_info_json(name: &str, entries: &[RubyGemsVersionEntry]) -> serd
         ver.insert("version_downloads".into(), 0.into());
         ver.insert("gem_uri".into(), e.gem_uri.clone().into());
 
-        version_map.insert(e.number.clone(), serde_json::Value::Object(ver));
+        // A stored number can be any text. One that reads like a key with an id
+        // gets its own id as well, so that no key with an id is a plain one.
+        let mut key = key_of(e);
+        if entries_of[&key] > 1 || key.contains("?version_id=") {
+            key = format!("{key}?version_id={}", e.id);
+        }
+        version_map.insert(key, serde_json::Value::Object(ver));
     }
 
     serde_json::json!({
@@ -1421,6 +1458,9 @@ dependencies:
     #[test]
     fn test_build_gem_info_json() {
         let entries = vec![RubyGemsVersionEntry {
+            id: 1,
+            version_ref: "1.0.0".into(),
+            version_id: None,
             number: "1.0.0".into(),
             platform: "ruby".into(),
             summary: Some("A gem".into()),
@@ -1428,7 +1468,6 @@ dependencies:
             homepage: Some("https://example.com".into()),
             license: Some("MIT".into()),
             sha256: Some("abc123".into()),
-            download_url: "https://example.com/dl".into(),
             gem_uri: "https://example.com/gems/x-1.0.0.gem".into(),
             created_at: "2024-01-01".into(),
         }];
@@ -1443,6 +1482,58 @@ dependencies:
         assert_eq!(v1["number"], "1.0.0");
         assert_eq!(v1["summary"], "A gem");
         assert_eq!(v1["sha"], "abc123");
+    }
+
+    #[test]
+    fn gem_info_lists_every_platform_build_of_one_number() {
+        let build = |id: i64, number: &str, platform: &str| RubyGemsVersionEntry {
+            id,
+            version_ref: format!("{number}-{platform}"),
+            version_id: None,
+            number: number.into(),
+            platform: platform.into(),
+            summary: None,
+            description: None,
+            homepage: None,
+            license: None,
+            sha256: None,
+            gem_uri: format!("https://example.com/gems/x-{number}-{platform}.gem"),
+            created_at: "2024-01-01".into(),
+        };
+
+        let json = build_gem_info_json(
+            "x",
+            &[
+                build(1, "2.0.0", "java"),
+                build(2, "1.0.0", "x86_64-linux"),
+                build(3, "1.0.0", "ruby"),
+                build(4, "1.0.0", "java"),
+                build(5, "1.0.0-java", "ruby"),
+                build(6, "1.0.0-java?version_id=4", "ruby"),
+                build(7, "id:4", "ruby"),
+            ],
+        );
+
+        let mut platforms: Vec<(&str, &str)> = json["versions"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, build)| (key.as_str(), build["platform"].as_str().unwrap()))
+            .collect();
+        platforms.sort_unstable();
+        assert_eq!(
+            platforms,
+            [
+                ("1.0.0", "ruby"),
+                ("1.0.0-java?version_id=4", "java"),
+                ("1.0.0-java?version_id=4?version_id=6", "ruby"),
+                ("1.0.0-java?version_id=5", "ruby"),
+                ("1.0.0-x86_64-linux", "x86_64-linux"),
+                ("2.0.0", "java"),
+                ("id:4", "ruby"),
+            ],
+            "{json}"
+        );
     }
 
     #[test]

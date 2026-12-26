@@ -2481,7 +2481,7 @@ fast = ["dep:rand"]
             "default_features": false,
             "target": null,
             "kind": "normal",
-            "registry": null,
+            "registry": "https://github.com/rust-lang/crates.io-index",
             "package": null,
         }),
         "index entry: {entry}"
@@ -2506,6 +2506,344 @@ fast = ["dep:rand"]
 
     assert_eq!(entry["links"], "openssl");
     assert_eq!(entry["rust_version"], "1.70");
+}
+
+/// One `.crate`, published through the generic route.
+async fn publish_crate(base: &str, token: &str, name: &str, dependencies: &str) -> StatusCode {
+    let manifest = format!(
+        "[package]\nname = {name:?}\nversion = \"1.0.0\"\n\n[dependencies]\n{dependencies}"
+    );
+    let path = format!("{name}-1.0.0/Cargo.toml");
+    reqwest::Client::new()
+        .post(package_url(base, &["cargo", "publish"]))
+        .bearer_auth(token)
+        .header(
+            reqwest::header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}-1.0.0.crate\""),
+        )
+        .body(tar_gz(&[(path.as_str(), manifest.as_bytes())]))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// The `registry` of every dependency in the index entry of `path`.
+async fn index_registries(base: &str, path: &[&str]) -> serde_json::Value {
+    let mut segments = vec!["cargo", "index"];
+    segments.extend(path);
+    let answer = reqwest::get(package_url(base, &segments)).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK, "{path:?}");
+    let body = answer.text().await.unwrap();
+    let entry: serde_json::Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+    entry["deps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|dep| {
+            (
+                dep["name"].as_str().unwrap().to_owned(),
+                dep["registry"].clone(),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+const CRATES_IO: &str = "https://github.com/rust-lang/crates.io-index";
+
+/// `Cargo.toml` and the index mean opposite things by saying nothing: a
+/// dependency without a registry is from crates.io in the one and from this
+/// very registry in the other. Copied over as it was, `cfg-if` was looked for
+/// here, and no crate with a dependency could be used (card_331a10786219).
+#[tokio::test]
+async fn cargo_index_says_which_registry_a_dependency_is_from() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "matrix-owner", "matrix-owner@example.com").await;
+    create_repo(&base, &token, "matrix-repo").await;
+
+    let own = format!(
+        "sparse+{}/api/v1/repos/matrix-owner/matrix-repo/packages/cargo/index/",
+        base.trim_end_matches('/')
+    );
+    let elsewhere = "sparse+https://crates.example.com/index/";
+    let dependencies = format!(
+        "cfg-if = \"1\"\n\
+         sibling = {{ version = \"1\", registry-index = {own:?} }}\n\
+         stranger = {{ version = \"1\", registry-index = {elsewhere:?} }}\n"
+    );
+    assert_eq!(
+        publish_crate(&base, &token, "matrix-registries", &dependencies).await,
+        StatusCode::CREATED
+    );
+
+    assert_eq!(
+        index_registries(&base, &["ma", "tr", "matrix-registries"]).await,
+        serde_json::json!({
+            "cfg-if": CRATES_IO,
+            "sibling": null,
+            "stranger": elsewhere,
+        })
+    );
+}
+
+/// The registry's address changes: a new domain, a renamed repository. What
+/// `cargo publish` said was from the same registry still is.
+#[tokio::test]
+async fn cargo_index_keeps_its_own_dependencies_when_its_address_changes() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "matrix-owner", "matrix-owner@example.com").await;
+    create_repo(&base, &token, "matrix-repo").await;
+
+    let former = "sparse+https://git.former.example/api/v1/repos/old/name/packages/cargo/index/";
+    let manifest = format!(
+        "[package]\nname = \"matrix-moved\"\nversion = \"1.0.0\"\n\n[dependencies]\n\
+         cfg-if = \"1\"\n\
+         renamed = {{ package = \"sibling\", version = \"1\", registry-index = {former:?} }}\n"
+    );
+    let archive = tar_gz(&[("matrix-moved-1.0.0/Cargo.toml", manifest.as_bytes())]);
+    // What cargo itself makes of that manifest for the registry it publishes to.
+    let dep = |name: &str, alias: Option<&str>, registry: Option<&str>| {
+        serde_json::json!({
+            "name": name, "version_req": "^1", "features": [], "optional": false,
+            "default_features": true, "target": null, "kind": "normal",
+            "registry": registry, "explicit_name_in_toml": alias,
+        })
+    };
+    let metadata = serde_json::json!({
+        "name": "matrix-moved",
+        "vers": "1.0.0",
+        "deps": [dep("cfg-if", None, Some(CRATES_IO)), dep("sibling", Some("renamed"), None)],
+        "features": {},
+        "authors": [],
+        "links": null,
+    })
+    .to_string();
+    let mut frame = Vec::new();
+    for block in [metadata.as_bytes(), archive.as_slice()] {
+        frame.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        frame.extend_from_slice(block);
+    }
+    let published = reqwest::Client::new()
+        .put(route_url(
+            &base,
+            "/api/v1/repos/matrix-owner/matrix-repo/packages/cargo/api/v1/crates/new",
+        ))
+        .header(reqwest::header::AUTHORIZATION, token)
+        .body(frame)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(published.status(), StatusCode::OK);
+
+    assert_eq!(
+        index_registries(&base, &["ma", "tr", "matrix-moved"]).await,
+        serde_json::json!({ "cfg-if": CRATES_IO, "renamed": null })
+    );
+}
+
+/// Cargo asks for every crate in lower case and takes the real spelling from
+/// the entry. The path has room for one crate, so a second one that differs in
+/// case only is refused, as crates.io refuses it.
+#[tokio::test]
+async fn cargo_finds_a_crate_with_capitals_in_its_name() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "matrix-owner", "matrix-owner@example.com").await;
+    create_repo(&base, &token, "matrix-repo").await;
+    assert_eq!(
+        publish_crate(&base, &token, "MixedCase", "").await,
+        StatusCode::CREATED
+    );
+
+    let found = reqwest::get(package_url(
+        &base,
+        &["cargo", "index", "mi", "xe", "mixedcase"],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(found.status(), StatusCode::OK, "the path cargo asks for");
+    let line = found.text().await.unwrap();
+    let entry: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(entry["name"], "MixedCase", "{entry}");
+
+    assert_eq!(
+        publish_crate(&base, &token, "mixedcase", "").await,
+        StatusCode::CONFLICT,
+        "a second crate at the same index path"
+    );
+}
+
+/// The names of every package a registry lists.
+async fn listed_packages(base: &str, package_type: &str) -> Vec<String> {
+    let answer: serde_json::Value = reqwest::get(package_url(base, &[package_type, "list"]))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let packages = answer.as_array().or_else(|| answer["packages"].as_array());
+    packages
+        .unwrap_or_else(|| panic!("no list of packages: {answer}"))
+        .iter()
+        .map(|package| package["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// NuGet ids are one whatever their case. A release whose nuspec spells the id
+/// otherwise used to found a second package, and the lowercase index a client
+/// reads then showed the versions of one of the two (card_a48dd90ec1c0).
+#[tokio::test]
+async fn a_nuget_id_in_another_case_is_the_same_package() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "matrix-owner", "matrix-owner@example.com").await;
+    create_repo(&base, &token, "matrix-repo").await;
+    let client = reqwest::Client::new();
+    publish_nuget_version(&client, &base, &token, "Demo.Lib", "1.0.0").await;
+    publish_nuget_version(&client, &base, &token, "demo.lib", "2.0.0").await;
+
+    let index: serde_json::Value = client
+        .get(package_url(
+            &base,
+            &["nuget", "package", "demo.lib", "index.json"],
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(index["versions"], serde_json::json!(["1.0.0", "2.0.0"]));
+    for version in ["1.0.0", "2.0.0"] {
+        let file = format!("demo.lib.{version}.nupkg");
+        let content = client
+            .get(package_url(
+                &base,
+                &["nuget", "package", "demo.lib", version, &file],
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(content.status(), StatusCode::OK, "{version}");
+    }
+    assert_eq!(listed_packages(&base, "nuget").await, ["Demo.Lib"]);
+
+    let again = send_nuget_version(&client, &base, &token, "DEMO.LIB", "1.0.0").await;
+    assert_eq!(
+        again.status(),
+        StatusCode::CONFLICT,
+        "a published version was published again under another case"
+    );
+}
+
+/// A registry from before names had keys may hold one id twice. Nothing of it is
+/// lost: a client is offered the versions of both, the package list shows both,
+/// and a deletion stays in the package it names.
+#[tokio::test]
+async fn two_spellings_of_one_nuget_id_from_before_are_offered_together() {
+    use rg_db::sea_orm::ConnectionTrait;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "matrix-owner", "matrix-owner@example.com").await;
+    create_repo(&base, &token, "matrix-repo").await;
+    let client = reqwest::Client::new();
+    publish_nuget_version(&client, &base, &token, "Demo.Lib", "1.0.0").await;
+    publish_nuget_version(&client, &base, &token, "Second", "1.0.0").await;
+    publish_nuget_version(&client, &base, &token, "Second", "2.0.0").await;
+    db.execute_unprepared(
+        "UPDATE packages SET name = 'demo.lib', protocol_name_key = NULL WHERE name = 'Second'",
+    )
+    .await
+    .unwrap();
+
+    let offered = || async {
+        let index: serde_json::Value = client
+            .get(package_url(
+                &base,
+                &["nuget", "package", "demo.lib", "index.json"],
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        index["versions"].clone()
+    };
+    assert_eq!(offered().await, serde_json::json!(["1.0.0", "2.0.0"]));
+    let search = search_nuget(&client, &base, &[]).await;
+    assert_eq!(search["totalHits"], 1, "{search}");
+    assert_eq!(search["data"][0]["id"], "Demo.Lib", "{search}");
+    assert_eq!(
+        search["data"][0]["versions"].as_array().unwrap().len(),
+        2,
+        "{search}"
+    );
+    let versions = autocomplete_nuget(&client, &base, &[("id", "demo.lib")]).await;
+    assert_eq!(versions["data"], serde_json::json!(["1.0.0", "2.0.0"]));
+    let mut listed = listed_packages(&base, "nuget").await;
+    listed.sort_unstable();
+    assert_eq!(listed, ["Demo.Lib", "demo.lib"]);
+
+    let delete = |version: &'static str| {
+        client
+            .delete(package_url(&base, &["nuget", "demo.lib", version]))
+            .bearer_auth(&token)
+            .send()
+    };
+    assert_eq!(
+        delete("1.0.0").await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        delete("1.0.0").await.unwrap().status(),
+        StatusCode::NOT_FOUND,
+        "a repeated deletion went on to the other package"
+    );
+    assert_eq!(offered().await, serde_json::json!(["1.0.0", "2.0.0"]));
+}
+
+/// PEP 503: `Demo_Lib`, `demo-lib` and `demo.lib` are one project, and pip asks
+/// for the normalized name whichever of them a distribution carries.
+#[tokio::test]
+async fn a_pypi_project_in_another_spelling_is_the_same_project() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "matrix-owner", "matrix-owner@example.com").await;
+    create_repo(&base, &token, "matrix-repo").await;
+    let client = reqwest::Client::new();
+    for (name, version) in [("Demo_Lib", "1.0.0"), ("demo-lib", "2.0.0")] {
+        let metadata = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n");
+        let published = client
+            .post(package_url(&base, &["pypi", "publish"]))
+            .bearer_auth(&token)
+            .header(
+                reqwest::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"demo_lib-{version}-py3-none-any.whl\""),
+            )
+            .body(zip_archive(&[(
+                &format!("demo_lib-{version}.dist-info/METADATA"),
+                metadata.as_bytes(),
+            )]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(published.status(), StatusCode::CREATED, "{name} {version}");
+    }
+
+    let page = client
+        .get(package_url(&base, &["pypi", "simple", "demo-lib", ""]))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for version in ["1.0.0", "2.0.0"] {
+        assert!(
+            page.contains(&format!("demo_lib-{version}-py3-none-any.whl")),
+            "{version} is missing from the project's page: {page}"
+        );
+    }
+    assert_eq!(listed_packages(&base, "pypi").await, ["Demo_Lib"]);
 }
 
 /// npm's resolver reads the abbreviated document and nothing else — it never
@@ -6396,4 +6734,419 @@ async fn rubygems_publish_uses_canonical_version_identity_within_each_platform()
         info.lines().any(|line| line.starts_with("1.0.0-java ")),
         "the java release disappeared from the compact index: {info}"
     );
+}
+
+/// A repository holding builds of one version of `matrix-multi`, each pushed
+/// the way `gem push` sends it.
+struct GemBuilds {
+    base: String,
+    db: sea_orm::DatabaseConnection,
+    token: String,
+    client: reqwest::Client,
+}
+
+impl GemBuilds {
+    async fn pushed(platforms: &[&str]) -> Self {
+        let (base, db) = spawn_test_app_with_db().await;
+        let (token, _) = register_full(&base, "matrix-owner", "matrix-owner@example.com").await;
+        create_repo(&base, &token, "matrix-repo").await;
+        let builds = Self {
+            base,
+            db,
+            token,
+            client: reqwest::Client::new(),
+        };
+        for platform in platforms {
+            builds.push(platform).await;
+        }
+        builds
+    }
+
+    /// The `.gem` of one platform; its bytes differ from every other build's.
+    fn gem(platform: &str) -> Vec<u8> {
+        let metadata = format!(
+            "name: matrix-multi\nversion: 1.0.0\nplatform: {platform}\nsummary: built for {platform}\n"
+        );
+        tar_archive(&[("metadata.gz", &gzip(metadata.as_bytes()))])
+    }
+
+    fn filename(platform: &str) -> String {
+        match platform {
+            "ruby" => "matrix-multi-1.0.0.gem".to_string(),
+            native => format!("matrix-multi-1.0.0-{native}.gem"),
+        }
+    }
+
+    async fn push(&self, platform: &str) {
+        self.push_file(Self::gem(platform), platform).await;
+    }
+
+    async fn push_file(&self, gem: Vec<u8>, platform: &str) {
+        let pushed = self
+            .client
+            .post(route_url(
+                &self.base,
+                "/api/v1/repos/matrix-owner/matrix-repo/packages/rubygems/api/v1/gems",
+            ))
+            .header(reqwest::header::AUTHORIZATION, self.token.clone())
+            .body(gem)
+            .send()
+            .await
+            .unwrap();
+        let status = pushed.status();
+        let said = pushed.text().await.unwrap();
+        assert_eq!(status, StatusCode::CREATED, "push of {platform}: {said}");
+    }
+
+    /// The download `gem install` makes for one platform.
+    async fn download(&self, platform: &str) -> (StatusCode, Vec<u8>) {
+        let response = self
+            .client
+            .get(package_url(
+                &self.base,
+                &["rubygems", "gems", &Self::filename(platform)],
+            ))
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.bytes().await.unwrap().to_vec())
+    }
+
+    async fn assert_served(&self, platform: &str, when: &str) {
+        let (status, body) = self.download(platform).await;
+        assert_eq!(status, StatusCode::OK, "the {platform} build {when}");
+        assert!(
+            body == Self::gem(platform),
+            "the {platform} build {when} is not the file that was pushed"
+        );
+    }
+
+    async fn delete(&self, version: &str) -> (StatusCode, String) {
+        let response = self
+            .client
+            .delete(package_url(
+                &self.base,
+                &["rubygems", "matrix-multi", version],
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.text().await.unwrap())
+    }
+
+    async fn compact_index(&self) -> String {
+        self.client
+            .get(package_url(
+                &self.base,
+                &["rubygems", "info", "matrix-multi"],
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    }
+
+    async fn gem_info(&self) -> serde_json::Value {
+        self.client
+            .get(package_url(
+                &self.base,
+                &["rubygems", "api", "v1", "gems", "matrix-multi.json"],
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+}
+
+/// A gem with native code is published once per platform, all under one version
+/// number. Every one of those files is somebody's install.
+#[tokio::test]
+async fn every_build_of_a_gem_version_can_be_downloaded() {
+    let gems = GemBuilds::pushed(&["ruby", "x86_64-linux", "java"]).await;
+
+    for platform in ["ruby", "x86_64-linux", "java"] {
+        gems.assert_served(platform, "beside its siblings").await;
+    }
+
+    let info = gems.gem_info().await;
+    let mut advertised: Vec<&str> = info["versions"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|build| build["platform"].as_str().unwrap())
+        .collect();
+    advertised.sort_unstable();
+    assert_eq!(
+        advertised,
+        ["java", "ruby", "x86_64-linux"],
+        "a build is missing from the gem's own page: {info}"
+    );
+}
+
+/// Deleting the pure-Ruby build used to take the whole `1.0.0` directory with
+/// it: the native build stayed listed, and its file was gone for good.
+#[tokio::test]
+async fn deleting_the_ruby_build_of_a_gem_keeps_the_native_one() {
+    let gems = GemBuilds::pushed(&["ruby", "x86_64-linux"]).await;
+
+    let (status, said) = gems.delete("1.0.0").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+
+    assert_eq!(gems.download("ruby").await.0, StatusCode::NOT_FOUND);
+    gems.assert_served("x86_64-linux", "after the ruby build was deleted")
+        .await;
+    let index = gems.compact_index().await;
+    assert!(
+        index.contains("1.0.0-x86_64-linux ") && !index.contains("1.0.0 "),
+        "{index}"
+    );
+}
+
+/// The other direction, at the address RubyGems itself spells the build with.
+#[tokio::test]
+async fn deleting_a_native_build_of_a_gem_keeps_the_ruby_one() {
+    let gems = GemBuilds::pushed(&["ruby", "x86_64-linux"]).await;
+
+    let (status, said) = gems.delete("1.0.0-x86_64-linux").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+
+    assert_eq!(gems.download("x86_64-linux").await.0, StatusCode::NOT_FOUND);
+    gems.assert_served("ruby", "after the native build was deleted")
+        .await;
+
+    // The address is free again, and only that one.
+    gems.push("x86_64-linux").await;
+    gems.assert_served("x86_64-linux", "pushed again").await;
+    gems.assert_served("ruby", "after its sibling came back")
+        .await;
+}
+
+/// A number that names no pure-Ruby build does not pick a native one to
+/// destroy. That is also what a retried `DELETE` of the ruby build looks like.
+#[tokio::test]
+async fn a_bare_number_never_deletes_a_native_build() {
+    let gems = GemBuilds::pushed(&["ruby", "java", "x86_64-linux"]).await;
+
+    let (status, said) = gems.delete("1.0.0").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+
+    let (status, said) = gems.delete("1.0.0").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert!(
+        said.contains("1.0.0-java") && said.contains("1.0.0-x86_64-linux"),
+        "the refusal has to say how the builds are addressed: {said}"
+    );
+    for platform in ["java", "x86_64-linux"] {
+        gems.assert_served(platform, "after a repeated delete of the ruby build")
+            .await;
+    }
+
+    gems.delete("1.0.0-java").await;
+    let (status, said) = gems.delete("1.0.0").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    gems.assert_served("x86_64-linux", "as the last build left")
+        .await;
+}
+
+/// Yank reaches the build it names and leaves its siblings on offer.
+#[tokio::test]
+async fn yanking_one_build_of_a_gem_keeps_the_others_on_offer() {
+    let gems = GemBuilds::pushed(&["ruby", "x86_64-linux"]).await;
+
+    let yanked = gems
+        .client
+        .patch(package_url(
+            &gems.base,
+            &["rubygems", "matrix-multi", "1.0.0-x86_64-linux", "yank"],
+        ))
+        .bearer_auth(&gems.token)
+        .json(&serde_json::json!({ "yank": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(yanked.status(), StatusCode::OK);
+
+    let index = gems.compact_index().await;
+    assert!(
+        index.contains("1.0.0 ") && !index.contains("1.0.0-x86_64-linux"),
+        "{index}"
+    );
+}
+
+/// A dash may be part of a gem's number, so `1.0.0-java` is one release as a
+/// number and another as `1.0.0` built for `java`. And a number stored before
+/// numbers were checked can be any text at all, also one that looks like the way
+/// to name another build. Each address the gem's page gives out opens the build
+/// it stands beside, with every build present.
+#[tokio::test]
+async fn every_address_of_a_gem_build_is_that_builds_own() {
+    let gems = GemBuilds::pushed(&[]).await;
+    for (number, platform) in [
+        ("1.0.0-java", "ruby"),
+        ("1.0.0", "java"),
+        ("1.0.0", "ruby"),
+        ("9.9.9", "ruby"),
+    ] {
+        let metadata = format!(
+            "name: matrix-multi\nversion: {number}\nplatform: {platform}\nsummary: {number}\n"
+        );
+        gems.push_file(
+            tar_archive(&[("metadata.gz", &gzip(metadata.as_bytes()))]),
+            platform,
+        )
+        .await;
+    }
+    let read = |url: reqwest::Url| {
+        let client = gems.client.clone();
+        async move {
+            let answer = client.get(url).send().await.unwrap();
+            let status = answer.status();
+            let body: serde_json::Value = answer.json().await.unwrap_or_default();
+            (status, body)
+        }
+    };
+    let page = || read(package_url(&gems.base, &["rubygems", "matrix-multi"]));
+    let id_of = |listed: &serde_json::Value, number: &str, file: &str| {
+        listed["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|version| version["version"] == number && version["files"][0]["filename"] == file)
+            .unwrap_or_else(|| panic!("no {number} with {file}: {listed}"))["id"]
+            .as_i64()
+            .unwrap()
+    };
+
+    let (_, listed) = page().await;
+    let java = id_of(&listed, "1.0.0", "matrix-multi-1.0.0-java.gem");
+    let ruby = id_of(&listed, "1.0.0", "matrix-multi-1.0.0.gem");
+    gems.db
+        .execute_unprepared(&format!(
+            "UPDATE package_versions SET version = 'id:{java}', protocol_version_key = NULL \
+             WHERE version = '9.9.9'"
+        ))
+        .await
+        .unwrap();
+
+    let (_, listed) = page().await;
+    let builds = listed["versions"].as_array().unwrap().clone();
+    assert_eq!(builds.len(), 4, "{listed}");
+    // What the page says names a build, as a request spells it.
+    let address = |build: &serde_json::Value, tail: &[&str]| {
+        let mut segments = vec!["rubygems", "matrix-multi"];
+        segments.push(build["version_ref"].as_str().unwrap());
+        segments.extend(tail);
+        let mut url = package_url(&gems.base, &segments);
+        if let Some(id) = build["version_id"].as_i64() {
+            url.query_pairs_mut()
+                .append_pair("version_id", &id.to_string());
+        }
+        url
+    };
+
+    let info = gems.gem_info().await;
+    let told = info["versions"].as_object().unwrap();
+    assert_eq!(
+        told.len(),
+        4,
+        "a build is missing from the gem's own page: {info}"
+    );
+    for build in told.values() {
+        let url = address(build, &[]);
+        let (status, found) = read(url.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{url}: {found}");
+        assert_eq!(found["version"], build["number"], "{url}");
+    }
+
+    for build in &builds {
+        let url = address(build, &[]);
+        let (status, found) = read(url.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{url}: {found}");
+        for told in ["id", "version_ref", "version_id"] {
+            assert_eq!(found[told], build[told], "{told} of {url}");
+        }
+
+        let file = build["files"][0]["filename"].as_str().unwrap();
+        let bytes = gems
+            .client
+            .get(address(build, &[file]))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            build["files"][0]["sha256"].as_str().unwrap(),
+            hex::encode(sha2::Sha256::digest(&bytes)),
+            "{url} downloads another build's {file}"
+        );
+
+        for yank in [true, false] {
+            let yanked = gems
+                .client
+                .patch(address(build, &["yank"]))
+                .bearer_auth(&gems.token)
+                .json(&serde_json::json!({ "yank": yank }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(yanked.status(), StatusCode::OK, "{url}");
+            let (_, listed) = page().await;
+            for version in listed["versions"].as_array().unwrap() {
+                assert_eq!(
+                    version["is_yanked"].as_bool().unwrap(),
+                    yank && version["id"] == build["id"],
+                    "yank={yank} of {url}: {version}"
+                );
+            }
+        }
+    }
+
+    // Two builds are `1.0.0-java`. Without an id neither is chosen, and an id
+    // that is not one of the two is nothing to fall back from.
+    let shared = package_url(&gems.base, &["rubygems", "matrix-multi", "1.0.0-java"]);
+    let mut wrong = vec![(shared.clone(), StatusCode::CONFLICT)];
+    for id in [ruby, i64::MAX] {
+        let mut url = shared.clone();
+        url.query_pairs_mut()
+            .append_pair("version_id", &id.to_string());
+        wrong.push((url, StatusCode::NOT_FOUND));
+    }
+    for (url, refusal) in wrong {
+        assert_eq!(read(url.clone()).await.0, refusal, "{url}");
+        let deleted = gems
+            .client
+            .delete(url.clone())
+            .bearer_auth(&gems.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), refusal, "DELETE {url}");
+    }
+
+    for (gone, build) in builds.iter().enumerate() {
+        let url = address(build, &[]);
+        let deleted = gems
+            .client
+            .delete(url.clone())
+            .bearer_auth(&gems.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT, "{url}");
+        let (_, listed) = page().await;
+        let left = listed["versions"].as_array().unwrap();
+        assert!(
+            left.iter().all(|version| version["id"] != build["id"]),
+            "{url} is still there"
+        );
+        assert_eq!(left.len(), builds.len() - gone - 1, "{url}: {listed}");
+    }
 }

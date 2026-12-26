@@ -577,7 +577,7 @@ fn is_gitlab_file_path(path: &str) -> bool {
 /// — except a package file, whose address ends in `download`, and whose link
 /// name is then the better guess. The link's name is a title (`Linux
 /// binary`), not a file name, and is only the fallback.
-fn link_filename(link: &GitLabReleaseLink) -> String {
+pub(crate) fn link_filename(link: &GitLabReleaseLink) -> String {
     reqwest::Url::parse(&link.url)
         .ok()
         .and_then(|url| {

@@ -486,4 +486,26 @@ mod tests {
             );
         }
     }
+
+    /// What a remote says back is in the error of every caller that logs one,
+    /// so the credential is taken out where the output is read.
+    #[test]
+    fn a_password_the_remote_repeats_is_not_in_the_output() {
+        let credentials = GitCredentials::new(None, "hunter2-secret".to_string());
+        let git = GitCommandGateway::new().unwrap();
+        let output = credential_invocation(Some(&credentials))
+            .run(
+                &git,
+                &[
+                    "-c",
+                    "alias.refuse=!echo \"remote: bad token $PLOMBIR_GIT_GIT_PASSWORD\" >&2; false",
+                    "refuse",
+                ],
+                None,
+            )
+            .unwrap();
+        let error = output.ensure_success().unwrap_err().to_string();
+        assert!(error.contains("remote: bad token"), "{error}");
+        assert!(!error.contains("hunter2-secret"), "{error}");
+    }
 }

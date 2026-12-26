@@ -52,12 +52,8 @@ pub async fn exists_by_storage_path(
     db: &DatabaseConnection,
     storage_path: &str,
 ) -> anyhow::Result<bool> {
-    Ok(PackageFile::find()
-        .select_only()
-        .column(package_file::Column::Id)
-        .filter(package_file::Column::StoragePath.eq(storage_path))
-        .into_tuple::<i64>()
-        .one(db)
+    let named = Condition::all().add(package_file::Column::StoragePath.eq(storage_path));
+    Ok(crate::find_decided::<PackageFile>(db, named)
         .await
         .context("db: find package file by storage path")?
         .is_some())
@@ -174,14 +170,6 @@ pub async fn repo_usage(db: &DatabaseConnection, repo_id: i64) -> anyhow::Result
         "db: sum the package files of a repository",
     )
     .await
-}
-
-/// Find a file by id.
-pub async fn find_by_id(
-    db: &DatabaseConnection,
-    id: i64,
-) -> Result<Option<package_file::Model>, DbErr> {
-    PackageFile::find_by_id(id).one(db).await
 }
 
 /// Delete all files for a version.

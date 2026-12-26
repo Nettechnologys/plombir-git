@@ -5,6 +5,7 @@
   import { createT, formatDate } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import { askingAboutLeftAccess } from '#lib/leftAccess';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -168,22 +169,32 @@
   }
 
   async function removeCollaborator(collaborator: Collaborator) {
-    if (!(await confirmer.ask({
-      title: t('settings.collaborators.remove_confirm_title'),
-      message: t('settings.collaborators.remove_confirm', { user: collaboratorName(collaborator) }),
-      confirmLabel: t('common.remove'),
-    })))
-      return;
     const expectedOwner = owner;
     const expectedRepo = repo;
     const expectedRoute = routeGeneration;
+    const question = await askingAboutLeftAccess(
+      t,
+      {
+        title: t('settings.collaborators.remove_confirm_title'),
+        message: t('settings.collaborators.remove_confirm', { user: collaboratorName(collaborator) }),
+        confirmLabel: t('common.remove'),
+      },
+      () => collaborators.leftAccess(expectedOwner, expectedRepo, collaborator.user_id),
+    );
+    if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
+    if (!(await confirmer.ask(question))) return;
+    const withLeftAccess = confirmer.optionChecked;
     const key = rowKey(collaborator.id);
     if (!claimMutation(key)) return;
 
     try {
       error = '';
       success = '';
-      await collaborators.remove(expectedOwner, expectedRepo, collaborator.user_id);
+      if (withLeftAccess) {
+        await collaborators.removeWithLeftAccess(expectedOwner, expectedRepo, collaborator.user_id);
+      } else {
+        await collaborators.remove(expectedOwner, expectedRepo, collaborator.user_id);
+      }
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
       success = t('settings.collaborators.removed');
       await loadCollaborators(expectedOwner, expectedRepo);
@@ -271,6 +282,11 @@
                   <span class="user-name">{collaboratorName(collaborator)}</span>
                   {#if collaborator.display_name}
                     <span class="display-name">{collaborator.display_name}</span>
+                  {/if}
+                  {#if collaborator.bot_owner}
+                    <span class="display-name">
+                      {t('settings.collaborators.bot_of', { user: collaborator.bot_owner })}
+                    </span>
                   {/if}
                 </td>
                 <td>

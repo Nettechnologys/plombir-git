@@ -157,12 +157,16 @@ pub fn invalid_request(message: impl Into<String>) -> anyhow::Error {
 #[error("{message}")]
 pub struct Conflict {
     pub message: String,
+    /// The head of a pull request is not the commit the caller means. The HTTP
+    /// layer says so in `error.reason`: a client can show the new one and ask.
+    pub head_moved: bool,
 }
 
 impl Conflict {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            head_moved: false,
         }
     }
 }
@@ -170,6 +174,14 @@ impl Conflict {
 /// Shorthand for the `anyhow` form of [`Conflict`].
 pub fn conflict(message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(Conflict::new(message))
+}
+
+/// A [`Conflict`] over a pull request whose head has moved.
+pub fn head_moved(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Conflict {
+        message: message.into(),
+        head_moved: true,
+    })
 }
 
 /// A PR may retain a snapshot, but its private source no longer authorizes

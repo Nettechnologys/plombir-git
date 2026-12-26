@@ -49,6 +49,36 @@ async fn login_rejects_unknown_and_known_accounts_with_the_same_answer() {
     );
 }
 
+/// No password sent to the login form can open an account that signs in through
+/// an identity provider, so none of them is a guess at it: a stranger who knows
+/// the name must not be able to lock it (card_c478c7987695).
+#[tokio::test]
+async fn an_account_without_a_password_is_not_locked_by_the_login_form() {
+    let (base, db) = super::common::spawn_test_app_with_db().await;
+    let client = reqwest::Client::new();
+    let sso =
+        rg_db::ops::user_ops::create_user(&db, "enum_sso", "enum_sso@example.com", "", "Enum SSO")
+            .await
+            .expect("create an account that signs in through a provider");
+
+    let unknown = failed_login(&client, &base, "enum_nobody").await;
+    for login in ["enum_sso", "enum_sso@example.com"] {
+        for _ in 0..rg_core::auth::lockout::MAX_FAILED_PASSWORD_ATTEMPTS {
+            assert_eq!(failed_login(&client, &base, login).await, unknown);
+        }
+    }
+
+    let account = rg_db::ops::user_ops::find_by_id(&db, sso.id)
+        .await
+        .expect("load user")
+        .expect("user exists");
+    assert_eq!(
+        (account.login_attempts, account.locked_until),
+        (0, None),
+        "a stranger locked an account that has no password"
+    );
+}
+
 /// Drive an account into its brute-force lock without going through a door.
 async fn lock(db: &rg_db::DatabaseConnection, user_id: i64) {
     for _ in 0..rg_core::auth::lockout::MAX_FAILED_PASSWORD_ATTEMPTS {

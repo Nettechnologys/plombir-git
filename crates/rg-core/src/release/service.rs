@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
 
 use rg_db::{
-    entities::release::{ActiveModel as ReleaseActiveModel, Model as Release},
-    entities::release_asset::{ActiveModel as AssetActiveModel, Model as Asset},
+    entities::release::{self, ActiveModel as ReleaseActiveModel, Model as Release},
+    entities::release_asset::{self, ActiveModel as AssetActiveModel, Model as Asset},
 };
 
 use crate::blob_storage::{BlobKey, BlobStorage};
 use crate::db::DbPools;
-use crate::deletion_recovery;
+use crate::deletion_recovery::{self, row_deletion, RowDeletion};
 
 /// Refuse release fields the database would not hold the same way on every
 /// backend: the one-line ones are `VARCHAR(255)` on MySQL.
@@ -45,8 +45,9 @@ pub async fn create_release(
     is_prerelease: bool,
     _repo_path: &std::path::Path,
 ) -> Result<Release> {
-    create_release_published_at(
-        db,
+    let pools = db.owned();
+    let db = pools.read();
+    let row = release_row(
         repo_id,
         author_id,
         tag_name,
@@ -56,18 +57,39 @@ pub async fn create_release(
         is_draft,
         is_prerelease,
         Utc::now(),
-    )
-    .await
+    )?;
+
+    // Check for duplicate tag. This read is the fast path only — the row can
+    // still appear between here and the insert below, which is why the insert
+    // classifies its own failure rather than trusting this answer.
+    if rg_db::ops::release_ops::find_by_repo_and_tag(db, repo_id, tag_name)
+        .await?
+        .is_some()
+    {
+        return Err(tag_already_released(tag_name));
+    }
+    // Losing the `idx_releases_repo_tag_unique` race is the same outcome the
+    // read above reports, reached a moment later: someone else published the
+    // tag first. Only that one loss is folded — any other write failure stays
+    // an error.
+    let release = match rg_db::ops::release_ops::create(db, row).await {
+        Ok(release) => release,
+        Err(error) if rg_db::is_unique_violation_anyhow(&error) => {
+            return Err(tag_already_released(tag_name))
+        }
+        Err(error) => return Err(error),
+    };
+    announce_created(&pools, &release).await;
+    Ok(release)
 }
 
-/// Create a release dated `published_at` rather than now — a release an
-/// import brings over keeps the date its source published it on
-/// (card_68e006f5a39c). The release list is ordered by this date, so a release
-/// dated by when the import ran would sort by the order the source listed
-/// them in, which is newest first: the latest release at the bottom.
+/// The row of a new release dated `published_at` — now, or for one an import
+/// brings over the date its source published it on (card_68e006f5a39c). The
+/// release list is ordered by this date, so a release dated by when the import
+/// ran would sort by the order the source listed them in, which is newest
+/// first: the latest release at the bottom.
 #[allow(clippy::too_many_arguments)]
-pub async fn create_release_published_at(
-    db: &impl crate::db::DbPools,
+pub(crate) fn release_row(
     repo_id: i64,
     author_id: i64,
     tag_name: &str,
@@ -77,10 +99,7 @@ pub async fn create_release_published_at(
     is_draft: bool,
     is_prerelease: bool,
     published_at: chrono::DateTime<Utc>,
-) -> Result<Release> {
-    let pools = db.owned();
-    let db = pools.read();
-    // Validate inputs
+) -> Result<ReleaseActiveModel> {
     if tag_name.is_empty() {
         return Err(crate::error::invalid_request("tag_name cannot be empty"));
     }
@@ -88,28 +107,7 @@ pub async fn create_release_published_at(
         return Err(crate::error::invalid_request("title cannot be empty"));
     }
     check_release_lengths(tag_name, title, body, target_commitish)?;
-
-    // The one answer both the pre-read and a losing insert give, so a caller
-    // cannot tell which of the two noticed — and so no constraint text leaks.
-    //
-    // `Conflict`, not `InvalidRequest`: the tag is well-formed (the empty-tag
-    // check above is the request's own fault and stays a 400) and an existing
-    // release refuses it. Editing the request cannot help; publishing under
-    // another tag, or deleting that release, can.
-    let already_exists =
-        || crate::error::conflict(format!("release with tag '{tag_name}' already exists"));
-
-    // Check for duplicate tag. This read is the fast path only — the row can
-    // still appear between here and the insert below, which is why the insert
-    // classifies its own failure rather than trusting this answer.
-    if rg_db::ops::release_ops::find_by_repo_and_tag(db, repo_id, tag_name)
-        .await?
-        .is_some()
-    {
-        return Err(already_exists());
-    }
-
-    let model = ReleaseActiveModel {
+    Ok(ReleaseActiveModel {
         repo_id: Set(repo_id),
         author_id: Set(Some(author_id)),
         tag_name: Set(tag_name.to_string()),
@@ -121,19 +119,23 @@ pub async fn create_release_published_at(
         created_at: Set(published_at),
         updated_at: Set(published_at),
         ..Default::default()
-    };
+    })
+}
 
-    // Losing the `idx_releases_repo_tag_unique` race is the same outcome the
-    // read above reports, reached a moment later: someone else published the
-    // tag first. Only that one loss is folded — any other write failure stays
-    // an error.
-    let release = match rg_db::ops::release_ops::create(db, model).await {
-        Ok(release) => release,
-        Err(error) if rg_db::is_unique_violation_anyhow(&error) => return Err(already_exists()),
-        Err(error) => return Err(error),
-    };
+/// The one answer to a tag that has a release, whether a read or a losing
+/// insert noticed — so a caller cannot tell which, and no constraint text
+/// leaks.
+///
+/// `Conflict`, not `InvalidRequest`: the tag is well-formed (an empty one is
+/// the request's own fault and stays a 400) and an existing release refuses it.
+/// Editing the request cannot help; publishing under another tag, or deleting
+/// that release, can.
+pub(crate) fn tag_already_released(tag_name: &str) -> anyhow::Error {
+    crate::error::conflict(format!("release with tag '{tag_name}' already exists"))
+}
 
-    // Trigger release.created webhook
+/// Tell the repository's webhooks about a release that was just created.
+pub(crate) async fn announce_created(pools: &crate::db::Db, release: &Release) {
     let payload = serde_json::json!({
         "id": release.id,
         "repo_id": release.repo_id,
@@ -145,12 +147,10 @@ pub async fn create_release_published_at(
         "author_id": release.author_id,
     });
     if let Err(e) =
-        crate::webhook::service::trigger_release_created(&pools, repo_id, &payload).await
+        crate::webhook::service::trigger_release_created(pools, release.repo_id, &payload).await
     {
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger release.created webhook");
     }
-
-    Ok(release)
 }
 
 /// Make sure the tag a release names exists in git, creating it at
@@ -288,6 +288,8 @@ pub async fn publish_release(
     .await
     {
         Ok(release) => Ok((release, created)),
+        // The release may be there, and then the tag is its own.
+        Err(error) if error.is::<rg_db::CommitOutcomeUnknown>() => Err(error),
         Err(error) => {
             if let Some(tag) = &created {
                 if let Err(undo) = crate::repo::refs::change_ref(
@@ -705,22 +707,24 @@ pub async fn delete_release(
     )
     .await?;
 
-    match rg_db::ops::release_ops::delete_by_id(db, id).await {
-        Ok(true) => {}
+    let deleted = rg_db::ops::release_ops::delete_by_id(db, id).await;
+    match row_deletion::<release::Entity>(db, id, deleted).await {
+        RowDeletion::Deleted(true) => {}
         // The lookup and this statement are separate, so a concurrent delete can
         // take the row in between. That request owns the deletion — it fires the
         // webhook and retires its own staging — so this one must not report a
         // success it did not perform. The staged blobs are still retired rather
         // than restored: the release row is gone either way, and putting the
         // bytes back would leave them with nothing pointing at them.
-        Ok(false) => {
+        RowDeletion::Deleted(false) => {
             staging.retire(storage, "release", release.id).await?;
             return Err(crate::error::not_found("release"));
         }
-        Err(error) => {
+        RowDeletion::Refused(error) => {
             staging.restore(storage, "release", release.id).await;
             return Err(error).context("failed to delete release metadata");
         }
+        RowDeletion::Undecided(error) => return Err(error),
     }
 
     // Trigger release.deleted webhook
@@ -1234,20 +1238,22 @@ pub async fn delete_asset(
     )
     .await?;
 
-    match rg_db::ops::release_ops::delete_asset_by_id(db, asset_id).await {
-        Ok(true) => {}
+    let deleted = rg_db::ops::release_ops::delete_asset_by_id(db, asset_id).await;
+    match row_deletion::<release_asset::Entity>(db, asset_id, deleted).await {
+        RowDeletion::Deleted(true) => {}
         // Same split as `delete_release`: a concurrent delete that took the row
         // between the lookup and this statement owns the deletion, so this call
         // reports `not_found` instead of a 204 it did not earn. The staged bytes
         // are retired anyway — the row they belonged to is gone.
-        Ok(false) => {
+        RowDeletion::Deleted(false) => {
             staging.retire(storage, "release asset", asset.id).await?;
             return Err(crate::error::not_found("release asset"));
         }
-        Err(error) => {
+        RowDeletion::Refused(error) => {
             staging.restore(storage, "release asset", asset.id).await;
             return Err(error).context("failed to delete release asset metadata");
         }
+        RowDeletion::Undecided(error) => return Err(error),
     }
 
     staging.retire(storage, "release asset", asset.id).await

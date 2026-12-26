@@ -252,6 +252,27 @@ const DECISIONS: &[(&str, &str, &str, &str)] = &[
          credential",
     ),
     (
+        "webhooks",
+        "created_by_id",
+        "SET NULL",
+        "card_1a06eda8bb7e: the repository's configuration, like a deploy key; the name is only \
+         there to say what somebody leaves",
+    ),
+    (
+        "mirrors",
+        "created_by_id",
+        "SET NULL",
+        "card_1a06eda8bb7e: the repository's configuration, like a deploy key; the name is only \
+         there to say what somebody leaves",
+    ),
+    (
+        "push_mirrors",
+        "created_by_id",
+        "SET NULL",
+        "card_1a06eda8bb7e: the repository's configuration, like a deploy key; the name is only \
+         there to say what somebody leaves",
+    ),
+    (
         "commit_statuses",
         "creator_id",
         "SET NULL",
@@ -318,6 +339,19 @@ const DECISIONS: &[(&str, &str, &str, &str)] = &[
         "card_b391e92474a0: a count of the runs a bot started on one UTC day, kept beside the \
          runs it counts, which outlive the bot the same way (agent_runs.bot_id); a few rows per \
          bot and day, which nothing reads once the day is over",
+    ),
+    (
+        "branch_pushes",
+        "pusher_id",
+        "NO FOREIGN KEY",
+        "card_1b189c69b5ec: who moved a branch of somebody's repository; the push stays theirs \
+         after they leave, so nobody else's approval is mistaken for theirs or theirs for nobody's",
+    ),
+    (
+        "branch_pushes",
+        "pusher_owner_id",
+        "NO FOREIGN KEY",
+        "card_1b189c69b5ec: whose bot pushed, kept because a deleted bot no longer says it",
     ),
     (
         "audit_log",
@@ -467,6 +501,8 @@ const USER_REFERENCE_COLUMN_NAMES: &[&str] = &[
     "enqueued_by_id",
     "owner_id",
     "push_by",
+    "pusher_id",
+    "pusher_owner_id",
     "requested_by_id",
     "resolved_by_id",
     "reviewer_id",

@@ -69,6 +69,14 @@ pub fn validate_refname(refname: &str) -> Result<(), RefNameError> {
     Ok(())
 }
 
+/// Whether `refname`, in full, is a branch or a tag: the only refs somebody may
+/// name to have built. The others are the server's own
+/// ([`crate::ref_advertisement::is_server_owned`]), or nothing a workflow is
+/// written for.
+pub fn is_branch_or_tag(refname: &str) -> bool {
+    refname.starts_with("refs/heads/") || refname.starts_with("refs/tags/")
+}
+
 /// Validate the short branch spelling accepted by Plombir Git's REST APIs.
 pub fn validate_branch_name(branch: &str) -> Result<(), RefNameError> {
     if branch.starts_with("refs/") {

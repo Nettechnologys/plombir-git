@@ -171,7 +171,9 @@ fn tool_probes() -> Vec<(&'static str, serde_json::Value)> {
         ),
         (
             "merge_pr",
-            with(serde_json::json!({ "number": 1, "strategy": "merge" })),
+            with(serde_json::json!({
+                "number": 1, "strategy": "merge", "head_sha": "0".repeat(40),
+            })),
         ),
         (
             "request_reviewers",

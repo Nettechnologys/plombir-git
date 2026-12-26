@@ -192,7 +192,7 @@ pub async fn maven_download(
         &request.repo,
         "maven",
         &pkg_name,
-        version,
+        version.as_str().into(),
         filename,
     )
     .await

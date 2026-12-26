@@ -512,6 +512,7 @@ async fn the_startup_pass_strips_a_legacy_webhook_url() {
             secret_encrypted: Set(None),
             active: Set(true),
             events: Set("push".to_string()),
+            created_by_id: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
         },

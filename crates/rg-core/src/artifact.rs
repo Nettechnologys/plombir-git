@@ -83,7 +83,11 @@ pub async fn publish_from_file(
             Ok(artifact)
         }
         Err(error) => {
-            cleanup_uncommitted_artifact(storage, &key, &publication_id, "metadata insert").await;
+            if !crate::deletion_recovery::left_for_recovery(&error, "CI artifact", &publication_id)
+            {
+                cleanup_uncommitted_artifact(storage, &key, &publication_id, "metadata insert")
+                    .await;
+            }
             Err(error).context("failed to persist CI artifact metadata")
         }
     }

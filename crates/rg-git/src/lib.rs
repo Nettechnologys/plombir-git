@@ -57,6 +57,7 @@ pub mod cli_gateway;
 pub mod credentials;
 pub mod invocation;
 pub mod io_timeout;
+pub mod kept_refs;
 pub mod maintenance;
 pub mod pkt_line;
 pub mod protocol;

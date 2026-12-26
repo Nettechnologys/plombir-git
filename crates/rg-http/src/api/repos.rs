@@ -76,6 +76,10 @@ impl TargetOwnerOrSelf for CreateRepoRequest {
     fn target_owner_or_self(&self) -> Option<&str> {
         self.org.as_deref()
     }
+
+    fn new_repo_name(&self) -> Option<&str> {
+        Some(&self.name)
+    }
 }
 
 /// Repository response (matches DB model fields exposed to API).
@@ -756,7 +760,7 @@ pub async fn unwatch_repo(
     responses(
         (status = 200, description = "Deleted", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
-        (status = 409, description = "Repository still has active CI pipelines, or is being moved or deleted right now", body = serde_json::Value),
+        (status = 409, description = "Repository still has active CI pipelines, or is being moved, deleted or imported into right now", body = serde_json::Value),
     ),
 )]
 pub async fn delete_repo_handler(
@@ -834,6 +838,11 @@ pub struct ForkRequest {
 impl TargetOwnerOrSelf for ForkRequest {
     fn target_owner_or_self(&self) -> Option<&str> {
         self.org.as_deref()
+    }
+
+    /// A fork keeps the name of its source.
+    fn new_repo_name(&self) -> Option<&str> {
+        None
     }
 
     fn from_empty_body() -> Option<Self> {
@@ -1029,7 +1038,7 @@ impl TargetOwner for TransferRequest {
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden (source not owned, or destination namespace is someone else's)", body = serde_json::Value),
-        (status = 409, description = "The destination namespace already holds a repository of that name, or the repository is being moved or deleted right now", body = serde_json::Value),
+        (status = 409, description = "The destination namespace already holds a repository of that name, or the repository is being moved, deleted or imported into right now", body = serde_json::Value),
     ),
 )]
 pub async fn transfer_repo_handler(
@@ -1152,7 +1161,7 @@ pub struct UpdateRepoRequest {
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
         (status = 404, description = "Repository not found", body = serde_json::Value),
-        (status = 409, description = "The namespace already holds a repository of that name, or the repository is being moved or deleted right now", body = serde_json::Value),
+        (status = 409, description = "The namespace already holds a repository of that name, or the repository is being moved, deleted or imported into right now", body = serde_json::Value),
     ),
 )]
 pub async fn update_repo_handler(
@@ -1179,6 +1188,15 @@ pub async fn update_repo_handler(
             return AppError::bad_request(e.to_string()).into_response();
         }
     }
+    // Before anything is written, so a refused rename leaves the other fields of
+    // the same patch alone too.
+    if let Some(new_name) = body.name.as_deref().filter(|new_name| *new_name != name) {
+        if let Err(refusal) =
+            super::repo_access::require_rename_to(&state, &repo, actor_id, new_name).await
+        {
+            return refusal.into_response();
+        }
+    }
     let audit_actor = match rg_core::audit::AuditActor::resolve(&state.db, actor_id).await {
         Ok(actor) => actor,
         Err(error) => return AppError::from(error).into_response(),
@@ -1201,6 +1219,7 @@ pub async fn update_repo_handler(
         Err(e) => return AppError::from(e).into_response(),
     };
     if updated.is_private != was_private {
+        state.notification_hub.access_changed();
         rg_core::audit::record(
             &state.db,
             &audit_actor,

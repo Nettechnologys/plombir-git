@@ -134,10 +134,48 @@ pub struct AttemptOrigin<'a> {
 /// is accepted only after a conditional lifecycle finalizer confirms the
 /// account is still open; an unavailable finalizer is an error, and a vanished
 /// account is a rejection.
+///
+/// An account with no password here is never struck: this door could not have
+/// opened it with any password, so a wrong one is no guess at it — and counting
+/// it let a stranger who knew the name lock its owner out of the identity
+/// provider's door as well (card_c478c7987695).
 pub async fn settle_password_attempt(
     db: &DatabaseConnection,
     user: Option<&User>,
     password_ok: bool,
+    origin: AttemptOrigin<'_>,
+) -> anyhow::Result<PasswordAttempt> {
+    let guessable = user.is_some_and(User::has_local_password);
+    settle(db, user, password_ok, guessable, origin).await
+}
+
+/// [`settle_password_attempt`] for a password the account's *directory* has
+/// just judged. The account has none here, and a wrong one is still a guess at
+/// the one it has there.
+pub async fn settle_directory_attempt(
+    db: &DatabaseConnection,
+    user: &User,
+    password_ok: bool,
+    origin: AttemptOrigin<'_>,
+) -> anyhow::Result<PasswordAttempt> {
+    settle(db, Some(user), password_ok, true, origin).await
+}
+
+/// Whether some password typed into the web login form could open this account:
+/// its own, or the one its directory checks. Only then is a wrong one a strike.
+pub fn login_form_can_open(user: &User) -> bool {
+    match user.auth_provider.as_str() {
+        "local" => user.has_local_password(),
+        "ldap" => true,
+        _ => false,
+    }
+}
+
+async fn settle(
+    db: &DatabaseConnection,
+    user: Option<&User>,
+    password_ok: bool,
+    guessable: bool,
     origin: AttemptOrigin<'_>,
 ) -> anyhow::Result<PasswordAttempt> {
     let now = Utc::now();
@@ -190,7 +228,7 @@ pub async fn settle_password_attempt(
         // `POST /users/login`: refusing a deactivated or already-locked account
         // says nothing about whether anybody is guessing, and counting those
         // would keep an account locked forever on its owner's own retries.
-        if !password_ok && !locked {
+        if !password_ok && !locked && guessable {
             locked = match user_ops::record_failed_login(db, user.id, MAX_FAILED_PASSWORD_ATTEMPTS)
                 .await
             {
@@ -244,5 +282,74 @@ pub async fn settle_password_attempt(
         Ok(PasswordAttempt::SecondFactorRequired)
     } else {
         Ok(PasswordAttempt::Rejected { locked })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        login_form_can_open, settle_directory_attempt, settle_password_attempt, AttemptOrigin,
+        PasswordAttempt, MAX_FAILED_PASSWORD_ATTEMPTS,
+    };
+    use rg_db::ops::user_ops;
+
+    fn origin() -> AttemptOrigin<'static> {
+        AttemptOrigin {
+            login: "member",
+            channel: "test",
+            ip_address: None,
+            user_agent: None,
+        }
+    }
+
+    /// A directory account has no password at the SSH and registry doors, and
+    /// one its directory checks at the web login and in the sudo dialog. A
+    /// wrong password is a guess only where a right one exists.
+    #[tokio::test]
+    async fn a_directory_account_is_struck_only_where_its_directory_is_asked() {
+        let db = crate::test_support::migrated_memory_database().await;
+        let member =
+            user_ops::create_ldap_user(&db, 1, "member", "member@example.com", None, Some("m"))
+                .await
+                .unwrap();
+        assert!(login_form_can_open(&member));
+
+        for _ in 0..MAX_FAILED_PASSWORD_ATTEMPTS {
+            assert_eq!(
+                settle_password_attempt(&db, Some(&member), false, origin())
+                    .await
+                    .unwrap(),
+                PasswordAttempt::Rejected { locked: false }
+            );
+        }
+        let untouched = user_ops::find_by_id(&db, member.id).await.unwrap().unwrap();
+        assert_eq!(
+            (untouched.login_attempts, untouched.locked_until),
+            (0, None)
+        );
+
+        for strike in 1..=MAX_FAILED_PASSWORD_ATTEMPTS {
+            assert_eq!(
+                settle_directory_attempt(&db, &member, false, origin())
+                    .await
+                    .unwrap(),
+                PasswordAttempt::Rejected {
+                    locked: strike == MAX_FAILED_PASSWORD_ATTEMPTS
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_login_form_opens_no_provider_account_and_no_bot() {
+        let db = crate::test_support::migrated_memory_database().await;
+        let sso = user_ops::create_user(&db, "sso", "sso@example.com", "", "")
+            .await
+            .unwrap();
+        let bot = user_ops::create_bot(&db, sso.id, "bot", "bot@bots.invalid", None)
+            .await
+            .unwrap();
+        assert!(!login_form_can_open(&sso));
+        assert!(!login_form_can_open(&bot));
     }
 }

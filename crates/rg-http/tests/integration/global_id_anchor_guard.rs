@@ -51,6 +51,9 @@
 //!    anchored by something outside the handler body, such as a route-layer
 //!    middleware.
 //!
+//! A call that asks the question itself is left out of the fourth
+//! ([`ASKS_FOR_ITSELF`]), and only that call.
+//!
 //! An id that reaches no call at all is inert: it is echoed back or logged and
 //! never addresses a row, so there is nothing to anchor.
 //!
@@ -350,6 +353,26 @@ const SIGNED_OFF: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// Calls that may be handed an account's id with nothing beside it, each with
+/// the reason.
+///
+/// Narrower than [`SIGNED_OFF`] on purpose: an entry excuses this one call, and
+/// every other call of the same handler still has to carry what its gate
+/// checked. Excusing the handler would let the repository go missing from the
+/// removal itself unnoticed.
+const ASKS_FOR_ITSELF: &[(&str, &str)] = &[
+    (
+        "rg_core::left_access::who_lost_access",
+        "gathers ids into a list and reaches no row",
+    ),
+    (
+        "rg_core::left_access::end_runs",
+        "the id picks whose agent runs to look at, not which to end: a run is ended only if the \
+         people it rests on can no longer write to its repository, asked again for each one \
+         (`rg_core::agent::run::withdrawn`). Somebody who lost nothing loses no run",
+    ),
+];
+
 /// Global ids that arrive in a request *body*, and the anchor each one gets.
 ///
 /// The census keys off path parameters, so it is blind to these by
@@ -628,7 +651,13 @@ const UNSCOPED_ROW_PRIMITIVES: &[UnscopedRowPrimitives] = &[
 /// `pipeline_in_repo` and `job_belongs_to_pipeline` as the job-log route is.
 /// 164 since card_f07e83bd6bf4: `api::agent_runs::cancel_agent_run` takes an
 /// agent run id, anchored by `run_in_repo`.
-const CENSUS_TOTAL: usize = 164;
+/// 165 since card_ae5803b9e525: `api::orgs::change_org_member_role` takes a
+/// user id, a scoped call — the gated organization's id goes beside it and the
+/// membership is found only by both, as in `remove_org_member`.
+/// 167 since card_1a06eda8bb7e: `api::collaborators::collaborator_leftovers`
+/// and `api::orgs::org_member_leftovers` take a user id, scoped calls both —
+/// the gated repository or organization is the place that is searched.
+const CENSUS_TOTAL: usize = 167;
 
 /// Path parameters that name the gated repository or organisation rather than a
 /// row inside it. A call that carries one of these is carrying the scope.
@@ -1134,7 +1163,10 @@ fn every_global_id_a_handler_takes_is_accounted_for() {
                 if has_scope_comparison(&code, &scoped) {
                     continue;
                 }
-                let consumers = consumer_calls(&code, &param, &local_fns);
+                let mut consumers = consumer_calls(&code, &param, &local_fns);
+                consumers.retain(|(callee, _)| {
+                    !ASKS_FOR_ITSELF.iter().any(|(excused, _)| callee == excused)
+                });
                 if !consumers.is_empty()
                     && consumers
                         .iter()
@@ -1180,6 +1212,27 @@ fn every_global_id_a_handler_takes_is_accounted_for() {
          This is the denominator the anchoring plan is measured against, so it is written down \
          on purpose: check that the new pair is anchored, then update `CENSUS_TOTAL`."
     );
+}
+
+/// An excused call nobody makes any more excuses the next one of that name.
+#[test]
+fn every_call_excused_from_carrying_the_gate_is_still_made() {
+    let mut files = Vec::new();
+    rust_files(&src_root(), &mut files);
+    let handlers: Vec<String> = files
+        .iter()
+        .flat_map(|file| handlers(&fs::read_to_string(file).expect("read source file")))
+        .map(|handler| rust_code_only(&handler.body))
+        .collect();
+    for (callee, reason) in ASKS_FOR_ITSELF {
+        assert!(!reason.is_empty(), "{callee} is excused without a reason");
+        assert!(
+            handlers
+                .iter()
+                .any(|code| code.contains(&format!("{callee}("))),
+            "ASKS_FOR_ITSELF excuses {callee}, which no handler calls — drop the entry"
+        );
+    }
 }
 
 #[test]

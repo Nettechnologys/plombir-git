@@ -26,6 +26,9 @@ pub struct Model {
     pub active: bool,
     /// Events that trigger this webhook (comma-separated: push,issues,pull_request,etc.)
     pub events: String,
+    /// Who configured it; `NULL` for a row older than the column and once that
+    /// account is gone.
+    pub created_by_id: Option<i64>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

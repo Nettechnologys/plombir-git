@@ -495,14 +495,13 @@ async fn a_run_token_merges_nothing() {
     );
 
     // The person merges what the agent could not.
+    let pull = format!("{}/api/v1/repos/alice/app/pulls/{}", f.base, numbers[0]);
+    let head = crate::common::head_of(&pull, &f.alice).await;
     let merged = f
         .http
-        .post(format!(
-            "{}/api/v1/repos/alice/app/pulls/{}/merge",
-            f.base, numbers[0]
-        ))
+        .post(format!("{pull}/merge"))
         .bearer_auth(&f.alice)
-        .json(&serde_json::json!({ "strategy": "merge" }))
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
         .send()
         .await
         .unwrap();

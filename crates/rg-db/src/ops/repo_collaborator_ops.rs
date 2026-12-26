@@ -130,6 +130,11 @@ pub async fn get_permission(
 
 /// Create a new collaborator.
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<RepoCollaborator> {
+    crate::contention::retry_transaction("add a collaborator", || create_once(db, model.clone()))
+        .await
+}
+
+async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<RepoCollaborator> {
     let transaction = db.begin().await?;
     let created = model
         .insert(&transaction)
@@ -165,6 +170,17 @@ pub struct PermissionUpdate {
 /// Filtering out an already-equal value also makes `changed` independent of
 /// each backend's affected-row convention for no-op updates.
 pub async fn update_permission(
+    db: &DatabaseConnection,
+    id: i64,
+    permission: String,
+) -> Result<Option<PermissionUpdate>> {
+    crate::contention::retry_transaction("change a collaborator", || {
+        update_permission_once(db, id, permission.clone())
+    })
+    .await
+}
+
+async fn update_permission_once(
     db: &DatabaseConnection,
     id: i64,
     permission: String,
@@ -219,24 +235,41 @@ pub async fn delete_by_repo_and_user(
     repo_id: i64,
     user_id: i64,
 ) -> Result<bool> {
-    use sea_orm::QueryFilter;
+    crate::contention::retry_transaction("remove a collaborator", || {
+        delete_by_repo_and_user_once(db, repo_id, user_id)
+    })
+    .await
+}
+
+async fn delete_by_repo_and_user_once(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    user_id: i64,
+) -> Result<bool> {
     let transaction = db.begin().await?;
+    let removed = delete_in(&transaction, repo_id, user_id).await?;
+    transaction.commit().await?;
+    Ok(removed)
+}
+
+/// [`delete_by_repo_and_user`] as a step of the caller's transaction.
+pub async fn delete_in(txn: &impl ConnectionTrait, repo_id: i64, user_id: i64) -> Result<bool> {
     let result = CollabEntity::delete_many()
         .filter(repo_collaborator::Column::RepoId.eq(repo_id))
         .filter(repo_collaborator::Column::UserId.eq(user_id))
-        .exec(&transaction)
+        .exec(txn)
         .await
         .context("db: delete collaborator by repo and user")?;
-    if result.rows_affected > 0 {
-        super::security_notification_ops::repo_event(
-            &transaction,
-            repo_id,
-            crate::notification::Event::RepositoryAccessChanged,
-            "collaborator_removed",
-            &[user_id],
-        )
-        .await?;
+    if result.rows_affected == 0 {
+        return Ok(false);
     }
-    transaction.commit().await?;
-    Ok(result.rows_affected > 0)
+    super::security_notification_ops::repo_event(
+        txn,
+        repo_id,
+        crate::notification::Event::RepositoryAccessChanged,
+        "collaborator_removed",
+        &[user_id],
+    )
+    .await?;
+    Ok(true)
 }

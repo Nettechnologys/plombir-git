@@ -978,6 +978,9 @@
             <div><span class="text-secondary">{t('pipeline.commit')}:</span> <code>{selectedPipeline.commit_sha?.slice(0, 7)}</code></div>
             <div><span class="text-secondary">{t('pipeline.branch')}:</span> {selectedPipeline.ref}</div>
             <div><span class="text-secondary">{t('pipeline.duration')}:</span> {duration(selectedPipeline.started_at, selectedPipeline.finished_at)}</div>
+            {#if selectedPipeline.waits_for && selectedPipeline.status !== 'canceled'}
+              <div class="waits-for">{t('pipeline.waits_for', { id: String(selectedPipeline.waits_for) })}</div>
+            {/if}
           </div>
 
           <!-- Pipeline Flow Visualization -->

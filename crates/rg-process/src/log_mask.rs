@@ -54,9 +54,10 @@ const BASE64_WRAP_COLUMNS: usize = 76;
 
 /// Every form of `secrets` a job log might show: each secret, each line of a
 /// multiline one, the padded, unpadded and URL-safe base64 of each of those
-/// (with and without the newline `echo` adds, and wrapped at 76 columns), and
-/// their percent encodings in both hex cases. Forms shorter than four bytes
-/// are left out.
+/// (with and without the newline `echo` adds, and wrapped at 76 columns), what
+/// each of them looks like inside the base64 of a longer value
+/// ([`inside_base64`]), and their percent encodings in both hex cases. Forms
+/// shorter than four bytes are left out.
 pub fn masked_forms(secrets: &[String]) -> Vec<String> {
     let mut forms = std::collections::BTreeSet::new();
     for secret in secrets {
@@ -85,6 +86,7 @@ pub fn masked_forms(secrets: &[String]) -> Vec<String> {
                     forms.insert(encoded);
                 }
             }
+            forms.extend(inside_base64(value.as_bytes()));
             let encoded = urlencoding::encode(value).into_owned();
             // Both `%2F` and `%2f` are valid percent encodings.
             let mut lower_hex = encoded.as_bytes().to_vec();
@@ -99,6 +101,40 @@ pub fn masked_forms(secrets: &[String]) -> Vec<String> {
         }
     }
     forms.into_iter().collect()
+}
+
+/// What `value` looks like in the base64 of any longer text it is part of —
+/// `<user>:<value>` of an HTTP Basic header, a JSON document — in both
+/// alphabets.
+///
+/// Base64 turns three bytes into four characters, so the characters depend on
+/// where in its group of three `value` begins: three spellings, none of which
+/// contains another. In each, the characters that `value` shares a group with
+/// its neighbours for are left out — they cannot be known, and carry at most
+/// six bits of its first and last byte each. The rest is `value`'s alone,
+/// whatever stands around it.
+///
+/// Base64 that is also wrapped into lines at an unknown column is not found
+/// this way; a caller that knows the longer value adds it to the secrets.
+fn inside_base64(value: &[u8]) -> Vec<String> {
+    let mut forms = Vec::new();
+    for before in 0..3 {
+        let mut shifted = vec![0; before];
+        shifted.extend_from_slice(value);
+        // The first character made of `value`'s bits only, and the end of the
+        // last one.
+        let first = (before * 8).div_ceil(6);
+        let end = shifted.len() * 8 / 6;
+        for encoded in [
+            STANDARD_NO_PAD.encode(&shifted),
+            URL_SAFE_NO_PAD.encode(&shifted),
+        ] {
+            if end >= first + MIN_FRAGMENT_BYTES {
+                forms.push(encoded[first..end].to_owned());
+            }
+        }
+    }
+    forms
 }
 
 /// Finds every occurrence of every form, overlapping ones included.
@@ -550,6 +586,84 @@ mod tests {
             found
         };
         assert_eq!(collect(&automaton), collect(&naive));
+    }
+
+    /// Every base64 text in `log`, decoded at each of its four alignments:
+    /// what a reader who does not know where a value begins gets out of it.
+    fn decoded(log: &str) -> Vec<u8> {
+        let in_alphabet = |c: char| c.is_ascii_alphanumeric() || "+/-_".contains(c);
+        let mut out = Vec::new();
+        for run in log.split(|c: char| !in_alphabet(c)) {
+            let run = run.replace('-', "+").replace('_', "/");
+            for start in 0..run.len().min(4) {
+                let whole = (run.len() - start) / 4 * 4;
+                let tail = (run.len() - start) % 4;
+                let end = start + whole + if tail == 1 { 0 } else { tail };
+                // A cut leaves loose bits in the last character; they are not
+                // what is looked for.
+                let lenient = base64::engine::GeneralPurpose::new(
+                    &base64::alphabet::STANDARD,
+                    base64::engine::GeneralPurposeConfig::new()
+                        .with_decode_allow_trailing_bits(true)
+                        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+                );
+                out.extend(lenient.decode(&run[start..end]).unwrap_or_default());
+                out.push(b' ');
+            }
+        }
+        out
+    }
+
+    /// F40 (card_569b140e762a): base64 of `<user>:<secret>` is not the base64
+    /// of the secret — it is the secret's bits shifted by the length of what
+    /// stands before it. Masked only when that length is a multiple of three,
+    /// an HTTP Basic header gave its token to whoever read the log.
+    #[test]
+    fn a_secret_inside_a_longer_base64_value_is_masked_at_every_alignment() {
+        let secret = "ifp_0fde30c2b1a94785a6e7f8091a2b3c4d5e6f7081";
+        let mask = LogMask::new(&[secret.to_string()]);
+        for user in [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "you-agent",
+            "alice-agent",
+            "alice-agent2",
+        ] {
+            for after in ["", "\n", "@host", "\"}"] {
+                let plain = format!("{user}:{secret}{after}");
+                for encoded in [
+                    STANDARD.encode(&plain),
+                    STANDARD_NO_PAD.encode(&plain),
+                    URL_SAFE.encode(&plain),
+                    URL_SAFE_NO_PAD.encode(&plain),
+                ] {
+                    let log = format!("GIT_CONFIG_VALUE_0=Authorization: Basic {encoded}\n");
+                    // The stand itself: unmasked, the reader does find it.
+                    let find = |text: &str| {
+                        decoded(text)
+                            .windows(secret.len())
+                            .any(|window| window == secret.as_bytes())
+                    };
+                    assert!(find(&log), "the test cannot see the secret in {log}");
+                    let masked = mask.mask(&log);
+                    assert!(!find(&masked), "{user:?} {after:?}: {masked}");
+                    // Not just cut in two: none of its middle is left either.
+                    let middle = &secret.as_bytes()[2..secret.len() - 2];
+                    assert!(
+                        !decoded(&masked)
+                            .windows(6)
+                            .any(|part| { middle.windows(6).any(|window| window == part) }),
+                        "{user:?} {after:?}: {masked}"
+                    );
+                    for cut in 0..=log.len() {
+                        let (head, tail) = log.split_at(cut);
+                        assert_eq!(streamed(&mask, &[head, tail]), masked, "cut at {cut}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

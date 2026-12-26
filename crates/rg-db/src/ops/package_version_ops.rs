@@ -96,6 +96,23 @@ pub async fn find_by_package_and_version(
         .await
 }
 
+/// The versions of a package whose number is one of `numbers`.
+///
+/// More than one row per number is ordinary for RubyGems, where each platform
+/// build of a release is a row of its own.
+pub async fn list_by_package_and_versions(
+    db: &impl ConnectionTrait,
+    package_id: i64,
+    numbers: Vec<String>,
+) -> Result<Vec<package_version::Model>, DbErr> {
+    PackageVersion::find()
+        .filter(package_version::Column::PackageId.eq(package_id))
+        .filter(package_version::Column::Version.is_in(numbers))
+        .order_by_asc(package_version::Column::Id)
+        .all(db)
+        .await
+}
+
 /// Find a version by id.
 pub async fn find_by_id(
     db: &DatabaseConnection,

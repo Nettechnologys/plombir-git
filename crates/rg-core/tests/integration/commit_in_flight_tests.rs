@@ -42,3 +42,9 @@ async fn images_are_moved_once_the_commit_is_decided() {
     let (db, _dir) = database().await;
     commit_in_flight::images_wait_for_the_address(&db).await;
 }
+
+#[tokio::test]
+async fn a_publication_whose_commit_is_under_way_is_not_taken_back() {
+    let (db, _dir) = database().await;
+    commit_in_flight::a_publication_is_not_taken_back(&db).await;
+}

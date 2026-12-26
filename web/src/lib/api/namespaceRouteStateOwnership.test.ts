@@ -90,6 +90,27 @@ function memberDeleteButton(container: ParentNode, username: string): HTMLButton
 }
 
 describe('namespace route state ownership', () => {
+	it('offers a new repository only where the viewer\'s role may create one', async () => {
+		repos.list.mockResolvedValue({ data: [] });
+		orgs.get.mockResolvedValue(organization('acme', 1, 'Acme'));
+		const createLink = () => rendered!.container.querySelector('a[href="/dashboard?owner=acme"]');
+		setTestPage('/acme', { owner: 'acme' });
+
+		orgs.list.mockResolvedValue([
+			{ ...organization('acme', 1, 'Acme'), viewer_can_create_repositories: false },
+		]);
+		rendered = await renderComponent(OwnerPage);
+		expect(rendered.container.textContent).toContain('Acme');
+		expect(createLink()).toBeNull();
+		await rendered.destroy();
+
+		orgs.list.mockResolvedValue([
+			{ ...organization('acme', 1, 'Acme'), viewer_can_create_repositories: true },
+		]);
+		rendered = await renderComponent(OwnerPage);
+		expect(createLink()).not.toBeNull();
+	});
+
 	it('clears owner controls while A -> B is loading', async () => {
 		const nextRepositories = deferred<{ data: ReturnType<typeof repository>[] }>();
 		repos.list

@@ -1107,9 +1107,11 @@ async fn a_fork_pr_runs_ci_only_for_a_head_a_maintainer_approved() {
         .unwrap();
     assert_eq!(fixture.trigger_pr_ci(&historical).await, None);
 
+    let head = fixture.pr().await.head_sha;
     let approved = client
         .post(&approval_url)
         .bearer_auth(&fixture.jwt)
+        .json(&serde_json::json!({ "head_sha": head }))
         .send()
         .await
         .unwrap();
@@ -1159,6 +1161,321 @@ async fn a_fork_pr_runs_ci_only_for_a_head_a_maintainer_approved() {
     fixture.server.abort();
 }
 
+/// An import keeps the head of a fork's pull request in a branch of the base
+/// repository. It is still code nobody with write access wrote, so whichever
+/// way that branch is built — its pull request, a push, a run started by hand,
+/// a retry — waits for a person to approve the exact commit
+/// (card_e0da85bcaa76).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_an_import_made_for_a_fork_is_built_only_once_approved() {
+    use sea_orm::Set;
+
+    let fixture = fixture("importci", "imported", true).await;
+    open_pr(&fixture, "importci", "imported").await;
+    drain_delivery_tracker(&fixture.delivery_tracker, "the PR's CI trigger").await;
+    let mut imported: rg_db::entities::pull_request::ActiveModel = fixture.pr().await.into();
+    imported.head_is_external = Set(true);
+    let imported = rg_db::ops::pull_request_ops::update(&fixture.db, imported)
+        .await
+        .unwrap();
+    // A run of the branch from before, as a retry finds it.
+    let earlier = rg_db::ops::pipeline_ops::create_pipeline(
+        &fixture.db,
+        fixture.repo_id,
+        &fixture.head_sha,
+        "refs/heads/feature",
+        "push",
+        None,
+    )
+    .await
+    .unwrap();
+    fixture.ci_engine.triggered.lock().unwrap().clear();
+
+    let client = reqwest::Client::new();
+    let api = format!("{}/api/v1/repos/importci/imported", fixture.base);
+    let post = async |path: String, body: serde_json::Value| {
+        let response = client
+            .post(format!("{api}{path}"))
+            .bearer_auth(&fixture.jwt)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body: serde_json::Value = response.json().await.unwrap();
+        (status, body)
+    };
+    let by_hand = || serde_json::json!({ "ref_name": "feature" });
+    let retry = format!("/pipelines/{}/retry", earlier.id);
+
+    assert_eq!(fixture.trigger_pr_ci(&imported).await, None);
+    let (status, body) = post("/pipelines".to_string(), by_hand()).await;
+    assert_eq!(status, 409, "a run by hand: {body}");
+    assert!(body.to_string().contains("approve CI"), "{body}");
+    let (status, body) = post(retry.clone(), serde_json::json!({})).await;
+    assert_eq!(status, 409, "a retry: {body}");
+    let ran = fixture.ci_engine.triggered.lock().unwrap().clone();
+    assert!(ran.is_empty(), "nobody approved this commit: {ran:?}");
+
+    // Another pull request from the same branch is of the same code.
+    let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+    git.run(
+        &["update-ref", "refs/heads/other", &fixture.head_sha],
+        Some(&fixture.repo_root.join("importci/imported.git")),
+    )
+    .unwrap()
+    .ensure_success()
+    .unwrap();
+    let (status, second) = post(
+        "/pulls".to_string(),
+        serde_json::json!({ "title": "again", "head": "feature", "base": "other" }),
+    )
+    .await;
+    assert_eq!(status, 201, "{second}");
+    assert_eq!(second["head_is_external"], true, "{second}");
+    drain_delivery_tracker(&fixture.delivery_tracker, "the second PR's CI trigger").await;
+    let ran = fixture.ci_engine.triggered.lock().unwrap().clone();
+    assert!(ran.is_empty(), "nobody approved this commit: {ran:?}");
+
+    let (status, body) = post(
+        "/pulls/1/ci-approval".to_string(),
+        serde_json::json!({ "head_sha": fixture.head_sha }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    drain_delivery_tracker(&fixture.delivery_tracker, "the approval's CI trigger").await;
+    let (status, body) = post("/pipelines".to_string(), by_hand()).await;
+    assert_eq!(status, 201, "a run by hand of the approved commit: {body}");
+    let (status, body) = post(retry, serde_json::json!({})).await;
+    assert_eq!(status, 201, "a retry of the approved commit: {body}");
+    let events: Vec<String> = fixture
+        .ci_engine
+        .triggered
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|run| run.2)
+        .collect();
+    assert_eq!(events, ["pull_request", "workflow_dispatch", "push"]);
+
+    // The approval was for that commit, not for the branch.
+    let (status, body) = post(
+        "/contents/more.md".to_string(),
+        serde_json::json!({ "branch": "feature", "content": "more\n", "message": "more" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    drain_delivery_tracker(&fixture.delivery_tracker, "the push's hooks").await;
+    let ran = fixture.ci_engine.triggered.lock().unwrap().clone();
+    assert!(ran.is_empty(), "a push of a new commit: {ran:?}");
+    let (status, body) = post("/pipelines".to_string(), by_hand()).await;
+    assert_eq!(status, 409, "a run by hand of the new commit: {body}");
+
+    fixture.server.abort();
+}
+
+/// A pipeline that exists already is started again, or let past a gate, by its
+/// stored ref: the pull request's, or the merge group's. The approval has to
+/// hold at that moment, for the commit in that pipeline. The person who presses
+/// the button does not replace it, whatever they may do in the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_existing_run_of_an_imported_head_goes_on_only_while_it_is_approved() {
+    use rg_db::ops::{ci_environment_ops, merge_queue_ops, pipeline_ops};
+    use sea_orm::Set;
+
+    let fixture = fixture("repeatci", "imported", true).await;
+    open_pr(&fixture, "repeatci", "imported").await;
+    drain_delivery_tracker(&fixture.delivery_tracker, "the PR's CI trigger").await;
+    let mut imported: rg_db::entities::pull_request::ActiveModel = fixture.pr().await.into();
+    imported.head_is_external = Set(true);
+    let imported = rg_db::ops::pull_request_ops::update(&fixture.db, imported)
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let api = format!("{}/api/v1/repos/repeatci/imported", fixture.base);
+    let post = async |token: &str, path: String, body: serde_json::Value| {
+        let response = client
+            .post(format!("{api}{path}"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body: serde_json::Value = response.json().await.unwrap();
+        (status, body)
+    };
+    let run = async |commit: &str, ref_name: &str, event: &str| {
+        pipeline_ops::create_pipeline(&fixture.db, fixture.repo_id, commit, ref_name, event, None)
+            .await
+            .unwrap()
+            .id
+    };
+    let waiting_job = async |pipeline_id: i64, when: Option<&str>| {
+        let stage = pipeline_ops::create_stage(&fixture.db, pipeline_id, "deploy", 0)
+            .await
+            .unwrap();
+        pipeline_ops::create_job(
+            &fixture.db,
+            stage.id,
+            "deploy",
+            "true",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            when,
+            None,
+        )
+        .await
+        .unwrap()
+        .id
+    };
+    let pull = "refs/pull/1/head";
+
+    let of_the_head = run(&fixture.head_sha, pull, "pull_request").await;
+    let of_another_commit = run(&"1".repeat(40), pull, "pull_request").await;
+
+    let gated = run(&fixture.head_sha, pull, "pull_request").await;
+    let manual_job = waiting_job(gated, Some("manual")).await;
+    pipeline_ops::update_pipeline_status(&fixture.db, gated, "manual", None, None)
+        .await
+        .unwrap();
+
+    let deployed = run(&fixture.head_sha, pull, "pull_request").await;
+    let protected_job = waiting_job(deployed, None).await;
+    let now = chrono::Utc::now();
+    let environment = ci_environment_ops::create_with_approvers(
+        &fixture.db,
+        rg_db::entities::ci_environment::ActiveModel {
+            id: sea_orm::NotSet,
+            repo_id: Set(fixture.repo_id),
+            name: Set("production".to_string()),
+            protected: Set(true),
+            required_approvals: Set(1),
+            allowed_approver_ids: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+        },
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    ci_environment_ops::attach_job(&fixture.db, protected_job, Some(&environment), "production")
+        .await
+        .unwrap();
+    pipeline_ops::update_pipeline_status(&fixture.db, deployed, "waiting_approval", None, None)
+        .await
+        .unwrap();
+
+    let entry = merge_queue_ops::enqueue(
+        &fixture.db,
+        fixture.repo_id,
+        imported.id,
+        fixture.user_id,
+        "merge",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let group_ref = format!("refs/merge-queue/{}", entry.id);
+    let group_sha = "2".repeat(40);
+    let of_the_group = run(&group_sha, &group_ref, "merge_group").await;
+    assert!(merge_queue_ops::set_merge_group(
+        &fixture.db,
+        entry.id,
+        entry.attempt_number,
+        &group_sha,
+        &fixture.head_sha,
+        &fixture.head_sha,
+        of_the_group,
+    )
+    .await
+    .unwrap());
+    let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+    git.run(
+        &["update-ref", &group_ref, &fixture.head_sha],
+        Some(&fixture.repo_root.join("repeatci/imported.git")),
+    )
+    .unwrap()
+    .ensure_success()
+    .unwrap();
+
+    let retry = |pipeline_id: i64| format!("/pipelines/{pipeline_id}/retry");
+    let none = || serde_json::json!({});
+    let approval = || serde_json::json!({ "head_sha": fixture.head_sha });
+    let ways = [
+        ("a retry", retry(of_the_head)),
+        ("a retry of the merge group", retry(of_the_group)),
+        (
+            "a manual job",
+            format!("/pipelines/{gated}/jobs/{manual_job}/play"),
+        ),
+        (
+            "a deployment",
+            format!("/pipelines/{deployed}/jobs/{protected_job}/approve"),
+        ),
+    ];
+    let refuses_all = async |when: &str| {
+        fixture.ci_engine.triggered.lock().unwrap().clear();
+        for (what, path) in &ways {
+            let (status, body) = post(&fixture.jwt, path.clone(), none()).await;
+            assert_eq!(status, 409, "{what} {when}: {body}");
+            assert!(body.to_string().contains("approve CI"), "{what}: {body}");
+        }
+        let ran = fixture.ci_engine.triggered.lock().unwrap().clone();
+        assert!(ran.is_empty(), "{when}: {ran:?}");
+    };
+    refuses_all("before anybody approved the commit").await;
+
+    let (writer, _) =
+        register_full(&fixture.base, "repeatwriter", "repeatwriter@example.com").await;
+    let (status, added) = post(
+        &fixture.jwt,
+        "/collaborators".to_string(),
+        serde_json::json!({ "username": "repeatwriter", "permission": "write" }),
+    )
+    .await;
+    assert_eq!(status, 201, "{added}");
+    let (status, body) = post(&writer, "/pulls/1/ci-approval".to_string(), approval()).await;
+    assert_eq!(status, 200, "{body}");
+    drain_delivery_tracker(&fixture.delivery_tracker, "the approval's CI trigger").await;
+    for path in [retry(of_the_head), retry(of_the_group)] {
+        let (status, body) = post(&fixture.jwt, path.clone(), none()).await;
+        assert_eq!(status, 201, "{path} of the approved commit: {body}");
+    }
+    let (status, body) = post(&fixture.jwt, retry(of_another_commit), none()).await;
+    assert_eq!(status, 409, "nobody approved that commit: {body}");
+
+    // Whoever approved it may no longer write here, so the approval is void;
+    // that the owner asks makes no difference.
+    let downgraded = client
+        .patch(format!("{api}/collaborators/{}", added["id"]))
+        .bearer_auth(&fixture.jwt)
+        .json(&serde_json::json!({ "permission": "read" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(downgraded.status(), 200);
+    refuses_all("after the approver lost write access").await;
+
+    let (status, body) = post(&fixture.jwt, "/pulls/1/ci-approval".to_string(), approval()).await;
+    assert_eq!(status, 200, "{body}");
+    drain_delivery_tracker(&fixture.delivery_tracker, "the owner's CI approval").await;
+    for (what, path) in &ways {
+        let (status, body) = post(&fixture.jwt, path.clone(), none()).await;
+        let expected = if path.ends_with("/retry") { 201 } else { 200 };
+        assert_eq!(status, expected, "{what} of the approved commit: {body}");
+    }
+
+    fixture.server.abort();
+}
+
 /// A recorded approval is only valid while its human approver can still write
 /// to the base repository. Reopening the same head exercises the normal HTTP
 /// producer again, without changing the SHA that the old approval names.
@@ -1198,9 +1515,11 @@ async fn a_revoked_writer_cannot_release_the_same_fork_head_again() {
         "{}/api/v1/repos/revokeci/revoked-ci/pulls/1/ci-approval",
         fixture.base
     );
+    let head = fixture.pr().await.head_sha;
     let approved = client
         .post(&approval_url)
         .bearer_auth(&writer_token)
+        .json(&serde_json::json!({ "head_sha": head }))
         .send()
         .await
         .unwrap();
@@ -1250,9 +1569,11 @@ async fn a_revoked_writer_cannot_release_the_same_fork_head_again() {
     assert_eq!(fixture.trigger_pr_ci(&historical).await, None);
     assert_eq!(fixture.ci_engine.created.lock().unwrap().len(), 1);
 
+    let head = fixture.pr().await.head_sha;
     let approved = client
         .post(&approval_url)
         .bearer_auth(&fixture.jwt)
+        .json(&serde_json::json!({ "head_sha": head }))
         .send()
         .await
         .unwrap();

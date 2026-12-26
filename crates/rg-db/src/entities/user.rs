@@ -116,6 +116,13 @@ impl Model {
         self.is_active && self.deleted_at.is_none()
     }
 
+    /// Whether the account has a password of its own here. One created through
+    /// an identity provider or a directory, and every bot, has an empty hash:
+    /// its password, if any, lives elsewhere.
+    pub fn has_local_password(&self) -> bool {
+        !self.password_hash.is_empty()
+    }
+
     /// Whether this account is a bot owned by a person.
     pub fn is_bot(&self) -> bool {
         self.bot_owner_id.is_some()

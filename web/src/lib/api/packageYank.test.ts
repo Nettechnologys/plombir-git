@@ -119,6 +119,34 @@ describe('packageYankPath', () => {
   });
 });
 
+describe('a build whose written version is another one\u2019s as well', () => {
+  const version = { version: '1.0.0-java', version_id: 7 };
+
+  it('is named by its id in every request for it', () => {
+    const path = '/repos/acme/tools/packages/rubygems/widget/1.0.0-java';
+
+    packages.getVersion('acme', 'tools', 'rubygems', 'widget', version);
+    expect(base.request).toHaveBeenLastCalledWith(`${path}?version_id=7`);
+    packages.delete('acme', 'tools', 'rubygems', 'widget', version);
+    expect(base.request).toHaveBeenLastCalledWith(`${path}?version_id=7`, { method: 'DELETE' });
+    packages.yank('acme', 'tools', 'rubygems', 'widget', version, true);
+    expect(base.request).toHaveBeenLastCalledWith(
+      `${path}/yank?version_id=7`,
+      { method: 'PATCH', body: JSON.stringify({ yank: true }) },
+    );
+    packages.downloadUrl('acme', 'tools', 'rubygems', 'widget', version, 'widget-1.0.0-java.gem');
+    expect(base.withApiBase).toHaveBeenLastCalledWith(
+      `${path}/widget-1.0.0-java.gem?version_id=7`,
+    );
+  });
+
+  it('does not take an id out of the text of a version', () => {
+    expect(packageYankPath(versionRef({ version: '1.0.0?version_id=7' }))).toBe(
+      '/repos/acme/tools/packages/npm/widget/1.0.0%3Fversion_id%3D7/yank',
+    );
+  });
+});
+
 describe('the yank control the version list actually renders', () => {
 	it('is built by the client out of this module', () => {
 		packages.yank('acme', 'tools', 'npm', 'widget', '1.2.3', true);
@@ -165,6 +193,80 @@ describe('the yank control the version list actually renders', () => {
 			'1.2.3',
 			false,
 		);
+	});
+
+	// Both builds are version 1.0.0. By number alone the page could not say which
+	// one a click was about, and deleting either destroyed the files of both.
+	it('addresses each platform build of a gem on its own', async () => {
+		setTestPage('/acme/tools/packages/rubygems/widget', {
+			owner: 'acme',
+			repo: 'tools',
+			format: 'rubygems',
+			name: 'widget',
+		});
+		const builds = [
+			{ version: '1.0.0', version_ref: '1.0.0', is_yanked: false, files: [] },
+			{
+				version: '1.0.0',
+				version_ref: '1.0.0-java',
+				is_yanked: false,
+				files: [{ filename: 'widget-1.0.0-java.gem', size: 1 }],
+			},
+		];
+		routePackages.getVersions.mockReset().mockResolvedValue({ versions: builds });
+		rendered = await renderComponent(VersionsPage);
+
+		const names = [...rendered.container.querySelectorAll('.version-name')];
+		expect(names.map((name) => name.textContent)).toEqual(['v1.0.0', 'v1.0.0-java']);
+		expect(routePackages.downloadUrl).toHaveBeenCalledWith(
+			'acme',
+			'tools',
+			'rubygems',
+			'widget',
+			'1.0.0-java',
+			'widget-1.0.0-java.gem',
+		);
+
+		const java = rendered.container.querySelectorAll('.version-card')[1] as HTMLElement;
+		await click(button(java, 'Delete'));
+		expect(rendered.container.querySelectorAll('.delete-confirm')).toHaveLength(1);
+		await click(button(element(java, '.delete-confirm'), 'Delete'));
+		expect(routePackages.delete).toHaveBeenCalledWith(
+			'acme',
+			'tools',
+			'rubygems',
+			'widget',
+			'1.0.0-java',
+		);
+	});
+
+	it('tells two builds with one written version apart by their ids', async () => {
+		setTestPage('/acme/tools/packages/rubygems/widget', {
+			owner: 'acme',
+			repo: 'tools',
+			format: 'rubygems',
+			name: 'widget',
+		});
+		const builds = [
+			{ version: '1.0.0-java', version_ref: '1.0.0-java', version_id: 6, is_yanked: false, files: [] },
+			{ version: '1.0.0', version_ref: '1.0.0-java', version_id: 7, is_yanked: false, files: [] },
+		];
+		routePackages.getVersions.mockReset().mockResolvedValue({ versions: builds });
+		rendered = await renderComponent(VersionsPage);
+
+		const names = [...rendered.container.querySelectorAll('.version-name')];
+		expect(names.map((name) => name.textContent)).toEqual([
+			'v1.0.0-java (ID 6)',
+			'v1.0.0-java (ID 7)',
+		]);
+		const java = rendered.container.querySelectorAll('.version-card')[1] as HTMLElement;
+		await click(button(java, 'Delete'));
+		expect(rendered.container.querySelectorAll('.delete-confirm')).toHaveLength(1);
+		await click(button(element(java, '.delete-confirm'), 'Delete'));
+		expect(routePackages.delete).toHaveBeenCalledWith('acme', 'tools', 'rubygems', 'widget', {
+			version: '1.0.0-java',
+			version_id: 7,
+		});
 	});
 
   // `resolveTranslation` returns the KEY when a catalog has no entry for it, so

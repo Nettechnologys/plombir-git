@@ -52,8 +52,15 @@ pub struct RefAdvertisement {
 /// * `refs/imported-pulls/` — the head of every pull request an import brought
 ///   from its source, so the commits of one whose branch was deleted stay in
 ///   the repository instead of being collected as unreachable.
-pub const SERVER_PRIVATE_NAMESPACES: &[&str] =
-    &["refs/forks/", "refs/merge-queue/", "refs/imported-pulls/"];
+/// * `refs/plombir/` — the commits a pull request needs whatever becomes of its
+///   branches (`refs/plombir/pr/<id>/…`): its head, the base and the commit of
+///   its merge, and the heads people reviewed. Written through [`crate::kept_refs`].
+pub const SERVER_PRIVATE_NAMESPACES: &[&str] = &[
+    "refs/forks/",
+    "refs/merge-queue/",
+    "refs/imported-pulls/",
+    "refs/plombir/",
+];
 
 /// Whether `refname` lies in one of [`SERVER_PRIVATE_NAMESPACES`].
 pub fn is_server_private(refname: &str) -> bool {
@@ -372,7 +379,7 @@ mod tests {
         );
         assert_eq!(
             collect(&repo_path).unwrap().refs.len(),
-            6,
+            7,
             "the server's own view keeps every ref"
         );
     }

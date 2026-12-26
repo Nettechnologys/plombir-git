@@ -89,9 +89,10 @@ async fn an_issue_is_assigned_by_username_and_answers_with_the_name() {
 }
 
 /// An e-mail is refused (card_9e97b992d4a6): addresses are not confirmed, so
-/// it names whoever registered it first. The numeric id keeps working.
+/// it names whoever registered it first. An id is accepted where it is marked as
+/// one, and digits alone are a username (card_0e74866642dd).
 #[tokio::test]
-async fn an_email_is_refused_and_a_bare_id_is_still_accepted() {
+async fn an_email_is_refused_and_a_marked_id_is_accepted() {
     let base = spawn_test_app().await;
     let (token, owner_id) = register_full(&base, "assign-owner", "assign-owner@example.com").await;
     let client = reqwest::Client::new();
@@ -120,11 +121,25 @@ async fn an_email_is_refused_and_a_bare_id_is_still_accepted() {
         .await
         .expect("request");
 
-    // The identifier read as a bare id, and the original numeric field.
-    let by_id_string: serde_json::Value = client
+    // Digits name the account called that, and nobody is.
+    let by_digits = client
         .patch(&url)
         .bearer_auth(&token)
         .json(&serde_json::json!({ "assignee": owner_id.to_string() }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(
+        by_digits.status(),
+        400,
+        "digits must not be read as an account's id"
+    );
+
+    // The marked id, and the original numeric field.
+    let by_id_string: serde_json::Value = client
+        .patch(&url)
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "assignee": format!("#{owner_id}") }))
         .send()
         .await
         .expect("request")

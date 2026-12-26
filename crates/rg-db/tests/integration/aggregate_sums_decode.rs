@@ -320,6 +320,7 @@ async fn storage_budget_sums_decode_in_every_store_on_every_backend() {
         package_registry_id: Set(registry.id),
         owner_id: Set(user_id),
         name: Set(format!("pkg{tag}")),
+        protocol_name_key: Set(Some(format!("pkg{tag}"))),
         description: Set(None),
         homepage: Set(None),
         repository_url: Set(None),

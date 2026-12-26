@@ -132,6 +132,13 @@ const NOT_A_ROW_ID: &[(&str, &str)] = &[
          the owner's seeded bot, so the token id under it is probed here; another person's bot \
          and no bot at all answering the same `404` is held by `agent_accounts_tests`",
     ),
+    (
+        "name",
+        "an organization's name, on `DELETE /orgs/{name}/membership`: the row it removes is the \
+         caller's own membership, found by the caller's id, so there is no id to walk. That an \
+         outsider of a private organization and a name nobody uses get one answer is held by \
+         `org_roles_tests::a_member_leaves_on_their_own_and_the_last_owner_does_not`",
+    ),
 ];
 
 /// Routes this sweep deliberately does not drive, each with the reason.

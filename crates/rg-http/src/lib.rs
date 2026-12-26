@@ -1052,6 +1052,16 @@ async fn run_with_listener(
         });
     }
 
+    // Merges and pull request heads an earlier process, or a full disk, left
+    // half recorded (card_67ac65da9504).
+    {
+        let upkeep_state = state.clone();
+        let upkeep_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            run_pull_request_upkeep(upkeep_state, upkeep_shutdown).await;
+        });
+    }
+
     // Restart the pipelines the previous process left unfinished. The cutoff is
     // taken *here*, before anything of this process can create a pipeline, so
     // the sweep can never reach a run this server is itself executing — see
@@ -1429,6 +1439,97 @@ async fn run_agent_run_recovery(
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
             _ = shutdown_rx.changed() => return,
+        }
+    }
+}
+
+/// Between two looks for merges that nobody is at work on any more.
+const STALE_MERGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Between two passes over the commits of every pull request.
+const PULL_REQUEST_PASS_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+/// The first such pass waits until the server has settled.
+const FIRST_PULL_REQUEST_PASS: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// Repositories read from the database at a time.
+const PULL_REQUEST_PASS_PAGE: u64 = 200;
+
+/// Finish what a pull request's own operations could not: an interrupted merge
+/// every few minutes, and once a day the commits that are on no ref of their
+/// pull request and the heads that lag behind their branch.
+async fn run_pull_request_upkeep(
+    state: AppState,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut next_pass = tokio::time::Instant::now() + FIRST_PULL_REQUEST_PASS;
+    loop {
+        match rg_core::pull_request::settle_stale_merges(
+            &state.db_pools(),
+            &state.repo_root,
+            Some(&state.delivery_tracker),
+        )
+        .await
+        {
+            Ok(moved) => state.spawn_merge_push_hooks(None, moved),
+            Err(error) => {
+                tracing::error!(error = %format!("{error:#}"), "could not look for interrupted merges");
+            }
+        }
+        if tokio::time::Instant::now() >= next_pass {
+            tokio::select! {
+                _ = keep_pull_request_commits(&state) => {}
+                _ = shutdown_rx.changed() => return,
+            }
+            next_pass = tokio::time::Instant::now() + PULL_REQUEST_PASS_INTERVAL;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(STALE_MERGE_INTERVAL) => {}
+            _ = shutdown_rx.changed() => return,
+        }
+    }
+}
+
+/// One pass over every live repository, one at a time. A repository that fails
+/// is logged and costs the others nothing.
+async fn keep_pull_request_commits(state: &AppState) {
+    let context = state.post_push_context();
+    let mut after = 0;
+    loop {
+        let page =
+            match rg_db::ops::repo_ops::list_live_after(&state.db, after, PULL_REQUEST_PASS_PAGE)
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::error!(
+                        error = %format!("{error:#}"),
+                        "could not list the repositories whose pull requests are to be gone over"
+                    );
+                    return;
+                }
+            };
+        let Some(last) = page.last() else {
+            return;
+        };
+        after = last.id;
+        for repository in &page {
+            let done = async {
+                rg_core::pull_request::held_commits::reconcile(
+                    &state.db,
+                    &state.repo_root,
+                    repository,
+                )
+                .await?;
+                context
+                    .catch_up_pull_request_heads(&state.db, repository)
+                    .await
+            };
+            if let Err(error) = done.await {
+                tracing::error!(
+                    repo_id = repository.id,
+                    error = %format!("{error:#}"),
+                    "could not go over the commits of a repository's pull requests"
+                );
+            }
         }
     }
 }

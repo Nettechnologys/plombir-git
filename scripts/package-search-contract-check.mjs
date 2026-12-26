@@ -140,7 +140,7 @@ if (/href="\/\{owner\}\/\{repo\}\/packages\/\{[^"]*\}\//.test(page + formatPage)
   failures.push('Package list pages must not interpolate raw package names into href attributes');
 }
 
-if (!/packageDownloadUrl\(version\.version,\s*file\.filename\)/.test(detailPage)) {
+if (!/packageDownloadUrl\(versionAddress\(version\),\s*file\.filename\)/.test(detailPage)) {
   failures.push('Package detail page must link version files to the backend package download route');
 }
 

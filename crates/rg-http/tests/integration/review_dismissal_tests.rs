@@ -14,7 +14,9 @@
 
 use rg_db::sea_orm::{NotSet, Set};
 
-use crate::common::{create_repo, register_full, spawn_test_app_with_db};
+use crate::common::{
+    create_repo, register_full, spawn_test_app_with_db, spawn_test_app_with_db_and_repo_root,
+};
 
 const HEAD_SHA: &str = "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c";
 
@@ -48,6 +50,7 @@ async fn seed_pr(
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -102,6 +105,7 @@ async fn require_one_approval(base: &str, token: &str, owner: &str, repo: &str) 
         .bearer_auth(token)
         .json(&serde_json::json!({
             "branch_name": "main",
+            "require_pr": true,
             "require_approval": true,
             "required_approvals": 1
         }))
@@ -155,7 +159,7 @@ async fn dismiss(base: &str, token: &str, owner: &str, repo: &str, review_id: i6
 /// The whole card in one path: approve, gate opens, dismiss, gate closes.
 #[tokio::test]
 async fn a_dismissed_approval_stops_satisfying_required_approvals() {
-    let (base, db) = spawn_test_app_with_db().await;
+    let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
     let (host_token, host_id) =
         register_full(&base, "dismiss-host", "dismiss-host@example.com").await;
     let (_reviewer_token, reviewer_id) =
@@ -184,9 +188,11 @@ async fn a_dismissed_approval_stops_satisfying_required_approvals() {
         1,
         "a live reviewer's standing approval must count"
     );
-    rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr.id)
-        .await
-        .expect("a standing approval must satisfy the gate");
+    rg_core::branch_protection::service::check_merge_allowed(
+        &db, &repo_root, repo_id, "main", pr.id,
+    )
+    .await
+    .expect("a standing approval must satisfy the gate");
 
     dismiss(
         &base,
@@ -205,10 +211,11 @@ async fn a_dismissed_approval_stops_satisfying_required_approvals() {
         0,
         "the dismissed approval is still being counted — the 200 meant nothing"
     );
-    let refused =
-        rg_core::branch_protection::service::check_merge_allowed(&db, repo_id, "main", pr.id)
-            .await
-            .expect_err("a dismissed approval still authorizes the merge");
+    let refused = rg_core::branch_protection::service::check_merge_allowed(
+        &db, &repo_root, repo_id, "main", pr.id,
+    )
+    .await
+    .expect_err("a dismissed approval still authorizes the merge");
     assert!(
         format!("{refused:#}").contains("requires at least 1 approval(s), got 0"),
         "unexpected merge-gate error: {refused:#}"

@@ -112,8 +112,8 @@ async fn a_cookie_session_owner_may_transfer_their_repository_and_an_anonymous_c
 
     let client = reqwest::Client::new();
 
-    // The destination is an organization the actor belongs to but does not own,
-    // exactly as in `transfer_namespace_tests::an_org_member_transfers_into_the_organization`:
+    // The destination is an organization the actor administers but does not own,
+    // exactly as in `transfer_namespace_tests::an_org_admin_transfers_into_the_organization`:
     // an organization's repository is stored under `org.owner_id`, so a transfer
     // into an organization of one's *own* is refused by a collision check that
     // finds the source repository itself (card_92019cc97dcd) — an unrelated
@@ -131,12 +131,12 @@ async fn a_cookie_session_owner_may_transfer_their_repository_and_an_anonymous_c
     let status = client
         .post(format!("{base}/api/v1/orgs/cktrcorp/members"))
         .bearer_auth(&host_token)
-        .json(&serde_json::json!({ "user_id": user_id, "role": "member" }))
+        .json(&serde_json::json!({ "user_id": user_id, "role": "admin" }))
         .send()
         .await
         .expect("request")
         .status();
-    assert_eq!(status, 201, "baseline: the actor is a member of the org");
+    assert_eq!(status, 201, "baseline: the actor is an admin of the org");
 
     let url = format!("{base}/api/v1/repos/cktr/movable/transfer");
     let payload = serde_json::json!({ "new_owner": "cktrcorp" });

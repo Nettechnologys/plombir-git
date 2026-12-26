@@ -84,16 +84,16 @@ async fn create_org(base: &str, token: &str, name: &str) {
     create_org_with(base, token, name, "public").await;
 }
 
-async fn add_org_member(base: &str, token: &str, org: &str, user_id: i64) {
+async fn add_org_admin(base: &str, token: &str, org: &str, user_id: i64) {
     let status = reqwest::Client::new()
         .post(format!("{base}/api/v1/orgs/{org}/members"))
         .bearer_auth(token)
-        .json(&serde_json::json!({ "user_id": user_id, "role": "member" }))
+        .json(&serde_json::json!({ "user_id": user_id, "role": "admin" }))
         .send()
         .await
-        .expect("add org member")
+        .expect("add org admin")
         .status();
-    assert_eq!(status, 201, "baseline: the member is in the org");
+    assert_eq!(status, 201, "baseline: the admin is in the org");
 }
 
 async fn repo_exists_at(base: &str, token: &str, owner: &str, name: &str) -> bool {
@@ -107,17 +107,18 @@ async fn repo_exists_at(base: &str, token: &str, owner: &str, name: &str) -> boo
         .is_success()
 }
 
-/// Membership decides, and the refusal is a refusal — with the two calls that
+/// The role in the organization decides — what a plain member is told is in
+/// `org_roles_tests` — and the refusal is a refusal — with the two calls that
 /// *are* legitimate in the same test to prove the fixture is not simply broken.
 #[tokio::test]
-async fn creating_in_an_organization_needs_membership() {
+async fn creating_in_an_organization_needs_a_role_in_it() {
     let base = spawn_test_app().await;
     let (owner_token, _) = register_full(&base, "cn-owner", "cn-owner@example.com").await;
-    let (member_token, member_id) = register_full(&base, "cn-mem", "cn-mem@example.com").await;
+    let (admin_token, admin_id) = register_full(&base, "cn-adm", "cn-adm@example.com").await;
     let (outsider_token, _) = register_full(&base, "cn-out", "cn-out@example.com").await;
 
     create_org(&base, &owner_token, "cncorp").await;
-    add_org_member(&base, &owner_token, "cncorp", member_id).await;
+    add_org_admin(&base, &owner_token, "cncorp", admin_id).await;
 
     assert_eq!(
         create_in(&base, &outsider_token, "squatted", Some("cncorp")).await,
@@ -129,18 +130,18 @@ async fn creating_in_an_organization_needs_membership() {
         "the denied create left a repository in the organization anyway"
     );
 
-    // Baseline, same test: a member may, and so may their own account.
+    // Baseline, same test: an admin may, and so may one's own account.
     assert_eq!(
-        create_in(&base, &member_token, "widgets", Some("cncorp")).await,
+        create_in(&base, &admin_token, "widgets", Some("cncorp")).await,
         201,
-        "a member of the organization was refused"
+        "an admin of the organization was refused"
     );
     assert!(
-        repo_exists_at(&base, &member_token, "cncorp", "widgets").await,
+        repo_exists_at(&base, &admin_token, "cncorp", "widgets").await,
         "the accepted create did not actually produce the repository"
     );
     assert_eq!(
-        create_in(&base, &member_token, "personal", None).await,
+        create_in(&base, &admin_token, "personal", None).await,
         201,
         "creating under one's own account was refused"
     );

@@ -321,10 +321,12 @@ async fn private_fork_publication_requires_write_even_though_compare_only_requir
             assert_eq!(response.status(), 200);
             let diff: serde_json::Value = response.json().await.unwrap();
             assert_eq!(diff["head_source_unavailable"], true);
+            let pull = format!("{api}/pulls/{number}");
+            let head = crate::common::head_of(&pull, &up_token).await;
             let response = client
-                .post(format!("{api}/pulls/{number}/merge"))
+                .post(format!("{pull}/merge"))
                 .bearer_auth(&up_token)
-                .json(&serde_json::json!({"strategy":"merge"}))
+                .json(&serde_json::json!({"strategy": "merge", "head_sha": head}))
                 .send()
                 .await
                 .unwrap();
@@ -707,10 +709,11 @@ async fn a_base_only_pat_cannot_reach_an_existing_fork_prs_head() {
     );
     assert_eq!(read_diff(both.clone()).await, unconfined);
 
+    let head = crate::common::head_of(&pr_route, &base_token).await;
     let merged = client
         .post(format!("{pr_route}/merge"))
         .bearer_auth(&both)
-        .json(&serde_json::json!({ "strategy": "merge" }))
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
         .send()
         .await
         .unwrap();
@@ -738,7 +741,7 @@ async fn an_org_fork_creator_still_needs_the_organizations_write_grant() {
     let joined = client
         .post(format!("{base}/api/v1/orgs/source-team/members"))
         .bearer_auth(&owner)
-        .json(&serde_json::json!({"user_id": member_id, "role": "member"}))
+        .json(&serde_json::json!({"user_id": member_id, "role": "admin"}))
         .send()
         .await
         .unwrap();
@@ -774,6 +777,18 @@ async fn an_org_fork_creator_still_needs_the_organizations_write_grant() {
     let fork: serde_json::Value = forked.json().await.unwrap();
     assert_eq!(status, 201, "{fork}");
     assert_eq!(fork["is_private"], true);
+    // Creating the fork took an admin's role; having created it is no grant
+    // once that role is gone.
+    let demoted = client
+        .patch(format!(
+            "{base}/api/v1/orgs/source-team/members/{member_id}"
+        ))
+        .bearer_auth(&owner)
+        .json(&serde_json::json!({"role": "member"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(demoted.status(), 200, "{}", demoted.text().await.unwrap());
     let row = repository::Entity::find_by_id(fork["id"].as_i64().unwrap())
         .one(&db)
         .await

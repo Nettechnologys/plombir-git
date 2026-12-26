@@ -81,16 +81,16 @@ async fn create_org(base: &str, token: &str, name: &str) {
     assert_eq!(status, 201, "baseline: the organization exists");
 }
 
-async fn add_org_member(base: &str, token: &str, org: &str, user_id: i64) {
+async fn add_org_admin(base: &str, token: &str, org: &str, user_id: i64) {
     let status = reqwest::Client::new()
         .post(format!("{base}/api/v1/orgs/{org}/members"))
         .bearer_auth(token)
-        .json(&serde_json::json!({ "user_id": user_id, "role": "member" }))
+        .json(&serde_json::json!({ "user_id": user_id, "role": "admin" }))
         .send()
         .await
-        .expect("add org member")
+        .expect("add org admin")
         .status();
-    assert_eq!(status, 201, "baseline: the member is in the org");
+    assert_eq!(status, 201, "baseline: the admin is in the org");
 }
 
 /// The reported hole: a repository pushed under an unrelated account.
@@ -165,26 +165,26 @@ async fn an_unknown_destination_is_denied_rather_than_reported_missing() {
 /// The baseline, in the same test as the denials: the transfers that *are*
 /// legitimate still work, and the repository really moves.
 #[tokio::test]
-async fn an_org_member_transfers_into_the_organization() {
+async fn an_org_admin_transfers_into_the_organization() {
     let base = spawn_test_app().await;
     let (owner_token, _) = register_full(&base, "tp4-owner", "tp4-owner@example.com").await;
-    let (member_token, member_id) = register_full(&base, "tp4-mem", "tp4-mem@example.com").await;
+    let (admin_token, admin_id) = register_full(&base, "tp4-adm", "tp4-adm@example.com").await;
 
     create_org(&base, &owner_token, "tp4corp").await;
-    add_org_member(&base, &owner_token, "tp4corp", member_id).await;
+    add_org_admin(&base, &owner_token, "tp4corp", admin_id).await;
 
     assert_eq!(
-        create_repo(&base, &member_token, "widgets").await,
+        create_repo(&base, &admin_token, "widgets").await,
         201,
-        "baseline: the member has a repository to move"
+        "baseline: the admin has a repository to move"
     );
     assert_eq!(
-        transfer(&base, &member_token, "tp4-mem", "widgets", "tp4corp").await,
+        transfer(&base, &admin_token, "tp4-adm", "widgets", "tp4corp").await,
         200,
-        "a member may transfer into an organization they belong to"
+        "an admin may transfer into the organization they run"
     );
     assert!(
-        repo_visible_at(&base, &member_token, "tp4corp", "widgets").await,
+        repo_visible_at(&base, &admin_token, "tp4corp", "widgets").await,
         "the accepted transfer did not actually move the repository"
     );
 }

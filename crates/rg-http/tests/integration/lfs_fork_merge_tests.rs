@@ -220,12 +220,12 @@ impl Fixture {
         number: i64,
         strategy: &str,
     ) -> (reqwest::StatusCode, serde_json::Value) {
+        let pull = format!("{server}/api/v1/repos/{OWNER}/{REPO}/pulls/{number}");
+        let head = crate::common::head_of(&pull, &self.owner_token).await;
         let response = reqwest::Client::new()
-            .post(format!(
-                "{server}/api/v1/repos/{OWNER}/{REPO}/pulls/{number}/merge"
-            ))
+            .post(format!("{pull}/merge"))
             .bearer_auth(&self.owner_token)
-            .json(&serde_json::json!({"strategy": strategy}))
+            .json(&serde_json::json!({"strategy": strategy, "head_sha": head}))
             .send()
             .await
             .unwrap();

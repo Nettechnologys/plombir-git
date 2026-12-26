@@ -57,6 +57,17 @@ pub async fn create_with_approvers(
     model: ci_environment::ActiveModel,
     allowed_approver_ids: Vec<i64>,
 ) -> Result<ci_environment::Model> {
+    crate::contention::retry_transaction("create a CI environment", || {
+        create_with_approvers_once(db, model.clone(), allowed_approver_ids.clone())
+    })
+    .await
+}
+
+async fn create_with_approvers_once(
+    db: &DatabaseConnection,
+    model: ci_environment::ActiveModel,
+    allowed_approver_ids: Vec<i64>,
+) -> Result<ci_environment::Model> {
     let transaction = db
         .begin()
         .await
@@ -120,6 +131,32 @@ pub async fn update(
 /// caller instead of trusting a previously-loaded active model.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_with_approvers(
+    db: &DatabaseConnection,
+    id: i64,
+    repo_id: i64,
+    name: String,
+    protected: bool,
+    required_approvals: i32,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    allowed_approver_ids: Vec<i64>,
+) -> Result<Option<ci_environment::Model>> {
+    crate::contention::retry_transaction("update a CI environment", || {
+        update_with_approvers_once(
+            db,
+            id,
+            repo_id,
+            name.clone(),
+            protected,
+            required_approvals,
+            updated_at,
+            allowed_approver_ids.clone(),
+        )
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_with_approvers_once(
     db: &DatabaseConnection,
     id: i64,
     repo_id: i64,
@@ -252,6 +289,10 @@ pub async fn allowed_approver_ids(
 /// gone, which is not the same outcome as "deleted" and must not be answered
 /// as one.
 pub async fn delete(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a CI environment", || delete_once(db, id)).await
+}
+
+async fn delete_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
     let transaction = db.begin().await?;
     ci_environment::Entity::update_many()
         .col_expr(

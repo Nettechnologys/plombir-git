@@ -104,6 +104,7 @@ async fn due_mirror(
             last_sync_at: Set(None),
             last_sync_error: Set(None),
             status: Set(mirror::STATUS_ACTIVE.to_string()),
+            created_by_id: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
         },
@@ -203,9 +204,13 @@ async fn a_recorded_sync_failure_is_bounded_at_the_write() {
     let mut model: mirror::ActiveModel = row.into();
     model.last_sync_error = Set(Some("remote: ".to_string() + &"x".repeat(100 * 1024)));
     model.status = Set(mirror::STATUS_ERROR.to_string());
-    let stored = rg_db::ops::mirror_ops::update(&db, model)
+    assert!(rg_db::ops::mirror_ops::finish_pass(&db, id, model)
         .await
-        .expect("record the failure");
+        .expect("record the failure"));
+    let stored = rg_db::ops::mirror_ops::find_by_id(&db, id)
+        .await
+        .unwrap()
+        .unwrap();
 
     let error = stored.last_sync_error.expect("the failure is recorded");
     assert!(
@@ -215,4 +220,56 @@ async fn a_recorded_sync_failure_is_bounded_at_the_write() {
     );
     assert!(error.starts_with("remote: xxx"));
     assert!(error.ends_with("… (truncated)"));
+}
+
+/// A pass reads the row, fetches for minutes and then writes how it went. A
+/// mirror switched off in the meantime stays off.
+#[tokio::test]
+async fn a_pass_does_not_switch_a_mirror_back_on() {
+    let (db, _temp) = setup().await;
+    let owner = rg_db::ops::user_ops::create_user(
+        &db,
+        "mirror-off",
+        "mirror-off@example.invalid",
+        "",
+        "Mirror Off",
+    )
+    .await
+    .expect("create the owner")
+    .id;
+    for switched_off in [false, true] {
+        let id = due_mirror(&db, owner, &format!("off-{switched_off}"), None).await;
+        let row = rg_db::ops::mirror_ops::find_by_id(&db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let repo_id = row.repo_id;
+        let mut outcome: mirror::ActiveModel = row.into();
+        outcome.last_sync_at = Set(Some(chrono::Utc::now()));
+        outcome.status = Set(mirror::STATUS_ACTIVE.to_string());
+        if switched_off {
+            assert!(
+                rg_db::ops::mirror_ops::switch_off_in(&db, repo_id, id)
+                    .await
+                    .unwrap(),
+                "baseline: it was on"
+            );
+        }
+
+        let recorded = rg_db::ops::mirror_ops::finish_pass(&db, id, outcome)
+            .await
+            .unwrap();
+        assert_eq!(recorded, !switched_off);
+        let stored = rg_db::ops::mirror_ops::find_by_id(&db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = if switched_off {
+            mirror::STATUS_INACTIVE
+        } else {
+            mirror::STATUS_ACTIVE
+        };
+        assert_eq!(stored.status, expected);
+        assert_eq!(stored.last_sync_at.is_some(), !switched_off);
+    }
 }

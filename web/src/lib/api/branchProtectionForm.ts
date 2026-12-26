@@ -62,6 +62,37 @@ export function parseStringList(value: string): string[] {
 }
 
 /**
+ * How many approvals a stored rule asks for. An earlier version saved zero and
+ * less; the server asks for one then, and the page has to say the same.
+ */
+export function storedRequiredApprovals(stored: number | null): number {
+  return Math.max(stored ?? 1, 1);
+}
+
+/**
+ * The count to send. An emptied field asks for one, and so does a field that is
+ * switched off, whatever it still holds. A zero somebody typed is sent as typed:
+ * the server says it is no requirement, where turning it into 1 here would save
+ * a rule nobody asked for.
+ */
+function requiredApprovals(form: BranchProtectionFormState): number {
+  const typed = form.required_approvals;
+  if (typed === '' || typed == null) return 1;
+  return form.require_approval ? Number(typed) : storedRequiredApprovals(Number(typed) || null);
+}
+
+/**
+ * Whether approvals and status checks can be walked around: both belong to a
+ * pull request, and without `require_pr` anyone who can push needs none. The
+ * server refuses to save such a rule; ones saved before it did are still there.
+ */
+export function requirementsAreBypassed(
+  rule: Pick<BranchProtectionFormState, 'require_pr' | 'require_approval' | 'require_status_check'>
+): boolean {
+  return !rule.require_pr && (rule.require_approval || rule.require_status_check);
+}
+
+/**
  * Build the request body for a create (`includeBranch`) or update call.
  *
  * Every field the form displays is sent on every save. Nothing is omitted on
@@ -84,7 +115,7 @@ export function buildBranchProtectionPayload(
     // job names may contain commas or significant whitespace.
     required_status_checks: form.required_status_checks.filter((item) => item !== ''),
     require_approval: form.require_approval,
-    required_approvals: Number(form.required_approvals || 1),
+    required_approvals: requiredApprovals(form),
     allow_force_push: form.allow_force_push,
     require_signed_commits: form.require_signed_commits,
     allowed_push_users: parseStringList(form.allowed_push_users)

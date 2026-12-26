@@ -38,6 +38,7 @@ use std::marker::PhantomData;
 use axum::extract::{FromRequest, FromRequestParts, Path, Request};
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
+use rg_db::ops::repo_redirect_ops::{self, Namespace};
 
 use crate::error::AppError;
 use crate::AppState;
@@ -472,6 +473,10 @@ pub trait TargetOwnerOrSelf {
     /// caller's own account.
     fn target_owner_or_self(&self) -> Option<&str>;
 
+    /// The name the new repository takes, or `None` when it keeps the one of
+    /// the repository the route names (a fork, a transfer).
+    fn new_repo_name(&self) -> Option<&str>;
+
     /// Produce the payload represented by a genuinely empty request body.
     ///
     /// Most namespace-creating routes require a JSON body and keep the default
@@ -492,6 +497,10 @@ pub trait TargetOwnerOrSelf {
 impl<T: TargetOwner> TargetOwnerOrSelf for T {
     fn target_owner_or_self(&self) -> Option<&str> {
         Some(self.target_owner())
+    }
+
+    fn new_repo_name(&self) -> Option<&str> {
+        None
     }
 }
 
@@ -524,16 +533,19 @@ pub(crate) async fn require_namespace_write(
 
     match existing {
         Some(repo) => check_write_for(state, &repo, Some(actor_id)).await,
-        None => require_namespace_create(state, actor_id, Some(owner))
+        None => require_namespace_create(state, actor_id, Some(owner), name)
             .await
             .map(|_| ()),
     }
 }
 
-/// Require the right to create a *new* repository under `owner/`.
+/// Require the right to create a *new* repository `owner/name`.
 ///
 /// Two namespaces qualify: the caller's own account, and an organization the
-/// caller belongs to — the rule `create_repo` applies to its `org` field.
+/// caller may create in ([`rg_core::org::may_create_repositories`]: its owners
+/// and admins, and its members where an owner allows it). The last get free
+/// names only: one that still leads to a repository is refused them here as in
+/// [`require_rename_to`].
 /// Returns the canonical namespace name and the organization id when the
 /// namespace is one, so a caller that has to record either does not resolve the
 /// request spelling a second time.
@@ -548,7 +560,9 @@ pub(crate) async fn require_namespace_write(
 /// (username first, then organization), so the gate cannot end up looser than
 /// the thing it guards.
 ///
-/// Every refusal is the same `403` with the same body, and that sameness is the
+/// A member of the organization whose role is not enough is told so: they can
+/// already see the organization and their own role in it. Every other refusal
+/// is the same `403` with the same body, and that sameness is the
 /// whole of what the gate hides: *which* of the three reasons applied — a
 /// stranger's account, an organization the caller is not in, or a name nobody
 /// has taken. It does not hide whether the name is in use, and no gate on this
@@ -572,6 +586,7 @@ pub(crate) async fn require_namespace_create(
     state: &AppState,
     actor_id: i64,
     owner: Option<&str>,
+    name: &str,
 ) -> Result<NamespaceCreateGrant, AppError> {
     let Some(owner) = owner else {
         return Ok(NamespaceCreateGrant {
@@ -610,19 +625,35 @@ pub(crate) async fn require_namespace_create(
         .await
         .map_err(AppError::from)?
     {
-        return match rg_db::ops::org_ops::is_org_member(&state.db, org.id, actor_id)
+        return match rg_db::ops::org_ops::find_org_member(&state.db, org.id, actor_id)
             .await
             .map_err(AppError::from)?
         {
-            true => Ok(NamespaceCreateGrant {
-                org_id: Some(org.id),
-                namespace_name: Some(org.name),
-            }),
+            Some(member) if rg_core::org::may_create_repositories(&org, &member.role) => {
+                let namespace = Namespace::Org(org.id);
+                if !rg_core::org::may_reuse_addresses(&member.role)
+                    && repo_redirect_ops::target(&state.db, namespace, name)
+                        .await
+                        .map_err(AppError::from)?
+                        .is_some()
+                {
+                    return Err(address_still_followed());
+                }
+                Ok(NamespaceCreateGrant {
+                    org_id: Some(org.id),
+                    namespace_name: Some(org.name),
+                })
+            }
+            Some(_) => Err(AppError::forbidden(
+                "only the organization's owners and admins may create a repository in it; an owner \
+                 can let its members do so with \"Members can create repositories\" in the \
+                 organization's settings (`members_can_create_repos` in `PATCH /orgs/{name}`)",
+            )),
             // Same text as the other two denials on purpose: the status was
             // already `403` for all three, so a second wording bought the
             // caller a membership/existence split under a single code — an
             // oracle one level below where the route sweep looks.
-            false => Err(AppError::forbidden(
+            None => Err(AppError::forbidden(
                 "you may not create a repository under this owner",
             )),
         };
@@ -631,6 +662,52 @@ pub(crate) async fn require_namespace_create(
     Err(AppError::forbidden(
         "you may not create a repository under this owner",
     ))
+}
+
+/// Require the right to give `repo` the name `new_name`, on top of the
+/// administration of `repo` the route has already asked for.
+///
+/// A free name is the repository administrator's to take. A name another
+/// repository of this namespace left behind is not free: `git` remotes and
+/// links still arrive there and are led on to that repository, and taking the
+/// name would hand whoever follows it to this one instead. That is a right
+/// over the namespace — the account itself, or the owner or admin role in the
+/// organization ([`rg_core::org::may_reuse_addresses`]; audit finding F6),
+/// whether or not its members may create repositories. A repository's own old
+/// name leads to itself and is free to it.
+pub(crate) async fn require_rename_to(
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+    actor_id: i64,
+    new_name: &str,
+) -> Result<(), AppError> {
+    let namespace = Namespace::of(repo.owner_id, repo.org_id);
+    let leads_elsewhere = repo_redirect_ops::target(&state.db, namespace, new_name)
+        .await
+        .map_err(AppError::from)?
+        .is_some_and(|target| target.id != repo.id);
+    if !leads_elsewhere {
+        return Ok(());
+    }
+    let governs_namespace = match repo.org_id {
+        None => repo.owner_id == actor_id,
+        Some(org_id) => rg_db::ops::org_ops::find_org_member(&state.db, org_id, actor_id)
+            .await
+            .map_err(AppError::from)?
+            .is_some_and(|member| rg_core::org::may_reuse_addresses(&member.role)),
+    };
+    if governs_namespace {
+        Ok(())
+    } else {
+        Err(address_still_followed())
+    }
+}
+
+fn address_still_followed() -> AppError {
+    AppError::forbidden(
+        "that name still leads to a repository that used to have it; only the account or the \
+         organization's owners and admins may reuse it",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -907,6 +984,10 @@ where
                 (grant, refused, req.headers().clone())
             });
 
+        let (mut parts, request_body) = req.into_parts();
+        let route_name = route_repo(&mut parts, state).await.map(|(_, name)| name);
+        let req = Request::from_parts(parts, request_body);
+
         let body = if let Some(empty_body) = B::from_empty_body() {
             // `POST /fork` predates its optional destination payload. Buffering
             // lets that one request type distinguish a truly empty body from a
@@ -953,10 +1034,16 @@ where
                 .await);
         }
 
+        // A body that leaves the name to a route without one is a fault of
+        // ours, and refuses instead of skipping the question.
+        let name = match body.new_repo_name() {
+            Some(name) => name.to_owned(),
+            None => route_name?,
+        };
         let NamespaceCreateGrant {
             org_id,
             namespace_name,
-        } = require_namespace_create(state, actor_id, body.target_owner_or_self()).await?;
+        } = require_namespace_create(state, actor_id, body.target_owner_or_self(), &name).await?;
 
         Ok(Self {
             actor_id,

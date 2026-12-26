@@ -88,6 +88,17 @@ async fn spawn_fake_github() -> String {
 
     let empty = || axum::Json(serde_json::json!([]));
     let app = axum::Router::new()
+        // Whose issues and pull requests they are.
+        .route(
+            "/api/v3/repos/{owner}/{repo}",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "id": 1, "name": "widgets", "full_name": "team/widgets",
+                    "description": null, "private": false, "default_branch": "main",
+                    "html_url": "", "clone_url": "", "owner": {"id": 1, "login": "team"}
+                }))
+            }),
+        )
         .route(
             "/api/v3/repos/{owner}/{repo}/issues",
             axum::routing::get(move || {

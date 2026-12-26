@@ -53,14 +53,31 @@ where
 {
     let table = table.into_iden();
     let index = index.name(name).table(table.clone()).to_owned();
-    let table = table.to_string();
-    let Some(found) = index_definition(manager, &table, name).await? else {
-        return manager.create_index(index).await;
+    if has_this_index(manager, &table.to_string(), name, &index).await? {
+        return Ok(());
+    }
+    manager.create_index(index).await
+}
+
+/// Whether `table` already has `index` under `name`, as defined here. An index
+/// of that name with another definition is an error.
+///
+/// A migration of several tables asks for all of them before it changes the
+/// first: MySQL would keep the changes made before a refusal.
+pub(super) async fn has_this_index(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    name: &str,
+    index: &IndexCreateStatement,
+) -> Result<bool, DbErr> {
+    let Some(found) = index_definition(manager, table, name).await? else {
+        return Ok(false);
     };
+    let index = index.clone().name(name).table(Alias::new(table)).to_owned();
     let wanted = index_shape(&manager.get_database_backend().build(&index).sql);
     let found = index_shape(&found);
     if found == wanted {
-        return Ok(());
+        return Ok(true);
     }
     Err(taken(
         &format!("index `{name}` on `{table}`"),
@@ -98,16 +115,28 @@ pub(super) async fn has_this_column(
     column: &ColumnDef,
     follows: Option<&str>,
 ) -> Result<bool, DbErr> {
+    let reference = follows.map(|parent| format!("{parent}(id) ON DELETE CASCADE"));
+    has_column_with(manager, table, column, reference.as_deref()).await
+}
+
+/// Whether `table` already has `column`, as defined here and with `reference`,
+/// such as `users(id) ON DELETE SET NULL`. Anything else of that name is an
+/// error.
+pub(super) async fn has_column_with(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    column: &ColumnDef,
+    reference: Option<&str>,
+) -> Result<bool, DbErr> {
     let backend = manager.get_database_backend();
     let name = column.get_column_name();
     let Some(mut found) = column_shape_of(manager, table, &name).await? else {
         return Ok(false);
     };
     let mut wanted = wanted_column_shape(backend, column);
-    if let Some(parent) = follows {
-        let reference = format!("{parent}(id) ON DELETE CASCADE");
+    if let Some(reference) = reference {
         let references = references_of(manager, table, &name).await?;
-        if !references.contains(&reference) {
+        if !references.iter().any(|found| found == reference) {
             found.push_str(" with ");
             found.push_str(if references.is_empty() {
                 "no reference"
@@ -116,7 +145,7 @@ pub(super) async fn has_this_column(
             });
             found.push_str(&references.join(", "));
             wanted.push_str(" with a reference to ");
-            wanted.push_str(&reference);
+            wanted.push_str(reference);
         }
     }
     if found == wanted {
@@ -129,7 +158,7 @@ pub(super) async fn has_this_column(
     ))
 }
 
-fn taken(what: &str, found: &str, wanted: &str) -> DbErr {
+pub(super) fn taken(what: &str, found: &str, wanted: &str) -> DbErr {
     DbErr::Migration(format!(
         "the {what} already exists as `{found}`, where this migration makes it `{wanted}`. It is \
          left as it is and the migration is not recorded as applied: correct or drop it, then \

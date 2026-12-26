@@ -50,10 +50,20 @@ pub fn job_script(command: &str) -> String {
 /// runner has no `.git` (`git archive`) and on the embedded one has a `.git`
 /// pointing at the server's bare repository.
 ///
-/// The token travels as an `http.extraHeader` in git's environment
-/// (`GIT_CONFIG_*`), never in the clone URL or a file in the repository, so
-/// `git remote -v` and the clone's `.git/config` hold no credential. The CLI
-/// a preset installs goes under a prefix the job's unprivileged user owns.
+/// git asks a credential helper for the token: a file beside the MCP
+/// configuration, named by path in git's environment (`GIT_CONFIG_*`) and only
+/// for this server's address. So `git remote -v` and the clone's `.git/config`
+/// do not hold the token, git offers it to no other host, and the environment
+/// holds nothing derived from it. The token itself does stay in the job's
+/// environment, as the masked secret the agent is given: whatever runs in the
+/// job can read it there.
+///
+/// git used to be given it as an exported `http.extraHeader`: that goes to
+/// every host git talks to, and `env` in a log printed the token in a base64
+/// the mask did not know (card_569b140e762a). A helper configured by the image
+/// is set aside for this server, since git would hand it the token to keep.
+/// The CLI a preset installs goes under a prefix the job's unprivileged user
+/// owns.
 pub const PROLOGUE: &str = r#"set -eu
 # plombir-git agent prologue (ADR-0001 D7, card_f42b96e48e66).
 command -v git >/dev/null 2>&1 || { echo "plombir-git: the agent's image has no git" >&2; exit 127; }
@@ -71,11 +81,14 @@ printf '%s
 ' "$PLOMBIR_TASK" > "$PLOMBIR_TASK_FILE"
 printf '{"mcpServers":{"plombir":{"type":"http","url":"%s","headers":{"Authorization":"Bearer %s"}}}}
 '   "$PLOMBIR_MCP_URL" "$PLOMBIR_AGENT_TOKEN" > "$PLOMBIR_MCP_CONFIG"
-GIT_CONFIG_COUNT=1
-GIT_CONFIG_KEY_0=http.extraHeader
-GIT_CONFIG_VALUE_0="Authorization: Basic $(printf '%s:%s' "$PLOMBIR_AGENT_BOT" "$PLOMBIR_AGENT_TOKEN" | base64 | tr -d '
-')"
-export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+PLOMBIR_GIT_CREDENTIAL="$PLOMBIR_AGENT_HOME/git-credential"
+printf 'username=%s\npassword=%s\n' "$PLOMBIR_AGENT_BOT" "$PLOMBIR_AGENT_TOKEN" > "$PLOMBIR_GIT_CREDENTIAL"
+GIT_CONFIG_COUNT=2
+GIT_CONFIG_KEY_0="credential.$PLOMBIR_SERVER_URL.helper"
+GIT_CONFIG_VALUE_0=""
+GIT_CONFIG_KEY_1="credential.$PLOMBIR_SERVER_URL.helper"
+GIT_CONFIG_VALUE_1="!f() { cat '$PLOMBIR_GIT_CREDENTIAL'; }; f"
+export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1
 git clone --quiet --no-checkout "$PLOMBIR_REPO_URL" "$PLOMBIR_WORKDIR"
 cd "$PLOMBIR_WORKDIR"
 git checkout --quiet --detach "$PLOMBIR_COMMIT_SHA"
@@ -117,7 +130,8 @@ impl std::fmt::Debug for PreparedToken {
 pub struct JobCredentials {
     /// Name → value, for the job's environment.
     pub variables: Vec<(String, String)>,
-    /// Values the log mask hides: the token and the model key.
+    /// Values the log mask hides: the token, `<bot>:<token>` — what git and
+    /// `curl -u` put into base64 whole — and the model key.
     pub masked: Vec<String>,
     /// The token's row, for the hand-out to store.
     pub token: PreparedToken,
@@ -251,7 +265,7 @@ pub async fn job_credentials(
             variables.push(("PLOMBIR_PR_BRANCH".to_string(), pr.head_branch));
         }
     }
-    let mut masked = vec![raw.clone()];
+    let mut masked = vec![raw.clone(), format!("{}:{raw}", bot.username)];
     if let Some(model_key) = model_key {
         variables.push((MODEL_KEY_VARIABLE.to_string(), model_key.clone()));
         for name in preset_key_variables(preset) {
