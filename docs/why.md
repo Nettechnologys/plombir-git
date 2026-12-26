@@ -20,7 +20,8 @@ Three things, each with something you can check.
   kept off protected branches — on by default for a bot's token.
 - **A person opens the merge.** A bot's approval never counts toward a
   protected branch's required approvals, nor does its owner's approval on the
-  bot's own pull request. A bot cannot approve a protected deployment
+  bot's own pull request, nor that of anybody [who pushed its
+  commits](branch-protection.md#whose-approval-counts). A bot cannot approve a protected deployment
   environment, and CI for a pull request from a fork runs only after a person
   approves its exact head commit. Working alone with your own bot, where no
   second person exists to approve:

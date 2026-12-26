@@ -26,8 +26,8 @@ pub struct ConcurrencyConfig {
     pub cancel_in_progress: bool,
 }
 
-/// What an omitted `cancel_in_progress:` means: refuse the new pipeline while
-/// the group is busy rather than cancel what is already running.
+/// What an omitted `cancel_in_progress:` means: the new pipeline waits while the
+/// group is busy, rather than cancel what is already running.
 ///
 /// Cancelling is the destructive reading of an unwritten key, so the absence
 /// has to mean the other one.
@@ -163,6 +163,30 @@ pub struct JobConfig {
     #[serde(skip)]
     pub(crate) job_context: Option<rg_process::ci_steps::JobContext>,
 
+    /// The calls of reusable workflows this job came through, outermost first:
+    /// it runs only when every one of them is made. Empty for a job of the
+    /// workflow itself, and for a native job, which cannot call one.
+    #[serde(skip)]
+    pub(crate) calls: Vec<CallGate>,
+
+    /// The job is a root of a called workflow, and its `needs` are those of the
+    /// job that calls it. It waits for them, and that is all: how they ended
+    /// was the call's question, and the job's own `if:` belongs to a file in
+    /// which it needs nothing.
+    #[serde(skip)]
+    pub(crate) needs_of_caller: bool,
+
+    /// Another workflow file of the same event stands before this job's in the
+    /// pipeline. On GitHub each file is a run of its own, so what fails in that
+    /// one says nothing about this job.
+    #[serde(skip)]
+    pub(crate) after_other_workflows: bool,
+
+    /// The [`Self::variables`] that hold an input of the workflow: text, in
+    /// which no `${NAME}` is a reference.
+    #[serde(skip)]
+    pub(crate) input_variables: std::collections::BTreeSet<String>,
+
     /// An Actions job's `strategy.matrix`, `include` and `exclude` and all. A
     /// native job keeps its plain product in [`Self::matrix`]. One that reads
     /// a needed job's outputs is expanded only once the stage it is in is
@@ -173,6 +197,19 @@ pub struct JobConfig {
     /// `strategy.fail-fast` / `strategy.max-parallel` of an Actions matrix job.
     #[serde(skip)]
     pub(crate) matrix_strategy: Option<crate::matrix::MatrixStrategy>,
+}
+
+/// One call of a reusable workflow: what decides whether it is made. Read by
+/// the calling job's own names, not by those of the job it brings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CallGate {
+    /// The calling job. The jobs its call brings are named `<job>/<their own>`.
+    pub(crate) job: String,
+    /// Its `if:`.
+    pub(crate) condition: Option<String>,
+    /// Its `needs:`: alias in its expressions → job name in the pipeline.
+    pub(crate) needs: BTreeMap<String, String>,
 }
 
 /// The line every job script starts with, and the reason it has to.
@@ -235,6 +272,68 @@ pub(crate) struct ActionJobTemplates {
     /// `false`. The job's `allow_failure` is `false` until it does.
     #[serde(default)]
     pub(crate) allow_failure: Option<ActionTemplate>,
+    /// The built-in actions only some of the variants, or of the runs, may take,
+    /// in the order of their steps. One whose condition holds replaces what the
+    /// job has.
+    #[serde(default)]
+    pub(crate) variant_actions: Vec<VariantAction>,
+    /// The built-in actions decided for every variant alike.
+    #[serde(default)]
+    pub(crate) decided_actions: Vec<DecidedAction>,
+}
+
+/// An `actions/cache` or `actions/upload-artifact` whose `if:` reads a
+/// `matrix.*` value, or a variable that takes one, so that each variant answers
+/// for itself — or what only the runner has, which then answers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct VariantAction {
+    pub(crate) condition: String,
+    /// What each `env.*` of the condition holds, as an `env:` is stored: with
+    /// `${NAME}` where it takes a variable of the job.
+    pub(crate) env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) place: ActionPlace,
+    /// `Some` when the runner answers, not the variant.
+    #[serde(default)]
+    pub(crate) at_run_time: Option<AtRunTime>,
+    pub(crate) cache: Option<CacheConfig>,
+    /// [`ActionJobTemplates::cache_paths`] of this action, and so on.
+    pub(crate) cache_paths: Option<Vec<ActionTemplate>>,
+    pub(crate) artifacts: Option<ArtifactsConfig>,
+    pub(crate) artifact_name: Option<ActionTemplate>,
+    pub(crate) artifact_paths: Option<Vec<ActionTemplate>>,
+}
+
+/// A [`VariantAction`] as the runner reads it, after the steps before it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct AtRunTime {
+    /// The action's own `env:`, as far as its condition and its fields read it.
+    pub(crate) env: BTreeMap<String, String>,
+    /// The key of the cache or the name of the artifact, as
+    /// [`rg_process::ci_steps::BuiltIn`] has them, and its paths.
+    pub(crate) name: String,
+    pub(crate) paths: Vec<String>,
+    /// The variant has an answer as well, right unless a step writes one of the
+    /// variables: what an older runner goes by.
+    pub(crate) answered_before: bool,
+}
+
+/// Where the runner meets a built-in action: the first fields of a
+/// [`rg_process::ci_steps::BuiltInAction`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ActionPlace {
+    pub(crate) after: usize,
+    pub(crate) id: Option<String>,
+    pub(crate) uses: String,
+}
+
+/// A built-in action nothing is left to ask about.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct DecidedAction {
+    pub(crate) place: ActionPlace,
+    pub(crate) taken: bool,
+    /// It is a cache, and so the job's when none is taken after it.
+    pub(crate) cache: bool,
 }
 
 impl ActionJobTemplates {
@@ -247,6 +346,8 @@ impl ActionJobTemplates {
             && self.cache_paths.is_none()
             && self.display_name.is_none()
             && self.allow_failure.is_none()
+            && self.variant_actions.is_empty()
+            && self.decided_actions.is_empty()
     }
 }
 

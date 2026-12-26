@@ -172,3 +172,59 @@ async fn a_failing_concurrent_upload_cannot_corrupt_or_delete_the_good_one() {
         spools(&lfs_dir)
     );
 }
+
+/// An SSH push whose `git-lfs-authenticate` sent git-lfs to HTTPS waits for the
+/// upload it cannot see on its own connection (card_31e71050f8de): the upload
+/// is counted while its bytes arrive.
+#[tokio::test]
+async fn an_upload_over_https_is_seen_by_a_push_that_waits_for_it() {
+    const WINDOW: Duration = Duration::from_secs(1);
+    const PIECES: usize = 8;
+
+    let (base, _db, _repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (owner, _) = register_full(&base, OWNER, "lfs_race_owner@example.com").await;
+    let created = reqwest::Client::new()
+        .post(format!("{base}/api/v1/repos"))
+        .bearer_auth(&owner)
+        .json(&serde_json::json!({"name": REPO, "is_private": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let created = created.json::<serde_json::Value>().await.unwrap();
+    let uploads = rg_core::lfs::activity::UploadActivity::of(created["id"].as_i64().unwrap());
+
+    let payload = vec![0x5a_u8; PIECES * 1024];
+    let url = reqwest::Url::parse(&upload_href(&base, &owner, &payload).await).unwrap();
+    let address = base.trim_start_matches("http://").to_string();
+    let started = tokio::time::Instant::now();
+    let upload = async {
+        let mut upload = tokio::net::TcpStream::connect(&address).await.unwrap();
+        let head = format!(
+            "PUT {}?{} HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            url.path(),
+            url.query().unwrap(),
+            payload.len()
+        );
+        upload.write_all(head.as_bytes()).await.unwrap();
+        for piece in payload.chunks(1024) {
+            tokio::time::sleep(WINDOW / 3).await;
+            upload.write_all(piece).await.unwrap();
+        }
+        let mut response = Vec::new();
+        upload.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8_lossy(&response).into_owned();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        started.elapsed()
+    };
+    let quiet = async {
+        uploads.quiet_for(WINDOW).await;
+        started.elapsed()
+    };
+    let (uploaded, quiet) = tokio::join!(upload, quiet);
+    assert!(
+        quiet > uploaded,
+        "the push gave up after {quiet:?} on an upload of {uploaded:?}"
+    );
+}

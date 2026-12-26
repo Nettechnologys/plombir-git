@@ -7,7 +7,6 @@ export interface CiArtifact {
   id: number;
   job_id: number;
   name: string;
-  file_path: string;
   size: number;
   created_at: string;
   /** `null` when the repository's retention policy leaves the artifact forever. */

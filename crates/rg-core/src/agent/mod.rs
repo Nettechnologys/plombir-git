@@ -5,8 +5,10 @@
 //! which limits. An assignment to it starts a [`run`]: the checks of D6, the
 //! run's record and its synthetic pipeline. A mention of the bot in the review
 //! of its pull request starts the next round on that branch: an
-//! [`iteration`].
+//! [`iteration`]. What it pushed gets its CI once a person approves the head,
+//! the branch's own included: [`branch_ci`].
 
+pub mod branch_ci;
 pub mod egress;
 pub mod iteration;
 pub mod job;

@@ -16,11 +16,10 @@
 //!   out as a directory prefix, see [`cargo_index_prefix`].
 
 use anyhow::{Context, Result};
-use flate2::read::GzDecoder;
-use tar::Archive;
 
 use crate::package_registry::adapter::{ExtractedMetadata, PackageAdapter};
-use crate::package_registry::artifact::{read_manifest_to_string, PackageArtifact};
+use crate::package_registry::artifact::PackageArtifact;
+use crate::package_registry::own_manifest::{read_own_manifest_text, Container, Place};
 
 pub struct CargoAdapter;
 
@@ -34,25 +33,13 @@ impl PackageAdapter for CargoAdapter {
         _filename: &str,
         artifact: &PackageArtifact,
     ) -> Result<ExtractedMetadata, anyhow::Error> {
-        let tar = GzDecoder::new(artifact.reader()?);
-        let mut archive = Archive::new(tar);
-
-        let mut cargo_toml = None;
-
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let path = entry.path()?.to_path_buf();
-
-            // The .crate file contains `{name}-{version}/Cargo.toml`
-            if path.file_name().map(|n| n == "Cargo.toml").unwrap_or(false) {
-                cargo_toml = Some(read_manifest_to_string(&mut entry, "Cargo.toml")?);
-                break;
-            }
-        }
-
-        let toml_str = cargo_toml.ok_or_else(|| {
-            anyhow::anyhow!("invalid .crate file: no Cargo.toml found in archive")
-        })?;
+        // The .crate file contains `{name}-{version}/Cargo.toml`
+        let toml_str = read_own_manifest_text(
+            artifact,
+            Container::TarGz,
+            Place::TopDirectory("Cargo.toml"),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("invalid .crate file: no Cargo.toml found in archive"))?;
 
         // `[package]` fills the package row; the dependency and feature tables
         // go into the sparse index, so the whole document is parsed.
@@ -117,14 +104,6 @@ impl PackageAdapter for CargoAdapter {
     }
 
     fn validate(&self, artifact: &PackageArtifact) -> Result<(), anyhow::Error> {
-        // Check that it's a valid gzip stream. Decompressed into a sink rather
-        // than a buffer: the point is that the stream inflates cleanly to its
-        // end, and keeping the expansion would put a multiple of the artifact
-        // ceiling in heap to learn it.
-        let mut decoder = GzDecoder::new(artifact.reader()?);
-        std::io::copy(&mut decoder, &mut std::io::sink())
-            .map_err(|e| anyhow::anyhow!("invalid .crate file (not valid gzip): {e}"))?;
-
         // Parse the manifest, don't merely find it. `validate` is the only
         // unconditional gate publish runs — `extract_metadata` failing is not
         // fatal when the coordinates arrived as query parameters — so a crate
@@ -171,6 +150,90 @@ pub struct CargoIndexVersion<'a> {
     pub metadata: Option<&'a str>,
 }
 
+/// How the index of another registry names crates.io.
+const CRATES_IO_INDEX: &str = "https://github.com/rust-lang/crates.io-index";
+
+/// The stored key for the address this registry had when the crate was
+/// published; see [`remember_own_index`]. Never part of an index entry.
+const OWN_INDEX: &str = "own_index";
+
+/// The index URL a user writes into `.cargo/config.toml`, and cargo into the
+/// `Cargo.toml` of a crate that depends on another one from here.
+pub fn cargo_index_url(base_url: &str, owner: &str, repo: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    format!("sparse+{base}/api/v1/repos/{owner}/{repo}/packages/cargo/index/")
+}
+
+/// Whether `url` is the address of the registry at `own`.
+///
+/// The whole path is compared as it is written. Another registry may live on the
+/// same host under a path that differs in case only, and so may another
+/// repository of the same owner: pairs from before such names were refused are
+/// kept, and each answers to its exact name only.
+fn same_index(own: &str, url: &str) -> bool {
+    let parse = |index: &str| {
+        let bare = index.strip_prefix("sparse+");
+        let address = reqwest::Url::parse(bare.unwrap_or(index)).ok()?;
+        Some((bare.is_some(), address))
+    };
+    let (Some((own_sparse, own)), Some((sparse, url))) = (parse(own), parse(url)) else {
+        return own == url;
+    };
+    own_sparse == sparse
+        && own.scheme() == url.scheme()
+        && own.host() == url.host()
+        && own.port_or_known_default() == url.port_or_known_default()
+        && own.path().trim_end_matches('/') == url.path().trim_end_matches('/')
+        && own.query() == url.query()
+}
+
+/// Turn the registry of a stored dependency from what `Cargo.toml` means by it
+/// into what the index means.
+///
+/// The two are opposites where nothing is said: a manifest leaves out crates.io
+/// and names this registry, an index entry leaves out this registry and names
+/// crates.io. The stored value stays the manifest's, for every version ever
+/// published, and is translated here — which is also what makes the versions
+/// recorded before this translation existed usable (card_331a10786219).
+fn name_the_registry(dep: &mut serde_json::Value, own_indexes: &[&str]) {
+    let Some(dep) = dep.as_object_mut() else {
+        return;
+    };
+    let registry = match dep.get("registry").and_then(serde_json::Value::as_str) {
+        None => CRATES_IO_INDEX.into(),
+        Some(url) if own_indexes.iter().any(|own| same_index(own, url)) => serde_json::Value::Null,
+        Some(_) => return,
+    };
+    dep.insert("registry".into(), registry);
+}
+
+/// Note down which index URL was this registry's own at publish.
+///
+/// The manifest names the registry by its address, and the address may change
+/// with the domain or the repository's name. `cargo publish` knows better: in
+/// `published`, the dependencies of its request, one from the same registry has
+/// none. Its twin in the manifest carries the URL to remember.
+pub fn remember_own_index(stored: &str, published: &serde_json::Value) -> Option<String> {
+    let mut document: serde_json::Value = serde_json::from_str(stored).ok()?;
+    let published = published.as_array()?;
+    let from_here = |name: &str| {
+        let mut same_name = published
+            .iter()
+            .filter(|dep| {
+                let alias = dep["explicit_name_in_toml"].as_str();
+                alias.or_else(|| dep["name"].as_str()) == Some(name)
+            })
+            .peekable();
+        same_name.peek().is_some() && same_name.all(|dep| dep["registry"].is_null())
+    };
+    let own = document["deps"].as_array()?.iter().find_map(|dep| {
+        let url = dep["registry"].as_str()?;
+        from_here(dep["name"].as_str()?).then(|| url.to_owned())
+    })?;
+    document[OWN_INDEX] = own.into();
+    Some(document.to_string())
+}
+
 /// The keys a stored blob is allowed to contribute to an index entry.
 ///
 /// The metadata column is written by [`CargoAdapter::extract_metadata`], but it
@@ -192,8 +255,11 @@ const INDEX_FIELDS: [&str; 6] = [
 /// ```json
 /// {"name":"mycrate","vers":"0.1.0","deps":[{"name":"serde","req":"^1.0","features":[],
 ///  "optional":false,"default_features":true,"target":null,"kind":"normal",
-///  "registry":null,"package":null}],"cksum":"...","features":{},"yanked":false,"links":null}
+///  "registry":"https://github.com/rust-lang/crates.io-index","package":null}],
+///  "cksum":"...","features":{},"yanked":false,"links":null}
 /// ```
+///
+/// `index_url` is this registry's own, from [`cargo_index_url`].
 ///
 /// `deps` and `features` are the resolver's whole input: cargo resolves against
 /// the index, never against the `.crate` file, so an entry that reports neither
@@ -211,6 +277,7 @@ const INDEX_FIELDS: [&str; 6] = [
 ///   instead is the lie this doc comment describes. Refuse to serve it.
 pub fn build_sparse_index_entry(
     name: &str,
+    index_url: &str,
     version: &CargoIndexVersion<'_>,
 ) -> Result<serde_json::Value> {
     let mut entry = serde_json::json!({
@@ -248,6 +315,11 @@ pub fn build_sparse_index_entry(
                 entry[field] = value.clone();
             }
         }
+        let mut own_indexes = vec![index_url];
+        own_indexes.extend(stored.get(OWN_INDEX).and_then(serde_json::Value::as_str));
+        for dep in entry["deps"].as_array_mut().into_iter().flatten() {
+            name_the_registry(dep, &own_indexes);
+        }
     }
 
     Ok(entry)
@@ -260,10 +332,14 @@ fn unreadable_metadata(name: &str, version: &str) -> anyhow::Error {
 }
 
 /// Build the full sparse-index response: one JSON line per version.
-pub fn build_sparse_index(name: &str, versions: &[CargoIndexVersion<'_>]) -> Result<String> {
+pub fn build_sparse_index(
+    name: &str,
+    index_url: &str,
+    versions: &[CargoIndexVersion<'_>],
+) -> Result<String> {
     let mut lines = String::new();
     for version in versions {
-        let entry = build_sparse_index_entry(name, version)?;
+        let entry = build_sparse_index_entry(name, index_url, version)?;
         lines.push_str(&serde_json::to_string(&entry).context("serialize sparse index entry")?);
         lines.push('\n');
     }
@@ -507,8 +583,9 @@ fn index_dependency(
     )?
     .unwrap_or(true);
     let package = typed(spec, "package", "a string", toml::Value::as_str, &at)?.map(String::from);
-    // A dependency from another registry names it by index URL; one from this
-    // registry leaves the field null.
+    // As the manifest has it: any registry but crates.io by its index URL, this
+    // one included. The index reads it the other way round, and
+    // [`name_the_registry`] translates.
     let registry =
         typed(spec, "registry-index", "a string", toml::Value::as_str, &at)?.map(String::from);
 
@@ -633,14 +710,18 @@ pub fn cargo_index_prefix(name: &str) -> Vec<String> {
 /// redirect endpoint of its own; the filename is the one `cargo package`
 /// produces, `{crate}-{version}.crate`.
 ///
-/// `api` is deliberately absent. It is the base for `cargo publish` / `yank` /
-/// `owner`, and Plombir Git serves none of those (publishing goes through
-/// `POST .../packages/cargo/publish`). Advertising an `api` we do not implement
-/// would turn `cargo publish` into an unexplained failure; without the key
-/// Cargo says outright that the registry does not support the command.
-pub fn build_cargo_index_config(base_url: &str, owner: &str, repo: &str) -> serde_json::Value {
+/// `api` is the base for `cargo publish` and `cargo yank`.
+///
+/// `auth_required` is for a private repository: cargo then sends its token with
+/// every request instead of this file alone.
+pub fn build_cargo_index_config(
+    base_url: &str,
+    owner: &str,
+    repo: &str,
+    auth_required: bool,
+) -> serde_json::Value {
     let base = base_url.trim_end_matches('/');
-    serde_json::json!({
+    let mut config = serde_json::json!({
         "dl": format!(
             "{base}/api/v1/repos/{owner}/{repo}/packages/cargo/{{crate}}/{{version}}/{{crate}}-{{version}}.crate",
         ),
@@ -650,7 +731,13 @@ pub fn build_cargo_index_config(base_url: &str, owner: &str, repo: &str) -> serd
         // turns cargo's honest "registry does not support API commands" into a
         // silent 404 (card_5a790cc6ac35).
         "api": format!("{base}/api/v1/repos/{owner}/{repo}/packages/cargo"),
-    })
+    });
+    // Without it cargo signs in for this one file and then asks for the index
+    // entries and the `.crate` files anonymously.
+    if auth_required {
+        config["auth-required"] = serde_json::Value::Bool(true);
+    }
+    config
 }
 
 #[cfg(test)]
@@ -695,6 +782,7 @@ mod tests {
         let stored = stored_metadata(manifest).to_string();
         build_sparse_index_entry(
             "matrix-crate",
+            INDEX,
             &CargoIndexVersion {
                 version: "1.0.0",
                 sha256: Some("deadbeef"),
@@ -703,6 +791,110 @@ mod tests {
             },
         )
         .expect("the manifest's own metadata is readable")
+    }
+
+    const INDEX: &str = "sparse+https://git.example/api/v1/repos/o/r/packages/cargo/index/";
+
+    #[test]
+    fn a_registry_is_this_one_by_its_url_or_by_what_cargo_said() {
+        let stored = stored_metadata(
+            r#"[package]
+name = "matrix-crate"
+version = "1.0.0"
+
+[dependencies]
+alias = { package = "real", version = "1", registry-index = "sparse+https://old.example/index/" }
+cfg-if = "1"
+near = { version = "1", registry-index = "sparse+https://GIT.example/api/v1/repos/o/r/packages/cargo/index" }
+"#,
+        )
+        .to_string();
+        let registries = |metadata: &str| {
+            let entry = build_sparse_index_entry(
+                "matrix-crate",
+                INDEX,
+                &CargoIndexVersion {
+                    version: "1.0.0",
+                    sha256: None,
+                    yanked: false,
+                    metadata: Some(metadata),
+                },
+            )
+            .unwrap();
+            assert!(entry.get(OWN_INDEX).is_none(), "{entry}");
+            entry["deps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|dep| dep["registry"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let old = Some("sparse+https://old.example/index/".to_owned());
+        let crates_io = Some(CRATES_IO_INDEX.to_owned());
+        assert_eq!(registries(&stored), [old, crates_io.clone(), None]);
+
+        let said = |alias: &str, registry: Option<&str>| {
+            serde_json::json!([
+                { "name": "cfg-if", "registry": CRATES_IO_INDEX },
+                { "name": "real", "explicit_name_in_toml": alias, "registry": registry },
+            ])
+        };
+        let known = remember_own_index(&stored, &said("alias", None)).unwrap();
+        assert_eq!(registries(&known), [None, crates_io, None]);
+
+        // Another dependency's word, or another registry's: nothing to note.
+        for other in [
+            said("other", None),
+            said("alias", Some("sparse+https://x/")),
+        ] {
+            assert_eq!(remember_own_index(&stored, &other), None);
+        }
+    }
+
+    /// Two registries of one host can live under paths that differ in case, the
+    /// owner's and the repository's name included: repositories told apart by
+    /// case alone are kept from before they were refused, and each answers to its
+    /// exact name only.
+    #[test]
+    fn another_registry_on_the_same_host_is_not_this_one() {
+        let own = |path: &str| format!("sparse+https://git.example/{path}/packages/cargo/index/");
+        let registry = |url: &str| {
+            let stored = serde_json::json!({
+                "deps": [{ "name": "dep", "req": "^1", "registry": url }]
+            })
+            .to_string();
+            let entry = build_sparse_index_entry(
+                "matrix-crate",
+                &own("Forge/api/v1/repos/Owner/Crates"),
+                &CargoIndexVersion {
+                    version: "1.0.0",
+                    sha256: None,
+                    yanked: false,
+                    metadata: Some(&stored),
+                },
+            )
+            .unwrap();
+            entry["deps"][0]["registry"].as_str().map(str::to_owned)
+        };
+
+        for here in [
+            own("Forge/api/v1/repos/Owner/Crates"),
+            "sparse+HTTPS://GIT.example:443/Forge/api/v1/repos/Owner/Crates/packages/cargo/index"
+                .to_owned(),
+        ] {
+            assert_eq!(registry(&here), None, "{here}");
+        }
+        for elsewhere in [
+            own("forge/api/v1/repos/Owner/Crates"),
+            own("Forge/API/v1/repos/Owner/Crates"),
+            own("Forge/api/v1/repos/Owner/Crates2"),
+            own("Forge/api/v1/repos/Owner/crates"),
+            own("Forge/api/v1/repos/owner/Crates"),
+            own("Forge/api/v1/repos/Owner/Crates").replace("https://", "http://"),
+            own("Forge/api/v1/repos/Owner/Crates").replace("git.example", "git.example:8443"),
+        ] {
+            assert_eq!(registry(&elsewhere).as_deref(), Some(elsewhere.as_str()));
+        }
     }
 
     #[test]
@@ -729,7 +921,7 @@ rand = { version = "0.8", features = ["small_rng"], optional = true, default-fea
                     "default_features": false,
                     "target": null,
                     "kind": "normal",
-                    "registry": null,
+                    "registry": CRATES_IO_INDEX,
                     "package": null,
                 },
                 {
@@ -740,7 +932,7 @@ rand = { version = "0.8", features = ["small_rng"], optional = true, default-fea
                     "default_features": true,
                     "target": null,
                     "kind": "normal",
-                    "registry": null,
+                    "registry": CRATES_IO_INDEX,
                     "package": null,
                 },
             ]),
@@ -1157,6 +1349,7 @@ version = "1.0.0"
     fn an_entry_without_stored_metadata_keeps_the_old_shape() {
         let entry = build_sparse_index_entry(
             "matrix-crate",
+            INDEX,
             &CargoIndexVersion {
                 version: "1.0.0",
                 sha256: None,
@@ -1183,6 +1376,7 @@ version = "1.0.0"
         for metadata in ["not json", "[1,2]", "null", "\"deps\""] {
             let refused = build_sparse_index_entry(
                 "matrix-crate",
+                INDEX,
                 &CargoIndexVersion {
                     version: "1.0.0",
                     sha256: None,
@@ -1207,6 +1401,7 @@ version = "1.0.0"
         assert!(
             build_sparse_index(
                 "matrix-crate",
+                INDEX,
                 &[
                     CargoIndexVersion {
                         version: "1.0.0",
@@ -1233,6 +1428,7 @@ version = "1.0.0"
     fn a_stray_key_in_the_stored_blob_stays_out_of_the_entry() {
         let entry = build_sparse_index_entry(
             "matrix-crate",
+            INDEX,
             &CargoIndexVersion {
                 version: "1.0.0",
                 sha256: None,
@@ -1249,6 +1445,7 @@ version = "1.0.0"
     fn sparse_index_writes_one_line_per_version() {
         let body = build_sparse_index(
             "matrix-crate",
+            INDEX,
             &[
                 CargoIndexVersion {
                     version: "1.0.0",
@@ -1289,7 +1486,7 @@ version = "1.0.0"
 
     #[test]
     fn index_config_carries_a_substitutable_download_url() {
-        let config = build_cargo_index_config("https://forge.example/", "acme", "tools");
+        let config = build_cargo_index_config("https://forge.example/", "acme", "tools", false);
         let dl = config["dl"].as_str().unwrap();
         assert_eq!(
             dl,
@@ -1304,5 +1501,10 @@ version = "1.0.0"
             config["api"].as_str().unwrap(),
             "https://forge.example/api/v1/repos/acme/tools/packages/cargo"
         );
+        // Said of a public registry, it would refuse everyone without a token.
+        assert_eq!(config.get("auth-required"), None);
+        let private = build_cargo_index_config("https://forge.example/", "acme", "tools", true);
+        assert_eq!(private["auth-required"], true);
+        assert_eq!(private["dl"], config["dl"]);
     }
 }

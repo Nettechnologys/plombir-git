@@ -198,6 +198,7 @@ impl Fixture {
     }
 
     async fn set_auto_merge(&self) -> serde_json::Value {
+        let head = self.pr().await.head_sha;
         let response = self
             .http
             .put(format!(
@@ -205,7 +206,7 @@ impl Fixture {
                 self.base
             ))
             .bearer_auth(&self.alice)
-            .json(&serde_json::json!({ "strategy": "merge" }))
+            .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
             .send()
             .await
             .unwrap();
@@ -214,6 +215,7 @@ impl Fixture {
     }
 
     async fn approve_ci(&self) {
+        let head = self.pr().await.head_sha;
         let response = self
             .http
             .post(format!(
@@ -221,6 +223,7 @@ impl Fixture {
                 self.base
             ))
             .bearer_auth(&self.alice)
+            .json(&serde_json::json!({ "head_sha": head }))
             .send()
             .await
             .unwrap();
@@ -345,12 +348,14 @@ async fn a_fork_authors_push_takes_the_pull_request_out_of_the_merge_queue() {
         .unwrap()
         .unwrap();
     let enqueue = || async {
+        let pr = f.pr().await;
         rg_core::pull_request::merge_queue::enqueue(
             &f.db,
             &repository,
-            &f.pr().await,
+            &pr,
             f.alice_id,
             rg_core::pull_request::MergeStrategy::Merge,
+            pr.head_sha.as_deref(),
         )
         .await
         .expect("enqueue the fork pull request")
@@ -389,4 +394,289 @@ async fn a_fork_authors_push_takes_the_pull_request_out_of_the_merge_queue() {
     assert_eq!(canceled.len(), 1, "{canceled:?}");
     assert_eq!(canceled[0]["reason"], "push_without_write_access");
     assert_eq!(canceled[0]["pusher_id"], f.mallory_id);
+}
+
+/// card_fdbe6b410c3e: the consent goes together with the head it was given for.
+/// Where it cannot be withdrawn the pull request stays at the head somebody
+/// agreed to, which the branch no longer is, so nothing merges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_auto_merge_that_cannot_be_withdrawn_never_meets_the_new_head() {
+    use sea_orm::ConnectionTrait;
+
+    let f = fixture().await;
+    f.set_auto_merge().await;
+    let agreed_to = f.pr().await.head_sha;
+    // An attempt to merge lowers the flag too, and leaves who raised it.
+    f.db.execute_unprepared(
+        "CREATE TRIGGER consent_outage BEFORE UPDATE ON pull_requests \
+         WHEN OLD.auto_merge_enabled_by_id IS NOT NULL \
+         AND NEW.auto_merge_enabled_by_id IS NULL \
+         BEGIN SELECT RAISE(ABORT, 'storage is unavailable'); END",
+    )
+    .await
+    .unwrap();
+
+    f.push_to_fork("feature", "payload.txt");
+    f.settle().await;
+    let pr = f.pr().await;
+    assert!(pr.auto_merge_enabled, "the fixture withdrew it after all");
+    assert_eq!(
+        pr.head_sha, agreed_to,
+        "the consent given to one head stands beside another"
+    );
+
+    f.db.execute_unprepared("DROP TRIGGER consent_outage")
+        .await
+        .unwrap();
+    let head = f.push_to_fork("feature", "more.txt");
+    f.settle().await;
+    let pr = f.pr().await;
+    assert_eq!(pr.head_sha.as_deref(), Some(head.as_str()));
+    assert!(!pr.auto_merge_enabled);
+    assert_eq!(f.pr_events("auto_merge_disabled").await.len(), 1);
+}
+
+/// The same of a place in the merge queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queue_entry_that_cannot_be_canceled_never_meets_the_new_head() {
+    use sea_orm::ConnectionTrait;
+
+    let f = fixture().await;
+    let repository = rg_db::ops::repo_ops::find_by_id(&f.db, f.repo_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let pr = f.pr().await;
+    rg_core::pull_request::merge_queue::enqueue(
+        &f.db,
+        &repository,
+        &pr,
+        f.alice_id,
+        rg_core::pull_request::MergeStrategy::Merge,
+        pr.head_sha.as_deref(),
+    )
+    .await
+    .expect("enqueue the fork pull request");
+    f.db.execute_unprepared(
+        "CREATE TRIGGER consent_outage BEFORE UPDATE ON merge_queue_entries \
+         WHEN NEW.status = 'canceled' \
+         BEGIN SELECT RAISE(ABORT, 'storage is unavailable'); END",
+    )
+    .await
+    .unwrap();
+
+    f.push_to_fork("feature", "payload.txt");
+    f.settle().await;
+    assert_eq!(
+        f.pr().await.head_sha,
+        pr.head_sha,
+        "the entry made for one head stands beside another"
+    );
+}
+
+/// The hooks of a push may come to a branch that somebody else has moved since.
+/// Whose head the pull request gets is told by who pushed that commit, not by
+/// whose hooks happen to bring it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_hook_does_not_vouch_for_the_push_that_came_after_its_own() {
+    let f = fixture().await;
+    f.set_auto_merge().await;
+    let fork_id = f.pr().await.head_repo_id.unwrap();
+    let fork = f.bare.parent().unwrap().parent().unwrap();
+    let fork = fork.join("mallory/app.git");
+    let fork_arg = fork.to_str().unwrap();
+    let on_fork = |args: &[&str]| git(&[&["--git-dir", fork_arg], args].concat(), None);
+    let old = on_fork(&["rev-parse", "refs/heads/feature"]);
+    let next = |parent: &str, message: &str| {
+        let tree = on_fork(&["rev-parse", &format!("{parent}^{{tree}}")]);
+        let args = [
+            "-c",
+            "user.name=P",
+            "-c",
+            "user.email=p@example.test",
+            "commit-tree",
+            &tree,
+            "-p",
+            parent,
+            "-m",
+            message,
+        ];
+        git(&args, Some(&fork))
+    };
+    // Alice, who can write to the base, pushes; Mallory right after her.
+    let hers = next(&old, "by the maintainer");
+    let after = next(&hers, "by the author");
+    for (sha, pusher) in [(&hers, f.alice_id), (&after, f.mallory_id)] {
+        rg_db::ops::branch_push_ops::record(
+            &f.db,
+            fork_id,
+            "refs/heads/feature",
+            sha,
+            Some(pusher),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        on_fork(&["update-ref", "refs/heads/feature", sha]);
+    }
+
+    let update = rg_git::protocol::receive_pack::RefUpdate {
+        old_sha: old,
+        new_sha: hers,
+        refname: "refs/heads/feature".to_string(),
+        status: "ok".to_string(),
+        message: String::new(),
+    };
+    f.state
+        .post_push_context()
+        .run(&f.db, &fork, "mallory", "app", Some(f.alice_id), &[update])
+        .await;
+    f.settle().await;
+
+    let pr = f.pr().await;
+    assert_eq!(pr.head_sha.as_deref(), Some(after.as_str()));
+    assert!(
+        !pr.auto_merge_enabled,
+        "the author's commit is armed on the word of the maintainer's push"
+    );
+}
+
+/// F33: a push to a fork's branch is an event of the repository its pull
+/// request is in. The base's hook hears of it and learns nothing of the fork;
+/// the fork's hook is not told about a pull request of another repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_to_a_fork_is_announced_to_the_repository_of_the_pull_request() {
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let f = fixture().await;
+    let fork_id = f.pr().await.head_repo_id.unwrap();
+    let hook = |repo_id: i64| {
+        let now = chrono::Utc::now();
+        rg_db::entities::webhook::ActiveModel {
+            repo_id: Set(repo_id),
+            scope_kind: Set("repo".to_string()),
+            scope_id: Set(repo_id),
+            // Plain HTTP is refused before anything is sent, and the refusal is
+            // recorded with the payload.
+            url: Set("http://hooks.example.invalid/".to_string()),
+            content_type: Set("json".to_string()),
+            secret_encrypted: Set(None),
+            active: Set(true),
+            events: Set("push,pull_request.synchronize".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&f.db)
+    };
+    let base_hook = hook(f.repo_id).await.unwrap().id;
+    let fork_hook = hook(fork_id).await.unwrap().id;
+
+    let head = f.push_to_fork("feature", "more.txt");
+    f.settle().await;
+
+    // Deliveries run on a tracker of the whole process, which this test may
+    // not close. Both hooks have exactly one coming.
+    let mut told: Vec<rg_db::entities::webhook_delivery::Model> = Vec::new();
+    for _ in 0..600 {
+        told = rg_db::entities::webhook_delivery::Entity::find()
+            .all(&f.db)
+            .await
+            .unwrap();
+        if told.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let events = |hook: i64| -> Vec<&str> {
+        told.iter()
+            .filter(|delivery| delivery.webhook_id == hook)
+            .map(|delivery| delivery.event.as_str())
+            .collect()
+    };
+    assert_eq!(events(fork_hook), ["push"], "the fork's hook");
+    assert_eq!(
+        events(base_hook),
+        ["pull_request.synchronize"],
+        "the base repository's hook"
+    );
+    let payload: serde_json::Value = told
+        .iter()
+        .find(|delivery| delivery.webhook_id == base_hook)
+        .and_then(|delivery| delivery.request_payload.as_deref())
+        .map(|payload| serde_json::from_str(payload).unwrap())
+        .unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "event": "pull_request.synchronize",
+            "repository": "alice/app",
+            "pull_request": { "id": f.pr().await.id, "number": 1 },
+            "head_sha": head,
+            "branch": "feature",
+        }),
+        "what the base repository is told about a fork"
+    );
+}
+
+/// F34: what an external CI reports on the head of a fork's pull request
+/// satisfies the rule that names it, and the merge that waited for it happens.
+/// It has to be reported to the repository the pull request is in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_external_ci_report_releases_a_forks_pull_request() {
+    let f = fixture().await;
+    let protected = f
+        .http
+        .post(format!(
+            "{}/api/v1/repos/alice/app/branches/protection",
+            f.base
+        ))
+        .bearer_auth(&f.alice)
+        .json(&serde_json::json!({
+            "branch_name": "main", "require_pr": true,
+            "require_status_check": true, "required_status_checks": ["jenkins/pipe"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(protected.status(), 201);
+    f.approve_ci().await;
+    f.settle().await;
+    let enabled = f.set_auto_merge().await;
+    assert_eq!(enabled["status"], "pending", "{enabled}");
+    let head = f.pr().await.head_sha.unwrap();
+
+    let report = |repo: &str, token: &str, state: &str| {
+        let request = f
+            .http
+            .post(format!(
+                "{}/api/v1/repos/{repo}/webhooks/external/ci",
+                f.base
+            ))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "context": "jenkins/pipe", "state": state, "sha": head,
+            }))
+            .send();
+        async move { request.await.unwrap().status() }
+    };
+
+    // Mallory's word in her own fork, and in a repository she cannot write to.
+    assert_eq!(report("mallory/app", &f.mallory_pat, "success").await, 200);
+    assert_eq!(report("alice/app", &f.mallory_pat, "success").await, 403);
+    assert_eq!(report("alice/app", &f.alice, "failure").await, 200);
+    f.settle().await;
+    f.state
+        .evaluate_merges_and_spawn_hooks(f.pr().await.head_repo_id.unwrap(), &head, None)
+        .await;
+    assert_eq!(f.pr().await.state, "open", "merged without the report");
+
+    assert_eq!(report("alice/app", &f.alice, "success").await, 200);
+    f.settle().await;
+    assert_eq!(
+        f.pr().await.state,
+        "merged",
+        "the report did not release the merge that waited for it"
+    );
 }

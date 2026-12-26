@@ -83,6 +83,22 @@ export function setSetupRequired(required: boolean) {
   setupRequired = required;
 }
 
+// ── Maintenance mode ────────────────────────────────────
+
+/// Whether the instance is in maintenance mode, as `GET /api/v1/instance`
+/// reported it or a refused sign-in said since. The sign-in page shows it before
+/// anything is typed: the server's refusal does not say whether the password was
+/// right (card_87f5f7b8ea29).
+let maintenanceMode = $state(false);
+
+export function getMaintenanceMode(): boolean {
+  return maintenanceMode;
+}
+
+export function setMaintenanceMode(on: boolean) {
+  maintenanceMode = on;
+}
+
 // ── Trial mode ──────────────────────────────────────────
 
 /// Whether the server was started by `plombir-git trial`

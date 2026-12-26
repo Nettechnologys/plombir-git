@@ -146,7 +146,7 @@ async fn refuse_over_budget(
 /// Ownership of `spool` transfers only after its final rename succeeds. Every
 /// caller therefore gets the same ordering: policy/read preparation, durable
 /// intent, final write, metadata upsert, commit marker, intent close. A failed
-/// cleanup deliberately leaves the intent behind so startup can retry after
+/// cleanup deliberately leaves the intent behind so recovery can retry after
 /// proving the exact `(repo_id, file_path)` has no owner.
 ///
 /// `limits` is checked here rather than by each caller: the HTTP route and the
@@ -177,11 +177,13 @@ pub async fn publish_from_spool(
     let policy = rg_db::ops::ci_retention_ops::get_policy(db, repo_id).await?;
     let replaced = rg_db::ops::ci_retention_ops::find_cache_entry(db, repo_id, key_hash).await?;
     refuse_over_budget(db, repo_id, replaced.as_ref(), size, limits).await?;
-    let replaced = replaced.map(|entry| entry.file_path);
+    let replaced =
+        replaced.and_then(|entry| recorded_archive(repo_root, repo_id, &entry.file_path));
     let publication_id = Uuid::new_v4().simple().to_string();
     let archive = directory.join(format!("{key_hash}.{publication_id}.tar"));
     let journal = LocalBlobStorage::new(repo_root.to_path_buf());
 
+    crate::storage_work::recorded(async {
     crate::deletion_recovery::open_cache_creation(&journal, &publication_id, repo_id, &archive)
         .await?;
 
@@ -191,6 +193,20 @@ pub async fn publish_from_spool(
             format!("failed to publish CI cache archive `{}`", archive.display())
         });
     }
+
+    // What this one replaces is declared as well. Once the row names the new
+    // archive nobody asks for the old one again, so if it cannot be deleted right
+    // after, only this entry finds it.
+    let replaced = match replaced {
+        Some(path) => match declare_replaced(&journal, repo_id, path).await {
+            Ok(replaced) => Some(replaced),
+            Err(error) => {
+                cleanup_uncommitted(&journal, &publication_id, repo_id, key_hash, &archive).await;
+                return Err(error);
+            }
+        },
+        None => None,
+    };
 
     let recorded = rg_db::ops::ci_retention_ops::upsert_cache_entry(
         db,
@@ -206,7 +222,12 @@ pub async fn publish_from_spool(
     let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(error) => {
-            cleanup_uncommitted(&journal, &publication_id, repo_id, key_hash, &archive).await;
+            if !crate::deletion_recovery::left_for_recovery(&error, "CI cache", &publication_id) {
+                cleanup_uncommitted(&journal, &publication_id, repo_id, key_hash, &archive).await;
+                if let Some(replaced) = &replaced {
+                    crate::deletion_recovery::close(&journal, &replaced.entry).await;
+                }
+            }
             return Err(error).context("failed to persist CI cache metadata");
         }
     };
@@ -218,6 +239,7 @@ pub async fn publish_from_spool(
     // failure.
     if recorded.file_path != archive.to_string_lossy() {
         cleanup_uncommitted(&journal, &publication_id, repo_id, key_hash, &archive).await;
+        discard_replaced(&journal, replaced, repo_id, key_hash).await;
         return Ok(recorded);
     }
 
@@ -232,16 +254,11 @@ pub async fn publish_from_spool(
     }
     crate::deletion_recovery::close(&journal, &publication_id).await;
 
-    if let Some(previous) = replaced
-        .as_deref()
-        .and_then(|recorded| recorded_archive(repo_root, repo_id, recorded))
-    {
-        if previous != archive {
-            discard_replaced(&previous, repo_id, key_hash).await;
-        }
-    }
+    discard_replaced(&journal, replaced, repo_id, key_hash).await;
 
     Ok(recorded)
+    })
+    .await
 }
 
 /// The directory under `repo_root` that holds every repository's CI cache.
@@ -281,7 +298,7 @@ async fn cleanup_uncommitted(
     key_hash: &str,
     archive: &Path,
 ) {
-    match tokio::fs::remove_file(archive).await {
+    match crate::operation_lock::remove_file(archive).await {
         Ok(()) => crate::deletion_recovery::close(journal, publication_id).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             crate::deletion_recovery::close(journal, publication_id).await;
@@ -292,22 +309,49 @@ async fn cleanup_uncommitted(
             path = %archive.display(),
             %error,
             "CI cache publication failed and cleanup could not prove the archive absent; the \
-             recovery entry remains for startup"
+             recovery entry remains"
         ),
     }
 }
 
-async fn discard_replaced(path: &Path, repo_id: i64, key_hash: &str) {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+/// The archive a publication takes the place of, and its journal entry.
+struct Replaced {
+    path: PathBuf,
+    entry: String,
+}
+
+/// Declare the archive at `path` before its row stops naming it. Recovery keeps
+/// it for as long as a row does.
+async fn declare_replaced(
+    journal: &LocalBlobStorage,
+    repo_id: i64,
+    path: PathBuf,
+) -> Result<Replaced> {
+    let entry = Uuid::new_v4().simple().to_string();
+    crate::deletion_recovery::open_cache_creation(journal, &entry, repo_id, &path).await?;
+    Ok(Replaced { path, entry })
+}
+
+async fn discard_replaced(
+    journal: &LocalBlobStorage,
+    replaced: Option<Replaced>,
+    repo_id: i64,
+    key_hash: &str,
+) {
+    let Some(Replaced { path, entry }) = replaced else {
+        return;
+    };
+    match crate::operation_lock::remove_file(&path).await {
+        Ok(()) => crate::deletion_recovery::close(journal, &entry).await,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            crate::deletion_recovery::close(journal, &entry).await;
+        }
         Err(error) => tracing::warn!(
             repo_id,
             cache_key_hash = key_hash,
             path = %path.display(),
             %error,
-            "superseded CI cache archive not deleted — the file stays on disk after the entry \
-             moved to the newly published archive"
+            "superseded CI cache archive not deleted; recovery tries again"
         ),
     }
 }

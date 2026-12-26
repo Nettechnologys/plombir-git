@@ -1,4 +1,5 @@
 use crate::entities::{package_version, package_version::Entity as PackageVersion};
+use crate::exact;
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
@@ -78,7 +79,11 @@ pub async fn find_by_package_and_protocol_version_key(
 ) -> Result<Option<package_version::Model>, DbErr> {
     PackageVersion::find()
         .filter(package_version::Column::PackageId.eq(package_id))
-        .filter(package_version::Column::ProtocolVersionKey.eq(protocol_version_key))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package_version::Column::ProtocolVersionKey,
+            protocol_version_key,
+        ))
         .one(db)
         .await
 }
@@ -91,14 +96,39 @@ pub async fn find_by_package_and_version(
 ) -> Result<Option<package_version::Model>, DbErr> {
     PackageVersion::find()
         .filter(package_version::Column::PackageId.eq(package_id))
-        .filter(package_version::Column::Version.eq(version))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package_version::Column::Version,
+            version,
+        ))
         .one(db)
+        .await
+}
+
+/// The versions of a package whose number is one of `numbers`.
+///
+/// More than one row per number is ordinary for RubyGems, where each platform
+/// build of a release is a row of its own.
+pub async fn list_by_package_and_versions(
+    db: &impl ConnectionTrait,
+    package_id: i64,
+    numbers: Vec<String>,
+) -> Result<Vec<package_version::Model>, DbErr> {
+    PackageVersion::find()
+        .filter(package_version::Column::PackageId.eq(package_id))
+        .filter(exact::is_in(
+            db.get_database_backend(),
+            package_version::Column::Version,
+            &numbers,
+        ))
+        .order_by_asc(package_version::Column::Id)
+        .all(db)
         .await
 }
 
 /// Find a version by id.
 pub async fn find_by_id(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i64,
 ) -> Result<Option<package_version::Model>, DbErr> {
     PackageVersion::find_by_id(id).one(db).await
@@ -166,7 +196,7 @@ pub async fn add_size(db: &impl ConnectionTrait, id: i64, delta: i64) -> Result<
 /// concurrent DELETE can win before this write. `None` reports that ordinary
 /// absence without leaking SeaORM's backend-shaped `RecordNotUpdated` error.
 pub async fn set_yanked(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i64,
     yanked: bool,
 ) -> Result<Option<package_version::Model>, DbErr> {
@@ -183,6 +213,21 @@ pub async fn set_yanked(
             "package version yank update affected {rows} rows for id {id}"
         ))),
     }
+}
+
+/// Replace the protocol metadata of a version. `false` when it is gone.
+pub async fn set_metadata(
+    db: &impl ConnectionTrait,
+    id: i64,
+    metadata: &str,
+) -> Result<bool, DbErr> {
+    let result = PackageVersion::update_many()
+        .col_expr(package_version::Column::Metadata, Expr::value(metadata))
+        .filter(package_version::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    // MySQL may count a row that was already so as none.
+    Ok(result.rows_affected > 0 || find_by_id(db, id).await?.is_some())
 }
 
 /// Delete a version by id.

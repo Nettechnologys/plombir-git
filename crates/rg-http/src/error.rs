@@ -99,6 +99,10 @@ pub enum AppError {
     SudoRequired(String),
     #[error("{0}")]
     Conflict(String),
+    /// 409 with `reason: "head_moved"` — the pull request's head is not the
+    /// commit the request is about. The client shows the new one and asks again.
+    #[error("{0}")]
+    HeadMoved(String),
     #[error("{0}")]
     HeadSourceUnavailable(String),
     #[error("{0}")]
@@ -119,6 +123,11 @@ pub enum AppError {
     /// clients should retry rather than treat it as a fatal 500.
     #[error("{0}")]
     ServiceUnavailable(String),
+    /// 503 with code `MAINTENANCE_MODE` and a `Retry-After`: an administrator
+    /// closed the instance to writes. Nothing is broken, so unlike
+    /// [`Self::ServiceUnavailable`] the message reaches the client.
+    #[error("{0}")]
+    Maintenance(String),
     /// 504 — an upstream operation (a git CLI invocation) exceeded its
     /// wall-clock deadline. The request itself was well-formed; the backend
     /// was too slow.
@@ -138,12 +147,13 @@ impl AppError {
                 "UNAUTHORIZED"
             }
             Self::Forbidden(_) | Self::SudoRequired(_) => "FORBIDDEN",
-            Self::Conflict(_) | Self::HeadSourceUnavailable(_) => "CONFLICT",
+            Self::Conflict(_) | Self::HeadMoved(_) | Self::HeadSourceUnavailable(_) => "CONFLICT",
             Self::Gone(_) => "GONE",
             Self::TooManyRequests(_) => "RATE_LIMITED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::BadGateway(_) => "UPSTREAM_ERROR",
             Self::ServiceUnavailable(_) => "DB_UNAVAILABLE",
+            Self::Maintenance(_) => "MAINTENANCE_MODE",
             Self::Timeout(_) => "GIT_TIMEOUT",
             Self::InternalError(_) => "INTERNAL_ERROR",
         }
@@ -158,22 +168,32 @@ impl AppError {
                 StatusCode::UNAUTHORIZED
             }
             Self::Forbidden(_) | Self::SudoRequired(_) => StatusCode::FORBIDDEN,
-            Self::Conflict(_) | Self::HeadSourceUnavailable(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::HeadMoved(_) | Self::HeadSourceUnavailable(_) => {
+                StatusCode::CONFLICT
+            }
             Self::Gone(_) => StatusCode::GONE,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
-            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ServiceUnavailable(_) | Self::Maintenance(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 }
 
+/// Marks a response that refuses who the caller claims to be, for the
+/// maintenance layer: at a sign-in door it words all of them alike. A session
+/// revoked or in conflict with another is not one — the page acts on those.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CredentialRefused;
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status();
         let code = self.code();
+        let maintenance = matches!(self, Self::Maintenance(_));
+        let credential_refused = maintenance || matches!(self, Self::Unauthorized(_));
 
         // H-05: Never expose internal error details to clients.
         // Log the original error for operators, return a generic message.
@@ -208,12 +228,20 @@ impl IntoResponse for AppError {
                     Self::SudoRequired(_) => Some(SUDO_REQUIRED_REASON),
                     Self::SessionRevoked(_) => Some("session_revoked"),
                     Self::IdentityConflict(_) => Some("identity_conflict"),
+                    Self::HeadMoved(_) => Some("head_moved"),
                     Self::HeadSourceUnavailable(_) => Some("head_source_unavailable"),
                     _ => None,
                 },
             },
         };
-        (status, axum::Json(body)).into_response()
+        let mut response = (status, axum::Json(body)).into_response();
+        if credential_refused {
+            response.extensions_mut().insert(CredentialRefused);
+        }
+        if maintenance {
+            return crate::middleware::with_maintenance_retry_after(response);
+        }
+        response
     }
 }
 
@@ -392,6 +420,15 @@ impl From<anyhow::Error> for AppError {
             return Self::ServiceUnavailable(full_msg);
         }
 
+        // The repository is being renamed, moved, deleted or imported into, and
+        // what was uploaded could not wait for the end of it. Never a `409`:
+        // `twine --skip-existing` and `nuget push --skip-duplicate` read that as
+        // "published already" and go on without the package.
+        if let Some(in_use) = e.downcast_ref::<rg_core::operation_lock::RepositoryInUse>() {
+            tracing::warn!(error = %format!("{e:#}"), "an upload met an operation that has its repository to itself, returning 503");
+            return Self::ServiceUnavailable(in_use.to_string());
+        }
+
         // Every password slot is taken and the queue in front of them is full
         // (`rg_core::auth::password`). No credential was checked — this is the
         // server shedding Argon2 work under a flood, and the request would
@@ -479,7 +516,11 @@ impl From<anyhow::Error> for AppError {
         // something that was already correct, and answering 400 to the storage
         // failure sitting next to them hides it completely.
         if let Some(conflict) = e.downcast_ref::<rg_core::error::Conflict>() {
-            return Self::Conflict(conflict.to_string());
+            return if conflict.head_moved {
+                Self::HeadMoved(conflict.to_string())
+            } else {
+                Self::Conflict(conflict.to_string())
+            };
         }
         if let Some(error) = e.downcast_ref::<rg_core::error::HeadSourceUnavailable>() {
             return Self::HeadSourceUnavailable(error.to_string());
@@ -649,6 +690,14 @@ mod tests {
             waited_seconds: 120,
         };
         let err: AppError = anyhow::Error::from(busy).context("store LFS object").into();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A `409` would tell a package client that its version is published already.
+    #[test]
+    fn an_upload_into_a_repository_in_use_maps_to_503() {
+        let in_use = rg_core::operation_lock::RepositoryInUse;
+        let err: AppError = anyhow::Error::from(in_use).context("publish").into();
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 

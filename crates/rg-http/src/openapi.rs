@@ -300,6 +300,7 @@ pub(crate) fn stamp_security(
         crate::api::agent_runs::list_issue_agent_runs,
         crate::api::agent_runs::cancel_agent_run,
         crate::api::agent_runs::list_bot_agent_runs,
+        crate::api::agent_runs::cancel_bot_agent_run,
         // MCP over HTTP
         crate::api::mcp::mcp_endpoint,
         crate::api::ssh_keys::list_ssh_keys,
@@ -535,7 +536,10 @@ pub(crate) fn stamp_security(
         crate::api::orgs::delete_org,
         crate::api::orgs::list_org_members,
         crate::api::orgs::add_org_member,
+        crate::api::orgs::change_org_member_role,
         crate::api::orgs::remove_org_member,
+        crate::api::orgs::org_member_leftovers,
+        crate::api::orgs::leave_org,
         crate::api::orgs::create_team,
         crate::api::orgs::list_org_teams,
         crate::api::orgs::get_team,
@@ -588,6 +592,7 @@ pub(crate) fn stamp_security(
         crate::api::collaborators::add_collaborator,
         crate::api::collaborators::update_permission,
         crate::api::collaborators::remove_collaborator,
+        crate::api::collaborators::collaborator_leftovers,
         // Repository Content
         crate::api::repo_content::list_tree,
         crate::api::repo_overview::tree_commits,

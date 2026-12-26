@@ -107,13 +107,8 @@ fn require_confidential_bearer_server(
 }
 
 fn parse_allow_insecure_http(raw: &str) -> Result<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(Error::Config(
-            "PLOMBIR_GIT_ALLOW_INSECURE_HTTP must be `true` or `false`".to_string(),
-        )),
-    }
+    rg_process::parse_flag("PLOMBIR_GIT_ALLOW_INSECURE_HTTP", raw)
+        .map_err(|error| Error::Config(error.to_string()))
 }
 
 /// The HTTP method an [`ApiTransport`] is asked to send — re-exported so an
@@ -532,7 +527,7 @@ mod redirect_tests {
         assert!(parse_allow_insecure_http("true").unwrap());
         assert!(!parse_allow_insecure_http("FALSE").unwrap());
         assert!(parse_allow_insecure_http("").is_err());
-        assert!(parse_allow_insecure_http("yes").is_err());
+        assert!(parse_allow_insecure_http("maybe").is_err());
     }
 
     #[test]

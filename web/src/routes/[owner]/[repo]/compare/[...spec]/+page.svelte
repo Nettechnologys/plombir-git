@@ -142,7 +142,7 @@
         </ul>
       </section>
       {#if result.files_changed.length > 0}
-        <DiffFileList files={result.files_changed} stats={result.stats} />
+        <DiffFileList diff={result} />
       {:else}
         <p class="text-secondary">{t('repo.browser.no_diff')}</p>
       {/if}

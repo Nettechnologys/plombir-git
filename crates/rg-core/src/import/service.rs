@@ -69,6 +69,8 @@ use chrono::Utc;
 use rg_git::cli_gateway::global_gateway;
 use rg_git::credentials::{credential_invocation, GitCredentials};
 use sea_orm::{ActiveValue::Set, DatabaseConnection};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -76,21 +78,28 @@ use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use rg_db::entities::import_task::{self, Model as ImportTask};
-use rg_db::entities::{issue, label, milestone};
-use rg_db::ops::imported_assignment_ops::{self, AssignedObject, SourcePerson};
-use rg_db::ops::{
-    import_task_ops, issue_comment_ops, label_ops, milestone_ops, org_ops, pr_review_ops, user_ops,
-};
+use rg_db::entities::{issue, issue_comment, label, milestone, pr_review, review_comment};
+use rg_db::ops::imported_object_ops::{self, ObjectKind, SourceRepository};
+use rg_db::ops::{import_task_ops, label_ops, milestone_ops, org_ops, user_ops};
 
+use crate::db::DbPools as _;
 use crate::import::github_client::{
     ApiDialect, GitHubClient, GitHubComment, GitHubIssue, GitHubLabel, GitHubMilestone, GitHubPR,
-    GitHubRelease, GitHubReview, GitHubReviewComment,
+    GitHubRef, GitHubRelease, GitHubReview, GitHubReviewComment,
 };
 use crate::import::gitlab_client::{
     GitLabApproval, GitLabClient, GitLabDiscussion, GitLabIssue, GitLabLabel, GitLabMR,
-    GitLabMilestone, GitLabNote, GitLabRelease,
+    GitLabMilestone, GitLabNote, GitLabNotePosition, GitLabRelease,
 };
+use crate::import::names::{self, Titled};
+use crate::import::objects::{
+    self, Brought, NewIssue, NewLineComment, NewPullRequest, NewRelease, PartRefused,
+};
+use crate::import::pull_heads::{Heads, KeptHeads, SourceHead};
+use crate::import::source_refs::{self, SourceRefs};
+use crate::operation_lock::{self, OperationLock};
 use crate::platform::fs::{path_error, REPO_ROOT_HINT};
+use crate::pull_request::held_commits::ImportedCommits;
 
 /// Statistics collected during import.
 #[derive(Debug, Default, serde::Serialize)]
@@ -105,6 +114,8 @@ pub struct ImportStats {
     /// point at one of these are imported without their milestone.
     pub milestones_failed: Vec<ImportedObjectFailure>,
     pub issues_imported: usize,
+    /// Issues an earlier import of the same source had already brought.
+    pub issues_already_here: usize,
     /// Issues the target could not write. An issue keeps the number it had at
     /// its source, so one whose number the target already holds lands here
     /// rather than under another number.
@@ -122,6 +133,8 @@ pub struct ImportStats {
     /// wrote. Counted so the source's note total still adds up.
     pub system_notes_skipped: usize,
     pub prs_imported: usize,
+    /// Pull and merge requests an earlier import had already brought.
+    pub prs_already_here: usize,
     /// Pull request heads kept under `refs/imported-pulls/`, so the commits of
     /// pull requests whose branch is gone stay in the repository.
     pub pull_request_heads_imported: usize,
@@ -131,6 +144,9 @@ pub struct ImportStats {
     /// Pull and merge requests the target could not write, for the same
     /// reason as [`Self::issues_failed`].
     pub prs_failed: Vec<ImportedObjectFailure>,
+    /// Pull and merge requests that are open at the source and closed here,
+    /// because their head commit did not come over (card_e0da85bcaa76).
+    pub prs_without_head: Vec<ImportedObjectFailure>,
     pub pr_reviews_imported: usize,
     /// Comments on lines of a pull request's diff, written under the review
     /// they belong to (card_f6c67a05c6b0). Their failures are counted with the
@@ -141,6 +157,9 @@ pub struct ImportStats {
     /// yet and appear in neither list.
     pub pr_reviews_failed: Vec<ImportedObjectFailure>,
     pub releases_imported: usize,
+    /// Releases an earlier import had already brought. The files it did not
+    /// get to are brought now.
+    pub releases_already_here: usize,
     /// Releases the source listed but the target could not create.
     pub releases_failed: Vec<ReleaseImportFailure>,
     /// Files of imported releases, downloaded from the source and stored
@@ -163,6 +182,9 @@ pub struct ImportStats {
     /// The source's listing beside what the target holds, built once the
     /// import is done ([`crate::import::receipt`], card_29def7a1e172).
     pub receipt: Option<crate::import::receipt::ImportReceipt>,
+    /// What was imported under a shorter name than the source gives it, or with
+    /// a shorter description, because the column holds 255 characters.
+    pub shortened: Vec<ImportedObjectFailure>,
     /// What the source listed, gathered for the receipt as it is read.
     #[serde(skip)]
     pub inventory: crate::import::receipt::SourceInventory,
@@ -176,10 +198,10 @@ pub struct ImportStats {
 /// docs). An object the source names no author for — a deleted account, a
 /// ghost — keeps no byline rather than an invented one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct OriginalAuthor {
-    login: Option<String>,
-    id: Option<i64>,
-    service: Option<String>,
+pub(super) struct OriginalAuthor {
+    pub(super) login: Option<String>,
+    pub(super) id: Option<i64>,
+    pub(super) service: Option<String>,
 }
 
 impl OriginalAuthor {
@@ -231,6 +253,12 @@ impl OriginalAuthor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SourceOrigin {
     service: String,
+    /// The server down to the path its API is under, because the ids of the
+    /// objects an import brings are that server's
+    /// ([`rg_db::entities::imported_object`]).
+    server: String,
+    /// The id the server gives the repository that is imported.
+    repository: i64,
 }
 
 impl SourceOrigin {
@@ -267,15 +295,45 @@ impl SourceOrigin {
             None => format!("{platform}:{host}"),
             Some(port) => format!("{platform}:{host}:{port}"),
         };
-        // The column is `varchar(255)` on MySQL and a DNS name may be 253
-        // characters before its port. Such a host is named no more precisely,
-        // which costs nothing: only the bare forms are ever re-attributed.
-        if service.len() > Self::MAX_SERVICE_BYTES {
-            return Ok(Self {
-                service: format!("{platform}:other"),
-            });
+        // The scheme and the port are both in it, and the port even where the
+        // scheme implies it: nothing says that `http` and `https` of one host
+        // are one server, and `:443` spelled out is not another one.
+        let port = url
+            .port_or_known_default()
+            .with_context(|| format!("the {platform} API address {api_base_url} has no port"))?;
+        let path = url.path().trim_end_matches('/');
+        let server = format!("{platform}:{}://{host}:{port}{path}", url.scheme());
+        // Both columns are `varchar(255)` on MySQL and a DNS name may be 253
+        // characters before its port. For a byline such a host is named no more
+        // precisely, which costs nothing: only the bare forms are ever
+        // re-attributed. Two servers must never pass for one, though.
+        Ok(Self {
+            service: if service.len() > Self::MAX_SERVICE_BYTES {
+                format!("{platform}:other")
+            } else {
+                service
+            },
+            server: if server.len() > Self::MAX_SERVICE_BYTES {
+                format!("{platform}#{}", hex::encode(Sha256::digest(&server)))
+            } else {
+                server
+            },
+            repository: 0,
+        })
+    }
+
+    fn of_repository(self, repository: i64) -> Self {
+        Self { repository, ..self }
+    }
+
+    /// The repository this import reads, as the records of what it brought into
+    /// `repo_id` name it.
+    fn source(&self, repo_id: i64) -> SourceRepository<'_> {
+        SourceRepository {
+            repo_id,
+            origin: &self.server,
+            source_repo_id: self.repository,
         }
-        Ok(Self { service })
     }
 
     #[cfg(test)]
@@ -313,8 +371,6 @@ enum ImportedObject {
     Milestone,
     Issue,
     PullRequest,
-    Comment,
-    Review,
 }
 
 impl ImportedObjectFailure {
@@ -328,6 +384,14 @@ impl ImportedObjectFailure {
             "failed to import object"
         );
         let reason = match (object, rg_db::is_unique_violation_anyhow(error)) {
+            // The object's own number is free: something written on it was
+            // refused, and it is not left here without that.
+            (ImportedObject::Issue | ImportedObject::PullRequest, _)
+                if error.downcast_ref::<PartRefused>().is_some() =>
+            {
+                "a part of it could not be saved, so none of it was; import again to retry, and \
+                 ask the instance operator to check the server log if it stays"
+            }
             (ImportedObject::Label, true) => "a label with this name already exists",
             (ImportedObject::Milestone, true) => "a milestone with this title already exists",
             (ImportedObject::Issue, true) => {
@@ -348,27 +412,69 @@ impl ImportedObjectFailure {
             (ImportedObject::PullRequest, false) => {
                 "pull request creation failed; ask the instance operator to check the server log"
             }
-            (ImportedObject::Comment, _) => {
-                "comment creation failed; ask the instance operator to check the server log"
-            }
-            (ImportedObject::Review, _) => {
-                "review creation failed; ask the instance operator to check the server log"
-            }
         };
         Self { source, reason }
     }
 }
 
-fn release_failure_reason(error: &anyhow::Error) -> &'static str {
+fn release_failure_reason(tag_name: &str, error: &anyhow::Error) -> &'static str {
     if error.downcast_ref::<crate::error::Conflict>().is_some() {
         "a release with this tag already exists"
     } else if error
         .downcast_ref::<crate::error::InvalidRequest>()
         .is_some()
     {
-        "the release has an empty tag or title"
+        if tag_name.is_empty() {
+            "the release has an empty tag or title"
+        } else if tag_name.chars().count() > crate::text_limits::MAX_LINE_CHARS {
+            "its tag is longer than the 255 characters a tag of a release may have here"
+        } else {
+            "its notes are longer than 65,536 characters"
+        }
     } else {
         "release creation failed; ask the instance operator to check the server log"
+    }
+}
+
+#[cfg(test)]
+mod source_origin_tests {
+    use super::*;
+
+    /// Issue 1 of one server is not issue 1 of another, and neither is that of
+    /// two servers kept under two paths of one host.
+    #[test]
+    fn two_servers_are_never_taken_for_one() {
+        let long = format!("https://{}.example", "a".repeat(250));
+        let servers = [
+            SourceOrigin::gitea("https://git.example/api/v1"),
+            SourceOrigin::gitea("https://git.example/other/api/v1"),
+            SourceOrigin::gitea("https://git.example:8443/api/v1"),
+            SourceOrigin::gitea("http://git.example/api/v1"),
+            SourceOrigin::gitea("http://git.example:443/api/v1"),
+            SourceOrigin::github("https://git.example/api/v1"),
+            SourceOrigin::gitea(&format!("{long}/api/v1")),
+            SourceOrigin::gitea(&format!("{long}/other/api/v1")),
+        ]
+        .map(|origin| origin.unwrap().server);
+        for (index, server) in servers.iter().enumerate() {
+            assert!(server.len() <= SourceOrigin::MAX_SERVICE_BYTES, "{server}");
+            assert!(!servers[..index].contains(server), "{server}");
+        }
+    }
+
+    /// Spelled with its port or without, it is one server, and a second import
+    /// from it has to find what the first one brought.
+    #[test]
+    fn one_server_is_not_taken_for_two() {
+        let server = |url: &str| SourceOrigin::gitea(url).unwrap().server;
+        assert_eq!(
+            server("https://git.example/api/v1"),
+            server("https://GIT.example:443/api/v1/")
+        );
+        assert_eq!(
+            server("http://git.example/api/v1"),
+            server("http://git.example:80/api/v1")
+        );
     }
 }
 
@@ -979,6 +1085,19 @@ impl ImportStats {
                     .to_string(),
             );
         }
+        if !self.prs_without_head.is_empty() {
+            missing.push(format!(
+                "{} open pull request(s) are closed here, because their commits did not come \
+                 over",
+                self.prs_without_head.len()
+            ));
+        }
+        if !self.shortened.is_empty() {
+            missing.push(format!(
+                "{} name(s) or description(s) longer than 255 characters were shortened",
+                self.shortened.len()
+            ));
+        }
         let not_imported: Vec<String> = [
             (self.labels_failed.len(), "label"),
             (self.milestones_failed.len(), "milestone"),
@@ -1097,17 +1216,19 @@ pub const MAX_STORED_STATS_BYTES: usize = 48 * 1024;
 const MAX_STORED_FAILURE_FIELD_CHARS: usize = 512;
 
 /// The [`ImportStats`] fields whose length the source decides.
-const STORED_FAILURE_LISTS: [&str; 10] = [
+const STORED_FAILURE_LISTS: [&str; 12] = [
     "labels_failed",
     "milestones_failed",
     "issues_failed",
     "prs_failed",
+    "prs_without_head",
     "comments_failed",
     "pr_reviews_failed",
     "releases_failed",
     "release_assets_failed",
     "lfs_objects_failed",
     "release_links_kept",
+    "shortened",
 ];
 
 /// `value` with every string longer than [`MAX_STORED_FAILURE_FIELD_CHARS`]
@@ -1199,13 +1320,14 @@ impl ImportWorkerRegistry {
             workers.insert(task_id, control);
         }
 
-        let guard = WorkerGuard {
+        let guard = Arc::new(WorkerGuard {
             registry: self.clone(),
             task_id,
             finished,
-        };
-        tokio::spawn(async move {
-            let _guard = guard;
+        });
+        // A change git is making to the repository outlives the worker, and
+        // keeps the guard until it is made.
+        tokio::spawn(crate::blocking::witnessed(guard, async move {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {
@@ -1213,7 +1335,7 @@ impl ImportWorkerRegistry {
                 }
                 _ = worker => {}
             }
-        });
+        }));
 
         Ok(())
     }
@@ -1221,8 +1343,9 @@ impl ImportWorkerRegistry {
     /// Cancel a live worker, if this process owns one, and wait for it to stop.
     ///
     /// `Ok(false)` means the worker already finished (or belonged to a previous
-    /// process and was recovered by the watchdog). In either case there is no
-    /// live future in this process that can publish after this method returns.
+    /// process and was recovered by the watchdog). In either case nothing in
+    /// this process, a change already handed to a blocking thread included,
+    /// writes to the repository after this method returns.
     pub async fn cancel_and_wait(&self, task_id: i64) -> Result<bool> {
         let control = self
             .workers
@@ -1418,6 +1541,20 @@ async fn clone_into_target(
     // the target's own history in place, and its objects are not the
     // source's to give.
     if outcome == CloneOutcome::Cloned {
+        let repo_path = repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name));
+        // The clone is this import's alone, so all of it is what the git half of
+        // the pass wrote: the LFS objects get what that left of the same budget
+        // (card_798531f99932).
+        let (pointers, git_written) =
+            crate::blocking::run_blocking_git("import LFS pointer scan", move || {
+                let pointers = crate::lfs::pointer::objects_in_history(&repo_path)?;
+                Ok((
+                    pointers,
+                    crate::clone_budget::CloneBudget::measure(&repo_path),
+                ))
+            })
+            .await
+            .context("failed to read the LFS pointers of the imported repository")?;
         fetch_lfs_objects(
             db,
             task,
@@ -1429,13 +1566,16 @@ async fn clone_into_target(
             progress_when_done,
             stats,
             storage_limits,
+            (pointers, git_written),
         )
         .await?;
     }
     Ok(())
 }
 
-/// Give the freshly cloned repository the LFS objects its history points at.
+/// Give the repository the LFS objects that the history this import brought
+/// points at: `pointers`, paid for out of what `git_written` bytes left of the
+/// import's budget.
 ///
 /// `git clone --bare` brought the pointer files and none of the content: an
 /// imported repository with LFS used to look complete while every tracked
@@ -1456,21 +1596,8 @@ async fn fetch_lfs_objects(
     progress: i32,
     stats: &mut ImportStats,
     storage_limits: crate::storage_quota::StorageLimits,
+    (pointers, git_written): (Vec<crate::lfs::pointer::PointerInHistory>, u64),
 ) -> Result<()> {
-    let repo_path = repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name));
-    // The clone is this import's alone, so all of it is what the git half of
-    // the pass wrote: the LFS objects get what that left of the same budget
-    // (card_798531f99932).
-    let (pointers, git_written) =
-        crate::blocking::run_blocking_git("import LFS pointer scan", move || {
-            let pointers = crate::lfs::pointer::objects_in_history(&repo_path)?;
-            Ok((
-                pointers,
-                crate::clone_budget::CloneBudget::measure(&repo_path),
-            ))
-        })
-        .await
-        .context("failed to read the LFS pointers of the imported repository")?;
     if pointers.is_empty() {
         return Ok(());
     }
@@ -1516,8 +1643,8 @@ async fn fetch_lfs_objects(
         .await?;
     }
 
-    stats.lfs_objects_imported = outcome.fetched;
-    stats.lfs_objects_failed = outcome.failed;
+    stats.lfs_objects_imported += outcome.fetched;
+    stats.lfs_objects_failed.extend(outcome.failed);
     let summary = match stats.lfs_objects_failed.len() {
         0 => format!("Fetched {} LFS objects", stats.lfs_objects_imported),
         missing => format!(
@@ -1588,14 +1715,14 @@ async fn clone_into_target_with_destination(
         outcome,
         pull_heads,
         source_refs,
-    } = clone_repo_with_pull_heads(
+    } = crate::storage_work::recorded(clone_repo_with_pull_heads(
         destination,
         repo_root,
         &task.target_owner,
         &task.target_name,
         source_credentials(&task.platform, &task.source_url, token),
         SourcePullHeads::for_task(task),
-    )
+    ))
     .await?;
     stats.inventory.refs = source_refs;
     match pull_heads {
@@ -1650,7 +1777,7 @@ const UNBORN_BRANCH_SAMPLE: usize = 10;
 /// import then replaces the repository wholesale, and `git clone --bare` brings
 /// the upstream's `HEAD` with it. For an upstream on `master` (or `trunk`, or
 /// `devel`) the two disagree from that moment on, and nothing else ever writes
-/// the column: `resolve_content_ref` is handed `main`, finds neither
+/// the column: `resolve_client_ref` is handed `main`, finds neither
 /// `refs/heads/main` nor `refs/tags/main`, and the repository page of a
 /// repository holding the entire upstream history answers `404` — while
 /// `classify_repo_emptiness` says `NotEmpty`, so not even the empty-repository view renders
@@ -1831,8 +1958,10 @@ async fn run_git_import(
         .context("failed to link the import task to its target repository")?;
     stats.inventory.repo_id = Some(repo_id);
 
+    let turn = take_turn(db, task, repo_root, repo_id).await?;
+
     if task.import_repo {
-        clone_into_target(
+        let cloning = clone_into_target(
             db,
             task,
             repo_id,
@@ -1843,8 +1972,8 @@ async fn run_git_import(
             90,
             stats,
             storage_limits,
-        )
-        .await?;
+        );
+        turn.scope(cloning).await?;
     }
 
     Ok(())
@@ -1867,9 +1996,12 @@ async fn load_label_map(db: &DatabaseConnection, repo_id: i64) -> Result<HashMap
         .collect())
 }
 
+/// The ids of the labels an issue carries. One the import has said it could not
+/// create is left out; the issue comes without it.
 fn resolve_imported_label_ids(
     label_map: Option<&HashMap<String, i64>>,
     names: &[String],
+    stats: &ImportStats,
 ) -> Result<Vec<i64>> {
     // `import_labels = false` means exactly that: issue import must not smuggle
     // label metadata back in through a denormalized field.
@@ -1881,48 +2013,45 @@ fn resolve_imported_label_ids(
     names
         .iter()
         .filter(|name| seen.insert((*name).clone()))
-        .map(|name| {
-            label_map.get(name).copied().ok_or_else(|| {
-                anyhow::anyhow!(
+        .filter_map(|name| {
+            let failed = || {
+                stats
+                    .labels_failed
+                    .iter()
+                    .any(|failure| failure.source == *name)
+            };
+            match names::id_of(label_map, name, stats.inventory.listed_labels()) {
+                Some(id) => Some(Ok(id)),
+                None if failed() => None,
+                None => Some(Err(anyhow::anyhow!(
                     "source issue references label {name:?}, but that label was not imported"
-                )
-            })
+                ))),
+            }
         })
         .collect()
 }
 
-async fn create_imported_issue(
-    db: &DatabaseConnection,
-    repo_id: i64,
-    source_number: i64,
-    model: issue::ActiveModel,
-    label_ids: Vec<i64>,
-) -> Result<issue::Model> {
-    // The number the issue had at its source, not the next free one: the
-    // imported history says `Fixes #45`, and so do the other issues' bodies.
-    // Taking `MAX + 1` in the order the source lists them — newest first on
-    // GitHub — gave the newest issue `#1`, and every reference pointed at
-    // someone else's issue. A number the target already holds is refused, not
-    // moved; see [`skip_taken_number`].
-    crate::issue::service::insert_with_source_number(
-        db,
-        repo_id,
-        source_number,
-        model,
-        Some(label_ids),
-    )
-    .await
+/// The labels of a pull request as its column keeps them, by name.
+fn pull_request_labels(names: &[String], stats: &ImportStats) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let listed = stats.inventory.listed_labels();
+    let kept: Vec<_> = names
+        .iter()
+        .filter_map(|name| names::kept(name, listed))
+        .collect();
+    Some(serde_json::to_string(&kept).unwrap_or_else(|_| "[]".into()))
 }
 
-/// The outcome of writing one imported issue or pull request under its source
-/// number.
+/// The outcome of writing one imported issue or pull request.
 ///
 /// A number the target already holds — an import into a repository that has
-/// issues of its own, or the same source imported twice — is that one object's
-/// failure: it is named in `failed` and the import goes on without it, instead
-/// of writing it under another number. Every other refusal stops the import, as
-/// it did before.
-fn skip_taken_number<T>(
+/// issues of its own, or of one imported before imports kept a record — is that
+/// one object's failure, and so is a part of it the target refused: it is named
+/// in `failed` and the import goes on without it, instead of writing it under
+/// another number or without that part. Every other refusal stops the import.
+fn named_if_refused<T>(
     written: Result<T>,
     source: String,
     object: ImportedObject,
@@ -1930,7 +2059,10 @@ fn skip_taken_number<T>(
 ) -> Result<Option<T>> {
     match written {
         Ok(row) => Ok(Some(row)),
-        Err(error) if rg_db::is_unique_violation_anyhow(&error) => {
+        Err(error)
+            if error.downcast_ref::<PartRefused>().is_some()
+                || rg_db::is_unique_violation_anyhow(&error) =>
+        {
             failed.push(ImportedObjectFailure::insert_failed(source, object, &error));
             Ok(None)
         }
@@ -1938,9 +2070,181 @@ fn skip_taken_number<T>(
     }
 }
 
+/// Say that `source` was written with a shorter title than it has there.
+fn note_shortened(stats: &mut ImportStats, source: String, how: Option<&'static str>) {
+    if let Some(reason) = how {
+        stats
+            .shortened
+            .push(ImportedObjectFailure { source, reason });
+    }
+}
+
+/// The numbers one list of the source has named so far.
+///
+/// A list is read while its objects are written, which can take hours, and the
+/// source goes on meanwhile. Where it lists the newest first, what is opened
+/// there pushes the rest down, and the next page begins with what the last one
+/// ended with.
+#[derive(Default)]
+struct Listed {
+    numbers: HashSet<i64>,
+    done: usize,
+}
+
+impl Listed {
+    fn is_new(&mut self, number: i64) -> bool {
+        self.numbers.insert(number)
+    }
+
+    /// How far the import is, `span` percent from `from` being this list, and
+    /// how to say it. `at_most` is what the source says the list can have; on
+    /// GitHub that counts pull requests as issues.
+    fn progress(&self, from: i32, span: i32, at_most: Option<usize>) -> (i32, String) {
+        match at_most.filter(|at_most| *at_most >= self.done.max(1)) {
+            Some(at_most) => (
+                from + (self.done as f64 / at_most as f64 * f64::from(span)) as i32,
+                format!("{} of at most {at_most}", self.done),
+            ),
+            None => (from, self.done.to_string()),
+        }
+    }
+}
+
+/// Whether an earlier import brought the issue or pull request `number`, so
+/// that nothing on it is asked of the source again: an import cut off by the
+/// source's request quota would otherwise spend every next quota on what it
+/// already has.
+///
+/// One that had to leave out what the source gave in a form nothing can store
+/// is not asked for again either, but is not passed over in silence.
+fn is_here_already(
+    here: &Brought,
+    number: i64,
+    called: impl FnOnce() -> String,
+    counted: &mut usize,
+    parts_failed: &mut Vec<ImportedObjectFailure>,
+) -> bool {
+    let Some(record) = here.get(&number.to_string()) else {
+        return false;
+    };
+    *counted += 1;
+    if !record.complete {
+        parts_failed.push(ImportedObjectFailure {
+            source: called(),
+            reason: "an earlier import brought it without the comments and reviews its source \
+                     gave in a form that cannot be stored",
+        });
+    }
+    true
+}
+
+/// Wait until this import is the only one writing to `repo_id`, and the
+/// repository is not being moved or deleted, and make sure that it is still the
+/// one at the address the import writes to.
+///
+/// Two imports side by side would each take the branch the other just made for
+/// a pull request for somebody else's, or write one source's issue under a
+/// number the other is about to use.
+async fn take_turn(
+    db: &DatabaseConnection,
+    task: &ImportTask,
+    repo_root: &Path,
+    repo_id: i64,
+) -> Result<OperationLock> {
+    const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
+    /// A waiting task says so again this often, so that it is not taken for one
+    /// whose worker died.
+    const SAY_SO_EVERY: u32 = 60;
+
+    for asked in 0_u32.. {
+        let subject = operation_lock::Subject::Repository(repo_id);
+        match operation_lock::take(repo_root, subject).await {
+            Err(error) if operation_lock::is_busy(&error) => {}
+            Ok(turn) => {
+                // Only now does it stay where it is: it may have moved since
+                // the import found it, or since the import was asked for.
+                let (owner, name) = (&task.target_owner, &task.target_name);
+                let here = crate::repo::service::find_repo_by_owner_name(db, owner, name).await?;
+                anyhow::ensure!(
+                    here.is_some_and(|repo| repo.id == repo_id),
+                    "the target repository '{owner}/{name}' was moved or deleted before this \
+                     import could begin; nothing was imported"
+                );
+                return Ok(turn);
+            }
+            Err(error) => return Err(error),
+        }
+        if asked % SAY_SO_EVERY == 0 {
+            update_stage(
+                db,
+                task.id,
+                "importing",
+                0,
+                "Waiting for another import into this repository to finish...",
+            )
+            .await?;
+        }
+        tokio::time::sleep(ASK_AGAIN).await;
+    }
+    anyhow::bail!("the repository stayed busy")
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // GitHub import
 // ═══════════════════════════════════════════════════════════════════════
+
+/// A feature a repository can have turned off at its source.
+#[derive(Debug, Clone, Copy)]
+enum SourceFeature {
+    Issues,
+    PullRequests,
+    Releases,
+    /// Shared by issues and pull requests, and gone when neither is there.
+    LabelsAndMilestones,
+}
+
+/// The repository a GitHub, Gitea or Forgejo import reads.
+struct GitHubSource<'a> {
+    client: &'a GitHubClient,
+    owner: &'a str,
+    repo: &'a str,
+}
+
+impl GitHubSource<'_> {
+    /// `listing`, a whole list or its next page, or nothing when it was refused
+    /// because the repository has `feature` turned off: GitHub answers `410`
+    /// then and Gitea `404`, which is also how they refuse a token. The
+    /// repository itself says which one it was, and the receipt then names what
+    /// was not listed.
+    async fn listed<T: Default>(
+        &self,
+        feature: SourceFeature,
+        listing: Result<T>,
+        stats: &mut ImportStats,
+    ) -> Result<T> {
+        let refusal = match listing {
+            Ok(listing) => return Ok(listing),
+            Err(refusal) => refusal,
+        };
+        let Ok(repo) = self.client.get_repo(self.owner, self.repo).await else {
+            return Err(refusal);
+        };
+        let off = |feature: Option<bool>| feature == Some(false);
+        let (turned_off, notice) = match feature {
+            SourceFeature::Issues => (off(repo.has_issues), Some("Issues")),
+            SourceFeature::PullRequests => (off(repo.has_pull_requests), Some("Pull requests")),
+            SourceFeature::Releases => (off(repo.has_releases), Some("Releases")),
+            SourceFeature::LabelsAndMilestones => {
+                (off(repo.has_issues) && off(repo.has_pull_requests), None)
+            }
+        };
+        if !turned_off {
+            return Err(refusal);
+        }
+        stats.inventory.turned_off.extend(notice);
+        Ok(T::default())
+    }
+}
 
 /// Import from GitHub, or — with [`ApiDialect::Gitea`] — from a Gitea or
 /// Forgejo server, whose API is GitHub's under `/api/v1`.
@@ -1976,6 +2280,12 @@ async fn run_github_import(
         ApiDialect::GitHub => GitHubClient::new(token.to_string(), api_destination)?,
         ApiDialect::Gitea => GitHubClient::new_gitea(token.to_string(), api_destination)?,
     };
+    let source = GitHubSource {
+        client: &client,
+        owner: &gh_owner,
+        repo: &gh_repo,
+    };
+    let repo_path = repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name));
 
     // Resolve (or create) the target repo in Plombir Git DB
     let repo_id = resolve_or_create_target_repo(
@@ -1994,9 +2304,11 @@ async fn run_github_import(
         .context("failed to link the import task to its target repository")?;
     stats.inventory.repo_id = Some(repo_id);
 
+    let turn = take_turn(db, task, repo_root, repo_id).await?;
+
     // Step 1: Clone repository
     if task.import_repo {
-        clone_into_target(
+        let cloning = clone_into_target(
             db,
             task,
             repo_id,
@@ -2007,8 +2319,8 @@ async fn run_github_import(
             10,
             stats,
             storage_limits,
-        )
-        .await?;
+        );
+        turn.scope(cloning).await?;
     }
 
     // Build milestone cache (existing in target repo + newly imported ones when enabled)
@@ -2018,7 +2330,10 @@ async fn run_github_import(
 
     if task.import_labels {
         update_stage(db, task.id, "importing", 15, "Importing labels...").await?;
-        let labels = client.list_labels(&gh_owner, &gh_repo).await?;
+        let labels = client.list_labels(&gh_owner, &gh_repo).await;
+        let labels = source
+            .listed(SourceFeature::LabelsAndMilestones, labels, stats)
+            .await?;
         stats.inventory.labels = Some(labels.iter().map(|label| label.name.clone()).collect());
         stats.labels_imported = import_github_labels(db, repo_id, &labels, stats).await?;
         update_stage(
@@ -2031,7 +2346,7 @@ async fn run_github_import(
         .await?;
     }
 
-    let label_map = if task.import_labels {
+    let mut label_map = if task.import_labels {
         Some(load_label_map(db, repo_id).await?)
     } else {
         None
@@ -2040,7 +2355,10 @@ async fn run_github_import(
     // Step 3: Milestones
     if task.import_milestones {
         update_stage(db, task.id, "importing", 25, "Importing milestones...").await?;
-        let milestones = client.list_milestones(&gh_owner, &gh_repo).await?;
+        let milestones = client.list_milestones(&gh_owner, &gh_repo).await;
+        let milestones = source
+            .listed(SourceFeature::LabelsAndMilestones, milestones, stats)
+            .await?;
         stats.inventory.milestones = Some(
             milestones
                 .iter()
@@ -2059,114 +2377,245 @@ async fn run_github_import(
         .await?;
     }
 
+    // What earlier imports brought is recorded under the repository's id at the
+    // source: its address can be given to another repository there.
+    let origin = if task.import_issues || task.import_pull_requests || task.import_releases {
+        origin.of_repository(client.get_repo(&gh_owner, &gh_repo).await?.id)
+    } else {
+        origin
+    };
+
     // Step 4: Issues
     if task.import_issues {
         update_stage(db, task.id, "importing", 35, "Importing issues...").await?;
-        let issues = client.list_issues(&gh_owner, &gh_repo).await?;
-        let total = issues.len();
-        stats.inventory.issues = Some(issues.iter().map(|issue| issue.number).collect());
+        let here = Brought::read(db, &origin.source(repo_id), ObjectKind::Issue).await?;
+        let mut pages = client.list_issues(&gh_owner, &gh_repo);
+        let mut listed = Listed::default();
+        stats.inventory.issues = Some(Vec::new());
+        loop {
+            let page = pages.read_next().await;
+            let page = source.listed(SourceFeature::Issues, page, stats).await?;
+            let Some(mut page) = page else { break };
+            // GitHub lists pull requests as issues too; they are read as what
+            // they are.
+            page.retain(|issue| issue.pull_request.is_none() && listed.is_new(issue.number));
+            if let Some(label_map) = &mut label_map {
+                let carried = page.iter().flat_map(|issue| &issue.labels).collect();
+                import_unlisted_labels(db, repo_id, carried, label_map, stats).await?;
+            }
+            let numbers = page.iter().map(|issue| issue.number);
+            stats
+                .inventory
+                .issues
+                .get_or_insert_default()
+                .extend(numbers);
 
-        for (i, issue) in issues.iter().enumerate() {
-            let comments = client
-                .list_issue_comments(&gh_owner, &gh_repo, issue.number)
+            for issue in &page {
+                listed.done += 1;
+                if is_here_already(
+                    &here,
+                    issue.number,
+                    || format!("issue #{}", issue.number),
+                    &mut stats.issues_already_here,
+                    &mut stats.comments_failed,
+                ) {
+                    continue;
+                }
+                let comments = client
+                    .list_issue_comments(&gh_owner, &gh_repo, issue.number)
+                    .await?;
+                *stats.inventory.comments.get_or_insert(0) += comments.len();
+                import_github_issue(
+                    db,
+                    repo_id,
+                    &task.target_owner,
+                    &task.target_name,
+                    issue,
+                    &comments,
+                    task.user_id,
+                    &origin,
+                    &milestone_map,
+                    label_map.as_ref(),
+                    stats,
+                )
                 .await?;
-            *stats.inventory.comments.get_or_insert(0) += comments.len();
-            import_github_issue(
-                db,
-                repo_id,
-                &task.target_owner,
-                &task.target_name,
-                issue,
-                &comments,
-                task.user_id,
-                &origin,
-                &milestone_map,
-                label_map.as_ref(),
-                stats,
-            )
-            .await?;
 
-            let pct = 35 + (i as f64 / total.max(1) as f64 * 20.0) as i32;
-            update_stage(
-                db,
-                task.id,
-                "importing",
-                pct,
-                &format!("Importing issues ({}/{})", i + 1, total),
-            )
-            .await?;
+                let (progress, count) = listed.progress(35, 20, pages.at_most());
+                let stage = format!("Importing issues ({count})");
+                update_stage(db, task.id, "importing", progress, &stage).await?;
+            }
         }
     }
 
     // Step 5: Pull Requests
     if task.import_pull_requests {
         update_stage(db, task.id, "importing", 60, "Importing pull requests...").await?;
-        let prs = client.list_pull_requests(&gh_owner, &gh_repo).await?;
-        let total = prs.len();
-        stats.inventory.pull_requests = Some(prs.iter().map(|pr| pr.number).collect());
-
-        for (i, pr) in prs.iter().enumerate() {
-            let comments = client
-                .list_issue_comments(&gh_owner, &gh_repo, pr.number)
+        let here = Brought::read(db, &origin.source(repo_id), ObjectKind::PullRequest).await?;
+        let mut heads = Heads {
+            db,
+            repo_path: &repo_path,
+            turn: &turn,
+            source: origin.source(repo_id),
+            kept: KeptHeads::after_clone(stats),
+        };
+        let mut pages = client.list_pull_requests(&gh_owner, &gh_repo);
+        let mut listed = Listed::default();
+        stats.inventory.pull_requests = Some(Vec::new());
+        loop {
+            let page = pages.read_next().await;
+            let page = source
+                .listed(SourceFeature::PullRequests, page, stats)
                 .await?;
-            let reviews = client
-                .list_pr_reviews(&gh_owner, &gh_repo, pr.number)
-                .await?;
-            let review_comments = client
-                .list_pr_review_comments(&gh_owner, &gh_repo, pr.number, &reviews)
-                .await?;
-            *stats.inventory.comments.get_or_insert(0) += comments.len();
-            // An unsubmitted draft is not a review yet, here or at the source.
-            let submitted = |review: &&GitHubReview| {
-                !matches!(review.state.as_str(), "PENDING" | "REQUEST_REVIEW")
-            };
-            *stats.inventory.reviews.get_or_insert(0) += reviews.iter().filter(submitted).count();
-            let drafts = reviews
-                .iter()
-                .filter(|review| review.state == "PENDING")
-                .map(|review| review.id)
-                .collect::<HashSet<_>>();
-            *stats.inventory.review_comments.get_or_insert(0) += review_comments
-                .iter()
-                .filter(|comment| {
-                    !comment
-                        .pull_request_review_id
-                        .is_some_and(|review| drafts.contains(&review))
-                })
-                .count();
-            import_github_pr_with_review_comments(
-                db,
-                repo_id,
-                pr,
-                PullRequestThread {
-                    comments: &comments,
-                    reviews: &reviews,
-                    review_comments: &review_comments,
-                    dialect,
-                },
-                task.user_id,
-                &origin,
-                &milestone_map,
+            let Some(mut page) = page else { break };
+            page.retain(|pr| listed.is_new(pr.number));
+            if let Some(label_map) = &mut label_map {
+                let carried = page.iter().flat_map(|pr| &pr.labels).collect();
+                import_unlisted_labels(db, repo_id, carried, label_map, stats).await?;
+            }
+            let numbers = page.iter().map(|pr| pr.number);
+            stats
+                .inventory
+                .pull_requests
+                .get_or_insert_default()
+                .extend(numbers);
+            bring_new_pull_heads(
+                task,
+                task.source_url.as_str(),
+                page.iter()
+                    .filter(|pr| here.get(&pr.number.to_string()).is_none())
+                    .map(SourceHead::from)
+                    .collect(),
+                &mut heads,
+                trusted_origins,
+                repo_root,
+                token,
                 stats,
+                storage_limits,
             )
             .await?;
 
-            let pct = 60 + (i as f64 / total.max(1) as f64 * 15.0) as i32;
-            update_stage(
-                db,
-                task.id,
-                "importing",
-                pct,
-                &format!("Importing PRs ({}/{})", i + 1, total),
-            )
-            .await?;
+            for pr in &page {
+                listed.done += 1;
+                if is_here_already(
+                    &here,
+                    pr.number,
+                    || format!("pull request #{}", pr.number),
+                    &mut stats.prs_already_here,
+                    &mut stats.comments_failed,
+                ) {
+                    continue;
+                }
+                let comments = client
+                    .list_issue_comments(&gh_owner, &gh_repo, pr.number)
+                    .await?;
+                let reviews = client
+                    .list_pr_reviews(&gh_owner, &gh_repo, pr.number)
+                    .await?;
+                let mut review_comments = client
+                    .list_pr_review_comments(&gh_owner, &gh_repo, pr.number, &reviews)
+                    .await?;
+                *stats.inventory.comments.get_or_insert(0) += comments.len();
+                // An unsubmitted draft is not a review yet, here or at the source.
+                let submitted = |review: &&GitHubReview| {
+                    !matches!(review.state.as_str(), "PENDING" | "REQUEST_REVIEW")
+                };
+                *stats.inventory.reviews.get_or_insert(0) +=
+                    reviews.iter().filter(submitted).count();
+                let drafts = reviews
+                    .iter()
+                    .filter(|review| review.state == "PENDING")
+                    .map(|review| review.id)
+                    .collect::<HashSet<_>>();
+                *stats.inventory.review_comments.get_or_insert(0) += review_comments
+                    .iter()
+                    .filter(|comment| {
+                        !comment
+                            .pull_request_review_id
+                            .is_some_and(|review| drafts.contains(&review))
+                    })
+                    .count();
+                // Last before the row: the head as it is here, not as the source
+                // names it.
+                let head = heads.place(SourceHead::from(pr)).await?;
+                let pr = GitHubPR {
+                    state: if head.lost {
+                        "closed"
+                    } else {
+                        pr.state.as_str()
+                    }
+                    .to_string(),
+                    closed_at: pr
+                        .closed_at
+                        .clone()
+                        .or_else(|| head.lost.then(|| pr.updated_at.clone())),
+                    head: GitHubRef {
+                        ref_name: head.branch.clone(),
+                        sha: head.sha.clone().unwrap_or_else(|| pr.head.sha.clone()),
+                        ..pr.head.clone()
+                    },
+                    ..pr.clone()
+                };
+                // Held as the row is about to name them: from here on neither a push
+                // nor a deleted branch takes them away.
+                let commits = turn
+                    .scope(ImportedCommits::hold(
+                        &repo_path,
+                        Some(&pr.head.sha),
+                        pr.merge_base
+                            .as_deref()
+                            .filter(|sha| !sha.is_empty())
+                            .or(Some(&pr.base.sha)),
+                        pr.merge_commit_sha.as_deref(),
+                        review_comments
+                            .iter()
+                            .flat_map(|comment| [&comment.commit_id, &comment.original_commit_id])
+                            .flatten()
+                            .cloned()
+                            .collect(),
+                    ))
+                    .await;
+                for comment in &mut review_comments {
+                    comment.commit_id = commits.own(comment.commit_id.take());
+                    comment.original_commit_id = commits.own(comment.original_commit_id.take());
+                }
+                let written = stats.prs_imported;
+                import_github_pr_with_review_comments(
+                    db,
+                    repo_id,
+                    &pr,
+                    PullRequestThread {
+                        comments: &comments,
+                        reviews: &reviews,
+                        review_comments: &review_comments,
+                        dialect,
+                    },
+                    task.user_id,
+                    &origin,
+                    &milestone_map,
+                    stats,
+                )
+                .await?;
+                turn.scope(commits.settle(db, repo_id, pr.number)).await;
+                heads
+                    .settle(head, stats.prs_imported > written, stats)
+                    .await?;
+
+                let (progress, count) = listed.progress(60, 15, pages.at_most());
+                let stage = format!("Importing PRs ({count})");
+                update_stage(db, task.id, "importing", progress, &stage).await?;
+            }
         }
+        turn.scope(keep_imported_commits(db, repo_root, repo_id))
+            .await;
     }
 
     // Step 6: Releases
     if task.import_releases {
         update_stage(db, task.id, "importing", 80, "Importing releases...").await?;
-        let releases = client.list_releases(&gh_owner, &gh_repo).await?;
+        let releases = client.list_releases(&gh_owner, &gh_repo).await;
+        let releases = source
+            .listed(SourceFeature::Releases, releases, stats)
+            .await?;
         stats.inventory.releases = Some(
             releases
                 .iter()
@@ -2175,7 +2624,6 @@ async fn run_github_import(
         );
         // The release files are paid for out of what the clone left of the
         // import's budget, as the LFS objects are.
-        let repo_path = repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name));
         let git_written = crate::blocking::run_blocking_git("import release asset budget", {
             let repo_path = repo_path.clone();
             move || Ok(crate::clone_budget::CloneBudget::measure(&repo_path))
@@ -2203,7 +2651,7 @@ async fn run_github_import(
             storage_limits,
             trusted_origins.clone_budget().remaining_after(git_written),
         )?;
-        stats.releases_imported = import_github_releases(
+        let imported = import_github_releases(
             db,
             repo_id,
             task.user_id,
@@ -2211,8 +2659,8 @@ async fn run_github_import(
             &releases,
             &mut assets,
             stats,
-        )
-        .await?;
+        );
+        stats.releases_imported = turn.scope(imported).await?;
         update_stage(
             db,
             task.id,
@@ -2274,6 +2722,7 @@ async fn run_gitlab_import(
     let origin = SourceOrigin::gitlab(&api_base_url)?;
     let api_destination = trusted_origins.api_destination(&api_base_url)?;
     let client = GitLabClient::new(token.to_string(), api_destination)?;
+    let repo_path = repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name));
 
     // Resolve (or create) the target repo in Plombir Git DB
     let repo_id = resolve_or_create_target_repo(
@@ -2291,7 +2740,10 @@ async fn run_gitlab_import(
         .context("failed to link the import task to its target repository")?;
     stats.inventory.repo_id = Some(repo_id);
 
+    let turn = take_turn(db, task, repo_root, repo_id).await?;
+
     // Step 1: Clone repository
+    let mut clone_url = None;
     if task.import_repo {
         // The API round-trip below belongs to the cloning stage: without this
         // the task would sit in `pending` for its duration, which is a status
@@ -2302,19 +2754,20 @@ async fn run_gitlab_import(
         // user's credential. It must remain on the source's exact origin; a
         // second allowlisted origin is not authority to move this PAT there.
         crate::import::trust::require_same_origin(&task.source_url, &project.http_url_to_repo)?;
-        clone_into_target(
+        let clone_url = clone_url.insert(project.http_url_to_repo);
+        let cloning = clone_into_target(
             db,
             task,
             repo_id,
-            &project.http_url_to_repo,
+            clone_url,
             trusted_origins,
             repo_root,
             token,
             10,
             stats,
             storage_limits,
-        )
-        .await?;
+        );
+        turn.scope(cloning).await?;
     }
 
     // Build milestone cache (existing in target repo + newly imported ones when enabled)
@@ -2365,81 +2818,184 @@ async fn run_gitlab_import(
         .await?;
     }
 
+    // What earlier imports brought is recorded under the repository's id at the
+    // source: its address can be given to another repository there.
+    let origin = if task.import_issues || task.import_pull_requests || task.import_releases {
+        origin.of_repository(client.get_project(&project_path).await?.id)
+    } else {
+        origin
+    };
+
     // Step 4: Issues
     if task.import_issues {
         update_stage(db, task.id, "importing", 35, "Importing issues...").await?;
-        let issues = client.list_issues(&project_path).await?;
-        stats.inventory.issues = Some(issues.iter().map(|issue| issue.iid).collect());
-        let total = issues.len();
+        let here = Brought::read(db, &origin.source(repo_id), ObjectKind::Issue).await?;
+        let mut pages = client.list_issues(&project_path);
+        let mut listed = Listed::default();
+        stats.inventory.issues = Some(Vec::new());
+        while let Some(mut page) = pages.read_next().await? {
+            page.retain(|issue| listed.is_new(issue.iid));
+            let numbers = page.iter().map(|issue| issue.iid);
+            stats
+                .inventory
+                .issues
+                .get_or_insert_default()
+                .extend(numbers);
 
-        for (i, issue) in issues.iter().enumerate() {
-            let notes = client.list_issue_notes(&project_path, issue.iid).await?;
-            *stats.inventory.comments.get_or_insert(0) += notes.len();
-            import_gitlab_issue(
-                db,
-                repo_id,
-                &task.target_owner,
-                &task.target_name,
-                issue,
-                &notes,
-                task.user_id,
-                &origin,
-                &milestone_map,
-                label_map.as_ref(),
-                stats,
-            )
-            .await?;
+            for issue in &page {
+                listed.done += 1;
+                if is_here_already(
+                    &here,
+                    issue.iid,
+                    || format!("issue #{}", issue.iid),
+                    &mut stats.issues_already_here,
+                    &mut stats.comments_failed,
+                ) {
+                    continue;
+                }
+                let notes = client.list_issue_notes(&project_path, issue.iid).await?;
+                *stats.inventory.comments.get_or_insert(0) += notes.len();
+                import_gitlab_issue(
+                    db,
+                    repo_id,
+                    &task.target_owner,
+                    &task.target_name,
+                    issue,
+                    &notes,
+                    task.user_id,
+                    &origin,
+                    &milestone_map,
+                    label_map.as_ref(),
+                    stats,
+                )
+                .await?;
 
-            let pct = 35 + (i as f64 / total.max(1) as f64 * 20.0) as i32;
-            update_stage(
-                db,
-                task.id,
-                "importing",
-                pct,
-                &format!("Importing issues ({}/{})", i + 1, total),
-            )
-            .await?;
+                let (progress, count) = listed.progress(35, 20, pages.at_most());
+                let stage = format!("Importing issues ({count})");
+                update_stage(db, task.id, "importing", progress, &stage).await?;
+            }
         }
     }
 
     // Step 5: Merge Requests
     if task.import_pull_requests {
         update_stage(db, task.id, "importing", 60, "Importing merge requests...").await?;
-        let mrs = client.list_merge_requests(&project_path).await?;
-        stats.inventory.pull_requests = Some(mrs.iter().map(|mr| mr.iid).collect());
-        let total = mrs.len();
+        let here = Brought::read(db, &origin.source(repo_id), ObjectKind::PullRequest).await?;
+        let mut heads = Heads {
+            db,
+            repo_path: &repo_path,
+            turn: &turn,
+            source: origin.source(repo_id),
+            kept: KeptHeads::after_clone(stats),
+        };
+        let mut pages = client.list_merge_requests(&project_path);
+        let mut listed = Listed::default();
+        stats.inventory.pull_requests = Some(Vec::new());
+        while let Some(mut page) = pages.read_next().await? {
+            page.retain(|mr| listed.is_new(mr.iid));
+            let numbers = page.iter().map(|mr| mr.iid);
+            stats
+                .inventory
+                .pull_requests
+                .get_or_insert_default()
+                .extend(numbers);
+            if let Some(clone_url) = &clone_url {
+                bring_new_pull_heads(
+                    task,
+                    clone_url,
+                    page.iter()
+                        .filter(|mr| here.get(&mr.iid.to_string()).is_none())
+                        .map(SourceHead::from)
+                        .collect(),
+                    &mut heads,
+                    trusted_origins,
+                    repo_root,
+                    token,
+                    stats,
+                    storage_limits,
+                )
+                .await?;
+            }
 
-        for (i, mr) in mrs.iter().enumerate() {
-            let discussions = client.list_mr_discussions(&project_path, mr.iid).await?;
-            count_gitlab_mr_threads(&mut stats.inventory, &discussions);
-            let approvals = client
-                .get_mr_approvals(&project_path, mr.iid)
-                .await?
-                .approved_by;
-            *stats.inventory.reviews.get_or_insert(0) += approvals.len();
-            import_gitlab_mr(
-                db,
-                repo_id,
-                mr,
-                &discussions,
-                &approvals,
-                task.user_id,
-                &origin,
-                &milestone_map,
-                stats,
-            )
-            .await?;
+            for mr in &page {
+                listed.done += 1;
+                if is_here_already(
+                    &here,
+                    mr.iid,
+                    || format!("merge request !{}", mr.iid),
+                    &mut stats.prs_already_here,
+                    &mut stats.comments_failed,
+                ) {
+                    continue;
+                }
+                let mut discussions = client.list_mr_discussions(&project_path, mr.iid).await?;
+                count_gitlab_mr_threads(&mut stats.inventory, &discussions);
+                let approvals = client
+                    .get_mr_approvals(&project_path, mr.iid)
+                    .await?
+                    .approved_by;
+                *stats.inventory.reviews.get_or_insert(0) += approvals.len();
+                // Last before the row: the head as it is here, not as the source
+                // names it.
+                let head = heads.place(SourceHead::from(mr)).await?;
+                let mr = GitLabMR {
+                    state: if head.lost {
+                        "closed"
+                    } else {
+                        mr.state.as_str()
+                    }
+                    .to_string(),
+                    closed_at: mr
+                        .closed_at
+                        .clone()
+                        .or_else(|| head.lost.then(|| mr.updated_at.clone())),
+                    source_branch: head.branch.clone(),
+                    sha: head.sha.clone(),
+                    ..mr.clone()
+                };
+                // Held as the row is about to name them: from here on neither a push
+                // nor a deleted branch takes them away.
+                let commits = turn
+                    .scope(ImportedCommits::hold(
+                        &repo_path,
+                        mr.sha.as_deref(),
+                        None,
+                        mr.merge_commit_sha
+                            .as_deref()
+                            .or(mr.squash_commit_sha.as_deref()),
+                        positions(&mut discussions)
+                            .filter_map(|position| position.head_sha.clone())
+                            .collect(),
+                    ))
+                    .await;
+                for position in positions(&mut discussions) {
+                    position.head_sha = commits.own(position.head_sha.take());
+                }
+                let written = stats.prs_imported;
+                import_gitlab_mr(
+                    db,
+                    repo_id,
+                    &mr,
+                    &discussions,
+                    &approvals,
+                    task.user_id,
+                    &origin,
+                    &milestone_map,
+                    stats,
+                )
+                .await?;
+                turn.scope(commits.settle(db, repo_id, mr.iid)).await;
+                heads
+                    .settle(head, stats.prs_imported > written, stats)
+                    .await?;
 
-            let pct = 60 + (i as f64 / total.max(1) as f64 * 15.0) as i32;
-            update_stage(
-                db,
-                task.id,
-                "importing",
-                pct,
-                &format!("Importing MRs ({}/{})", i + 1, total),
-            )
-            .await?;
+                let (progress, count) = listed.progress(60, 15, pages.at_most());
+                let stage = format!("Importing MRs ({count})");
+                update_stage(db, task.id, "importing", progress, &stage).await?;
+            }
         }
+        turn.scope(keep_imported_commits(db, repo_root, repo_id))
+            .await;
     }
 
     // Step 6: Releases
@@ -2454,7 +3010,6 @@ async fn run_gitlab_import(
         );
         // The linked files are paid for out of what the clone left of the
         // import's budget, as GitHub's release files are.
-        let repo_path = repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name));
         let git_written = crate::blocking::run_blocking_git("import release asset budget", {
             let repo_path = repo_path.clone();
             move || Ok(crate::clone_budget::CloneBudget::measure(&repo_path))
@@ -2482,7 +3037,7 @@ async fn run_gitlab_import(
             storage_limits,
             trusted_origins.clone_budget().remaining_after(git_written),
         )?;
-        stats.releases_imported = import_gitlab_releases(
+        let imported = import_gitlab_releases(
             db,
             repo_id,
             task.user_id,
@@ -2490,8 +3045,8 @@ async fn run_gitlab_import(
             &releases,
             &mut assets,
             stats,
-        )
-        .await?;
+        );
+        stats.releases_imported = turn.scope(imported).await?;
         update_stage(
             db,
             task.id,
@@ -3023,8 +3578,11 @@ async fn clone_repo_with_pull_heads(
                 &invocation,
                 remote.url(),
                 &staged_clone.path,
-                budget,
+                // The same ceiling as the clone, measured over the same
+                // directory: what the clone wrote counts against it.
+                budget.and_then(|budget| budget.for_clone(&staged_clone.path)),
                 source,
+                None,
             )
         });
         Ok(Some((import_lock, staged_clone, pull_heads, source_refs)))
@@ -3118,8 +3676,37 @@ async fn clone_repo_with_pull_heads(
     })
 }
 
+/// Put what the imported pull requests are shown from — the merges among it —
+/// on the refs that keep it. The daily pass makes up for a failure.
+async fn keep_imported_commits(db: &DatabaseConnection, repo_root: &Path, repo_id: i64) {
+    let kept = async {
+        let repository = rg_db::ops::repo_ops::find_by_id(db, repo_id)
+            .await?
+            .context("the repository an import writes to is gone")?;
+        crate::pull_request::held_commits::reconcile(db, repo_root, &repository).await
+    };
+    if let Err(error) = kept.await {
+        tracing::warn!(
+            repo_id,
+            error = %format!("{error:#}"),
+            "could not keep the commits of the imported pull requests"
+        );
+    }
+}
+
+/// Where the notes of a merge request's discussions sit in its diff.
+fn positions(
+    discussions: &mut [GitLabDiscussion],
+) -> impl Iterator<Item = &mut GitLabNotePosition> {
+    discussions
+        .iter_mut()
+        .flat_map(|discussion| &mut discussion.notes)
+        .filter_map(|note| note.position.as_mut())
+}
+
 /// The private namespace imported pull request heads are kept under, one
-/// `refs/imported-pulls/<n>/head` per pull request, `<n>` its source number.
+/// `refs/imported-pulls/<n>/head` per pull request, `<n>` its source number, and
+/// `refs/imported-pulls/by-<source>/<n>/head` for those a later import fetched.
 ///
 /// Not `refs/pull/`: that name is the server's for a pull request's pipelines
 /// and holds no refs ([`rg_git::ref_advertisement::SERVER_RESERVED_NAMESPACES`]).
@@ -3128,10 +3715,118 @@ async fn clone_repo_with_pull_heads(
 /// take them — not for clients to fetch, so the namespace is server-private:
 /// not advertised, not pushable, and left out of push mirrors and forks, which
 /// copy branches and tags only.
-const IMPORTED_PULL_HEADS_PREFIX: &str = "refs/imported-pulls/";
+pub(crate) const IMPORTED_PULL_HEADS_PREFIX: &str = "refs/imported-pulls/";
 
-/// Fetch every pull request head `source` has into the staging clone at
-/// `repository`.
+/// Bring the heads of `new`, pull requests about to be written, that the clone
+/// did not, with the LFS objects they point at.
+///
+/// The clone brings the heads that are there when it runs, and an import that
+/// is started again does not repeat it. A pull request opened or pushed to
+/// since would then have no commit here and be imported closed
+/// (card_e6384d980656). All of the source's heads are asked for at once, so
+/// this fetches when one is missing and rarely again.
+///
+/// What it brings is paid for out of the budget of the import's clone, however
+/// often it fetches.
+#[allow(clippy::too_many_arguments)]
+async fn bring_new_pull_heads(
+    task: &ImportTask,
+    clone_url: &str,
+    new: Vec<SourceHead>,
+    heads: &mut Heads<'_>,
+    trusted_origins: &crate::import::trust::TrustedImportOrigins,
+    repo_root: &Path,
+    token: &str,
+    stats: &mut ImportStats,
+    storage_limits: crate::storage_quota::StorageLimits,
+) -> Result<()> {
+    const PROGRESS: i32 = 60;
+
+    let Some(kind) = SourcePullHeads::for_task(task).filter(|_| task.import_repo) else {
+        return Ok(());
+    };
+    let lacking = heads.lacking(&new).await?;
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    let (db, repo_id) = (heads.db, heads.source.repo_id);
+    let stage = "Fetching the commits of new pull requests...";
+    update_stage(db, task.id, "importing", PROGRESS, stage).await?;
+
+    let repo_path = heads.repo_path.to_path_buf();
+    let name = heads.name_of_source();
+    let held_before = heads.kept.held_before;
+    let credentials = source_credentials(&task.platform, &task.source_url, token);
+    let remote = trusted_origins.git_destination(clone_url).await?;
+    let fetch = crate::blocking::change_repository("import pull request heads", move || {
+        crate::import::trust::ImportTransportPolicy::require_confidential_transport(remote.url())?;
+        let git = global_gateway()
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let invocation = remote.bind_invocation(credential_invocation(credentials.as_ref()))?;
+        let seen = crate::lfs::pointer::commit_tips(&repo_path)?;
+        let measure = || crate::clone_budget::CloneBudget::measure(&repo_path);
+        let held_before = held_before.unwrap_or_else(measure);
+        let budget = remote
+            .clone_budget()
+            .and_then(|budget| budget.max_bytes())
+            .map(|max| rg_process::DiskBudget::new(&repo_path, held_before.saturating_add(max)));
+        let fetched = fetch_source_pull_heads(
+            git,
+            &invocation,
+            remote.url(),
+            &repo_path,
+            budget,
+            kind,
+            Some(&name),
+        );
+        let pointers = match &fetched {
+            PullHeadsFetch::Failed(_) => Vec::new(),
+            PullHeadsFetch::Fetched(_) => {
+                match crate::lfs::pointer::pointers_added_since(&repo_path, &seen)? {
+                    Some(pointers) => pointers,
+                    None => crate::lfs::pointer::objects_in_history(&repo_path)?,
+                }
+            }
+        };
+        let written = measure().saturating_sub(held_before);
+        Ok((fetched, pointers, held_before, written))
+    });
+    let (fetched, pointers, held_before, written) = heads.turn.scope(fetch).await?;
+    heads.kept.held_before = Some(held_before);
+    match fetched {
+        PullHeadsFetch::Fetched(count) => {
+            stats.pull_request_heads_imported = stats.pull_request_heads_imported.max(count);
+            heads.fetched_for(&lacking).await?;
+        }
+        PullHeadsFetch::Failed(reason) => {
+            stats.pull_request_heads_failed = Some(reason);
+            heads.kept.refused = true;
+        }
+    }
+    let spent = written.saturating_add(heads.kept.lfs_bytes);
+    heads.kept.lfs_bytes = pointers.iter().fold(heads.kept.lfs_bytes, |bytes, entry| {
+        bytes.saturating_add(entry.pointer.size)
+    });
+    let fetch = fetch_lfs_objects(
+        db,
+        task,
+        repo_id,
+        clone_url,
+        trusted_origins,
+        repo_root,
+        token,
+        PROGRESS,
+        stats,
+        storage_limits,
+        (pointers, spent),
+    );
+    heads.turn.scope(fetch).await
+}
+
+/// Fetch every pull request head `source` has into `repository`: the staging
+/// clone, or — under `name` — a repository that was cloned before
+/// ([`Heads::name_of_source`]).
 ///
 /// Not fatal. A clone whose branches and tags arrived is the repository; the
 /// heads only add the commits of pull requests no branch reaches any more, so
@@ -3141,12 +3836,23 @@ fn fetch_source_pull_heads(
     invocation: &rg_git::credentials::OutboundGitInvocation,
     remote_url: &str,
     repository: &Path,
-    budget: Option<crate::clone_budget::CloneBudget>,
+    budget: Option<rg_process::DiskBudget>,
     source: SourcePullHeads,
+    name: Option<&str>,
 ) -> PullHeadsFetch {
-    let refspec = match source {
-        SourcePullHeads::GitHub => "+refs/pull/*/head:refs/imported-pulls/*/head",
-        SourcePullHeads::GitLab => "+refs/merge-requests/*/head:refs/imported-pulls/*/head",
+    let refspec = match (source, name) {
+        (SourcePullHeads::GitHub, None) => {
+            "+refs/pull/*/head:refs/imported-pulls/*/head".to_string()
+        }
+        (SourcePullHeads::GitLab, None) => {
+            "+refs/merge-requests/*/head:refs/imported-pulls/*/head".to_string()
+        }
+        (SourcePullHeads::GitHub, Some(name)) => {
+            format!("+refs/pull/*/head:refs/imported-pulls/{name}/*/head")
+        }
+        (SourcePullHeads::GitLab, Some(name)) => {
+            format!("+refs/merge-requests/*/head:refs/imported-pulls/{name}/*/head")
+        }
     };
     let fetched = invocation
         .run_under_disk_budget(
@@ -3156,14 +3862,10 @@ fn fetch_source_pull_heads(
                 "--no-tags",
                 "--no-write-fetch-head",
                 remote_url,
-                refspec,
+                &refspec,
             ],
             Some(repository),
-            // The same ceiling as the clone, measured over the same directory:
-            // what the clone wrote counts against it.
-            budget
-                .and_then(|budget| budget.for_clone(repository))
-                .as_ref(),
+            budget.as_ref(),
         )
         .and_then(|output| {
             output
@@ -3175,7 +3877,7 @@ fn fetch_source_pull_heads(
         tracing::warn!(
             repository = %repository.display(),
             error = %format!("{error:#}"),
-            "the import could not fetch the source's pull request heads; the clone is kept"
+            "the import could not fetch the source's pull request heads; it goes on without them"
         );
         return PullHeadsFetch::Failed(if budget_refused {
             "the clone size limit was reached before the pull request heads arrived"
@@ -3184,7 +3886,7 @@ fn fetch_source_pull_heads(
              to check the server log"
         });
     }
-    match count_imported_pull_heads(repository) {
+    match count_imported_pull_heads(repository, name) {
         Ok(count) => PullHeadsFetch::Fetched(count),
         Err(error) => {
             tracing::warn!(
@@ -3200,8 +3902,13 @@ fn fetch_source_pull_heads(
     }
 }
 
-/// How many refs `repository` holds under [`IMPORTED_PULL_HEADS_PREFIX`].
-fn count_imported_pull_heads(repository: &Path) -> Result<usize> {
+/// How many refs `repository` holds under [`IMPORTED_PULL_HEADS_PREFIX`], or
+/// under `name` below it.
+fn count_imported_pull_heads(repository: &Path, name: Option<&str>) -> Result<usize> {
+    let prefix = match name {
+        Some(name) => format!("{IMPORTED_PULL_HEADS_PREFIX}{name}/"),
+        None => IMPORTED_PULL_HEADS_PREFIX.to_string(),
+    };
     let repo = rg_git::repository::open(repository)
         .with_context(|| format!("failed to open {}", repository.display()))?;
     let references = repo
@@ -3209,7 +3916,7 @@ fn count_imported_pull_heads(repository: &Path) -> Result<usize> {
         .context("failed to list the clone's references")?;
     let mut count = 0;
     for reference in references
-        .prefixed(IMPORTED_PULL_HEADS_PREFIX)
+        .prefixed(prefix.as_str())
         .context("failed to list the imported pull request heads")?
     {
         reference.map_err(|error| anyhow::anyhow!("failed to read a reference: {error}"))?;
@@ -4187,6 +4894,25 @@ fn imported_label_color(name: &str, color: &str, stats: &mut ImportStats) -> Opt
     }
 }
 
+/// What the label or milestone `name` is to be created as, or `None` when there
+/// is nothing to create: it is here already, or it is named in `failed`, because
+/// cut to what the column holds it would be another one of the `listed`.
+fn name_to_create<'a>(
+    name: &'a str,
+    listed: &[String],
+    mut here: impl Iterator<Item = &'a str>,
+    failed: &mut Vec<ImportedObjectFailure>,
+) -> Option<Cow<'a, str>> {
+    let Some(kept) = names::kept(name, listed) else {
+        failed.push(ImportedObjectFailure {
+            source: name.to_string(),
+            reason: names::NAME_TAKEN,
+        });
+        return None;
+    };
+    (!here.any(|other| other == name || other == kept)).then_some(kept)
+}
+
 async fn import_github_labels(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -4198,26 +4924,46 @@ async fn import_github_labels(
     let mut count = 0;
 
     for gl in labels {
-        // Skip if label with same name already exists
-        if existing.iter().any(|l| l.name == gl.name) {
+        let Some(name) = name_to_create(
+            &gl.name,
+            stats.inventory.listed_labels(),
+            existing.iter().map(|label| label.name.as_str()),
+            &mut stats.labels_failed,
+        ) else {
             continue;
-        }
+        };
         let Some(color) = imported_label_color(&gl.name, &gl.color, stats) else {
             continue;
         };
+        let description = gl.description.as_deref().map(names::cut);
+        let cut = [
+            (matches!(name, Cow::Owned(_)), names::NAME_CUT),
+            (
+                matches!(description, Some(Cow::Owned(_))),
+                names::DESCRIPTION_CUT,
+            ),
+        ];
 
         let model = label::ActiveModel {
             id: sea_orm::NotSet, // sea_orm NotSet via Default
             repo_id: Set(repo_id),
-            name: Set(gl.name.clone()),
+            name: Set(name.to_string()),
             color: Set(color),
-            description: Set(gl.description.clone()),
+            description: Set(description.map(Cow::into_owned)),
             created_at: Set(now),
             updated_at: Set(now),
         };
 
         match label_ops::create(db, model).await {
-            Ok(_) => count += 1,
+            Ok(_) => {
+                count += 1;
+                for (_, reason) in cut.into_iter().filter(|(was_cut, _)| *was_cut) {
+                    stats.shortened.push(ImportedObjectFailure {
+                        source: gl.name.clone(),
+                        reason,
+                    });
+                }
+            }
             Err(e) => stats
                 .labels_failed
                 .push(ImportedObjectFailure::insert_failed(
@@ -4231,6 +4977,33 @@ async fn import_github_labels(
     Ok(count)
 }
 
+/// Create the labels that `carried` have and the source's own list left out.
+///
+/// Gitea lets an issue carry a label of its organization, and lists only the
+/// repository's. The issue names the label whole, so it is taken from there.
+async fn import_unlisted_labels(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    carried: Vec<&GitHubLabel>,
+    label_map: &mut HashMap<String, i64>,
+    stats: &mut ImportStats,
+) -> Result<()> {
+    let listed = stats.inventory.labels.get_or_insert_default();
+    let mut unlisted: Vec<GitHubLabel> = Vec::new();
+    for label in carried {
+        if !listed.contains(&label.name) {
+            listed.push(label.name.clone());
+            unlisted.push(label.clone());
+        }
+    }
+    if !unlisted.is_empty() {
+        let imported = import_github_labels(db, repo_id, &unlisted, stats).await?;
+        stats.labels_imported += imported;
+        *label_map = load_label_map(db, repo_id).await?;
+    }
+    Ok(())
+}
+
 async fn import_github_milestones(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -4242,10 +5015,14 @@ async fn import_github_milestones(
     let mut count = 0;
 
     for gm in milestones {
-        // Skip if milestone with same title already exists
-        if existing.iter().any(|m| m.title == gm.title) {
+        let Some(title) = name_to_create(
+            &gm.title,
+            stats.inventory.listed_milestones(),
+            existing.iter().map(|milestone| milestone.title.as_str()),
+            &mut stats.milestones_failed,
+        ) else {
             continue;
-        }
+        };
 
         // A foreign vocabulary, so an unknown word falls back rather than
         // failing the import — but what lands in the column is named by the
@@ -4282,7 +5059,7 @@ async fn import_github_milestones(
         let model = milestone::ActiveModel {
             id: sea_orm::NotSet,
             repo_id: Set(repo_id),
-            title: Set(gm.title.clone()),
+            title: Set(title.to_string()),
             description: Set(gm.description.clone()),
             state: Set(state.as_str().to_string()),
             due_date: Set(due_date),
@@ -4292,8 +5069,14 @@ async fn import_github_milestones(
 
         match milestone_ops::create(db, model).await {
             Ok(ms) => {
-                milestone_map.insert(gm.title.clone(), ms.id);
+                milestone_map.insert(ms.title, ms.id);
                 count += 1;
+                if matches!(title, Cow::Owned(_)) {
+                    stats.shortened.push(ImportedObjectFailure {
+                        source: gm.title.clone(),
+                        reason: names::NAME_CUT,
+                    });
+                }
             }
             Err(e) => stats
                 .milestones_failed
@@ -4324,14 +5107,13 @@ async fn import_github_issue(
 ) -> Result<()> {
     // Collect label names
     let label_names: Vec<String> = issue.labels.iter().map(|l| l.name.clone()).collect();
-    let label_ids = resolve_imported_label_ids(label_map, &label_names)?;
+    let label_ids = resolve_imported_label_ids(label_map, &label_names, stats)?;
 
     // Resolve milestone
     let milestone_id = issue
         .milestone
         .as_ref()
-        .and_then(|m| milestone_map.get(&m.title))
-        .copied();
+        .and_then(|m| names::id_of(milestone_map, &m.title, stats.inventory.listed_milestones()));
 
     let created_at = parse_import_datetime(
         "GitHub",
@@ -4382,13 +5164,14 @@ async fn import_github_issue(
     };
 
     let byline = OriginalAuthor::github(origin, issue.user.as_ref());
+    let titled = Titled::new(&issue.title, issue.body.as_deref());
     let model = issue::ActiveModel {
         id: sea_orm::NotSet,
         repo_id: Set(repo_id),
-        // Allocated against the UNIQUE key by `create_imported_issue`.
+        // Filled in by the insert, which keeps the number of the source.
         number: sea_orm::NotSet,
-        title: Set(issue.title.clone()),
-        body: Set(issue.body.clone()),
+        title: Set(titled.title),
+        body: Set(titled.text),
         state: Set(state.to_string()),
         author_id: Set(author_id),
         assignee_id: Set(None),
@@ -4402,54 +5185,57 @@ async fn import_github_issue(
         original_service: Set(byline.service.clone()),
     };
 
-    let Some(saved) = skip_taken_number(
-        create_imported_issue(db, repo_id, issue.number, model, label_ids).await,
+    let rows: Vec<_> = comments
+        .iter()
+        .zip(comment_timestamps)
+        .map(|(comment, (created_at, updated_at))| {
+            let byline = OriginalAuthor::github(origin, comment.user.as_ref());
+            issue_comment::ActiveModel {
+                id: sea_orm::NotSet,
+                issue_id: sea_orm::NotSet,
+                author_id: Set(author_id),
+                body: Set(comment.body.clone().unwrap_or_default()),
+                created_at: Set(created_at),
+                updated_at: Set(updated_at),
+                original_author: Set(byline.login),
+                original_author_id: Set(byline.id),
+                original_service: Set(byline.service),
+            }
+        })
+        .collect();
+    let written_on_it = rows.len();
+    let written = objects::write_issue(
+        db,
+        &origin.source(repo_id),
+        &NewIssue {
+            number: issue.number,
+            row: model,
+            label_ids,
+            people: vec![(
+                ASSIGNEE_ROLE,
+                issue
+                    .assignees
+                    .iter()
+                    .map(|user| OriginalAuthor::github(origin, Some(user)))
+                    .collect(),
+            )],
+            comments: rows,
+        },
+    )
+    .await;
+    let written = named_if_refused(
+        written,
         format!("issue #{}", issue.number),
         ImportedObject::Issue,
         &mut stats.issues_failed,
-    )?
-    else {
+    )?;
+    if written.is_none() {
+        stats.inventory.refused_issues.push(issue.number);
         return Ok(());
-    };
-    stats.issues_imported += 1;
-    record_source_people(
-        db,
-        AssignedObject::Issue(saved.id),
-        ASSIGNEE_ROLE,
-        issue
-            .assignees
-            .iter()
-            .map(|user| OriginalAuthor::github(origin, Some(user))),
-        format!("issue #{}", issue.number),
-    )
-    .await;
-
-    // Import comments
-    for (comment, (created_at, updated_at)) in comments.iter().zip(comment_timestamps) {
-        let byline = OriginalAuthor::github(origin, comment.user.as_ref());
-        let cm = rg_db::entities::issue_comment::ActiveModel {
-            id: sea_orm::NotSet,
-            issue_id: Set(saved.id),
-            author_id: Set(author_id),
-            body: Set(comment.body.clone().unwrap_or_default()),
-            created_at: Set(created_at),
-            updated_at: Set(updated_at),
-            original_author: Set(byline.login.clone()),
-            original_author_id: Set(byline.id),
-            original_service: Set(byline.service.clone()),
-        };
-
-        match issue_comment_ops::create(db, cm).await {
-            Ok(_) => stats.issue_comments_imported += 1,
-            Err(e) => stats
-                .comments_failed
-                .push(ImportedObjectFailure::insert_failed(
-                    format!("issue #{} comment {}", issue.number, comment.id),
-                    ImportedObject::Comment,
-                    &e,
-                )),
-        }
     }
+    note_shortened(stats, format!("issue #{}", issue.number), titled.shortened);
+    stats.issues_imported += 1;
+    stats.issue_comments_imported += written_on_it;
 
     Ok(())
 }
@@ -4513,20 +5299,20 @@ async fn import_github_pr_with_review_comments(
     let PullRequestThread {
         comments, reviews, ..
     } = thread;
-    let label_names: Vec<String> = pr.labels.iter().map(|l| l.name.clone()).collect();
-    let labels_json = if label_names.is_empty() {
-        None
-    } else {
-        Some(serde_json::to_string(&label_names).unwrap_or_else(|_| "[]".into()))
+    let called = format!("pull request #{}", pr.number);
+    let Some(refs) = SourceRefs::of_github(pr) else {
+        refuse_unreadable(called, pr.number, stats);
+        return Ok(());
     };
+    let label_names: Vec<String> = pr.labels.iter().map(|l| l.name.clone()).collect();
+    let labels_json = pull_request_labels(&label_names, stats);
 
     let milestone_id = pr
         .milestone
         .as_ref()
-        .and_then(|m| milestone_map.get(&m.title))
-        .copied();
+        .and_then(|m| names::id_of(milestone_map, &m.title, stats.inventory.listed_milestones()));
 
-    let state = if pr.merged.unwrap_or(false) {
+    let state = if pr.is_merged() {
         "merged"
     } else if pr.state == "closed" {
         "closed"
@@ -4583,6 +5369,9 @@ async fn import_github_pr_with_review_comments(
             ))
         })
         .collect::<Result<Vec<_>>>()?;
+    // What the source gives in a form nothing can be stored from.
+    let mut reviews_left_out = Vec::new();
+    let mut comments_left_out = Vec::new();
     let review_timestamps: Vec<Option<chrono::DateTime<Utc>>> = reviews
         .iter()
         .map(|review| {
@@ -4609,7 +5398,7 @@ async fn import_github_pr_with_review_comments(
                         error = %format!("{error:#}"),
                         "skipping imported object with invalid required timestamp"
                     );
-                    stats.pr_reviews_failed.push(ImportedObjectFailure {
+                    reviews_left_out.push(ImportedObjectFailure {
                         source: format!("pull request #{} review {}", pr.number, review.id),
                         reason: "the review has no valid submission time",
                     });
@@ -4620,13 +5409,14 @@ async fn import_github_pr_with_review_comments(
         .collect();
 
     let byline = OriginalAuthor::github(origin, pr.user.as_ref());
+    let titled = Titled::new(&pr.title, pr.body.as_deref());
     let model = rg_db::entities::pull_request::ActiveModel {
         id: sea_orm::NotSet,
         repo_id: Set(repo_id),
-        // Allocated against the UNIQUE key by the insert below.
+        // Filled in by the insert, which keeps the number of the source.
         number: sea_orm::NotSet,
-        title: Set(pr.title.clone()),
-        body: Set(pr.body.clone()),
+        title: Set(titled.title),
+        body: Set(titled.text),
         state: Set(state.to_string()),
         is_draft: Set(pr.draft),
         auto_merge_enabled: Set(false),
@@ -4636,24 +5426,16 @@ async fn import_github_pr_with_review_comments(
         author_id: Set(author_id),
         reviewer_id: Set(None),
         head_branch: Set(pr.head.ref_name.clone()),
-        base_branch: Set(pr.base.ref_name.clone()),
-        head_sha: Set(Some(pr.head.sha.clone())),
+        base_branch: Set(refs.base_branch),
+        head_sha: Set(refs.head_sha),
         merge_strategy: Set(None),
         // What a pull request that is no longer open is diffed between: the
         // base it was measured against on GitHub, and for a merged one the
         // commit it became (card_95b947a371fc). An open one reads its branches.
-        merge_commit_sha: Set(if state == "merged" {
-            pr.merge_commit_sha.clone()
-        } else {
-            None
-        }),
-        base_sha: Set((state != "open").then(|| {
-            pr.merge_base
-                .clone()
-                .filter(|sha| !sha.is_empty())
-                .unwrap_or_else(|| pr.base.sha.clone())
-        })),
+        merge_commit_sha: Set(refs.merge_commit_sha),
+        base_sha: Set(refs.base_sha.filter(|_| state != "open")),
         head_repo_id: Set(None),
+        head_is_external: Set(SourceHead::from(pr).external),
         ci_approved_sha: Set(None),
         ci_approved_by: Set(None),
         ci_approved_at: Set(None),
@@ -4668,56 +5450,29 @@ async fn import_github_pr_with_review_comments(
         original_service: Set(byline.service.clone()),
     };
 
-    let Some(saved) = skip_taken_number(
-        crate::pull_request::service::insert_with_source_number(db, repo_id, pr.number, model)
-            .await,
-        format!("pull request #{}", pr.number),
-        ImportedObject::PullRequest,
-        &mut stats.prs_failed,
-    )?
-    else {
-        return Ok(());
-    };
-    stats.prs_imported += 1;
-    for (role, people) in [
-        (ASSIGNEE_ROLE, &pr.assignees),
-        (REQUESTED_REVIEWER_ROLE, &pr.requested_reviewers),
-    ] {
-        record_source_people(
-            db,
-            AssignedObject::PullRequest(saved.id),
-            role,
-            people
-                .iter()
-                .map(|user| OriginalAuthor::github(origin, Some(user))),
-            format!("pull request #{}", pr.number),
-        )
-        .await;
-    }
-
     // The pull request's conversation. ForgeKeep has no comment table for
     // pull requests; a comment-only review is how its own UI and API record
     // one. These used to go into `issue_comments` with the pull request's id
     // as `issue_id`, which is an id from a different table: they showed up
     // under whichever issue, in whichever repository, happened to share it.
-    for (comment, (created_at, _updated_at)) in comments.iter().zip(comment_timestamps) {
-        import_pr_conversation_comment(
-            db,
-            repo_id,
-            saved.id,
-            author_id,
-            &OriginalAuthor::github(origin, comment.user.as_ref()),
-            comment.body.clone().unwrap_or_default(),
-            created_at,
-            format!("pull request #{} comment {}", pr.number, comment.id),
-            stats,
-        )
-        .await;
-    }
+    let mut rows: Vec<_> = comments
+        .iter()
+        .zip(comment_timestamps)
+        .map(|(comment, (created_at, _updated_at))| {
+            comment_review(
+                repo_id,
+                author_id,
+                OriginalAuthor::github(origin, comment.user.as_ref()),
+                Some(comment.body.clone().unwrap_or_default()),
+                created_at,
+            )
+        })
+        .collect();
+    let conversation = rows.len();
 
-    // Import reviews, keeping which local review each source one became: the
-    // comments on diff lines are written under them.
-    let mut imported_reviews: HashMap<i64, i64> = HashMap::new();
+    // The reviews, keeping which row each source one is: the comments on diff
+    // lines are written under them.
+    let mut review_rows: HashMap<i64, usize> = HashMap::new();
     for (review, submitted_at) in reviews.iter().zip(review_timestamps) {
         let Some(submitted_at) = submitted_at else {
             continue;
@@ -4739,80 +5494,111 @@ async fn import_github_pr_with_review_comments(
         // (card_dc0f5d58e5f4).
         let dismissed_at = (action == "dismiss").then_some(submitted_at);
 
-        let byline = OriginalAuthor::github(origin, review.user.as_ref());
-        let rv = rg_db::entities::pr_review::ActiveModel {
-            id: sea_orm::NotSet,
-            pr_id: Set(saved.id),
-            repo_id: Set(repo_id),
-            reviewer_id: Set(author_id),
+        review_rows.insert(review.id, rows.len());
+        rows.push(pr_review::ActiveModel {
             action: Set(action.to_string()),
-            body: Set(review.body.clone()),
-            commit_id: Set(None),
-            created_at: Set(submitted_at),
             dismissed_at: Set(dismissed_at),
-            dismissed_by: Set(None),
-            original_author: Set(byline.login.clone()),
-            original_author_id: Set(byline.id),
-            original_service: Set(byline.service.clone()),
-        };
-
-        match pr_review_ops::create(db, rv).await {
-            Ok(created) => {
-                stats.pr_reviews_imported += 1;
-                imported_reviews.insert(review.id, created.id);
-            }
-            Err(e) => stats
-                .pr_reviews_failed
-                .push(ImportedObjectFailure::insert_failed(
-                    format!("pull request #{} review {}", pr.number, review.id),
-                    ImportedObject::Review,
-                    &e,
-                )),
-        }
+            ..comment_review(
+                repo_id,
+                author_id,
+                OriginalAuthor::github(origin, review.user.as_ref()),
+                review.body.clone(),
+                submitted_at,
+            )
+        });
     }
+    let verdicts = rows.len() - conversation;
 
-    import_github_review_comments(
-        db,
+    let line_comments = github_line_comments(
         repo_id,
         pr.number,
-        saved.id,
         thread,
-        &imported_reviews,
+        &review_rows,
         author_id,
         origin,
-        stats,
+        &mut rows,
+        &mut comments_left_out,
+    );
+    let on_lines = line_comments.len();
+
+    let people = |users: &[crate::import::github_client::GitHubUser]| {
+        users
+            .iter()
+            .map(|user| OriginalAuthor::github(origin, Some(user)))
+            .collect::<Vec<_>>()
+    };
+    let written = objects::write_pull_request(
+        db,
+        &origin.source(repo_id),
+        &NewPullRequest {
+            number: pr.number,
+            row: model,
+            people: vec![
+                (ASSIGNEE_ROLE, people(&pr.assignees)),
+                (REQUESTED_REVIEWER_ROLE, people(&pr.requested_reviewers)),
+            ],
+            reviews: rows,
+            line_comments,
+            complete: reviews_left_out.is_empty() && comments_left_out.is_empty(),
+        },
     )
     .await;
+    let written = named_if_refused(
+        written,
+        called.clone(),
+        ImportedObject::PullRequest,
+        &mut stats.prs_failed,
+    )?;
+    if written.is_none() {
+        stats.inventory.refused_pull_requests.push(pr.number);
+        return Ok(());
+    }
+    note_shortened(stats, called, titled.shortened);
+    stats.prs_imported += 1;
+    stats.pr_comments_imported += conversation;
+    stats.pr_reviews_imported += verdicts;
+    stats.pr_review_comments_imported += on_lines;
+    stats.pr_reviews_failed.extend(reviews_left_out);
+    stats.comments_failed.extend(comments_left_out);
 
     Ok(())
 }
 
-/// Write the comments on lines of a pull request's diff, each under the review
-/// it was written in, placed by path, line and side on the commit the line is
-/// counted in (card_f6c67a05c6b0).
+/// Name a pull request whose branches or commits are not what their names say.
+fn refuse_unreadable(called: String, number: i64, stats: &mut ImportStats) {
+    tracing::warn!(source = %called, "its source names a branch or a commit git could not have");
+    stats.prs_failed.push(ImportedObjectFailure {
+        source: called,
+        reason: source_refs::UNREADABLE,
+    });
+    stats.inventory.refused_pull_requests.push(number);
+}
+
+/// The comments on lines of a pull request's diff, each under the review it was
+/// written in, placed by path, line and side on the commit the line is counted
+/// in (card_f6c67a05c6b0).
 ///
 /// They are where most of a code review is: the reviews alone carry a verdict
 /// and a summary, and a pull request moved without these reads as approved
-/// without a word on the code. A comment whose review was not imported — its
-/// submission time was unreadable, its insert was refused — gets a
-/// comment-only review of its own rather than being dropped; one in an
+/// without a word on the code. A comment whose review is not among
+/// `review_rows` — its submission time was unreadable — gets a comment-only
+/// review of its own, added to `reviews`, rather than being dropped; one in an
 /// unsubmitted draft is not written, as the draft is not. A reply keeps its
 /// thread: the source lists comments oldest first, so the comment it answers
 /// is already written when it is. Gitea names no comment a reply answers; it
 /// shows the comments on one line of one side as one conversation, so that is
 /// how its replies are threaded here (card_9b59c352384c).
 #[allow(clippy::too_many_arguments)]
-async fn import_github_review_comments(
-    db: &DatabaseConnection,
+fn github_line_comments(
     repo_id: i64,
     pr_number: i64,
-    pr_id: i64,
     thread: PullRequestThread<'_>,
-    imported_reviews: &HashMap<i64, i64>,
+    review_rows: &HashMap<i64, usize>,
     author_id: i64,
     origin: &SourceOrigin,
-    stats: &mut ImportStats,
-) {
+    reviews: &mut Vec<pr_review::ActiveModel>,
+    left_out: &mut Vec<ImportedObjectFailure>,
+) -> Vec<NewLineComment> {
     let drafts = thread
         .reviews
         .iter()
@@ -4821,9 +5607,10 @@ async fn import_github_review_comments(
         .collect::<HashSet<_>>();
     let mut ordered = thread.review_comments.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|comment| comment.id);
-    let mut written: HashMap<i64, i64> = HashMap::new();
+    let mut rows: Vec<NewLineComment> = Vec::new();
+    let mut written: HashMap<i64, usize> = HashMap::new();
     // Gitea's conversations: the first comment written on a line of a side.
-    let mut conversations: HashMap<(String, i64, &'static str), i64> = HashMap::new();
+    let mut conversations: HashMap<(String, i64, &'static str), usize> = HashMap::new();
     for comment in ordered {
         if comment
             .pull_request_review_id
@@ -4831,10 +5618,9 @@ async fn import_github_review_comments(
         {
             continue;
         }
-        let source = format!("pull request #{pr_number} review comment {}", comment.id);
-        let refuse = |stats: &mut ImportStats, reason: &'static str| {
-            stats.comments_failed.push(ImportedObjectFailure {
-                source: source.clone(),
+        let mut refuse = |reason: &'static str| {
+            left_out.push(ImportedObjectFailure {
+                source: format!("pull request #{pr_number} review comment {}", comment.id),
                 reason,
             })
         };
@@ -4858,44 +5644,34 @@ async fn import_github_review_comments(
             ))
         });
         let Ok((created_at, updated_at)) = parsed else {
-            refuse(stats, "the comment has no valid time it was written at");
+            refuse("the comment has no valid time it was written at");
             continue;
         };
         if comment.path.is_empty() {
-            refuse(stats, "the comment names no file of the diff");
+            refuse("the comment names no file of the diff");
             continue;
         }
-        let byline = OriginalAuthor::github(origin, comment.user.as_ref());
-        let review_id = match comment
+        let review = match comment
             .pull_request_review_id
-            .and_then(|review| imported_reviews.get(&review))
+            .and_then(|review| review_rows.get(&review))
         {
-            Some(review_id) => *review_id,
+            Some(review) => *review,
             None => {
-                match create_comment_review(
-                    db, repo_id, pr_id, author_id, &byline, None, created_at,
-                )
-                .await
-                {
-                    Ok(host) => host.id,
-                    Err(e) => {
-                        stats
-                            .comments_failed
-                            .push(ImportedObjectFailure::insert_failed(
-                                source,
-                                ImportedObject::Comment,
-                                &e,
-                            ));
-                        continue;
-                    }
-                }
+                reviews.push(comment_review(
+                    repo_id,
+                    author_id,
+                    OriginalAuthor::github(origin, comment.user.as_ref()),
+                    None,
+                    created_at,
+                ));
+                reviews.len() - 1
             }
         };
         let placement = comment.placement(thread.dialect);
         let conversation = placement
             .line
             .map(|line| (comment.path.clone(), line, placement.side));
-        let reply_to_id = match thread.dialect {
+        let reply_to = match thread.dialect {
             ApiDialect::GitHub => comment
                 .in_reply_to_id
                 .and_then(|answered| written.get(&answered).copied()),
@@ -4903,51 +5679,45 @@ async fn import_github_review_comments(
                 .as_ref()
                 .and_then(|key| conversations.get(key).copied()),
         };
-        let row = rg_db::entities::review_comment::ActiveModel {
-            id: sea_orm::NotSet,
-            review_id: Set(review_id),
-            pr_id: Set(pr_id),
-            author_id: Set(author_id),
-            path: Set(comment.path.clone()),
-            // GitHub's own, deprecated diff offset; Gitea's `position` is a
-            // line number and is already in `line`.
-            position: Set(match thread.dialect {
-                ApiDialect::GitHub => comment.position,
-                ApiDialect::Gitea => None,
-            }),
-            line: Set(placement.line),
-            start_line: Set(placement.start_line),
-            side: Set(Some(placement.side.to_string())),
-            start_side: Set(placement.start_side.map(str::to_string)),
-            body: Set(comment.body.clone().unwrap_or_default()),
-            suggestion: Set(None),
-            suggestion_applied_at: Set(None),
-            suggestion_applied_by_id: Set(None),
-            suggestion_commit_sha: Set(None),
-            commit_id: Set(placement.commit_id),
-            reply_to_id: Set(reply_to_id),
-            resolved_at: Set(None),
-            resolved_by_id: Set(None),
-            created_at: Set(created_at),
-            updated_at: Set(updated_at),
-        };
-        match rg_db::ops::review_comment_ops::create(db, row).await {
-            Ok(row) => {
-                written.insert(comment.id, row.id);
-                if let Some(key) = conversation {
-                    conversations.entry(key).or_insert(row.id);
-                }
-                stats.pr_review_comments_imported += 1;
-            }
-            Err(e) => stats
-                .comments_failed
-                .push(ImportedObjectFailure::insert_failed(
-                    source,
-                    ImportedObject::Comment,
-                    &e,
-                )),
+        written.insert(comment.id, rows.len());
+        if let Some(key) = conversation {
+            conversations.entry(key).or_insert(rows.len());
         }
+        rows.push(NewLineComment {
+            review,
+            reply_to,
+            row: review_comment::ActiveModel {
+                id: sea_orm::NotSet,
+                review_id: sea_orm::NotSet,
+                pr_id: sea_orm::NotSet,
+                author_id: Set(author_id),
+                path: Set(comment.path.clone()),
+                // GitHub's own, deprecated diff offset; Gitea's `position` is a
+                // line number and is already in `line`.
+                position: Set(match thread.dialect {
+                    ApiDialect::GitHub => comment.position,
+                    ApiDialect::Gitea => None,
+                }),
+                line: Set(placement.line),
+                start_line: Set(placement.start_line),
+                side: Set(Some(placement.side.to_string())),
+                start_side: Set(placement.start_side.map(str::to_string)),
+                body: Set(comment.body.clone().unwrap_or_default()),
+                suggestion: Set(None),
+                suggestion_applied_at: Set(None),
+                suggestion_applied_by_id: Set(None),
+                suggestion_commit_sha: Set(None),
+                commit_id: Set(source_refs::readable_commit(placement.commit_id.as_deref())),
+                commit_named: Set(false),
+                reply_to_id: sea_orm::NotSet,
+                resolved_at: Set(None),
+                resolved_by_id: Set(None),
+                created_at: Set(created_at),
+                updated_at: Set(updated_at),
+            },
+        });
     }
+    rows
 }
 
 /// Count a GitLab merge request's notes into the source's listing: a thread on
@@ -4980,70 +5750,29 @@ fn gitlab_thread_position(
         .find_map(|note| note.position.as_ref())
 }
 
-/// A comment-only review — no verdict, no commit — under `original`'s byline.
-async fn create_comment_review(
-    db: &DatabaseConnection,
+/// The row of a comment-only review — no verdict, no commit — under `original`'s
+/// byline. It gets its `pr_id` when the pull request it is on is written.
+fn comment_review(
     repo_id: i64,
-    pr_id: i64,
     author_id: i64,
-    original: &OriginalAuthor,
+    original: OriginalAuthor,
     body: Option<String>,
     created_at: chrono::DateTime<Utc>,
-) -> Result<rg_db::entities::pr_review::Model> {
-    pr_review_ops::create(
-        db,
-        rg_db::entities::pr_review::ActiveModel {
-            id: sea_orm::NotSet,
-            pr_id: Set(pr_id),
-            repo_id: Set(repo_id),
-            reviewer_id: Set(author_id),
-            action: Set("comment".to_string()),
-            body: Set(body),
-            commit_id: Set(None),
-            created_at: Set(created_at),
-            dismissed_at: Set(None),
-            dismissed_by: Set(None),
-            original_author: Set(original.login.clone()),
-            original_author_id: Set(original.id),
-            original_service: Set(original.service.clone()),
-        },
-    )
-    .await
-}
-
-/// Write one comment of a pull request's conversation as a comment-only review
-/// — no verdict, no commit — and account for it in `stats`.
-#[allow(clippy::too_many_arguments)]
-async fn import_pr_conversation_comment(
-    db: &DatabaseConnection,
-    repo_id: i64,
-    pr_id: i64,
-    author_id: i64,
-    original: &OriginalAuthor,
-    body: String,
-    created_at: chrono::DateTime<Utc>,
-    source: String,
-    stats: &mut ImportStats,
-) {
-    match create_comment_review(
-        db,
-        repo_id,
-        pr_id,
-        author_id,
-        original,
-        Some(body),
-        created_at,
-    )
-    .await
-    {
-        Ok(_) => stats.pr_comments_imported += 1,
-        Err(e) => stats
-            .comments_failed
-            .push(ImportedObjectFailure::insert_failed(
-                source,
-                ImportedObject::Comment,
-                &e,
-            )),
+) -> pr_review::ActiveModel {
+    pr_review::ActiveModel {
+        id: sea_orm::NotSet,
+        pr_id: sea_orm::NotSet,
+        repo_id: Set(repo_id),
+        reviewer_id: Set(author_id),
+        action: Set("comment".to_string()),
+        body: Set(body),
+        commit_id: Set(None),
+        created_at: Set(created_at),
+        dismissed_at: Set(None),
+        dismissed_by: Set(None),
+        original_author: Set(original.login),
+        original_author_id: Set(original.id),
+        original_service: Set(original.service),
     }
 }
 
@@ -5051,41 +5780,6 @@ async fn import_pr_conversation_comment(
 const ASSIGNEE_ROLE: &str = "assignee";
 /// The role of a person whose review an imported pull request asked for.
 const REQUESTED_REVIEWER_ROLE: &str = "requested_reviewer";
-
-/// Record who `object` was assigned to — or whose review it asked for — on its
-/// source, as bylines (card_f6c67a05c6b0).
-///
-/// Never a local assignment: the source's `alice` is not this instance's, for
-/// the reason `author_id` stays the importer. Not fatal either, as a release's
-/// byline is not: the issue or pull request is there, and losing who was on it
-/// is worth a warning naming it, not an import reported as failed.
-async fn record_source_people(
-    db: &DatabaseConnection,
-    object: AssignedObject,
-    role: &str,
-    people: impl Iterator<Item = OriginalAuthor>,
-    what: String,
-) {
-    let people = people.collect::<Vec<_>>();
-    let named = people
-        .iter()
-        .filter_map(|person| {
-            Some(SourcePerson {
-                login: person.login.as_deref()?,
-                source_user_id: person.id,
-                service: person.service.as_deref()?,
-            })
-        })
-        .collect::<Vec<_>>();
-    if let Err(error) = imported_assignment_ops::record(db, object, role, &named).await {
-        tracing::warn!(
-            object = %what,
-            role,
-            error = %format!("{error:#}"),
-            "the import wrote this object, but not who it was assigned to on its source"
-        );
-    }
-}
 
 /// The source's releases, each with the date its source published it on, in
 /// the order the import creates them: oldest first (card_68e006f5a39c).
@@ -5178,34 +5872,91 @@ fn with_kept_links(
     Some(body)
 }
 
-/// Write the source's byline onto a release the import just created.
-///
-/// Releases are made through
-/// [`crate::release::service::create_release_published_at`], which knows
-/// nothing of bylines, so the byline is a second write. Not fatal: the
-/// release is there and downloadable, and a byline that could not be written
-/// leaves it reading as the importer's, as every imported release did before.
-async fn record_release_byline(
-    db: &DatabaseConnection,
-    created: rg_db::entities::release::Model,
-    original: OriginalAuthor,
-) {
-    use sea_orm::ActiveModelTrait;
+/// What an import has yet to do about one release of its source.
+enum ReleaseStep {
+    /// An earlier import brought it, files and all.
+    Done,
+    /// It is here as the release `local_id`, without the files of it that are
+    /// not in `stored`.
+    Files {
+        record: i64,
+        local_id: i64,
+        stored: HashSet<String>,
+    },
+    Write,
+}
 
-    if original == OriginalAuthor::default() {
-        return;
+impl ReleaseStep {
+    async fn of(db: &DatabaseConnection, here: &Brought, source_id: &str) -> Result<Self> {
+        let Some(record) = here.get(source_id) else {
+            return Ok(Self::Write);
+        };
+        let (false, Some(local_id)) = (record.complete, record.local_id) else {
+            return Ok(Self::Done);
+        };
+        let stored = rg_db::ops::release_ops::list_assets(db, local_id)
+            .await?
+            .into_iter()
+            .map(|asset| asset.filename)
+            .collect();
+        Ok(Self::Files {
+            record: record.id,
+            local_id,
+            stored,
+        })
     }
-    let tag = created.tag_name.clone();
-    let mut active: rg_db::entities::release::ActiveModel = created.into();
-    active.original_author = Set(original.login);
-    active.original_author_id = Set(original.id);
-    active.original_service = Set(original.service);
-    if let Err(error) = active.update(db).await {
-        tracing::warn!(
-            tag = %tag,
-            error = %format!("{error:#}"),
-            "the imported release was created, but its source author could not be recorded"
-        );
+}
+
+/// What a release is called: by its tag when nobody named it.
+fn release_title<'r>(name: Option<&'r str>, tag_name: &'r str) -> &'r str {
+    name.filter(|name| !name.trim().is_empty())
+        .unwrap_or(tag_name)
+}
+
+/// Write one release and tell the repository's webhooks. `None` when it was
+/// refused, which is named in `stats`.
+async fn write_release(
+    db: &DatabaseConnection,
+    source: &SourceRepository<'_>,
+    source_id: &str,
+    row: Result<rg_db::entities::release::ActiveModel>,
+    (tag_name, has_files): (&str, bool),
+    original: OriginalAuthor,
+    stats: &mut ImportStats,
+) -> Option<(i64, i64)> {
+    let written = match row {
+        Ok(mut row) => {
+            row.original_author = Set(original.login);
+            row.original_author_id = Set(original.id);
+            row.original_service = Set(original.service);
+            let new = NewRelease {
+                source_id,
+                row,
+                complete: !has_files,
+            };
+            objects::write_release(db, source, &new).await
+        }
+        Err(refused) => Err(refused),
+    };
+    match written {
+        Ok((record, created)) => {
+            crate::release::service::announce_created(&db.owned(), &created).await;
+            Some((record, created.id))
+        }
+        Err(error) => {
+            tracing::warn!(tag = %tag_name, error = %format!("{error:#}"), "failed to import release");
+            let error = if rg_db::is_unique_violation_anyhow(&error) {
+                crate::release::service::tag_already_released(tag_name)
+            } else {
+                error
+            };
+            stats.releases_failed.push(ReleaseImportFailure {
+                tag_name: tag_name.to_string(),
+                reason: release_failure_reason(tag_name, &error),
+            });
+            stats.inventory.refused_releases.push(tag_name.to_string());
+            None
+        }
     }
 }
 
@@ -5220,6 +5971,8 @@ async fn import_github_releases(
     stats: &mut ImportStats,
 ) -> Result<usize> {
     let mut count = 0;
+    let source = origin.source(repo_id);
+    let here = Brought::read(db, &source, ObjectKind::Release).await?;
 
     // GitHub dates `created_at` by the commit the tag points at, not by the
     // release; a draft has no `published_at` yet.
@@ -5232,47 +5985,68 @@ async fn import_github_releases(
         )
     });
     for (published_at, release) in releases {
-        let title = release
-            .name
-            .clone()
-            .unwrap_or_else(|| release.tag_name.clone());
+        let title = release_title(release.name.as_deref(), &release.tag_name);
         let is_draft = release.draft;
         let is_prerelease = release.prerelease;
 
-        match crate::release::service::create_release_published_at(
-            db,
-            repo_id,
-            importer_id,
-            &release.tag_name,
-            &title,
-            release.body.as_deref(),
-            &release.tag_name, // target_commitish defaults to tag
-            is_draft,
-            is_prerelease,
-            published_at,
-        )
-        .await
-        {
-            Ok(created) => {
-                count += 1;
-                let release_id = created.id;
-                record_release_byline(
+        let source_id = release.id.to_string();
+        let (record, release_id, files) = match ReleaseStep::of(db, &here, &source_id).await? {
+            ReleaseStep::Done => {
+                stats.releases_already_here += 1;
+                continue;
+            }
+            ReleaseStep::Files {
+                record,
+                local_id,
+                stored,
+            } => {
+                stats.releases_already_here += 1;
+                let missing: Vec<_> = release
+                    .assets
+                    .iter()
+                    .filter(|asset| !stored.contains(&asset.name))
+                    .cloned()
+                    .collect();
+                (record, local_id, missing)
+            }
+            ReleaseStep::Write => {
+                let titled = Titled::release(title, release.body.as_deref());
+                let row = crate::release::service::release_row(
+                    repo_id,
+                    importer_id,
+                    &release.tag_name,
+                    &titled.title,
+                    titled.text.as_deref(),
+                    &release.tag_name, // target_commitish defaults to tag
+                    is_draft,
+                    is_prerelease,
+                    published_at,
+                );
+                let Some((record, release_id)) = write_release(
                     db,
-                    created,
+                    &source,
+                    &source_id,
+                    row,
+                    (&release.tag_name, !release.assets.is_empty()),
                     OriginalAuthor::github(origin, release.author.as_ref()),
+                    stats,
                 )
-                .await;
-                assets
-                    .import(release_id, &release.tag_name, &release.assets, stats)
-                    .await?;
+                .await
+                else {
+                    continue;
+                };
+                count += 1;
+                let called = format!("release {}", release.tag_name);
+                note_shortened(stats, called, titled.shortened);
+                (record, release_id, release.assets.clone())
             }
-            Err(e) => {
-                tracing::warn!(tag = %release.tag_name, error = %format!("{e:#}"), "failed to import release");
-                stats.releases_failed.push(ReleaseImportFailure {
-                    tag_name: release.tag_name.clone(),
-                    reason: release_failure_reason(&e),
-                });
-            }
+        };
+        let failed = stats.release_assets_failed.len();
+        assets
+            .import(release_id, &release.tag_name, &files, stats)
+            .await?;
+        if stats.release_assets_failed.len() == failed {
+            imported_object_ops::finish(db, record, release_id, true).await?;
         }
     }
 
@@ -5294,25 +6068,46 @@ async fn import_gitlab_labels(
     let mut count = 0;
 
     for gl in labels {
-        if existing.iter().any(|l| l.name == gl.name) {
+        let Some(name) = name_to_create(
+            &gl.name,
+            stats.inventory.listed_labels(),
+            existing.iter().map(|label| label.name.as_str()),
+            &mut stats.labels_failed,
+        ) else {
             continue;
-        }
+        };
         let Some(color) = imported_label_color(&gl.name, &gl.color, stats) else {
             continue;
         };
+        let description = gl.description.as_deref().map(names::cut);
+        let cut = [
+            (matches!(name, Cow::Owned(_)), names::NAME_CUT),
+            (
+                matches!(description, Some(Cow::Owned(_))),
+                names::DESCRIPTION_CUT,
+            ),
+        ];
 
         let model = label::ActiveModel {
             id: sea_orm::NotSet,
             repo_id: Set(repo_id),
-            name: Set(gl.name.clone()),
+            name: Set(name.to_string()),
             color: Set(color),
-            description: Set(gl.description.clone()),
+            description: Set(description.map(Cow::into_owned)),
             created_at: Set(now),
             updated_at: Set(now),
         };
 
         match label_ops::create(db, model).await {
-            Ok(_) => count += 1,
+            Ok(_) => {
+                count += 1;
+                for (_, reason) in cut.into_iter().filter(|(was_cut, _)| *was_cut) {
+                    stats.shortened.push(ImportedObjectFailure {
+                        source: gl.name.clone(),
+                        reason,
+                    });
+                }
+            }
             Err(e) => stats
                 .labels_failed
                 .push(ImportedObjectFailure::insert_failed(
@@ -5337,9 +6132,14 @@ async fn import_gitlab_milestones(
     let mut count = 0;
 
     for gm in milestones {
-        if existing.iter().any(|m| m.title == gm.title) {
+        let Some(title) = name_to_create(
+            &gm.title,
+            stats.inventory.listed_milestones(),
+            existing.iter().map(|milestone| milestone.title.as_str()),
+            &mut stats.milestones_failed,
+        ) else {
             continue;
-        }
+        };
 
         // GitLab uses "active" instead of "open"; same fallback rule as the
         // GitHub importer above.
@@ -5363,7 +6163,7 @@ async fn import_gitlab_milestones(
         let model = milestone::ActiveModel {
             id: sea_orm::NotSet,
             repo_id: Set(repo_id),
-            title: Set(gm.title.clone()),
+            title: Set(title.to_string()),
             description: Set(gm.description.clone()),
             state: Set(state.as_str().to_string()),
             due_date: Set(due_date),
@@ -5373,8 +6173,14 @@ async fn import_gitlab_milestones(
 
         match milestone_ops::create(db, model).await {
             Ok(ms) => {
-                milestone_map.insert(gm.title.clone(), ms.id);
+                milestone_map.insert(ms.title, ms.id);
                 count += 1;
+                if matches!(title, Cow::Owned(_)) {
+                    stats.shortened.push(ImportedObjectFailure {
+                        source: gm.title.clone(),
+                        reason: names::NAME_CUT,
+                    });
+                }
             }
             Err(e) => stats
                 .milestones_failed
@@ -5404,13 +6210,12 @@ async fn import_gitlab_issue(
     stats: &mut ImportStats,
 ) -> Result<()> {
     // GitLab labels are plain strings.
-    let label_ids = resolve_imported_label_ids(label_map, &issue.labels)?;
+    let label_ids = resolve_imported_label_ids(label_map, &issue.labels, stats)?;
 
     let milestone_id = issue
         .milestone
         .as_ref()
-        .and_then(|m| milestone_map.get(&m.title))
-        .copied();
+        .and_then(|m| names::id_of(milestone_map, &m.title, stats.inventory.listed_milestones()));
 
     let state = if issue.state == "closed" {
         "closed"
@@ -5453,13 +6258,14 @@ async fn import_gitlab_issue(
         .collect::<Result<Vec<_>>>()?;
 
     let byline = OriginalAuthor::gitlab(origin, issue.author.as_ref());
+    let titled = Titled::new(&issue.title, issue.description.as_deref());
     let model = issue::ActiveModel {
         id: sea_orm::NotSet,
         repo_id: Set(repo_id),
-        // Allocated against the UNIQUE key by `create_imported_issue`.
+        // Filled in by the insert, which keeps the number of the source.
         number: sea_orm::NotSet,
-        title: Set(issue.title.clone()),
-        body: Set(issue.description.clone()),
+        title: Set(titled.title),
+        body: Set(titled.text),
         state: Set(state.to_string()),
         author_id: Set(author_id),
         assignee_id: Set(None),
@@ -5473,58 +6279,59 @@ async fn import_gitlab_issue(
         original_service: Set(byline.service.clone()),
     };
 
-    let Some(saved) = skip_taken_number(
-        create_imported_issue(db, repo_id, issue.iid, model, label_ids).await,
-        format!("issue #{}", issue.iid),
-        ImportedObject::Issue,
-        &mut stats.issues_failed,
-    )?
-    else {
-        return Ok(());
-    };
-    stats.issues_imported += 1;
-    record_source_people(
-        db,
-        AssignedObject::Issue(saved.id),
-        ASSIGNEE_ROLE,
-        issue
-            .assignees
-            .iter()
-            .map(|user| OriginalAuthor::gitlab(origin, Some(user))),
-        format!("issue #{}", issue.iid),
-    )
-    .await;
-
-    // Import notes (skip system notes)
-    for (note, (created_at, updated_at)) in notes
+    // Notes, without the system ones.
+    let rows: Vec<_> = notes
         .iter()
         .filter(|note| !note.system)
         .zip(note_timestamps)
-    {
-        let byline = OriginalAuthor::gitlab(origin, note.author.as_ref());
-        let cm = rg_db::entities::issue_comment::ActiveModel {
-            id: sea_orm::NotSet,
-            issue_id: Set(saved.id),
-            author_id: Set(author_id),
-            body: Set(note.body.clone().unwrap_or_default()),
-            created_at: Set(created_at),
-            updated_at: Set(updated_at),
-            original_author: Set(byline.login.clone()),
-            original_author_id: Set(byline.id),
-            original_service: Set(byline.service.clone()),
-        };
-
-        match issue_comment_ops::create(db, cm).await {
-            Ok(_) => stats.issue_comments_imported += 1,
-            Err(e) => stats
-                .comments_failed
-                .push(ImportedObjectFailure::insert_failed(
-                    format!("issue #{} note {}", issue.iid, note.id),
-                    ImportedObject::Comment,
-                    &e,
-                )),
-        }
+        .map(|(note, (created_at, updated_at))| {
+            let byline = OriginalAuthor::gitlab(origin, note.author.as_ref());
+            issue_comment::ActiveModel {
+                id: sea_orm::NotSet,
+                issue_id: sea_orm::NotSet,
+                author_id: Set(author_id),
+                body: Set(note.body.clone().unwrap_or_default()),
+                created_at: Set(created_at),
+                updated_at: Set(updated_at),
+                original_author: Set(byline.login),
+                original_author_id: Set(byline.id),
+                original_service: Set(byline.service),
+            }
+        })
+        .collect();
+    let written_on_it = rows.len();
+    let written = objects::write_issue(
+        db,
+        &origin.source(repo_id),
+        &NewIssue {
+            number: issue.iid,
+            row: model,
+            label_ids,
+            people: vec![(
+                ASSIGNEE_ROLE,
+                issue
+                    .assignees
+                    .iter()
+                    .map(|user| OriginalAuthor::gitlab(origin, Some(user)))
+                    .collect(),
+            )],
+            comments: rows,
+        },
+    )
+    .await;
+    let written = named_if_refused(
+        written,
+        format!("issue #{}", issue.iid),
+        ImportedObject::Issue,
+        &mut stats.issues_failed,
+    )?;
+    if written.is_none() {
+        stats.inventory.refused_issues.push(issue.iid);
+        return Ok(());
     }
+    note_shortened(stats, format!("issue #{}", issue.iid), titled.shortened);
+    stats.issues_imported += 1;
+    stats.issue_comments_imported += written_on_it;
     stats.system_notes_skipped += notes.iter().filter(|note| note.system).count();
 
     Ok(())
@@ -5542,17 +6349,17 @@ async fn import_gitlab_mr(
     milestone_map: &HashMap<String, i64>,
     stats: &mut ImportStats,
 ) -> Result<()> {
-    let labels_json = if mr.labels.is_empty() {
-        None
-    } else {
-        Some(serde_json::to_string(&mr.labels).unwrap_or_else(|_| "[]".into()))
+    let called = format!("merge request !{}", mr.iid);
+    let Some(refs) = SourceRefs::of_gitlab(mr) else {
+        refuse_unreadable(called, mr.iid, stats);
+        return Ok(());
     };
+    let labels_json = pull_request_labels(&mr.labels, stats);
 
     let milestone_id = mr
         .milestone
         .as_ref()
-        .and_then(|m| milestone_map.get(&m.title))
-        .copied();
+        .and_then(|m| names::id_of(milestone_map, &m.title, stats.inventory.listed_milestones()));
 
     let state = if mr.merged_at.is_some() {
         "merged"
@@ -5633,13 +6440,14 @@ async fn import_gitlab_mr(
         .collect::<Result<Vec<_>>>()?;
 
     let byline = OriginalAuthor::gitlab(origin, mr.author.as_ref());
+    let titled = Titled::new(&mr.title, mr.description.as_deref());
     let model = rg_db::entities::pull_request::ActiveModel {
         id: sea_orm::NotSet,
         repo_id: Set(repo_id),
-        // Allocated against the UNIQUE key by the insert below.
+        // Filled in by the insert, which keeps the number of the source.
         number: sea_orm::NotSet,
-        title: Set(mr.title.clone()),
-        body: Set(mr.description.clone()),
+        title: Set(titled.title),
+        body: Set(titled.text),
         state: Set(state.to_string()),
         is_draft: Set(mr.draft),
         auto_merge_enabled: Set(false),
@@ -5649,19 +6457,11 @@ async fn import_gitlab_mr(
         author_id: Set(author_id),
         reviewer_id: Set(None),
         head_branch: Set(mr.source_branch.clone()),
-        base_branch: Set(mr.target_branch.clone()),
-        head_sha: Set(mr.sha.clone()),
+        base_branch: Set(refs.base_branch),
+        head_sha: Set(refs.head_sha),
         merge_strategy: Set(None),
-        // GitLab names no base for a merge request; a merged one is measured
-        // from its merge or squash commit's first parent (card_95b947a371fc).
-        merge_commit_sha: Set(if state == "merged" {
-            mr.merge_commit_sha
-                .clone()
-                .or_else(|| mr.squash_commit_sha.clone())
-        } else {
-            None
-        }),
-        base_sha: Set(None),
+        merge_commit_sha: Set(refs.merge_commit_sha),
+        base_sha: Set(refs.base_sha),
         // `head_repo_id` names a row of *this* instance's `repositories`. GitLab's
         // `source_project_id` is a project id on the source instance, and
         // writing it here made every imported merge request a fork pull
@@ -5669,8 +6469,10 @@ async fn import_gitlab_mr(
         // primary key — its CI, head refresh and branch deletion then read
         // somebody else's repository (card_2f18e715892e sweep). The head of an
         // imported merge request is the target repository's branch, as the
-        // GitHub importer already records it.
+        // GitHub importer already records it, and `head_is_external` says that
+        // its code is somebody else's.
         head_repo_id: Set(None),
+        head_is_external: Set(SourceHead::from(mr).external),
         ci_approved_sha: Set(None),
         ci_approved_by: Set(None),
         ci_approved_at: Set(None),
@@ -5685,66 +6487,24 @@ async fn import_gitlab_mr(
         original_service: Set(byline.service.clone()),
     };
 
-    let Some(saved) = skip_taken_number(
-        crate::pull_request::service::insert_with_source_number(db, repo_id, mr.iid, model).await,
-        format!("merge request !{}", mr.iid),
-        ImportedObject::PullRequest,
-        &mut stats.prs_failed,
-    )?
-    else {
-        return Ok(());
-    };
-    stats.prs_imported += 1;
-    for (role, people) in [
-        (ASSIGNEE_ROLE, &mr.assignees),
-        (REQUESTED_REVIEWER_ROLE, &mr.reviewers),
-    ] {
-        record_source_people(
-            db,
-            AssignedObject::PullRequest(saved.id),
-            role,
-            people
-                .iter()
-                .map(|user| OriginalAuthor::gitlab(origin, Some(user))),
-            format!("merge request !{}", mr.iid),
-        )
-        .await;
-    }
-
     // Who approved, as approvals under their bylines (card_9e786df82fd9). Like
     // every imported verdict they are history: `current_approvers` skips a
     // review with an `original_service`, so none of them authorizes a merge.
-    for (approval, approved_at) in approvals.iter().zip(approval_times) {
-        let byline = OriginalAuthor::gitlab(origin, Some(&approval.user));
-        let row = rg_db::entities::pr_review::ActiveModel {
-            id: sea_orm::NotSet,
-            pr_id: Set(saved.id),
-            repo_id: Set(repo_id),
-            reviewer_id: Set(author_id),
+    let mut rows: Vec<_> = approvals
+        .iter()
+        .zip(approval_times)
+        .map(|(approval, approved_at)| pr_review::ActiveModel {
             action: Set("approve".to_string()),
-            body: Set(None),
-            commit_id: Set(None),
-            created_at: Set(approved_at),
-            dismissed_at: Set(None),
-            dismissed_by: Set(None),
-            original_author: Set(byline.login.clone()),
-            original_author_id: Set(byline.id),
-            original_service: Set(byline.service.clone()),
-        };
-        match pr_review_ops::create(db, row).await {
-            Ok(_) => stats.pr_reviews_imported += 1,
-            Err(e) => stats
-                .pr_reviews_failed
-                .push(ImportedObjectFailure::insert_failed(
-                    format!(
-                        "merge request !{} approval by {}",
-                        mr.iid, approval.user.username
-                    ),
-                    ImportedObject::Review,
-                    &e,
-                )),
-        }
-    }
+            ..comment_review(
+                repo_id,
+                author_id,
+                OriginalAuthor::gitlab(origin, Some(&approval.user)),
+                None,
+                approved_at,
+            )
+        })
+        .collect();
+    let verdicts = rows.len();
 
     // A thread on the diff comes over as comments on its lines, each under a
     // comment-only review carrying its author, replies under the comment that
@@ -5755,88 +6515,104 @@ async fn import_gitlab_mr(
         .iter()
         .map(gitlab_thread_position)
         .collect::<Vec<_>>();
-    let mut opened: HashMap<usize, i64> = HashMap::new();
+    let mut opened: HashMap<usize, usize> = HashMap::new();
+    let mut line_comments: Vec<NewLineComment> = Vec::new();
+    let mut comments_left_out = Vec::new();
+    let mut conversation = 0;
     for (thread, note, created_at, updated_at) in notes {
         let byline = OriginalAuthor::gitlab(origin, note.author.as_ref());
         let body = note.body.clone().unwrap_or_default();
         let Some(position) = positions[thread] else {
-            import_pr_conversation_comment(
-                db,
+            rows.push(comment_review(
                 repo_id,
-                saved.id,
                 author_id,
-                &byline,
-                body,
+                byline,
+                Some(body),
                 created_at,
-                format!("merge request !{} note {}", mr.iid, note.id),
-                stats,
-            )
-            .await;
+            ));
+            conversation += 1;
             continue;
         };
-        let source = format!("merge request !{} review comment {}", mr.iid, note.id);
         let placement = note.position.as_ref().unwrap_or(position).placement();
         if placement.path.is_empty() {
-            stats.comments_failed.push(ImportedObjectFailure {
-                source,
+            comments_left_out.push(ImportedObjectFailure {
+                source: format!("merge request !{} review comment {}", mr.iid, note.id),
                 reason: "the comment names no file of the diff",
             });
             continue;
         }
-        let review_id = match create_comment_review(
-            db, repo_id, saved.id, author_id, &byline, None, created_at,
-        )
-        .await
-        {
-            Ok(review) => review.id,
-            Err(e) => {
-                stats
-                    .comments_failed
-                    .push(ImportedObjectFailure::insert_failed(
-                        source,
-                        ImportedObject::Comment,
-                        &e,
-                    ));
-                continue;
-            }
-        };
-        let row = rg_db::entities::review_comment::ActiveModel {
-            id: sea_orm::NotSet,
-            review_id: Set(review_id),
-            pr_id: Set(saved.id),
-            author_id: Set(author_id),
-            path: Set(placement.path),
-            position: Set(None),
-            line: Set(placement.line),
-            start_line: Set(placement.start_line),
-            side: Set(Some(placement.side.to_string())),
-            start_side: Set(placement.start_side.map(str::to_string)),
-            body: Set(body),
-            suggestion: Set(None),
-            suggestion_applied_at: Set(None),
-            suggestion_applied_by_id: Set(None),
-            suggestion_commit_sha: Set(None),
-            commit_id: Set(placement.commit_id),
-            reply_to_id: Set(opened.get(&thread).copied()),
-            resolved_at: Set(None),
-            resolved_by_id: Set(None),
-            created_at: Set(created_at),
-            updated_at: Set(updated_at),
-        };
-        match rg_db::ops::review_comment_ops::create(db, row).await {
-            Ok(row) => {
-                opened.entry(thread).or_insert(row.id);
-                stats.pr_review_comments_imported += 1;
-            }
-            Err(e) => stats
-                .comments_failed
-                .push(ImportedObjectFailure::insert_failed(
-                    source,
-                    ImportedObject::Comment,
-                    &e,
-                )),
-        }
+        rows.push(comment_review(repo_id, author_id, byline, None, created_at));
+        let reply_to = opened.get(&thread).copied();
+        opened.entry(thread).or_insert(line_comments.len());
+        line_comments.push(NewLineComment {
+            review: rows.len() - 1,
+            reply_to,
+            row: review_comment::ActiveModel {
+                id: sea_orm::NotSet,
+                review_id: sea_orm::NotSet,
+                pr_id: sea_orm::NotSet,
+                author_id: Set(author_id),
+                path: Set(placement.path),
+                position: Set(None),
+                line: Set(placement.line),
+                start_line: Set(placement.start_line),
+                side: Set(Some(placement.side.to_string())),
+                start_side: Set(placement.start_side.map(str::to_string)),
+                body: Set(body),
+                suggestion: Set(None),
+                suggestion_applied_at: Set(None),
+                suggestion_applied_by_id: Set(None),
+                suggestion_commit_sha: Set(None),
+                commit_id: Set(source_refs::readable_commit(placement.commit_id.as_deref())),
+                commit_named: Set(false),
+                reply_to_id: sea_orm::NotSet,
+                resolved_at: Set(None),
+                resolved_by_id: Set(None),
+                created_at: Set(created_at),
+                updated_at: Set(updated_at),
+            },
+        });
     }
+    let on_lines = line_comments.len();
+
+    let people = |users: &[crate::import::gitlab_client::GitLabUser]| {
+        users
+            .iter()
+            .map(|user| OriginalAuthor::gitlab(origin, Some(user)))
+            .collect::<Vec<_>>()
+    };
+    let written = objects::write_pull_request(
+        db,
+        &origin.source(repo_id),
+        &NewPullRequest {
+            number: mr.iid,
+            row: model,
+            people: vec![
+                (ASSIGNEE_ROLE, people(&mr.assignees)),
+                (REQUESTED_REVIEWER_ROLE, people(&mr.reviewers)),
+            ],
+            reviews: rows,
+            line_comments,
+            complete: comments_left_out.is_empty(),
+        },
+    )
+    .await;
+    let written = named_if_refused(
+        written,
+        called.clone(),
+        ImportedObject::PullRequest,
+        &mut stats.prs_failed,
+    )?;
+    if written.is_none() {
+        stats.inventory.refused_pull_requests.push(mr.iid);
+        return Ok(());
+    }
+    note_shortened(stats, called, titled.shortened);
+    stats.prs_imported += 1;
+    stats.pr_reviews_imported += verdicts;
+    stats.pr_comments_imported += conversation;
+    stats.pr_review_comments_imported += on_lines;
+    stats.comments_failed.extend(comments_left_out);
     stats.system_notes_skipped += discussions
         .iter()
         .flat_map(|discussion| &discussion.notes)
@@ -5856,6 +6632,8 @@ async fn import_gitlab_releases(
     stats: &mut ImportStats,
 ) -> Result<usize> {
     let mut count = 0;
+    let source = origin.source(repo_id);
+    let here = Brought::read(db, &source, ObjectKind::Release).await?;
 
     // `released_at` is when the release went out; GitLab sets it to the
     // creation time unless its author chose another.
@@ -5868,10 +6646,7 @@ async fn import_gitlab_releases(
         )
     });
     for (published_at, release) in releases {
-        let title = release
-            .name
-            .clone()
-            .unwrap_or_else(|| release.tag_name.clone());
+        let title = release_title(release.name.as_deref(), &release.tag_name);
         // `assets.sources` are the archives GitLab builds from the tag; this
         // server builds its own. `assets.links` are what the author attached.
         let (files, kept): (Vec<_>, Vec<_>) = release
@@ -5881,29 +6656,56 @@ async fn import_gitlab_releases(
             .partition(|link| assets.is_source_file(link));
         let body = with_kept_links(release.description.as_deref(), &kept);
 
-        match crate::release::service::create_release_published_at(
-            db,
-            repo_id,
-            importer_id,
-            &release.tag_name,
-            &title,
-            body.as_deref(),
-            &release.tag_name,
-            false, // is_draft — GitLab doesn't have drafts
-            false, // is_prerelease — could parse from tag name, simplified
-            published_at,
-        )
-        .await
-        {
-            Ok(created) => {
-                count += 1;
-                let release_id = created.id;
-                record_release_byline(
+        // GitLab gives a release no id of its own; its tag cannot be changed.
+        let source_id = release.tag_name.as_str();
+        let (record, release_id, files) = match ReleaseStep::of(db, &here, source_id).await? {
+            ReleaseStep::Done => {
+                stats.releases_already_here += 1;
+                continue;
+            }
+            ReleaseStep::Files {
+                record,
+                local_id,
+                stored,
+            } => {
+                stats.releases_already_here += 1;
+                let missing: Vec<_> = files
+                    .into_iter()
+                    .filter(|link| {
+                        !stored.contains(&crate::import::release_assets::link_filename(link))
+                    })
+                    .collect();
+                (record, local_id, missing)
+            }
+            ReleaseStep::Write => {
+                let titled = Titled::release(title, body.as_deref());
+                let row = crate::release::service::release_row(
+                    repo_id,
+                    importer_id,
+                    &release.tag_name,
+                    &titled.title,
+                    titled.text.as_deref(),
+                    &release.tag_name,
+                    false, // is_draft — GitLab doesn't have drafts
+                    false, // is_prerelease — could parse from tag name, simplified
+                    published_at,
+                );
+                let Some((record, release_id)) = write_release(
                     db,
-                    created,
+                    &source,
+                    source_id,
+                    row,
+                    (&release.tag_name, !files.is_empty()),
                     OriginalAuthor::gitlab(origin, release.author.as_ref()),
+                    stats,
                 )
-                .await;
+                .await
+                else {
+                    continue;
+                };
+                count += 1;
+                let called = format!("release {}", release.tag_name);
+                note_shortened(stats, called, titled.shortened);
                 stats.release_links_kept.extend(kept.iter().map(|link| {
                     crate::import::release_assets::ReleaseLinkKept {
                         tag_name: release.tag_name.clone(),
@@ -5911,17 +6713,15 @@ async fn import_gitlab_releases(
                         url: link.url.clone(),
                     }
                 }));
-                assets
-                    .import_links(release_id, &release.tag_name, &files, stats)
-                    .await?;
+                (record, release_id, files)
             }
-            Err(e) => {
-                tracing::warn!(tag = %release.tag_name, error = %format!("{e:#}"), "failed to import release");
-                stats.releases_failed.push(ReleaseImportFailure {
-                    tag_name: release.tag_name.clone(),
-                    reason: release_failure_reason(&e),
-                });
-            }
+        };
+        let failed = stats.release_assets_failed.len();
+        assets
+            .import_links(release_id, &release.tag_name, &files, stats)
+            .await?;
+        if stats.release_assets_failed.len() == failed {
+            imported_object_ops::finish(db, record, release_id, true).await?;
         }
     }
 
@@ -6039,7 +6839,8 @@ pub async fn start_import(
     })?;
 
     let now = Utc::now();
-    let supports_metadata = matches!(platform.as_str(), "github" | "gitlab");
+    // Everything but a plain Git source answers an API (card_e0da85bcaa76).
+    let supports_metadata = matches!(platform.as_str(), "github" | "gitlab" | "gitea");
 
     // A token pasted into the URL is a token, not part of the address: take it
     // out before the row is written, and run the import with it. The login half
@@ -6762,6 +7563,63 @@ mod imported_issue_label_tests {
                 ),
                 (3, "closed".to_string(), Some(base_sha.to_string()), None),
             ]
+        );
+    }
+
+    /// The list GitHub answers says when a pull request was merged and leaves
+    /// out `merged`, which only the read of a single one carries. A merged one
+    /// was imported as closed, without the commit it became
+    /// (card_60559aae16ba). A real list item, with the people renamed and the
+    /// `*_url` keys left out.
+    #[tokio::test]
+    async fn a_pull_request_merged_on_github_is_imported_as_merged() {
+        let db = test_db().await;
+        let mut stats = ImportStats::default();
+        let listed: Vec<GitHubPR> = serde_json::from_str(
+            r#"[{"url":"https://api.github.com/repos/octo/widgets/pulls/1","id":13451850,
+                "node_id":"MDExOlB1bGxSZXF1ZXN0MTM0NTE4NTA=","number":1,"state":"closed",
+                "locked":false,"title":"Private fields by default","user":null,"body":"",
+                "labels":[{"id":1136713214,"node_id":"MDU6TGFiZWwxMTM2NzEzMjE0",
+                  "name":"A-typesystem","description":"Type system related proposals & ideas",
+                  "color":"f7e101","default":false,"archived_at":null,"archived_by":null}],
+                "milestone":null,"active_lock_reason":null,
+                "created_at":"2014-03-12T01:15:27Z","updated_at":"2025-04-07T06:08:42Z",
+                "closed_at":"2014-03-25T22:14:15Z","merged_at":"2014-03-25T22:14:15Z",
+                "merge_commit_sha":"2bc2910bc6bcac97ef1d11dbcd705129c7c992f3",
+                "assignee":null,"assignees":[],"requested_reviewers":[],"requested_teams":[],
+                "head":{"label":"octo:private-fields","ref":"private-fields","repo":null,
+                  "sha":"98565f71cf2b8a0ef23f7c942f5e03e5e7d8fb1a","user":null},
+                "base":{"label":"octo:master","ref":"master","repo":null,
+                  "sha":"14ca6f655066058b886eac1dcc4017af0d22c2f5","user":null},
+                "author_association":"MEMBER","auto_merge":null,"draft":false}]"#,
+        )
+        .expect("GitHub's list item is readable");
+        assert_eq!(listed[0].merged, None, "the list says no such thing");
+
+        import_github_pr(
+            &db,
+            1,
+            &listed[0],
+            &[],
+            &[],
+            IMPORTER_ID,
+            &SourceOrigin::github_com(),
+            &HashMap::new(),
+            &mut stats,
+        )
+        .await
+        .unwrap();
+
+        let imported = rg_db::entities::pull_request::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("the pull request was written");
+        assert_eq!(imported.state, "merged");
+        assert!(imported.merged_at.is_some());
+        assert_eq!(
+            imported.merge_commit_sha.as_deref(),
+            Some("2bc2910bc6bcac97ef1d11dbcd705129c7c992f3")
         );
     }
 
@@ -8326,6 +9184,303 @@ mod tests {
             .collect()
     }
 
+    /// What the import page is told about names that were cut, by source.
+    fn shortened(stats: &ImportStats) -> Vec<String> {
+        let stats = serde_json::to_value(stats).unwrap();
+        let entries = stats["shortened"].as_array().cloned().unwrap_or_default();
+        entries
+            .iter()
+            .map(|entry| {
+                assert!(entry["reason"].as_str().unwrap().contains("255"), "{entry}");
+                entry["source"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    /// card_440a268a8a55: a title is a `VARCHAR(255)` on MySQL, and a longer one
+    /// of the source stopped the whole import there.
+    #[tokio::test]
+    async fn a_title_too_long_is_shortened_and_kept_whole_in_the_text() {
+        let db = test_db().await;
+        let mut stats = ImportStats::default();
+        let long = "\u{17e}".repeat(300);
+        let cut = format!("{}…", "\u{17e}".repeat(254));
+        let fits = "\u{17e}".repeat(255);
+        let none = HashMap::new();
+
+        let label = |name: &str| GitHubLabel {
+            id: 1,
+            name: name.to_string(),
+            color: "ee0701".to_string(),
+            description: None,
+        };
+        let mut issue = github_issue(label("bug"));
+        for (number, title, body) in [
+            (41, &long, Some("what happened".to_string())),
+            (42, &long, None),
+            (43, &fits, None),
+        ] {
+            (issue.number, issue.title, issue.body) = (number, title.clone(), body);
+            import_github_issue(
+                &db,
+                1,
+                "importer",
+                "imported",
+                &issue,
+                &[],
+                IMPORTER_ID,
+                &SourceOrigin::github_com(),
+                &none,
+                None,
+                &mut stats,
+            )
+            .await
+            .unwrap();
+        }
+        let mut issue = gitlab_issue("bug");
+        issue.title = long.clone();
+        issue.description = Some("what happened".to_string());
+        import_gitlab_issue(
+            &db,
+            1,
+            "importer",
+            "imported",
+            &issue,
+            &[],
+            IMPORTER_ID,
+            &SourceOrigin::gitlab_com(),
+            &none,
+            None,
+            &mut stats,
+        )
+        .await
+        .unwrap();
+        let mut pull = github_pr();
+        pull.title = long.clone();
+        pull.body = Some("what happened".to_string());
+        import_github_pr(
+            &db,
+            1,
+            &pull,
+            &[],
+            &[],
+            IMPORTER_ID,
+            &SourceOrigin::github_com(),
+            &none,
+            &mut stats,
+        )
+        .await
+        .unwrap();
+        let mut merge = gitlab_mr();
+        merge.title = long.clone();
+        merge.description = Some("what happened".to_string());
+        import_gitlab_mr(
+            &db,
+            1,
+            &merge,
+            &[],
+            &[],
+            IMPORTER_ID,
+            &SourceOrigin::gitlab_com(),
+            &none,
+            &mut stats,
+        )
+        .await
+        .unwrap();
+
+        let whole = format!("{long}\n\nwhat happened");
+        for (number, title, body) in [
+            (41, &cut, Some(&whole)),
+            (42, &cut, Some(&long)),
+            (43, &fits, None),
+            (52, &cut, Some(&whole)),
+        ] {
+            let issue = issue_ops::find_by_repo_and_number(&db, 1, number)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (&issue.title, issue.body.as_ref()),
+                (title, body),
+                "issue #{number}"
+            );
+        }
+        for number in [61, 17] {
+            let pull = rg_db::ops::pull_request_ops::find_by_repo_and_number(&db, 1, number)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (&pull.title, pull.body.as_ref()),
+                (&cut, Some(&whole)),
+                "pull request #{number}"
+            );
+        }
+        assert_eq!(
+            shortened(&stats),
+            [
+                "issue #41",
+                "issue #42",
+                "issue #52",
+                "pull request #61",
+                "merge request !17"
+            ]
+        );
+        assert!(
+            stats.completion_stage().contains("5 name(s)"),
+            "{}",
+            stats.completion_stage()
+        );
+    }
+
+    /// A label or a milestone is told by its name, so one that would become the
+    /// name of another is left out, and what had it comes without it.
+    #[tokio::test]
+    async fn a_label_or_milestone_too_long_is_shortened_unless_two_become_one() {
+        let db = test_db().await;
+        let mut stats = ImportStats::default();
+        let long = "a".repeat(300);
+        let cut = format!("{}…", "a".repeat(254));
+        let twins = ["1", "2"].map(|end| format!("{}{end}", "b".repeat(260)));
+        let names = [long.as_str(), &twins[0], &twins[1], "bug"];
+        let label = |name: &str| GitHubLabel {
+            id: 1,
+            name: name.to_string(),
+            color: "ee0701".to_string(),
+            description: None,
+        };
+        let milestone = |title: &str| GitHubMilestone {
+            number: 31,
+            title: title.to_string(),
+            description: None,
+            state: "open".to_string(),
+            due_on: None,
+            created_at: "2024-02-01T02:03:04Z".to_string(),
+            updated_at: None,
+            closed_at: None,
+        };
+        let labels = names.map(label);
+        let milestones = names.map(milestone);
+        stats.inventory.repo_id = Some(1);
+        stats.inventory.labels = Some(names.map(str::to_string).to_vec());
+        stats.inventory.milestones = Some(names.map(str::to_string).to_vec());
+
+        // The second time everything that can be here is here.
+        let mut milestone_map = HashMap::new();
+        for written in [2, 0] {
+            let count = import_github_labels(&db, 1, &labels, &mut stats)
+                .await
+                .unwrap();
+            assert_eq!(count, written);
+            let count =
+                import_github_milestones(&db, 1, &milestones, &mut milestone_map, &mut stats)
+                    .await
+                    .unwrap();
+            assert_eq!(count, written);
+        }
+        let mut here: Vec<_> = label_ops::list_by_repo(&db, 1)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|label| label.name)
+            .collect();
+        here.sort();
+        assert_eq!(here, [cut.as_str(), "bug"]);
+        let mut here: Vec<_> = milestone_ops::list_by_repo(&db, 1, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|milestone| milestone.title)
+            .collect();
+        here.sort();
+        assert_eq!(here, [cut.as_str(), "bug"]);
+        assert_eq!(named(&stats.labels_failed)[..2], twins);
+        assert_eq!(named(&stats.milestones_failed)[..2], twins);
+        assert!(
+            stats.labels_failed[0].reason.contains("255"),
+            "{:?}",
+            stats.labels_failed[0]
+        );
+
+        // An issue and a pull request find both by the names the source uses.
+        let label_map = load_label_map(&db, 1).await.unwrap();
+        let milestone_map = load_milestone_map(&db, 1).await.unwrap();
+        let mut issue = github_issue(label(&long));
+        issue.labels.push(label(&twins[0]));
+        issue.milestone = Some(milestone(&long));
+        import_github_issue(
+            &db,
+            1,
+            "importer",
+            "imported",
+            &issue,
+            &[],
+            IMPORTER_ID,
+            &SourceOrigin::github_com(),
+            &milestone_map,
+            Some(&label_map),
+            &mut stats,
+        )
+        .await
+        .unwrap();
+        let issue = issue_ops::find_by_repo_and_number(&db, 1, 41)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(issue.milestone_id, milestone_map.get(&cut).copied());
+        let carried = crate::label::service::get_issue_labels(&db, issue.id)
+            .await
+            .unwrap();
+        let carried: Vec<_> = carried.iter().map(|label| label.name.as_str()).collect();
+        assert_eq!(carried, [cut.as_str()]);
+        let mut pull = github_pr();
+        pull.labels = issue_labels(&[&long, &twins[0], "bug"]);
+        pull.milestone = Some(milestone(&twins[1]));
+        import_github_pr(
+            &db,
+            1,
+            &pull,
+            &[],
+            &[],
+            IMPORTER_ID,
+            &SourceOrigin::github_com(),
+            &milestone_map,
+            &mut stats,
+        )
+        .await
+        .unwrap();
+        let pull = rg_db::ops::pull_request_ops::find_by_repo_and_number(&db, 1, 61)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pull.milestone_id, None);
+        assert_eq!(
+            pull.labels,
+            Some(serde_json::to_string(&[cut.as_str(), "bug"]).unwrap())
+        );
+
+        assert_eq!(shortened(&stats), [long.as_str(), long.as_str()]);
+        let root = tempfile::tempdir().unwrap();
+        let receipt = crate::import::receipt::build(&db, root.path(), "github", ("o", "r"), &stats)
+            .await
+            .unwrap();
+        for row in &receipt.objects[..2] {
+            assert_eq!((row.imported, row.not_imported), (2, 2), "{row:?}");
+        }
+    }
+
+    fn issue_labels(names: &[&str]) -> Vec<GitHubLabel> {
+        names
+            .iter()
+            .map(|name| GitHubLabel {
+                id: 1,
+                name: name.to_string(),
+                color: "ee0701".to_string(),
+                description: None,
+            })
+            .collect()
+    }
+
     /// card_29b766cae56b: a label or milestone the target refused used to be a
     /// `warn!` and a smaller count under a plain "Import completed".
     #[tokio::test]
@@ -8515,14 +9670,20 @@ mod tests {
         );
     }
 
-    /// card_2332150aada0: the totals used to add the length of the source list,
-    /// refused rows and GitLab system notes included.
+    /// An issue without one of its comments is not the issue the source has, and
+    /// nothing would bring the comment later. So a comment that cannot be saved
+    /// takes its issue back, and the import names it (card_ec3b6261d072).
     #[tokio::test]
-    async fn issue_comment_totals_count_written_rows_and_name_refused_ones() {
+    async fn an_issue_is_written_with_all_its_comments_or_not_at_all() {
         let db = test_db().await;
         refuse_insert(&db, "issue_comments", "NEW.body = 'refused'").await;
         let mut stats = ImportStats::default();
-
+        let issue = github_issue(GitHubLabel {
+            id: 10,
+            name: "bug".to_string(),
+            color: "ee0701".to_string(),
+            description: None,
+        });
         let mut refused = github_comment(502);
         refused.body = Some("refused".to_string());
         import_github_issue(
@@ -8530,12 +9691,7 @@ mod tests {
             1,
             "importer",
             "imported",
-            &github_issue(GitHubLabel {
-                id: 10,
-                name: "bug".to_string(),
-                color: "ee0701".to_string(),
-                description: None,
-            }),
+            &issue,
             &[github_comment(501), refused],
             IMPORTER_ID,
             &SourceOrigin::github_com(),
@@ -8545,8 +9701,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(stats.issue_comments_imported, 1);
-        assert_eq!(named(&stats.comments_failed), ["issue #41 comment 502"]);
+        assert_eq!(
+            (stats.issues_imported, stats.issue_comments_imported),
+            (0, 0)
+        );
+        assert_eq!(named(&stats.issues_failed), ["issue #41"]);
+        assert!(stats.issues_failed[0].reason.contains("import again"));
 
         let mut system = gitlab_note(902);
         system.system = true;
@@ -8558,7 +9718,38 @@ mod tests {
             "importer",
             "imported",
             &gitlab_issue("bug"),
-            &[gitlab_note(901), system, refused],
+            &[gitlab_note(901), system.clone(), refused],
+            IMPORTER_ID,
+            &SourceOrigin::gitlab_com(),
+            &HashMap::new(),
+            None,
+            &mut stats,
+        )
+        .await
+        .unwrap();
+        assert_eq!(named(&stats.issues_failed), ["issue #41", "issue #52"]);
+        assert!(issue::Entity::find().all(&db).await.unwrap().is_empty());
+        assert!(
+            issue_comment::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a comment is left without its issue"
+        );
+        let records = rg_db::entities::imported_object::Entity::find();
+        assert!(records.all(&db).await.unwrap().is_empty());
+        let stage = stats.completion_stage();
+        assert!(stage.contains("2 issue(s)"), "{stage}");
+
+        let mut stats = ImportStats::default();
+        import_gitlab_issue(
+            &db,
+            1,
+            "importer",
+            "imported",
+            &gitlab_issue("bug"),
+            &[gitlab_note(901), system],
             IMPORTER_ID,
             &SourceOrigin::gitlab_com(),
             &HashMap::new(),
@@ -8568,27 +9759,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            stats.issue_comments_imported, 2,
-            "one GitHub comment and one GitLab note were written; the system note \
-             and the refused rows were not"
-        );
-        assert_eq!(stats.system_notes_skipped, 1);
-        assert_eq!(
-            named(&stats.comments_failed),
-            ["issue #41 comment 502", "issue #52 note 903"]
-        );
-        assert_eq!(
-            rg_db::entities::issue_comment::Entity::find()
-                .all(&db)
-                .await
-                .unwrap()
-                .len(),
-            stats.issue_comments_imported
-        );
-        let stage = stats.completion_stage();
-        assert!(
-            stage.contains("2 comment(s) could not be imported"),
-            "{stage}"
+            (
+                stats.issues_imported,
+                stats.issue_comments_imported,
+                stats.system_notes_skipped
+            ),
+            (1, 1, 1)
         );
     }
 
@@ -8616,16 +9792,8 @@ mod tests {
         ))
         .await
         .unwrap();
-        refuse_insert(
-            &db,
-            "pr_reviews",
-            "NEW.body = 'refused' OR NEW.action = 'request_changes'",
-        )
-        .await;
         let mut stats = ImportStats::default();
 
-        let mut refused = github_comment(602);
-        refused.body = Some("refused".to_string());
         let review = |id: i64, state: &str, submitted_at: Option<&str>| GitHubReview {
             id,
             user: None,
@@ -8637,7 +9805,7 @@ mod tests {
             &db,
             1,
             &github_pr(),
-            &[github_comment(601), refused],
+            &[github_comment(601)],
             &[
                 review(701, "APPROVED", Some("2024-01-05T00:00:00Z")),
                 review(702, "CHANGES_REQUESTED", Some("2024-01-05T00:00:00Z")),
@@ -8653,13 +9821,11 @@ mod tests {
 
         let mut system = gitlab_note(912);
         system.system = true;
-        let mut refused = gitlab_note(913);
-        refused.body = Some("refused".to_string());
         import_gitlab_mr(
             &db,
             1,
             &gitlab_mr(),
-            &gitlab_threads([gitlab_note(911), system, refused]),
+            &gitlab_threads([gitlab_note(911), system]),
             &[],
             IMPORTER_ID,
             &SourceOrigin::gitlab_com(),
@@ -8699,26 +9865,89 @@ mod tests {
         );
         assert_eq!(stats.pr_comments_imported, 2);
         assert_eq!(stats.issue_comments_imported, 0);
-        assert_eq!(stats.pr_reviews_imported, 1);
+        assert_eq!(stats.pr_reviews_imported, 2);
         assert_eq!(stats.system_notes_skipped, 1);
-        assert_eq!(
-            named(&stats.comments_failed),
-            ["pull request #61 comment 602", "merge request !17 note 913"]
-        );
-        assert_eq!(
-            named(&stats.pr_reviews_failed),
-            ["pull request #61 review 702"],
+        assert!(stats.comments_failed.is_empty());
+        assert!(
+            stats.pr_reviews_failed.is_empty(),
             "an unsubmitted PENDING draft is not a lost review"
         );
+    }
+
+    /// As with an issue's comments: a review that cannot be saved takes its
+    /// pull request back.
+    #[tokio::test]
+    async fn a_pull_request_is_written_with_all_that_is_on_it_or_not_at_all() {
+        let db = test_db().await;
+        refuse_insert(&db, "pr_reviews", "NEW.action = 'request_changes'").await;
+        let mut stats = ImportStats::default();
+        let review = |id: i64, state: &str| GitHubReview {
+            id,
+            user: None,
+            state: state.to_string(),
+            body: None,
+            submitted_at: Some("2024-01-05T00:00:00Z".to_string()),
+        };
+        import_github_pr(
+            &db,
+            1,
+            &github_pr(),
+            &[github_comment(601)],
+            &[review(701, "APPROVED"), review(702, "CHANGES_REQUESTED")],
+            IMPORTER_ID,
+            &SourceOrigin::github_com(),
+            &HashMap::new(),
+            &mut stats,
+        )
+        .await
+        .unwrap();
+        assert_eq!(named(&stats.prs_failed), ["pull request #61"]);
         assert_eq!(
-            stats.pr_reviews_failed[0].reason,
-            "review creation failed; ask the instance operator to check the server log"
+            (
+                stats.prs_imported,
+                stats.pr_comments_imported,
+                stats.pr_reviews_imported
+            ),
+            (0, 0, 0)
         );
-        let stage = stats.completion_stage();
-        assert!(
-            stage.contains("2 comment(s), 1 review(s) could not be imported"),
-            "{stage}"
+        let pull_requests = rg_db::entities::pull_request::Entity::find();
+        assert!(pull_requests.all(&db).await.unwrap().is_empty());
+        assert!(pr_review::Entity::find().all(&db).await.unwrap().is_empty());
+    }
+
+    /// The names and commits of a pull request go to git later, so what is not
+    /// one is not stored as one.
+    #[tokio::test]
+    async fn a_pull_request_between_things_git_could_not_have_is_named() {
+        let db = test_db().await;
+        let mut stats = ImportStats::default();
+        let mut no_branch = github_pr();
+        no_branch.number = 1;
+        no_branch.base.ref_name = "main..other".to_string();
+        let mut no_commit = github_pr();
+        no_commit.number = 2;
+        no_commit.head.sha = "--upload-pack=/bin/true".to_string();
+        for pr in [no_branch, no_commit] {
+            import_github_pr(
+                &db,
+                1,
+                &pr,
+                &[],
+                &[],
+                IMPORTER_ID,
+                &SourceOrigin::github_com(),
+                &HashMap::new(),
+                &mut stats,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            named(&stats.prs_failed),
+            ["pull request #1", "pull request #2"]
         );
+        let pull_requests = rg_db::entities::pull_request::Entity::find();
+        assert!(pull_requests.all(&db).await.unwrap().is_empty());
     }
 
     #[tokio::test]

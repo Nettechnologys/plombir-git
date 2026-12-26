@@ -71,6 +71,7 @@ pub fn generate_access_token() -> String {
 /// The row keeps only `rg_db::token_digest(raw)` — the same digest every
 /// verifier looks a presented token up by.
 pub async fn issue(db: &DatabaseConnection, new: NewAccessToken) -> Result<IssuedAccessToken> {
+    crate::text_limits::check("name", &new.name, crate::text_limits::MAX_LINE_CHARS)?;
     let raw = generate_access_token();
     let (model, repository_ids) = token_row(&raw, new);
     let token = rg_db::ops::token_ops::create(db, model, &repository_ids).await?;

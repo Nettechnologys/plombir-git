@@ -271,11 +271,12 @@ async fn an_administrator_deletes_an_unmerged_pull_request_and_its_number_stays_
     );
 
     // Merged: the record of commits in `main` stays.
+    let head = crate::common::head_of(&format!("{repo}/pulls/{merged_number}"), &owner).await;
     let (status, body) = api(
         reqwest::Method::POST,
         format!("{repo}/pulls/{merged_number}/merge"),
         &owner,
-        Some(serde_json::json!({ "strategy": "merge" })),
+        Some(serde_json::json!({ "strategy": "merge", "head_sha": head })),
     )
     .await;
     assert_eq!(status, 200, "{body}");

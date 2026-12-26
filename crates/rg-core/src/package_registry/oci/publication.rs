@@ -29,6 +29,8 @@ use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use std::time::Duration;
 
+use crate::lease::LeaseHold;
+
 use super::storage::{FinalizedBlob, OciStorage};
 
 /// How long a publication lease stays valid before another request may take it
@@ -81,6 +83,8 @@ pub struct PublicationLease {
     /// holder. A taken-over lease cannot prove the previous holder is gone, so
     /// bytes found under the key may still be theirs.
     exclusive: bool,
+    /// Gives the lease back should the push be dropped.
+    hold: LeaseHold,
 }
 
 impl PublicationLease {
@@ -93,6 +97,15 @@ impl PublicationLease {
     /// unambiguously its own. See [`PublicationLease::exclusive`] field docs.
     pub fn exclusive(&self) -> bool {
         self.exclusive
+    }
+
+    /// Run `work` under this lease. Should it be dropped, the lease is given back
+    /// only when the last change it has handed to a blocking thread is made.
+    pub fn scope<F: std::future::Future>(
+        &self,
+        work: F,
+    ) -> impl std::future::Future<Output = F::Output> + use<'_, F> {
+        self.hold.scope(work)
     }
 }
 
@@ -129,17 +142,18 @@ pub async fn publish_blob(
 ) -> Result<FinalizedBlob> {
     let key = storage.blob_storage_key(owner, repo, digest)?;
     let lease = acquire_publication_lease(db, &key).await?;
-    let published = publish_blob_under_lease(
-        db,
-        storage,
-        oci_repo_id,
-        owner,
-        repo,
-        digest,
-        source,
-        &lease,
-    )
-    .await;
+    let published = lease
+        .scope(publish_blob_under_lease(
+            db,
+            storage,
+            oci_repo_id,
+            owner,
+            repo,
+            digest,
+            source,
+            &lease,
+        ))
+        .await;
     release_publication_lease(db, &lease).await;
     published
 }
@@ -187,7 +201,19 @@ async fn publish_blob_under_lease(
     )
     .await
     {
-        discard_unrecorded_blob(db, storage, oci_repo_id, &blob, lease).await;
+        // After a COMMIT nobody confirmed the row may be there and name these
+        // bytes. If it is not, the collector of unused objects finds them.
+        if error.is::<rg_db::CommitOutcomeUnknown>() {
+            tracing::warn!(
+                digest = %blob.digest,
+                oci_repository_id = oci_repo_id,
+                storage_path = %blob.storage_path,
+                error = %format!("{error:#}"),
+                "kept an OCI blob: it is not known whether its row was saved"
+            );
+        } else {
+            discard_unrecorded_blob(db, storage, oci_repo_id, &blob, lease).await;
+        }
         return Err(error).with_context(|| format!("db: record OCI blob {}", blob.digest));
     }
 
@@ -273,7 +299,15 @@ pub async fn acquire_publication_lease(
     db: &DatabaseConnection,
     key: &str,
 ) -> Result<PublicationLease> {
-    let token = uuid::Uuid::new_v4().to_string();
+    let token = crate::lease::new_token();
+    let hold = LeaseHold::new("the publication lease of a registry key", {
+        let (db, key, token) = (db.clone(), key.to_string(), token.clone());
+        async move {
+            rg_db::ops::oci_ops::release_publication_lease(&db, &key, &token)
+                .await
+                .map_err(anyhow::Error::from)
+        }
+    });
     let deadline = std::time::Instant::now() + PUBLICATION_LEASE_WAIT;
     let mut backoff = PUBLICATION_LEASE_POLL_MIN;
 
@@ -288,6 +322,7 @@ pub async fn acquire_publication_lease(
                     key: key.to_string(),
                     token,
                     exclusive: true,
+                    hold,
                 })
             }
             rg_db::ops::oci_ops::PublicationLeaseBid::TakenOver => {
@@ -299,12 +334,14 @@ pub async fn acquire_publication_lease(
                     key: key.to_string(),
                     token,
                     exclusive: false,
+                    hold,
                 });
             }
             rg_db::ops::oci_ops::PublicationLeaseBid::Busy => {}
         }
 
         if std::time::Instant::now() >= deadline {
+            hold.forget();
             return Err(OciPublicationBusy {
                 key: key.to_string(),
                 waited_seconds: PUBLICATION_LEASE_WAIT.as_secs(),
@@ -316,11 +353,37 @@ pub async fn acquire_publication_lease(
     }
 }
 
+/// Let the lease run its full time from now on again, or fail when somebody else
+/// has it.
+///
+/// For work that can take longer than a lease lasts. It asks before every change
+/// it makes, so that none is made on the strength of what it read under a lease
+/// that is another's by now.
+pub async fn renew_publication_lease(
+    db: &DatabaseConnection,
+    lease: &PublicationLease,
+) -> Result<()> {
+    let renewed = rg_db::ops::oci_ops::renew_publication_lease(db, &lease.key, &lease.token)
+        .await
+        .context("db: renew OCI publication lease")?;
+    anyhow::ensure!(
+        renewed,
+        "the lease on {} ran out and was taken over",
+        lease.key
+    );
+    Ok(())
+}
+
 /// Give the lease back. A release that finds nothing to release means the lease
 /// had already been taken over, which is worth saying out loud — the request
 /// that took it over may have published bytes this one still believes are its.
 pub async fn release_publication_lease(db: &DatabaseConnection, lease: &PublicationLease) {
-    match rg_db::ops::oci_ops::release_publication_lease(db, &lease.key, &lease.token).await {
+    let released =
+        rg_db::ops::oci_ops::release_publication_lease(db, &lease.key, &lease.token).await;
+    if released.is_ok() {
+        lease.hold.forget();
+    }
+    match released {
         Ok(true) => {}
         Ok(false) => tracing::warn!(
             storage_key = %lease.key,

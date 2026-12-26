@@ -1429,6 +1429,7 @@ async fn a_publish_that_failed_part_way_keeps_none_of_its_files() {
     let failed = rg_core::package_registry::service::publish(
         &app.db,
         &broken,
+        &app.repo_root,
         info(),
         &rg_core::storage_quota::StorageLimits::default(),
     )
@@ -1453,6 +1454,7 @@ async fn a_publish_that_failed_part_way_keeps_none_of_its_files() {
     rg_core::package_registry::service::publish(
         &app.db,
         &healthy,
+        &app.repo_root,
         info(),
         &rg_core::storage_quota::StorageLimits::default(),
     )
@@ -2445,7 +2447,7 @@ async fn a_fork_whose_row_was_lost_can_be_retried() {
 /// a tree no row names — a repository that is broken for both and that nothing
 /// repairs on its own.
 ///
-/// The destination is an organization the owner belongs to rather than another
+/// The destination is an organization the owner administers rather than another
 /// account, because since card_934b6037bcda a transfer only reaches the service
 /// when the caller may put a repository in the destination namespace at all —
 /// handing one to a stranger is `403` at the route. The rollback under test is
@@ -2474,7 +2476,7 @@ async fn a_transfer_whose_row_was_lost_leaves_the_tree_with_its_owner() {
     let joined = client
         .post(format!("{}/api/v1/orgs/xfercorp/members", app.base))
         .bearer_auth(&org_owner_token)
-        .json(&serde_json::json!({ "user_id": owner_id, "role": "member" }))
+        .json(&serde_json::json!({ "user_id": owner_id, "role": "admin" }))
         .send()
         .await
         .unwrap();
@@ -2791,17 +2793,15 @@ async fn create_release(base: &str, token: &str, owner: &str, repo: &str) -> i64
 
 /// A release asset whose bytes were refused must not leave its row behind.
 ///
-/// This one runs the other way round from the uploads above:
-/// `upload_asset_from_file` inserts the metadata row *first*, to derive the blob
-/// key from the id it gets back, and only then publishes the staged file. So the
-/// leak is a row rather than a file — and it is the worse of the two, because a
-/// row is what every listing walks. The release keeps advertising an asset, and
-/// each download of it dies on a blob that was never written; nothing on the
-/// happy path can tell, because the row looks exactly like a healthy one.
+/// The blob key is built from the id of the row, and the row used to be inserted
+/// first for that reason. So the leak was a row rather than a file — and it is the
+/// worse of the two, because a row is what every listing walks. The release keeps
+/// advertising an asset, and each download of it dies on a blob that was never
+/// written; nothing on the happy path can tell, because the row looks exactly like
+/// a healthy one.
 ///
 /// `upload_failure_status_tests` already pins the *status* of this failure to
-/// 500. What it does not check is that the row is gone afterwards, which is the
-/// half `warn_orphan_asset_row` exists for.
+/// 500. What it does not check is that no row is there afterwards.
 #[tokio::test]
 async fn a_release_asset_whose_bytes_were_refused_leaves_no_row_behind() {
     let (base, db, faults) = spawn_test_app_with_faults().await;

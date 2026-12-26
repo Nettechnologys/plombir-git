@@ -123,6 +123,44 @@ pub async fn refuse_protected_write(
     ))
 }
 
+/// Refuse a report on check `context_name` of `repo_id` when the current
+/// credential is kept off protected branches and a protection rule waits for
+/// that check: reporting it green is what lets the merge into the branch
+/// happen, and reporting it red is what holds it. A name that reads like the
+/// check's is the check's ([`crate::check_name`]).
+pub async fn refuse_required_status(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    context_name: &str,
+) -> Result<()> {
+    let Some(context) = current().filter(|context| context.deny_protected_writes) else {
+        return Ok(());
+    };
+    let reported = crate::check_name::canonical(context_name);
+    let mut required = false;
+    for rule in rg_db::ops::protected_branch_ops::list_by_repo(db, repo_id).await? {
+        required |= crate::branch_protection::service::required_check_names(&rule)?
+            .iter()
+            .any(|name| crate::check_name::canonical(name) == reported);
+    }
+    if !required {
+        return Ok(());
+    }
+    record_write_scope_denial(
+        db,
+        &context,
+        repo_id,
+        serde_json::json!({
+            "reason": "required_status_check",
+            "context": context_name,
+        }),
+    )
+    .await;
+    Err(crate::error::forbidden(format!(
+        "this token may not report '{context_name}': a branch protection rule waits for that check"
+    )))
+}
+
 /// Refuse a write of `refname` in `repo_id` when the current credential is
 /// confined to some refs and this is not one of them — or, for an agent run's
 /// token, when it is the head of an open pull request that is not the run's

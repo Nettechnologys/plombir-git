@@ -1,6 +1,8 @@
 //! Migration: create `passkey_credentials` table (WebAuthn / passkeys).
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -64,16 +66,13 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .table(PasskeyCredentials::Table)
-                    .name("idx_passkey_credentials_user_id")
-                    .col(PasskeyCredentials::UserId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PasskeyCredentials::Table,
+            "idx_passkey_credentials_user_id",
+            Index::create().col(PasskeyCredentials::UserId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

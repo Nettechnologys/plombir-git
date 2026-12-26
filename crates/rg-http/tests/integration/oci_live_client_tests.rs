@@ -64,18 +64,31 @@ fn docker_ok(config: &Path, args: &[&str]) -> DockerRun {
     run
 }
 
-/// The smallest image a daemon will hold: an empty filesystem imported from an
-/// empty tar. Pushing it exercises the whole protocol — config blob, layer
-/// blob, manifest — without pulling anything from the internet.
+/// The smallest image a daemon will hold: one small file. Pushing it exercises
+/// the whole protocol — config blob, layer blob, manifest — without pulling
+/// anything from the internet.
+///
+/// The file differs from image to image, and so does the layer. Docker notes on
+/// a layer where it has been pushed to, by host without the port, and writes
+/// the note back whole. These tests run at once against servers of one host:
+/// over a layer they shared, one would write over what another had just noted,
+/// and that other's next push would find no repository to mount from.
 fn tiny_image(config: &Path, tag: &str) {
-    let empty_tar = tempfile::NamedTempFile::new().expect("create the empty layer tar");
-    // 1024 zero bytes is a valid empty tar archive (two 512-byte end blocks).
-    std::fs::write(empty_tar.path(), [0u8; 1024]).expect("write the empty layer tar");
+    let layer = tempfile::NamedTempFile::new().expect("create the layer tar");
+    let content = uuid::Uuid::new_v4().to_string();
+    let mut header = tar::Header::new_gnu();
+    header.set_size(content.len() as u64);
+    header.set_mode(0o644);
+    let mut archive = tar::Builder::new(layer.as_file());
+    archive
+        .append_data(&mut header, "id", content.as_bytes())
+        .expect("write the layer's file");
+    archive.finish().expect("write the layer tar");
     docker_ok(
         config,
         &[
             "import",
-            empty_tar.path().to_str().expect("UTF-8 tar path"),
+            layer.path().to_str().expect("UTF-8 tar path"),
             tag,
         ],
     );
@@ -259,6 +272,44 @@ async fn docker_pushes_and_pulls_a_private_repository() {
     docker_ok(config, &["pull", &registry.reference]);
 
     forget(config, &registry.reference);
+}
+
+/// card_f6487c4558ac: an image that shares a layer with one pushed before to a
+/// neighbouring repository takes the layer from there. Docker asks for one
+/// token with a scope for each of the two repositories.
+// Multi-threaded for the reason the push/pull test above is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a working Docker daemon; run with --ignored"]
+async fn docker_push_mounts_a_layer_of_a_neighbouring_repository() {
+    let (base_url, _db) = spawn_test_app_with_db().await;
+    let registry = private_repo(&base_url, "ocilivemount").await;
+    let config = registry.logged_in.path();
+    let created = reqwest::Client::new()
+        .post(format!("{base_url}/api/v1/repos"))
+        .bearer_auth(&registry.token)
+        .json(&serde_json::json!({"name": "neighbour", "is_private": true}))
+        .send()
+        .await
+        .expect("create the second repository");
+    assert_eq!(created.status(), 201);
+    let neighbour = format!("{}/ocilivemount/neighbour:v1", registry.host);
+
+    tiny_image(config, &registry.reference);
+    docker_ok(config, &["push", &registry.reference]);
+    docker_ok(config, &["tag", &registry.reference, &neighbour]);
+    let pushed = docker_ok(config, &["push", &neighbour]);
+    assert!(
+        pushed
+            .combined()
+            .contains("Mounted from ocilivemount/images"),
+        "the layer was uploaded again:\n{}",
+        pushed.combined()
+    );
+
+    forget(config, &registry.reference);
+    forget(config, &neighbour);
+    docker_ok(config, &["pull", &neighbour]);
+    forget(config, &neighbour);
 }
 
 /// card_7383819049c9: Docker refuses an upper-case letter anywhere in an image

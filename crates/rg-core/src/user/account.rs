@@ -20,10 +20,11 @@ use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use sea_orm::{DatabaseConnection, Set};
 
+use rg_db::email_address::email_lookup_key;
 use rg_db::entities::user::Model as User;
 use rg_db::ops::user_ops;
 
-use super::service::{ldap_directory_holds, valid_email, validate_username, LdapDirectories};
+use super::service::{bare_email, ldap_directory_holds, validate_username, LdapDirectories};
 use crate::auth::password;
 
 /// Longest `display_name` an account may set for itself.
@@ -146,7 +147,7 @@ pub async fn create_account(
     is_admin: bool,
 ) -> Result<ProvisionedAccount> {
     let display_name = normalize_text("display_name", display_name, MAX_DISPLAY_NAME_CHARS)?;
-    ensure_new_identity(db, username, email).await?;
+    let email = &ensure_new_identity(db, username, email).await?;
     if ldap_directory_holds(db, directories, username, Some(email)).await? {
         return Err(crate::error::conflict(format!(
             "username '{username}' or email '{email}' belongs to a directory account; \
@@ -190,25 +191,27 @@ pub async fn create_account(
 }
 
 /// A name and an address a new local account may take: well-formed, not a
-/// page of this application, and held by no account or organization.
-async fn ensure_new_identity(db: &DatabaseConnection, username: &str, email: &str) -> Result<()> {
+/// page of this application, and held by no account or organization. Returns
+/// the address in the spelling it is stored in.
+async fn ensure_new_identity(
+    db: &DatabaseConnection,
+    username: &str,
+    email: &str,
+) -> Result<String> {
     validate_username(username)?;
-    if !valid_email(email) {
-        return Err(crate::error::invalid_request(
-            "email must contain '@' with a non-empty local and domain part",
-        ));
-    }
     if crate::namespace::owner_name_is_taken(db, username).await? {
         return Err(crate::error::conflict(format!(
             "username '{username}' is already taken"
         )));
     }
-    if user_ops::find_by_email(db, email).await?.is_some() {
+    if user_ops::mailbox_is_taken(db, email, None).await? {
         return Err(crate::error::conflict(format!(
             "email '{email}' is already registered"
         )));
     }
-    Ok(())
+    // After the lookup, which reads the address out of `Name <address>`: that a
+    // taken one is taken is the more useful answer of the two.
+    bare_email(email)
 }
 
 // ── Administrators from the host ─────────────────────────────────────────
@@ -242,7 +245,7 @@ pub async fn create_admin_account(
     email: &str,
     plaintext_password: &str,
 ) -> Result<User> {
-    ensure_new_identity(db, username, email).await?;
+    let email = &ensure_new_identity(db, username, email).await?;
     validate_new_password(plaintext_password, username)?;
 
     let password_hash = password::hash_password(plaintext_password)
@@ -311,7 +314,7 @@ pub async fn promote_to_admin(
         )));
     }
     if let Some(expected) = expected_email {
-        if !expected.trim().eq_ignore_ascii_case(user.email.trim()) {
+        if email_lookup_key(expected) != email_lookup_key(&user.email) {
             return Err(crate::error::conflict(format!(
                 "the account '{}' is registered with a different email address; \
                  check the name, or leave --email out to promote it as it is",
@@ -603,11 +606,8 @@ pub async fn register_pending(
     plaintext_password: &str,
 ) -> Result<()> {
     validate_username(username)?;
-    if !valid_email(email) {
-        return Err(crate::error::invalid_request(
-            "email must contain '@' with a non-empty local and domain part",
-        ));
-    }
+    crate::text_limits::check("email", email, crate::text_limits::MAX_LINE_CHARS)?;
+    let email = &bare_email(email)?;
     validate_new_password(plaintext_password, username)?;
     if crate::namespace::owner_name_is_taken(db, username).await?
         || ldap_directory_holds(db, directories, username, None).await?
@@ -621,7 +621,7 @@ pub async fn register_pending(
     let password_hash = password::hash_password(plaintext_password)
         .await
         .context("failed to hash password")?;
-    let address_taken = user_ops::find_by_email(db, email).await?.is_some()
+    let address_taken = user_ops::mailbox_is_taken(db, email, None).await?
         || ldap_directory_holds(db, directories, username, Some(email)).await?;
 
     // Old rows are swept whenever one is written, so the table stays as large
@@ -697,19 +697,15 @@ pub async fn request_email_change(
     user: &User,
     new_email: &str,
 ) -> Result<bool> {
-    let new_email = new_email.trim();
     if user.auth_provider != "local" {
         return Err(crate::error::invalid_request(format!(
             "this account's address comes from {}",
             user.auth_provider
         )));
     }
-    if !valid_email(new_email) {
-        return Err(crate::error::invalid_request(
-            "email must contain '@' with a non-empty local and domain part",
-        ));
-    }
-    if new_email == user.email {
+    crate::text_limits::check("email", new_email, crate::text_limits::MAX_LINE_CHARS)?;
+    let new_email = &bare_email(new_email)?;
+    if *new_email == user.email {
         return Err(crate::error::invalid_request(
             "this is already the account's address",
         ));
@@ -717,7 +713,7 @@ pub async fn request_email_change(
     if in_cooldown(db, new_email).await? {
         return Ok(true);
     }
-    if user_ops::find_by_email(db, new_email).await?.is_some() {
+    if user_ops::mailbox_is_taken(db, new_email, Some(user.id)).await? {
         let (_, marker) = new_link_token();
         rg_db::ops::email_confirmation_ops::record_notice(db, new_email, &marker).await?;
         send_detached(
@@ -845,13 +841,20 @@ pub async fn confirm(
         return Err(invalid_link());
     };
     if row.purpose == PURPOSE_EMAIL_CHANGE {
+        let taken = || {
+            crate::error::conflict(
+                "this address belongs to another account now; nothing was changed",
+            )
+        };
+        // The unique index sees one spelling of an address only.
+        if user_ops::mailbox_is_taken(db, &row.email, row.user_id).await? {
+            return Err(taken());
+        }
         let (user, previous_email) = user_ops::complete_email_change(db, &row)
             .await
             .map_err(|error| {
                 if rg_db::is_unique_violation_anyhow(&error) {
-                    crate::error::conflict(
-                        "this address belongs to another account now; nothing was changed",
-                    )
+                    taken()
                 } else {
                     error
                 }
@@ -886,7 +889,7 @@ pub async fn confirm(
                      register again with another name"
                 )));
             }
-            if user_ops::find_by_email(db, &row.email).await?.is_some() {
+            if user_ops::mailbox_is_taken(db, &row.email, None).await? {
                 return Err(crate::error::conflict(
                     "this address belongs to an account now; sign in instead",
                 ));

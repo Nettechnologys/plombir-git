@@ -1,6 +1,8 @@
 import { request } from './_base.svelte';
+import { NO_TIMEOUT } from './timeouts';
 import { buildUserRef } from './userRef';
 import { pathSegment } from './repoPath';
+import type { LeftAccess, RunsStopping } from './leftAccess';
 
 export type OrganizationVisibility = 'public' | 'private';
 export type OrganizationMemberRole = 'owner' | 'admin' | 'member';
@@ -16,6 +18,12 @@ export interface Organization {
   visibility: OrganizationVisibility;
   created_at: string;
   updated_at: string;
+  /** Whether plain members may create repositories here; only an owner is told. */
+  members_can_create_repos?: boolean;
+  /** The viewer's own role; absent for somebody who is not a member. */
+  viewer_role?: OrganizationMemberRole;
+  /** Whether the viewer may create, fork, transfer or import repositories here. */
+  viewer_can_create_repositories?: boolean;
 }
 
 export interface OrganizationMember {
@@ -54,6 +62,8 @@ export interface OrganizationUpdatePayload {
   display_name: string;
   description: string;
   visibility: OrganizationVisibility;
+  /** An owner's to send; the server refuses the whole request to anybody else. */
+  members_can_create_repos?: boolean;
 }
 
 export const orgs = {
@@ -72,7 +82,7 @@ export const orgs = {
       body: JSON.stringify(data),
     }),
   delete: (name: string) =>
-    request<{ deleted: boolean }>(`/orgs/${pathSegment(name)}`, { method: 'DELETE' }),
+    request<{ deleted: boolean }>(`/orgs/${pathSegment(name)}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
   listMembers: (name: string) =>
     request<OrganizationMember[]>(`/orgs/${pathSegment(name)}/members`),
   // The owner types a name, not a row key: there is no endpoint on this
@@ -85,8 +95,24 @@ export const orgs = {
       body: JSON.stringify({ ...ref, role: role || 'member' }),
     });
   },
+  changeMemberRole: (name: string, userId: number, role: OrganizationMemberRole) =>
+    request<OrganizationMember & RunsStopping>(`/orgs/${pathSegment(name)}/members/${userId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    }),
+  leave: (name: string) =>
+    request<{ left: boolean }>(`/orgs/${pathSegment(name)}/membership`, { method: 'DELETE' }),
   removeMember: (name: string, userId: number) =>
-    request<{ removed: boolean }>(`/orgs/${pathSegment(name)}/members/${userId}`, { method: 'DELETE' }),
+    request<{ removed: boolean } & RunsStopping>(`/orgs/${pathSegment(name)}/members/${userId}`, { method: 'DELETE' }),
+  /** What `userId` leaves behind in the organization and its repositories. */
+  memberLeftAccess: (name: string, userId: number) =>
+    request<LeftAccess>(`/orgs/${pathSegment(name)}/members/${userId}/left-access`),
+  /** `removeMember`, taking along what `memberLeftAccess` lists. */
+  removeMemberWithLeftAccess: (name: string, userId: number) =>
+    request<{ removed: boolean; revoked: LeftAccess['left'] } & RunsStopping>(
+      `/orgs/${pathSegment(name)}/members/${userId}?revoke_left_access=true`,
+      { method: 'DELETE' },
+    ),
   listTeams: (name: string) =>
     request<OrganizationTeam[]>(`/orgs/${pathSegment(name)}/teams`),
   createTeam: (name: string, teamName: string, description?: string, permission?: TeamPermission) =>
@@ -95,7 +121,7 @@ export const orgs = {
       body: JSON.stringify({ name: teamName, description, permission: permission || 'read' }),
     }),
   deleteTeam: (name: string, teamId: number) =>
-    request<{ deleted: boolean }>(`/orgs/${pathSegment(name)}/teams/${teamId}`, { method: 'DELETE' }),
+    request<{ deleted: boolean } & RunsStopping>(`/orgs/${pathSegment(name)}/teams/${teamId}`, { method: 'DELETE' }),
   listTeamMembers: (name: string, teamId: number) =>
     request<TeamMember[]>(`/orgs/${pathSegment(name)}/teams/${teamId}/members`),
   addTeamMember: (name: string, teamId: number, user: string | number, role?: TeamMemberRole) => {
@@ -107,5 +133,5 @@ export const orgs = {
     });
   },
   removeTeamMember: (name: string, teamId: number, userId: number) =>
-    request<{ removed: boolean }>(`/orgs/${pathSegment(name)}/teams/${teamId}/members/${userId}`, { method: 'DELETE' }),
+    request<{ removed: boolean } & RunsStopping>(`/orgs/${pathSegment(name)}/teams/${teamId}/members/${userId}`, { method: 'DELETE' }),
 };

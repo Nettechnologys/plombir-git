@@ -7,6 +7,7 @@ import { setTestPage } from '../test/app';
 import { ciRetention, mirrors, repos, resetTestClient } from '../test/client';
 import {
 	answerConfirm,
+	button,
 	click,
 	element,
 	input,
@@ -253,5 +254,38 @@ describe('repository settings singleton state ownership', () => {
 		currentUpdate.resolve(policy(90, 7));
 		await settle();
 		expect(element<HTMLButtonElement>(rendered.container, '.btn-primary').disabled).toBe(false);
+	});
+
+	it('offers no form over a retention policy it could not read', async () => {
+		ciRetention.get.mockRejectedValueOnce(new Error('database is busy'));
+		rendered = await renderComponent(RetentionSettingsPage);
+		expect(rendered.container.textContent).toContain('database is busy');
+		expect(rendered.container.querySelector('form')).toBeNull();
+		expect(rendered.container.querySelectorAll('button')).toHaveLength(1);
+
+		ciRetention.get.mockResolvedValue(policy(91, 15));
+		await click(button(rendered.container, 'Retry'));
+		expect(rendered.container.textContent).not.toContain('database is busy');
+		expect(element<HTMLInputElement>(rendered.container, '#artifact-days').value).toBe('91');
+
+		// A save that fails is another matter: the form keeps what was typed.
+		ciRetention.update.mockRejectedValueOnce(new Error('try later'));
+		await input(element(rendered.container, '#artifact-days'), '90');
+		await submit(element(rendered.container, 'form'));
+		expect(rendered.container.textContent).toContain('try later');
+		expect(element<HTMLInputElement>(rendered.container, '#artifact-days').value).toBe('90');
+	});
+
+	it('offers no form over a mirror it could not read', async () => {
+		mirrors.get.mockRejectedValueOnce(new Error('database is busy'));
+		rendered = await renderComponent(MirrorSettingsPage);
+		expect(rendered.container.textContent).toContain('database is busy');
+		expect(rendered.container.querySelector('form')).toBeNull();
+
+		mirrors.get.mockResolvedValue(mirror(1, 'https://upstream.example/repo.git'));
+		await click(button(rendered.container, 'Retry'));
+		expect(element<HTMLInputElement>(rendered.container, '#mirror-url').value).toBe(
+			'https://upstream.example/repo.git',
+		);
 	});
 });

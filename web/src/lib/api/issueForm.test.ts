@@ -83,6 +83,17 @@ describe('buildIssueLinksPayload', () => {
 	});
 });
 
+describe('a reader who cannot write', () => {
+	it('is not refused the page over the list of collaborators', async () => {
+		repos.get.mockResolvedValue({ owner_id: 1, default_branch: 'main', viewer_permission: 'read' });
+		collaborators.list.mockRejectedValue(new Error('write access denied'));
+		rendered = await renderComponent(IssuePage);
+		const assignee = element<HTMLSelectElement>(rendered.container, '.issue-links select');
+		expect(collaborators.list).not.toHaveBeenCalled();
+		expect(assignee.selectedOptions[0].textContent).toBe('bob');
+	});
+});
+
 describe('the warning before an agent reads a stranger\'s issue', () => {
 	const bots = new Set([9]);
 

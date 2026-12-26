@@ -316,13 +316,17 @@ describe('the bot owner’s page of runs', () => {
 		expect(element<HTMLElement>(container, '[data-run="13"]').querySelector('.cancel-run')).not.toBeNull();
 	});
 
-	it('cancels a run through its repository', async () => {
-		agentRuns.forBot.mockResolvedValue([run({ can_cancel: true })]);
-		agentRuns.cancel.mockResolvedValue({ cancelled: true });
+	// card_e574bdc1b5c0: the run is the bot owner's to stop even where they
+	// cannot read the repository, so the page asks through the bot. The server
+	// then names no repository, and the button works all the same.
+	it.each([['alice/demo'], [null]])('cancels a run through its bot (repository %s)', async (repository) => {
+		agentRuns.forBot.mockResolvedValue([run({ can_cancel: true, repository })]);
+		agentRuns.cancelForBot.mockResolvedValue({ cancelled: true });
 		const container = await openRuns();
 		await click(element(container, '[data-run="11"] .cancel-run'));
 		await settle();
-		expect(agentRuns.cancel).toHaveBeenCalledWith('alice', 'demo', 11);
+		expect(agentRuns.cancelForBot).toHaveBeenCalledWith('alice-agent', 11);
+		expect(agentRuns.cancel).not.toHaveBeenCalled();
 		const row = element(container, '[data-run="11"]');
 		expect(row.textContent).toContain('Cancelled');
 		expect(row.querySelector('.cancel-run')).toBeNull();
@@ -330,7 +334,7 @@ describe('the bot owner’s page of runs', () => {
 
 	it('keeps the run cancellable when the cancel is refused', async () => {
 		agentRuns.forBot.mockResolvedValue([run({ can_cancel: true })]);
-		agentRuns.cancel.mockRejectedValue(new ApiError('the agent run has already ended', 409));
+		agentRuns.cancelForBot.mockRejectedValue(new ApiError('the agent run has already ended', 409));
 		const container = await openRuns();
 		await click(element(container, '[data-run="11"] .cancel-run'));
 		await settle();
@@ -377,7 +381,7 @@ describe('CI approval of an agent’s head', () => {
 			auto_merge_strategy: 'merge',
 			...overrides,
 		});
-		pulls.diff.mockResolvedValue(null);
+		pulls.diff.mockResolvedValue({ head_sha: 'agenthead', files_changed: [], stats: {} });
 		pulls.mergeQueue.mockResolvedValue([]);
 		reviews.list.mockResolvedValue([]);
 		reviews.timeline.mockResolvedValue([]);

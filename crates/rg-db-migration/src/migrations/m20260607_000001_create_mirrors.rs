@@ -5,6 +5,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -75,27 +77,24 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .unique()
-                    .name("idx_mirrors_repo_unique")
-                    .table(Mirror::Table)
-                    .col(Mirror::RepoId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Mirror::Table,
+            "idx_mirrors_repo_unique",
+            Index::create().unique().col(Mirror::RepoId).to_owned(),
+        )
+        .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_mirrors_next_sync")
-                    .table(Mirror::Table)
-                    .col(Mirror::NextSyncAt)
-                    .col(Mirror::Status)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Mirror::Table,
+            "idx_mirrors_next_sync",
+            Index::create()
+                .col(Mirror::NextSyncAt)
+                .col(Mirror::Status)
+                .to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

@@ -1,10 +1,12 @@
 //! Durable Issue, pull-request and comment attachments.
 
 use crate::blob_storage::{BlobKey, BlobStorage};
+use crate::deletion_recovery::{left_for_recovery, row_deletion, RowDeletion};
 use crate::error::{invalid_request, not_found};
+use crate::storage_work::StorageWork;
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rg_db::entities::attachment::{ActiveModel, Model as Attachment};
+use rg_db::entities::attachment::{ActiveModel, Entity as AttachmentRow, Model as Attachment};
 use sea_orm::{ActiveValue::Set, DatabaseConnection};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -13,6 +15,9 @@ use uuid::Uuid;
 
 pub const MAX_ATTACHMENT_SIZE: usize = 100 * 1024 * 1024;
 pub const DEFAULT_REPO_ATTACHMENT_QUOTA: i64 = 1024 * 1024 * 1024;
+
+/// Files are stored as `attachments/<repository>/<uuid>/<filename>`.
+const ATTACHMENTS: &str = "attachments";
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "avif",
@@ -181,27 +186,31 @@ async fn create_attachment_from_source(
 ) -> Result<Attachment> {
     let prepared = prepare_attachment(db, repo_id, filename, size, limits).await?;
     let sha256 = source.sha256().await?;
-    let publication_id = Uuid::new_v4().simple().to_string();
-    crate::deletion_recovery::open_attachment_creation(storage, &publication_id, &prepared.key)
-        .await?;
+    crate::storage_work::recorded(async {
+        let publication_id = Uuid::new_v4().simple().to_string();
+        crate::deletion_recovery::open_attachment_creation(storage, &publication_id, &prepared.key)
+            .await?;
 
-    if let Err(error) = source.store(storage, &prepared.key).await {
-        cleanup_uncommitted_attachment(storage, &prepared.key, &publication_id, "blob write").await;
-        return Err(error).context("failed to store attachment blob");
-    }
+        if let Err(error) = source.store(storage, &prepared.key).await {
+            cleanup_uncommitted_attachment(storage, &prepared.key, &publication_id, "blob write")
+                .await;
+            return Err(error).context("failed to store attachment blob");
+        }
 
-    persist_attachment(
-        db,
-        storage,
-        repo_id,
-        uploader_id,
-        target,
-        prepared,
-        content_type,
-        Some(sha256),
-        &publication_id,
-        limits,
-    )
+        persist_attachment(
+            db,
+            storage,
+            repo_id,
+            uploader_id,
+            target,
+            prepared,
+            content_type,
+            Some(sha256),
+            &publication_id,
+            limits,
+        )
+        .await
+    })
     .await
 }
 
@@ -256,7 +265,7 @@ async fn prepare_attachment(
     let uuid = Uuid::new_v4().to_string();
     let repo_segment = repo_id.to_string();
     let key = BlobKey::from_segments([
-        "attachments",
+        ATTACHMENTS,
         repo_segment.as_str(),
         uuid.as_str(),
         filename.as_str(),
@@ -320,8 +329,9 @@ async fn persist_attachment(
                 // an orphan the open journal entry still names. If the row
                 // cannot be removed the attachment stands, whole, past the
                 // line — the honest answer is then that it was stored.
-                match rg_db::ops::attachment_ops::delete_by_id(db, attachment.id).await {
-                    Ok(_) => {
+                let deleted = rg_db::ops::attachment_ops::delete_by_id(db, attachment.id).await;
+                match row_deletion::<AttachmentRow>(db, attachment.id, deleted).await {
+                    RowDeletion::Deleted(_) => {
                         cleanup_uncommitted_attachment(
                             storage,
                             &key,
@@ -331,7 +341,9 @@ async fn persist_attachment(
                         .await;
                         return Err(refusal);
                     }
-                    Err(error) => tracing::warn!(
+                    // The entry stays open, and recovery asks for the row.
+                    RowDeletion::Undecided(error) => return Err(error),
+                    RowDeletion::Refused(error) => tracing::warn!(
                         attachment_id = attachment.id,
                         repo_id,
                         error = %format!("{error:#}"),
@@ -357,7 +369,10 @@ async fn persist_attachment(
             Ok(attachment)
         }
         Err(error) => {
-            cleanup_uncommitted_attachment(storage, &key, publication_id, "metadata insert").await;
+            if !left_for_recovery(&error, "attachment", publication_id) {
+                cleanup_uncommitted_attachment(storage, &key, publication_id, "metadata insert")
+                    .await;
+            }
             Err(error).context("failed to persist attachment metadata")
         }
     }
@@ -419,7 +434,7 @@ async fn over_quota_after_commit(
 ///
 /// The original write/DB error remains the request outcome. A successful
 /// delete proves there is no orphan and lets us close the journal; a failed
-/// delete keeps the durable entry so startup can retry after its age bound.
+/// delete keeps the durable entry for recovery to try again.
 async fn cleanup_uncommitted_attachment(
     storage: &dyn BlobStorage,
     key: &BlobKey,
@@ -433,7 +448,7 @@ async fn cleanup_uncommitted_attachment(
             failed_step,
             error = %cleanup_error,
             "attachment publication failed and cleanup could not prove the blob absent; the \
-             recovery entry remains for startup"
+             recovery entry remains"
         ),
     }
 }
@@ -486,6 +501,15 @@ pub async fn get_attachment(
 // to drift away from the live one. The check now runs on the streaming path,
 // where the bytes actually are.
 
+/// Delete an attachment: its row first, its file only once the row is known to
+/// be gone.
+///
+/// A deleted file cannot be brought back when the row stays after all, and no
+/// copy of it can be relied on for that, because writing it back can fail too.
+/// So nothing touches the file before the database has answered. The journal
+/// names it from before the row goes, as it does for an upload. Whatever
+/// interrupts this, recovery asks for the row, and deletes the file when there
+/// is none.
 pub async fn delete_attachment(
     db: &DatabaseConnection,
     storage: &dyn BlobStorage,
@@ -494,86 +518,219 @@ pub async fn delete_attachment(
     attachment_id: i64,
 ) -> Result<()> {
     let attachment = get_attachment(db, repo_id, target, attachment_id).await?;
-    let key = BlobKey::new(attachment.blob_key.clone())?;
-    let backup = if let Some(source) = storage.local_path(&key) {
-        // Beside the blob, not in the system temp directory. This copy is up to
-        // `MAX_ATTACHMENT_SIZE`, and a stop that runs no destructors leaves it
-        // behind: written under `TMPDIR` it was outside every root Plombir Git
-        // sweeps, so it stayed there for good — on a deployment whose `/tmp` is
-        // a tmpfs, as memory rather than disk. Here it is one of
-        // `staging::SiblingSpool`'s families, which is what the startup pass
-        // walks the storage tree for, and it no longer carries a private
-        // attachment's bytes into a directory shared with every other process
-        // on the host.
-        let path =
-            source.with_file_name(crate::staging::attachment_backup_spool_name(Uuid::new_v4()));
-        tokio::fs::copy(&source, &path)
-            .await
-            .context("failed to back up attachment before deletion")?;
-        AttachmentBackup::File(path)
-    } else {
-        AttachmentBackup::Bytes(storage.get(&key).await.ok())
-    };
-    if let Err(error) = storage.delete(&key).await {
-        backup.cleanup().await;
-        return Err(error).context("failed to delete attachment blob");
-    }
-    let delete = rg_db::ops::attachment_ops::delete_by_id(db, attachment.id).await;
-    // The scope lookup and this statement are separate, so a concurrent delete
-    // can take the row in between. That request owns the deletion; this one must
-    // not answer 204 for it. The blob is deliberately left deleted rather than
-    // restored — the row it belonged to is gone either way, and putting the
-    // bytes back would leave them with nothing pointing at them.
-    if let Ok(false) = delete {
-        backup.cleanup().await;
-        return Err(crate::error::not_found("attachment"));
-    }
-    if let Err(error) = delete {
-        // The blob is already gone. If putting it back fails, the row survives
-        // pointing at nothing and the bytes are lost for good — that outcome
-        // must be named in the log, since the caller only ever sees the DB error.
-        let restore_failure: Option<String> = match &backup {
-            AttachmentBackup::File(path) => storage
-                .put_file(&key, path)
-                .await
-                .err()
-                .map(|error| error.to_string()),
-            AttachmentBackup::Bytes(Some(data)) => storage
-                .put(&key, data)
-                .await
-                .err()
-                .map(|error| error.to_string()),
-            AttachmentBackup::Bytes(None) => {
-                Some("no backup was captured before the blob was deleted".to_string())
+    let key = BlobKey::new(attachment.blob_key)?;
+    crate::storage_work::recorded(async {
+        let entry = Uuid::new_v4().simple().to_string();
+        crate::deletion_recovery::open_attachment_creation(storage, &entry, &key).await?;
+        let deleted = rg_db::ops::attachment_ops::delete_by_id(db, attachment.id).await;
+        let deleted = match row_deletion::<AttachmentRow>(db, attachment.id, deleted).await {
+            RowDeletion::Deleted(deleted) => deleted,
+            RowDeletion::Refused(error) => {
+                crate::deletion_recovery::close(storage, &entry).await;
+                return Err(error).context("failed to delete attachment metadata");
             }
+            // The entry stays open, and recovery asks for the row.
+            RowDeletion::Undecided(error) => return Err(error),
         };
-        if let Some(reason) = restore_failure {
+        match storage.delete(&key).await {
+            Ok(_) => crate::deletion_recovery::close(storage, &entry).await,
+            Err(error) => tracing::warn!(
+                attachment_id,
+                repo_id,
+                blob_key = %key,
+                %error,
+                "the file of a deleted attachment could not be deleted; recovery tries again"
+            ),
+        }
+        // The scope lookup and the delete are separate, so a concurrent request can
+        // take the row in between. That one owns the deletion, and this one must not
+        // answer 204 for it.
+        if deleted {
+            Ok(())
+        } else {
+            Err(not_found("attachment"))
+        }
+    })
+    .await
+}
+
+/// Attachments that go together with the thread they hang on.
+///
+/// Their rows go in the transaction that decides whether the thread goes at all,
+/// and their files only after it: a deletion that is refused takes nothing. Each
+/// file is in the recovery journal from before the transaction, so if the server
+/// stops between the two, recovery finds no row for the file and deletes it.
+pub(crate) struct Removal<'a> {
+    storage: &'a dyn BlobStorage,
+    /// The journal entry of each file by its key.
+    declared: std::collections::HashMap<String, String>,
+    /// Keeps recovery from these entries until this is dropped.
+    work: StorageWork,
+}
+
+impl<'a> Removal<'a> {
+    /// Declare that `these` attachments are about to go. Dropped without an
+    /// answer, as when the transaction fails, it leaves the question to recovery.
+    pub(crate) async fn declare(
+        db: &DatabaseConnection,
+        storage: &'a dyn BlobStorage,
+        these: sea_orm::Condition,
+    ) -> Result<Self> {
+        let mut removal = Self {
+            storage,
+            declared: Default::default(),
+            work: StorageWork::begin(),
+        };
+        for key in rg_db::ops::attachment_ops::blob_keys(db, these).await? {
+            let entry = Uuid::new_v4().simple().to_string();
+            let blob = BlobKey::new(key.clone())?;
+            removal
+                .work
+                .scope(crate::deletion_recovery::open_attachment_creation(
+                    storage, &entry, &blob,
+                ))
+                .await?;
+            removal.declared.insert(key, entry);
+        }
+        Ok(removal)
+    }
+
+    /// The thread stays, and so do its attachments.
+    pub(crate) async fn withdraw(self) {
+        for entry in self.declared.values() {
+            crate::deletion_recovery::close(self.storage, entry).await;
+        }
+    }
+
+    /// The thread is gone with the rows of the attachments: delete their files.
+    pub(crate) async fn finish(mut self, blob_keys: Vec<String>) {
+        for key in blob_keys {
+            let entry = self.declared.remove(&key);
+            let deleted = match BlobKey::new(key.clone()) {
+                Ok(blob) => self.work.scope(self.storage.delete(&blob)).await,
+                Err(error) => Err(error),
+            };
+            match (deleted, entry) {
+                (Ok(_), Some(entry)) => {
+                    crate::deletion_recovery::close(self.storage, &entry).await;
+                }
+                (Ok(_), None) => {}
+                (Err(error), entry) => tracing::warn!(
+                    blob_key = %key,
+                    %error,
+                    recovery_tries_again = entry.is_some(),
+                    "the file of a deleted attachment could not be deleted"
+                ),
+            }
+        }
+        // Whoever deleted the rest in the meantime takes care of their files.
+        self.withdraw().await;
+    }
+}
+
+/// What became of the copies [`settle_deletion_copies`] found.
+#[derive(Default)]
+pub(crate) struct SettledCopies {
+    /// Back in the place of the file their attachment had lost.
+    pub(crate) restored: usize,
+    /// Left as they are, because the database did not say what they are for.
+    pub(crate) failed: usize,
+}
+
+/// Settle the copies that v0.4.6 and older made of a file before they deleted
+/// it, and then its row. A server that stopped in between left the copy, and it
+/// is all there is of the file when the row stayed. Every other copy is
+/// deleted, `older_than` being how long ago an old server may still have been
+/// working with it.
+pub(crate) async fn settle_deletion_copies(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    older_than: std::time::Duration,
+) -> SettledCopies {
+    let mut settled = SettledCopies::default();
+    let root = repo_root.join(ATTACHMENTS);
+    let copies = tokio::task::spawn_blocking(move || deletion_copies(&root, older_than)).await;
+    for copy in copies.unwrap_or_default() {
+        match settle_deletion_copy(db, repo_root, &copy).await {
+            Ok(restored) => settled.restored += usize::from(restored),
+            Err(error) => {
+                tracing::warn!(
+                    path = %copy.path.display(),
+                    error = %format!("{error:#}"),
+                    "could not settle the copy that an interrupted deletion of an attachment left; \
+                     it stays there for the next start"
+                );
+                settled.failed += 1;
+            }
+        }
+    }
+    settled
+}
+
+/// Whether the copy went back to its attachment.
+async fn settle_deletion_copy(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    copy: &DeletionCopy,
+) -> Result<bool> {
+    let row = rg_db::ops::attachment_ops::find_decided(db, copy.repo_id, &copy.uuid).await?;
+    if let Some(attachment) = row {
+        let file = repo_root.join(BlobKey::new(attachment.blob_key)?.as_str());
+        if !tokio::fs::try_exists(&file).await? {
+            tokio::fs::rename(&copy.path, &file).await?;
             tracing::warn!(
                 attachment_id = attachment.id,
-                blob_key = %key,
-                repo_id,
-                error = %reason,
-                "attachment lost: the blob was deleted, the metadata delete failed, and restoring the blob failed too — the row now points at a missing blob"
+                repo_id = copy.repo_id,
+                path = %file.display(),
+                "put back the file of an attachment whose deletion an older version did not finish"
             );
-        }
-        backup.cleanup().await;
-        return Err(error).context("failed to delete attachment metadata");
-    }
-    backup.cleanup().await;
-    Ok(())
-}
-
-enum AttachmentBackup {
-    File(std::path::PathBuf),
-    Bytes(Option<Vec<u8>>),
-}
-
-impl AttachmentBackup {
-    async fn cleanup(&self) {
-        if let Self::File(path) = self {
-            crate::platform::fs::discard_file_async("attachment blob backup", path).await;
+            return Ok(true);
         }
     }
+    crate::platform::fs::discard_file_async("attachment blob backup", &copy.path).await;
+    Ok(false)
+}
+
+struct DeletionCopy {
+    path: std::path::PathBuf,
+    repo_id: i64,
+    uuid: String,
+}
+
+/// The copies under `attachments/<repository>/<uuid>/`, untouched for
+/// `older_than`.
+fn deletion_copies(root: &Path, older_than: std::time::Duration) -> Vec<DeletionCopy> {
+    let named = |of: &Path| -> Vec<(String, std::fs::DirEntry)> {
+        std::fs::read_dir(of)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry)))
+            .collect()
+    };
+    let mut copies = Vec::new();
+    for (repository, directory) in named(root) {
+        let Ok(repo_id) = repository.parse::<i64>() else {
+            continue;
+        };
+        for (uuid, directory) in named(&directory.path()) {
+            for (name, entry) in named(&directory.path()) {
+                let is_over = || {
+                    let metadata = entry.metadata().ok()?;
+                    let age = metadata.modified().ok()?.elapsed().unwrap_or_default();
+                    Some(metadata.is_file() && age >= older_than)
+                };
+                if crate::staging::is_attachment_deletion_copy(&name) && is_over() == Some(true) {
+                    copies.push(DeletionCopy {
+                        path: entry.path(),
+                        repo_id,
+                        uuid: uuid.clone(),
+                    });
+                }
+            }
+        }
+    }
+    copies
 }
 
 /// Every rejection here is the uploader's to fix, so each one is typed as such:
@@ -608,74 +765,58 @@ fn normalize_content_type(value: &str) -> String {
 mod tests {
     use super::{
         create_attachment, create_attachment_from_file, delete_attachment, normalize_content_type,
-        over_quota_after_commit, validate_filename, AttachmentTarget,
+        over_quota_after_commit, validate_filename, AttachmentTarget, Removal,
         DEFAULT_REPO_ATTACHMENT_QUOTA,
     };
     use crate::blob_storage::{
         BlobKey, BlobMetadata, BlobStorage, BlobStorageError, LocalBlobStorage,
     };
     use crate::error::InvalidRequest;
-    use crate::staging::SiblingSpool;
     use futures::future::BoxFuture;
     use sea_orm::{ActiveValue::Set, ConnectOptions, ConnectionTrait, Database};
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::time::SystemTime;
 
-    #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLogs {
-        type Writer = CapturedLogs;
-
-        fn make_writer(&self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    impl CapturedLogs {
-        fn rendered(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-        }
-    }
-
-    /// A real local backend that also records what lay beside the blob at the
-    /// instant it was deleted.
-    ///
-    /// That instant is the only one in which the rollback copy of a *successful*
-    /// delete exists, so it is the only place the question "where was it put?"
-    /// can be asked without the answer being "it has already been cleaned up".
-    struct WatchedLocalStorage {
+    /// A real local backend whose disk can be full for attachments, and whose
+    /// server can stop while it deletes one.
+    struct FaultyLocalStorage {
         inner: LocalBlobStorage,
-        siblings_at_delete: Mutex<Vec<String>>,
+        full: AtomicBool,
+        stop_at_delete: Option<Stop>,
+        stopped: tokio::sync::Notify,
     }
 
-    impl WatchedLocalStorage {
+    #[derive(Clone, Copy, Debug)]
+    enum Stop {
+        BeforeTheBytesGo,
+        AfterTheBytesWent,
+    }
+
+    impl FaultyLocalStorage {
         fn new(root: &std::path::Path) -> Self {
             Self {
                 inner: LocalBlobStorage::new(root),
-                siblings_at_delete: Mutex::new(Vec::new()),
+                full: AtomicBool::new(false),
+                stop_at_delete: None,
+                stopped: tokio::sync::Notify::new(),
             }
         }
 
-        fn siblings_at_delete(&self) -> Vec<String> {
-            self.siblings_at_delete.lock().unwrap().clone()
+        fn check_space(&self, key: &BlobKey) -> crate::blob_storage::Result<()> {
+            if !is_attachment(key) || !self.full.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            Err(BlobStorageError::io(
+                "attachment",
+                std::path::PathBuf::from(key.as_str()),
+                std::io::Error::other("injected failure: no space left"),
+            ))
         }
     }
 
-    impl BlobStorage for WatchedLocalStorage {
+    impl BlobStorage for FaultyLocalStorage {
         fn backend_name(&self) -> &'static str {
             self.inner.backend_name()
         }
@@ -685,7 +826,10 @@ mod tests {
             key: &'a BlobKey,
             data: &'a [u8],
         ) -> BoxFuture<'a, crate::blob_storage::Result<BlobMetadata>> {
-            self.inner.put(key, data)
+            Box::pin(async move {
+                self.check_space(key)?;
+                self.inner.put(key, data).await
+            })
         }
 
         fn put_file<'a>(
@@ -693,7 +837,10 @@ mod tests {
             key: &'a BlobKey,
             source: &'a std::path::Path,
         ) -> BoxFuture<'a, crate::blob_storage::Result<BlobMetadata>> {
-            self.inner.put_file(key, source)
+            Box::pin(async move {
+                self.check_space(key)?;
+                self.inner.put_file(key, source).await
+            })
         }
 
         fn get<'a>(
@@ -722,14 +869,15 @@ mod tests {
             key: &'a BlobKey,
         ) -> BoxFuture<'a, crate::blob_storage::Result<bool>> {
             Box::pin(async move {
-                if let Some(directory) = self
-                    .inner
-                    .local_path(key)
-                    .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
-                {
-                    *self.siblings_at_delete.lock().unwrap() = directory_names(&directory);
+                match self.stop_at_delete.filter(|_| is_attachment(key)) {
+                    None => return self.inner.delete(key).await,
+                    Some(Stop::BeforeTheBytesGo) => {}
+                    Some(Stop::AfterTheBytesWent) => {
+                        self.inner.delete(key).await?;
+                    }
                 }
-                self.inner.delete(key).await
+                self.stopped.notify_one();
+                std::future::pending().await
             })
         }
 
@@ -740,11 +888,13 @@ mod tests {
             self.inner.list(prefix)
         }
 
-        // Forwarded on purpose: this is what puts `delete_attachment` on its
-        // file-backed rollback branch instead of the in-memory one.
         fn local_path(&self, key: &BlobKey) -> Option<std::path::PathBuf> {
             self.inner.local_path(key)
         }
+    }
+
+    fn is_attachment(key: &BlobKey) -> bool {
+        key.as_str().starts_with("attachments/")
     }
 
     fn directory_names(directory: &std::path::Path) -> Vec<String> {
@@ -765,15 +915,10 @@ mod tests {
     #[derive(Default)]
     struct MemoryBlobStorage {
         objects: Mutex<BTreeMap<BlobKey, Vec<u8>>>,
-        fail_put: AtomicBool,
         operations: Mutex<Vec<String>>,
     }
 
     impl MemoryBlobStorage {
-        fn fail_put(&self) {
-            self.fail_put.store(true, Ordering::SeqCst);
-        }
-
         fn record(&self, operation: &str, key: &BlobKey) {
             self.operations
                 .lock()
@@ -814,9 +959,6 @@ mod tests {
         ) -> BoxFuture<'a, crate::blob_storage::Result<BlobMetadata>> {
             Box::pin(async move {
                 self.record("put", key);
-                if self.fail_put.load(Ordering::SeqCst) {
-                    return Err(self.injected_error("attachment restore put", key));
-                }
                 self.objects
                     .lock()
                     .unwrap()
@@ -1248,175 +1390,212 @@ mod tests {
         assert_journal_wraps_blob_write(&storage.take_operations(), &file_backed_key, "put_file");
     }
 
-    /// Where the rollback copy is put, asserted at the one instant it exists.
-    ///
-    /// It used to go to `std::env::temp_dir()`, which is under no root
-    /// Plombir Git sweeps: a stop that ran no destructors left up to 100 MiB
-    /// there for good, on a deployment whose `/tmp` is a tmpfs as memory rather
-    /// than disk. Written beside the blob it is one of
-    /// [`SiblingSpool::AttachmentBackup`]'s, which the startup pass walks the
-    /// storage tree for — so this pins the directory *and* the name, not merely
-    /// that a copy was taken.
-    #[tokio::test]
-    async fn the_delete_rollback_copy_is_a_sweepable_sibling_of_the_blob() {
-        let root = tempfile::tempdir().expect("blob root");
-        let db = setup_db().await;
-        let storage = WatchedLocalStorage::new(root.path());
-        let attachment = seed_issue_attachment(&db, &storage).await;
-        let key = BlobKey::new(attachment.blob_key.clone()).unwrap();
-        let blob = storage.local_path(&key).expect("a file-backed blob");
-        let directory = blob.parent().expect("the blob's directory").to_path_buf();
-
-        delete_attachment(
-            &db,
-            &storage,
-            attachment.repo_id,
-            AttachmentTarget::Issue(attachment.issue_id.unwrap()),
-            attachment.id,
+    /// The next start of a server that has the storage to itself. Afterwards no
+    /// deletion is open any more, and the answer is whether the file is there.
+    async fn start_again(
+        db: &sea_orm::DatabaseConnection,
+        root: &std::path::Path,
+        key: &BlobKey,
+        what: &str,
+    ) -> bool {
+        let report = crate::deletion_recovery::recover_interrupted_storage_at(
+            db,
+            root,
+            std::time::Duration::ZERO,
         )
-        .await
-        .expect("the delete succeeds");
-
-        let siblings = storage.siblings_at_delete();
-        let recognised = siblings
-            .iter()
-            .filter(|name| SiblingSpool::AttachmentBackup.matches(name))
-            .count();
-        assert_eq!(
-            recognised, 1,
-            "the rollback copy was not written beside the blob under a name the sweep \
-             recognises; what lay there was {siblings:?}"
-        );
-
-        // The other half: on a delete the process survives, the copy still goes.
-        // The sweep is the backstop for a stop that runs no destructors, not a
-        // licence to leave one behind on every successful request.
-        assert!(
-            directory_names(&directory).is_empty(),
-            "a delete that ran to completion left {:?} behind",
-            directory_names(&directory)
-        );
+        .await;
+        assert_eq!(report.failed, 0, "{what}: {report:?}");
+        let storage = LocalBlobStorage::new(root);
+        let open = crate::deletion_recovery::journalled_deletion_ids(&storage)
+            .await
+            .expect("read the journal");
+        assert!(open.is_empty(), "{what}: the journal still holds {open:?}");
+        storage.exists(key).await.expect("look for the file")
     }
 
-    /// The `File` half of the rollback, on the backend that actually takes it.
-    ///
-    /// Every existing assertion about restoring a deleted attachment runs
-    /// through `MemoryBlobStorage`, which has no `local_path` and therefore
-    /// takes the in-memory `Bytes` branch — the branch a real deployment never
-    /// reaches. This one puts the bytes back from the sibling copy and then
-    /// checks the copy itself is gone.
+    async fn row_is_there(db: &sea_orm::DatabaseConnection, id: i64) -> bool {
+        rg_db::ops::attachment_ops::find_by_id(db, id)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    /// card_999fbe612788: the files are deleted after the commit, so a server may
+    /// stop between the two. Whether they go is then up to the rows.
     #[tokio::test]
-    async fn a_failed_metadata_delete_restores_the_blob_from_its_sibling_copy() {
+    async fn a_removal_nobody_finished_is_decided_by_the_rows() {
         let root = tempfile::tempdir().expect("blob root");
         let db = setup_db().await;
         let storage = LocalBlobStorage::new(root.path());
         let attachment = seed_issue_attachment(&db, &storage).await;
+        let issue_id = attachment.issue_id.unwrap();
         let key = BlobKey::new(attachment.blob_key.clone()).unwrap();
-        let directory = storage
-            .local_path(&key)
-            .expect("a file-backed blob")
-            .parent()
-            .expect("the blob's directory")
-            .to_path_buf();
+        for deleted in [false, true] {
+            let these = rg_db::ops::attachment_ops::in_issue(issue_id);
+            let removal = Removal::declare(&db, &storage, these).await.unwrap();
+            if deleted {
+                let left = rg_db::ops::issue_ops::delete_with_attachments(&db, issue_id)
+                    .await
+                    .unwrap();
+                assert_eq!(left, Some(vec![key.to_string()]));
+            }
+            assert!(storage.exists(&key).await.unwrap(), "{deleted}");
+            drop(removal);
 
-        db.execute_unprepared(
-            "CREATE TRIGGER fk_fault_attachments_delete BEFORE DELETE ON attachments \
-             BEGIN SELECT RAISE(ABORT, 'injected failure: DELETE on attachments'); END;",
-        )
-        .await
-        .unwrap();
+            crate::deletion_recovery::recover_interrupted_storage_at(
+                &db,
+                root.path(),
+                std::time::Duration::ZERO,
+            )
+            .await;
 
-        let error = delete_attachment(
-            &db,
-            &storage,
-            attachment.repo_id,
-            AttachmentTarget::Issue(attachment.issue_id.unwrap()),
-            attachment.id,
-        )
-        .await
-        .expect_err("metadata delete failure must still reach the caller");
-
-        assert!(
-            format!("{error:#}").contains("failed to delete attachment metadata"),
-            "{error:#}"
-        );
-        assert_eq!(
-            storage.get(&key).await.expect("the blob is back"),
-            b"attachment body",
-            "the row survived the injected failure, so the bytes it points at had to be \
-             restored from the copy beside them"
-        );
-        assert_eq!(
-            directory_names(&directory),
-            vec![key
-                .as_str()
-                .rsplit('/')
-                .next()
-                .expect("the blob's file name")
-                .to_owned()],
-            "the restore left its own rollback copy behind"
-        );
+            assert_eq!(storage.exists(&key).await.unwrap(), !deleted, "{deleted}");
+        }
     }
 
+    /// card_fb2695fd780d: the file of an attachment may go only once its row is
+    /// known to be gone. The disk takes nothing here, so a file deleted too early
+    /// is one that cannot be put back.
     #[tokio::test]
-    async fn failed_delete_restore_logs_the_blob_that_was_not_restored() {
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+    async fn an_attachment_whose_deletion_failed_keeps_its_bytes() {
+        const REFUSED: &str = "a refused deletion";
+        const NOT_COMMITTED: &str = "a deletion that did not commit";
+        const UNDECIDED: &str = "a deletion nobody knows the outcome of";
+        for (what, row_stays) in [
+            (REFUSED, true),
+            (NOT_COMMITTED, true),
+            (UNDECIDED, true),
+            (UNDECIDED, false),
+        ] {
+            let root = tempfile::tempdir().expect("blob root");
+            let db = setup_db().await;
+            let storage = FaultyLocalStorage::new(root.path());
+            let attachment = seed_issue_attachment(&db, &storage).await;
+            let key = BlobKey::new(attachment.blob_key.clone()).unwrap();
+            let fault = if what == REFUSED {
+                "CREATE TRIGGER attachments_fault BEFORE DELETE ON attachments \
+                 BEGIN SELECT RAISE(ABORT, 'injected failure: DELETE on attachments'); END;"
+            } else {
+                // The constraint is looked at by the `COMMIT`, which fails.
+                "CREATE TABLE commit_outage_parent (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE commit_outage (parent_id INTEGER \
+                     REFERENCES commit_outage_parent (id) DEFERRABLE INITIALLY DEFERRED); \
+                 CREATE TRIGGER attachments_fault AFTER DELETE ON attachments \
+                 BEGIN INSERT INTO commit_outage VALUES (1); END;"
+            };
+            db.execute_unprepared(fault).await.unwrap();
+            if what == UNDECIDED {
+                // `rg_db::read_decided` waits for other writers with this table.
+                db.execute_unprepared("ALTER TABLE repositories RENAME TO out_of_reach")
+                    .await
+                    .unwrap();
+            }
+            storage.full.store(true, Ordering::SeqCst);
 
-        let db = setup_db().await;
-        let storage = MemoryBlobStorage::default();
-        let attachment = seed_issue_attachment(&db, &storage).await;
-        let key = BlobKey::new(attachment.blob_key.clone()).unwrap();
+            delete_attachment(
+                &db,
+                &storage,
+                attachment.repo_id,
+                AttachmentTarget::Issue(attachment.issue_id.unwrap()),
+                attachment.id,
+            )
+            .await
+            .expect_err("the failure of the database must reach the caller");
 
-        db.execute_unprepared(
-            "CREATE TRIGGER fk_fault_attachments_delete BEFORE DELETE ON attachments \
-             BEGIN SELECT RAISE(ABORT, 'injected failure: DELETE on attachments'); END;",
-        )
-        .await
-        .unwrap();
-        storage.fail_put();
-
-        let error = delete_attachment(
-            &db,
-            &storage,
-            attachment.repo_id,
-            AttachmentTarget::Issue(attachment.issue_id.unwrap()),
-            attachment.id,
-        )
-        .await
-        .expect_err("metadata delete failure must still reach the caller");
-
-        assert!(
-            format!("{error:#}").contains("failed to delete attachment metadata"),
-            "{error:#}"
-        );
-        assert!(
-            rg_db::ops::attachment_ops::find_by_id(&db, attachment.id)
+            assert_eq!(
+                directory_names(storage.local_path(&key).unwrap().parent().unwrap()),
+                ["evidence.txt"],
+                "{what} left something beside the file"
+            );
+            assert!(
+                storage.exists(&key).await.unwrap(),
+                "{what} took the last copy of the bytes"
+            );
+            if what == UNDECIDED {
+                db.execute_unprepared("ALTER TABLE out_of_reach RENAME TO repositories")
+                    .await
+                    .unwrap();
+            }
+            db.execute_unprepared("DROP TRIGGER attachments_fault")
                 .await
-                .unwrap()
-                .is_some(),
-            "the metadata row survives the injected delete failure"
-        );
-        assert!(
-            !storage.exists(&key).await.unwrap(),
-            "the blob was deleted and the injected restore failure kept it missing"
-        );
+                .unwrap();
+            if !row_stays {
+                assert!(rg_db::ops::attachment_ops::delete_by_id(&db, attachment.id)
+                    .await
+                    .unwrap());
+            }
+            assert_eq!(row_is_there(&db, attachment.id).await, row_stays, "{what}");
+            assert_eq!(
+                start_again(&db, root.path(), &key, what).await,
+                row_stays,
+                "{what}: the bytes and the row do not agree"
+            );
+        }
+    }
 
-        let rendered = logs.rendered();
-        assert!(rendered.contains("attachment lost"), "{rendered}");
-        assert!(
-            rendered.contains(&format!("attachment_id={}", attachment.id)),
-            "{rendered}"
-        );
-        assert!(rendered.contains(key.as_str()), "{rendered}");
-        assert!(
-            rendered.contains("row now points at a missing blob"),
-            "{rendered}"
-        );
+    /// The same for a server that stops in the middle of a deletion.
+    #[tokio::test]
+    async fn a_deletion_cut_short_leaves_no_row_without_its_bytes() {
+        for stop in [Stop::BeforeTheBytesGo, Stop::AfterTheBytesWent] {
+            let root = tempfile::tempdir().expect("blob root");
+            let db = setup_db().await;
+            let mut storage = FaultyLocalStorage::new(root.path());
+            storage.stop_at_delete = Some(stop);
+            let attachment = seed_issue_attachment(&db, &storage).await;
+            let key = BlobKey::new(attachment.blob_key.clone()).unwrap();
+
+            tokio::select! {
+                answer = delete_attachment(
+                    &db,
+                    &storage,
+                    attachment.repo_id,
+                    AttachmentTarget::Issue(attachment.issue_id.unwrap()),
+                    attachment.id,
+                ) => panic!("the deletion was to stop, and answered {answer:?}"),
+                () = storage.stopped.notified() => {}
+            }
+
+            let what = format!("{stop:?}");
+            let bytes = start_again(&db, root.path(), &key, &what).await;
+            assert_eq!(
+                bytes,
+                row_is_there(&db, attachment.id).await,
+                "{what}: the bytes and the row do not agree"
+            );
+        }
+    }
+
+    /// v0.4.6 kept a copy of the file while it deleted the row. A stop left the
+    /// copy, and between the two steps it was all that was left of a file whose
+    /// row was still there.
+    #[tokio::test]
+    async fn the_copy_an_older_version_left_goes_back_to_a_row_that_misses_it() {
+        for (row, file) in [(true, false), (true, true), (false, false)] {
+            let what = format!("row {row}, file {file}");
+            let root = tempfile::tempdir().expect("blob root");
+            let db = setup_db().await;
+            let storage = LocalBlobStorage::new(root.path());
+            let attachment = seed_issue_attachment(&db, &storage).await;
+            let key = BlobKey::new(attachment.blob_key.clone()).unwrap();
+            let path = storage.local_path(&key).expect("a file-backed blob");
+            let copy =
+                path.with_file_name(format!(".attachment-backup-{}.tmp", uuid::Uuid::new_v4()));
+            std::fs::copy(&path, &copy).unwrap();
+            if !file {
+                std::fs::remove_file(&path).unwrap();
+            }
+            if !row {
+                assert!(rg_db::ops::attachment_ops::delete_by_id(&db, attachment.id)
+                    .await
+                    .unwrap());
+            }
+
+            assert_eq!(
+                start_again(&db, root.path(), &key, &what).await,
+                row,
+                "{what}: the bytes and the row do not agree"
+            );
+            assert!(!copy.exists(), "{what}: the copy is still there");
+        }
     }
 }

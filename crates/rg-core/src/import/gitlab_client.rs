@@ -8,10 +8,13 @@ use anyhow::{Context, Result};
 use reqwest::{header, Client};
 use serde::{Deserialize, Serialize};
 
+use super::answers::{Answers, PagedApi, Pages, Place};
+
 /// GitLab API client.
 pub struct GitLabClient {
     client: Client,
     base_url: String,
+    answers: Answers,
 }
 
 /// Project metadata from GitLab API.
@@ -306,8 +309,9 @@ impl GitLabClient {
     /// This makes it impossible to validate one hostname and connect the PAT
     /// client through a fresh resolver for another.
     pub fn new(token: String, destination: super::trust::ImportApiDestination) -> Result<Self> {
+        let answers = Answers::new("GitLab", destination.budget());
         let (base_url, builder) = destination.into_parts();
-        Self::with_builder(token, base_url, builder)
+        Self::with_builder(token, base_url, builder, answers)
     }
 
     #[cfg(test)]
@@ -321,6 +325,7 @@ impl GitLabClient {
         token: String,
         base_url: String,
         builder: reqwest::ClientBuilder,
+        answers: Answers,
     ) -> Result<Self> {
         let mut headers = header::HeaderMap::new();
         headers.insert(
@@ -341,15 +346,21 @@ impl GitLabClient {
             .build()
             .context("failed to build GitLab HTTP client")?;
 
-        Ok(Self { client, base_url })
+        Ok(Self {
+            client,
+            base_url,
+            answers,
+        })
     }
 
     #[cfg(test)]
     fn accepting_invalid_certificates_for_test(token: String, base_url: String) -> Result<Self> {
         let destination =
             super::trust::TrustedImportOrigins::trusted_api_destination_for_test(&base_url)?;
+        let answers = Answers::new("GitLab", destination.budget());
         let (base_url, builder) = destination.into_parts();
-        Self::with_builder(token, base_url, builder.danger_accept_invalid_certs(true))
+        let builder = builder.danger_accept_invalid_certs(true);
+        Self::with_builder(token, base_url, builder, answers)
     }
 
     /// Get project metadata.
@@ -357,59 +368,49 @@ impl GitLabClient {
         // project_id can be integer ID or URL-encoded path (e.g., "group%2Fproject")
         let url = format!("{}/projects/{}", self.base_url, urlencoding(project_id));
         let resp = self.client.get(&url).send().await.context("get project")?;
-        Self::handle_response(resp).await
+        Ok(self.answers.read(resp).await?.0)
     }
 
     /// List labels for a project.
     pub async fn list_labels(&self, project_id: &str) -> Result<Vec<GitLabLabel>> {
-        Self::paginate_all(
-            &self.client,
-            &format!(
-                "{}/projects/{}/labels?per_page=100",
-                self.base_url,
-                urlencoding(project_id)
-            ),
-        )
+        self.pages(format!(
+            "{}/projects/{}/labels?per_page=100",
+            self.base_url,
+            urlencoding(project_id)
+        ))
+        .all()
         .await
     }
 
     /// List milestones for a project.
     pub async fn list_milestones(&self, project_id: &str) -> Result<Vec<GitLabMilestone>> {
-        Self::paginate_all(
-            &self.client,
-            &format!(
-                "{}/projects/{}/milestones?state=all&per_page=100",
-                self.base_url,
-                urlencoding(project_id)
-            ),
-        )
+        self.pages(format!(
+            "{}/projects/{}/milestones?state=all&per_page=100",
+            self.base_url,
+            urlencoding(project_id)
+        ))
+        .all()
         .await
     }
 
     /// List issues for a project.
-    pub async fn list_issues(&self, project_id: &str) -> Result<Vec<GitLabIssue>> {
-        Self::paginate_all(
-            &self.client,
-            &format!(
-                "{}/projects/{}/issues?state=all&scope=all&order_by=created_at&sort=asc&per_page=100",
-                self.base_url,
-                urlencoding(project_id)
-            ),
-        )
-        .await
+    pub fn list_issues(&self, project_id: &str) -> Pages<'_, GitLabIssue> {
+        self.pages(format!(
+            "{}/projects/{}/issues?state=all&scope=all&order_by=created_at&sort=asc&per_page=100",
+            self.base_url,
+            urlencoding(project_id)
+        ))
     }
 
     /// List merge requests for a project.
-    pub async fn list_merge_requests(&self, project_id: &str) -> Result<Vec<GitLabMR>> {
-        Self::paginate_all(
-            &self.client,
-            &format!(
+    pub fn list_merge_requests(&self, project_id: &str) -> Pages<'_, GitLabMR> {
+        self.pages(
+            format!(
                 "{}/projects/{}/merge_requests?state=all&scope=all&order_by=created_at&sort=asc&per_page=100",
                 self.base_url,
                 urlencoding(project_id)
             ),
         )
-        .await
     }
 
     /// List notes (comments) for an issue.
@@ -425,15 +426,13 @@ impl GitLabClient {
         // default. The import writes them in the order they arrive, and notes
         // created in the same second are shown in that order, so the default
         // reversed them (card_ba4dab292b1c).
-        Self::paginate_all(
-            &self.client,
-            &format!(
-                "{}/projects/{}/issues/{}/notes?order_by=created_at&sort=asc&per_page=100",
-                self.base_url,
-                urlencoding(project_id),
-                issue_iid
-            ),
-        )
+        self.pages(format!(
+            "{}/projects/{}/issues/{}/notes?order_by=created_at&sort=asc&per_page=100",
+            self.base_url,
+            urlencoding(project_id),
+            issue_iid
+        ))
+        .all()
         .await
     }
 
@@ -448,15 +447,13 @@ impl GitLabClient {
         project_id: &str,
         mr_iid: i64,
     ) -> Result<Vec<GitLabDiscussion>> {
-        Self::paginate_all(
-            &self.client,
-            &format!(
-                "{}/projects/{}/merge_requests/{}/discussions?per_page=100",
-                self.base_url,
-                urlencoding(project_id),
-                mr_iid
-            ),
-        )
+        self.pages(format!(
+            "{}/projects/{}/merge_requests/{}/discussions?per_page=100",
+            self.base_url,
+            urlencoding(project_id),
+            mr_iid
+        ))
+        .all()
         .await
     }
 
@@ -475,84 +472,63 @@ impl GitLabClient {
             .send()
             .await
             .context("get merge request approvals")?;
-        Self::handle_response(resp).await
+        Ok(self.answers.read(resp).await?.0)
     }
 
     /// List releases for a project.
     pub async fn list_releases(&self, project_id: &str) -> Result<Vec<GitLabRelease>> {
-        Self::paginate_all(
-            &self.client,
-            &format!(
-                "{}/projects/{}/releases?per_page=100",
-                self.base_url,
-                urlencoding(project_id)
-            ),
-        )
+        self.pages(format!(
+            "{}/projects/{}/releases?per_page=100",
+            self.base_url,
+            urlencoding(project_id)
+        ))
+        .all()
         .await
     }
 
     /// List all project members (for user mapping).
     pub async fn list_members(&self, project_id: &str) -> Result<Vec<GitLabUser>> {
-        Self::paginate_all(
-            &self.client,
-            &format!(
-                "{}/projects/{}/members/all?per_page=100",
-                self.base_url,
-                urlencoding(project_id)
-            ),
-        )
+        self.pages(format!(
+            "{}/projects/{}/members/all?per_page=100",
+            self.base_url,
+            urlencoding(project_id)
+        ))
+        .all()
         .await
     }
 
     // ── helpers ─────────────────────────────────────────────────────────
 
-    async fn handle_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
-        let status = resp.status();
-        if status.is_success() {
-            resp.json().await.context("parse response body")
-        } else {
-            let body = resp.text().await.unwrap_or_default();
-            Err(super::source_api_refusal("GitLab", status, &body))
-        }
+    /// The list at `list`, an address that asks for its first page if no page
+    /// is named.
+    fn pages<T: serde::de::DeserializeOwned>(&self, list: String) -> Pages<'_, T> {
+        Pages::new(self, format!("{list}&page=1"))
+    }
+}
+
+impl PagedApi for GitLabClient {
+    fn http(&self) -> &Client {
+        &self.client
     }
 
-    /// Fetch all pages of a paginated GitLab API endpoint.
-    async fn paginate_all<T: serde::de::DeserializeOwned>(
-        client: &Client,
-        initial_url: &str,
-    ) -> Result<Vec<T>> {
-        let mut results = Vec::new();
-        let mut page = 1;
+    fn answers(&self) -> &Answers {
+        &self.answers
+    }
 
-        loop {
-            let url = if initial_url.contains('?') {
-                format!("{}&page={}", initial_url, page)
-            } else {
-                format!("{}?page={}", initial_url, page)
-            };
+    fn next_page(&self, headers: &header::HeaderMap, place: &Place<'_>) -> Result<Option<String>> {
+        // Every address here is one `pages` or this function made.
+        let (list, page) = place
+            .url
+            .rsplit_once("&page=")
+            .context("the address of a page does not say which one it is")?;
+        let page = page.parse().context("the number of a page")?;
+        Ok(next_page_from(headers, page, place.url)?
+            .filter(|_| !place.empty)
+            .map(|next| format!("{list}&page={next}")))
+    }
 
-            let resp = client.get(&url).send().await?;
-            let status = resp.status();
-
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(super::source_api_refusal("GitLab", status, &body));
-            }
-
-            // Extract pagination headers BEFORE consuming resp
-            let next = next_page_from(resp.headers(), page, &url)?;
-
-            let page_data: Vec<T> = resp.json().await?;
-            let is_empty = page_data.is_empty();
-            results.extend(page_data);
-
-            match next {
-                Some(next) if !is_empty => page = next,
-                _ => break,
-            }
-        }
-
-        Ok(results)
+    fn at_most(&self, headers: &header::HeaderMap) -> Option<usize> {
+        headers.get("x-total")?.to_str().ok()?.trim().parse().ok()
     }
 }
 

@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -37,16 +39,13 @@ impl MigrationTrait for Migration {
         }
 
         // Index is used when listing PRs by milestone in the future.
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_pull_requests_milestone_id")
-                    .table(PullRequests::Table)
-                    .col(PullRequests::MilestoneId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PullRequests::Table,
+            "idx_pull_requests_milestone_id",
+            Index::create().col(PullRequests::MilestoneId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

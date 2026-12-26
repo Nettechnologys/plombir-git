@@ -14,6 +14,13 @@ pub mod transport;
 /// The refusal that keeps a pull mirror's branches and tags its upstream's.
 pub mod write_guard;
 
+/// The longest interval a mirror of either kind may be given: a year.
+///
+/// The next turn is written as a date, now and the interval, and not every
+/// number of seconds has one: the largest are past any calendar, and MySQL
+/// keeps this column to January 2038 (card_92825dac99b1).
+pub(crate) const MAX_SYNC_INTERVAL_SECONDS: i64 = 365 * 24 * 60 * 60;
+
 /// Whether a credential given for `stored` may be sent to `requested`.
 ///
 /// A mirror's credential was handed over for one remote: scheme, host and

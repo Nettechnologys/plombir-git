@@ -166,15 +166,21 @@ pub(crate) async fn resolve_repository_names(
     Ok(ids)
 }
 
-/// `owner/name` of every live repository among `ids`, as it is called now —
-/// three queries however many repositories and owners there are. It was a
-/// repository lookup and an owner lookup per repository of every token in a
-/// listing (card_ae49267ffd93).
+/// `owner/name` of every live repository among `ids` that `viewer` may read, as
+/// it is called now — three queries however many repositories and owners there
+/// are. It was a repository lookup and an owner lookup per repository of every
+/// token in a listing (card_ae49267ffd93).
+///
+/// The ids come from rows that outlive the access they were made with — a
+/// token, an agent profile, an agent run — so a former collaborator would
+/// otherwise read here what a private repository has been renamed to and whose
+/// it became (audit finding F10).
 pub(crate) async fn repository_full_names(
     state: &AppState,
+    viewer: Option<i64>,
     ids: &[i64],
 ) -> anyhow::Result<std::collections::HashMap<i64, String>> {
-    let repositories = rg_db::ops::repo_ops::find_by_ids(&state.db, ids).await?;
+    let repositories = rg_db::ops::repo_ops::find_by_ids_visible_to(&state.db, ids, viewer).await?;
     let org_ids: Vec<i64> = repositories.iter().filter_map(|repo| repo.org_id).collect();
     let user_ids: Vec<i64> = repositories
         .iter()
@@ -205,9 +211,11 @@ pub(crate) async fn repository_full_names(
         .collect())
 }
 
-/// The narrowing of each of `tokens`, keyed by token id, for a listing.
+/// The narrowing of each of `tokens`, keyed by token id, for a listing shown to
+/// `viewer`.
 pub(crate) async fn narrowing_responses(
     state: &AppState,
+    viewer: i64,
     tokens: &[rg_db::entities::access_token::Model],
 ) -> Result<std::collections::HashMap<i64, TokenNarrowingResponse>, AppError> {
     let restricted: Vec<i64> = tokens
@@ -221,7 +229,7 @@ pub(crate) async fn narrowing_responses(
     let mut repository_ids: Vec<i64> = by_token.values().flatten().copied().collect();
     repository_ids.sort_unstable();
     repository_ids.dedup();
-    let full_names = repository_full_names(state, &repository_ids)
+    let full_names = repository_full_names(state, Some(viewer), &repository_ids)
         .await
         .map_err(AppError::from)?;
     let mut responses = std::collections::HashMap::new();
@@ -402,19 +410,7 @@ pub async fn delete_bot(
         Ok(bot) => bot,
         Err(error) => return error.into_response(),
     };
-    if let Err(error) = rg_core::user::service::delete_user(
-        &state.db,
-        &state.repo_root,
-        state.blob_storage.as_ref(),
-        &state.oci_storage,
-        bot.id,
-    )
-    .await
-    {
-        return AppError::from(error).into_response();
-    }
-    rg_core::audit::record(
-        &state.db,
+    let audit = rg_core::audit::AuditEvent::new(
         &actor,
         "user.delete_bot",
         Some("user"),
@@ -422,9 +418,26 @@ pub async fn delete_bot(
         Some(&bot.username),
         Some(&headers),
         None,
-    )
-    .await;
-    StatusCode::NO_CONTENT.into_response()
+    );
+    // Not the request's to give up half way: see the account's own deletion.
+    let operation = state.clone();
+    let deleted = state
+        .tracked_ref_operation(async move {
+            rg_core::user::service::delete_user(
+                &operation.db,
+                &operation.repo_root,
+                operation.blob_storage.as_ref(),
+                operation.oci_storage.as_ref(),
+                bot.id,
+                &audit,
+            )
+            .await
+        })
+        .await;
+    match deleted {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => AppError::from(error).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -475,7 +488,7 @@ pub async fn list_bot_tokens(
         Ok(tokens) => tokens,
         Err(error) => return AppError::from(error).into_response(),
     };
-    let mut narrowings = match narrowing_responses(&state, &tokens).await {
+    let mut narrowings = match narrowing_responses(&state, user_id, &tokens).await {
         Ok(narrowings) => narrowings,
         Err(error) => return error.into_response(),
     };
@@ -589,10 +602,11 @@ pub async fn create_bot_token(
         })),
     )
     .await;
-    let mut narrowings = match narrowing_responses(&state, std::slice::from_ref(&token)).await {
-        Ok(narrowings) => narrowings,
-        Err(error) => return error.into_response(),
-    };
+    let mut narrowings =
+        match narrowing_responses(&state, user_id, std::slice::from_ref(&token)).await {
+            Ok(narrowings) => narrowings,
+            Err(error) => return error.into_response(),
+        };
     let narrowing = narrowings.remove(&token.id);
     (
         StatusCode::CREATED,

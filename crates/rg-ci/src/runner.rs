@@ -2,7 +2,7 @@
 //!
 //! Supports two execution modes:
 //! - **Local**: `sh -c` (default, when no `image` is specified)
-//! - **Docker**: `docker run --rm <image> sh -c` (when `image` field is set)
+//! - **Docker**: `sh -c` in a container of `<image>` (when `image` field is set)
 //!
 //! Security measures:
 //! - All job executions are bounded by a configurable timeout (default 1 hour).
@@ -14,13 +14,23 @@
 use anyhow::{Context, Result};
 use sea_orm::DatabaseConnection;
 
-use rg_db::ops::pipeline_ops;
+use rg_core::ci::workspaces;
+use rg_db::ops::{pipeline_concurrency_ops, pipeline_ops};
 use rg_process::job_environment::valid_environment_name;
+use rg_process::work_lock::{current_file as pipeline_lock_file, run_blocking};
 
 /// A healthy embedded job must report liveness well inside the HTTP watchdog's
 /// ten-minute stale window. External runners do the same through their 30s
 /// runner heartbeat.
 const JOB_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a pipeline that waits for its concurrency group asks whether its
+/// turn has come.
+const CONCURRENCY_GROUP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The longest pause between two attempts to stop what a finished pipeline of
+/// the group left at work. Each of them asks the Docker daemon.
+const LEFTOVER_RETRY: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Poll an execution future and a scoped heartbeat loop together. The loop is
 /// canceled as soon as execution completes, so no detached task can keep a
@@ -93,10 +103,36 @@ impl rg_process::ci_steps::ActionArchives for ServerActionArchives {
             if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err(format!("`{key}` is not the key of an action's files"));
             }
-            tokio::fs::copy(self.root.join(format!("{key}.tar")), into)
+            let archive = self.root.join(format!("{key}.tar"));
+            let into = into.to_path_buf();
+            run_blocking(move || std::fs::copy(archive, into))
                 .await
+                .unwrap_or_else(|error| Err(std::io::Error::other(error)))
                 .map(|_| ())
                 .map_err(|error| format!("the archive of the action's files: {error}"))
+        })
+    }
+}
+
+/// The caches of a job's own actions, read from this server's store.
+struct ServerCaches<'a> {
+    runner: &'a PipelineRunner,
+}
+
+impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
+    fn restore<'a>(
+        &'a self,
+        key: &'a str,
+        paths: &'a [String],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let (key, _) =
+                cache_of(key, paths.to_vec(), &[]).map_err(|error| format!("{error:#}"))?;
+            self.runner
+                .restore_cache(&key)
+                .await
+                .map_err(|error| format!("{error:#}"))
         })
     }
 }
@@ -106,8 +142,8 @@ enum StageOutcome {
     /// The stage finished; the bool is whether it failed (a non-`allow_failure`
     /// job failed or errored).
     Completed(bool),
-    /// The pipeline was paused mid-stage — a `manual` job or a job awaiting
-    /// environment approval — so no further stages should run.
+    /// Everything of the stage ran but a `manual` job or a job awaiting
+    /// environment approval, so no further stages should run.
     Paused,
     /// The pipeline settled behind this runner's back — a cancellation landed
     /// while the stage was executing. Nothing more may be written for it: the
@@ -118,6 +154,27 @@ enum StageOutcome {
     /// rewritten: they are unfinished, not failed, and saying `failed` here
     /// would blame a restart on the code being built (card_34368880dc20).
     Interrupted,
+}
+
+/// How the wait for a pipeline's turn in its `concurrency.group` ended.
+enum Turn {
+    /// The pipeline may begin.
+    Come,
+    /// It is not this runner's to begin: it has finished, or waits for a person.
+    Over,
+    /// The server is stopping. The next one picks the pipeline up as any other
+    /// unfinished one.
+    Stopping,
+}
+
+/// What stands between a pipeline and its turn.
+enum Ahead {
+    /// Nothing, or it does not matter any more.
+    Nothing(Turn),
+    /// This earlier pipeline of the group is active.
+    Active(i64),
+    /// This earlier pipeline has finished, and what it started may not have.
+    Unstopped(i64, String),
 }
 
 /// Longest this runner waits on `docker rm`.
@@ -131,10 +188,127 @@ const CONTAINER_REMOVAL_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// The container name a job runs under.
 ///
 /// One function rather than a `format!` at each site: the stop path removes the
-/// container by name, so a name that drifts from the one `docker run --name`
+/// container by name, so a name that drifts from the one `docker create --name`
 /// was given leaves a live container behind with nothing pointing at it.
 fn job_container_name(job_id: i64, runner_id: uuid::Uuid) -> String {
     format!("plombir-git-job-{job_id}-{}", runner_id.simple())
+}
+
+/// How often a runner asks again for a pipeline somebody else is executing.
+const PIPELINE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The containers started for a pipeline's jobs, for the runner that finds the
+/// pipeline unfinished.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ContainersRecord {
+    /// The runner that started them.
+    runner: String,
+    /// The daemon they run under.
+    daemon: rg_process::ci_services::DaemonIdentity,
+    /// The names of the jobs' containers; a job's services are named after it.
+    jobs: Vec<String>,
+    /// The ID of every container that was started, or was about to be.
+    containers: Vec<String>,
+}
+
+fn read_containers_record(path: &std::path::Path) -> Result<Option<ContainersRecord>> {
+    match std::fs::read(path) {
+        Ok(text) => serde_json::from_slice(&text)
+            .map(Some)
+            .with_context(|| format!("{} cannot be read as a record", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+/// Write `record` to `path` so that it is there after a power cut, whole.
+fn write_containers_record(path: &std::path::Path, record: &ContainersRecord) -> Result<()> {
+    use std::io::Write as _;
+
+    let text = serde_json::to_vec(record).context("serialize the containers record")?;
+    let unfinished = path.with_extension("containers.new");
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&unfinished)?;
+        file.write_all(&text)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&unfinished, path)?;
+        // The new name is part of the directory. Not every file system can make
+        // one durable, and there the rename is all there is.
+        #[cfg(unix)]
+        if let Some(directory) = path.parent() {
+            use std::io::ErrorKind::{InvalidInput, Unsupported};
+            match std::fs::File::open(directory)?.sync_all() {
+                Err(error) if !matches!(error.kind(), InvalidInput | Unsupported) => {
+                    return Err(error)
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    write().with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// Writes the containers of one job into the pipeline's [`ContainersRecord`].
+struct JobContainersJournal {
+    docker_program: std::path::PathBuf,
+    record: std::path::PathBuf,
+    runner: String,
+    /// The name of the job's container.
+    job: String,
+}
+
+impl rg_process::container_start::StartJournal for JobContainersJournal {
+    fn about_to_start<'a>(
+        &'a self,
+        container: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.write_down(container)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+}
+
+impl JobContainersJournal {
+    /// Add `container` to the record. The daemon is asked after it has made the
+    /// container: were it another one by then, it would not know the ID that is
+    /// about to be started.
+    async fn write_down(&self, container: &str) -> Result<()> {
+        let daemon = rg_process::ci_services::identify_daemon(self.docker_program.as_os_str())
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "it cannot be told which Docker daemon has it, so after a crash nobody could \
+                     stop it: {error}"
+                )
+            })?;
+        let path = self.record.clone();
+        let (runner, job, container) =
+            (self.runner.clone(), self.job.clone(), container.to_string());
+        run_blocking(move || -> Result<()> {
+            let mut record = read_containers_record(&path)?.unwrap_or_else(|| ContainersRecord {
+                runner,
+                daemon: daemon.clone(),
+                jobs: Vec::new(),
+                containers: Vec::new(),
+            });
+            if record.daemon != daemon {
+                anyhow::bail!(
+                    "the pipeline's containers are with {}, and this one is with {daemon}",
+                    record.daemon
+                );
+            }
+            if !record.jobs.contains(&job) {
+                record.jobs.push(job);
+            }
+            record.containers.push(container);
+            write_containers_record(&path, &record)
+        })
+        .await?
+    }
 }
 
 /// Pipeline runner that executes stages/jobs sequentially.
@@ -434,7 +608,7 @@ impl PipelineRunner {
 
     /// Force-remove the container a job ran in.
     ///
-    /// `docker run` here is not `-d`, but the container is still not this
+    /// The Docker client is attached to it, but the container is still not this
     /// process's child: dropping the Docker *client* leaves daemon-owned work
     /// running, so it has to be removed by name. Never fails the caller — there
     /// is nothing left to abort — but the failure is named, because what it
@@ -554,8 +728,106 @@ impl PipelineRunner {
 
     /// Run the pipeline: iterate stages in order, run jobs in each stage.
     ///
-    /// If a non-allowed job in a stage fails, subsequent stages are skipped.
+    /// If a non-allowed job in a stage fails, the jobs of the stages after it are
+    /// skipped, except those that are asked first how the jobs they depend on
+    /// ended ([`pipeline_ops::RUNS_AFTER_FAILURE_WHEN`]).
+    ///
+    /// All of it happens under the pipeline's lock, from before the workspace is
+    /// touched until it is gone. The lock is an OS file lock, so it answers for
+    /// every server on this storage, and for a job that outlived its server: the
+    /// job's processes have the lock's file open. While anybody has it, this
+    /// waits, and then goes on from what the database says.
+    ///
+    /// The wait for the pipeline's `concurrency.group` is under the lock as well,
+    /// or another server would take the pipeline for abandoned. Nobody waits in
+    /// a circle: a pipeline waits for earlier ones only, and asks for their locks
+    /// without waiting.
+    ///
+    /// Of a pipeline that has finished, this only removes what is left.
     pub async fn run(&self) -> Result<()> {
+        let lock = match self.wait_for_the_pipeline().await {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                // Not started by anybody yet: the reason belongs on its page.
+                // One that has been running is somebody's, for all this error
+                // says, and is left for the recovery to ask about again.
+                let pending = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
+                    .await?
+                    .is_some_and(|pipeline| pipeline.status == "pending");
+                if pending {
+                    let log = format!("runner could not lock the pipeline: {error:#}");
+                    self.fail_before_the_first_job(&log).await;
+                }
+                return Err(error);
+            }
+        };
+        // Everything that works on the pipeline and can outlive this future
+        // takes the lock along (`rg_process::work_lock`).
+        // On the heap: the whole run is one future, and worker stacks are small.
+        rg_process::work_lock::WorkLock::new(lock.file(), lock)
+            .scope(Box::pin(self.run_under_the_lock()))
+            .await
+    }
+
+    /// The pipeline's lock, or nothing when there is no more for this runner to
+    /// do: whoever had it finished the pipeline or left it to a person, or the
+    /// server is stopping.
+    async fn wait_for_the_pipeline(
+        &self,
+    ) -> Result<Option<rg_core::operation_lock::OperationLock>> {
+        let mut waiting = false;
+        loop {
+            let taken = rg_core::ci::embedded_runners::take_to_execute(
+                self.storage_root(),
+                self.pipeline_id,
+            )
+            .await?;
+            if taken.is_some() {
+                return Ok(taken);
+            }
+            if !waiting {
+                waiting = true;
+                tracing::info!(
+                    pipeline_id = self.pipeline_id,
+                    "the pipeline is still being executed by another server, or by a job that \
+                     outlived one; waiting for that to end"
+                );
+            }
+            tokio::select! {
+                () = self.shutdown_requested() => return Ok(None),
+                () = tokio::time::sleep(PIPELINE_LOCK_RETRY) => {}
+            }
+            let runnable = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
+                .await?
+                .is_some_and(|pipeline| pipeline_ops::is_runnable_pipeline(&pipeline.status));
+            if !runnable {
+                return Ok(None);
+            }
+        }
+    }
+
+    async fn run_under_the_lock(&self) -> Result<()> {
+        // A container is no process of anybody's here and holds no lock. Until
+        // the ones of an earlier runner are known to be gone, their workspace
+        // stays and their jobs do not run again.
+        if let Err(error) = self.stop_recorded_containers().await {
+            self.say_what_the_pipeline_waits_for(&format!("{error:#}"))
+                .await;
+            return Err(error.context(
+                "the pipeline was not continued: a container of an earlier run may still be \
+                 working in its workspace",
+            ));
+        }
+        self.take_back_interrupted_jobs().await?;
+        match self.wait_for_concurrency_group().await {
+            Turn::Come => {}
+            Turn::Over => {
+                self.remove_workspace().await;
+                return Ok(());
+            }
+            Turn::Stopping => return Ok(()),
+        }
         if let Err(error) = self.prepare_workspace().await {
             // The whole graph, not just its root. Nothing below will run — the
             // workspace this pipeline needed does not exist — so a `failed`
@@ -564,33 +836,164 @@ impl PipelineRunner {
             // for. One transaction, because three writes in a row can stop
             // between two of them (card_944be22fcd3c).
             let log = format!("runner could not prepare the workspace: {error:#}");
-            match pipeline_ops::fail_pipeline_chain(&self.db_write, self.pipeline_id, &log).await {
-                Ok(true) => {
-                    rg_core::metrics_hook::record_ci_pipeline_finished("failed");
-                    self.settle_agent_run().await;
-                    if let Err(hook_error) = rg_core::webhook::service::trigger_ci_status(
-                        &rg_core::db::Db::new(self.db.clone(), self.db_write.clone()),
-                        self.repo_id,
-                        self.pipeline_id,
-                        "failed",
-                    )
-                    .await
-                    {
-                        tracing::warn!(pipeline_id = self.pipeline_id, error = %hook_error, "failed to trigger CI webhook");
-                    }
-                    rg_core::notification::thread::notify_ci_failed(
-                        &self.notification_pools(),
-                        self.pipeline_id,
-                    );
-                }
-                Ok(false) => {}
-                Err(update_error) => {
-                    tracing::error!(pipeline_id = self.pipeline_id, %update_error, "failed to mark pipeline failed after workspace error");
-                }
-            }
+            self.fail_before_the_first_job(&log).await;
             return Err(error);
         }
         let result = self.run_pipeline().await;
+        if let Err(error) = self.stop_recorded_containers().await {
+            tracing::warn!(
+                pipeline_id = self.pipeline_id,
+                workspace = %self.workspace_path().display(),
+                error = %format!("{error:#}"),
+                "a job container could not be shown to be gone; its workspace was left in place"
+            );
+            return result;
+        }
+        self.remove_workspace().await;
+        result
+    }
+
+    /// Wait for this pipeline's turn in its `concurrency.group`: until no earlier
+    /// pipeline of the group is active, and nothing one of them started is at
+    /// work.
+    async fn wait_for_concurrency_group(&self) -> Turn {
+        let mut stopped = std::collections::BTreeSet::new();
+        let mut said = String::new();
+        let mut pause = CONCURRENCY_GROUP_POLL;
+        loop {
+            let ahead = tokio::select! {
+                ahead = self.what_is_ahead(&mut stopped) => ahead,
+                () = self.shutdown_requested() => return Turn::Stopping,
+            };
+            let reason = match &ahead {
+                Ok(Ahead::Nothing(_)) => String::new(),
+                Ok(Ahead::Active(id)) => {
+                    format!("pipeline #{id} of its concurrency group is not over")
+                }
+                Ok(Ahead::Unstopped(id, left)) => {
+                    format!("pipeline #{id} of its concurrency group has finished, but {left}")
+                }
+                // Not known is not free: ask again.
+                Err(error) => {
+                    format!("it cannot be told whether its concurrency group is free: {error:#}")
+                }
+            };
+            let news = said != reason;
+            let unstopped = matches!(ahead, Ok(Ahead::Unstopped(..)));
+            match ahead {
+                Ok(Ahead::Nothing(turn)) => return turn,
+                Ok(Ahead::Active(_)) => {
+                    pause = CONCURRENCY_GROUP_POLL;
+                    if news {
+                        tracing::info!(
+                            pipeline_id = self.pipeline_id,
+                            "the pipeline waits: {reason}"
+                        );
+                    }
+                }
+                Ok(Ahead::Unstopped(..)) | Err(_) => {
+                    pause = if news {
+                        CONCURRENCY_GROUP_POLL
+                    } else {
+                        (pause * 2).min(LEFTOVER_RETRY)
+                    };
+                    if news {
+                        tracing::warn!(
+                            pipeline_id = self.pipeline_id,
+                            "the pipeline waits: {reason}"
+                        );
+                    }
+                    // The page of the pipeline names an active one it waits for.
+                    // This it would not explain.
+                    if news && unstopped {
+                        self.say_what_the_pipeline_waits_for(&reason).await;
+                    }
+                }
+            }
+            said = reason;
+            tokio::select! {
+                () = tokio::time::sleep(pause) => {}
+                () = self.shutdown_requested() => return Turn::Stopping,
+            }
+        }
+    }
+
+    /// What stands between this pipeline and its turn. `stopped` are the
+    /// finished pipelines of the group that are known to have nothing at work: a
+    /// finished pipeline starts nothing more, so they are not asked about again.
+    async fn what_is_ahead(&self, stopped: &mut std::collections::BTreeSet<i64>) -> Result<Ahead> {
+        let Some(pipeline) = pipeline_ops::get_pipeline(&self.db, self.pipeline_id).await? else {
+            return Ok(Ahead::Nothing(Turn::Over));
+        };
+        if !pipeline_ops::is_runnable_pipeline(&pipeline.status) {
+            return Ok(Ahead::Nothing(Turn::Over));
+        }
+        if pipeline.concurrency_key.is_none() {
+            return Ok(Ahead::Nothing(Turn::Come));
+        }
+        let ahead = pipeline_concurrency_ops::waits_for(&self.db, std::slice::from_ref(&pipeline))
+            .await?
+            .remove(&pipeline.id);
+        if let Some(ahead) = ahead {
+            return Ok(Ahead::Active(ahead));
+        }
+        // A job works in the pipeline's workspace, so whoever has none, and no
+        // container written down, has nothing at work.
+        let (root, repo_id) = (self.storage_root.clone(), self.repo_id);
+        let mut at_work = run_blocking(move || workspaces::pipelines_at_work(&root, repo_id))
+            .await?
+            .context("failed to list the CI workspaces of the repository")?;
+        at_work.retain(|id| !stopped.contains(id));
+        let finished =
+            pipeline_concurrency_ops::finished_ahead_of(&self.db, &pipeline, at_work).await?;
+        for earlier in finished {
+            if let Err(left) = self.stop_leftovers_of(earlier).await {
+                return Ok(Ahead::Unstopped(earlier, left));
+            }
+            stopped.insert(earlier);
+        }
+        Ok(Ahead::Nothing(Turn::Come))
+    }
+
+    /// Stop what `earlier`, a finished pipeline of this repository, left at
+    /// work. An error says what may still be at work.
+    async fn stop_leftovers_of(&self, earlier: i64) -> Result<(), String> {
+        let lock = rg_core::ci::embedded_runners::take_to_execute(self.storage_root(), earlier)
+            .await
+            .map_err(|error| format!("it cannot be told whether its jobs have ended: {error:#}"))?
+            .ok_or_else(|| {
+                "it is still being stopped, or a process of its job outlived the server that \
+                 started it"
+                    .to_string()
+            })?;
+        let mut runner = PipelineRunner::new_with_job_timeout(
+            self.db.clone(),
+            &self.storage_root,
+            &self.repo_path,
+            earlier,
+            self.job_timeout_secs,
+        );
+        runner.repo_id = self.repo_id;
+        runner.docker_program.clone_from(&self.docker_program);
+        rg_process::work_lock::WorkLock::new(lock.file(), lock)
+            .scope(Box::pin(async {
+                let interrupted = runner
+                    .stop_recorded_containers()
+                    .await
+                    .map_err(|error| format!("{error:#}"))?;
+                // A workspace alone may be one that could not be removed when the
+                // pipeline ended, and there can be many of those.
+                if interrupted {
+                    runner.remove_workspace().await;
+                }
+                Ok::<(), String>(())
+            }))
+            .await
+    }
+
+    /// Remove the workspace of this pipeline, in which nothing works any more. A
+    /// failure costs disk space and nothing else.
+    async fn remove_workspace(&self) {
         if let Err(error) = self.cleanup_workspace().await {
             tracing::warn!(
                 pipeline_id = self.pipeline_id,
@@ -598,7 +1001,130 @@ impl PipelineRunner {
                 "failed to clean CI workspace"
             );
         }
-        result
+    }
+
+    /// Fail the whole graph with `log` in every job of it, and tell who has to
+    /// hear about it.
+    async fn fail_before_the_first_job(&self, log: &str) {
+        match pipeline_ops::fail_pipeline_chain(&self.db_write, self.pipeline_id, log).await {
+            Ok(true) => {
+                rg_core::metrics_hook::record_ci_pipeline_finished("failed");
+                self.settle_agent_run().await;
+                if let Err(hook_error) = rg_core::webhook::service::trigger_ci_status(
+                    &rg_core::db::Db::new(self.db.clone(), self.db_write.clone()),
+                    self.repo_id,
+                    self.pipeline_id,
+                    "failed",
+                )
+                .await
+                {
+                    tracing::warn!(pipeline_id = self.pipeline_id, error = %hook_error, "failed to trigger CI webhook");
+                }
+                rg_core::notification::thread::notify_ci_failed(
+                    &self.notification_pools(),
+                    self.pipeline_id,
+                );
+            }
+            Ok(false) => {}
+            Err(update_error) => {
+                tracing::error!(pipeline_id = self.pipeline_id, %update_error, "failed to mark pipeline failed after it could not be started");
+            }
+        }
+    }
+
+    /// Hand back the jobs an earlier embedded runner of this pipeline was on
+    /// when it ended without a word. This one holds the lock that runner had, so
+    /// nobody is executing them. A job of a registered runner is that runner's.
+    async fn take_back_interrupted_jobs(&self) -> Result<()> {
+        for job in pipeline_ops::list_jobs_by_pipeline(&self.db_write, self.pipeline_id).await? {
+            if job.status == "running" && job.runner_id.is_none() {
+                pipeline_ops::hand_back_active_job(&self.db_write, job.id)
+                    .await
+                    .with_context(|| format!("hand back interrupted CI job {}", job.id))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Put `reason` into the log of the first job that waits for it. Said again
+    /// on every try, it replaces itself.
+    async fn say_what_the_pipeline_waits_for(&self, reason: &str) {
+        let said = async {
+            let jobs =
+                pipeline_ops::list_jobs_by_pipeline(&self.db_write, self.pipeline_id).await?;
+            let Some(job) = jobs.iter().find(|job| job.status == "pending") else {
+                return Ok(());
+            };
+            let notice = format!("{JOB_NOTICE_PREFIX}This job is waiting: {reason}\n");
+            pipeline_ops::update_job_log(&self.db_write, job.id, &notice).await
+        }
+        .await;
+        if let Err(error) = said {
+            tracing::warn!(
+                pipeline_id = self.pipeline_id,
+                error = %format!("{error:#}"),
+                "could not write into the job's log what it is waiting for"
+            );
+        }
+    }
+
+    /// Where the containers of this pipeline's jobs are written down, beside its
+    /// workspace: like the workspace, for whoever executes the pipeline next.
+    fn containers_record_path(&self) -> std::path::PathBuf {
+        workspaces::containers_record(self.storage_root(), self.repo_id, self.pipeline_id)
+    }
+
+    /// What writes down the containers of `job_id` before they start.
+    fn containers_journal(&self, job_id: i64) -> JobContainersJournal {
+        JobContainersJournal {
+            docker_program: self.docker_program.clone(),
+            record: self.containers_record_path(),
+            runner: self.runner_id.to_string(),
+            job: self.job_container_name(job_id),
+        }
+    }
+
+    /// Make sure no container of this pipeline's jobs is running, and forget
+    /// them. An error when that cannot be shown; otherwise whether there were any.
+    ///
+    /// Without a record none was started: the record comes first, and whoever
+    /// has the pipeline's lock knows that no start is under way.
+    async fn stop_recorded_containers(&self) -> Result<bool> {
+        let path = self.containers_record_path();
+        let read = path.clone();
+        let Some(record) = run_blocking(move || read_containers_record(&read)).await?? else {
+            return Ok(false);
+        };
+        let program = self.docker_program.as_os_str();
+        // A daemon that does not know a container says the same as one that has
+        // removed it, so it has to be the daemon that ran it. This very runner
+        // knows that of its own containers, whatever the daemon tells.
+        let ours = rg_process::ci_services::identify_daemon(program).await;
+        let same = ours.as_ref().is_ok_and(|ours| {
+            record.daemon.is_shown_to_be(ours)
+                || (record.runner == self.runner_id.to_string() && record.daemon == *ours)
+        });
+        if !same {
+            anyhow::bail!(
+                "its containers ({}) were started by {}, and this server {}. Start a server that \
+                 talks to that daemon, or, if they are gone for good, delete {}",
+                record.jobs.join(", "),
+                record.daemon,
+                match ours {
+                    Ok(ours) => format!("talks to {ours}, which is not shown to be the same one"),
+                    Err(error) => format!("gets no answer from Docker ({})", error.trim()),
+                },
+                path.display()
+            );
+        }
+        rg_process::ci_services::remove_everything_of(program, &record.jobs, &record.containers)
+            .await
+            .map_err(|error| anyhow::anyhow!("its containers cannot be stopped: {error}"))?;
+        let shown = path.display().to_string();
+        run_blocking(move || std::fs::remove_file(path))
+            .await?
+            .with_context(|| format!("failed to delete {shown}"))?;
+        Ok(true)
     }
 
     async fn run_pipeline(&self) -> Result<()> {
@@ -641,9 +1167,8 @@ impl PipelineRunner {
                 pipeline_failed = true;
                 continue;
             }
-            // After a failure only a job whose `if:` asks to run then
-            // (`always()`, `failure()`) is still to be decided; a stage that
-            // holds none is skipped whole.
+            // After a failure only a job of a workflow that waits for others is
+            // still to be decided; a stage that holds none is skipped whole.
             if pipeline_failed
                 && !pipeline_ops::stage_runs_after_failure(&self.db_write, stage.id).await?
             {
@@ -746,9 +1271,9 @@ impl PipelineRunner {
 
     /// Run every runnable job in one stage in order, updating stage/job status.
     ///
-    /// Returns [`StageOutcome::Paused`] the moment a `manual` job or a job
-    /// awaiting environment approval is reached (the pipeline stops there),
-    /// [`StageOutcome::Settled`] when the pipeline was canceled mid-stage,
+    /// Returns [`StageOutcome::Paused`] when a `manual` job or a job awaiting
+    /// environment approval is all that is left of the stage (the pipeline
+    /// stops there), [`StageOutcome::Settled`] when the pipeline was canceled mid-stage,
     /// otherwise [`StageOutcome::Completed`] carrying whether the stage failed.
     ///
     /// `after_failure`: an earlier stage failed, and only a job that runs
@@ -776,28 +1301,33 @@ impl PipelineRunner {
 
         // A matrix that reads what an earlier stage's jobs left becomes its
         // variants now, before the stage's jobs are read.
-        for placeholder in
+        let matrices =
             rg_db::ops::pipeline_matrix_ops::deferred_jobs_in_stage(&self.db_write, stage.id)
-                .await?
-        {
-            // A matrix that cannot be expanded fails its placeholder and
-            // rolls the stage up; the walk below sees that like any failure,
-            // and the pipeline's own completion is this runner's to announce.
-            crate::expand_deferred_matrix(&self.db_write, &placeholder).await?;
+                .await?;
+        for placeholder in &matrices {
+            // A matrix that cannot be expanded fails its placeholder, one with
+            // nothing to run is skipped, and either rolls the stage up; the walk
+            // below sees that like any finished job, and the pipeline's own
+            // completion is this runner's to announce.
+            crate::expand_deferred_matrix(&self.db_write, placeholder).await?;
         }
         // A job that needs others is decided now that they have finished —
         // including a variant the expansion above just wrote. A skipped one
         // is walked past below like any finished job.
-        for held in rg_db::ops::pipeline_condition_ops::deferred_conditions_in_stage(
+        let held = rg_db::ops::pipeline_condition_ops::deferred_conditions_in_stage(
             &self.db_write,
             stage.id,
         )
-        .await?
-        {
-            crate::decide_deferred_condition(&self.db_write, &held).await?;
+        .await?;
+        for job in &held {
+            crate::decide_deferred_condition(&self.db_write, job).await?;
         }
 
         let mut stage_failed = false;
+        let mut gate = None;
+        // Expanding a matrix and deciding a held job park the stage at its gate
+        // like finishing a job does.
+        let mut settled_a_job = !matrices.is_empty() || !held.is_empty();
         let jobs = pipeline_ops::list_jobs_by_stage(&self.db_write, stage.id).await?;
 
         for job in &jobs {
@@ -833,41 +1363,16 @@ impl PipelineRunner {
                 );
                 return Ok(StageOutcome::Settled);
             }
-            if job.status == "manual" {
-                if !pipeline_ops::pause_embedded_stage_at_gate(
-                    &self.db_write,
-                    self.pipeline_id,
-                    stage.id,
-                    "manual",
-                )
-                .await?
-                {
-                    return Ok(StageOutcome::Settled);
+            // A gate holds the stages after this one, not the jobs beside it.
+            if matches!(job.status.as_str(), "manual" | "waiting_approval") {
+                if gate != Some("waiting_approval") {
+                    gate = Some(if job.status == "manual" {
+                        "manual"
+                    } else {
+                        "waiting_approval"
+                    });
                 }
-                tracing::info!(
-                    pipeline_id = self.pipeline_id,
-                    job_id = job.id,
-                    "Pipeline paused at manual job"
-                );
-                return Ok(StageOutcome::Paused);
-            }
-            if job.status == "waiting_approval" {
-                if !pipeline_ops::pause_embedded_stage_at_gate(
-                    &self.db_write,
-                    self.pipeline_id,
-                    stage.id,
-                    "waiting_approval",
-                )
-                .await?
-                {
-                    return Ok(StageOutcome::Settled);
-                }
-                tracing::info!(
-                    pipeline_id = self.pipeline_id,
-                    job_id = job.id,
-                    "Pipeline paused for environment approval"
-                );
-                return Ok(StageOutcome::Paused);
+                continue;
             }
             if job.status != "pending" {
                 anyhow::bail!(
@@ -888,6 +1393,7 @@ impl PipelineRunner {
                     Some(chrono::Utc::now().naive_utc()),
                 )
                 .await?;
+                settled_a_job = true;
                 continue;
             }
             // Two checks, not one. This is the cheap one: a stop already in
@@ -922,9 +1428,34 @@ impl PipelineRunner {
                     None => return Ok(StageOutcome::Settled),
                 },
             };
+            settled_a_job = true;
             if job_failed {
                 stage_failed = true;
             }
+        }
+
+        if let Some(gate) = gate {
+            // The last job of the walk to finish has already parked the stage
+            // at its gate, in its own transaction. Parking it again could undo
+            // a gate somebody has opened since.
+            if !settled_a_job
+                && !pipeline_ops::pause_embedded_stage_at_gate(
+                    &self.db_write,
+                    self.pipeline_id,
+                    stage.id,
+                    gate,
+                )
+                .await?
+            {
+                return Ok(StageOutcome::Settled);
+            }
+            tracing::info!(
+                pipeline_id = self.pipeline_id,
+                stage_id = stage.id,
+                gate,
+                "Pipeline paused at a gate"
+            );
+            return Ok(StageOutcome::Paused);
         }
 
         // The confirming write. On a stage that ran at least one job the last
@@ -1066,11 +1597,15 @@ impl PipelineRunner {
 
     /// After a successful pipeline, evaluate auto-merges and the merge queue
     /// for the head commit. These are best-effort side effects: failures are
-    /// logged, never propagated back to the pipeline result.
+    /// logged, never propagated back to the pipeline result. An agent run's
+    /// success is none about its commit and evaluates nothing.
     async fn run_success_followups(&self) -> Result<()> {
         let Some(pipeline) = pipeline_ops::get_pipeline(&self.db, self.pipeline_id).await? else {
             return Ok(());
         };
+        if !rg_core::ci::checks_the_commit(&pipeline.trigger_type) {
+            return Ok(());
+        }
 
         self.post_push_context(&self.storage_root)
             .evaluate_merges_and_spawn_hooks(&self.db, pipeline.repo_id, &pipeline.commit_sha, None)
@@ -1139,7 +1674,7 @@ impl PipelineRunner {
 
     /// Run a single job.
     ///
-    /// - If `image` is provided and Docker is available: `docker run --rm <image> sh -c <script>`
+    /// - If `image` is provided and Docker is available: `sh -c <script>` in a container of it.
     /// - If `image` is provided but Docker is NOT available: **fail** (no silent fallback).
     /// - Otherwise: `sh -c <script>` (with timeout).
     ///
@@ -1273,6 +1808,21 @@ impl PipelineRunner {
                 token_scopes,
             )
             .await?;
+        // The row says what a runner takes that decides no action itself.
+        let settled = job_context.settled_actions.clone().map(|settled| {
+            let (key, paths) = settled.cache.unzip();
+            (
+                key,
+                paths.map(|paths| serde_json::json!(paths).to_string()),
+                settled.artifact.map(|(name, paths)| {
+                    serde_json::json!({ "name": name, "paths": paths }).to_string()
+                }),
+            )
+        });
+        let (cache_key, cache_paths, artifacts) = match &settled {
+            Some((key, paths, artifact)) => (key.as_deref(), paths.as_deref(), artifact.as_deref()),
+            None => (cache_key, cache_paths, artifacts),
+        };
         let cache = cache_spec(cache_key, cache_paths, &job_environment)?;
         // A cache failure never fails the job, so the server log is the only
         // place it would otherwise appear — and the person who has to act on it
@@ -1295,16 +1845,20 @@ impl PipelineRunner {
                 &job_environment,
             ));
         }
+        let mut cache_was_there = false;
         if let Some((key, _)) = &cache {
-            if let Err(error) = self.restore_cache(key).await {
-                tracing::warn!(
-                    job_id,
-                    error = %format!("{error:#}"),
-                    "CI cache restore failed; continuing without cache"
-                );
-                cache_notices.push(format!(
-                    "CI cache restore failed; continuing without cache: {error:#}"
-                ));
+            match self.restore_cache(key).await {
+                Ok(found) => cache_was_there = found,
+                Err(error) => {
+                    tracing::warn!(
+                        job_id,
+                        error = %format!("{error:#}"),
+                        "CI cache restore failed; continuing without cache"
+                    );
+                    cache_notices.push(format!(
+                        "CI cache restore failed; continuing without cache: {error:#}"
+                    ));
+                }
             }
         }
 
@@ -1365,6 +1919,8 @@ impl PipelineRunner {
             tracing::warn!(job_id, "{}", msg);
             return Err(anyhow::anyhow!("{}", msg));
         }
+        // What the job's own actions took between its steps.
+        let taken = std::sync::Mutex::new(rg_process::ci_steps::TakenActions::default());
         let exec_future = async {
             if let Some(steps) = &steps {
                 self.run_job_steps(
@@ -1374,6 +1930,8 @@ impl PipelineRunner {
                     image,
                     &job_environment,
                     &secret_values,
+                    cache_was_there,
+                    &taken,
                 )
                 .await
             } else if let Some(img) = image {
@@ -1391,6 +1949,10 @@ impl PipelineRunner {
                     .await
             }
         };
+        let exec_future = rg_process::container_start::with_start_journal(
+            std::sync::Arc::new(self.containers_journal(job_id)),
+            exec_future,
+        );
 
         // Apply the execution timeout while independently refreshing the
         // watchdog liveness timestamp. The heartbeat future is scoped to this
@@ -1454,7 +2016,18 @@ impl PipelineRunner {
         // restores, nor publish an artifact under the name a real run uses.
         // Asked only where it matters — before a success publishes anything.
         let mut publish = matches!(result, Ok((0, _)));
-        if publish && (cache.is_some() || artifacts.is_some()) {
+        let taken = std::mem::take(&mut *taken.lock().unwrap_or_else(|held| held.into_inner()));
+        let cache = match taken.cache {
+            Some((key, paths)) => match cache_of(&key, paths, &[]) {
+                Ok(cache) => Some(cache),
+                Err(error) => {
+                    cache_notices.push(format!("CI cache was not saved: {error:#}"));
+                    None
+                }
+            },
+            None => cache,
+        };
+        if publish && (cache.is_some() || artifacts.is_some() || taken.artifact.is_some()) {
             match pipeline_ops::touch_running_job(&self.db_write, job_id).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1499,7 +2072,19 @@ impl PipelineRunner {
         // artifact nobody can find is the *point* of the job, so the notice has
         // to reach the person reading the log rather than only the server's.
         if publish {
-            match artifact_spec(artifacts) {
+            let artifact = match taken.artifact {
+                Some((name, paths)) => {
+                    let declared = crate::config::ArtifactsConfig {
+                        name: Some(name),
+                        paths,
+                    };
+                    crate::artifact_spec("", &declared)
+                        .map(Some)
+                        .map_err(|error| anyhow::anyhow!(error))
+                }
+                None => artifact_spec(artifacts),
+            };
+            match artifact {
                 Ok(Some((name, paths))) => {
                     if let Err(error) = self.publish_artifact(job_id, &name, &paths).await {
                         tracing::warn!(
@@ -1543,6 +2128,7 @@ impl PipelineRunner {
     /// The rows are put back to `pending` first: a job that was handed back
     /// or retried runs its steps again, and what the previous run reported is
     /// not this run's.
+    #[allow(clippy::too_many_arguments)]
     async fn run_job_steps(
         &self,
         job_id: i64,
@@ -1551,6 +2137,8 @@ impl PipelineRunner {
         image: Option<&str>,
         job_environment: &[(String, String)],
         secret_values: &[String],
+        cache_was_there: bool,
+        taken: &std::sync::Mutex<rg_process::ci_steps::TakenActions>,
     ) -> Result<(i32, String)> {
         // What the jobs it needs left — they ran in earlier stages, so their
         // rows are settled by now.
@@ -1607,6 +2195,7 @@ impl PipelineRunner {
                 .storage_root()
                 .join(crate::actions::ACTION_ARCHIVES_DIR),
         };
+        let caches = ServerCaches { runner: self };
         let tool_cache = self
             .storage_root()
             .join(TOOL_CACHE_DIR)
@@ -1614,26 +2203,36 @@ impl PipelineRunner {
         if let Err(error) = std::fs::create_dir_all(&tool_cache) {
             tracing::warn!(job_id, %error, "could not create the repository's tool cache");
         }
+        // Steps on the host outlive a killed server. A container is stopped by
+        // the next one (`stop_recorded_containers`): only the client that starts
+        // it holds the lock, the ones that run the steps in it may go.
+        let held = image.is_none().then(pipeline_lock_file).flatten();
+        let workspace = self.workspace_path();
+        let outputs = job_context.outputs_with_env();
         let run = rg_process::ci_steps::run_job_steps(
             steps,
             job_environment,
-            &self.workspace_path(),
+            &workspace,
             image,
             Some(services),
             &mask,
             &needs,
-            &job_context.outputs,
+            &outputs,
             job_context.secrets.as_ref(),
             rg_process::ci_steps::JobSupport {
                 actions: Some(&archives),
+                built_in: &job_context.actions,
+                caches: Some(&caches),
+                cache_was_there,
                 tool_cache: tool_cache.is_dir().then_some(tool_cache.as_path()),
             },
             &mut reporter,
-        )
-        .await;
-        // A job's outputs are what the jobs after it read, and only a job that
-        // succeeded leaves them — the needing jobs never start otherwise.
-        if run.exit_code == 0 && !job_context.outputs.is_empty() {
+        );
+        let run = rg_process::with_file_held_by_children(held, Box::pin(run)).await;
+        *taken.lock().unwrap_or_else(|held| held.into_inner()) = run.taken;
+        // A job's outputs are what the jobs after it read, however it ended: one
+        // that runs after a failure may ask what the failed job had found out.
+        if !job_context.outputs.is_empty() {
             let outputs =
                 serde_json::to_string(&run.outputs).context("serialize the job's outputs")?;
             rg_db::ops::pipeline_step_ops::record_job_outputs(&self.db_write, job_id, &outputs)
@@ -1682,10 +2281,12 @@ impl PipelineRunner {
             c
         };
 
-        let output = self
-            .output_with_live_log(job_id, &mut cmd, secret_values)
-            .await
-            .context("failed to spawn job process")?;
+        let output = rg_process::with_file_held_by_children(
+            pipeline_lock_file(),
+            self.output_with_live_log(job_id, &mut cmd, secret_values),
+        )
+        .await
+        .context("failed to spawn job process")?;
 
         Ok((output.status.code().unwrap_or(-1), output.log()))
     }
@@ -1718,7 +2319,7 @@ impl PipelineRunner {
 
     /// Execute script inside a Docker container.
     ///
-    /// Uses `docker run --rm` with the specified image.
+    /// Uses a container of the specified image that is removed when it ends.
     /// The repo working directory is mounted as a volume.
     /// If Docker is unavailable, the job **fails** — no silent fallback to local.
     async fn run_job_docker(
@@ -1751,6 +2352,9 @@ impl PipelineRunner {
             ));
         }
 
+        // What a killed server on this machine left behind goes first.
+        rg_process::ci_services::sweep_orphans(self.docker_program.as_os_str()).await;
+
         // Generate a unique container name
         let container_name = self.job_container_name(job_id);
         // Who the job runs as depends on the daemon: on a rootless one this
@@ -1782,7 +2386,7 @@ impl PipelineRunner {
         let proxy = egress.as_ref().map(|_| rg_process::egress::proxy_url());
 
         // The image is found or pulled with the operator's credentials, then
-        // `docker run` starts its ID with the job's variables. The hardening,
+        // the container is created from its ID with the job's variables. The hardening,
         // the mount and the environment rules are shared with the external
         // runner, see `rg_process::docker_job`.
         let prepared = match rg_process::docker_job::prepare(
@@ -1816,6 +2420,12 @@ impl PipelineRunner {
                 }
                 return Ok((unavailable.exit_code, unavailable.log));
             }
+            Err(rg_process::docker_job::PrepareFailed::NotStarted(not_started)) => {
+                if let Some(started) = egress {
+                    started.stop().await;
+                }
+                return Ok((not_started.exit_code, not_started.log));
+            }
         };
         let mut command = prepared.command;
         let output = self
@@ -1828,12 +2438,12 @@ impl PipelineRunner {
         if let Some(started) = egress {
             started.stop().await;
         }
-        let output = output.context("failed to spawn docker run")?;
+        let output = output.context("failed to spawn docker start")?;
 
         let exit_code = output.status.code().unwrap_or(-1);
         let mut log = output.log();
 
-        // If docker run itself failed (e.g. image not found), provide a clear message
+        // A container that ended without a word still gets a line in the log.
         if exit_code != 0 && log.is_empty() {
             log = format!(
                 "Docker container exited with code {} (no output)",
@@ -1966,6 +2576,9 @@ impl PipelineRunner {
             secret_values.extend(credentials.masked);
             egress = Some(credentials.egress);
         }
+        // After everything a repository can store, so a service and a step
+        // rebuild the same text from what was sealed.
+        env.insert(rg_core::ci::DOLLAR_PLACEHOLDER.into(), "$".into());
         if let Ok(path) = std::env::var("PATH") {
             env.insert("PATH".into(), path);
         }
@@ -1990,6 +2603,7 @@ impl PipelineRunner {
     async fn settle_agent_run(&self) {
         if let Err(error) = rg_core::agent::run::pipeline_settled(
             &rg_core::db::Db::new(self.db.clone(), self.db_write.clone()),
+            &self.storage_root,
             self.pipeline_id,
         )
         .await
@@ -2043,10 +2657,7 @@ impl PipelineRunner {
     }
 
     fn workspace_path(&self) -> std::path::PathBuf {
-        self.storage_root()
-            .join("_ci_workspaces")
-            .join(self.repo_id.to_string())
-            .join(self.pipeline_id.to_string())
+        workspaces::workspace(self.storage_root(), self.repo_id, self.pipeline_id)
     }
 
     async fn prepare_workspace(&self) -> Result<()> {
@@ -2055,7 +2666,7 @@ impl PipelineRunner {
             .context("pipeline not found while preparing workspace")?;
         let repo_path = self.repo_path.clone();
         let workspace = self.workspace_path();
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        run_blocking(move || -> Result<()> {
             if workspace.exists() {
                 std::fs::remove_dir_all(&workspace).with_context(|| {
                     format!(
@@ -2081,10 +2692,16 @@ impl PipelineRunner {
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             let workspace_text = workspace.to_string_lossy().into_owned();
+            // A process killed with the workspace in place left it registered:
+            // git refuses to add a registered path again unless told `--force`,
+            // and twice when the kill landed inside `worktree add` itself,
+            // which holds its registration locked until the checkout is done.
             let output = gateway.run(
                 &[
                     "worktree",
                     "add",
+                    "--force",
+                    "--force",
                     "--detach",
                     &workspace_text,
                     &pipeline.commit_sha,
@@ -2105,23 +2722,7 @@ impl PipelineRunner {
     async fn cleanup_workspace(&self) -> Result<()> {
         let repo_path = self.repo_path.clone();
         let workspace = self.workspace_path();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let gateway = rg_git::cli_gateway::global_gateway()
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            let workspace_text = workspace.to_string_lossy().into_owned();
-            let output = gateway.run(
-                &["worktree", "remove", "--force", &workspace_text],
-                Some(&repo_path),
-            )?;
-            if !output.success() && workspace.exists() {
-                std::fs::remove_dir_all(&workspace).with_context(|| {
-                    format!("failed to remove CI workspace `{}`", workspace.display())
-                })?;
-            }
-            Ok(())
-        })
-        .await?
+        run_blocking(move || workspaces::remove(&repo_path, &workspace)).await?
     }
 
     /// Where this repository's cache archives live.
@@ -2135,15 +2736,16 @@ impl PipelineRunner {
     }
 
     /// Restore `key` from this pipeline's ref, or else from the default
-    /// branch — never from another branch (card_b7a25458b98b).
-    async fn restore_cache(&self, key: &str) -> Result<()> {
+    /// branch — never from another branch (card_b7a25458b98b). Whether either
+    /// had one.
+    async fn restore_cache(&self, key: &str) -> Result<bool> {
         let scope = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id).await?;
         for key_hash in scope.restore_hashes(key) {
             if self.restore_cache_entry(&key_hash).await? {
-                break;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Restore the entry stored under `key_hash`; `false` when there is none
@@ -2382,7 +2984,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    tokio::task::spawn_blocking(operation)
+    run_blocking(operation)
         .await
         .with_context(|| format!("{what} blocking task failed"))?
 }
@@ -2494,6 +3096,14 @@ impl rg_process::ci_steps::StepReporter for DbStepReporter<'_> {
             log: Some(&result.log),
         })
         .await;
+    }
+
+    /// The embedded runner settles the job itself, once it has its result.
+    fn job_ended(
+        &mut self,
+        _exit_code: i32,
+        _outputs: &std::collections::BTreeMap<String, String>,
+    ) {
     }
 }
 
@@ -2648,17 +3258,20 @@ fn cache_spec(
     let (Some(key), Some(paths)) = (key, paths) else {
         return Ok(None);
     };
-    let mut key = key.to_owned();
-    for (name, value) in environment {
-        key = key
-            .replace(&format!("${{{name}}}"), value)
-            .replace(&format!("${name}"), value);
-    }
+    let paths = serde_json::from_str(paths).context("invalid stored CI cache paths")?;
+    cache_of(key, paths, environment).map(Some)
+}
+
+/// The cache `key` names in `environment`, with the paths kept under it.
+fn cache_of(
+    key: &str,
+    paths: Vec<String>,
+    environment: &[(String, String)],
+) -> Result<(String, Vec<String>)> {
+    let key = rg_process::cache_key::fill_cache_key(key, environment);
     if key.is_empty() || key.len() > 512 {
         anyhow::bail!("CI cache key must contain 1-512 bytes");
     }
-    let paths: Vec<String> =
-        serde_json::from_str(paths).context("invalid stored CI cache paths")?;
     if paths.is_empty() || paths.len() > 64 {
         anyhow::bail!("CI cache requires 1-64 paths");
     }
@@ -2677,7 +3290,7 @@ fn cache_spec(
             anyhow::bail!("CI cache path must stay within the workspace: {path}");
         }
     }
-    Ok(Some((key, paths)))
+    Ok((key, paths))
 }
 
 fn is_reserved_ci_variable(name: &str) -> bool {
@@ -2758,6 +3371,26 @@ mod tests {
             );
         }
         release_thread.join().expect("release thread joins");
+    }
+
+    /// W5B-RR2: a blocking step that works on the pipeline takes its lock along.
+    /// One handed to the runtime directly would go on without it, so there is
+    /// none in this file.
+    #[test]
+    fn no_blocking_step_leaves_the_pipelines_lock_behind() {
+        let source = include_str!("runner.rs");
+        for function in ["prepare_workspace", "cleanup_workspace"] {
+            let steps =
+                rust_source::production_function_call_sites(source, function, &["run_blocking"]);
+            assert_eq!(steps.len(), 1, "{function}: {steps:?}");
+        }
+        let production = rust_source::production_rust_code_only(source);
+        for direct in ["spawn_blocking", "tokio::fs::"] {
+            assert!(
+                !production.contains(direct),
+                "`{direct}` in the runner does not hold the pipeline's lock"
+            );
+        }
     }
 
     /// A green helper test is not enough: every production archive phase must
@@ -3149,6 +3782,104 @@ mod tests {
             .unwrap();
         assert_eq!(cache.0, "build-abc123");
         assert!(cache_spec(Some("bad"), Some(r#"["../outside"]"#), &env).is_err());
+    }
+
+    /// card_787f94d4f679: `$NAME` and `${NAME}` give one key. `$CI` used to be
+    /// filled into the start of `$CI_COMMIT_SHA`, so every commit shared the
+    /// cache `true_COMMIT_SHA`. The external runner's half is
+    /// `rg_runner::executor`, `a_cache_key_names_whole_variables`.
+    #[test]
+    fn a_cache_key_names_whole_variables() {
+        let env = [
+            ("CI", "true"),
+            ("CI_COMMIT_SHA", "abc123"),
+            ("DEPS", "of-$CI-${CI}"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        for (template, expected) in [
+            ("deps-$CI_COMMIT_SHA", "deps-abc123"),
+            ("deps-${CI_COMMIT_SHA}", "deps-abc123"),
+            ("$CI/$CI_COMMIT_SHA-$CI", "true/abc123-true"),
+            // What a variable holds is text, not a template.
+            ("$DEPS", "of-$CI-${CI}"),
+            ("${DEPS}", "of-$CI-${CI}"),
+            // No such variable, or no name at all: the text as written.
+            ("$CI_COMMIT/${CI_COMMIT}", "$CI_COMMIT/${CI_COMMIT}"),
+            ("5$ $$ ${CI", "5$ $$ ${CI"),
+        ] {
+            let (key, _) = cache_spec(Some(template), Some(r#"["target"]"#), &env)
+                .unwrap()
+                .unwrap();
+            assert_eq!(key, expected, "{template}");
+        }
+    }
+
+    /// card_787f94d4f679: a server killed with `kill -9` never took its worktree
+    /// back, so git still has it registered when the next process runs the job
+    /// again. `git worktree add` refused that path, and the recovered pipeline
+    /// failed before its first job. Killed inside `git worktree add` itself, the
+    /// registration is locked as well.
+    #[tokio::test]
+    async fn a_job_runs_again_after_the_server_was_killed_with_its_workspace_in_place() {
+        for (slug, during_the_checkout) in [("killed-job", false), ("killed-checkout", true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let (runner, db, job) =
+                runner_with_one_job(temp.path(), slug, "cat README.md", None, 60).await;
+
+            // The first process: its workspace is in place, its job runs, and
+            // nothing after that happens.
+            runner.prepare_workspace().await.unwrap();
+            assert!(
+                rg_db::ops::pipeline_ops::start_job_if_active(&db, job.id, None)
+                    .await
+                    .unwrap()
+            );
+            if during_the_checkout {
+                let registered = std::fs::read_dir(runner.repo_path.join(".git/worktrees"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect::<Vec<_>>();
+                assert_eq!(registered.len(), 1, "{registered:?}");
+                std::fs::write(registered[0].join("locked"), "initializing").unwrap();
+            }
+
+            // The next process: `recover_one_pipeline` hands the job back and
+            // resumes the pipeline.
+            rg_db::ops::pipeline_ops::hand_back_active_job(&db, job.id)
+                .await
+                .unwrap();
+            runner
+                .run()
+                .await
+                .unwrap_or_else(|error| panic!("{slug}: {error:#}"));
+
+            let finished = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(finished.status, "success", "{slug}: {:?}", finished.log);
+            assert!(
+                finished
+                    .log
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("workspace"),
+                "{slug}: {:?}",
+                finished.log
+            );
+            let left = rg_git::cli_gateway::global_gateway()
+                .as_ref()
+                .unwrap()
+                .run(
+                    &["worktree", "list", "--porcelain"],
+                    Some(&runner.repo_path),
+                )
+                .unwrap()
+                .stdout_str()
+                .matches("worktree ")
+                .count();
+            assert_eq!(left, 1, "{slug}: a workspace outlived its run");
+        }
     }
 
     /// A `PipelineRunner` wired to a migrated throwaway database and a repo
@@ -3825,6 +4556,54 @@ mod tests {
         runner
     }
 
+    /// card_201c1acaec2e: `PLOMBIR_GIT_DOLLAR` is how a `$` of somebody's text
+    /// reaches a service and a step, so it is the runner's own whatever the
+    /// repository holds under that name. A secret and a job variable stored
+    /// before the name was reserved neither replace it nor stop the job.
+    #[tokio::test]
+    async fn nothing_a_repository_stores_replaces_the_runners_dollar() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut runner = cache_runner(temp.path()).await;
+        let encryption_key = "runner-at-rest-encryption-key";
+        runner.set_encryption_key(encryption_key.into());
+        let owner = rg_db::ops::repo_ops::find_by_id(&runner.db, runner.repo_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_id;
+        let encrypted = rg_core::auth::encryption::encrypt(
+            "stored-before",
+            &rg_core::auth::encryption::derive_key(encryption_key),
+        )
+        .unwrap();
+        rg_db::ops::ci_secret_ops::upsert(
+            &runner.db,
+            runner.repo_id,
+            None,
+            "PLOMBIR_GIT_DOLLAR",
+            &encrypted,
+            owner,
+        )
+        .await
+        .unwrap();
+        let named = std::collections::BTreeSet::from(["PLOMBIR_GIT_DOLLAR".to_string()]);
+        for (variables, scope) in [
+            (None, None),
+            (Some(r#"{"PLOMBIR_GIT_DOLLAR":"mine"}"#), Some(&named)),
+        ] {
+            let (env, _, _, _) = runner
+                .job_environment(None, variables, None, scope, DEFAULT_CI_TOKEN_SCOPES)
+                .await
+                .unwrap();
+            let dollars: Vec<&str> = env
+                .iter()
+                .filter(|(name, _)| name == "PLOMBIR_GIT_DOLLAR")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(dollars, ["$"], "{variables:?}");
+        }
+    }
+
     /// card_b7a25458b98b: a branch cannot poison the cache the default
     /// branch restores. A job on `feature` saving `build-main` writes only
     /// `feature`'s entry; `main` restoring the same key finds nothing of it.
@@ -3878,6 +4657,954 @@ mod tests {
                 .as_deref(),
             Some("built on main")
         );
+    }
+
+    /// The lock a pipeline is worked on under, taken as another server that
+    /// shares this storage takes it.
+    fn worked_on_elsewhere(runner: &PipelineRunner) -> std::fs::File {
+        let directory = runner.storage_root.join(".locks");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file =
+            std::fs::File::create(directory.join(format!("pipeline-{}.lock", runner.pipeline_id)))
+                .unwrap();
+        file.try_lock().expect("nobody else works on it");
+        file
+    }
+
+    /// W5B-R3: the workspace belongs to whoever is executing the pipeline.
+    /// A second runner used to delete it and start the job beside the first.
+    #[tokio::test]
+    async fn a_pipeline_worked_on_elsewhere_keeps_its_workspace_and_waits() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runner, db, job) =
+            runner_with_one_job(temp.path(), "shared-storage", "cat README.md", None, 60).await;
+        runner.prepare_workspace().await.unwrap();
+        let unpublished = runner.workspace_path().join("built-so-far");
+        std::fs::write(&unpublished, "by the other server").unwrap();
+
+        let held = worked_on_elsewhere(&runner);
+        let mut second = tokio::spawn(async move { runner.run().await });
+        match tokio::time::timeout(std::time::Duration::from_secs(1), &mut second).await {
+            Err(_still_waiting) => {}
+            Ok(Ok(ended)) => {
+                panic!("the runner went on beside the one that holds the pipeline: {ended:?}")
+            }
+            Ok(Err(died)) => panic!("the runner task died instead of waiting: {died}"),
+        }
+        assert!(unpublished.exists(), "the live workspace was deleted");
+        let waiting = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiting.status, "pending");
+
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(30), second)
+            .await
+            .expect("the pipeline is free, and nobody took it")
+            .unwrap()
+            .unwrap();
+        let finished = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.status, "success", "{:?}", finished.log);
+    }
+
+    /// W5B-R3 with a real `kill -9`: the server is a process of its own, and
+    /// the shell it started for the job is not killed with it. The next server
+    /// neither deletes that shell's workspace nor runs the job beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_that_outlived_its_killed_server_is_not_run_beside_itself() {
+        const SERVER: &str = "PLOMBIR_CI_KILLED_SERVER";
+        const SLUG: &str = "outlived";
+
+        if let Some(root) = std::env::var_os(SERVER) {
+            // The server that is about to be killed.
+            let root = std::path::PathBuf::from(root);
+            let script = format!(
+                "echo start >> '{0}/journal'\n\
+                 : > unpublished\n\
+                 echo $$ > '{0}/job.pid.new' && mv '{0}/job.pid.new' '{0}/job.pid'\n\
+                 while [ -d '{0}' ] && [ ! -e '{0}/go' ]; do sleep 0.05; done\n\
+                 [ -e unpublished ] && echo kept >> '{0}/journal'\n\
+                 echo end >> '{0}/journal'",
+                root.display()
+            );
+            let (runner, _db, _job) = runner_with_one_job(&root, SLUG, &script, None, 300).await;
+            runner.run().await.unwrap();
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let journal = || std::fs::read_to_string(temp.path().join("journal")).unwrap_or_default();
+        let pid_file = temp.path().join("job.pid");
+        let _cleanup = RecordedPidCleanup(vec![pid_file.clone()]);
+        let mut server = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runner::tests::a_job_that_outlived_its_killed_server_is_not_run_beside_itself",
+            ])
+            .env(SERVER, temp.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !pid_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the job never started: {:?}",
+                server.try_wait()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert!(
+            process_is_alive(recorded_pid(&pid_file)),
+            "the job died with its server, so there is nothing to test"
+        );
+
+        // The next server, as `recover_one_pipeline` resumes the pipeline.
+        let db = rg_db::connect_with_pool(
+            &format!("sqlite://{}?mode=rwc", temp.path().join("ci.db").display()),
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            rg_db::DEFAULT_IDLE_TIMEOUT_SECS,
+            rg_db::DEFAULT_MAX_CONNECTIONS,
+        )
+        .await
+        .unwrap();
+        let pipeline = rg_db::ops::pipeline_ops::find_interrupted_pipelines(
+            &db,
+            chrono::Utc::now().naive_utc(),
+        )
+        .await
+        .unwrap()
+        .remove(0);
+        let job = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline.id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(job.status, "running");
+        assert!(rg_db::ops::pipeline_ops::hand_back_active_job(&db, job.id)
+            .await
+            .unwrap());
+        let mut runner = PipelineRunner::new_local_only(
+            db.clone(),
+            &temp.path().join("repos"),
+            &temp.path().join(format!("repos/{SLUG}/{SLUG}.git")),
+            pipeline.id,
+        );
+        runner.set_repo_id(pipeline.repo_id);
+        runner.set_allow_host_runner(true);
+        let mut next = tokio::spawn(async move { runner.run().await });
+        match tokio::time::timeout(std::time::Duration::from_secs(1), &mut next).await {
+            Err(_still_waiting) => {}
+            Ok(Ok(ended)) => {
+                panic!("the next server did not wait for the job that is still running: {ended:?}")
+            }
+            Ok(Err(died)) => panic!("the runner task died instead of waiting: {died}"),
+        }
+        assert_eq!(journal(), "start\n", "the job was run beside itself");
+
+        std::fs::write(temp.path().join("go"), "").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), next)
+            .await
+            .expect("the job that outlived its server is gone")
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal(), "start\nkept\nend\n".repeat(2));
+        let finished = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.status, "success", "{:?}", finished.log);
+    }
+
+    /// Make `git worktree add` in `repository`, one with a work tree of its own,
+    /// last until `<root>/go` exists. The hook runs inside it, and says that it
+    /// does in `<root>/checkout.pid`.
+    #[cfg(unix)]
+    fn slow_checkout(root: &std::path::Path, repository: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let hooks = repository.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\n\
+                 echo $$ > '{0}/checkout.pid.new' && mv '{0}/checkout.pid.new' '{0}/checkout.pid'\n\
+                 while [ -d '{0}' ] && [ ! -e '{0}/go' ]; do sleep 0.05; done\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Whether another server could take the pipeline that is executed under
+    /// the lock at `path`.
+    #[cfg(unix)]
+    fn pipeline_is_free(path: &std::path::Path) -> bool {
+        match std::fs::File::open(path).unwrap().try_lock() {
+            Ok(()) => true,
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(error)) => panic!("{}: {error}", path.display()),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// W5B-RR2: aborting the runner does not stop the thread that is making the
+    /// workspace, nor the git it started. The lock was given back at once, and
+    /// the next runner deleted the directory git was still writing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_checkout_that_outlived_its_runner_keeps_the_pipeline() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runner, _db, _job) =
+            runner_with_one_job(temp.path(), "aborted-checkout", "true", None, 60).await;
+        slow_checkout(temp.path(), &runner.repo_path);
+        let lock = runner
+            .storage_root
+            .join(format!(".locks/pipeline-{}.lock", runner.pipeline_id));
+        let checkout = temp.path().join("checkout.pid");
+        let _cleanup = RecordedPidCleanup(vec![checkout.clone()]);
+
+        let server = tokio::spawn(async move { runner.run().await });
+        wait_until("the checkout never began", || checkout.exists()).await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+
+        assert!(process_is_alive(recorded_pid(&checkout)));
+        assert!(
+            !pipeline_is_free(&lock),
+            "the pipeline was given away while its workspace was being made"
+        );
+        std::fs::write(temp.path().join("go"), "").unwrap();
+        wait_until("the checkout is over, and its lock is not", || {
+            pipeline_is_free(&lock)
+        })
+        .await;
+    }
+
+    /// W5B-RR2 with a real `kill -9`: the git that makes the workspace is not
+    /// killed with its server, and it held no lock.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_checkout_that_outlived_its_killed_server_keeps_the_pipeline() {
+        const SERVER: &str = "PLOMBIR_CI_KILLED_CHECKOUT";
+
+        if let Some(root) = std::env::var_os(SERVER) {
+            // The server that is about to be killed.
+            let root = std::path::PathBuf::from(root);
+            let (runner, _db, _job) =
+                runner_with_one_job(&root, "killed-checkout", "true", None, 300).await;
+            slow_checkout(&root, &runner.repo_path);
+            runner.run().await.unwrap();
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout.pid");
+        let _cleanup = RecordedPidCleanup(vec![checkout.clone()]);
+        let mut server = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runner::tests::a_checkout_that_outlived_its_killed_server_keeps_the_pipeline",
+            ])
+            .env(SERVER, temp.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until("the checkout never began", || checkout.exists()).await;
+        server.kill().unwrap();
+        server.wait().unwrap();
+
+        assert!(
+            process_is_alive(recorded_pid(&checkout)),
+            "the checkout died with its server, so there is nothing to test"
+        );
+        let locks = std::fs::read_dir(temp.path().join("repos/.locks")).unwrap();
+        let lock = locks
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().contains("pipeline-"))
+            .expect("the pipeline was executed without a lock");
+        assert!(
+            !pipeline_is_free(&lock),
+            "the pipeline was given away while its workspace was being made"
+        );
+        std::fs::write(temp.path().join("go"), "").unwrap();
+        wait_until("the checkout is over, and its lock is not", || {
+            pipeline_is_free(&lock)
+        })
+        .await;
+    }
+
+    /// A Docker daemon whose containers outlive the client that started them:
+    /// the first one runs until it is removed, every later one ends at once.
+    /// `calls` lists the names of what started and what was removed, in order.
+    ///
+    /// The daemon says it is whatever `daemon` holds, and that it is reached at
+    /// what `address` holds. With `silent` there it does not tell who it is, and
+    /// says nothing at all when it is asked once more. When the first container
+    /// starts, `record` gets what the runner has written down and `descriptors`
+    /// the files the client has open.
+    #[cfg(unix)]
+    fn daemon_that_keeps_containers(root: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::create_dir_all(root.join("containers")).unwrap();
+        std::fs::write(root.join("daemon"), "first-host").unwrap();
+        let program = root.join("docker-fixture");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+state=$(dirname "$0")
+create() {
+  while [ "$1" != --name ]; do shift; done
+  echo created >> "$state/created"
+  id=$(printf '%064d' "$(wc -l < "$state/created")")
+  echo "$2" > "$state/containers/$id"
+}
+start() {
+  if [ ! -e "$state/record" ]; then
+    cat "$state"/../repos/_ci_workspaces/*/*.containers > "$state/record"
+    ls -l "/proc/$$/fd" > "$state/descriptors"
+  fi
+  echo "start $(cat "$state/containers/$1")" >> "$state/calls"
+  if [ ! -e "$state/again" ]; then
+    : > "$state/again"
+    exec sleep 300
+  fi
+  rm -f "$state/containers/$1"
+  echo built
+}
+# Whether the container $1 is what the option $2 of `ps` or `rm` means.
+meant() {
+  name=$(cat "$state/containers/$1")
+  case "$2" in
+    name=^*) case "$name" in "${2#name=^}"*) return 0 ;; esac ;;
+    id=*) [ "${2#id=}" = "$1" ] && return 0 ;;
+    *) [ "$2" = "$1" ] || [ "$2" = "$name" ] && return 0 ;;
+  esac
+  return 1
+}
+case "$1" in
+  info)
+    case "$*" in
+      *ID*)
+        if [ -e "$state/silent" ]; then
+          : > "$state/asked"
+          exit 1
+        fi
+        cat "$state/daemon"
+        ;;
+      info)
+        [ -e "$state/asked" ] && rm "$state/asked" && exit 1
+        ;;
+    esac
+    exit 0
+    ;;
+  context)
+    cat "$state/address"
+    ;;
+  image)
+    echo sha256:5555555555555555555555555555555555555555555555555555555555555555
+    ;;
+  ps | rm)
+    command=$1
+    for file in "$state"/containers/*; do
+      [ -e "$file" ] || continue
+      id=$(basename "$file")
+      for option in "$@"; do
+        [ -e "$file" ] && meant "$id" "$option" || continue
+        if [ "$command" = ps ]; then
+          echo "$id"
+        else
+          echo "rm $(cat "$file")" >> "$state/calls"
+          rm "$file"
+        fi
+      done
+    done
+    exit 0
+    ;;
+  create)
+    create "$@"
+    echo "$id"
+    ;;
+  start)
+    for id in "$@"; do :; done
+    start "$id"
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    /// A job in a container, whose server is gone without a word while the
+    /// daemon goes on with the container; and the runner of the next server.
+    #[cfg(unix)]
+    async fn container_that_outlived_its_server(
+        temp: &std::path::Path,
+        slug: &str,
+        daemon: &str,
+    ) -> (
+        PipelineRunner,
+        rg_db::DatabaseConnection,
+        rg_db::entities::pipeline_job::Model,
+        std::path::PathBuf,
+    ) {
+        let docker = temp.join("fake-docker");
+        let program = daemon_that_keeps_containers(&docker);
+        std::fs::write(docker.join("daemon"), daemon).unwrap();
+        std::fs::write(docker.join("address"), "unix:///run/first.sock").unwrap();
+        let (mut first, db, job) =
+            runner_with_one_job(temp, slug, "make", Some("fixture:success"), 300).await;
+        first.set_docker_program(&program);
+        let mut next = PipelineRunner::new(
+            db.clone(),
+            &first.storage_root,
+            &first.repo_path,
+            first.pipeline_id,
+        );
+        next.set_repo_id(first.repo_id);
+        next.set_docker_program(&program);
+
+        let started = docker.join("again");
+        let server = tokio::spawn(async move { first.run().await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the container never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert!(rg_db::ops::pipeline_ops::hand_back_active_job(&db, job.id)
+            .await
+            .unwrap());
+        (next, db, job, docker)
+    }
+
+    /// W5B-R3: a container belongs to the daemon, so it outlives the server
+    /// that started it. It is stopped before its job runs again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_container_that_outlived_its_server_is_removed_before_the_job_runs_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let (next, db, job, docker) =
+            container_that_outlived_its_server(temp.path(), "outlived-container", "first-host")
+                .await;
+        next.run().await.unwrap();
+
+        let calls = std::fs::read_to_string(docker.join("calls")).unwrap();
+        let calls: Vec<&str> = calls.lines().collect();
+        let first = calls[0].strip_prefix("start ").unwrap();
+        let second = calls.last().unwrap().strip_prefix("start ").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            calls,
+            [
+                format!("start {first}"),
+                format!("rm {first}"),
+                format!("start {second}")
+            ]
+        );
+        let finished = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.status, "success", "{:?}", finished.log);
+    }
+
+    /// The container may run under a daemon this server does not talk to — the
+    /// other of two hosts on one storage. Nothing here can say it has stopped,
+    /// so its job is not run again and its workspace stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_container_of_another_daemon_keeps_its_job_from_running_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let (next, db, job, docker) =
+            container_that_outlived_its_server(temp.path(), "other-daemon", "first-host").await;
+        std::fs::write(docker.join("daemon"), "second-host").unwrap();
+        let workspace = next.workspace_path();
+        assert!(workspace.exists());
+
+        let refused = next.run().await;
+
+        let calls = std::fs::read_to_string(docker.join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 1, "the job ran again: {calls}");
+        let refused = format!("{:#}", refused.expect_err("the pipeline did not go on"));
+        assert!(refused.contains("first-host"), "{refused}");
+        assert!(workspace.exists());
+        let waiting = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiting.status, "pending");
+        let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&db, next.pipeline_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pipeline.status, "running");
+    }
+
+    /// W5B-RR3: a daemon that gives no ID is known by its address alone. Another
+    /// one, asked for the container, says that there is none, and that was taken
+    /// for its end.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_container_of_a_nameless_daemon_elsewhere_keeps_its_job_from_running_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let (next, db, job, docker) =
+            container_that_outlived_its_server(temp.path(), "nameless-daemon", "").await;
+        let workspace = next.workspace_path();
+        let calls = || std::fs::read_to_string(docker.join("calls")).unwrap();
+
+        std::fs::write(docker.join("address"), "unix:///run/second.sock").unwrap();
+        let refused = next.run().await;
+        assert_eq!(calls().lines().count(), 1, "the job ran again: {}", calls());
+        let refused = format!("{:#}", refused.expect_err("the pipeline did not go on"));
+        assert!(refused.contains("/run/first.sock"), "{refused}");
+        assert!(workspace.exists());
+
+        // The daemon that has the container is asked, and it goes on.
+        std::fs::write(docker.join("address"), "unix:///run/first.sock").unwrap();
+        next.run().await.unwrap();
+        assert_eq!(calls().lines().count(), 3, "{}", calls());
+        let finished = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.status, "success", "{:?}", finished.log);
+    }
+
+    /// W5B-RR3: when a container starts, its ID is written down already, and
+    /// the client that starts it holds the pipeline's lock. The record used to
+    /// hold a name, and a client that outlived its server could start the
+    /// container after the next one had found none.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_container_starts_written_down_and_under_the_pipelines_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let (next, _db, _job, docker) =
+            container_that_outlived_its_server(temp.path(), "written-down", "first-host").await;
+
+        let record = std::fs::read_to_string(docker.join("record")).unwrap();
+        assert!(record.contains(&format!("{:064}", 1)), "{record}");
+        assert!(record.contains("first-host"), "{record}");
+        let descriptors = std::fs::read_to_string(docker.join("descriptors")).unwrap();
+        let lock = format!("pipeline-{}.lock", next.pipeline_id);
+        assert!(descriptors.contains(&lock), "{descriptors}");
+    }
+
+    /// W5B-RR3: a daemon that would not say who it is had its container started
+    /// all the same, with nothing written down for the next server.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_container_nobody_could_find_again_is_not_started() {
+        let temp = tempfile::tempdir().unwrap();
+        let docker = temp.path().join("fake-docker");
+        let program = daemon_that_keeps_containers(&docker);
+        std::fs::write(docker.join("silent"), "").unwrap();
+        std::fs::write(docker.join("again"), "").unwrap();
+        let (mut runner, db, job) = runner_with_one_job(
+            temp.path(),
+            "silent-daemon",
+            "make",
+            Some("fixture:success"),
+            60,
+        )
+        .await;
+        runner.set_docker_program(&program);
+
+        runner.run().await.unwrap();
+
+        let calls = std::fs::read_to_string(docker.join("calls")).unwrap_or_default();
+        assert!(!calls.contains("start "), "{calls}");
+        let failed = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.status, "failed");
+        let log = failed.log.unwrap_or_default();
+        assert!(log.contains("which Docker daemon"), "{log}");
+    }
+
+    /// One more pipeline of one job, in the repository `other` works in, and the
+    /// runner it gets.
+    #[cfg(unix)]
+    async fn another_pipeline(
+        db: &rg_db::DatabaseConnection,
+        other: &PipelineRunner,
+        script: &str,
+        image: Option<&str>,
+    ) -> (PipelineRunner, rg_db::entities::pipeline_job::Model) {
+        let commit = pipeline_ops::get_pipeline(db, other.pipeline_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit_sha;
+        let pipeline = pipeline_ops::create_pipeline(
+            db,
+            other.repo_id,
+            &commit,
+            "refs/heads/main",
+            "manual",
+            None,
+        )
+        .await
+        .unwrap();
+        let stage = pipeline_ops::create_stage(db, pipeline.id, "test", 0)
+            .await
+            .unwrap();
+        let job = pipeline_ops::create_job(
+            db,
+            stage.id,
+            "next-in-group",
+            script,
+            image,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(300),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut runner = PipelineRunner::new(
+            db.clone(),
+            &other.storage_root,
+            &other.repo_path,
+            pipeline.id,
+        );
+        runner.set_repo_id(other.repo_id);
+        runner.set_allow_host_runner(image.is_none());
+        runner.set_docker_program(&other.docker_program);
+        (runner, job)
+    }
+
+    /// Put every pipeline of the database into the `concurrency.group` `deploy`.
+    #[cfg(unix)]
+    async fn all_in_one_group(db: &rg_db::DatabaseConnection) {
+        let key = rg_db::concurrency_key::concurrency_key("deploy");
+        db.execute_unprepared(&format!(
+            "UPDATE pipelines SET concurrency_group = 'deploy', concurrency_key = '{key}'"
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn pipeline_status(db: &rg_db::DatabaseConnection, pipeline_id: i64) -> String {
+        pipeline_ops::get_pipeline(db, pipeline_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+    }
+
+    /// What the log of `job_id` says it waits for, as soon as it says it.
+    #[cfg(unix)]
+    async fn what_it_waits_for(db: &rg_db::DatabaseConnection, job_id: i64) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let job = pipeline_ops::get_job(db, job_id).await.unwrap().unwrap();
+            assert_eq!(
+                job.status, "pending",
+                "the job started beside what is left of the pipeline before it"
+            );
+            let log = job.log.unwrap_or_default();
+            if log.contains("This job is waiting") {
+                return log;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the job waits and does not say for what: {log:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn ended(run: tokio::task::JoinHandle<Result<()>>) {
+        tokio::time::timeout(std::time::Duration::from_secs(60), run)
+            .await
+            .expect("the runner did not end")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// W5I-R1: a pipeline waited for its `concurrency.group` without its lock,
+    /// so after ten minutes another server took it for abandoned and gave it a
+    /// second runner. The lock does not outlive the wait when the server stops.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pipeline_that_waits_for_its_group_is_locked() {
+        use rg_core::ci::embedded_runners::take_left_over;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (ahead, db, _job) =
+            runner_with_one_job(temp.path(), "locked-in-group", "true", None, 60).await;
+        let (mut waiting, job) = another_pipeline(&db, &ahead, "true", None).await;
+        all_in_one_group(&db).await;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        waiting.set_shutdown(Some(stopped));
+        let waiting = std::sync::Arc::new(waiting);
+        let root = waiting.storage_root.clone();
+        let id = waiting.pipeline_id;
+
+        let runner = std::sync::Arc::clone(&waiting);
+        let run = tokio::spawn(async move { runner.run().await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while take_left_over(&root, id).await.unwrap().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "another server may take the pipeline while it waits for its group"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        stop.send(true).unwrap();
+        ended(run).await;
+        assert_eq!(pipeline_status(&db, id).await, "pending");
+        assert!(
+            take_left_over(&root, id).await.unwrap().is_some(),
+            "the server has stopped, and the pipeline is still locked"
+        );
+        let job = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+        assert_eq!(job.status, "pending");
+    }
+
+    /// W5I-R1: pipelines of one group each wait under their own lock, and none
+    /// of them for a later one, so whatever order they begin in they all run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipelines_of_one_group_run_one_after_another() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = temp.path().join("journal");
+        let script = |number: usize| {
+            format!(
+                "echo start {number} >> '{0}'; sleep 0.2; echo end {number} >> '{0}'",
+                journal.display()
+            )
+        };
+        let (first, db, _job) =
+            runner_with_one_job(temp.path(), "one-by-one", &script(1), None, 60).await;
+        let (second, _job) = another_pipeline(&db, &first, &script(2), None).await;
+        let (third, _job) = another_pipeline(&db, &first, &script(3), None).await;
+        all_in_one_group(&db).await;
+
+        let mut runs = Vec::new();
+        for runner in [third, second, first] {
+            runs.push(tokio::spawn(async move { runner.run().await }));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        for run in runs {
+            ended(run).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&journal).unwrap(),
+            "start 1\nend 1\nstart 2\nend 2\nstart 3\nend 3\n"
+        );
+    }
+
+    /// W5I-R1: the container of an interrupted pipeline went on for as long as
+    /// the pipeline waited for its group, which a pipeline that waits for a
+    /// person may hold for days.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_container_is_removed_before_its_pipeline_waits_for_the_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let (next, db, job, docker) =
+            container_that_outlived_its_server(temp.path(), "waits-in-group", "first-host").await;
+        let ahead = pipeline_ops::create_pipeline(
+            &db,
+            next.repo_id,
+            &"0".repeat(40),
+            "refs/heads/main",
+            "push",
+            None,
+        )
+        .await
+        .unwrap();
+        // An older pipeline than the interrupted one.
+        db.execute_unprepared(&format!(
+            "UPDATE pipelines SET id = 0, status = 'manual' WHERE id = {}",
+            ahead.id
+        ))
+        .await
+        .unwrap();
+        all_in_one_group(&db).await;
+        let calls = || std::fs::read_to_string(docker.join("calls")).unwrap();
+
+        let run = tokio::spawn(async move { next.run().await });
+        wait_until(
+            "the container goes on while its pipeline waits for the group",
+            || calls().contains("rm "),
+        )
+        .await;
+        assert_eq!(calls().lines().count(), 2, "{}", calls());
+
+        assert!(pipeline_ops::cancel_pipeline_chain(&db, 0).await.unwrap());
+        ended(run).await;
+        let finished = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+        assert_eq!(finished.status, "success", "{:?}", finished.log);
+    }
+
+    /// W5I-R1: a second runner that had waited for the lock went on with a
+    /// pipeline the first had left to a person: `manual` turned into `running`,
+    /// and whoever came to start the job or to approve it was refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pipeline_that_waits_for_a_person_is_not_woken_by_a_second_runner() {
+        for status in ["manual", "waiting_approval"] {
+            let temp = tempfile::tempdir().unwrap();
+            let (runner, db, job) =
+                runner_with_one_job(temp.path(), "left-to-a-person", "true", None, 60).await;
+            let id = runner.pipeline_id;
+            let runner = std::sync::Arc::new(runner);
+            pipeline_ops::update_pipeline_status(&db, id, status, None, None)
+                .await
+                .unwrap();
+
+            let first = worked_on_elsewhere(&runner);
+            let second = std::sync::Arc::clone(&runner);
+            let run = tokio::spawn(async move { second.run().await });
+            wait_until(
+                "a second runner waits for a pipeline that waits for a person",
+                || run.is_finished(),
+            )
+            .await;
+            ended(run).await;
+            drop(first);
+            // The first may give the lock back at the very moment it is asked for.
+            runner.run().await.unwrap();
+
+            assert_eq!(pipeline_status(&db, id).await, status);
+            let job = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+            assert_eq!(job.status, "pending", "{status}");
+        }
+    }
+
+    /// W5I-R2: a canceled pipeline no longer held its `concurrency.group`, even
+    /// with its container still at work, and the next deploy began beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_group_is_busy_while_a_container_of_a_canceled_pipeline_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let (canceled, db, _job, docker) =
+            container_that_outlived_its_server(temp.path(), "canceled-container", "first-host")
+                .await;
+        let (next, job) = another_pipeline(&db, &canceled, "make", Some("fixture:success")).await;
+        all_in_one_group(&db).await;
+        assert!(
+            pipeline_ops::cancel_pipeline_chain(&db, canceled.pipeline_id)
+                .await
+                .unwrap()
+        );
+        // The daemon that has the container is out of reach for now.
+        std::fs::write(docker.join("daemon"), "second-host").unwrap();
+
+        let run = tokio::spawn(async move { next.run().await });
+        let reason = what_it_waits_for(&db, job.id).await;
+        assert!(
+            reason.contains(&format!("#{}", canceled.pipeline_id)) && reason.contains("first-host"),
+            "{reason}"
+        );
+        assert!(canceled.containers_record_path().exists());
+
+        std::fs::write(docker.join("daemon"), "first-host").unwrap();
+        ended(run).await;
+        let calls = std::fs::read_to_string(docker.join("calls")).unwrap();
+        let kinds: Vec<&str> = calls
+            .lines()
+            .map(|call| call.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(kinds, ["start", "rm", "start"], "{calls}");
+        assert!(!canceled.containers_record_path().exists());
+        assert!(!canceled.workspace_path().exists());
+        let finished = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+        assert_eq!(finished.status, "success", "{:?}", finished.log);
+    }
+
+    /// W5I-R2, for a job without a container: its shell outlived the server and
+    /// holds the lock of the canceled pipeline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_group_is_busy_while_a_process_of_a_canceled_pipeline_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let (canceled, db, _job) =
+            runner_with_one_job(temp.path(), "canceled-process", "true", None, 60).await;
+        let (next, job) = another_pipeline(&db, &canceled, "true", None).await;
+        all_in_one_group(&db).await;
+        canceled.prepare_workspace().await.unwrap();
+        let shell = worked_on_elsewhere(&canceled);
+        assert!(
+            pipeline_ops::cancel_pipeline_chain(&db, canceled.pipeline_id)
+                .await
+                .unwrap()
+        );
+
+        let run = tokio::spawn(async move { next.run().await });
+        let reason = what_it_waits_for(&db, job.id).await;
+        assert!(
+            reason.contains(&format!("#{}", canceled.pipeline_id)),
+            "{reason}"
+        );
+        assert!(canceled.workspace_path().exists());
+
+        drop(shell);
+        ended(run).await;
+        let finished = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+        assert_eq!(finished.status, "success", "{:?}", finished.log);
+    }
+
+    /// W5I-R2: the runner the recovery starts for a finished pipeline removes
+    /// what is left of it, and runs none of its jobs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_runner_of_a_canceled_pipeline_only_removes_what_is_left_of_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (next, db, job, docker) =
+            container_that_outlived_its_server(temp.path(), "canceled-leftover", "first-host")
+                .await;
+        assert!(pipeline_ops::cancel_pipeline_chain(&db, next.pipeline_id)
+            .await
+            .unwrap());
+
+        next.run().await.unwrap();
+
+        let calls = std::fs::read_to_string(docker.join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 2, "{calls}");
+        assert!(calls.contains("\nrm "), "{calls}");
+        assert!(!next.containers_record_path().exists());
+        assert!(!next.workspace_path().exists());
+        assert_eq!(pipeline_status(&db, next.pipeline_id).await, "canceled");
+        let job = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+        assert_eq!(job.status, "canceled");
     }
 
     /// card_e29c8d4274af: a run that cannot lay down its workspace settles the
@@ -4512,7 +6239,7 @@ case "$1" in
     ;;
   image)
     # `image inspect --format {{.Id}} -- <image>`: the ID names the image, so
-    # `run` below can tell which one it was handed.
+    # `create` below can tell which one it was handed.
     for arg in "$@"; do image=$arg; done
     case "$image" in
       fixture:success) echo sha256:5555555555555555555555555555555555555555555555555555555555555555 ;;
@@ -4542,22 +6269,25 @@ case "$1" in
     echo "running 0"
     exit 0
     ;;
-  run)
+  create)
+    # What the container's ID begins with says what it does.
+    kind=7
     for arg in "$@"; do
-      if [ "$arg" = "egress-proxy" ]; then
-        printf '%s\n' "$@" > "$state/egress.args"
-        echo proxy-container-id
-        exit 0
-      fi
+      case "$arg" in
+        sha256:5555555555555555555555555555555555555555555555555555555555555555) kind=5 ;;
+        egress-proxy) kind=e ;;
+      esac
     done
+    [ "$kind" = e ] && args=egress.args || args=run.args
+    printf '%s\n' "$@" > "$state/$args"
+    printf '%s%063d\n' "$kind" 0
+    exit 0
+    ;;
+  start)
+    for id in "$@"; do :; done
+    case "$id" in e*) echo "$id"; exit 0 ;; esac
     printf '%s\n' "$$" > "$state/client.pid"
-    printf '%s\n' "$@" > "$state/run.args"
-    for arg in "$@"; do
-      if [ "$arg" = "sha256:5555555555555555555555555555555555555555555555555555555555555555" ]; then
-        printf 'docker success\n'
-        exit 0
-      fi
-    done
+    case "$id" in 5*) printf 'docker success\n'; exit 0 ;; esac
     : > "$state/client.live"
     : > "$state/container.live"
     (
@@ -4715,7 +6445,7 @@ esac
         assert!(!second_marker.exists());
     }
 
-    /// A timed-out `docker run` has two owners to stop: the Docker CLI child and
+    /// A timed-out container job has two owners to stop: the Docker CLI child and
     /// the daemon-owned named container. The fixture deliberately keeps its
     /// client alive even after `rm` stops the simulated container, so removing
     /// either `kill_on_drop` or the timeout cleanup makes a different PID stay
@@ -4730,13 +6460,14 @@ esac
             "docker-timeout",
             "sleep forever",
             Some("fixture:hang"),
-            1,
+            // Long enough for the clients that come before the container.
+            5,
         )
         .await;
         runner.set_docker_program(&fixture.program);
         let container_name = runner.job_container_name(job.id);
 
-        tokio::time::timeout(std::time::Duration::from_secs(15), runner.run())
+        tokio::time::timeout(std::time::Duration::from_secs(30), runner.run())
             .await
             .expect("the embedded runner must return after its own timeout")
             .expect("a timed-out job is a recorded failure, not a runner error");
@@ -4751,7 +6482,7 @@ esac
             completed
                 .log
                 .as_deref()
-                .is_some_and(|log| log.contains("Job timed out after 1 seconds")),
+                .is_some_and(|log| log.contains("Job timed out after 5 seconds")),
             "{:?}",
             completed.log
         );
@@ -5096,7 +6827,7 @@ esac
         assert_process_stops(fixture.pid("client.pid"), "successful docker client").await;
     }
 
-    /// `[ci]` job limits are what the job's real `docker run` carries — read
+    /// `[ci]` job limits are what the job's real `docker create` carries — read
     /// back from the argv the Docker CLI received, not from `run_args`.
     #[cfg(unix)]
     #[tokio::test]
@@ -6175,6 +7906,170 @@ esac
                 .count(),
             1
         );
+    }
+
+    /// card_9430b5af79cd (F54): a gate holds the stages after it and nothing
+    /// beside it. The in-process runner stopped at the first gate it met, and
+    /// the automatic jobs behind it stayed `pending` under a pipeline that says
+    /// it waits for a person — where a polling runner would have taken them.
+    #[tokio::test]
+    async fn a_gate_does_not_hold_the_automatic_jobs_of_its_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = rg_db::connect_with_pool(
+            &format!(
+                "sqlite://{}?mode=rwc",
+                temp.path().join("gates.db").display()
+            ),
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            rg_db::DEFAULT_IDLE_TIMEOUT_SECS,
+            rg_db::DEFAULT_MAX_CONNECTIONS,
+        )
+        .await
+        .unwrap();
+        rg_db::run_migrations(&db).await.unwrap();
+        let user = rg_db::ops::user_ops::create_user(
+            &db,
+            "gate-owner",
+            "gate-owner@example.com",
+            "unused",
+            "Gate Owner",
+        )
+        .await
+        .unwrap();
+        let now = chrono::Utc::now();
+        let repo = rg_db::ops::repo_ops::create(
+            &db,
+            rg_db::entities::repository::ActiveModel {
+                id: NotSet,
+                owner_id: Set(user.id),
+                name: Set("gates".into()),
+                description: Set(None),
+                is_private: Set(true),
+                default_branch: Set("main".into()),
+                fork_id: Set(None),
+                stars_count: Set(0),
+                forks_count: Set(0),
+                org_id: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+                deleted_at: Set(None),
+                origin_repo_id: Set(None),
+            },
+        )
+        .await
+        .unwrap();
+        let repo_path = temp.path().join("repos/gate-owner/gates.git");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        assert!(git.run(&["init"], Some(&repo_path)).unwrap().success());
+        assert!(git
+            .run(&["config", "user.name", "CI"], Some(&repo_path))
+            .unwrap()
+            .success());
+        assert!(git
+            .run(
+                &["config", "user.email", "ci@example.com"],
+                Some(&repo_path)
+            )
+            .unwrap()
+            .success());
+        std::fs::write(repo_path.join("README.md"), "hi").unwrap();
+        assert!(git
+            .run(&["add", "README.md"], Some(&repo_path))
+            .unwrap()
+            .success());
+        assert!(git
+            .run(&["commit", "-m", "init"], Some(&repo_path))
+            .unwrap()
+            .success());
+        let commit_sha = git
+            .run(&["rev-parse", "HEAD"], Some(&repo_path))
+            .unwrap()
+            .stdout_str()
+            .trim()
+            .to_owned();
+
+        for gate in ["manual", "waiting_approval"] {
+            let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+                &db,
+                repo.id,
+                &commit_sha,
+                "refs/heads/main",
+                "gates",
+                Some(user.id),
+            )
+            .await
+            .unwrap();
+            let mut jobs = Vec::new();
+            for (order, names) in [["gate", "beside"], ["gate2", "later"]].iter().enumerate() {
+                let stage = rg_db::ops::pipeline_ops::create_stage(
+                    &db,
+                    pipeline.id,
+                    &format!("s{order}"),
+                    order as i32,
+                )
+                .await
+                .unwrap();
+                for name in names {
+                    let job = rg_db::ops::pipeline_ops::create_job(
+                        &db,
+                        stage.id,
+                        name,
+                        "echo ran",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        name.starts_with("gate").then_some("manual"),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    jobs.push((stage.id, job.id));
+                }
+            }
+            if gate == "waiting_approval" {
+                rg_db::ops::pipeline_ops::update_job_result(
+                    &db, jobs[0].1, gate, None, None, None, None,
+                )
+                .await
+                .unwrap();
+            }
+            let mut runner = PipelineRunner::new_local_only(
+                db.clone(),
+                &temp.path().join("repos"),
+                &repo_path,
+                pipeline.id,
+            );
+            runner.set_repo_id(repo.id);
+            runner.set_allow_host_runner(true);
+            runner.run().await.unwrap();
+
+            let mut statuses = Vec::new();
+            for (_, job) in &jobs {
+                statuses.push(
+                    rg_db::ops::pipeline_ops::get_job(&db, *job)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                );
+            }
+            assert_eq!(statuses, [gate, "success", "manual", "pending"], "{gate}");
+            let stage = rg_db::ops::pipeline_ops::get_stage_by_id(&db, jobs[0].0)
+                .await
+                .unwrap()
+                .unwrap();
+            let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&db, pipeline.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((stage.status, pipeline.status), (gate.into(), gate.into()));
+        }
     }
 
     /// A job that named a machine other than this one ran on this one.

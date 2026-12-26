@@ -43,7 +43,7 @@ pub struct Model {
     pub status: String,
     /// Progress percentage (0-100)
     pub progress: i32,
-    /// Current stage description (e.g., "Importing issues (15/42)")
+    /// Current stage description (e.g., "Importing issues (15 of at most 42)")
     pub stage: Option<String>,
     /// Error message if status is "failed"
     pub error: Option<String>,

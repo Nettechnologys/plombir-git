@@ -129,6 +129,12 @@ if (routes.some((route) => route.path === '/repos/{owner}/{name}/collaborators/{
 // green. A handler this cannot read is a failure too — a gate that silently
 // stops reading its subject is worse than one that goes red.
 const removeCollaborator = rustFnBlock(backend, 'remove_collaborator');
+// `rustFnBlock` reads async functions only, and this one is not.
+const withdrawnAnswer = /^pub\(crate\) fn withdrawn_answer\([\s\S]*?\n\}/m.exec(
+  productionRustSource(
+    readFileSync(path.join(root, 'crates/rg-http/src/api/agent_runs.rs'), 'utf8'),
+  ),
+)?.[0];
 if (removeCollaborator === null) {
   failures.push(
     'api/collaborators.rs no longer defines a `pub async fn remove_collaborator` this check can read',
@@ -139,8 +145,19 @@ if (removeCollaborator === null) {
   // accepted. What stays pinned is that `NO_CONTENT.into_response()` is the
   // arm's *value*: it has to sit immediately before the arm ends (`}` or `,`),
   // which a body that later answers `200` cannot satisfy.
-  !/Ok\(\(\)\)\s*=>\s*(?:\{[\s\S]*?)?StatusCode::NO_CONTENT\.into_response\(\)\s*(?:\}|,)/.test(
+  // Since card_1a06eda8bb7e a removal can also list what it took along; that one
+  // answers 200. The plain one is the `None` of that list, and is pinned as such.
+  // Since card_d00332c52b79 both go out through `withdrawn_answer`, which says
+  // `202` while an agent run is still ending. So two things are pinned: the
+  // plain removal is the arm's value and hands it no body, and it answers `204`
+  // to that when nothing is still going.
+  !/\bremove_collaborator\([^;]*\.map\(\|\(\)\|\s*None\)/.test(removeCollaborator.body) ||
+  !/\bwithdrawn_answer\(\s*runs,\s*match revoked \{[^;]*\bNone\s*=>\s*serde_json::Value::Null,\s*\},?\s*\)\s*\}/.test(
     removeCollaborator.body,
+  ) ||
+  withdrawnAnswer === undefined ||
+  !/\(\s*RunsEnded::Now,\s*Value::Null\s*\)\s*=>\s*StatusCode::NO_CONTENT\.into_response\(\)\s*(?:\}|,)/.test(
+    withdrawnAnswer,
   )
 ) {
   failures.push('Backend remove_collaborator must return an empty 204 response');

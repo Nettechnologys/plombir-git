@@ -38,6 +38,7 @@ use std::marker::PhantomData;
 use axum::extract::{FromRequest, FromRequestParts, Path, Request};
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
+use rg_db::ops::repo_redirect_ops::{self, Namespace};
 
 use crate::error::AppError;
 use crate::AppState;
@@ -472,6 +473,10 @@ pub trait TargetOwnerOrSelf {
     /// caller's own account.
     fn target_owner_or_self(&self) -> Option<&str>;
 
+    /// The name the new repository takes, or `None` when it keeps the one of
+    /// the repository the route names (a fork, a transfer).
+    fn new_repo_name(&self) -> Option<&str>;
+
     /// Produce the payload represented by a genuinely empty request body.
     ///
     /// Most namespace-creating routes require a JSON body and keep the default
@@ -493,6 +498,10 @@ impl<T: TargetOwner> TargetOwnerOrSelf for T {
     fn target_owner_or_self(&self) -> Option<&str> {
         Some(self.target_owner())
     }
+
+    fn new_repo_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// A request body that names the `owner/name` it wants to write into.
@@ -512,6 +521,10 @@ pub trait TargetNamespace: TargetOwner {
 /// still free is decided by [`require_namespace_create`]. Both answers come
 /// from this module, so a body-named target is not a second dialect of the
 /// rule.
+///
+/// A repository the caller may not read is answered as the free name it looks
+/// like to them: the two gates refuse with different codes, and the difference
+/// said which of a stranger's names were taken (audit finding F9).
 pub(crate) async fn require_namespace_write(
     state: &AppState,
     actor_id: i64,
@@ -523,17 +536,26 @@ pub(crate) async fn require_namespace_write(
         .map_err(AppError::from)?;
 
     match existing {
-        Some(repo) => check_write_for(state, &repo, Some(actor_id)).await,
-        None => require_namespace_create(state, actor_id, Some(owner))
+        Some(repo) => match check_write_for(state, &repo, Some(actor_id)).await {
+            Err(hidden @ AppError::NotFound(_)) => {
+                require_namespace_create(state, actor_id, Some(owner), name).await?;
+                Err(hidden)
+            }
+            decided => decided,
+        },
+        None => require_namespace_create(state, actor_id, Some(owner), name)
             .await
             .map(|_| ()),
     }
 }
 
-/// Require the right to create a *new* repository under `owner/`.
+/// Require the right to create a *new* repository `owner/name`.
 ///
 /// Two namespaces qualify: the caller's own account, and an organization the
-/// caller belongs to — the rule `create_repo` applies to its `org` field.
+/// caller may create in ([`rg_core::org::may_create_repositories`]: its owners
+/// and admins, and its members where an owner allows it). The last get free
+/// names only: one that still leads to a repository is refused them here as in
+/// [`require_rename_to`].
 /// Returns the canonical namespace name and the organization id when the
 /// namespace is one, so a caller that has to record either does not resolve the
 /// request spelling a second time.
@@ -548,7 +570,9 @@ pub(crate) async fn require_namespace_write(
 /// (username first, then organization), so the gate cannot end up looser than
 /// the thing it guards.
 ///
-/// Every refusal is the same `403` with the same body, and that sameness is the
+/// A member of the organization whose role is not enough is told so: they can
+/// already see the organization and their own role in it. Every other refusal
+/// is the same `403` with the same body, and that sameness is the
 /// whole of what the gate hides: *which* of the three reasons applied — a
 /// stranger's account, an organization the caller is not in, or a name nobody
 /// has taken. It does not hide whether the name is in use, and no gate on this
@@ -572,6 +596,7 @@ pub(crate) async fn require_namespace_create(
     state: &AppState,
     actor_id: i64,
     owner: Option<&str>,
+    name: &str,
 ) -> Result<NamespaceCreateGrant, AppError> {
     let Some(owner) = owner else {
         return Ok(NamespaceCreateGrant {
@@ -610,19 +635,35 @@ pub(crate) async fn require_namespace_create(
         .await
         .map_err(AppError::from)?
     {
-        return match rg_db::ops::org_ops::is_org_member(&state.db, org.id, actor_id)
+        return match rg_db::ops::org_ops::find_org_member(&state.db, org.id, actor_id)
             .await
             .map_err(AppError::from)?
         {
-            true => Ok(NamespaceCreateGrant {
-                org_id: Some(org.id),
-                namespace_name: Some(org.name),
-            }),
+            Some(member) if rg_core::org::may_create_repositories(&org, &member.role) => {
+                let namespace = Namespace::Org(org.id);
+                if !rg_core::org::may_reuse_addresses(&member.role)
+                    && repo_redirect_ops::target(&state.db, namespace, name)
+                        .await
+                        .map_err(AppError::from)?
+                        .is_some()
+                {
+                    return Err(address_still_followed());
+                }
+                Ok(NamespaceCreateGrant {
+                    org_id: Some(org.id),
+                    namespace_name: Some(org.name),
+                })
+            }
+            Some(_) => Err(AppError::forbidden(
+                "only the organization's owners and admins may create a repository in it; an owner \
+                 can let its members do so with \"Members can create repositories\" in the \
+                 organization's settings (`members_can_create_repos` in `PATCH /orgs/{name}`)",
+            )),
             // Same text as the other two denials on purpose: the status was
             // already `403` for all three, so a second wording bought the
             // caller a membership/existence split under a single code — an
             // oracle one level below where the route sweep looks.
-            false => Err(AppError::forbidden(
+            None => Err(AppError::forbidden(
                 "you may not create a repository under this owner",
             )),
         };
@@ -631,6 +672,52 @@ pub(crate) async fn require_namespace_create(
     Err(AppError::forbidden(
         "you may not create a repository under this owner",
     ))
+}
+
+/// Require the right to give `repo` the name `new_name`, on top of the
+/// administration of `repo` the route has already asked for.
+///
+/// A free name is the repository administrator's to take. A name another
+/// repository of this namespace left behind is not free: `git` remotes and
+/// links still arrive there and are led on to that repository, and taking the
+/// name would hand whoever follows it to this one instead. That is a right
+/// over the namespace — the account itself, or the owner or admin role in the
+/// organization ([`rg_core::org::may_reuse_addresses`]; audit finding F6),
+/// whether or not its members may create repositories. A repository's own old
+/// name leads to itself and is free to it.
+pub(crate) async fn require_rename_to(
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+    actor_id: i64,
+    new_name: &str,
+) -> Result<(), AppError> {
+    let namespace = Namespace::of(repo.owner_id, repo.org_id);
+    let leads_elsewhere = repo_redirect_ops::target(&state.db, namespace, new_name)
+        .await
+        .map_err(AppError::from)?
+        .is_some_and(|target| target.id != repo.id);
+    if !leads_elsewhere {
+        return Ok(());
+    }
+    let governs_namespace = match repo.org_id {
+        None => repo.owner_id == actor_id,
+        Some(org_id) => rg_db::ops::org_ops::find_org_member(&state.db, org_id, actor_id)
+            .await
+            .map_err(AppError::from)?
+            .is_some_and(|member| rg_core::org::may_reuse_addresses(&member.role)),
+    };
+    if governs_namespace {
+        Ok(())
+    } else {
+        Err(address_still_followed())
+    }
+}
+
+fn address_still_followed() -> AppError {
+    AppError::forbidden(
+        "that name still leads to a repository that used to have it; only the account or the \
+         organization's owners and admins may reuse it",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -670,6 +757,24 @@ async fn route_repo(parts: &mut Parts, state: &AppState) -> Result<(String, Stri
         _ => Err(AppError::internal(
             "route is not repository-scoped: no {owner}/{name} captures",
         )),
+    }
+}
+
+/// The refusal a gate in front of the package registries sends.
+///
+/// A package client that has not signed in is asked to, because it holds its
+/// credentials back until it is (`crate::registry_challenge`). The gate's
+/// `404` covers a hidden repository and an absent one alike, and it is that
+/// `404` this translates, so the `401` tells them apart no better. Everybody
+/// else, and every other address, keeps the gate's own answer.
+fn registry_refusal(parts: &Parts, state: &AppState, error: AppError) -> AppError {
+    let unanswered = matches!(error, AppError::NotFound(_))
+        && crate::registry_challenge::addresses_a_registry(parts)
+        && super::auth::extract_user_id(&parts.headers, &state.jwt_secret).is_none();
+    if unanswered {
+        AppError::unauthorized("authentication required")
+    } else {
+        error
     }
 }
 
@@ -731,7 +836,9 @@ impl<S: CiScope> FromRequestParts<AppState> for CiRead<S> {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let (owner, name) = route_repo(parts, state).await?;
-        let repo = require_read_with_ci(state, &parts.headers, &owner, &name, S::SCOPE).await?;
+        let repo = require_read_with_ci(state, &parts.headers, &owner, &name, S::SCOPE)
+            .await
+            .map_err(|error| registry_refusal(parts, state, error))?;
         Ok(Self {
             repo,
             _scope: PhantomData,
@@ -779,7 +886,9 @@ impl FromRequestParts<AppState> for RepoWrite {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let (owner, name) = route_repo(parts, state).await?;
-        let (repo, actor_id) = require_write(state, &parts.headers, &owner, &name).await?;
+        let (repo, actor_id) = require_write(state, &parts.headers, &owner, &name)
+            .await
+            .map_err(|error| registry_refusal(parts, state, error))?;
         Ok(Self { repo, actor_id })
     }
 }
@@ -907,6 +1016,10 @@ where
                 (grant, refused, req.headers().clone())
             });
 
+        let (mut parts, request_body) = req.into_parts();
+        let route_name = route_repo(&mut parts, state).await.map(|(_, name)| name);
+        let req = Request::from_parts(parts, request_body);
+
         let body = if let Some(empty_body) = B::from_empty_body() {
             // `POST /fork` predates its optional destination payload. Buffering
             // lets that one request type distinguish a truly empty body from a
@@ -953,10 +1066,16 @@ where
                 .await);
         }
 
+        // A body that leaves the name to a route without one is a fault of
+        // ours, and refuses instead of skipping the question.
+        let name = match body.new_repo_name() {
+            Some(name) => name.to_owned(),
+            None => route_name?,
+        };
         let NamespaceCreateGrant {
             org_id,
             namespace_name,
-        } = require_namespace_create(state, actor_id, body.target_owner_or_self()).await?;
+        } = require_namespace_create(state, actor_id, body.target_owner_or_self(), &name).await?;
 
         Ok(Self {
             actor_id,
@@ -1219,8 +1338,10 @@ where
 /// a collaborator of a private parent is not a reader of somebody's private
 /// fork of it. So the fork passes [`check_read`], the very gate its own pages
 /// pass, for every caller, and a token's repository confinement on top. An
-/// unreadable fork answers exactly like one that does not exist: `400`, so the
-/// gate is no existence oracle (card_bb2ef2307588).
+/// unreadable repository answers exactly like one that does not exist: `400`,
+/// so the gate is no existence oracle (card_bb2ef2307588). That is asked before
+/// the head is resolved, because the resolver tells "no such repository" from
+/// "not a fork of this one" (audit finding F9).
 ///
 /// `E` is the extractor carrying the head — `Json<_>` or `Query<_>` — and is
 /// handed back whole. Being a body extractor, it must be the *last* argument.
@@ -1252,28 +1373,42 @@ where
             .map_err(|rejection| AppError::bad_request(rejection.to_string()))?;
 
         let head_ref = inner.head_ref().to_string();
-        // A token confined to repositories is asked first, by name, before the
-        // head is resolved: an absent and a disallowed head read alike, so the
-        // resolver is no existence oracle for it.
-        if let (Some(grant), Some((head_owner, _))) = (
-            grant.as_ref().filter(|grant| grant.is_repo_restricted()),
-            head_ref.split_once(':'),
-        ) {
+        // The very words `resolve_head_ref` refuses an unknown head with.
+        let absent = || {
+            AppError::from(rg_core::error::invalid_request(format!(
+                "no repository '{}/{}' found for head owner",
+                head_ref.split_once(':').map_or("", |(owner, _)| owner),
+                base.name
+            )))
+        };
+        if let Some((head_owner, _)) = head_ref.split_once(':') {
             let named =
                 rg_core::repo::service::find_repo_by_owner_name(&state.db, head_owner, &base.name)
                     .await?;
-            if !named.is_some_and(|named| grant.admits_repository(named.id)) {
-                return Err(grant
-                    .deny(
-                        &headers,
-                        "this token may not access the pull request head repository",
-                        serde_json::json!({
-                            "reason": "repository_not_allowed",
-                            "path": parts_path,
-                            "base_repo_id": base.id,
-                        }),
-                    )
-                    .await);
+            // A token confined to repositories is asked first: an absent and a
+            // disallowed head read alike.
+            if let Some(grant) = grant.as_ref().filter(|grant| grant.is_repo_restricted()) {
+                if !named
+                    .as_ref()
+                    .is_some_and(|named| grant.admits_repository(named.id))
+                {
+                    return Err(grant
+                        .deny(
+                            &headers,
+                            "this token may not access the pull request head repository",
+                            serde_json::json!({
+                                "reason": "repository_not_allowed",
+                                "path": parts_path,
+                                "base_repo_id": base.id,
+                            }),
+                        )
+                        .await);
+                }
+            }
+            if let Some(named) = named.filter(|named| named.id != base.id) {
+                if !decided(check_read(state, &headers, &named).await)? {
+                    return Err(absent());
+                }
             }
         }
         let (branch, fork_id) =
@@ -1284,12 +1419,6 @@ where
                 fork: None,
                 inner,
             });
-        };
-        let absent = || {
-            AppError::from(rg_core::error::invalid_request(format!(
-                "no repository found for head owner '{}'",
-                head_ref.split_once(':').map_or("", |(owner, _)| owner)
-            )))
         };
         let fork = rg_db::ops::repo_ops::find_by_id(&state.db, fork_id)
             .await?
@@ -1307,16 +1436,15 @@ where
                 )
                 .await);
         }
-        match check_read(state, &headers, &fork).await {
-            Ok(()) => Ok(Self {
-                branch,
-                fork: Some(fork),
-                inner,
-            }),
-            Err(AppError::NotFound(_) | AppError::Forbidden(_) | AppError::Unauthorized(_)) => {
-                Err(absent())
-            }
-            Err(other) => Err(other),
+        // The row the pull request will use, judged itself: the name may have
+        // passed to another repository since it was looked up above.
+        if !decided(check_read(state, &headers, &fork).await)? {
+            return Err(absent());
         }
+        Ok(Self {
+            branch,
+            fork: Some(fork),
+            inner,
+        })
     }
 }

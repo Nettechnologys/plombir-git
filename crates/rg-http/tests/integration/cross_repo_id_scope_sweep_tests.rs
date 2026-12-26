@@ -183,6 +183,11 @@ const PER_REPO_PLACEHOLDERS: &[(&str, &str)] = &[
         "version",
         "a package version string is scoped to its package, not an instance-wide key",
     ),
+    (
+        "revision",
+        "npm's `_rev`: a digest of what the package held when the client read it, compared with \
+         the package its name found in this repository, never looked up",
+    ),
     ("title", "a wiki page title, unique within its repository"),
     ("path", "a path inside the repository's tree"),
     ("file", "a path inside the repository's tree"),
@@ -467,6 +472,7 @@ async fn insert_pr(
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -609,6 +615,7 @@ async fn seed_vault(
             suggestion_applied_by_id: Set(None),
             suggestion_commit_sha: Set(None),
             commit_id: Set(None),
+            commit_named: Set(false),
             reply_to_id: Set(None),
             resolved_at: Set(None),
             resolved_by_id: Set(None),
@@ -688,6 +695,7 @@ async fn seed_vault(
             secret_encrypted: Set(None),
             active: Set(false),
             events: Set("push".to_string()),
+            created_by_id: Set(None),
             created_at: Set(Utc::now()),
             updated_at: Set(Utc::now()),
         },
@@ -1059,7 +1067,7 @@ fn coverage(tail: &str, ids: &Ids) -> Coverage {
              repository, named from a repository of the caller's own — with a session, and \
              `lfs_locks_tests` pins the `404`",
         ),
-        "/collaborators/{id}" => Coverage::Skipped(
+        "/collaborators/{id}" | "/collaborators/{id}/left-access" => Coverage::Skipped(
             "`{id}` is a user id, and a collaboration is keyed `(repo_id, user_id)`: the id \
              names a person, not a row belonging to another repository, so a cross-repository \
              probe reaches nothing to begin with",
@@ -1067,7 +1075,8 @@ fn coverage(tail: &str, ids: &Ids) -> Coverage {
         "/packages/nuget/registration/{id}/index.json"
         | "/packages/nuget/registration/{id}/{version}"
         | "/packages/nuget/package/{id}/index.json"
-        | "/packages/nuget/package/{id}/{version}/{file}" => Coverage::Skipped(
+        | "/packages/nuget/package/{id}/{version}/{file}"
+        | "/packages/nuget/publish/{id}/{version}" => Coverage::Skipped(
             "`{id}` here is a NuGet package name rather than a primary key — package names are \
              scoped to their repository's registry",
         ),

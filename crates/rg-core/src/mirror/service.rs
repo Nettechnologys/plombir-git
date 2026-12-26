@@ -49,9 +49,10 @@
 //! refs, merge-queue groups) are outside both and are left alone. The branches
 //! a pass moves get the hooks that keep derived data in step — open pull
 //! requests' head SHAs, auto-merge and the merge queue — but not the ones a
-//! push announces (`push_hooks::mirror_pass_hooks`, card_dbc5a1debb0a).
+//! push announces (`PostPushContext::spawn_for_mirror_pass`, card_dbc5a1debb0a).
 
 use super::transport::MirrorTransportPolicy;
+use super::MAX_SYNC_INTERVAL_SECONDS;
 use crate::push_hooks::PostPushContext;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -100,26 +101,35 @@ fn check_sync_interval(seconds: i64) -> Result<()> {
              mirror off"
         )));
     }
+    if seconds > MAX_SYNC_INTERVAL_SECONDS {
+        return Err(crate::error::invalid_request(format!(
+            "`sync_interval_seconds` must be at most {MAX_SYNC_INTERVAL_SECONDS}, a year; set \
+             `status` to `{STATUS_INACTIVE}` to switch this mirror off"
+        )));
+    }
     Ok(())
 }
 
-/// The interval a pass actually schedules by — the floor again, on the way out.
+/// The interval a pass actually schedules by — the limits again, on the way out.
 ///
 /// [`check_sync_interval`] stops a bad interval from being *written*, but a row
 /// stored before that check existed — or written by any future path that
 /// forgets it — would still compute `now + 0` and stay permanently due, which
-/// is the whole failure. The pass is where the schedule is set, so this is the
-/// last place that can guarantee a mirror leaves its own selection.
+/// is the whole failure. One too long has no date to be due at. The pass is
+/// where the schedule is set, so this is the last place that can guarantee a
+/// mirror leaves its own selection.
 fn effective_sync_interval(mirror: &Mirror) -> i64 {
-    let interval = mirror.sync_interval_seconds.max(MIN_SYNC_INTERVAL_SECONDS);
+    let interval = mirror
+        .sync_interval_seconds
+        .clamp(MIN_SYNC_INTERVAL_SECONDS, MAX_SYNC_INTERVAL_SECONDS);
     if interval != mirror.sync_interval_seconds {
         tracing::warn!(
             repo_id = mirror.repo_id,
             mirror_id = mirror.id,
             stored = mirror.sync_interval_seconds,
             used = interval,
-            "this mirror's stored sync interval is below the minimum and would keep it \
-             permanently due; scheduling the next pass at the minimum instead"
+            "this mirror's stored sync interval is outside the limits; scheduling the next pass \
+             at the nearest interval allowed"
         );
     }
     interval
@@ -197,6 +207,7 @@ pub async fn create_mirror(
         last_sync_at: Set(None),
         last_sync_error: Set(None),
         status: Set(STATUS_ACTIVE.to_string()),
+        created_by_id: Set(rg_db::notification::current_actor_id()),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
@@ -436,96 +447,104 @@ pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Pa
         return Err(mirror_sync_in_flight());
     }
 
-    let deletion_id = uuid::Uuid::new_v4().simple().to_string();
-    // The clone directory leaves the live namespace by rename, and a rename is
-    // only reversible by a process that lives to reverse it. The journal is what
-    // makes it reversible by the *next* process instead: declared before the
-    // move, marked when the row is gone, and dropped by whichever ending this
-    // call reaches. Without it a `SIGKILL` here leaves a live mirror row whose
-    // clone is sitting one name away.
-    let journal = crate::deletion_recovery::journal_at(repo_root);
-    let planned = crate::repo::service::plan_repository_filesystem_directories(
-        vec![crate::repo::service::RepositoryFilesystemDirectory {
-            live: mirror_clone_path(repo_root, repo_id),
-            kind: "mirror clone directory",
-            hint: crate::platform::fs::REPO_ROOT_HINT,
-        }],
-        repo_id,
-        &deletion_id,
-    )?;
-    crate::deletion_recovery::open(
-        &journal,
-        &deletion_id,
-        "mirror clone directory",
-        crate::repo::service::planned_filesystem_journal(&planned)?,
-    )
-    .await?;
+    crate::storage_work::recorded(async {
+        let deletion_id = uuid::Uuid::new_v4().simple().to_string();
+        // The clone directory leaves the live namespace by rename, and a rename is
+        // only reversible by a process that lives to reverse it. The journal is what
+        // makes it reversible by the *next* process instead: declared before the
+        // move, marked when the row is gone, and dropped by whichever ending this
+        // call reaches. Without it a `SIGKILL` here leaves a live mirror row whose
+        // clone is sitting one name away.
+        let journal = crate::deletion_recovery::journal_at(repo_root);
+        let planned = crate::repo::service::plan_repository_filesystem_directories(
+            vec![crate::repo::service::RepositoryFilesystemDirectory {
+                live: mirror_clone_path(repo_root, repo_id),
+                kind: "mirror clone directory",
+                hint: crate::platform::fs::REPO_ROOT_HINT,
+            }],
+            repo_id,
+            &deletion_id,
+        )?;
+        crate::deletion_recovery::open(
+            &journal,
+            &deletion_id,
+            "mirror clone directory",
+            crate::repo::service::planned_filesystem_journal(&planned)?,
+        )
+        .await?;
 
-    let staged =
-        match crate::repo::service::stage_repository_filesystem_directories(planned, repo_id) {
-            Ok(staged) => staged,
+        let staged =
+            match crate::repo::service::stage_repository_filesystem_directories(planned, repo_id) {
+                Ok(staged) => staged,
+                Err(error) => {
+                    if !crate::deletion_recovery::left_bytes_behind(&error) {
+                        crate::deletion_recovery::close(&journal, &deletion_id).await;
+                    }
+                    return Err(error);
+                }
+            };
+
+        let retirement = rg_db::ops::mirror_ops::delete_by_id_unless_syncing(
+            db,
+            mirror.id,
+            repo_id,
+            Utc::now() - SYNC_LEASE_STALE_AFTER,
+        )
+        .await;
+        let abandon =
+            async |staged: &[crate::repo::service::StagedRepositoryFilesystemDirectory]| {
+                if crate::repo::service::restore_repository_filesystem_directories(staged, repo_id)
+                {
+                    crate::deletion_recovery::close(&journal, &deletion_id).await;
+                }
+            };
+        let retirement = match retirement {
+            Ok(retirement) => retirement,
             Err(error) => {
-                crate::deletion_recovery::close(&journal, &deletion_id).await;
+                abandon(&staged).await;
                 return Err(error);
             }
         };
-
-    let retirement = rg_db::ops::mirror_ops::delete_by_id_unless_syncing(
-        db,
-        mirror.id,
-        repo_id,
-        Utc::now() - SYNC_LEASE_STALE_AFTER,
-    )
-    .await;
-    let abandon = async |staged: &[crate::repo::service::StagedRepositoryFilesystemDirectory]| {
-        crate::repo::service::restore_repository_filesystem_directories(staged, repo_id);
-        crate::deletion_recovery::close(&journal, &deletion_id).await;
-    };
-    let retirement = match retirement {
-        Ok(retirement) => retirement,
-        Err(error) => {
-            abandon(&staged).await;
-            return Err(error);
-        }
-    };
-    match retirement {
-        MirrorRetirement::Deleted => {}
-        MirrorRetirement::NotFound => {
-            abandon(&staged).await;
-            return Err(crate::error::not_found("mirror"));
-        }
-        MirrorRetirement::MirrorSyncInFlight => {
-            abandon(&staged).await;
-            return Err(mirror_sync_in_flight());
-        }
-    }
-
-    // The row is gone, so the tombstone may be destroyed rather than put back.
-    // Reported but not fatal for the same reason as everywhere else this marker
-    // is written: see `StagedPackageVersion::retire`.
-    let mut cleanup_error =
-        match crate::deletion_recovery::mark_committed(&journal, &deletion_id).await {
-            Ok(()) => None,
-            Err(error) => {
-                tracing::warn!(
-                    repo_id,
-                    error = %format!("{error:#}"),
-                    "mirror row is deleted, but the deletion could not be marked committed"
-                );
-                Some(error)
+        match retirement {
+            MirrorRetirement::Deleted => {}
+            MirrorRetirement::NotFound => {
+                abandon(&staged).await;
+                return Err(crate::error::not_found("mirror"));
             }
-        };
-    if let Err(error) =
-        crate::repo::service::retire_repository_filesystem_directories(staged, repo_id)
-    {
-        cleanup_error.get_or_insert(error);
-    }
-    // Closed only when the clone directory is actually gone — see
-    // `StagedPackageVersion::retire`.
-    if cleanup_error.is_none() {
-        crate::deletion_recovery::close(&journal, &deletion_id).await;
-    }
-    cleanup_error.map_or(Ok(()), Err)
+            MirrorRetirement::MirrorSyncInFlight => {
+                abandon(&staged).await;
+                return Err(mirror_sync_in_flight());
+            }
+        }
+
+        // The row is gone, so the tombstone may be destroyed rather than put back.
+        // Reported but not fatal for the same reason as everywhere else this marker
+        // is written: see `StagedPackageVersion::retire`.
+        let mut cleanup_error =
+            match crate::deletion_recovery::mark_committed(&journal, &deletion_id).await {
+                Ok(()) => None,
+                Err(error) => {
+                    tracing::warn!(
+                        repo_id,
+                        error = %format!("{error:#}"),
+                        "mirror row is deleted, but the deletion could not be marked committed"
+                    );
+                    Some(error)
+                }
+            };
+        if let Err(error) =
+            crate::repo::service::retire_repository_filesystem_directories(staged, repo_id)
+        {
+            cleanup_error.get_or_insert(error);
+        }
+        // Closed only when the clone directory is actually gone — see
+        // `StagedPackageVersion::retire`.
+        if cleanup_error.is_none() {
+            crate::deletion_recovery::close(&journal, &deletion_id).await;
+        }
+        cleanup_error.map_or(Ok(()), Err)
+    })
+    .await
 }
 
 /// The refusal both sync-in-flight checks give, so a caller cannot tell which of
@@ -612,7 +631,11 @@ pub async fn sync_mirror(
         return Ok(SyncOutcome::SwitchedOff);
     }
 
-    let token = uuid::Uuid::new_v4().simple().to_string();
+    let token = crate::lease::new_token();
+    let hold = crate::lease::LeaseHold::new("the sync lease of a mirror", {
+        let (db, repo_id, token) = (db.clone(), mirror.repo_id, token.clone());
+        async move { rg_db::ops::mirror_ops::release_sync_lease(&db, repo_id, &token).await }
+    });
     let bid = rg_db::ops::mirror_ops::bid_for_sync_lease(
         db,
         mirror.repo_id,
@@ -621,6 +644,9 @@ pub async fn sync_mirror(
     )
     .await
     .context("bid for this mirror's sync lease")?;
+    if !matches!(bid, SyncLeaseBid::Granted | SyncLeaseBid::TakenOver) {
+        hold.forget();
+    }
     match bid {
         SyncLeaseBid::Granted | SyncLeaseBid::TakenOver => {}
         SyncLeaseBid::Busy => {
@@ -650,23 +676,31 @@ pub async fn sync_mirror(
         }
     }
 
-    let pass = run_sync_pass(
-        db,
-        mirror,
-        repo_root,
-        transport_policy,
-        encryption_key,
-        storage_limits,
-        hooks,
-    )
-    .await;
+    let pass = hold
+        .scope(run_sync_pass(
+            db,
+            mirror,
+            repo_root,
+            transport_policy,
+            encryption_key,
+            storage_limits,
+            hooks,
+        ))
+        .await;
 
     // Released however the pass went, including on the error paths above it:
     // holding it any longer would keep the repository undeletable for the whole
     // staleness horizon. A release that fails is logged rather than propagated —
     // the pass itself is what the caller asked about, and the lease expires by
     // itself.
-    match rg_db::ops::mirror_ops::release_sync_lease(db, mirror.repo_id, &token).await {
+    //
+    // A pass that is dropped, with its request or by a panic, gets to none of
+    // this: `hold` gives the lease back then, once the `git` it started is done.
+    let released = rg_db::ops::mirror_ops::release_sync_lease(db, mirror.repo_id, &token).await;
+    if released.is_ok() {
+        hold.forget();
+    }
+    match released {
         Ok(true) => {}
         Ok(false) => tracing::warn!(
             repo_id = mirror.repo_id,
@@ -715,7 +749,9 @@ async fn run_sync_pass(
     let (credentials, result) = match credentials {
         Ok(credentials) => match transport_policy.destination(&mirror.url).await {
             Ok(remote) => {
+                let lease = crate::lease::current();
                 crate::blocking::run_blocking_git("mirror repository sync", move || {
+                    let _lease = lease;
                     // What the clone held before this pass, so the LFS half is
                     // paid for out of what the git half left of the budget.
                     let held_before = crate::clone_budget::CloneBudget::measure(&repo_path);
@@ -889,7 +925,13 @@ async fn finish_pass(
         }
     }
 
-    rg_db::ops::mirror_ops::update(db, model).await?;
+    if !rg_db::ops::mirror_ops::finish_pass(db, mirror.id, model).await? {
+        tracing::info!(
+            repo_id = mirror.repo_id,
+            mirror_id = mirror.id,
+            "a mirror was switched off or deleted while its last pass ran"
+        );
+    }
 
     // A branch the pass moved moves for the open pull requests on it too: a
     // head SHA left on a commit the branch no longer has is what review, the
@@ -937,7 +979,9 @@ async fn publish_mirrored_refs(
     let served = repo_root.join(&owner).join(format!("{name}.git"));
     let clone = clone.to_path_buf();
     let adoption_clone = clone.clone();
+    let lease = crate::lease::current();
     let updates = crate::blocking::run_blocking_git("mirror ref publication", move || {
+        let _lease = lease;
         let git = global_gateway()
             .as_ref()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1475,6 +1519,7 @@ mod tests {
             status: "active".to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            created_by_id: None,
         }
     }
 
@@ -1530,6 +1575,7 @@ mod tests {
                 status: Set(STATUS_ACTIVE.to_string()),
                 created_at: Set(now),
                 updated_at: Set(now),
+                created_by_id: Set(None),
             },
         )
         .await
@@ -1827,6 +1873,7 @@ mod tests {
                 merge_commit_sha: Set(None),
                 base_sha: Set(None),
                 head_repo_id: Set(None),
+                head_is_external: Set(false),
                 ci_approved_sha: Set(None),
                 ci_approved_by: Set(None),
                 ci_approved_at: Set(None),
@@ -2108,7 +2155,14 @@ mod tests {
     /// converges to a schedule.
     #[test]
     fn an_interval_the_scheduler_cannot_honour_is_refused() {
-        for refused in [0, -1, -86_400, MIN_SYNC_INTERVAL_SECONDS - 1] {
+        for refused in [
+            0,
+            -1,
+            -86_400,
+            MIN_SYNC_INTERVAL_SECONDS - 1,
+            MAX_SYNC_INTERVAL_SECONDS + 1,
+            i64::MAX,
+        ] {
             let error = check_sync_interval(refused).expect_err("interval {refused} was accepted");
             assert!(
                 error
@@ -2125,6 +2179,7 @@ mod tests {
 
         check_sync_interval(MIN_SYNC_INTERVAL_SECONDS).expect("the minimum itself is allowed");
         check_sync_interval(3600).expect("an hour is allowed");
+        check_sync_interval(MAX_SYNC_INTERVAL_SECONDS).expect("the maximum itself is allowed");
     }
 
     /// The other end of the same guard: rows written before it existed still
@@ -2144,6 +2199,9 @@ mod tests {
             now + chrono::Duration::seconds(effective_sync_interval(&legacy)) > now,
             "the pass left the mirror due at the moment it finished"
         );
+
+        legacy.sync_interval_seconds = i64::MAX;
+        assert_eq!(effective_sync_interval(&legacy), MAX_SYNC_INTERVAL_SECONDS);
 
         let configured = mirror_row(None, None);
         assert_eq!(

@@ -247,6 +247,7 @@ async fn a_duplicate_mirror_for_one_repository_is_classifiable() {
         last_sync_at: Set(None),
         last_sync_error: Set(None),
         status: Set("active".to_string()),
+        created_by_id: Set(None),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
     };

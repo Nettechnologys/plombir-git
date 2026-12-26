@@ -9,7 +9,7 @@
   import SourceFooter from '#lib/components/SourceFooter.svelte';
 import { fetchUser, isAuthReady, refreshSessionAfterNavigation } from '#lib/stores/auth.svelte';
 import { registerKeyboardShortcuts } from '#lib/stores/instance.svelte';
-import { locale, t } from '#lib/i18n';
+import { t } from '#lib/i18n';
 import { onMount } from 'svelte';
 import { afterNavigate } from '$app/navigation';
 import type { Snippet } from 'svelte';
@@ -20,6 +20,7 @@ import {
   setSourceLink,
   setSshClonePort,
   setTrialMode,
+  setMaintenanceMode,
 } from '#lib/stores/instance.svelte';
 import { instance } from '#lib/api/client.svelte';
 import { withBackendBase } from '#lib/api/_base';
@@ -30,8 +31,7 @@ import { withBackendBase } from '#lib/api/_base';
 
   let { children }: Props = $props();
 
-  // Initialize i18n and fetch user on first load
-  locale.init();
+  // Fetch the user on first load. The language is ready: see `+layout.ts`.
   const initialSession = fetchUser();
   afterNavigate(() => { void initialSession.then(() => refreshSessionAfterNavigation()); });
 
@@ -78,6 +78,7 @@ import { withBackendBase } from '#lib/api/_base';
       setRegistrationOpen(info.registration_open ?? null);
       setSetupRequired(info.setup_required === true);
       setTrialMode(info.trial_mode === true);
+      setMaintenanceMode(info.maintenance_mode === true);
       if (info.banner_message) {
         setBanner(info.banner_message, info.banner_type ?? 'info');
       }

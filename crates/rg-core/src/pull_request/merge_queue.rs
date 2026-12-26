@@ -50,12 +50,15 @@ pub struct MergeQueueRun<T> {
     pub error: Option<anyhow::Error>,
 }
 
+/// Put `pr`, as the request found it, into the merge queue. `seen_head` is the
+/// commit `actor_id` looked at ([`service::check_same_head`]).
 pub async fn enqueue(
     db: &DatabaseConnection,
     repository: &repository::Model,
     pr: &pull_request::Model,
     actor_id: i64,
     strategy: MergeStrategy,
+    seen_head: Option<&str>,
 ) -> Result<merge_queue_entry::Model> {
     let handoff = rg_db::contention::retry_transaction(
         "handoff PR from auto-merge to merge queue",
@@ -75,6 +78,11 @@ pub async fn enqueue(
             if current.repo_id != repository.id {
                 return Err(crate::error::not_found("pull request"));
             }
+            if current.was_merged() {
+                return Err(crate::error::conflict(
+                    "this pull request was merged already",
+                ));
+            }
             if current.state != "open" {
                 return Err(crate::error::conflict(format!(
                     "only an open pull request can enter the merge queue (current: {})",
@@ -86,6 +94,7 @@ pub async fn enqueue(
                     "a draft pull request cannot enter the merge queue",
                 ));
             }
+            service::check_same_head(&current, pr, seen_head)?;
 
             let auto_merge_disabled =
                 pull_request_ops::disable_auto_merge_for_queue(&transaction, current.id).await?;
@@ -247,82 +256,17 @@ pub async fn cancel(
     pr: &pull_request::Model,
     actor_id: i64,
 ) -> Result<CancelOutcome> {
-    cancel_as(
-        db,
-        repo_root,
-        repository,
-        pr,
-        Some(actor_id),
-        serde_json::json!({}),
-    )
-    .await
-}
-
-/// Take `pr` out of the queue because its head was moved by someone the
-/// enqueue does not cover — an agent run (ADR-0001 D4, card_07ec0cf0c06a) or
-/// a pusher without write access to the base (card_103cc54294b1); see
-/// [`super::UnconsentedHeadMove`].
-///
-/// Enqueuing was a person's consent to merge the head they saw; that next
-/// push is a version nobody consented to. The CI gate already holds that
-/// head until a person approves it, but approving its CI is not approving its
-/// merge, so the entry goes and the person enqueues again if they mean it. An
-/// entry a worker has already claimed merges the group it built from the
-/// earlier head and is left alone.
-pub async fn cancel_after_head_move(
-    db: &DatabaseConnection,
-    repo_root: &Path,
-    repository: &repository::Model,
-    pr: &pull_request::Model,
-    cause: super::UnconsentedHeadMove,
-) -> Result<CancelOutcome> {
-    cancel_as(db, repo_root, repository, pr, None, cause.details()).await
-}
-
-async fn cancel_as(
-    db: &DatabaseConnection,
-    repo_root: &Path,
-    repository: &repository::Model,
-    pr: &pull_request::Model,
-    actor_id: Option<i64>,
-    details: serde_json::Value,
-) -> Result<CancelOutcome> {
     if let Some(canceled_entry) = merge_queue_ops::cancel(db, pr.id).await? {
-        // The conditional write above has committed: this entry is `canceled`
-        // and no retry can reach it again — a second `DELETE` reads the row as
-        // finished and answers `NotQueued`, and `finish_entry` filters on
-        // `queued`/`running`. So everything below is the only chance the
-        // compensations get, and the timeline write must not be able to stand
-        // in front of them. Failing here used to leave the merge-group pipeline
-        // handing jobs to real runners for a group nobody will merge, and
-        // `refs/merge-queue/<id>` on disk forever (card_a0332b45eccd made the
-        // same call for `finish_entry`).
-        if let Err(error) = rg_db::ops::pr_event_ops::record(
+        after_cancel(
             db,
-            pr.repo_id,
-            pr.id,
-            actor_id,
-            "merge_queue_canceled",
-            None,
-            details,
+            repo_root,
+            Some(repository),
+            pr,
+            &canceled_entry,
+            Some(actor_id),
+            serde_json::json!({}),
         )
-        .await
-        {
-            tracing::error!(
-                entry_id = canceled_entry.id,
-                pr_id = pr.id,
-                repo_id = pr.repo_id,
-                actor_id = ?actor_id,
-                error = %format!("{error:#}"),
-                "the queue entry was canceled, but its merge_queue_canceled timeline event could not be recorded"
-            );
-        }
-        // `merge_queue_ops::cancel` returns the exact attempt from the same
-        // writer transaction as the status change. A concurrent re-enqueue can
-        // therefore clear its row only after we have retained the old pipeline
-        // and ref identity for cleanup.
-        release_merge_group_pipeline(db, &canceled_entry, "the queue entry was canceled").await;
-        cleanup_merge_group_ref(db, repo_root, repository, &canceled_entry, None).await;
+        .await;
         return Ok(CancelOutcome::Canceled);
     }
 
@@ -335,6 +279,97 @@ async fn cancel_as(
         _ => CancelOutcome::NotQueued,
     };
     Ok(outcome)
+}
+
+/// What follows once `entry` of `pr` has been moved to `canceled`: by a person, or
+/// together with a head that was moved by someone the enqueue does not cover, an
+/// agent run (ADR-0001 D4, card_07ec0cf0c06a) or a pusher without write access to
+/// the base (card_103cc54294b1); see [`super::UnconsentedHeadMove`].
+///
+/// Enqueuing was a person's consent to merge the head they saw; that next push is
+/// a version nobody consented to, so the entry goes and the person enqueues again
+/// if they mean it. An entry a worker has already claimed merges the group it
+/// built from the earlier head, or comes here from [`give_back`].
+///
+/// The conditional write has committed: this entry is `canceled` and no retry can
+/// reach it again — a second `DELETE` reads the row as finished and answers
+/// `NotQueued`, and `finish_entry` filters on `queued`/`running`. So this is the
+/// only chance the compensations get, and the timeline write must not be able to
+/// stand in front of them. Failing here used to leave the merge-group pipeline
+/// handing jobs to real runners for a group nobody will merge, and
+/// `refs/merge-queue/<id>` on disk forever (card_a0332b45eccd made the same call
+/// for `finish_entry`).
+///
+/// Without `repository`, which could not be read, only the ref of the group stays.
+pub(super) async fn after_cancel(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repository: Option<&repository::Model>,
+    pr: &pull_request::Model,
+    entry: &merge_queue_entry::Model,
+    actor_id: Option<i64>,
+    details: serde_json::Value,
+) {
+    if let Err(error) = rg_db::ops::pr_event_ops::record(
+        db,
+        pr.repo_id,
+        pr.id,
+        actor_id,
+        "merge_queue_canceled",
+        None,
+        details,
+    )
+    .await
+    {
+        tracing::error!(
+            entry_id = entry.id,
+            pr_id = pr.id,
+            repo_id = pr.repo_id,
+            actor_id = ?actor_id,
+            error = %format!("{error:#}"),
+            "the queue entry was canceled, but its merge_queue_canceled timeline event could not be recorded"
+        );
+    }
+    // The entry is the exact attempt read in the writer transaction of the status
+    // change. A concurrent re-enqueue can therefore clear its row only after we
+    // have retained the old pipeline and ref identity for cleanup.
+    release_merge_group_pipeline(db, entry, "the queue entry was canceled").await;
+    if let Some(repository) = repository {
+        cleanup_merge_group_ref(db, repo_root, repository, entry, None).await;
+    }
+}
+
+/// Put `entry` back whose merge did not take place and may be tried again.
+/// `false` if it does not wait any more: `pr` got a head meanwhile that nobody
+/// agreed to merge, or somebody else has settled the entry.
+async fn give_back(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repository: &repository::Model,
+    pr: &pull_request::Model,
+    entry: &merge_queue_entry::Model,
+) -> Result<bool> {
+    let canceled = match merge_queue_ops::release(db, entry.id, entry.attempt_number).await? {
+        merge_queue_ops::Released::Queued => return Ok(true),
+        merge_queue_ops::Released::NotHeld => return Ok(false),
+        merge_queue_ops::Released::Canceled(canceled) => canceled,
+    };
+    let details = canceled
+        .failure_reason
+        .as_deref()
+        .and_then(|reason| serde_json::from_str(reason).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    after_cancel(
+        db,
+        repo_root,
+        Some(repository),
+        pr,
+        &canceled,
+        None,
+        details,
+    )
+    .await;
+    Ok(false)
 }
 
 async fn finish_entry(
@@ -355,6 +390,18 @@ async fn finish_entry(
     {
         return Ok(false);
     }
+    after_finish(db, repo_root, entry, status, failure_reason).await;
+    Ok(true)
+}
+
+/// What follows once `entry` has been moved to its terminal `status`.
+async fn after_finish(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    entry: &merge_queue_entry::Model,
+    status: &str,
+    failure_reason: Option<String>,
+) {
     // Reached from every terminal path, including the ones CI had nothing to do
     // with. When the pipeline is why the entry finished it is already terminal
     // and this changes nothing.
@@ -405,8 +452,10 @@ async fn finish_entry(
             "{STALE_REF}: the queue entry's repository could not be read"
         ),
     }
-    Ok(true)
 }
+
+/// Where the commit of a merge group is kept, by the id of its queue entry.
+pub(super) const GROUP_REF_PREFIX: &str = "refs/merge-queue/";
 
 /// Opening of every log line the cleanup below emits, so an operator can grep
 /// one phrase for the whole family instead of four different wordings.
@@ -515,7 +564,7 @@ async fn cleanup_merge_group_ref(
         }
     };
     let repo_path = repo_root.join(format!("{namespace}/{}.git", repository.name));
-    let group_ref = format!("refs/merge-queue/{}", entry.id);
+    let group_ref = format!("{GROUP_REF_PREFIX}{}", entry.id);
     let git = match rg_git::cli_gateway::global_gateway().as_ref() {
         Ok(git) => git,
         Err(error) => {
@@ -750,7 +799,7 @@ async fn retire_losing_merge_group_pipeline(
         }
     };
     let repo_path = repo_root.join(format!("{namespace}/{}.git", repository.name));
-    let group_ref = format!("refs/merge-queue/{}", entry.id);
+    let group_ref = format!("{GROUP_REF_PREFIX}{}", entry.id);
     let gateway = match rg_git::cli_gateway::global_gateway().as_ref() {
         Ok(gateway) => gateway,
         Err(error) => {
@@ -867,6 +916,10 @@ async fn process_repository_inner(
 /// ahead of the failure are `merged` in the database and their merge commits
 /// are the new tip of the base branch. Handing those back is the whole point of
 /// the split — the failure travels as the `Err`, the work travels in `result`.
+///
+/// An entry that breaks is passed over and keeps its place, and the entries
+/// behind it are served in their order. The first such failure is returned once
+/// the pass is through.
 async fn process_repository_into(
     db: &DatabaseConnection,
     repo_root: &Path,
@@ -875,196 +928,350 @@ async fn process_repository_into(
     result: &mut MergeQueueProcessResult,
 ) -> Result<()> {
     let namespace = service::repository_namespace(db, repository).await?;
+    // Each interrupted merge is looked at once in a pass. One that is still, or
+    // again, `merging` after that is somebody else's or the next pass's.
+    let mut settled = HashSet::new();
 
-    loop {
-        let Some(entry) = merge_queue_ops::list_by_repo(db, repository.id)
-            .await?
-            .into_iter()
-            .next()
-        else {
-            break;
-        };
+    // Entries that broke in this pass. Each is tried once in it.
+    let mut broken = HashSet::new();
+    let mut first_error = None;
 
-        if entry.status == "running" {
-            let stale = entry
-                .started_at
-                .is_some_and(|started| started < Utc::now() - Duration::minutes(30));
-            if stale {
-                if finish_entry(
-                    db,
-                    repo_root,
-                    &entry,
-                    "failed",
-                    Some("merge-queue worker lease expired".into()),
-                )
-                .await?
-                {
-                    result.failed.push(entry.pr_id);
-                }
-                continue;
-            }
-            result.waiting_reason =
-                Some("merge-queue worker is already processing the head".into());
-            break;
-        }
-
-        let Some(pr) = pull_request::Entity::find_by_id(entry.pr_id)
+    while let Some(entry) = merge_queue_ops::list_by_repo(db, repository.id)
+        .await?
+        .into_iter()
+        .find(|entry| !broken.contains(&entry.id))
+    {
+        // Read after the entry. What the pass finds out is about this head, and
+        // is written below only if the pull request still has it.
+        let pr = pull_request::Entity::find_by_id(entry.pr_id)
             .one(db)
-            .await?
-        else {
+            .await?;
+        let head_sha = pr.as_ref().and_then(|pr| pr.head_sha.clone());
+        let step = process_entry(
+            db,
+            repo_root,
+            repository,
+            &namespace,
+            &entry,
+            pr,
+            ci,
+            &mut settled,
+            result,
+        )
+        .await;
+        match step {
+            Ok(step) => {
+                merge_queue_ops::forget_failure(db, &entry, head_sha.as_deref()).await?;
+                if matches!(step, Step::Stop) {
+                    break;
+                }
+            }
+            // The database answers for every entry, so no other one is served
+            // better, and this one is not to blame.
+            Err(error) if is_database_error(&error) => return Err(error),
+            Err(error) => {
+                broken.insert(entry.id);
+                tracing::error!(
+                    entry_id = entry.id,
+                    pr_id = entry.pr_id,
+                    repo_id = repository.id,
+                    failing_since = ?entry.failing_since,
+                    error = %format!("{error:#}"),
+                    "the merge queue could not process an entry and passes it over"
+                );
+                let give_up = entry
+                    .failing_since
+                    .is_some_and(|since| since < Utc::now() - GIVE_UP_AFTER);
+                // Another pass, a push or a person may have changed the entry
+                // since it was read. Then neither write below takes place.
+                if give_up
+                    && merge_queue_ops::give_up(db, &entry, head_sha.as_deref(), GIVEN_UP_REASON)
+                        .await?
+                {
+                    let reason = Some(GIVEN_UP_REASON.to_string());
+                    after_finish(db, repo_root, &entry, "failed", reason).await;
+                    result.failed.push(entry.pr_id);
+                    continue;
+                }
+                merge_queue_ops::note_failure(db, &entry, head_sha.as_deref()).await?;
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// How long an entry may fail, and do nothing else, before it is given up.
+const GIVE_UP_AFTER: Duration = Duration::hours(1);
+
+/// What the queue tells the author about an entry it gave up. Fixed text, for
+/// the same reason as [`MERGE_GROUP_CONFLICT_REASON`].
+const GIVEN_UP_REASON: &str = "the server could not process this entry of the merge queue for an \
+     hour; an operator has the details. Enqueue the pull request again to retry";
+
+/// Whether the database failed, and not something about the entry at hand.
+fn is_database_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<sea_orm::DbErr>())
+}
+
+/// What the pass does after an entry it has looked at.
+enum Step {
+    /// The entry was settled or changed: look at the queue again.
+    Next,
+    /// The entry waits for something, and the ones behind it wait for the entry.
+    Stop,
+}
+
+/// Bring `entry` as far as it goes now. An error is one that may pass: the entry
+/// is as it was.
+#[allow(clippy::too_many_arguments)]
+async fn process_entry(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repository: &repository::Model,
+    namespace: &str,
+    entry: &merge_queue_entry::Model,
+    pr: Option<pull_request::Model>,
+    ci: &PipelineCi<'_>,
+    settled: &mut HashSet<i64>,
+    result: &mut MergeQueueProcessResult,
+) -> Result<Step> {
+    if entry.status == "running" {
+        let stale = entry
+            .started_at
+            .is_some_and(|started| started < Utc::now() - Duration::minutes(30));
+        if stale {
             if finish_entry(
                 db,
                 repo_root,
-                &entry,
+                entry,
                 "failed",
-                Some("pull request not found".into()),
+                Some("merge-queue worker lease expired".into()),
             )
             .await?
             {
                 result.failed.push(entry.pr_id);
             }
-            continue;
+            return Ok(Step::Next);
+        }
+        result.waiting_reason = Some("merge-queue worker is already processing the head".into());
+        return Ok(Step::Stop);
+    }
+
+    let Some(pr) = pr else {
+        if finish_entry(
+            db,
+            repo_root,
+            entry,
+            "failed",
+            Some("pull request not found".into()),
+        )
+        .await?
+        {
+            result.failed.push(entry.pr_id);
+        }
+        return Ok(Step::Next);
+    };
+    if pr.was_merged() && pr.state != "merging" {
+        if finish_entry(db, repo_root, entry, "merged", None).await? {
+            result.merged.push(pr.id);
+        }
+        return Ok(Step::Next);
+    }
+    if pr.state == "merging" {
+        if !settled.insert(pr.id) {
+            result.waiting_reason = Some("another merge of the pull request is under way".into());
+            return Ok(Step::Stop);
+        }
+        let pools = crate::db::Db::new(db.clone(), ci.write_pool.unwrap_or(db).clone());
+        match service::settle_queued_merge(&pools, repo_root, pr.id).await? {
+            service::QueuedMerge::AtWork => {
+                result.waiting_reason =
+                    Some("another merge of the pull request is under way".into());
+                return Ok(Step::Stop);
+            }
+            service::QueuedMerge::Settled(moved) => result.merged_ref_updates.extend(moved),
+            service::QueuedMerge::Unsaved => {
+                result.waiting_reason = Some(
+                    "the pull request was merged, but the server could not record that yet; \
+                         it tries again"
+                        .into(),
+                );
+                return Ok(Step::Stop);
+            }
+            service::QueuedMerge::Unknown => {
+                let reason = Some(service::UNKNOWN_MERGE.to_string());
+                if finish_entry(db, repo_root, entry, "failed", reason).await? {
+                    result.failed.push(pr.id);
+                }
+            }
+        }
+        return Ok(Step::Next);
+    }
+    if pr.state != "open" || pr.is_draft {
+        if finish_entry(
+            db,
+            repo_root,
+            entry,
+            "failed",
+            Some(format!("pull request is {} or draft", pr.state)),
+        )
+        .await?
+        {
+            result.failed.push(pr.id);
+        }
+        return Ok(Step::Next);
+    }
+    // Before anything is waited for: no approval and no check brings back what
+    // the merge cannot do without, and the entries behind this one wait too.
+    if let Some(reason) = missing_for_merge(db, repo_root, repository, &pr).await? {
+        if finish_entry(db, repo_root, entry, "failed", Some(reason)).await? {
+            result.failed.push(pr.id);
+        }
+        return Ok(Step::Next);
+    }
+    if let Err(error) = crate::branch_protection::service::check_merge_allowed(
+        db,
+        repo_root,
+        repository.id,
+        &pr.base_branch,
+        pr.id,
+    )
+    .await
+    {
+        // Two different answers hide in this one `Err`. A rule that
+        // *refused* — too few approvals, a required check that has not
+        // passed — is a condition the author can watch, and its message was
+        // written for them, so it is handed over whole (card_a997f30c142c).
+        //
+        // A rule the server could not *read* decided nothing. Reporting it
+        // here would put the pull request behind a condition nobody
+        // evaluated — the queue page says "waiting for", the entry stays
+        // `queued`, and the next pass fails the same way — and it would
+        // carry the `db: …` chain of the failed read to everyone who can
+        // enqueue (card_af2abe7904bd, H-05). The queue run fails instead,
+        // and its callers answer 5xx or log a warning.
+        let Some(reason) = crate::error::client_facing_message(&error) else {
+            return Err(error.context(format!(
+                "merge queue: branch protection of '{}' could not be checked",
+                pr.base_branch
+            )));
         };
-        if pr.state == "merged" {
-            if finish_entry(db, repo_root, &entry, "merged", None).await? {
+        result.waiting_reason = Some(reason);
+        return Ok(Step::Stop);
+    }
+    // The head the verdict below is *about*, carried out of the check
+    // rather than read again down here: between this line and the merge
+    // there is a claim, a permission re-check and a fork fetch, and any of
+    // them is long enough for the author to push.
+    let verified_head_sha =
+        match ensure_merge_group_ci(db, repo_root, repository, entry, &pr, ci).await? {
+            MergeGroupState::Ready { head_sha } => head_sha,
+            MergeGroupState::Waiting(reason) => {
+                result.waiting_reason = Some(reason);
+                return Ok(Step::Stop);
+            }
+            MergeGroupState::Failed => {
+                result.failed.push(pr.id);
+                return Ok(Step::Next);
+            }
+            MergeGroupState::Abandoned => return Ok(Step::Next),
+        };
+    let strategy = MergeStrategy::parse(&entry.strategy)?;
+    if !merge_queue_ops::claim(db, entry.id, entry.attempt_number).await? {
+        result.waiting_reason = Some("merge-queue head was claimed concurrently".into());
+        return Ok(Step::Stop);
+    }
+
+    // The queue worker is a background loop, not a request path: the merge
+    // announcement goes to the process-global delivery tracker. The stored
+    // enqueuer is durable provenance, not a durable grant: `merge_pr`
+    // revalidates that actor's standing and current write permission.
+    match service::merge_pr(
+        &crate::db::Db::new(db.clone(), ci.write_pool.unwrap_or(db).clone()),
+        repo_root,
+        namespace,
+        &repository.name,
+        pr.number,
+        entry.enqueued_by_id,
+        strategy,
+        // The queue's promise is "CI was green on exactly this, then it was
+        // merged". Merging the *branch* would break it whenever the author
+        // pushes in the window that opens right here — and for a fork PR the
+        // merge re-fetches the fork's current tip, so that window is a fetch
+        // wide. Pinning the verified commit makes a moved head a `Conflict`
+        // the next pass rebuilds the group on (card_758aa42d9d22).
+        Some(verified_head_sha.as_str()),
+        None,
+        &ci.storage_limits,
+    )
+    .await
+    {
+        Ok(merge) => {
+            // The queue moved the base branch; the hooks for that move are
+            // the caller's to run (card_87c4912c51ed). Recorded here rather
+            // than beside `merged` below, because by now the merge commit is
+            // the tip of `refs/heads/<base>` and this vector is the only way
+            // the caller hears about it. Settling the entry is a separate
+            // fact that can go two other ways — `Err` leaves through the `?`
+            // and `Ok(false)` means another attempt closed the row first —
+            // and under either the ref move used to die with `merge`, so the
+            // branch moved and no pipeline, webhook or watcher was ever told
+            // (card_a0332b45eccd).
+            result.merged_ref_updates.extend(merge.base_ref_update);
+            if finish_entry(db, repo_root, entry, "merged", None).await? {
                 result.merged.push(pr.id);
             }
-            continue;
         }
-        if pr.state != "open" || pr.is_draft {
-            if finish_entry(
-                db,
-                repo_root,
-                &entry,
-                "failed",
-                Some(format!("pull request is {} or draft", pr.state)),
-            )
-            .await?
-            {
+        // Somebody else's change of the base branch came first. The group is
+        // built again on the new tip.
+        Err(error) if service::lost_the_base(&error) => {
+            if give_back(db, repo_root, repository, &pr, entry).await? {
+                tracing::info!(
+                    entry_id = entry.id,
+                    pr_id = pr.id,
+                    repo_id = repository.id,
+                    "the base branch moved under a queued merge; it is made again"
+                );
+            }
+        }
+        // A merge by hand is under way, or the server cannot look at it yet.
+        Err(error) if crate::operation_lock::is_busy(&error) => {
+            if give_back(db, repo_root, repository, &pr, entry).await? {
+                result.waiting_reason = crate::error::client_facing_message(&error);
+                return Ok(Step::Stop);
+            }
+        }
+        Err(error) => {
+            // Whatever `merge_pr` answered, only the half written for the
+            // author may be persisted: `finish_entry` records this reason
+            // as the body of the pull request's `merge_queue_failed` event.
+            let reason = match merge_failure_reason(&error) {
+                Some(reason) => reason,
+                None => {
+                    // The queue is the last caller this error reaches —
+                    // nothing above it logs the chain, and the reason below
+                    // deliberately keeps none of it.
+                    tracing::error!(
+                        entry_id = entry.id,
+                        pr_id = pr.id,
+                        repo_id = repository.id,
+                        strategy = %entry.strategy,
+                        error = %format!("{error:#}"),
+                        "the merge queue could not merge the pull request"
+                    );
+                    MERGE_FAILED_REASON.to_string()
+                }
+            };
+            if finish_entry(db, repo_root, entry, "failed", Some(reason)).await? {
                 result.failed.push(pr.id);
-            }
-            continue;
-        }
-        if let Err(error) = crate::branch_protection::service::check_merge_allowed(
-            db,
-            repository.id,
-            &pr.base_branch,
-            pr.id,
-        )
-        .await
-        {
-            // Two different answers hide in this one `Err`. A rule that
-            // *refused* — too few approvals, a required check that has not
-            // passed — is a condition the author can watch, and its message was
-            // written for them, so it is handed over whole (card_a997f30c142c).
-            //
-            // A rule the server could not *read* decided nothing. Reporting it
-            // here would put the pull request behind a condition nobody
-            // evaluated — the queue page says "waiting for", the entry stays
-            // `queued`, and the next pass fails the same way — and it would
-            // carry the `db: …` chain of the failed read to everyone who can
-            // enqueue (card_af2abe7904bd, H-05). The queue run fails instead,
-            // and its callers answer 5xx or log a warning.
-            let Some(reason) = crate::error::client_facing_message(&error) else {
-                return Err(error.context(format!(
-                    "merge queue: branch protection of '{}' could not be checked",
-                    pr.base_branch
-                )));
-            };
-            result.waiting_reason = Some(reason);
-            break;
-        }
-        // The head the verdict below is *about*, carried out of the check
-        // rather than read again down here: between this line and the merge
-        // there is a claim, a permission re-check and a fork fetch, and any of
-        // them is long enough for the author to push.
-        let verified_head_sha =
-            match ensure_merge_group_ci(db, repo_root, repository, &entry, &pr, ci).await? {
-                MergeGroupState::Ready { head_sha } => head_sha,
-                MergeGroupState::Waiting(reason) => {
-                    result.waiting_reason = Some(reason);
-                    break;
-                }
-                MergeGroupState::Failed => {
-                    result.failed.push(pr.id);
-                    continue;
-                }
-                MergeGroupState::Abandoned => continue,
-            };
-        if !merge_queue_ops::claim(db, entry.id, entry.attempt_number).await? {
-            result.waiting_reason = Some("merge-queue head was claimed concurrently".into());
-            break;
-        }
-
-        let strategy = MergeStrategy::parse(&entry.strategy)?;
-        // The queue worker is a background loop, not a request path: the merge
-        // announcement goes to the process-global delivery tracker. The stored
-        // enqueuer is durable provenance, not a durable grant: `merge_pr`
-        // revalidates that actor's standing and current write permission.
-        match service::merge_pr(
-            &crate::db::Db::new(db.clone(), ci.write_pool.unwrap_or(db).clone()),
-            repo_root,
-            &namespace,
-            &repository.name,
-            pr.number,
-            entry.enqueued_by_id,
-            strategy,
-            // The queue's promise is "CI was green on exactly this, then it was
-            // merged". Merging the *branch* would break it whenever the author
-            // pushes in the window that opens right here — and for a fork PR the
-            // merge re-fetches the fork's current tip, so that window is a fetch
-            // wide. Pinning the verified commit makes a moved head a `Conflict`
-            // the next pass rebuilds the group on (card_758aa42d9d22).
-            Some(verified_head_sha.as_str()),
-            None,
-            &ci.storage_limits,
-        )
-        .await
-        {
-            Ok(merge) => {
-                // The queue moved the base branch; the hooks for that move are
-                // the caller's to run (card_87c4912c51ed). Recorded here rather
-                // than beside `merged` below, because by now the merge commit is
-                // the tip of `refs/heads/<base>` and this vector is the only way
-                // the caller hears about it. Settling the entry is a separate
-                // fact that can go two other ways — `Err` leaves through the `?`
-                // and `Ok(false)` means another attempt closed the row first —
-                // and under either the ref move used to die with `merge`, so the
-                // branch moved and no pipeline, webhook or watcher was ever told
-                // (card_a0332b45eccd).
-                result.merged_ref_updates.extend(merge.base_ref_update);
-                if finish_entry(db, repo_root, &entry, "merged", None).await? {
-                    result.merged.push(pr.id);
-                }
-            }
-            Err(error) => {
-                // Whatever `merge_pr` answered, only the half written for the
-                // author may be persisted: `finish_entry` records this reason
-                // as the body of the pull request's `merge_queue_failed` event.
-                let reason = match merge_failure_reason(&error) {
-                    Some(reason) => reason,
-                    None => {
-                        // The queue is the last caller this error reaches —
-                        // nothing above it logs the chain, and the reason below
-                        // deliberately keeps none of it.
-                        tracing::error!(
-                            entry_id = entry.id,
-                            pr_id = pr.id,
-                            repo_id = repository.id,
-                            strategy = %entry.strategy,
-                            error = %format!("{error:#}"),
-                            "the merge queue could not merge the pull request"
-                        );
-                        MERGE_FAILED_REASON.to_string()
-                    }
-                };
-                if finish_entry(db, repo_root, &entry, "failed", Some(reason)).await? {
-                    result.failed.push(pr.id);
-                }
             }
         }
     }
-    Ok(())
+    Ok(Step::Next)
 }
 
 enum MergeGroupState {
@@ -1314,9 +1521,24 @@ enum MergeGroupConflict {
     Rebase {
         git_output: String,
     },
+    /// The two have no commit in common, so git merges nothing.
+    Unrelated {
+        stderr: String,
+    },
 }
 
 impl MergeGroupConflict {
+    /// What the author is told ([`MERGE_GROUP_CONFLICT_REASON`]).
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Merge { .. } | Self::Rebase { .. } => MERGE_GROUP_CONFLICT_REASON,
+            Self::Unrelated { .. } => {
+                "the pull request and its base branch have no history in common, so they cannot be \
+                 merged"
+            }
+        }
+    }
+
     /// Emit diagnostics on the async owner thread. Test and request-local
     /// subscribers do not automatically follow work onto Tokio's blocking
     /// pool, while the conflict itself is plain owned data by this point.
@@ -1341,6 +1563,13 @@ impl MergeGroupConflict {
                 repo_id = entry.repo_id,
                 git_output = %git_output,
                 "merge group does not replay onto its base branch"
+            ),
+            Self::Unrelated { stderr } => tracing::warn!(
+                entry_id = entry.id,
+                pr_id = entry.pr_id,
+                repo_id = entry.repo_id,
+                stderr = %stderr,
+                "merge group has no history in common with its base branch"
             ),
         }
     }
@@ -1433,6 +1662,15 @@ fn merge_tree_candidate(
     let tree_sha = merge_tree_object_id(&tree_output.stdout_str()).map(str::to_string);
     if !tree_output.success() {
         if tree_sha.is_none() {
+            // Exit code 1 is "no common commit". One that is not there at all
+            // is 128.
+            let common = rg_git::invocation::local(git)
+                .run(&["merge-base", base_sha, head_sha], Some(repo_path))?;
+            if common.status.code() == Some(1) {
+                return Ok(MergeGroupTree::Conflict(MergeGroupConflict::Unrelated {
+                    stderr: tree_output.stderr_str().trim().to_string(),
+                }));
+            }
             // Git merged nothing, so there is no conflict to report. This half
             // is infrastructure — a missing object, a broken store, a killed
             // process. It is retryable, it is not the author's mistake, and its
@@ -1455,6 +1693,76 @@ fn merge_tree_candidate(
     Ok(MergeGroupTree::Ready(
         tree_sha.context("git merge-tree did not return a tree id")?,
     ))
+}
+
+/// Finish `entry` as failed for a reason only a person can do something about.
+async fn fail_entry(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    entry: &merge_queue_entry::Model,
+    reason: String,
+) -> Result<MergeGroupState> {
+    Ok(
+        if finish_entry(db, repo_root, entry, "failed", Some(reason)).await? {
+            MergeGroupState::Failed
+        } else {
+            MergeGroupState::Abandoned
+        },
+    )
+}
+
+/// What the merge of `pr` cannot do without and does not have, in words for the
+/// person who has to do something about it. What could not be read is an error: it
+/// says nothing about what is there.
+async fn missing_for_merge(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repository: &repository::Model,
+    pr: &pull_request::Model,
+) -> Result<Option<String>> {
+    if !super::fork_source::is_live(db, pr).await? {
+        return Ok(Some(super::fork_source::UNAVAILABLE.to_string()));
+    }
+    if pr.head_sha.is_none() {
+        return Ok(Some(NO_HEAD.to_string()));
+    }
+    let namespace = service::repository_namespace(db, repository).await?;
+    let repo_path = repo_root.join(format!("{namespace}/{}.git", repository.name));
+    let base = base_tip(&repo_path, &pr.base_branch).await?;
+    Ok(base.is_none().then(|| no_base(&pr.base_branch)))
+}
+
+const NO_HEAD: &str =
+    "the pull request has no commit to merge; push to its branch and enqueue it again";
+
+fn no_base(base_branch: &str) -> String {
+    format!("the base branch '{base_branch}' does not exist")
+}
+
+/// The commit `base_branch` is at, or `None` when there is no such branch.
+async fn base_tip(repo_path: &Path, base_branch: &str) -> Result<Option<String>> {
+    let repo_path = repo_path.to_path_buf();
+    let base_ref = format!("refs/heads/{base_branch}");
+    crate::blocking::run_blocking_git("resolving the merge-group base", move || {
+        let gateway = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        // The gateway strips host configuration from the environment. The local
+        // invocation also states Plombir Git's repository-local policy on the
+        // command line, where it outranks `.git/config`.
+        let output = rg_git::invocation::local(gateway).run(
+            &["rev-parse", "--verify", "--quiet", &base_ref],
+            Some(&repo_path),
+        )?;
+        // Exit code 1 is git's word that there is no such branch. A repository
+        // it cannot read is 128, and says nothing about the branch.
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        output.ensure_success()?;
+        Ok(Some(output.stdout_str().trim().to_string()))
+    })
+    .await
 }
 
 async fn ensure_merge_group_ci(
@@ -1483,10 +1791,9 @@ async fn ensure_merge_group_ci(
             },
         );
     }
-    let head_sha = pr
-        .head_sha
-        .clone()
-        .context("pull request head SHA is missing")?;
+    let Some(head_sha) = pr.head_sha.clone() else {
+        return fail_entry(db, repo_root, entry, NO_HEAD.to_string()).await;
+    };
     if !super::ci::fork_head_ci_is_approved(db, repository, pr, &head_sha).await? {
         return Ok(if finish_entry(
             db,
@@ -1511,36 +1818,59 @@ async fn ensure_merge_group_ci(
     // immutable and owned through `Arc`, so moving work between blocking tasks
     // cannot accidentally rebuild a weaker invocation.
     let git = Arc::new(rg_git::invocation::local(gateway));
-    let base_ref = format!("refs/heads/{}", pr.base_branch);
-    let repo_path_for_base = repo_path.clone();
-    let git_for_base = Arc::clone(&git);
-    let base_sha = crate::blocking::run_blocking_git("resolving the merge-group base", move || {
-        // The gateway strips host configuration from the environment. The local
-        // invocation also states Plombir Git's repository-local policy on the
-        // command line, where it outranks `.git/config`.
-        let output = git_for_base.run(&["rev-parse", &base_ref], Some(&repo_path_for_base))?;
-        output.ensure_success()?;
-        Ok(output.stdout_str().trim().to_string())
-    })
-    .await?;
+    let Some(base_sha) = base_tip(&repo_path, &pr.base_branch).await? else {
+        return fail_entry(db, repo_root, entry, no_base(&pr.base_branch)).await;
+    };
     if let super::fork_source::Source::Available(head_repo) = source {
         let head_namespace = service::repository_namespace(db, &head_repo).await?;
         let head_repo_path = repo_root.join(format!("{head_namespace}/{}.git", head_repo.name));
         let repo_path_for_fetch = repo_path.clone();
         let head_sha_for_fetch = head_sha.clone();
         let git_for_fetch = Arc::clone(&git);
-        crate::blocking::run_blocking_git("fetching a merge-group fork head", move || {
-            let output = git_for_fetch.run(
-                &[
-                    "fetch",
-                    &head_repo_path.to_string_lossy(),
-                    &head_sha_for_fetch,
-                ],
-                Some(&repo_path_for_fetch),
-            )?;
-            output.ensure_success()
-        })
-        .await?;
+        let missing =
+            crate::blocking::run_blocking_git("fetching a merge-group fork head", move || {
+                let output = git_for_fetch.run(
+                    &[
+                        "fetch",
+                        &head_repo_path.to_string_lossy(),
+                        &head_sha_for_fetch,
+                    ],
+                    Some(&repo_path_for_fetch),
+                )?;
+                let Err(error) = output.ensure_success() else {
+                    return Ok(None);
+                };
+                // Only a fork that can be read and does not hold the commit is an
+                // answer. A full disk or a lock may be over in a minute.
+                let head_id = gix::ObjectId::from_hex(head_sha_for_fetch.as_bytes())?;
+                let missing = rg_git::repository::open(&head_repo_path)
+                    .is_ok_and(|fork| matches!(fork.try_find_object(head_id), Ok(None)));
+                if missing {
+                    Ok(Some(error))
+                } else {
+                    Err(error.context("fetching a merge-group fork head"))
+                }
+            })
+            .await?;
+        if let Some(error) = missing {
+            tracing::warn!(
+                entry_id = entry.id,
+                pr_id = entry.pr_id,
+                repo_id = entry.repo_id,
+                head_repo_id = head_repo.id,
+                error = %format!("{error:#}"),
+                "the fork of a queued pull request does not have its head commit"
+            );
+            return fail_entry(
+                db,
+                repo_root,
+                entry,
+                "the head commit is not in the fork any more; push to its branch and enqueue the \
+                 pull request again"
+                    .to_string(),
+            )
+            .await;
+        }
     }
 
     if entry.merge_group_base_sha.as_deref() == Some(&base_sha)
@@ -1625,22 +1955,12 @@ async fn ensure_merge_group_ci(
     let group_sha = match group_sha {
         MergeGroupBuild::Ready(group_sha) => group_sha,
         MergeGroupBuild::Conflict(conflict) => {
+            let reason = conflict.reason();
             conflict.log(entry);
-            if !finish_entry(
-                db,
-                repo_root,
-                entry,
-                "failed",
-                Some(MERGE_GROUP_CONFLICT_REASON.to_string()),
-            )
-            .await?
-            {
-                return Ok(MergeGroupState::Abandoned);
-            }
-            return Ok(MergeGroupState::Failed);
+            return fail_entry(db, repo_root, entry, reason.to_string()).await;
         }
     };
-    let group_ref = format!("refs/merge-queue/{}", entry.id);
+    let group_ref = format!("{GROUP_REF_PREFIX}{}", entry.id);
 
     // Reaching here with a different group commit than the entry recorded means
     // the PR's head (or its base) moved while it sat in the queue: the pipeline
@@ -2153,6 +2473,7 @@ mod merge_group_ref_cleanup_tests {
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -2973,6 +3294,7 @@ mod enqueue_state_refusal_tests {
             &pr,
             fixture.owner.id,
             MergeStrategy::Merge,
+            pr.head_sha.as_deref(),
         )
         .await
         .expect_err("a closed pull request must not enter the queue");
@@ -3005,6 +3327,7 @@ mod enqueue_state_refusal_tests {
             &pr,
             fixture.owner.id,
             MergeStrategy::Merge,
+            pr.head_sha.as_deref(),
         )
         .await
         .expect_err("a draft pull request must not enter the queue");
@@ -3049,6 +3372,7 @@ mod enqueue_state_refusal_tests {
             &fixture.pr,
             fixture.owner.id,
             MergeStrategy::Merge,
+            fixture.pr.head_sha.as_deref(),
         )
         .await
         .expect_err("a foreign pull request must not enter this repository's queue");
@@ -3628,14 +3952,18 @@ mod merge_failure_reason_tests {
         }
 
         // And the diagnostic is not lost — it is where an operator can read it.
-        // Asserted whole, path included: the best-effort ref cleanup that runs
+        // Asked of the merge's own line: the best-effort ref cleanup that runs
         // right after names the same directory, so a check for the path alone
         // would pass with this log line gone.
         let rendered = logs.rendered();
-        let logged = format!("repository path does not exist: {repo_path:?}");
+        let logged = rendered
+            .lines()
+            .find(|line| line.contains("the merge queue could not merge the pull request"))
+            .unwrap_or_else(|| panic!("the failed merge is not in the operator log: {rendered}"));
+        let cause = format!("failed to open repository: {}", repo_path.display());
         assert!(
-            rendered.contains(&logged),
-            "the merge's own error must survive in the operator log as {logged:?}: {rendered}"
+            logged.contains(&cause),
+            "the merge's own error must survive in the operator log as {cause:?}: {logged}"
         );
     }
 
@@ -3703,7 +4031,7 @@ mod merge_failure_reason_tests {
 /// anybody who can see the pull request (card_af2abe7904bd, H-05).
 #[cfg(test)]
 mod branch_protection_check_failure_tests {
-    use super::merge_group_config_refusal_tests::ci;
+    use super::merge_group_config_refusal_tests::{ci, make_mergeable};
     use super::merge_group_ref_cleanup_tests::{completed, fixture};
     use super::*;
     use crate::ci::CiTrigger;
@@ -3742,6 +4070,7 @@ mod branch_protection_check_failure_tests {
     #[tokio::test]
     async fn a_protection_rule_that_could_not_be_read_fails_the_queue_run() {
         let fixture = fixture("protection-unreadable").await;
+        make_mergeable(&fixture).await;
 
         // Any failure of the read would do — an unreachable database, a dropped
         // pool. The table going away is the one whose message is unmistakably
@@ -3795,12 +4124,13 @@ mod branch_protection_check_failure_tests {
     #[tokio::test]
     async fn a_rule_that_refused_still_answers_in_its_own_words() {
         let fixture = fixture("protection-refuses").await;
+        make_mergeable(&fixture).await;
         crate::branch_protection::service::create_protection(
             &fixture.db,
             &fixture.owner.username,
             &fixture.repository.name,
             "main".to_string(),
-            false,
+            true,
             false,
             None,
             true,
@@ -4092,6 +4422,194 @@ mod merged_ref_survives_entry_settlement_tests {
             "this pass did not settle the entry, so it does not claim to have: {:?}",
             run.done
         );
+    }
+}
+
+/// A merge that reached the base branch and whose pull request could not be marked
+/// merged, found by the queue while the row still cannot be written
+/// (card_bf23c7da81e9).
+#[cfg(test)]
+mod unsaved_merge_tests {
+    use super::merge_group_config_refusal_tests::ci;
+    use super::merge_group_ref_cleanup_tests::{fixture, git, Fixture};
+    use super::merged_ref_survives_entry_settlement_tests::{
+        make_mergeable, repo_path, rev_parse, NoCiConfig,
+    };
+    use super::*;
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, ConnectionTrait, NotSet, PaginatorTrait, QueryFilter,
+    };
+
+    /// Only this write fails: reads go through, and so does every other update.
+    async fn refuse_to_mark_merged(fixture: &Fixture, pr_id: i64) {
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                "CREATE TRIGGER merged_row_fault BEFORE UPDATE ON pull_requests \
+                 WHEN new.state = 'merged' AND new.id = {pr_id} \
+                 BEGIN SELECT RAISE(ABORT, 'the row cannot be written'); END;"
+            ))
+            .await
+            .expect("install the row fault");
+    }
+
+    /// Merge by hand: the branch moves, and the row stays `merging`.
+    async fn merge_unsaved(fixture: &Fixture, pr: &pull_request::Model) {
+        refuse_to_mark_merged(fixture, pr.id).await;
+        service::merge_pr(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.owner.username,
+            &fixture.repository.name,
+            pr.number,
+            fixture.owner.id,
+            MergeStrategy::Merge,
+            None,
+            None,
+            &Default::default(),
+        )
+        .await
+        .expect("the merge itself takes place");
+        assert_eq!(state(fixture, pr.id).await, "merging");
+    }
+
+    async fn state(fixture: &Fixture, pr_id: i64) -> String {
+        pull_request::Entity::find_by_id(pr_id)
+            .one(&fixture.db)
+            .await
+            .expect("read the pull request")
+            .expect("the pull request is there")
+            .state
+    }
+
+    async fn merged_events(fixture: &Fixture, pr_id: i64) -> u64 {
+        use rg_db::entities::pr_event;
+        pr_event::Entity::find()
+            .filter(pr_event::Column::PrId.eq(pr_id))
+            .filter(pr_event::Column::EventType.eq("pull_request_merged"))
+            .count(&fixture.db)
+            .await
+            .expect("count the events")
+    }
+
+    /// One pass, which has to come to an end by itself.
+    async fn pass(fixture: &Fixture) -> MergeQueueProcessResult {
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            process_repository_with_ci(
+                &fixture.db,
+                &fixture.repo_root,
+                &fixture.repository,
+                &ci(&NoCiConfig),
+            ),
+        )
+        .await
+        .expect("the pass goes round in circles");
+        if let Some(error) = run.error {
+            panic!("the pass failed: {error:#}");
+        }
+        run.done
+    }
+
+    #[tokio::test]
+    async fn a_merge_whose_row_cannot_be_written_waits_for_the_next_pass() {
+        let fixture = fixture("queue-unsaved-merge").await;
+        let base_before = make_mergeable(&fixture).await;
+        merge_unsaved(&fixture, &fixture.pr).await;
+        let tip = rev_parse(&fixture, "refs/heads/main");
+        assert_ne!(tip, base_before);
+        let events = merged_events(&fixture, fixture.pr.id).await;
+
+        let done = pass(&fixture).await;
+        assert!(done.waiting_reason.is_some(), "{done:?}");
+        assert!(
+            done.merged.is_empty() && done.failed.is_empty(),
+            "nothing was settled: {done:?}"
+        );
+        assert_eq!(state(&fixture, fixture.pr.id).await, "merging");
+        assert_eq!(merged_events(&fixture, fixture.pr.id).await, events);
+        let entry = merge_queue_ops::find_by_pr(&fixture.db, fixture.pr.id)
+            .await
+            .expect("read the entry")
+            .expect("the entry stays");
+        assert_eq!(entry.status, "queued");
+
+        fixture
+            .db
+            .execute_unprepared("DROP TRIGGER merged_row_fault;")
+            .await
+            .expect("lift the row fault");
+        let done = pass(&fixture).await;
+        assert_eq!(done.merged, vec![fixture.pr.id], "{done:?}");
+        assert_eq!(state(&fixture, fixture.pr.id).await, "merged");
+        assert_eq!(merged_events(&fixture, fixture.pr.id).await, events + 1);
+        // The hooks of the move are owed once, now that it is written down.
+        let [moved] = done.merged_ref_updates.as_slice() else {
+            panic!("one move is owed to the hooks: {done:?}");
+        };
+        assert_eq!(moved.update.old_sha, base_before);
+        assert_eq!(moved.update.new_sha, tip);
+        assert_eq!(
+            rev_parse(&fixture, "refs/heads/main"),
+            tip,
+            "it is not merged a second time"
+        );
+    }
+
+    #[tokio::test]
+    async fn what_the_pass_merged_before_it_is_handed_back() {
+        let fixture = fixture("queue-unsaved-after-merged").await;
+        let base = make_mergeable(&fixture).await;
+        let commit = git()
+            .run_with_env(
+                &["commit-tree", "main^{tree}", "-p", &base, "-m", "second"],
+                Some(&repo_path(&fixture)),
+                &[
+                    ("GIT_AUTHOR_NAME", "Queue"),
+                    ("GIT_AUTHOR_EMAIL", "queue@example.invalid"),
+                    ("GIT_COMMITTER_NAME", "Queue"),
+                    ("GIT_COMMITTER_EMAIL", "queue@example.invalid"),
+                ],
+            )
+            .expect("commit-tree");
+        commit.ensure_success().expect("commit-tree");
+        let head = commit.stdout_str().trim().to_string();
+        git()
+            .run(
+                &["update-ref", "refs/heads/second", &head],
+                Some(&repo_path(&fixture)),
+            )
+            .expect("publish the second branch")
+            .ensure_success()
+            .expect("publish the second branch");
+        let mut second: pull_request::ActiveModel = fixture.pr.clone().into();
+        second.id = NotSet;
+        second.number = Set(2);
+        second.head_branch = Set("second".into());
+        second.head_sha = Set(Some(head));
+        let second = second.insert(&fixture.db).await.expect("open a second one");
+        merge_queue_ops::enqueue(
+            &fixture.db,
+            fixture.repository.id,
+            second.id,
+            fixture.owner.id,
+            "merge",
+        )
+        .await
+        .expect("enqueue")
+        .expect("the pull request is there");
+        merge_unsaved(&fixture, &second).await;
+        let before = rev_parse(&fixture, "refs/heads/main");
+
+        let done = pass(&fixture).await;
+        assert_eq!(done.merged, vec![fixture.pr.id], "{done:?}");
+        assert!(done.waiting_reason.is_some(), "{done:?}");
+        let [moved] = done.merged_ref_updates.as_slice() else {
+            panic!("the first merge is owed its hooks, and only it: {done:?}");
+        };
+        assert_eq!(moved.update.old_sha, before);
+        assert_eq!(moved.update.new_sha, rev_parse(&fixture, "refs/heads/main"));
+        assert_eq!(state(&fixture, second.id).await, "merging");
     }
 }
 
@@ -4844,7 +5362,7 @@ mod fork_merge_group_approval_tests {
     use super::*;
     use sea_orm::ActiveModelTrait;
 
-    struct PendingCi;
+    pub(super) struct PendingCi;
 
     impl crate::ci::CiTrigger for PendingCi {
         fn has_ci_config(&self, _path: &Path, _sha: &str) -> bool {
@@ -4983,6 +5501,60 @@ mod fork_merge_group_approval_tests {
         assert_eq!(done.merged, vec![f.pr.id]);
         assert_ne!(rev_parse(&f, "refs/heads/main"), base);
         assert_eq!(pipelines(&f).await.len(), 1);
+    }
+
+    async fn queue_entry(f: &Fixture) -> merge_queue_entry::Model {
+        merge_queue_ops::find_by_pr(&f.db, f.pr.id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_commit_the_fork_does_not_have_fails_the_entry() {
+        let (f, base, _) = fork_fixture("q-fork-gone").await;
+        let gone = "1".repeat(40);
+        assert!(pull_request_ops::compare_and_swap_open_head_sha(
+            &f.db,
+            f.pr.id,
+            f.pr.head_sha.as_deref(),
+            Some(&gone),
+        )
+        .await
+        .unwrap());
+        approve(&f, f.owner.id).await;
+        let done = run(&f).await;
+        assert_eq!(done.failed, vec![f.pr.id]);
+        let reason = queue_entry(&f).await.failure_reason.unwrap_or_default();
+        assert!(reason.contains("fork"), "{reason}");
+        assert!(
+            !reason.contains(&*f.repo_root.to_string_lossy()),
+            "{reason}"
+        );
+        assert_eq!(rev_parse(&f, "refs/heads/main"), base);
+    }
+
+    /// The database says the fork is there, so its files may be back in a minute.
+    #[tokio::test]
+    async fn a_fork_that_cannot_be_read_is_tried_again() {
+        let (f, base, fork_path) = fork_fixture("q-fork-unread").await;
+        approve(&f, f.owner.id).await;
+        let away = fork_path.with_extension("away");
+        std::fs::rename(&fork_path, &away).unwrap();
+        let pass =
+            process_repository_with_ci(&f.db, &f.repo_root, &f.repository, &ci(&PendingCi)).await;
+        assert!(pass.error.is_some());
+        assert!(pass.done.failed.is_empty());
+        let entry = queue_entry(&f).await;
+        assert_eq!(entry.status, "queued");
+        assert!(entry.failing_since.is_some());
+
+        std::fs::rename(&away, &fork_path).unwrap();
+        assert!(run(&f).await.waiting_reason.is_some());
+        let entry = queue_entry(&f).await;
+        assert!(entry.merge_group_pipeline_id.is_some());
+        assert_eq!(entry.failing_since, None);
+        assert_eq!(rev_parse(&f, "refs/heads/main"), base);
     }
 
     #[tokio::test]
@@ -5210,9 +5782,11 @@ mod fork_merge_group_approval_tests {
         let h2 =
             advance_private_branch(&source_path, f.pr.head_sha.as_deref().unwrap(), "legal H2");
         let refreshed =
-            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h2))
-                .await
-                .unwrap();
+            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h2), |_| {
+                std::future::ready(Ok(crate::pull_request::HeadConsent::Stands))
+            })
+            .await
+            .unwrap();
         assert_eq!(refreshed.open_prs.len(), 1);
         assert_eq!(refreshed.open_prs[0].head_sha.as_deref(), Some(h2.as_str()));
         let before = service::compute_diff(
@@ -5248,14 +5822,23 @@ mod fork_merge_group_approval_tests {
         let h3 = advance_private_branch(&source_path, &h2, "private H3 after downgrade");
         assert!(!base_holds(&f, &h3));
         let refreshed =
-            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h3))
-                .await
-                .unwrap();
+            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h3), |_| {
+                std::future::ready(Ok(crate::pull_request::HeadConsent::Stands))
+            })
+            .await
+            .unwrap();
         assert!(refreshed.open_prs.is_empty());
         assert_eq!(
-            super::super::fork_source::advance_open_heads(&f.db, source_id, "feature", &h2, &h3)
-                .await
-                .unwrap(),
+            super::super::fork_source::advance_open_heads(
+                &f.db,
+                source_id,
+                "feature",
+                &h2,
+                &h3,
+                |_| std::future::ready(Ok(crate::pull_request::HeadConsent::Stands))
+            )
+            .await
+            .unwrap(),
             0,
             "a different PR's suggestion must not advance this channel"
         );
@@ -5305,9 +5888,11 @@ mod fork_merge_group_approval_tests {
 
         set_source_role(&f, author, Some("write")).await;
         let refreshed =
-            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h3))
-                .await
-                .unwrap();
+            crate::pull_request::refresh_open_heads(&f.db, source_id, "feature", Some(&h3), |_| {
+                std::future::ready(Ok(crate::pull_request::HeadConsent::Stands))
+            })
+            .await
+            .unwrap();
         assert_eq!(refreshed.open_prs[0].head_sha.as_deref(), Some(h3.as_str()));
         assert!(
             !service::compute_diff(
@@ -5339,6 +5924,7 @@ mod fork_merge_group_approval_tests {
                 f.pr.head_repo_id.unwrap(),
                 "feature",
                 Some(&head),
+                |_| std::future::ready(Ok(crate::pull_request::HeadConsent::Stands)),
             )
             .await
             .unwrap();
@@ -5382,5 +5968,691 @@ mod fork_merge_group_approval_tests {
             );
             assert!(!base_holds(&f, &head));
         }
+    }
+}
+
+/// card_8b3d6710eaa7: a repository has one queue, and an entry nobody can merge
+/// used to stand at the head of it until a person took it out.
+#[cfg(test)]
+mod stuck_entry_tests {
+    use super::fork_merge_group_approval_tests::PendingCi;
+    use super::merge_group_config_refusal_tests::ci;
+    use super::merge_group_ref_cleanup_tests::{fixture, git, Fixture};
+    use super::merged_ref_survives_entry_settlement_tests::{
+        make_mergeable, repo_path, rev_parse, NoCiConfig,
+    };
+    use super::*;
+    use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, NotSet, QueryFilter, Statement};
+
+    fn commit(fixture: &Fixture, args: &[&str]) -> String {
+        let output = git()
+            .run_with_env(
+                &[&["commit-tree", "main^{tree}"][..], args].concat(),
+                Some(&repo_path(fixture)),
+                &[
+                    ("GIT_AUTHOR_NAME", "Queue"),
+                    ("GIT_AUTHOR_EMAIL", "queue@example.invalid"),
+                    ("GIT_COMMITTER_NAME", "Queue"),
+                    ("GIT_COMMITTER_EMAIL", "queue@example.invalid"),
+                ],
+            )
+            .expect("commit-tree");
+        output.ensure_success().expect("commit-tree");
+        output.stdout_str().trim().to_string()
+    }
+
+    /// The fixture's pull request at the head of the queue, and a sound one right
+    /// behind it, whose id is returned.
+    async fn two_queued(name: &str) -> (Fixture, i64) {
+        let fixture = fixture(name).await;
+        let base = make_mergeable(&fixture).await;
+        let head = commit(&fixture, &["-p", &base, "-m", "second"]);
+        git()
+            .run(
+                &["update-ref", "refs/heads/second", &head],
+                Some(&repo_path(&fixture)),
+            )
+            .expect("publish the second branch")
+            .ensure_success()
+            .expect("publish the second branch");
+        let mut second: pull_request::ActiveModel = fixture.pr.clone().into();
+        second.id = NotSet;
+        second.number = Set(2);
+        second.head_branch = Set("second".into());
+        second.head_sha = Set(Some(head));
+        let second = second.insert(&fixture.db).await.expect("open a second one");
+        merge_queue_ops::enqueue(
+            &fixture.db,
+            fixture.repository.id,
+            second.id,
+            fixture.owner.id,
+            "merge",
+        )
+        .await
+        .expect("enqueue")
+        .expect("the pull request is there");
+        (fixture, second.id)
+    }
+
+    async fn pass(fixture: &Fixture) -> MergeQueueRun<MergeQueueProcessResult> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            process_repository_with_ci(
+                &fixture.db,
+                &fixture.repo_root,
+                &fixture.repository,
+                &ci(&NoCiConfig),
+            ),
+        )
+        .await
+        .expect("the pass goes round in circles")
+    }
+
+    async fn execute(fixture: &Fixture, sql: &str) {
+        fixture.db.execute_unprepared(sql).await.expect(sql);
+    }
+
+    async fn first_entry(fixture: &Fixture) -> merge_queue_entry::Model {
+        merge_queue_ops::find_by_pr(&fixture.db, fixture.pr.id)
+            .await
+            .expect("read the entry")
+            .expect("the entry stays")
+    }
+
+    async fn failing_since(fixture: &Fixture) -> Option<String> {
+        fixture
+            .db
+            .query_one(Statement::from_string(
+                fixture.db.get_database_backend(),
+                format!(
+                    "SELECT failing_since FROM merge_queue_entries WHERE pr_id = {}",
+                    fixture.pr.id
+                ),
+            ))
+            .await
+            .expect("read since when it fails")
+            .expect("the entry stays")
+            .try_get("", "failing_since")
+            .expect("a time or nothing")
+    }
+
+    /// What will not become better by itself ends the entry, in words for the
+    /// person who has to do something about it.
+    #[tokio::test]
+    async fn an_entry_that_cannot_be_merged_fails_and_the_next_one_is_merged() {
+        for (name, says) in [
+            ("queue-no-base", "'gone'"),
+            ("queue-no-head", "no commit"),
+            ("queue-unrelated", "no history in common"),
+        ] {
+            let (fixture, second) = two_queued(name).await;
+            let broken = match name {
+                "queue-no-base" => "base_branch = 'gone'".to_string(),
+                "queue-no-head" => "head_sha = NULL".to_string(),
+                _ => format!("head_sha = '{}'", commit(&fixture, &["-m", "alone"])),
+            };
+            execute(
+                &fixture,
+                &format!(
+                    "UPDATE pull_requests SET {broken} WHERE id = {}",
+                    fixture.pr.id
+                ),
+            )
+            .await;
+
+            let run = pass(&fixture).await;
+
+            assert!(run.error.is_none(), "{name}: {:?}", run.error);
+            assert_eq!(run.done.failed, vec![fixture.pr.id], "{name}");
+            assert_eq!(run.done.merged, vec![second], "{name}");
+            let entry = first_entry(&fixture).await;
+            assert_eq!(entry.status, "failed", "{name}");
+            let reason = entry.failure_reason.unwrap_or_default();
+            assert!(reason.contains(says), "{name}: {reason}");
+        }
+    }
+
+    /// card_b08d0e7e64a8: no approval brings back a branch, so what cannot be
+    /// merged is not left at the head of the queue to wait for one.
+    #[tokio::test]
+    async fn an_entry_that_cannot_be_merged_does_not_wait_for_approvals() {
+        for (name, broken, says) in [
+            ("queue-gone-protected", "", "'protected'"),
+            ("queue-headless-protected", ", head_sha = NULL", "no commit"),
+        ] {
+            let (fixture, second) = two_queued(name).await;
+            let main = rev_parse(&fixture, "refs/heads/main");
+            let path = repo_path(&fixture);
+            git()
+                .run(
+                    &["update-ref", "refs/heads/protected", &main],
+                    Some(path.as_path()),
+                )
+                .expect("make the protected branch")
+                .ensure_success()
+                .expect("make the protected branch");
+            crate::branch_protection::service::create_protection(
+                &fixture.db,
+                &fixture.owner.username,
+                &fixture.repository.name,
+                "protected".to_string(),
+                true,
+                false,
+                None,
+                true,
+                Some(2),
+                false,
+                false,
+                None,
+            )
+            .await
+            .expect("protect the base branch");
+            execute(
+                &fixture,
+                &format!(
+                    "UPDATE pull_requests SET base_branch = 'protected'{broken} WHERE id = {}",
+                    fixture.pr.id
+                ),
+            )
+            .await;
+            if broken.is_empty() {
+                // While the branch is there, the entry does wait for approvals.
+                let run = pass(&fixture).await;
+                assert!(run.done.waiting_reason.is_some(), "{:?}", run.done);
+                assert_eq!(first_entry(&fixture).await.status, "queued");
+                git()
+                    .run(
+                        &["update-ref", "-d", "refs/heads/protected"],
+                        Some(path.as_path()),
+                    )
+                    .expect("delete the protected branch")
+                    .ensure_success()
+                    .expect("delete the protected branch");
+            }
+
+            let run = pass(&fixture).await;
+
+            assert!(run.error.is_none(), "{name}: {:?}", run.error);
+            assert_eq!(run.done.failed, vec![fixture.pr.id], "{name}");
+            assert_eq!(run.done.merged, vec![second], "{name}");
+            let reason = first_entry(&fixture)
+                .await
+                .failure_reason
+                .unwrap_or_default();
+            assert!(reason.contains(says), "{name}: {reason}");
+        }
+    }
+
+    /// Anything else may pass: the entry keeps its place, the ones behind it do
+    /// not wait for it, and after an hour of nothing else it fails too.
+    #[tokio::test]
+    async fn an_entry_that_keeps_breaking_is_passed_over_and_given_up_after_an_hour() {
+        let (fixture, second) = two_queued("queue-breaking").await;
+        execute(
+            &fixture,
+            &format!(
+                "UPDATE merge_queue_entries SET strategy = 'no-such-strategy' WHERE pr_id = {}",
+                fixture.pr.id
+            ),
+        )
+        .await;
+
+        let run = pass(&fixture).await;
+        assert!(run.error.is_some(), "whoever runs the pass hears of it");
+        assert_eq!(run.done.merged, vec![second], "{:?}", run.done);
+        assert!(run.done.failed.is_empty(), "{:?}", run.done);
+        assert_eq!(first_entry(&fixture).await.status, "queued");
+        let since = failing_since(&fixture).await;
+        assert!(since.is_some());
+
+        assert!(pass(&fixture).await.error.is_some());
+        assert_eq!(first_entry(&fixture).await.status, "queued");
+        assert_eq!(
+            failing_since(&fixture).await,
+            since,
+            "the first time counts"
+        );
+
+        execute(
+            &fixture,
+            "UPDATE merge_queue_entries SET failing_since = '2026-01-01T00:00:00+00:00'",
+        )
+        .await;
+        let run = pass(&fixture).await;
+        assert!(run.error.is_none(), "{:?}", run.error);
+        assert_eq!(run.done.failed, vec![fixture.pr.id]);
+        let entry = first_entry(&fixture).await;
+        assert_eq!(entry.status, "failed");
+        let reason = entry.failure_reason.expect("a reason for the page");
+        assert!(!reason.contains("no-such-strategy"), "{reason}");
+        let events = rg_db::ops::pr_event_ops::list_by_pr(&fixture.db, fixture.pr.id)
+            .await
+            .expect("list the events");
+        assert!(
+            events
+                .iter()
+                .any(|event| event.event_type == "merge_queue_failed"
+                    && event.body.as_deref() == Some(reason.as_str())),
+            "{events:?}"
+        );
+    }
+
+    /// The hour is one of failures without a break, about one head and one
+    /// request.
+    #[tokio::test]
+    async fn an_old_failure_is_not_held_against_a_new_attempt() {
+        let (fixture, _) = two_queued("queue-forgets").await;
+        let long_ago = "UPDATE merge_queue_entries SET failing_since = '2026-01-01T00:00:00+00:00'";
+        crate::branch_protection::service::create_protection(
+            &fixture.db,
+            &fixture.owner.username,
+            &fixture.repository.name,
+            "main".to_string(),
+            true,
+            false,
+            None,
+            true,
+            Some(2),
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("protect the base branch");
+
+        execute(&fixture, long_ago).await;
+        assert!(pass(&fixture).await.done.waiting_reason.is_some());
+        assert_eq!(
+            failing_since(&fixture).await,
+            None,
+            "it waits for approvals"
+        );
+
+        execute(&fixture, long_ago).await;
+        let head = rev_parse(&fixture, "refs/heads/feature");
+        let moved = rev_parse(&fixture, "refs/heads/second");
+        assert!(pull_request_ops::compare_and_swap_open_head_sha(
+            &fixture.db,
+            fixture.pr.id,
+            Some(&head),
+            Some(&moved),
+        )
+        .await
+        .expect("move the head"));
+        assert_eq!(failing_since(&fixture).await, None, "another head");
+
+        execute(&fixture, long_ago).await;
+        let entry = first_entry(&fixture).await;
+        assert!(merge_queue_ops::finish(
+            &fixture.db,
+            entry.id,
+            entry.attempt_number,
+            "failed",
+            None
+        )
+        .await
+        .expect("finish"));
+        merge_queue_ops::enqueue(
+            &fixture.db,
+            fixture.repository.id,
+            fixture.pr.id,
+            fixture.owner.id,
+            "merge",
+        )
+        .await
+        .expect("enqueue again")
+        .expect("the pull request is there");
+        assert_eq!(failing_since(&fixture).await, None, "another request");
+    }
+
+    type Meanwhile<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+
+    /// CI that a pass asks after it has read the entry, and that answers once
+    /// `meanwhile` is over. Asked again, it breaks.
+    struct Overtaken<'a> {
+        fixture: &'a Fixture,
+        meanwhile: tokio::sync::Mutex<Option<Meanwhile<'a>>>,
+        breaks: bool,
+        /// The entry as `meanwhile` left it.
+        left: std::sync::OnceLock<merge_queue_entry::Model>,
+    }
+
+    impl crate::ci::CiTrigger for Overtaken<'_> {
+        fn has_ci_config(&self, _path: &Path, _sha: &str) -> bool {
+            unreachable!("the queue asks the checked form")
+        }
+
+        fn has_ci_config_checked_async<'a>(
+            &'a self,
+            _path: &'a Path,
+            _sha: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let Some(meanwhile) = self.meanwhile.lock().await.take() else {
+                    anyhow::bail!("the disk went away");
+                };
+                meanwhile.await;
+                self.left
+                    .set(first_entry(self.fixture).await)
+                    .expect("it is overtaken once");
+                anyhow::ensure!(!self.breaks, "the disk went away");
+                Ok(false)
+            })
+        }
+
+        fn has_workflow_for_event(&self, _query: crate::ci::WorkflowEventQuery<'_>) -> bool {
+            unreachable!("there is no CI config")
+        }
+
+        fn trigger_pipeline<'a>(
+            &'a self,
+            _params: crate::ci::TriggerPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64>> + Send + 'a>> {
+            unreachable!("there is no CI config")
+        }
+
+        fn resume_pipeline<'a>(
+            &'a self,
+            _params: crate::ci::ResumePipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            unreachable!("there is no CI config")
+        }
+    }
+
+    /// A pass that has read the entry and is overtaken by `meanwhile`. Answers
+    /// with what it did and with the entry as `meanwhile` left it.
+    async fn overtaken_pass<'a>(
+        fixture: &'a Fixture,
+        breaks: bool,
+        meanwhile: Meanwhile<'a>,
+    ) -> (
+        MergeQueueRun<MergeQueueProcessResult>,
+        merge_queue_entry::Model,
+    ) {
+        let trigger = Overtaken {
+            fixture,
+            meanwhile: tokio::sync::Mutex::new(Some(meanwhile)),
+            breaks,
+            left: std::sync::OnceLock::new(),
+        };
+        let run = process_repository_with_ci(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.repository,
+            &ci(&trigger),
+        )
+        .await;
+        let left = trigger.left.into_inner().expect("the pass got to CI");
+        (run, left)
+    }
+
+    async fn fails_since(fixture: &Fixture, since: chrono::DateTime<Utc>) {
+        merge_queue_entry::Entity::update_many()
+            .col_expr(
+                merge_queue_entry::Column::FailingSince,
+                sea_orm::sea_query::Expr::value(Some(since)),
+            )
+            .filter(merge_queue_entry::Column::PrId.eq(fixture.pr.id))
+            .exec(&fixture.db)
+            .await
+            .expect("set since when it fails");
+    }
+
+    async fn move_the_head(fixture: &Fixture) {
+        let old = rev_parse(fixture, "refs/heads/feature");
+        let new = commit(fixture, &["-p", &old, "-m", "another head"]);
+        assert!(pull_request_ops::compare_and_swap_open_head_sha(
+            &fixture.db,
+            fixture.pr.id,
+            Some(&old),
+            Some(&new),
+        )
+        .await
+        .expect("move the head"));
+    }
+
+    async fn request_it_again(fixture: &Fixture) {
+        merge_queue_ops::cancel(&fixture.db, fixture.pr.id)
+            .await
+            .expect("cancel")
+            .expect("it was queued");
+        merge_queue_ops::enqueue(
+            &fixture.db,
+            fixture.repository.id,
+            fixture.pr.id,
+            fixture.owner.id,
+            "merge",
+        )
+        .await
+        .expect("enqueue again")
+        .expect("the pull request is there");
+    }
+
+    async fn claim_it(fixture: &Fixture) {
+        assert!(merge_queue_ops::claim(
+            &fixture.db,
+            fixture.entry.id,
+            fixture.entry.attempt_number
+        )
+        .await
+        .expect("claim"));
+    }
+
+    /// Two passes run at once. The slower one breaks and knows the entry only as
+    /// it was: failing for more than an hour. That is not true any more, so the
+    /// entry is left as the other one, or a person, made it.
+    #[tokio::test]
+    async fn an_entry_is_not_given_up_over_failures_that_ended_meanwhile() {
+        for what in ["waits", "head", "request", "claim", "fails anew"] {
+            let fixture = fixture(&format!("queue-late-{}", what.replace(' ', "-"))).await;
+            make_mergeable(&fixture).await;
+            fails_since(&fixture, Utc::now() - Duration::hours(2)).await;
+
+            let (run, left) = overtaken_pass(
+                &fixture,
+                true,
+                Box::pin(async {
+                    match what {
+                        "waits" => {
+                            let run = process_repository_with_ci(
+                                &fixture.db,
+                                &fixture.repo_root,
+                                &fixture.repository,
+                                &ci(&PendingCi),
+                            )
+                            .await;
+                            assert!(run.error.is_none(), "{:?}", run.error);
+                            assert!(run.done.waiting_reason.is_some(), "{:?}", run.done);
+                        }
+                        "head" => move_the_head(&fixture).await,
+                        "request" => request_it_again(&fixture).await,
+                        "claim" => claim_it(&fixture).await,
+                        _ => fails_since(&fixture, Utc::now() - Duration::minutes(90)).await,
+                    }
+                }),
+            )
+            .await;
+
+            assert!(run.error.is_some(), "{what}: whoever runs it hears of it");
+            assert!(run.done.failed.is_empty(), "{what}: {:?}", run.done);
+            assert_eq!(first_entry(&fixture).await.status, left.status, "{what}");
+            assert_ne!(left.status, "failed", "{what}");
+            if let Some(pipeline) = left.merge_group_pipeline_id {
+                let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&fixture.db, pipeline)
+                    .await
+                    .expect("read the pipeline")
+                    .expect("the pipeline stays");
+                assert_ne!(pipeline.status, "canceled", "{what}");
+            }
+            let events = rg_db::ops::pr_event_ops::list_by_pr(&fixture.db, fixture.pr.id)
+                .await
+                .expect("list the events");
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.event_type != "merge_queue_failed"),
+                "{what}: {events:?}"
+            );
+        }
+    }
+
+    /// Nor does such a pass start the hour of a head, a request or a merge that it
+    /// did not look at.
+    #[tokio::test]
+    async fn a_late_failure_does_not_count_against_what_came_after() {
+        for what in ["head", "request", "claim"] {
+            let fixture = fixture(&format!("queue-note-{what}")).await;
+            make_mergeable(&fixture).await;
+            let (run, _) = overtaken_pass(
+                &fixture,
+                true,
+                Box::pin(async {
+                    match what {
+                        "head" => move_the_head(&fixture).await,
+                        "request" => request_it_again(&fixture).await,
+                        _ => claim_it(&fixture).await,
+                    }
+                }),
+            )
+            .await;
+            assert!(run.error.is_some(), "{what}");
+            assert_eq!(failing_since(&fixture).await, None, "{what}");
+        }
+    }
+
+    /// And one that ended well does not make a later request look sound.
+    #[tokio::test]
+    async fn a_late_success_does_not_forget_the_failures_of_a_later_request() {
+        let fixture = fixture("queue-late-success").await;
+        make_mergeable(&fixture).await;
+        fails_since(&fixture, Utc::now() - Duration::minutes(20)).await;
+        let (run, left) = overtaken_pass(
+            &fixture,
+            false,
+            Box::pin(async {
+                request_it_again(&fixture).await;
+                fails_since(&fixture, Utc::now() - Duration::minutes(10)).await;
+            }),
+        )
+        .await;
+        assert!(run.done.failed.is_empty(), "{:?}", run.done);
+        assert!(left.failing_since.is_some());
+        assert_eq!(
+            first_entry(&fixture).await.failing_since,
+            left.failing_since
+        );
+    }
+}
+
+/// card_fdbe6b410c3e: an entry that a pass has taken is not canceled by a head
+/// nobody agreed to merge, for its merge is under way. If that merge does not take
+/// place, the entry must not wait beside the new head for the next one.
+#[cfg(test)]
+mod consent_of_a_running_entry_tests {
+    use super::super::{fork_source, HeadConsent, UnconsentedHeadMove};
+    use super::merge_group_config_refusal_tests::ci;
+    use super::merge_group_ref_cleanup_tests::{fixture, Fixture};
+    use super::merged_ref_survives_entry_settlement_tests::{make_mergeable, NoCiConfig};
+    use super::*;
+    use sea_orm::ConnectionTrait;
+
+    async fn entry(fixture: &Fixture) -> merge_queue_entry::Model {
+        merge_queue_ops::find_by_pr(&fixture.db, fixture.pr.id)
+            .await
+            .expect("read the entry")
+            .expect("the entry stays")
+    }
+
+    /// The status of an entry whose head was moved while a pass had it, once the
+    /// pass has given it back.
+    async fn given_back_after(name: &str, consent: HeadConsent<'_>) -> String {
+        let fixture = fixture(name).await;
+        make_mergeable(&fixture).await;
+        let taken = entry(&fixture).await;
+        assert!(
+            merge_queue_ops::claim(&fixture.db, taken.id, taken.attempt_number)
+                .await
+                .expect("claim")
+        );
+        let consent = std::sync::Mutex::new(Some(consent));
+        let moved = fork_source::refresh_open_heads(
+            &fixture.db,
+            fixture.repository.id,
+            "feature",
+            Some(&"1".repeat(40)),
+            |_| std::future::ready(Ok(consent.lock().unwrap().take().expect("one head"))),
+        )
+        .await
+        .expect("move the head");
+        assert_eq!(moved.open_prs.len(), 1);
+        assert_eq!(entry(&fixture).await.status, "running");
+
+        merge_queue_ops::release(&fixture.db, taken.id, taken.attempt_number)
+            .await
+            .expect("release");
+        entry(&fixture).await.status
+    }
+
+    #[tokio::test]
+    async fn an_entry_is_given_back_only_with_the_consent_it_was_taken_with() {
+        let nowhere = Path::new("/nonexistent");
+        let withdrawn = HeadConsent::Withdrawn {
+            cause: UnconsentedHeadMove::WithoutBaseWriteAccess { pusher_id: None },
+            repo_root: nowhere,
+        };
+        assert_eq!(
+            given_back_after("queue-withdrawn", withdrawn).await,
+            "canceled"
+        );
+        assert_eq!(
+            given_back_after("queue-stands", HeadConsent::Stands).await,
+            "queued"
+        );
+    }
+
+    /// The pass that finds the merge taken by somebody else gives its entry back.
+    #[tokio::test]
+    async fn a_pass_tells_that_the_entry_it_gives_back_is_canceled() {
+        let fixture = fixture("queue-told").await;
+        make_mergeable(&fixture).await;
+        // The withdrawal comes right after the claim.
+        fixture
+            .db
+            .execute_unprepared(
+                "CREATE TRIGGER withdraw AFTER UPDATE OF status ON merge_queue_entries \
+                 WHEN NEW.status = 'running' BEGIN \
+                 UPDATE merge_queue_entries SET failure_reason = '{\"reason\":\"agent_push\"}' \
+                 WHERE id = NEW.id; END",
+            )
+            .await
+            .expect("create the trigger");
+        let subject = crate::operation_lock::Subject::Merge(fixture.pr.id);
+        let _merging = crate::operation_lock::take(&fixture.repo_root, subject)
+            .await
+            .expect("merge by hand");
+
+        let run = process_repository_with_ci(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.repository,
+            &ci(&NoCiConfig),
+        )
+        .await;
+
+        assert!(run.error.is_none(), "{:?}", run.error);
+        assert_eq!(run.done.waiting_reason, None, "nobody waits any more");
+        assert_eq!(entry(&fixture).await.status, "canceled");
+        let canceled: Vec<_> = rg_db::ops::pr_event_ops::list_by_pr(&fixture.db, fixture.pr.id)
+            .await
+            .expect("read the timeline")
+            .into_iter()
+            .filter(|event| event.event_type == "merge_queue_canceled")
+            .collect();
+        assert_eq!(canceled.len(), 1, "{canceled:?}");
+        assert!(
+            format!("{:?}", canceled[0]).contains("agent_push"),
+            "{canceled:?}"
+        );
     }
 }

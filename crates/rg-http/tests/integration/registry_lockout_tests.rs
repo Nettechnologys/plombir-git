@@ -161,6 +161,39 @@ async fn registry_rejects_unknown_and_known_accounts_with_the_same_answer() {
     );
 }
 
+/// An account that signs in through an identity provider has no password here,
+/// so nothing sent to this door can be a guess at one (card_c478c7987695). It
+/// used to be answered `500`, and it must neither be told apart from a name
+/// nobody owns nor locked by whoever knows the name.
+#[tokio::test]
+async fn an_account_without_a_password_is_rejected_and_never_locked() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let sso =
+        rg_db::ops::user_ops::create_user(&db, "reg_sso", "reg_sso@example.com", "", "Reg SSO")
+            .await
+            .expect("create an account that signs in through a provider");
+
+    let unknown = rejected_body(&base, &basic("reg_unknown", "a-guess")).await;
+    for _ in 0..=rg_core::auth::lockout::MAX_FAILED_PASSWORD_ATTEMPTS {
+        assert_eq!(
+            rejected_body(&base, &basic("reg_sso", "a-guess")).await,
+            unknown,
+            "the registry tells an account without a password from a missing one"
+        );
+    }
+
+    let account = user(&db, sso.id).await;
+    assert_eq!(
+        (account.login_attempts, account.locked_until),
+        (0, None),
+        "a stranger's docker logins were counted against an account that has no password"
+    );
+    assert!(
+        !failed_log_rows(&db, "reg_sso").await.is_empty(),
+        "the refused attempts are still in the login log"
+    );
+}
+
 /// An anonymous pull carries no credentials at all — it must not be counted,
 /// logged, or otherwise mistaken for a guess.
 #[tokio::test]

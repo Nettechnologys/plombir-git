@@ -9,19 +9,44 @@
 //! `package list`) failed opaquely on exactly the same misconfiguration. Route
 //! all of them through here instead.
 
+use std::sync::Arc;
+
 use anyhow::Context;
+use rg_db::server_presence::ServerPresence;
 use rg_db::DatabaseConnection;
 
 /// A database connection paired with the process lease that makes opening it
 /// safe for an offline-only SQLite role.
 pub(crate) struct GuardedDatabaseConnection {
     connection: DatabaseConnection,
-    _process_guard: Option<rg_db::sqlite_process_guard::SqliteProcessGuard>,
+    process_guard: Option<rg_db::sqlite_process_guard::SqliteProcessGuard>,
+    server_presence: Option<Arc<ServerPresence>>,
 }
 
 impl GuardedDatabaseConnection {
     pub(crate) fn connection(&self) -> &DatabaseConnection {
         &self.connection
+    }
+
+    /// Whether no other Plombir Git process can be working on this instance.
+    ///
+    /// True for a file-backed SQLite server, whose lease every process that
+    /// writes takes first. A server database has no such lease, and a rolling
+    /// restart really does overlap two processes there.
+    pub(crate) fn excludes_other_processes(&self) -> bool {
+        self.process_guard.is_some()
+    }
+
+    /// Close the database and then give up the lease, at the end of a command
+    /// that had the database to itself: a SQLite database is one file then.
+    pub(crate) async fn close(self) {
+        rg_db::close(&self.connection, None).await;
+    }
+
+    /// The place this server holds in a PostgreSQL or MySQL database, by which
+    /// `rotate-encryption-key` knows that it runs. `None` for anything else.
+    pub(crate) fn server_presence(&self) -> Option<Arc<ServerPresence>> {
+        self.server_presence.clone()
     }
 }
 
@@ -79,7 +104,7 @@ pub(crate) enum OnlineAccess {
     /// since the endpoint stays there either way.
     SameWorkAsALiveHandler,
     /// The command never asks for the source's write lock at all — it reads the
-    /// database and writes somewhere else.
+    /// database and writes somewhere else, or nowhere.
     NoWriteLockOnTheSource,
     /// The command reads the instance signing keys and writes at most a few of
     /// their rows in one short transaction (a rotation retires one row and
@@ -106,7 +131,9 @@ impl OnlineAccess {
 /// unwritable-directory SQLite failure.
 ///
 /// The opener with no lease, and `access` is what keeps that from being the
-/// path of least resistance — see [`OnlineAccess`].
+/// path of least resistance — see [`OnlineAccess`]. A restore is kept away all
+/// the same: every pool holds the files shared, see
+/// [`rg_db::sqlite_process_guard`].
 pub(crate) async fn connect_online(
     db_url: &str,
     operation: &str,
@@ -147,15 +174,20 @@ pub(crate) fn check_database_presence(
     let Some(path) = rg_db::sqlite_database_file(db_url) else {
         return Ok(());
     };
-    match path.try_exists() {
-        Ok(true) => return Ok(()),
-        Ok(false) => {}
-        Err(error) => {
-            // In particular, never let create_if_missing turn an inconclusive
-            // presence check into a new instance.
-            return Err(error)
-                .with_context(|| format!("inspect SQLite database `{}`", path.display()));
-        }
+    // An error, in particular, never lets create_if_missing turn an
+    // inconclusive presence check into a new instance.
+    let present = path
+        .try_exists()
+        .with_context(|| format!("inspect SQLite database `{}`", path.display()))?;
+    // Asked before the answer about presence: a database set aside by a killed
+    // restore is neither missing nor a clean installation. This only makes the
+    // refusal the right one; what holds the restore off is `rg_db::connect`,
+    // which asks again under a lock it keeps for as long as the pool lives.
+    if !matches!(missing, MissingDatabase::CreateFromBackup) {
+        rg_db::sqlite_process_guard::refuse_an_interrupted_restore(db_url)?;
+    }
+    if present {
+        return Ok(());
     }
 
     let resolved = crate::config::absolute_path(&path);
@@ -274,9 +306,13 @@ pub(crate) async fn connect_server_with_timeouts(
     let connection = rg_db::connect_with_pool(db_url, connect_secs, idle_secs, max_connections)
         .await
         .map_err(|e| annotate_db_open_error(e, db_url))?;
+    let server_presence = rg_db::server_presence::announce(&connection)
+        .await?
+        .map(Arc::new);
     Ok(GuardedDatabaseConnection {
         connection,
-        _process_guard: process_guard,
+        process_guard,
+        server_presence,
     })
 }
 
@@ -299,7 +335,8 @@ pub(crate) async fn connect_offline_migration(
         .map_err(|e| annotate_db_open_error(e, db_url))?;
     Ok(GuardedDatabaseConnection {
         connection,
-        _process_guard: process_guard,
+        process_guard,
+        server_presence: None,
     })
 }
 
@@ -322,8 +359,42 @@ pub(crate) async fn connect_offline_maintenance(
         .map_err(|e| annotate_db_open_error(e, db_url))?;
     Ok(GuardedDatabaseConnection {
         connection,
-        _process_guard: process_guard,
+        process_guard,
+        server_presence: None,
     })
+}
+
+/// Open one SQLite file to look inside it, changing neither it nor its
+/// directory.
+///
+/// `immutable` is what holds that line. The ordinary openers switch the file to
+/// WAL mode, and even a read-only connection creates `-wal` / `-shm` beside a
+/// database that is already in it.
+///
+/// The one opener past the lock and the restore record that `rg_db::connect`
+/// answers to. It is for the copy a restore is about to install: the caller
+/// holds the restore lease and has just written this file under a name nobody
+/// else knows. Never for a database in use.
+pub(crate) async fn open_file_for_inspection(
+    path: &std::path::Path,
+) -> anyhow::Result<DatabaseConnection> {
+    use rg_db::sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use rg_db::sea_orm::sqlx::ConnectOptions as _;
+
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(true)
+        // Checking a large database is one long statement, not a slow query.
+        .disable_statement_logging();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .with_context(|| format!("SQLite could not open `{}`", path.display()))?;
+    Ok(rg_db::sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(
+        pool,
+    ))
 }
 
 /// What a write probe actually established about a directory.
@@ -470,6 +541,7 @@ mod tests {
         let server = super::connect_server_with_timeouts(&url, &repo_root, 10, 60, 2)
             .await
             .unwrap();
+        assert!(server.excludes_other_processes());
 
         let message = format!(
             "{:#}",

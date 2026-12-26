@@ -153,10 +153,15 @@ export const issues = {
   },
   get: (owner: string, repo: string, number: number) =>
     request<Issue>(`${repoPath(owner, repo)}/issues/${number}`).then(normalizeIssue),
-  create: (owner: string, repo: string, title: string, body?: string, labels?: string[]) =>
+  /**
+   * `template` is the `file_name` of the issue template the text started from.
+   * Without `labels` the server gives the issue the template's, which takes no
+   * write access; choosing `labels` does.
+   */
+  create: (owner: string, repo: string, title: string, body?: string, labels?: string[], template?: string) =>
     request<Issue>(`${repoPath(owner, repo)}/issues`, {
       method: 'POST',
-      body: JSON.stringify({ title, body, labels }),
+      body: JSON.stringify({ title, body, labels, template }),
     }).then(normalizeIssue),
   update: (owner: string, repo: string, number: number, data: IssueUpdatePayload) =>
     request<Issue>(`${repoPath(owner, repo)}/issues/${number}`, {

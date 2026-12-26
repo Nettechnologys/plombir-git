@@ -14,12 +14,13 @@
 //!   disarmed environment described at `DISARMED_ENV`
 
 use std::ffi::{OsStr, OsString};
+use std::io::{Seek, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 // ── Errors ──────────────────────────────────────────────────────
 
@@ -84,6 +85,11 @@ pub enum GitCliError {
         limit_bytes: u64,
         bytes_read: u64,
     },
+
+    /// The sink of [`GitCommandGateway::run_into`] had enough, and git was
+    /// stopped for that. It is an answer there and leaves this module nowhere.
+    #[error("git command was stopped by the reader of its output: {command}")]
+    StoppedByReader { command: String },
 
     #[error("I/O error running git: {0}")]
     Io(#[from] std::io::Error),
@@ -186,19 +192,23 @@ pub const DEFAULT_STDERR_LIMIT_BYTES: u64 = 1024 * 1024;
 
 /// Everything `run_inner` bounds besides time: the two captured pipes, and —
 /// for a command that fills a directory with content somebody else chose —
-/// the bytes it may write there.
-#[derive(Clone, Copy)]
+/// the bytes it may write there. A `stdout_sink` takes the output instead.
+/// `input` is what the command reads; without it there is nothing to read.
 struct Capture<'a> {
+    input: Option<std::fs::File>,
     stdout_limit_bytes: u64,
     stderr_limit_bytes: u64,
     disk_budget: Option<&'a rg_process::DiskBudget>,
+    stdout_sink: Option<rg_process::StdoutSink>,
 }
 
 impl Capture<'_> {
     const DEFAULT: Capture<'static> = Capture {
+        input: None,
         stdout_limit_bytes: DEFAULT_STDOUT_LIMIT_BYTES,
         stderr_limit_bytes: DEFAULT_STDERR_LIMIT_BYTES,
         disk_budget: None,
+        stdout_sink: None,
     };
 }
 
@@ -540,6 +550,44 @@ impl GitCommandGateway {
         )
     }
 
+    /// Run a git command and hand its stdout to `stdout_sink` as it arrives, for
+    /// output of any size of which the caller keeps only a part. The answer has
+    /// no stdout, and is `None` when git was stopped because the sink broke off.
+    /// Git that ended by itself is answered for, even if the sink had enough: a
+    /// failure in it is git's own.
+    ///
+    /// Crate-private like [`Self::run_with_env_removed`]: `invocation` states
+    /// the policy it runs under.
+    pub(crate) fn run_into(
+        &self,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        stdout_sink: rg_process::StdoutSink,
+    ) -> Result<Option<GitOutput>> {
+        let answer = self.run_inner(
+            args,
+            repo_path,
+            None,
+            &[],
+            Capture {
+                stdout_sink: Some(stdout_sink),
+                ..Capture::DEFAULT
+            },
+        );
+        match answer {
+            Ok(output) => Ok(Some(output)),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<GitCliError>(),
+                    Some(GitCliError::StoppedByReader { .. })
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Run a git command with extra environment variables.
     ///
     /// Like [`Self::run`], but additionally sets the provided environment
@@ -553,6 +601,33 @@ impl GitCommandGateway {
         env: &[(&str, &str)],
     ) -> Result<GitOutput> {
         self.run_inner(args, repo_path, Some(env), &[], Capture::DEFAULT)
+    }
+
+    /// [`Self::run_with_env`], for a command that reads what it is asked about:
+    /// a list of any length, where arguments have a limit.
+    pub(crate) fn run_with_input(
+        &self,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        env: &[(&str, &str)],
+        input: &[u8],
+    ) -> Result<GitOutput> {
+        // A file rather than a pipe: git may answer before it has read all of
+        // it, and then somebody would have to write and read at the same time.
+        let mut file = tempfile::tempfile().context("failed to create the input of git")?;
+        file.write_all(input)
+            .and_then(|()| file.rewind())
+            .context("failed to write the input of git")?;
+        self.run_inner(
+            args,
+            repo_path,
+            Some(env),
+            &[],
+            Capture {
+                input: Some(file),
+                ..Capture::DEFAULT
+            },
+        )
     }
 
     /// Run with explicit environment overrides after removing selected values
@@ -626,6 +701,8 @@ impl GitCommandGateway {
         let command_str = full_cmd.join(" ");
 
         let _span = tracing::debug_span!("git_cli", cmd = %command_str).entered();
+        #[cfg(test)]
+        crate::test_support::usage::note_git(repo_path, args);
 
         let mut builder = Command::new("git");
         builder.args(&full_cmd);
@@ -647,12 +724,14 @@ impl GitCommandGateway {
         // ceiling and reports the refusal by variant, not by exit code. The
         // disk budget, when the caller attached one, is the same bound in
         // bytes written to disk.
-        let output = match rg_process::output_in_process_tree_with_timeout_limit_and_disk_budget(
+        let output = match rg_process::output_in_process_tree_with_input(
             &mut builder,
+            capture.input.map_or_else(Stdio::null, Stdio::from),
             self.timeout,
             capture.stdout_limit_bytes,
             capture.stderr_limit_bytes,
             capture.disk_budget,
+            capture.stdout_sink,
         )
         .map_err(|error| match error {
             rg_process::ProcessOutputError::Spawn(error)
@@ -668,6 +747,12 @@ impl GitCommandGateway {
                 return Err(GitCliError::Timeout {
                     command: command_str,
                     timeout: self.timeout,
+                }
+                .into());
+            }
+            rg_process::TimedOutput::StoppedByReader => {
+                return Err(GitCliError::StoppedByReader {
+                    command: command_str,
                 }
                 .into());
             }
@@ -699,9 +784,22 @@ impl GitCommandGateway {
             }
         };
 
+        // Its text is the remote's as much as git's, and a remote can repeat
+        // the credential it was given.
+        let password = env
+            .into_iter()
+            .flatten()
+            .find(|(key, _)| *key == crate::credentials::PASSWORD_ENV);
+        let stderr = match password {
+            Some((_, password)) => rg_process::log_mask::LogMask::new(&[(*password).to_owned()])
+                .mask(&String::from_utf8_lossy(&output.stderr))
+                .into_bytes(),
+            None => output.stderr,
+        };
+
         let result = GitOutput {
             stdout: output.stdout,
-            stderr: output.stderr,
+            stderr,
             status: output.status,
             command: command_str,
         };
@@ -756,6 +854,8 @@ impl GitCommandGateway {
         let command_str = full_cmd.join(" ");
 
         let _span = tracing::debug_span!("git_cli_async", cmd = %command_str).entered();
+        #[cfg(test)]
+        crate::test_support::usage::note_git(repo_path, args);
 
         let mut builder = tokio::process::Command::new("git");
         builder
@@ -1138,7 +1238,7 @@ mod tests {
         let bounded = rust_source::production_function_call_sites(
             source,
             "run_inner",
-            &["output_in_process_tree_with_timeout_limit_and_disk_budget"],
+            &["output_in_process_tree_with_input"],
         );
         assert_eq!(
             bounded.len(),

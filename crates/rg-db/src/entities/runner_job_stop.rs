@@ -1,0 +1,31 @@
+//! A job the server has ended and a registered runner may still be at work on
+//! — maps to the `runner_job_stops` table (card_61894acf4908).
+
+use sea_orm::entity::prelude::*;
+
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "runner_job_stops")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub job_id: i64,
+    pub pipeline_id: i64,
+    pub repo_id: i64,
+    /// The `concurrency_key` of the pipeline.
+    pub concurrency_key: String,
+    /// From then on the job holds nothing up, whether its runner has reported
+    /// or not.
+    pub held_until: DateTimeUtc,
+}
+
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+pub enum Relation {
+    #[sea_orm(
+        belongs_to = "super::pipeline_job::Entity",
+        from = "Column::JobId",
+        to = "super::pipeline_job::Column::Id",
+        on_delete = "Cascade"
+    )]
+    Job,
+}
+
+impl ActiveModelBehavior for ActiveModel {}

@@ -6,6 +6,13 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use rg_core::deletion_recovery::{row_deletion, RowDeletion};
+use rg_core::operation_lock::{self, OperationLock, Subject};
+use rg_core::package_registry::oci::PublicationLease;
+use rg_db::entities::{
+    artifact::Entity as ArtifactRow, ci_cache_entry, oci_repository,
+    repository::Entity as Repository,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path as FsPath, PathBuf};
@@ -113,149 +120,14 @@ pub async fn cleanup_expired_storage(
                 continue;
             }
         }
-        // An expired artifact is deleted the same reversible way the routed
-        // DELETE deletes one: bytes out of the live namespace first, metadata
-        // second, tombstone last. A sweep is where the unreversible order hurts
-        // most — nobody is watching the response, so a metadata failure after a
-        // successful unlink would leave a row advertising bytes this loop
-        // destroyed, and the next pass would report the same artifact again.
-        let staging = match crate::api::artifacts::ArtifactDeletionStaging::prepare(
-            state,
-            artifact.id,
-            &artifact.file_path,
-        )
-        .await
-        {
-            Ok(staging) => staging,
-            Err(error) => {
-                summary.failures += 1;
-                tracing::error!(
-                    artifact_id = artifact.id,
-                    error = %format!("{error:#}"),
-                    "refused to clean expired artifact"
-                );
-                continue;
-            }
-        };
-
-        let deleted = match rg_db::ops::artifact_ops::delete_by_id(&state.db, artifact.id).await {
-            Ok(deleted) => deleted,
-            Err(error) => {
-                staging.restore(state).await;
-                summary.failures += 1;
-                tracing::error!(
-                    artifact_id = artifact.id,
-                    error = %format!("{error:#}"),
-                    "expired artifact kept: deleting its metadata failed, so its bytes were put back"
-                );
-                continue;
-            }
-        };
-
-        // Retirement is what makes the artifact deleted. Counting it before the
-        // tombstone is gone would report a cleanup that freed no space.
-        if let Err(error) = staging.retire(state).await {
-            summary.failures += 1;
-            tracing::error!(
-                artifact_id = artifact.id,
-                error = %format!("{error:#}"),
-                "expired artifact metadata is deleted, but its staged bytes remain"
-            );
-            continue;
-        }
-        if deleted {
-            summary.artifacts_deleted += 1;
-        }
+        rg_core::storage_work::recorded(delete_expired_artifact(state, &artifact, &mut summary))
+            .await;
     }
     for cache in rg_db::ops::ci_retention_ops::list_expired_cache(&state.db).await? {
         if repo_filter.is_some_and(|repo_id| repo_id != cache.repo_id) {
             continue;
         }
-        // The cache half deletes on the same reversible terms as the artifact
-        // half above: archive out of the live namespace first, row second,
-        // tombstone last. Nothing here may be fatal to the sweep either — one
-        // cache entry that cannot be cleaned is a `failures` line, not a reason
-        // to abandon every entry behind it and drop the summary on the floor.
-        let staging = match CacheDeletionStaging::prepare(state, &cache).await {
-            Ok(staging) => staging,
-            Err(error) => {
-                summary.failures += 1;
-                tracing::error!(cache_id = cache.id, error = %format!("{error:#}"), "refused to clean expired cache");
-                continue;
-            }
-        };
-
-        let deleted =
-            match rg_db::ops::ci_retention_ops::delete_cache_entry_if_expired(&state.db, &cache)
-                .await
-            {
-                Ok(deleted) => deleted,
-                Err(error) => {
-                    staging.restore(state).await;
-                    summary.failures += 1;
-                    tracing::error!(
-                        cache_id = cache.id,
-                        error = %format!("{error:#}"),
-                        "expired cache kept: deleting its entry failed, so its archive was put back"
-                    );
-                    continue;
-                }
-            };
-
-        if !deleted {
-            // The row changed after `list_expired_cache`. If it still names the
-            // staged publication, a reader merely refreshed its lifetime and
-            // the archive must go back. If it points elsewhere (or the row is
-            // already gone), the staged bytes are genuinely superseded and can
-            // be retired without touching the live publication.
-            let current = match rg_db::ops::ci_retention_ops::find_cache_entry(
-                &state.db,
-                cache.repo_id,
-                &cache.key_hash,
-            )
-            .await
-            {
-                Ok(current) => current,
-                Err(error) => {
-                    staging.restore(state).await;
-                    summary.failures += 1;
-                    tracing::error!(
-                        cache_id = cache.id,
-                        error = %format!("{error:#}"),
-                        "expired cache changed during cleanup and ownership could not be re-read; its archive was put back"
-                    );
-                    continue;
-                }
-            };
-            if current
-                .is_some_and(|entry| entry.id == cache.id && entry.file_path == cache.file_path)
-            {
-                staging.restore(state).await;
-                continue;
-            }
-            if let Err(error) = staging.retire(state).await {
-                summary.failures += 1;
-                tracing::error!(
-                    cache_id = cache.id,
-                    error = %format!("{error:#}"),
-                    "superseded expired cache entry is gone, but its staged archive remains"
-                );
-            }
-            continue;
-        }
-
-        // Retirement is what frees the space. Counting the entry before the
-        // tombstone is gone would report a cleanup that reclaimed nothing.
-        if let Err(error) = staging.retire(state).await {
-            summary.failures += 1;
-            tracing::error!(
-                cache_id = cache.id,
-                error = %format!("{error:#}"),
-                "expired cache entry is deleted, but its staged archive remains"
-            );
-            continue;
-        }
-        summary.caches_deleted += 1;
+        rg_core::storage_work::recorded(delete_expired_cache(state, &cache, &mut summary)).await;
     }
 
     // Abandoned `docker push` sessions. `create_upload` has always stamped a
@@ -273,6 +145,10 @@ pub async fn cleanup_expired_storage(
         if repo_filter.is_some_and(|repo_id| repo_id != oci_repo.repo_id) {
             continue;
         }
+        let Some((lock, oci_repo)) = keep_registry_in_place(state, &oci_repo, &mut summary).await
+        else {
+            continue;
+        };
         // The namespace column is `{owner}/{repo}` — the same string the push
         // built its staging path from. Splitting it is deliberate: deriving
         // `owner` and `repo` from anywhere else risks a path that points at
@@ -296,11 +172,8 @@ pub async fn cleanup_expired_storage(
         // not delete leaves the row, and the next pass tries again; a row
         // deleted ahead of the directory leaves bytes nothing in the database
         // names, and no pass ever comes back for them.
-        if let Err(error) = state
-            .oci_storage
-            .delete_upload(owner, repo, &upload.uuid)
-            .await
-        {
+        let deletion = state.oci_storage.delete_upload(owner, repo, &upload.uuid);
+        if let Err(error) = lock.scope(deletion).await {
             summary.failures += 1;
             tracing::error!(
                 upload_uuid = %upload.uuid,
@@ -330,6 +203,10 @@ pub async fn cleanup_expired_storage(
     // collected only after a grace period. Repository metadata writers use the
     // same lease, and each object gets its publication lease before deletion.
     for oci_repo in rg_db::ops::oci_ops::list_repositories(&state.db, repo_filter).await? {
+        let Some((lock, oci_repo)) = keep_registry_in_place(state, &oci_repo, &mut summary).await
+        else {
+            continue;
+        };
         let Some((owner, repo)) = oci_repo.namespace.split_once('/') else {
             summary.failures += 1;
             tracing::error!(namespace = %oci_repo.namespace, "OCI GC skipped malformed namespace");
@@ -347,7 +224,8 @@ pub async fn cleanup_expired_storage(
             }
         };
         let result = if lease.exclusive() {
-            cleanup_oci_repository(state, oci_repo.id, owner, repo).await
+            let collection = cleanup_oci_repository(state, &lease, oci_repo.id, owner, repo);
+            lock.scope(lease.scope(collection)).await
         } else {
             // The previous holder might still be writing after lease expiry.
             Err(anyhow::anyhow!(
@@ -370,16 +248,220 @@ pub async fn cleanup_expired_storage(
     Ok(summary)
 }
 
+async fn delete_expired_artifact(
+    state: &AppState,
+    artifact: &rg_db::entities::artifact::Model,
+    summary: &mut CleanupResponse,
+) {
+    // An expired artifact is deleted the same reversible way the routed
+    // DELETE deletes one: bytes out of the live namespace first, metadata
+    // second, tombstone last. A sweep is where the unreversible order hurts
+    // most — nobody is watching the response, so a metadata failure after a
+    // successful unlink would leave a row advertising bytes this loop
+    // destroyed, and the next pass would report the same artifact again.
+    let staging = match crate::api::artifacts::ArtifactDeletionStaging::prepare(
+        state,
+        artifact.id,
+        &artifact.file_path,
+    )
+    .await
+    {
+        Ok(staging) => staging,
+        Err(error) => {
+            summary.failures += 1;
+            tracing::error!(
+                artifact_id = artifact.id,
+                error = %format!("{error:#}"),
+                "refused to clean expired artifact"
+            );
+            return;
+        }
+    };
+
+    let answer = rg_db::ops::artifact_ops::delete_by_id(&state.db, artifact.id).await;
+    let deleted = match row_deletion::<ArtifactRow>(&state.db, artifact.id, answer).await {
+        RowDeletion::Deleted(deleted) => deleted,
+        // Said by `row_deletion`; the bytes wait where they are.
+        RowDeletion::Undecided(_) => {
+            summary.failures += 1;
+            return;
+        }
+        RowDeletion::Refused(error) => {
+            staging.restore(state).await;
+            summary.failures += 1;
+            tracing::error!(
+                artifact_id = artifact.id,
+                error = %format!("{error:#}"),
+                "expired artifact kept: deleting its metadata failed, so its bytes were put back"
+            );
+            return;
+        }
+    };
+
+    // Retirement is what makes the artifact deleted. Counting it before the
+    // tombstone is gone would report a cleanup that freed no space.
+    if let Err(error) = staging.retire(state).await {
+        summary.failures += 1;
+        tracing::error!(
+            artifact_id = artifact.id,
+            error = %format!("{error:#}"),
+            "expired artifact metadata is deleted, but its staged bytes remain"
+        );
+        return;
+    }
+    if deleted {
+        summary.artifacts_deleted += 1;
+    }
+}
+
+async fn delete_expired_cache(
+    state: &AppState,
+    cache: &ci_cache_entry::Model,
+    summary: &mut CleanupResponse,
+) {
+    // The cache half deletes on the same reversible terms as the artifact
+    // half above: archive out of the live namespace first, row second,
+    // tombstone last. Nothing here may be fatal to the sweep either — one
+    // cache entry that cannot be cleaned is a `failures` line, not a reason
+    // to abandon every entry behind it and drop the summary on the floor.
+    let staging = match CacheDeletionStaging::prepare(state, cache).await {
+        Ok(staging) => staging,
+        Err(error) => {
+            summary.failures += 1;
+            tracing::error!(cache_id = cache.id, error = %format!("{error:#}"), "refused to clean expired cache");
+            return;
+        }
+    };
+
+    let answer =
+        rg_db::ops::ci_retention_ops::delete_cache_entry_if_expired(&state.db, cache).await;
+    let deleted = match row_deletion::<ci_cache_entry::Entity>(&state.db, cache.id, answer).await {
+        RowDeletion::Deleted(deleted) => deleted,
+        RowDeletion::Undecided(_) => {
+            summary.failures += 1;
+            return;
+        }
+        RowDeletion::Refused(error) => {
+            staging.restore(state).await;
+            summary.failures += 1;
+            tracing::error!(
+                cache_id = cache.id,
+                error = %format!("{error:#}"),
+                "expired cache kept: deleting its entry failed, so its archive was put back"
+            );
+            return;
+        }
+    };
+
+    if !deleted {
+        // The row changed after `list_expired_cache`. If it still names the
+        // staged publication, a reader merely refreshed its lifetime and
+        // the archive must go back. If it points elsewhere (or the row is
+        // already gone), the staged bytes are genuinely superseded and can
+        // be retired without touching the live publication.
+        let current = match rg_db::ops::ci_retention_ops::find_cache_entry(
+            &state.db,
+            cache.repo_id,
+            &cache.key_hash,
+        )
+        .await
+        {
+            Ok(current) => current,
+            Err(error) => {
+                staging.restore(state).await;
+                summary.failures += 1;
+                tracing::error!(
+                    cache_id = cache.id,
+                    error = %format!("{error:#}"),
+                    "expired cache changed during cleanup and ownership could not be re-read; its archive was put back"
+                );
+                return;
+            }
+        };
+        if current.is_some_and(|entry| entry.id == cache.id && entry.file_path == cache.file_path) {
+            staging.restore(state).await;
+            return;
+        }
+        if let Err(error) = staging.retire(state).await {
+            summary.failures += 1;
+            tracing::error!(
+                cache_id = cache.id,
+                error = %format!("{error:#}"),
+                "superseded expired cache entry is gone, but its staged archive remains"
+            );
+        }
+        return;
+    }
+
+    // Retirement is what frees the space. Counting the entry before the
+    // tombstone is gone would report a cleanup that reclaimed nothing.
+    if let Err(error) = staging.retire(state).await {
+        summary.failures += 1;
+        tracing::error!(
+            cache_id = cache.id,
+            error = %format!("{error:#}"),
+            "expired cache entry is deleted, but its staged archive remains"
+        );
+        return;
+    }
+    summary.caches_deleted += 1;
+}
+
 /// Reclaim only mature, unreferenced bytes. A manifest row is authoritative:
 /// malformed historical JSON conservatively stops collection for this repo.
+/// Keep the repository of `oci_repo` where it is, and answer its registry as it is
+/// now: images are stored under the name of the repository, and the row in hand
+/// can be from before a rename.
+///
+/// Nothing while the repository is being moved, deleted or imported into, or when
+/// it is gone. The next pass comes back to it.
+async fn keep_registry_in_place(
+    state: &AppState,
+    oci_repo: &oci_repository::Model,
+    summary: &mut CleanupResponse,
+) -> Option<(OperationLock, oci_repository::Model)> {
+    let kept = async {
+        let subject = Subject::Repository(oci_repo.repo_id);
+        let Some(lock) = operation_lock::share_if_free(&state.repo_root, subject).await? else {
+            return anyhow::Ok(None);
+        };
+        // The process that held the lock before may have died with the commit of
+        // a rename under way: wait for the address it leaves.
+        let repository = rg_db::read_decided::<Repository>(&state.db, oci_repo.repo_id).await?;
+        if repository.is_none_or(|repository| repository.deleted_at.is_some()) {
+            return Ok(None);
+        }
+        let current = rg_db::ops::oci_ops::find_repo_row_by_id(&state.db, oci_repo.id).await?;
+        Ok(current.map(|current| (lock, current)))
+    }
+    .await;
+    kept.unwrap_or_else(|error| {
+        summary.failures += 1;
+        tracing::error!(
+            repo_id = oci_repo.repo_id,
+            error = %format!("{error:#}"),
+            "the images of a repository were not cleaned up: it cannot be told whether it is \
+             being moved"
+        );
+        None
+    })
+}
+
+/// Delete the layers no image of a registry uses, and the objects no row names.
+///
+/// The caller holds `metadata`, the lease that keeps new manifests out. What is in
+/// use is read once, so it is asked for again before every deletion: nothing goes
+/// once somebody else could have pushed an image in between.
 async fn cleanup_oci_repository(
     state: &AppState,
+    metadata: &PublicationLease,
     oci_repo_id: i64,
     owner: &str,
     repo: &str,
 ) -> anyhow::Result<(u64, u64)> {
     use rg_core::package_registry::oci::{
-        acquire_publication_lease, release_publication_lease, ParsedManifest,
+        acquire_publication_lease, release_publication_lease, renew_publication_lease,
+        ParsedManifest,
     };
     let mut referenced = HashSet::new();
     let mut live = HashSet::new();
@@ -408,28 +490,31 @@ async fn cleanup_oci_repository(
             continue;
         }
         let lease = acquire_publication_lease(&state.db, &candidate.storage_path).await?;
-        let result = async {
-            if !lease.exclusive() {
-                return Ok(false);
-            }
-            let current =
-                rg_db::ops::oci_ops::find_blob(&state.db, oci_repo_id, &candidate.digest).await?;
-            if current
-                .as_ref()
-                .is_none_or(|row| row.id != candidate.id || row.created_at >= before)
-            {
-                return Ok(false);
-            }
-            if !rg_db::ops::oci_ops::delete_blob_by_id(&state.db, candidate.id).await? {
-                return Ok(false);
-            }
-            state
-                .oci_storage
-                .discard_published_object(&candidate.storage_path)
-                .await?;
-            Ok::<_, anyhow::Error>(true)
-        }
-        .await;
+        let result = lease
+            .scope(async {
+                if !lease.exclusive() {
+                    return Ok(false);
+                }
+                let current =
+                    rg_db::ops::oci_ops::find_blob(&state.db, oci_repo_id, &candidate.digest)
+                        .await?;
+                if current
+                    .as_ref()
+                    .is_none_or(|row| row.id != candidate.id || row.created_at >= before)
+                {
+                    return Ok(false);
+                }
+                renew_publication_lease(&state.db, metadata).await?;
+                if !rg_db::ops::oci_ops::delete_blob_by_id(&state.db, candidate.id).await? {
+                    return Ok(false);
+                }
+                state
+                    .oci_storage
+                    .discard_published_object(&candidate.storage_path)
+                    .await?;
+                Ok::<_, anyhow::Error>(true)
+            })
+            .await;
         release_publication_lease(&state.db, &lease).await;
         if result? {
             removed_blobs += 1;
@@ -459,29 +544,34 @@ async fn cleanup_oci_repository(
             continue;
         }
         let lease = acquire_publication_lease(&state.db, key).await?;
-        let result = async {
-            if !lease.exclusive() {
-                return Ok(false);
-            }
-            // A blob finalizer can publish while the repository lease is held,
-            // but its key lease forces it to finish before this recheck.
-            let current_blobs =
-                rg_db::ops::oci_ops::list_mature_blobs(&state.db, oci_repo_id, chrono::Utc::now())
-                    .await?;
-            if current_blobs.iter().any(|blob| blob.storage_path == key) {
-                return Ok(false);
-            }
-            if state
-                .oci_storage
-                .discard_published_object(key)
-                .await
-                .is_err()
-            {
-                return Err(anyhow::anyhow!("could not remove orphan OCI object {key}"));
-            }
-            Ok::<_, anyhow::Error>(true)
-        }
-        .await;
+        let result = lease
+            .scope(async {
+                if !lease.exclusive() {
+                    return Ok(false);
+                }
+                // A blob finalizer can publish while the repository lease is held,
+                // but its key lease forces it to finish before this recheck.
+                let current_blobs = rg_db::ops::oci_ops::list_mature_blobs(
+                    &state.db,
+                    oci_repo_id,
+                    chrono::Utc::now(),
+                )
+                .await?;
+                if current_blobs.iter().any(|blob| blob.storage_path == key) {
+                    return Ok(false);
+                }
+                renew_publication_lease(&state.db, metadata).await?;
+                if state
+                    .oci_storage
+                    .discard_published_object(key)
+                    .await
+                    .is_err()
+                {
+                    return Err(anyhow::anyhow!("could not remove orphan OCI object {key}"));
+                }
+                Ok::<_, anyhow::Error>(true)
+            })
+            .await;
         release_publication_lease(&state.db, &lease).await;
         if result? {
             removed_orphans += 1;
@@ -575,6 +665,18 @@ impl CacheDeletionStaging {
                 cache.file_path
             );
         };
+        let row = rg_core::deletion_recovery::DeletedRow::CacheArchive {
+            repo_id: cache.repo_id,
+            path: cache.file_path.clone(),
+        };
+        // An earlier sweep that could not put the archive back is why it may look
+        // gone.
+        rg_core::deletion_recovery::settle_row_deletions(
+            state.blob_storage.as_ref(),
+            &state.db,
+            &row,
+        )
+        .await?;
         if !live.exists() {
             return Ok(staging);
         }
@@ -603,10 +705,13 @@ impl CacheDeletionStaging {
         // Declared before the rename: a stop between the two leaves a live entry
         // whose archive is one name away, and this entry is what a later
         // startup pass reads to put it back. See `rg_core::deletion_recovery`.
-        rg_core::deletion_recovery::open(
+        rg_core::deletion_recovery::open_row_deletion(
             state.blob_storage.as_ref(),
+            &state.db,
             &deletion_id,
             "CI cache archive",
+            None,
+            row,
             vec![rg_core::deletion_recovery::StagedBytes::path(
                 &canonical_path,
                 &staged,
@@ -615,7 +720,7 @@ impl CacheDeletionStaging {
         .await?;
         staging.deletion_id = Some(deletion_id.clone());
 
-        match tokio::fs::rename(&canonical_path, &staged).await {
+        match rg_core::operation_lock::rename(&canonical_path, &staged).await {
             Ok(()) => {
                 staging.archive = Some(StagedCacheArchive {
                     live: canonical_path,
@@ -642,21 +747,25 @@ impl CacheDeletionStaging {
     ///
     /// Compensation on an error path: the sweep still has to report the original
     /// failure, so a failed restore can only be logged. When it fails the entry
-    /// is live again while its archive sits under a name nothing records — which
-    /// is exactly what the log line has to say.
+    /// is live again while its archive sits under a name only the journal
+    /// records, so that stays, for recovery or the next sweep to settle.
     async fn restore(&self, state: &AppState) {
+        let mut complete = true;
         if let Some(archive) = &self.archive {
-            if let Err(error) = tokio::fs::rename(&archive.staged, &archive.live).await {
+            if let Err(error) =
+                rg_core::operation_lock::rename(&archive.staged, &archive.live).await
+            {
                 tracing::warn!(
                     cache_id = self.cache_id,
                     staged_at = %archive.staged.display(),
                     belongs_at = %archive.live.display(),
                     %error,
-                    "failed to restore an expired CI cache archive after cleanup aborted — the surviving entry now points at missing bytes until the file is moved back by hand"
+                    "failed to restore an expired CI cache archive after cleanup aborted — the surviving entry points at missing bytes until recovery puts the file back"
                 );
+                complete = matches!(tokio::fs::try_exists(&archive.staged).await, Ok(false));
             }
         }
-        if let Some(deletion_id) = &self.deletion_id {
+        if let Some(deletion_id) = self.deletion_id.as_ref().filter(|_| complete) {
             rg_core::deletion_recovery::close(state.blob_storage.as_ref(), deletion_id).await;
         }
     }
@@ -709,7 +818,7 @@ impl CacheDeletionStaging {
         let Some(archive) = &self.archive else {
             return Ok(());
         };
-        match tokio::fs::remove_file(&archive.staged).await {
+        match rg_core::operation_lock::remove_file(&archive.staged).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => {
@@ -717,7 +826,7 @@ impl CacheDeletionStaging {
                     cache_id = self.cache_id,
                     staged_at = %archive.staged.display(),
                     %error,
-                    "CI cache entry is deleted, but its staged archive remains and must be removed by hand"
+                    "CI cache entry is deleted, but its staged archive remains until recovery removes it"
                 );
                 Err(
                     cache_cleanup_error("staged CI cache archive", &archive.staged, &error)

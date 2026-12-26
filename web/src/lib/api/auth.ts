@@ -1,4 +1,5 @@
 import { getToken, request, withApiBase } from './_base.svelte';
+import { NO_TIMEOUT } from './timeouts';
 import { ApiError } from './error';
 
 export interface AuthLoginResponse {
@@ -202,6 +203,7 @@ export const auth = {
     request<{ deleted: boolean }>('/users/me', {
       method: 'DELETE',
       body: JSON.stringify(confirmation),
+      timeoutMs: NO_TIMEOUT,
     }),
   uploadAvatar: (image: Blob) =>
     request<{ avatar_url: string }>('/users/me/avatar', {

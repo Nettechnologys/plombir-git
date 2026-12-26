@@ -8,7 +8,7 @@ use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing;
 
-use super::v2::{build_shallow_update, ShallowRequest, ShallowUpdate};
+use super::v2::{build_shallow_update, pack_revisions, HistoryWalk, ShallowRequest, ShallowUpdate};
 use super::{pack_stream, ClientRefusal};
 use crate::pkt_line::{read_pkt_line, write_flush, write_pkt_line, PktLine};
 use crate::sideband;
@@ -147,10 +147,14 @@ where
     shallow.deepen_relative = has("deepen-relative");
     shallow.validate()?;
     let shallow_update = {
-        let (repo_path, wants, shallow) = (repo_path.to_path_buf(), wants.clone(), shallow);
-        tokio::task::spawn_blocking(move || build_shallow_update(&repo_path, &wants, &shallow))
-            .await
-            .context("upload-pack shallow computation did not complete")??
+        let (repo_path, wants, shallow) = (repo_path.to_path_buf(), wants.clone(), shallow.clone());
+        // Held until the answer is here: a request that goes away stops it.
+        let (mut walk, _cancel) = HistoryWalk::for_request();
+        tokio::task::spawn_blocking(move || {
+            build_shallow_update(&repo_path, &wants, &shallow, &mut walk)
+        })
+        .await
+        .context("upload-pack shallow computation did not complete")??
     };
     if let Some(update) = &shallow_update {
         for line in &update.response_lines {
@@ -186,6 +190,7 @@ where
         repo_path,
         &wants,
         &common,
+        &shallow,
         shallow_update.as_ref(),
         writer,
         options,
@@ -549,36 +554,14 @@ async fn send_packfile<W: AsyncWrite + Unpin>(
     repo_path: &Path,
     wants: &[String],
     common: &[String],
-    shallow: Option<&ShallowUpdate>,
+    shallow: &ShallowRequest,
+    shallow_update: Option<&ShallowUpdate>,
     writer: &mut W,
     options: PackOptions,
 ) -> Result<()> {
-    // A depth-changing request is packed the way v2 packs it: the new
-    // boundaries go to `pack-objects` as `--shallow` lines, and the common
-    // objects are not excluded — a shallow client's `have` stands for less
-    // history than the same commit does here, so excluding it would leave out
-    // ancestors the client never had.
-    let mut revs = String::new();
-    if let Some(update) = shallow {
-        for boundary in &update.boundaries {
-            revs.push_str("--shallow ");
-            revs.push_str(boundary);
-            revs.push('\n');
-        }
-    }
-    for want in wants {
-        revs.push_str(want);
-        revs.push('\n');
-    }
-    if shallow.is_none() {
-        for have in common {
-            revs.push('^');
-            revs.push_str(have);
-            revs.push('\n');
-        }
-    }
+    let (revs, is_shallow) = pack_revisions(wants, common, shallow, shallow_update);
     let mut args = vec!["pack-objects", "--revs", "--stdout"];
-    if shallow.is_some_and(|update| !update.boundaries.is_empty()) {
+    if is_shallow {
         args.push("--shallow");
     }
     if options.thin {

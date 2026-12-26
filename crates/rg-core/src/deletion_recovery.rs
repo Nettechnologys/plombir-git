@@ -31,9 +31,9 @@
 //! That bit lives in a journal entry the deletion writes *before* it moves
 //! anything, and a commit marker it writes *after* the metadata is gone. Both
 //! are ordinary objects in the same [`BlobStorage`] the instance already has,
-//! which is why this needs no migration and no per-family database query: the
-//! recovery pass reads the journal, asks whether the marker is there, and knows
-//! which of the two outcomes above it is looking at.
+//! which is why this needs no migration: the recovery pass reads the journal,
+//! asks whether the marker is there, and knows which of the two outcomes above
+//! it is looking at.
 //!
 //! Not every operation that moves live bytes aside is a deletion. A repository
 //! transfer performs the same three steps for the same reason — move the bytes,
@@ -51,32 +51,109 @@
 //! which is the ordinary orphan class) rather than data. Destroying anything
 //! requires positive evidence that the metadata is gone.
 //!
+//! For a repository that ordinary orphan is not ordinary. Its directory is
+//! `<namespace>/<name>.git`, so bytes put back for a row that is gone hold a
+//! name nobody can take again (F49). Its entry therefore carries the
+//! repository's id, and without a marker the row is asked: a live one gets its
+//! bytes back, and for one that is gone they stay aside as a tombstone. They are
+//! kept and not destroyed because an absent row is weaker evidence than a
+//! marker — a database restored from a backup, or the wrong one, reads the same
+//! — and `plombir-git list-tombstones` shows them to somebody who can tell.
+//!
+//! A transfer or a rename asks the same row a different question: which of the
+//! two addresses does it have now. The answer is where the bytes belong, marker
+//! or not (F48). Such a move also holds a lease in the database, under the id of
+//! its journal entry, and the pass releases the ones whose move is over: a lease
+//! left behind refuses the next move and the deletion for hours (F72).
+//!
+//! Deleting an account or an organization is a series of repository deletions
+//! under one claim on its row, and the claim is all that a dead run leaves of
+//! it between two of them. The pass ends with those: each is finished, or, when
+//! it may not be, the namespace is opened again (F41). Who asked for it is kept
+//! beside the journal ([`crate::deletion_request`]).
+//!
+//! All of these hold an [`operation_lock`] from before their first journal entry
+//! or claim to after their last one, and the pass touches nothing it could not
+//! take that lock for. A free lock means that the operation is over however
+//! young its entry is, and a held one that it is not however old. That is what
+//! lets a running server repeat the pass every minute ([`RecoveryWatch`]).
+//!
+//! Everything else in the journal is one request's own: an upload, the creation
+//! of a repository, the deletion of a release or an artifact. Its entry names the
+//! server that runs it instead, whose lock file says whether it lives, and a
+//! server knows of its own requests which are still at work
+//! ([`crate::storage_work`]). So these are settled every minute as well, and
+//! none of them for being old: an upload may take as long as it takes
+//! (card_dce72e707736).
+//!
+//! What an older version left claims neither, and nor does the work of a server
+//! that could not lock its file. That is judged by age, and only at a start.
+//!
+//! A free lock says nothing about the database, though. It can still be carrying
+//! out the last `COMMIT` of a process that is gone, or of one that lost its
+//! connection, and an ordinary read answers with the row from before it. So the
+//! row is read by [`rg_db::read_decided`], which waits for the outcome, wherever
+//! bytes or keys follow from what it says. Without an answer nothing moves.
+//!
+//! An operation that fails and puts its bytes back closes its entry only when
+//! all of them are back. Otherwise the entry stays, and so does the lease of a
+//! move, until a pass or the next operation on that repository settles it. No
+//! operation begins on a repository whose entry is still there, and no deletion
+//! of a release, an artifact, a cache or a package version whose last one is
+//! ([`open_row_deletion`], card_75fc14888eb1).
+//!
+//! A request that lives on and only lost the answer to its `COMMIT` is in the same
+//! place. The error says so ([`rg_db::CommitOutcomeUnknown`]), and whoever gets it
+//! takes no bytes away and puts none back: a deletion asks for its row
+//! ([`row_deletion`]), and a publication leaves its entry to the next pass
+//! ([`left_for_recovery`]).
+//!
 //! Repository and attachment creation are the inverse operations. They publish
 //! a final path or blob before they can insert the row, so an interrupted create
 //! leaves bytes to discard rather than bytes to restore. A marker alone cannot
 //! make that decision safely: the process can die after the row commits but
 //! before the marker write. Creation entries therefore carry the database key,
-//! and the startup pass keeps the bytes whenever that live row exists. Only a
-//! successful database read proving the row absent authorises removal.
+//! and the pass keeps the bytes whenever that live row exists. Only a successful
+//! database read proving the row absent authorises removal, and it waits for
+//! whoever may still be inserting that row ([`rg_db::find_decided`]).
+//!
+//! A repository path needs one more read. Blob keys and cache paths are private
+//! to the request that wrote them, but `<namespace>/<name>.git` is spelled from
+//! names that change hands, so an old entry can point at a repository created
+//! long after it. The path itself is therefore looked up as well, and a live
+//! repository there — whoever owns it — keeps its directory. One that is only
+//! being created there has no row yet, so its own entry speaks for it.
 
-use std::path::Path;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::blob_storage::{BlobKey, BlobStorage, LocalBlobStorage};
+use crate::deletion_request;
+use crate::operation_lock::{self, OperationLock, Subject};
+use crate::storage_work::{self, StorageWork};
+use rg_db::entities::repository::Entity as Repository;
+use sea_orm::{EntityTrait, PrimaryKeyTrait};
 
-/// How long a journal entry must have gone unfinished before the startup pass
-/// acts on it.
+/// How long an operation must have gone unfinished before the pass at start acts
+/// on it, when nothing says whether it is still running: it holds no
+/// [`operation_lock`], and its entry names no server. An older version leaves
+/// such entries, and so does a server that could not lock its own file.
 ///
-/// The pass runs before this process serves anything, so a deletion of its own
-/// can never be caught by it. The bound is for the case it cannot rule out: a
-/// second process — a rolling restart with an overlap window, or a second
-/// container pointed at the same storage root — with a deletion genuinely in
-/// flight. An hour is far above any deletion that is still progressing (its
-/// longest step is one metadata transaction, and the removals after it are
-/// unlinks) and far below the "forever" that a tombstone gets today.
+/// The pass runs before this process serves anything, so an operation of its
+/// own can never be caught by it. The bound is for the case it cannot rule out:
+/// a second process — a rolling restart with an overlap window, or a second
+/// container pointed at the same storage root — with an operation genuinely in
+/// flight. An hour is far above what one of these takes and far below the
+/// "forever" that a tombstone gets otherwise.
+///
+/// Where a second process is ruled out — a file-backed SQLite server holds a
+/// lease every other one is refused by — the server passes zero instead, and
+/// nothing waits for a later start.
 pub const INTERRUPTED_DELETION_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// The first key segment every deletion staging namespace already shares.
@@ -92,7 +169,7 @@ pub(crate) const JOURNAL: &str = "journal";
 pub(crate) const COMMITTED: &str = "committed";
 
 /// The journal entry of one deletion.
-fn journal_key(deletion_id: &str) -> anyhow::Result<BlobKey> {
+pub(crate) fn journal_key(deletion_id: &str) -> anyhow::Result<BlobKey> {
     Ok(BlobKey::from_segments([
         DELETED,
         JOURNAL,
@@ -150,6 +227,12 @@ pub enum StagedBytes {
         owner_id: i64,
         org_id: Option<i64>,
         name: String,
+        /// The keys under which a fork stores copies of its source's LFS
+        /// objects, see [`record_lfs_copies`]. They go before the directory
+        /// does: it is what keeps the name, and these keys with it, from
+        /// everybody else.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lfs_objects: Vec<String>,
     },
     /// A final attachment blob published before its metadata row was inserted.
     AttachmentCreation { blob_key: String },
@@ -159,6 +242,8 @@ pub enum StagedBytes {
     CacheCreation { path: String, repo_id: i64 },
     /// A final package blob published before its package-file row was inserted.
     PackageFileCreation { blob_key: String },
+    /// The file of a release, stored before the row `asset_id` was inserted.
+    ReleaseAssetCreation { blob_key: String, asset_id: i64 },
 }
 
 impl StagedBytes {
@@ -210,7 +295,17 @@ impl StagedBytes {
             owner_id,
             org_id,
             name: name.to_string(),
+            lfs_objects: Vec::new(),
         })
+    }
+
+    /// The path a repository creation claims. Unlike every other name in the
+    /// journal, somebody else can want the same one.
+    fn claimed_path(&self) -> Option<&str> {
+        match self {
+            Self::RepositoryCreation { path, .. } => Some(path),
+            _ => None,
+        }
     }
 
     fn attachment_creation(blob_key: &BlobKey) -> Self {
@@ -247,8 +342,7 @@ impl StagedBytes {
 ///
 /// The uncommitted outcome is the same for every producer — the metadata never
 /// changed, so the bytes go back to the name it still looks at. This is the
-/// other outcome, and it is the only thing a move and a deletion disagree
-/// about.
+/// other outcome. A missing marker says neither by itself: see [`decide`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Disposition {
@@ -271,6 +365,8 @@ pub(crate) enum Disposition {
     CacheCreation,
     /// A package upload: keep the final blob iff its package-file row names it.
     PackageFileCreation,
+    /// The upload of a release file: keep it iff its database row exists.
+    ReleaseAssetCreation,
 }
 
 /// What one deletion declared it was about to move, before it moved it.
@@ -292,6 +388,107 @@ pub(crate) struct DeletionJournalEntry {
     /// reads as the deletion it was.
     #[serde(default)]
     pub(crate) disposition: Disposition,
+    /// The repository whose own storage this entry is about, when it is about
+    /// one. Absent for everything else, and from the entries of a build that
+    /// did not record it — see [`DeletionJournalEntry::deleted_repository`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repo_id: Option<i64>,
+    /// Whether the operation holds the [`crate::operation_lock`] of its
+    /// repository until this entry is gone. Not so in an entry of an older
+    /// version, and there a free lock does not mean that nobody is at work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) locked: bool,
+    /// The server whose request this is, when it keeps count of it
+    /// ([`crate::storage_work`]) and others can see whether it runs
+    /// ([`crate::lease::announce_server`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) server: Option<i64>,
+    /// The row whose deletion took these bytes aside. Without a marker it says
+    /// whether they go back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) row: Option<DeletedRow>,
+}
+
+/// The row a deletion of something smaller than a repository is about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletedRow {
+    Release(i64),
+    ReleaseAsset(i64),
+    PackageVersion(i64),
+    Artifact(i64),
+    /// The row of a cache outlives its archive: the next publication under the
+    /// same key takes it over. So it is told by the archive it names.
+    CacheArchive {
+        repo_id: i64,
+        path: String,
+    },
+}
+
+impl DeletedRow {
+    /// Whether the row is still there, once every change to it is decided.
+    async fn is_there(&self, db: &rg_db::DatabaseConnection) -> anyhow::Result<bool> {
+        use rg_db::entities::{artifact, package_version, release, release_asset};
+        use rg_db::read_decided;
+        Ok(match self {
+            Self::Release(id) => read_decided::<release::Entity>(db, *id).await?.is_some(),
+            Self::ReleaseAsset(id) => read_decided::<release_asset::Entity>(db, *id)
+                .await?
+                .is_some(),
+            Self::PackageVersion(id) => read_decided::<package_version::Entity>(db, *id)
+                .await?
+                .is_some(),
+            Self::Artifact(id) => read_decided::<artifact::Entity>(db, *id).await?.is_some(),
+            Self::CacheArchive { repo_id, path } => {
+                rg_db::ops::ci_retention_ops::exists_by_file_path(db, *repo_id, path).await?
+            }
+        })
+    }
+}
+
+/// What an entry of a repository deletion says it was.
+const REPOSITORY: &str = "repository";
+
+impl DeletionJournalEntry {
+    /// The repository whose lock this entry is settled under: the one it deletes
+    /// or moves, or whose name the bytes it is about are stored under.
+    fn repository(&self) -> Option<i64> {
+        match self.disposition {
+            Disposition::Destroy if self.row.is_some() => self.repo_id,
+            Disposition::Destroy => self.deleted_repository(),
+            Disposition::Keep => self.repo_id,
+            Disposition::RepositoryCreation
+            | Disposition::AttachmentCreation
+            | Disposition::ArtifactCreation
+            | Disposition::CacheCreation => None,
+            Disposition::PackageFileCreation | Disposition::ReleaseAssetCreation => self.repo_id,
+        }
+    }
+
+    /// The repository this entry deletes, if it deletes one.
+    ///
+    /// An entry from before the id was recorded still spells it: the directory
+    /// of a repository being deleted is staged as
+    /// `<name>.git.deleted-<repo id>-<deletion id>`.
+    fn deleted_repository(&self) -> Option<i64> {
+        if self.disposition != Disposition::Destroy || self.row.is_some() {
+            return None;
+        }
+        if self.repo_id.is_some() || self.what != REPOSITORY {
+            return self.repo_id;
+        }
+        self.staged.iter().find_map(|representation| {
+            let StagedBytes::Path { live, staged } = representation else {
+                return None;
+            };
+            if !live.ends_with(".git") {
+                return None;
+            }
+            let file_name = Path::new(staged).file_name()?.to_str()?;
+            let (_, repo_id, _) = crate::deletion_inventory::staged_sibling(file_name)?;
+            repo_id?.parse().ok()
+        })
+    }
 }
 
 /// Declare what a deletion is about to move, before it moves it.
@@ -307,27 +504,178 @@ pub async fn open(
     what: &str,
     staged: Vec<StagedBytes>,
 ) -> anyhow::Result<()> {
-    declare(storage, deletion_id, what, staged, Disposition::Destroy).await
+    declare(
+        storage,
+        deletion_id,
+        what,
+        staged,
+        Disposition::Destroy,
+        None,
+        None,
+    )
+    .await
 }
 
-/// Declare what a *move* is about to relocate, before it relocates it.
+/// Declare what the deletion of `row` is about to move, unless an earlier one
+/// left bytes of the same row aside.
 ///
-/// Same ordering rule and same failure rule as [`open`]; the difference is what
-/// a later commit marker authorizes. A repository transfer moves the same live
-/// bytes with the same renames, but its committed outcome is "the row now names
-/// the destination", so the recovery pass has to leave the bytes at the
-/// destination rather than destroy them as it would a tombstone.
+/// That one failed and could not put them back, or its server died. Were this one
+/// to go on, it would find nothing at the live names, delete the row, and leave
+/// bytes that no row names. So it settles the earlier one first, and is refused
+/// as a conflict when that cannot be done yet, or when somebody else is deleting
+/// the row at this moment.
 ///
-/// `live` in every [`StagedBytes`] is the *source* name — where the metadata
-/// still looks while it has not moved — and `staged` is the destination. That
-/// is what makes the uncommitted branch identical for both producers.
-pub async fn open_move(
+/// Its own entry goes first: of two that begin together, at least one sees the
+/// other.
+///
+/// `repo_id` is the repository whose name the bytes are stored under, and the
+/// caller holds its lock ([`crate::operation_lock::share`]). Should they have to
+/// go back later, that happens before the repository is moved. `None` when a
+/// move does not touch them.
+pub async fn open_row_deletion(
     storage: &dyn BlobStorage,
-    move_id: &str,
+    db: &rg_db::DatabaseConnection,
+    deletion_id: &str,
     what: &str,
+    repo_id: Option<i64>,
+    row: DeletedRow,
     staged: Vec<StagedBytes>,
 ) -> anyhow::Result<()> {
-    declare(storage, move_id, what, staged, Disposition::Keep).await
+    declare(
+        storage,
+        deletion_id,
+        what,
+        staged,
+        Disposition::Destroy,
+        repo_id,
+        Some(row.clone()),
+    )
+    .await?;
+    let settled = settle_deletions_before(storage, db, Some(deletion_id), &row).await;
+    if settled.is_err() {
+        close(storage, deletion_id).await;
+    }
+    settled
+}
+
+/// Settle what earlier deletions of `row` left aside, or refuse as a conflict.
+///
+/// For a deletion that has to look for the bytes before it can declare what it is
+/// about to move ([`open_row_deletion`]).
+pub async fn settle_row_deletions(
+    storage: &dyn BlobStorage,
+    db: &rg_db::DatabaseConnection,
+    row: &DeletedRow,
+) -> anyhow::Result<()> {
+    settle_deletions_before(storage, db, None, row).await
+}
+
+/// Settle every deletion of `row` in the journal but `except`.
+async fn settle_deletions_before(
+    storage: &dyn BlobStorage,
+    db: &rg_db::DatabaseConnection,
+    except: Option<&str>,
+    row: &DeletedRow,
+) -> anyhow::Result<()> {
+    for earlier in journalled_deletion_ids(storage).await? {
+        if except == Some(earlier.as_str()) {
+            continue;
+        }
+        let key = journal_key(&earlier)?;
+        let entry = match read_entry_if_there(storage, &key).await {
+            Ok(Some(entry)) if entry.row.as_ref() == Some(row) => entry,
+            Ok(_) => continue,
+            // Whose it is cannot be told, and one bad entry must not stop every
+            // deletion on the instance. The pass reports it.
+            Err(error) => {
+                tracing::debug!(earlier, error = %format!("{error:#}"), "skipped an unreadable journal entry");
+                continue;
+            }
+        };
+        let hold = match (entry.server, crate::lease::this_server()) {
+            (Some(server), Some(this)) => ask_about(&this.repo_root, &entry, server).await,
+            // Without file locks a single server may run there, and this is it.
+            (None, None) => Work::claim(&entry),
+            _ => Work::Unknown,
+        };
+        let Work::Over(hold) = hold else {
+            return Err(deletion_unfinished());
+        };
+        // Read again: whoever was at work until now may have settled it.
+        let Some(entry) = read_entry_if_there(storage, &key).await? else {
+            continue;
+        };
+        let ended = hold
+            .scope(settle_entry(storage, Some(db), &earlier, &entry))
+            .await;
+        if !ended.is_over {
+            return Err(deletion_unfinished());
+        }
+    }
+    Ok(())
+}
+
+fn deletion_unfinished() -> anyhow::Error {
+    crate::error::conflict(
+        "an earlier deletion of this is not finished; try again in a minute, and if that does not \
+         help, the server log says what it is waiting for",
+    )
+}
+
+/// Declare what the deletion of a repository is about to move.
+///
+/// [`open`] for the one deletion whose bytes hold a name other people can want:
+/// with the id recorded, a pass that finds no commit marker asks whether the
+/// row is still there instead of assuming it is.
+pub async fn open_repository_deletion(
+    storage: &dyn BlobStorage,
+    deletion_id: &str,
+    repo_id: i64,
+    staged: Vec<StagedBytes>,
+) -> anyhow::Result<()> {
+    declare(
+        storage,
+        deletion_id,
+        REPOSITORY,
+        staged,
+        Disposition::Destroy,
+        Some(repo_id),
+        None,
+    )
+    .await
+}
+
+/// Declare what the transfer or rename of a repository is about to relocate.
+///
+/// Same ordering rule and same failure rule as [`open`]; the difference is what
+/// the bytes are owed afterwards. A move's committed outcome is "the row now
+/// names the destination", so the recovery pass has to leave the bytes at the
+/// destination rather than destroy them as it would a tombstone.
+///
+/// `live` in every [`StagedBytes`] is the *source* name and `staged` is the
+/// destination. The first one has to be the Git directory: its two paths are the
+/// two addresses, and a pass that finds no commit marker compares them with the
+/// one the row of `repo_id` has.
+///
+/// `move_id` is the token of the transfer lease the move holds. That is what
+/// lets the pass tell a lease whose move is still recorded here from one that
+/// nobody holds any more.
+pub async fn open_repository_move(
+    storage: &dyn BlobStorage,
+    move_id: &str,
+    repo_id: i64,
+    staged: Vec<StagedBytes>,
+) -> anyhow::Result<()> {
+    declare(
+        storage,
+        move_id,
+        "repository transfer",
+        staged,
+        Disposition::Keep,
+        Some(repo_id),
+        None,
+    )
+    .await
 }
 
 /// Declare a repository path immediately before a create or fork claims it.
@@ -335,7 +683,9 @@ pub async fn open_move(
 /// Unlike a deletion or move, recovery must consult the database: a missing
 /// marker can mean either "the process died before the insert" or "the insert
 /// committed and the process died before writing the marker". The namespace
-/// tuple is the same unique identity used by the create path itself.
+/// tuple is the same unique identity used by the create path itself; it
+/// identifies this create, not the path, whose names may belong to another
+/// account by the time the entry is read — recovery asks about both.
 pub async fn open_repository_creation(
     storage: &dyn BlobStorage,
     creation_id: &str,
@@ -345,23 +695,57 @@ pub async fn open_repository_creation(
     org_id: Option<i64>,
     name: &str,
 ) -> anyhow::Result<()> {
+    let creation = StagedBytes::repository_creation(path, owner_id, org_id, name)?;
+    // Until the row is there, this is what tells a pass over an older entry that
+    // the directory is not that one's.
+    let is_taken = storage_work::current()
+        .is_some_and(|work| creation.claimed_path().is_some_and(|path| !work.take(path)));
+    if is_taken {
+        return Err(crate::error::conflict(
+            "a repository is being created at this address right now; try again in a moment",
+        ));
+    }
     declare(
         storage,
         creation_id,
         what,
-        vec![StagedBytes::repository_creation(
-            path, owner_id, org_id, name,
-        )?],
+        vec![creation],
         Disposition::RepositoryCreation,
+        None,
+        None,
     )
     .await
+}
+
+/// Add to the entry of a fork the keys it is about to copy its source's LFS
+/// objects to. The rows of these objects come with the row of the fork, so a
+/// copy that was made for nothing is found by this entry or by nobody.
+///
+/// Before the first copy, like every entry: one that cannot be recorded is not
+/// made.
+pub(crate) async fn record_lfs_copies(
+    storage: &dyn BlobStorage,
+    creation_id: &str,
+    keys: &[BlobKey],
+) -> anyhow::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut entry = read_entry_if_there(storage, &journal_key(creation_id)?)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the recovery entry of repository {creation_id} is gone"))?;
+    let [StagedBytes::RepositoryCreation { lfs_objects, .. }] = entry.staged.as_mut_slice() else {
+        anyhow::bail!("recovery entry {creation_id} is not of a repository creation");
+    };
+    lfs_objects.extend(keys.iter().map(ToString::to_string));
+    write_entry(storage, &entry).await
 }
 
 /// Declare a final attachment blob immediately before publishing it.
 ///
 /// Like repository creation, recovery cannot decide from a commit marker
 /// alone: the process can die after the attachment row commits but before the
-/// marker write. The exact blob key is therefore recorded so startup can ask
+/// marker write. The exact blob key is therefore recorded so recovery can ask
 /// the indexed metadata column before deleting anything.
 pub async fn open_attachment_creation(
     storage: &dyn BlobStorage,
@@ -374,6 +758,8 @@ pub async fn open_attachment_creation(
         "attachment publication",
         vec![StagedBytes::attachment_creation(blob_key)],
         Disposition::AttachmentCreation,
+        None,
+        None,
     )
     .await
 }
@@ -394,6 +780,8 @@ pub async fn open_artifact_creation(
         "CI artifact publication",
         vec![StagedBytes::artifact_creation(blob_key)],
         Disposition::ArtifactCreation,
+        None,
+        None,
     )
     .await
 }
@@ -416,6 +804,8 @@ pub async fn open_cache_creation(
         "CI cache publication",
         vec![StagedBytes::cache_creation(path, repo_id)?],
         Disposition::CacheCreation,
+        None,
+        None,
     )
     .await
 }
@@ -425,6 +815,10 @@ pub async fn open_cache_creation(
 /// Package object keys are request-private, so the exact `package_file.storage_path`
 /// is the ownership boundary. Recovery may delete the blob only after the
 /// database successfully proves that no row names this key.
+///
+/// The key begins with the name of the repository, whose lock a publish holds.
+/// A move of it settles this entry first, as it does that of the file of a
+/// release ([`open_release_asset_creation`]).
 pub async fn open_package_file_creation(
     storage: &dyn BlobStorage,
     publication_id: &str,
@@ -436,6 +830,40 @@ pub async fn open_package_file_creation(
         "package file publication",
         vec![StagedBytes::package_file_creation(blob_key)],
         Disposition::PackageFileCreation,
+        operation_lock::held_repository(),
+        None,
+    )
+    .await
+}
+
+/// Declare the file of a release immediately before storing it.
+///
+/// Its key is built from the id its row is going to have, which nobody else is
+/// ever given (`release_ops::reserve_asset_id`). So the row with that id says
+/// whether the file stays.
+///
+/// The key begins with the name of repository `repo_id`, whose lock the caller
+/// holds. A move of it settles this entry first, or the file would go along and
+/// the entry name a place where nothing is. Where there are no file locks the
+/// server that is at work answers for the entry, as for any other upload.
+pub(crate) async fn open_release_asset_creation(
+    storage: &dyn BlobStorage,
+    publication_id: &str,
+    repo_id: i64,
+    asset_id: i64,
+    blob_key: &BlobKey,
+) -> anyhow::Result<()> {
+    declare(
+        storage,
+        publication_id,
+        "release asset publication",
+        vec![StagedBytes::ReleaseAssetCreation {
+            blob_key: blob_key.to_string(),
+            asset_id,
+        }],
+        Disposition::ReleaseAssetCreation,
+        operation_lock::is_held().then_some(repo_id),
+        None,
     )
     .await
 }
@@ -446,24 +874,44 @@ async fn declare(
     what: &str,
     staged: Vec<StagedBytes>,
     disposition: Disposition,
+    repo_id: Option<i64>,
+    row: Option<DeletedRow>,
 ) -> anyhow::Result<()> {
+    // Before the entry is there to be found. A repository's own is spoken for by
+    // its lock. That of a row has to be told from other deletions, which share it.
+    let counted = (repo_id.is_none() || row.is_some())
+        && storage_work::current().is_some_and(|work| work.take(deletion_id));
     let entry = DeletionJournalEntry {
         deletion_id: deletion_id.to_string(),
         what: what.to_string(),
         staged_at: Utc::now(),
         staged,
         disposition,
+        repo_id,
+        locked: crate::operation_lock::is_held(),
+        server: crate::lease::this_server()
+            .filter(|_| counted)
+            .map(|server| server.number),
+        row,
     };
-    let body = serde_json::to_vec(&entry).map_err(|error| {
+    write_entry(storage, &entry).await
+}
+
+async fn write_entry(
+    storage: &dyn BlobStorage,
+    entry: &DeletionJournalEntry,
+) -> anyhow::Result<()> {
+    let body = serde_json::to_vec(entry).map_err(|error| {
         anyhow::anyhow!("failed to serialize a deletion journal entry: {error}")
     })?;
     storage
-        .put(&journal_key(deletion_id)?, &body)
+        .put(&journal_key(&entry.deletion_id)?, &body)
         .await
         .map_err(|error| {
             anyhow::Error::new(error).context(format!(
-                "failed to record the deletion journal entry of {what} — its bytes were left in \
-                 the live namespace rather than moved aside unrecorded"
+                "failed to record the deletion journal entry of {} — its bytes were left in the \
+                 live namespace rather than moved aside unrecorded",
+                entry.what
             ))
         })?;
     Ok(())
@@ -492,28 +940,45 @@ pub async fn mark_committed(storage: &dyn BlobStorage, deletion_id: &str) -> any
 /// Forget a deletion that has finished, whichever way it finished.
 ///
 /// Best-effort by construction: the deletion is over, and a journal entry that
-/// outlives it costs one restore attempt on some later startup that finds
-/// nothing left to move. The entry goes first so the leftover — if this is
-/// interrupted too — is the inert half.
+/// outlives it costs one restore attempt of some later pass that finds
+/// nothing left to move.
 pub async fn close(storage: &dyn BlobStorage, deletion_id: &str) {
-    for key in [journal_key(deletion_id), committed_key(deletion_id)] {
-        let key = match key {
-            Ok(key) => key,
-            Err(error) => {
-                tracing::warn!(deletion_id, %error, "failed to name a deletion journal key");
-                continue;
-            }
-        };
-        if let Err(error) = storage.delete(&key).await {
-            tracing::warn!(
-                deletion_id,
-                %key,
-                %error,
-                "failed to drop a finished deletion's journal entry — a later startup pass will \
-                 read it, find nothing staged, and drop it then"
-            );
+    forget(storage, deletion_id).await;
+}
+
+/// Drop a journal entry, and answer whether it is gone.
+///
+/// The entry goes first, so that the leftover of an interruption is the inert
+/// half. An entry that will not go keeps its marker: without it the entry would
+/// read as an operation that never committed.
+async fn forget(storage: &dyn BlobStorage, deletion_id: &str) -> bool {
+    let (entry, marker) = match (journal_key(deletion_id), committed_key(deletion_id)) {
+        (Ok(entry), Ok(marker)) => (entry, marker),
+        (Err(error), _) | (_, Err(error)) => {
+            tracing::warn!(deletion_id, %error, "failed to name a deletion journal key");
+            return false;
         }
+    };
+    if let Err(error) = storage.delete(&entry).await {
+        tracing::warn!(
+            deletion_id,
+            key = %entry,
+            %error,
+            "failed to drop a finished operation's journal entry; a later pass, or the next \
+             operation on the same repository, tries again"
+        );
+        return false;
     }
+    if let Err(error) = storage.delete(&marker).await {
+        tracing::warn!(
+            deletion_id,
+            key = %marker,
+            %error,
+            "failed to drop the commit marker of an operation whose journal entry is gone; a \
+             later startup pass drops it"
+        );
+    }
+    true
 }
 
 /// What one recovery pass did, so the caller can say it in a single log line.
@@ -523,6 +988,9 @@ pub struct RecoveryReport {
     pub restored: usize,
     /// Deletions that committed: their tombstones were destroyed.
     pub destroyed: usize,
+    /// Repository deletions that lost their marker: the row is gone, so their
+    /// bytes were left aside for `plombir-git list-tombstones` to show.
+    pub tombstoned: usize,
     /// Moves that committed: their bytes were left at the destination the
     /// committed metadata names, and only the journal entry was dropped.
     pub kept: usize,
@@ -530,10 +998,40 @@ pub struct RecoveryReport {
     pub discarded_creations: usize,
     /// Attachment uploads that never committed: their final blobs were removed.
     pub discarded_publications: usize,
-    /// Entries young enough to still belong to a deletion in flight.
+    /// Leases released because the move, publication or mirror pass that took
+    /// them is over.
+    pub released_leases: usize,
+    /// Account and organization deletions carried to their end.
+    pub finished_retirements: usize,
+    /// Account and organization deletions that could not be finished: the
+    /// namespace is open again, with whatever had not been deleted yet.
+    pub reopened_retirements: usize,
+    /// Operations that are, or may be, still under way.
     pub retained: usize,
     /// Entries the pass could not read, could not decide, or could not finish.
     pub failed: usize,
+}
+
+/// What the deletion of an account or organization does when somebody else is
+/// moving or deleting one of its repositories.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WhenBusy {
+    /// Open the namespace again: the client is told, and can ask anew.
+    GiveUp,
+    /// Leave the claim for the next pass. Nobody would ask for the deletion
+    /// anew, and it has already taken some of the repositories.
+    KeepTheClaim,
+}
+
+/// What a pass did with the account or organization deletions it found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SettledRetirements {
+    pub(crate) finished: usize,
+    pub(crate) reopened: usize,
+    /// Not this pass's to finish: somebody is at work, or that cannot be told.
+    pub(crate) retained: usize,
+    /// Neither: the namespace is still claimed, for the next pass to find.
+    pub(crate) failed: usize,
 }
 
 /// The journal of the instance whose storage root is `repo_root`.
@@ -552,7 +1050,7 @@ pub fn journal_at(repo_root: &Path) -> LocalBlobStorage {
 /// The other reader of this journal is [`crate::deletion_inventory`], which
 /// lists what an interrupted deletion left on disk *without* deciding anything
 /// about it — and an entry here is precisely the case where a decision is
-/// already owned: the startup pass above finishes those. Leaving them out is
+/// already owned: the recovery pass finishes those. Leaving them out is
 /// what keeps the operator's list a list of things only a person can settle.
 pub async fn journalled_deletion_ids(
     storage: &dyn BlobStorage,
@@ -578,58 +1076,804 @@ pub(crate) async fn recover_interrupted_deletions_at(
     recover_interrupted_deletions(&storage, older_than, None).await
 }
 
-/// Finish every journalled storage mutation, including repository creations.
+/// Finish what a previous run did not survive. Runs at start, once the database
+/// is ready: absence of a commit marker is not proof that a row is absent.
 ///
-/// Creation recovery is intentionally unavailable before the database is
-/// ready: absence of a commit marker is not proof that the row is absent.
+/// `older_than` is for entries that neither an [`crate::operation_lock`] nor a
+/// server speaks for ([`INTERRUPTED_DELETION_AGE`]). Zero says that no other
+/// process shares this storage.
 pub async fn recover_interrupted_storage_at(
     db: &rg_db::DatabaseConnection,
     repo_root: &Path,
     older_than: Duration,
 ) -> RecoveryReport {
-    let storage = journal_at(repo_root);
-    recover_interrupted_deletions(&storage, older_than, Some(db)).await
+    let mode = if older_than.is_zero() {
+        Mode::Alone
+    } else {
+        Mode::Start(older_than)
+    };
+    run_pass(db, repo_root, mode, &mut HashMap::new()).await
 }
 
-/// What the pass decided about one journal entry, and whether it went through.
+/// The passes a running server makes between its starts.
+///
+/// They settle what is proved abandoned: by the lock of a repository, an account
+/// or an organization, or by the server that the entry names. What neither speaks
+/// for can belong to an older version that is still running, and waits for the
+/// next start.
+#[derive(Default)]
+pub struct RecoveryWatch {
+    put_off: HashMap<String, Instant>,
+}
+
+impl RecoveryWatch {
+    pub async fn pass(
+        &mut self,
+        db: &rg_db::DatabaseConnection,
+        repo_root: &Path,
+    ) -> RecoveryReport {
+        run_pass(db, repo_root, Mode::Between, &mut self.put_off).await
+    }
+}
+
+/// How long a running server leaves alone what it could not settle, so that a
+/// disk that keeps refusing is not asked, and logged, every minute.
+const PUT_OFF: Duration = Duration::from_secs(60 * 60);
+
+/// What a pass may conclude about an operation without a lock.
 #[derive(Clone, Copy)]
-enum Outcome {
-    Restored(bool),
-    Destroyed(bool),
-    /// A committed move needs no filesystem work at all, so it cannot half-fail.
+enum Mode {
+    /// Nobody else uses this storage, so what holds no lock is over however
+    /// young it is. It does not make up for a lock that could not be taken.
+    Alone,
+    /// Another server can be running: such an operation is over once it is this
+    /// old, the rule its version had for it.
+    Start(Duration),
+    /// This server is running itself, and nothing can be concluded.
+    Between,
+}
+
+/// One pass over everything interrupted.
+pub(crate) struct RecoveryPass<'a> {
+    repo_root: &'a Path,
+    mode: Mode,
+    put_off: &'a mut HashMap<String, Instant>,
+}
+
+/// Whether a pass may work on something now.
+enum Permission {
+    Granted(OperationLock),
+    /// Somebody is at work on it.
+    Busy,
+    /// There is no telling, and it stays as it is.
+    Unknown,
+}
+
+/// Keeps everybody else from an entry while it is being settled.
+struct Hold {
+    work: StorageWork,
+    /// The lock of the server that began it, when that was another one.
+    server: Option<OperationLock>,
+}
+
+impl Hold {
+    async fn scope<F: Future>(&self, settling: F) -> F::Output {
+        let settling = self.work.scope(settling);
+        match &self.server {
+            Some(server) => server.scope(settling).await,
+            None => settling.await,
+        }
+    }
+}
+
+/// What became of the request behind an entry that is not about a repository.
+enum Work {
+    Over(Hold),
+    UnderWay,
+    /// There is no telling, and it stays as it is.
+    Unknown,
+}
+
+impl Work {
+    /// Ask this process alone.
+    fn claim(entry: &DeletionJournalEntry) -> Self {
+        let Some(work) = storage_work::claim(&entry.deletion_id) else {
+            return Self::UnderWay;
+        };
+        let is_free = entry
+            .staged
+            .iter()
+            .filter_map(StagedBytes::claimed_path)
+            .all(|path| work.take(path));
+        if !is_free {
+            return Self::UnderWay;
+        }
+        Self::Over(Hold { work, server: None })
+    }
+}
+
+/// Ask whether `server` is still at work on `entry`, and keep it from everybody
+/// else when it is not.
+async fn ask_about(repo_root: &Path, entry: &DeletionJournalEntry, server: i64) -> Work {
+    let mut hold = match Work::claim(entry) {
+        Work::Over(hold) => hold,
+        other => return other,
+    };
+    // A request of this server that is not on its list has ended.
+    if crate::lease::this_server().is_some_and(|this| this.number == server) {
+        return Work::Over(hold);
+    }
+    match operation_lock::attempt(repo_root, Subject::Server(server)).await {
+        Ok(Some(lock)) => {
+            hold.server = Some(lock);
+            Work::Over(hold)
+        }
+        Ok(None) => Work::UnderWay,
+        Err(error) => {
+            tracing::warn!(
+                deletion_id = entry.deletion_id,
+                what = entry.what,
+                error = %format!("{error:#}"),
+                "could not find out whether the server that began an interrupted operation is \
+                 still running; everything it left stays as it is"
+            );
+            Work::Unknown
+        }
+    }
+}
+
+impl RecoveryPass<'_> {
+    fn is_put_off(&self, what: &str) -> bool {
+        self.put_off
+            .get(what)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    fn put_off(&mut self, what: &str) {
+        self.put_off
+            .insert(what.to_string(), Instant::now() + PUT_OFF);
+    }
+
+    async fn ask(&self, subject: Subject) -> Permission {
+        match operation_lock::attempt(self.repo_root, subject).await {
+            Ok(Some(lock)) => Permission::Granted(lock),
+            Ok(None) => Permission::Busy,
+            Err(error) => {
+                tracing::warn!(
+                    ?subject,
+                    error = %format!("{error:#}"),
+                    "could not find out whether an interrupted operation is still running; \
+                     everything it left stays as it is"
+                );
+                Permission::Unknown
+            }
+        }
+    }
+
+    /// Ask for the claimed account or organization `subject`, whose claim is all
+    /// that its deletion left. Counts in `settled` what has to stay.
+    pub(crate) async fn take_claim(
+        &mut self,
+        subject: Subject,
+        settled: &mut SettledRetirements,
+    ) -> Option<OperationLock> {
+        let key = format!("{subject:?}");
+        if self.is_put_off(&key) {
+            return None;
+        }
+        if !matches!(self.mode, Mode::Alone) && !operation_lock::is_known(self.repo_root, subject) {
+            // No older version ever finished these, so there is no rule of its
+            // own to go by.
+            tracing::warn!(
+                ?subject,
+                "a deletion started by an older version did not finish, and whether that version \
+                 is still running cannot be told from here; it is left claimed. Clear `deleted_at` \
+                 in its row once no old server runs, and delete it again"
+            );
+            self.put_off(&key);
+            settled.retained += 1;
+            return None;
+        }
+        match self.ask(subject).await {
+            Permission::Granted(lock) => Some(lock),
+            Permission::Busy => {
+                settled.retained += 1;
+                None
+            }
+            Permission::Unknown => {
+                self.put_off(&key);
+                settled.failed += 1;
+                None
+            }
+        }
+    }
+
+    /// Leave `subject` for a later pass: this one could not finish it.
+    pub(crate) fn give_up_for_now(&mut self, subject: Subject) {
+        self.put_off(&format!("{subject:?}"));
+    }
+}
+
+async fn run_pass(
+    db: &rg_db::DatabaseConnection,
+    repo_root: &Path,
+    mode: Mode,
+    put_off: &mut HashMap<String, Instant>,
+) -> RecoveryReport {
+    put_off.retain(|_, until| Instant::now() < *until);
+    let mut pass = RecoveryPass {
+        repo_root,
+        mode,
+        put_off,
+    };
+    let storage = journal_at(repo_root);
+    let mut report = settle_journal(&storage, Some(db), &mut pass).await;
+    let bound = match mode {
+        Mode::Alone => Some(Duration::ZERO),
+        Mode::Start(bound) => Some(bound),
+        Mode::Between => None,
+    };
+    if let Some(bound) = bound {
+        remove_abandoned_stagings(repo_root, bound).await;
+        let copies = crate::attachment::settle_deletion_copies(db, repo_root, bound).await;
+        report.restored += copies.restored;
+        report.failed += copies.failed;
+    }
+    // After the entries: one that was settled no longer speaks for its lease.
+    match release_abandoned_transfer_leases(&storage, db, &mut pass).await {
+        Ok(released) => report.released_leases += released,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "failed to release the transfer leases of a previous run; the repositories they \
+                 name cannot be moved or deleted until they go stale"
+            );
+            report.failed += 1;
+        }
+    }
+    match release_leases_of_dead_servers(&storage, db, &mut pass).await {
+        Ok(released) => report.released_leases += released as usize,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "failed to release the leases of a server that is gone; the mirrors and uploads \
+                 it was working on stay locked until the next pass, or until they run out"
+            );
+            report.failed += 1;
+        }
+    }
+    if let Err(error) = finish_abandoned_retirements(db, &mut pass, &mut report).await {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "failed to finish the account and organization deletions of a previous run; they stay \
+             claimed for the next pass"
+        );
+        report.failed += 1;
+    }
+    report
+}
+
+/// Release what servers that are gone had leased: the publication of LFS objects
+/// and registry blobs, and the passes of mirrors ([`crate::lease`]).
+///
+/// The proof is the lock of the file a server holds while it runs. Its files are
+/// not proof of anything else, so a lease without a server's number is left to
+/// run out, unless this server has the database to itself.
+///
+/// The file stays while the journal names its server: its lock is what keeps two
+/// passes from settling the same entry.
+async fn release_leases_of_dead_servers(
+    storage: &dyn BlobStorage,
+    db: &rg_db::DatabaseConnection,
+    pass: &mut RecoveryPass<'_>,
+) -> anyhow::Result<u64> {
+    let mut released = 0;
+    for server in crate::lease::announced_servers(pass.repo_root).await? {
+        let subject = Subject::Server(server);
+        let key = format!("{subject:?}");
+        if pass.is_put_off(&key) {
+            continue;
+        }
+        match pass.ask(subject).await {
+            Permission::Granted(lock) => {
+                let tokens = crate::lease::tokens_begin(server);
+                released += rg_db::ops::lease_ops::release_of_server(db, &tokens).await?;
+                if !is_named_in_the_journal(storage, server).await? {
+                    operation_lock::remove_server_file(pass.repo_root, server, lock).await;
+                }
+            }
+            Permission::Busy => {}
+            Permission::Unknown => pass.put_off(&key),
+        }
+    }
+    if matches!(pass.mode, Mode::Alone) {
+        released += rg_db::ops::lease_ops::release_all(db).await?;
+    }
+    Ok(released)
+}
+
+/// Whether an entry that is still in the journal names `server`.
+async fn is_named_in_the_journal(storage: &dyn BlobStorage, server: i64) -> anyhow::Result<bool> {
+    for deletion_id in journalled_deletion_ids(storage).await? {
+        // One that cannot be read can be anybody's.
+        match read_entry_if_there(storage, &journal_key(&deletion_id)?).await {
+            Ok(Some(entry)) if entry.server != Some(server) => {}
+            Ok(None) => {}
+            Ok(Some(_)) | Err(_) => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// Finish the account and organization deletions nobody is working on.
+///
+/// They have no journal entry of their own. What they do to storage is one
+/// repository deletion after another, each with its entry, and what they are is
+/// the claim in the row; so this follows the journal pass, which has just
+/// brought the repository in between to one side or the other.
+async fn finish_abandoned_retirements(
+    db: &rg_db::DatabaseConnection,
+    pass: &mut RecoveryPass<'_>,
+    report: &mut RecoveryReport,
+) -> anyhow::Result<()> {
+    let repo_root = pass.repo_root;
+    let blob_storage = std::sync::Arc::new(journal_at(repo_root));
+    // The layout `rg_http` serves the registry from.
+    let oci_storage = crate::package_registry::oci::storage::OciStorage::from_backend(
+        blob_storage.clone(),
+        repo_root.join("_oci_uploads"),
+        Some(repo_root.to_path_buf()),
+    );
+    // Organizations first: an account may not go while it owns one, and the two
+    // can have been cut by the same stop.
+    let organizations = crate::org::finish_interrupted_org_deletions(
+        db,
+        repo_root,
+        blob_storage.as_ref(),
+        &oci_storage,
+        pass,
+    )
+    .await?;
+    let accounts = crate::user::service::finish_interrupted_user_deletions(
+        db,
+        repo_root,
+        blob_storage.as_ref(),
+        &oci_storage,
+        pass,
+    )
+    .await?;
+    for settled in [organizations, accounts] {
+        report.finished_retirements += settled.finished;
+        report.reopened_retirements += settled.reopened;
+        report.retained += settled.retained;
+        report.failed += settled.failed;
+    }
+    forget_requests_without_a_claim(db, pass).await;
+    Ok(())
+}
+
+/// Remove what is kept about deletions that are over, or never began.
+async fn forget_requests_without_a_claim(
+    db: &rg_db::DatabaseConnection,
+    pass: &mut RecoveryPass<'_>,
+) {
+    use rg_db::entities::{organization, user};
+
+    let subjects = match deletion_request::kept(pass.repo_root).await {
+        Ok(subjects) => subjects,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "could not list who asked for deletions; what is left of the ones that are over \
+                 stays for the next pass"
+            );
+            return;
+        }
+    };
+    for subject in subjects {
+        let key = format!("request {subject:?}");
+        if pass.is_put_off(&key) {
+            continue;
+        }
+        let lock = match pass.ask(subject).await {
+            Permission::Granted(lock) => lock,
+            Permission::Busy => continue,
+            Permission::Unknown => {
+                pass.put_off(&key);
+                continue;
+            }
+        };
+        let is_claimed = match subject {
+            Subject::Account(id) => rg_db::read_decided::<user::Entity>(db, id)
+                .await
+                .map(|row| row.is_some_and(|row| row.deleted_at.is_some())),
+            Subject::Organization(id) => rg_db::read_decided::<organization::Entity>(db, id)
+                .await
+                .map(|row| row.is_some_and(|row| row.deleted_at.is_some())),
+            _ => continue,
+        };
+        match is_claimed {
+            Ok(true) => {}
+            Ok(false) => {
+                lock.scope(deletion_request::forget(pass.repo_root, subject))
+                    .await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    ?subject,
+                    error = %format!("{error:#}"),
+                    "could not find out whether a deletion is over; who asked for it is kept"
+                );
+                pass.put_off(&key);
+            }
+        }
+    }
+}
+
+/// What the id of a move begins with when it holds its repository's lock. The
+/// id is the token of its lease too, and the row has no other place to say so.
+const LOCKED_MOVE: &str = "locked-";
+
+/// A fresh id for the move that is about to start.
+pub(crate) fn new_move_id() -> String {
+    let id = uuid::Uuid::new_v4().simple();
+    if operation_lock::is_held() {
+        format!("{LOCKED_MOVE}{id}")
+    } else {
+        id.to_string()
+    }
+}
+
+/// Release the transfer leases nobody holds.
+///
+/// A move takes its lease, writes its journal entry under the lease's token,
+/// and drops both when it ends. So a lease without an entry, whose move is no
+/// longer running, belongs to one that died, either before the entry was written
+/// or after it was settled. A lease whose entry is still there is left alone:
+/// that move is unsettled, and another one on top of it would move bytes nobody
+/// has accounted for.
+async fn release_abandoned_transfer_leases(
+    storage: &dyn BlobStorage,
+    db: &rg_db::DatabaseConnection,
+    pass: &mut RecoveryPass<'_>,
+) -> anyhow::Result<usize> {
+    let mut released = 0;
+    for lease in rg_db::ops::repo_ops::list_transfer_leases(db).await? {
+        let key = format!("lease {}", lease.token);
+        if pass.is_put_off(&key) {
+            continue;
+        }
+        if !lease.token.starts_with(LOCKED_MOVE) {
+            let over = match pass.mode {
+                Mode::Alone => true,
+                Mode::Start(bound) => is_older_than(lease.since, bound),
+                Mode::Between => {
+                    tracing::warn!(
+                        repo_id = lease.repo_id,
+                        source = lease.source_namespace,
+                        destination = lease.destination_namespace,
+                        "a transfer that took no lock holds this repository, or an older version \
+                         is still running it; the next start of this server releases it once it \
+                         is an hour old"
+                    );
+                    pass.put_off(&key);
+                    false
+                }
+            };
+            if !over {
+                continue;
+            }
+        }
+        let lock = match pass.ask(Subject::Repository(lease.repo_id)).await {
+            Permission::Granted(lock) => lock,
+            Permission::Busy => continue,
+            Permission::Unknown => {
+                pass.put_off(&key);
+                continue;
+            }
+        };
+        let settled = lock.scope(release_settled_lease(storage, db, &lease));
+        if matches!(settled.await?, Lease::Released) {
+            released += 1;
+        }
+    }
+    Ok(released)
+}
+
+/// What became of the lease of a move that is not running.
+enum Lease {
+    Released,
+    /// Somebody released it first.
+    Gone,
+    /// Its move is still in the journal.
+    Unsettled,
+}
+
+/// Release `lease` unless its move is still in the journal.
+async fn release_settled_lease(
+    storage: &dyn BlobStorage,
+    db: &rg_db::DatabaseConnection,
+    lease: &rg_db::entities::repository_transfer_lease::Model,
+) -> anyhow::Result<Lease> {
+    // A token that is no entry's id has no entry.
+    let recorded = match journal_key(&lease.token) {
+        Ok(key) => storage.exists(&key).await?,
+        Err(_) => false,
+    };
+    if recorded {
+        return Ok(Lease::Unsettled);
+    }
+    let released =
+        rg_db::ops::repo_ops::release_transfer_lease(db, lease.repo_id, &lease.token).await?;
+    Ok(if released {
+        Lease::Released
+    } else {
+        Lease::Gone
+    })
+}
+
+/// Settle what an earlier operation on `repo_id` left, for the one about to
+/// begin, or refuse that one as a conflict.
+///
+/// Nothing may begin on top of an entry that is still there. A move would leave
+/// it sending the bytes to an address that is no longer theirs, and a deletion
+/// would drop the row that says where they belong.
+///
+/// The caller holds the repository's lock, so whoever left an entry under one is
+/// gone. An entry without a lock can be an older version's, which takes none, and
+/// waits for the next start. Where there are no file locks at all, every entry is
+/// without one, and the single server that may run there left them itself.
+pub(crate) async fn settle_before(
+    storage: &dyn BlobStorage,
+    db: &rg_db::DatabaseConnection,
+    repo_id: i64,
+) -> anyhow::Result<()> {
+    let has_locks = operation_lock::is_held();
+    let mut is_over = true;
+    let mut waits_for_a_start = false;
+    for deletion_id in journalled_deletion_ids(storage).await? {
+        let mut entry = match read_entry_if_there(storage, &journal_key(&deletion_id)?).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => continue,
+            // Whose it is cannot be told, and one bad entry must not stop every
+            // deletion on the instance. The pass reports it.
+            Err(error) => {
+                tracing::debug!(deletion_id, error = %format!("{error:#}"), "skipped an unreadable journal entry");
+                continue;
+            }
+        };
+        match repository_of(storage, Some(db), &deletion_id, &entry).await {
+            Ok(Some(id)) if id == repo_id => {}
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::debug!(deletion_id, error = %format!("{error:#}"), "skipped a journal entry that names no live repository");
+                continue;
+            }
+        }
+        if has_locks && !entry.locked {
+            tracing::warn!(
+                deletion_id,
+                repo_id,
+                what = entry.what,
+                "an operation that took no lock did not finish, or an older version is still \
+                 running it; this repository is neither moved nor deleted until a start of this \
+                 server settles that, once it is an hour old"
+            );
+            waits_for_a_start = true;
+            continue;
+        }
+        entry.repo_id = Some(repo_id);
+        is_over &= settle_entry(storage, Some(db), &deletion_id, &entry)
+            .await
+            .is_over;
+    }
+    for lease in rg_db::ops::repo_ops::list_transfer_leases(db).await? {
+        if lease.repo_id != repo_id || (has_locks && !lease.token.starts_with(LOCKED_MOVE)) {
+            continue;
+        }
+        let settled = release_settled_lease(storage, db, &lease).await?;
+        is_over &= !matches!(settled, Lease::Unsettled);
+    }
+    // Asking again does not help here, and neither does this server's next pass:
+    // whoever is refused has to be told what does.
+    if waits_for_a_start {
+        return Err(crate::error::conflict(
+            "an earlier move or deletion of this repository, started by an older version of the \
+             server, is not finished, and trying again will not finish it; the server's \
+             administrator has to stop every server of the older version and, once that \
+             operation is an hour old, restart this one",
+        ));
+    }
+    if is_over {
+        return Ok(());
+    }
+    Err(crate::error::conflict(
+        "an earlier move or deletion of this repository is not finished; the server log says what \
+         it is waiting for",
+    ))
+}
+
+/// Marks the error of a step that could not put back everything it had moved.
+/// The journal entry has to outlive it: nothing else knows where the bytes are.
+#[derive(Debug, thiserror::Error)]
+#[error("part of its storage could not be put back")]
+struct Unrestored;
+
+/// `error`, marked unless everything was `restored`.
+pub(crate) fn unless_restored(restored: bool, error: anyhow::Error) -> anyhow::Error {
+    if restored {
+        error
+    } else {
+        error.context(Unrestored)
+    }
+}
+
+/// Marks the error of an operation whose last transaction may have committed.
+/// Nothing was put back, and the journal entry waits for the database to answer.
+#[derive(Debug, thiserror::Error)]
+#[error("the database did not say whether the change was saved, so nothing was taken back")]
+struct Undecided;
+
+/// `error`, marked as one that leaves the outcome open. What it was typed as is
+/// dropped: a conflict, say, would be told to the client as a refusal.
+pub(crate) fn undecided(error: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{error:#}").context(Undecided)
+}
+
+/// Whether a publication that failed with `error` has to keep its bytes, and the
+/// journal entry `creation_id` with them.
+///
+/// The row that names them may be there, or on its way: the `COMMIT` was sent and
+/// its answer was lost. Asking right now would get the answer of a database that
+/// has just failed to give one, so the entry is what asks, at the next pass.
+pub(crate) fn left_for_recovery(error: &anyhow::Error, what: &str, creation_id: &str) -> bool {
+    if !error.is::<rg_db::CommitOutcomeUnknown>() {
+        return false;
+    }
+    tracing::error!(
+        what,
+        creation_id,
+        error = %format!("{error:#}"),
+        "it is not known whether the row of a publication was saved; its bytes were left in \
+         place for the next recovery pass"
+    );
+    true
+}
+
+/// What became of a row that was to be deleted, and with it of the bytes that
+/// were set aside for the deletion.
+pub enum RowDeletion {
+    /// The row is gone, and so may the bytes be. `false` when there was none
+    /// to delete: somebody else's deletion took it.
+    Deleted(bool),
+    /// The row is as it was, and the error says why. The bytes go back.
+    Refused(anyhow::Error),
+    /// It could be either. Nothing moves, and the journal entry stays.
+    Undecided(anyhow::Error),
+}
+
+/// What the `answer` to the deletion of row `id` says about it.
+///
+/// An error does not say that the row is still there when it comes from the
+/// `COMMIT`. Bytes put back for a deleted row are named by nothing and never
+/// found again, so such an answer is followed by the question itself. No other
+/// writer may bring the row back meanwhile, which no one can: ids are not
+/// reused.
+pub async fn row_deletion<E>(
+    db: &rg_db::DatabaseConnection,
+    id: i64,
+    answer: anyhow::Result<bool>,
+) -> RowDeletion
+where
+    E: EntityTrait,
+    E::PrimaryKey: PrimaryKeyTrait<ValueType = i64>,
+{
+    let error = match answer {
+        Ok(deleted) => return RowDeletion::Deleted(deleted),
+        Err(error) => error,
+    };
+    if !error.is::<rg_db::CommitOutcomeUnknown>() {
+        return RowDeletion::Refused(error);
+    }
+    match rg_db::read_decided::<E>(db, id).await {
+        Ok(None) => RowDeletion::Deleted(true),
+        Ok(Some(_)) => RowDeletion::Refused(error),
+        Err(unanswered) => {
+            tracing::error!(
+                table = E::default().table_name(),
+                id,
+                error = %format!("{error:#}"),
+                unanswered = %format!("{unanswered:#}"),
+                "the deletion of a row ended with an error, and the database does not say whether \
+                 it was made; the bytes set aside for it stay there until recovery"
+            );
+            RowDeletion::Undecided(undecided(&error))
+        }
+    }
+}
+
+/// Whether the operation that failed with `error` left bytes where only its
+/// journal entry can find them.
+pub(crate) fn left_bytes_behind(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Unrestored>().is_some() || error.downcast_ref::<Undecided>().is_some()
+}
+
+/// What became of one journal entry.
+#[derive(Clone, Copy)]
+enum Settled {
+    Restored,
+    Destroyed,
+    /// The bytes of a deleted repository stay aside; what it still owed the
+    /// database was settled.
+    Tombstoned,
+    /// A committed move or creation needs no work in storage at all.
     Kept,
     /// A repository path whose row never committed was removed.
-    DiscardedCreation(bool),
-    /// An attachment blob whose row never committed was removed.
-    DiscardedPublication(bool),
+    DiscardedCreation,
+    /// A blob whose row never committed was removed.
+    DiscardedPublication,
+    /// Not settled, and logged with the reason; the entry stays.
+    Failed,
 }
 
-/// Finish the deletions a previous run did not survive.
+/// How settling one entry ended.
+struct Ended {
+    settled: Settled,
+    /// Whether the entry is gone as well. Bytes that are where they belong and an
+    /// entry that still speaks of them do not make a finished operation.
+    is_over: bool,
+}
+
+impl Ended {
+    const FAILED: Self = Self {
+        settled: Settled::Failed,
+        is_over: false,
+    };
+}
+
+impl RecoveryReport {
+    fn count(&mut self, settled: Settled) {
+        *match settled {
+            Settled::Restored => &mut self.restored,
+            Settled::Destroyed => &mut self.destroyed,
+            Settled::Tombstoned => &mut self.tombstoned,
+            Settled::Kept => &mut self.kept,
+            Settled::DiscardedCreation => &mut self.discarded_creations,
+            Settled::DiscardedPublication => &mut self.discarded_publications,
+            Settled::Failed => &mut self.failed,
+        } += 1;
+    }
+}
+
+/// Whether `moment` is provably at least `bound` ago.
+///
+/// One in the future (clock skew, a restored volume) is not, for the same reason
+/// the staging sweep keeps a spool it cannot age: this pass exists to repair an
+/// inconsistency, not to become one.
+fn is_older_than(moment: DateTime<Utc>, bound: Duration) -> bool {
+    Utc::now()
+        .signed_duration_since(moment)
+        .to_std()
+        .is_ok_and(|age| age >= bound)
+}
+
+/// Settle the journal entries whose operation is over.
 ///
 /// Never fatal. An entry that cannot be read or cannot be acted on is counted
 /// and logged with the names an operator needs, and the pass moves on: refusing
 /// to serve because one tombstone is stuck is strictly worse than serving with
 /// it still there.
-async fn recover_interrupted_deletions(
+async fn settle_journal(
     storage: &dyn BlobStorage,
-    older_than: Duration,
     db: Option<&rg_db::DatabaseConnection>,
+    pass: &mut RecoveryPass<'_>,
 ) -> RecoveryReport {
     let mut report = RecoveryReport::default();
-
-    let prefix = match BlobKey::from_segments([DELETED, JOURNAL]) {
-        Ok(prefix) => prefix,
-        Err(error) => {
-            tracing::warn!(%error, "failed to name the deletion journal prefix");
-            report.failed += 1;
-            return report;
-        }
-    };
-    let entries = match storage.list(Some(&prefix)).await {
-        Ok(entries) => entries,
+    let deletion_ids = match journalled_deletion_ids(storage).await {
+        Ok(deletion_ids) => deletion_ids,
         Err(error) => {
             tracing::warn!(
-                %error,
+                error = %format!("{error:#}"),
                 "failed to read the deletion journal; deletions interrupted by a previous stop \
                  were not finished"
             );
@@ -638,189 +1882,569 @@ async fn recover_interrupted_deletions(
         }
     };
 
-    for object in entries {
-        let Some(deletion_id) = object.key.as_str().rsplit('/').next().map(str::to_owned) else {
-            continue;
-        };
-        let entry = match read_entry(storage, &object.key).await {
-            Ok(entry) => entry,
-            Err(error) => {
-                tracing::warn!(
-                    key = %object.key,
-                    error = %format!("{error:#}"),
-                    "failed to read a deletion journal entry; the bytes it names were left exactly \
-                     where the interrupted deletion put them"
-                );
-                report.failed += 1;
-                continue;
-            }
-        };
-
-        // A future timestamp (clock skew, a restored volume) reads as "not
-        // provably old" and keeps the entry, for the same reason the staging
-        // sweep keeps a spool it cannot age: this pass exists to repair an
-        // inconsistency, not to become one.
-        let age = Utc::now().signed_duration_since(entry.staged_at);
-        let old_enough = age.to_std().is_ok_and(|age| age >= older_than);
-        if !old_enough {
-            report.retained += 1;
+    for deletion_id in deletion_ids {
+        if pass.is_put_off(&deletion_id) {
             continue;
         }
-
-        if matches!(
-            entry.disposition,
-            Disposition::RepositoryCreation
-                | Disposition::AttachmentCreation
-                | Disposition::ArtifactCreation
-                | Disposition::CacheCreation
-                | Disposition::PackageFileCreation
-        ) {
-            let Some(db) = db else {
-                tracing::warn!(
-                    deletion_id,
-                    what = entry.what,
-                    "storage publication recovery needs the database; its bytes were left in \
-                     place rather than guessed about"
-                );
-                report.failed += 1;
-                continue;
-            };
-            let owner_exists = match entry.disposition {
-                Disposition::RepositoryCreation => repository_creation_exists(db, &entry).await,
-                Disposition::AttachmentCreation => attachment_creation_exists(db, &entry).await,
-                Disposition::ArtifactCreation => artifact_creation_exists(db, &entry).await,
-                Disposition::CacheCreation => cache_creation_exists(db, &entry).await,
-                Disposition::PackageFileCreation => package_file_creation_exists(db, &entry).await,
-                Disposition::Destroy | Disposition::Keep => unreachable!("matched above"),
-            };
-            let outcome = match owner_exists {
-                Ok(true) => Outcome::Kept,
-                Ok(false) if entry.disposition == Disposition::RepositoryCreation => {
-                    Outcome::DiscardedCreation(
-                        discard_uncommitted_repository_creation(&entry).await,
-                    )
-                }
-                Ok(false) => Outcome::DiscardedPublication(
-                    discard_uncommitted_publication(storage, &entry).await,
-                ),
-                Err(error) => {
-                    tracing::warn!(
-                        deletion_id,
-                        what = entry.what,
-                        error = %format!("{error:#}"),
-                        "failed to check whether an interrupted storage publication committed; \
-                         its bytes were left in place"
-                    );
-                    report.failed += 1;
-                    continue;
-                }
-            };
-            if matches!(
-                outcome,
-                Outcome::DiscardedCreation(false) | Outcome::DiscardedPublication(false)
-            ) {
-                report.failed += 1;
-                continue;
-            }
-            if matches!(outcome, Outcome::Kept) {
-                tracing::info!(
-                    deletion_id,
-                    what = entry.what,
-                    "left published bytes where their committed metadata names them"
-                );
-                report.kept += 1;
-            } else {
-                match outcome {
-                    Outcome::DiscardedCreation(_) => report.discarded_creations += 1,
-                    Outcome::DiscardedPublication(_) => report.discarded_publications += 1,
-                    _ => unreachable!("creation outcome handled above"),
-                }
-            }
-            close(storage, &deletion_id).await;
+        let Some(ended) = settle_if_over(storage, db, pass, &deletion_id, &mut report).await else {
             continue;
-        }
-
-        let committed = match committed_key(&deletion_id) {
-            Ok(key) => match storage.exists(&key).await {
-                Ok(committed) => committed,
-                Err(error) => {
-                    tracing::warn!(
-                        deletion_id,
-                        what = entry.what,
-                        %error,
-                        "failed to read the commit marker of an interrupted deletion; its bytes \
-                         were left staged rather than guessed about"
-                    );
-                    report.failed += 1;
-                    continue;
-                }
-            },
-            Err(error) => {
-                tracing::warn!(deletion_id, %error, "failed to name a deletion commit marker");
-                report.failed += 1;
-                continue;
-            }
         };
-
-        // The three outcomes, and the only place the disposition is read: an
-        // uncommitted entry always goes back (whatever wrote it), a committed
-        // deletion is finished, and a committed move is already finished —
-        // destroying its bytes here would destroy what the new row points at.
-        let outcome = match (committed, entry.disposition) {
-            (false, Disposition::Destroy | Disposition::Keep) => {
-                Outcome::Restored(restore(storage, &entry).await)
-            }
-            (true, Disposition::Destroy) => Outcome::Destroyed(destroy(storage, &entry).await),
-            (true, Disposition::Keep) => Outcome::Kept,
-            (
-                _,
-                Disposition::RepositoryCreation
-                | Disposition::AttachmentCreation
-                | Disposition::ArtifactCreation
-                | Disposition::CacheCreation
-                | Disposition::PackageFileCreation,
-            ) => {
-                unreachable!("handled above")
-            }
-        };
-        match outcome {
-            Outcome::Restored(false)
-            | Outcome::Destroyed(false)
-            | Outcome::DiscardedCreation(false)
-            | Outcome::DiscardedPublication(false) => {
+        report.count(ended.settled);
+        if !ended.is_over {
+            pass.put_off(&deletion_id);
+            if !matches!(ended.settled, Settled::Failed) {
                 report.failed += 1;
-                continue;
             }
-            Outcome::Kept => tracing::info!(
-                deletion_id,
-                what = entry.what,
-                "left the bytes of an interrupted move where its committed metadata already \
-                 names them"
-            ),
-            Outcome::Restored(true)
-            | Outcome::Destroyed(true)
-            | Outcome::DiscardedCreation(true)
-            | Outcome::DiscardedPublication(true) => {}
-        }
-        close(storage, &deletion_id).await;
-        match outcome {
-            Outcome::Restored(_) => report.restored += 1,
-            Outcome::Destroyed(_) => report.destroyed += 1,
-            Outcome::Kept => report.kept += 1,
-            Outcome::DiscardedCreation(_) => report.discarded_creations += 1,
-            Outcome::DiscardedPublication(_) => report.discarded_publications += 1,
         }
     }
 
-    report.failed += discard_orphan_markers(storage, older_than).await;
+    match pass.mode {
+        Mode::Alone => report.failed += discard_orphan_markers(storage, Duration::ZERO).await,
+        Mode::Start(bound) => report.failed += discard_orphan_markers(storage, bound).await,
+        Mode::Between => {}
+    }
     report
 }
 
+/// Settle one entry, or answer nothing when it is not this pass's to settle.
+async fn settle_if_over(
+    storage: &dyn BlobStorage,
+    db: Option<&rg_db::DatabaseConnection>,
+    pass: &mut RecoveryPass<'_>,
+    deletion_id: &str,
+    report: &mut RecoveryReport,
+) -> Option<Ended> {
+    let unreadable = |error: anyhow::Error| {
+        tracing::warn!(
+            deletion_id,
+            error = %format!("{error:#}"),
+            "failed to read a deletion journal entry; the bytes it names were left exactly where \
+             the interrupted deletion put them"
+        );
+        Some(Ended::FAILED)
+    };
+    let key = match journal_key(deletion_id) {
+        Ok(key) => key,
+        Err(error) => return unreadable(error),
+    };
+    let entry = match read_entry_if_there(storage, &key).await {
+        Ok(entry) => entry?,
+        Err(error) => return unreadable(error),
+    };
+
+    let repository = entry.repository();
+    if let (Some(server), None) = (entry.server, repository) {
+        let hold = match ask_about(pass.repo_root, &entry, server).await {
+            Work::Over(hold) => hold,
+            Work::UnderWay => {
+                report.retained += 1;
+                return None;
+            }
+            Work::Unknown => return Some(Ended::FAILED),
+        };
+        // Read again: whoever was at work until now may have finished it.
+        let entry = match read_entry_if_there(storage, &key).await {
+            Ok(entry) => entry?,
+            Err(error) => return unreadable(error),
+        };
+        match is_wanted_by_another_creation(storage, pass.repo_root, &entry).await {
+            Ok(false) => {}
+            Ok(true) => {
+                report.retained += 1;
+                return None;
+            }
+            Err(error) => return unreadable(error),
+        }
+        return Some(
+            hold.scope(settle_entry(storage, db, deletion_id, &entry))
+                .await,
+        );
+    }
+    if !(entry.locked && repository.is_some()) {
+        let over = match pass.mode {
+            Mode::Alone => true,
+            Mode::Start(bound) => is_older_than(entry.staged_at, bound),
+            Mode::Between => {
+                if repository.is_some() {
+                    tracing::warn!(
+                        deletion_id,
+                        what = entry.what,
+                        "an operation that took no lock did not finish, or an older version is \
+                         still running it; the next start of this server settles it once it is an \
+                         hour old"
+                    );
+                    pass.put_off(deletion_id);
+                }
+                return None;
+            }
+        };
+        if !over {
+            report.retained += 1;
+            return None;
+        }
+    }
+
+    let repo_id = match repository_of(storage, db, deletion_id, &entry).await {
+        Ok(Some(repo_id)) => repo_id,
+        Ok(None) => return Some(settle_entry(storage, db, deletion_id, &entry).await),
+        Err(error) => {
+            tracing::warn!(
+                deletion_id,
+                what = entry.what,
+                error = %format!("{error:#}"),
+                "failed to find out which repository an interrupted operation is about; its bytes \
+                 were left where they are"
+            );
+            return Some(Ended::FAILED);
+        }
+    };
+    let lock = match pass.ask(Subject::Repository(repo_id)).await {
+        Permission::Granted(lock) => lock,
+        Permission::Busy => {
+            report.retained += 1;
+            return None;
+        }
+        Permission::Unknown => return Some(Ended::FAILED),
+    };
+    // Read again: whoever held the lock until now may have settled it.
+    let mut entry = match read_entry_if_there(storage, &key).await {
+        Ok(entry) => entry?,
+        Err(error) => return unreadable(error),
+    };
+    entry.repo_id = Some(repo_id);
+    Some(
+        lock.scope(settle_entry(storage, db, deletion_id, &entry))
+            .await,
+    )
+}
+
+/// Whether another server is creating a repository at the path `entry` claimed.
+///
+/// The request behind `entry` is over, and has no row to show for it. The same
+/// name can have been asked for again since, and until that one has its row,
+/// only its entry says that the directory is not ours to remove. A creation of
+/// this server is not looked for: it holds the path ([`Work::claim`]).
+async fn is_wanted_by_another_creation(
+    storage: &dyn BlobStorage,
+    repo_root: &Path,
+    entry: &DeletionJournalEntry,
+) -> anyhow::Result<bool> {
+    let claimed = |entry: &DeletionJournalEntry| {
+        let path = entry.staged.iter().find_map(StagedBytes::claimed_path);
+        path.map(str::to_owned)
+    };
+    let Some(path) = claimed(entry) else {
+        return Ok(false);
+    };
+    let this = crate::lease::this_server().map(|this| this.number);
+    for deletion_id in journalled_deletion_ids(storage).await? {
+        if deletion_id == entry.deletion_id {
+            continue;
+        }
+        let other = match read_entry_if_there(storage, &journal_key(&deletion_id)?).await {
+            Ok(Some(other)) if claimed(&other).as_ref() == Some(&path) => other,
+            // One that cannot be read is reported by its own turn.
+            _ => continue,
+        };
+        let server = other.server.filter(|server| Some(*server) != this);
+        if let Some(server) = server {
+            let subject = Subject::Server(server);
+            // The dead server of `entry` is locked by whoever asks this.
+            if Some(server) != entry.server
+                && operation_lock::attempt(repo_root, subject).await?.is_none()
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The repository `entry` is settled under the lock of, if it is about one.
+///
+/// The entry of a move from before the id was recorded names two addresses. The
+/// destination is asked about first, because a row there is what a committed move
+/// leaves, while the source can have been taken since. That only finds the row:
+/// which of the two it ends up at is decided under its lock. A committed one needs
+/// no row at all.
+async fn repository_of(
+    storage: &dyn BlobStorage,
+    db: Option<&rg_db::DatabaseConnection>,
+    deletion_id: &str,
+    entry: &DeletionJournalEntry,
+) -> anyhow::Result<Option<i64>> {
+    if entry.disposition != Disposition::Keep
+        || entry.repo_id.is_some()
+        || storage.exists(&committed_key(deletion_id)?).await?
+    {
+        return Ok(entry.repository());
+    }
+    let (source, destination) = addresses(entry)?;
+    for address in [destination, source] {
+        if let Some(repo_id) = live_repository_at(asked(db)?, address).await? {
+            return Ok(Some(repo_id));
+        }
+    }
+    anyhow::bail!(
+        "no live repository is at {} or at {}",
+        source.display(),
+        destination.display()
+    )
+}
+
+/// The two paths of the Git directory a move entry begins with.
+fn addresses(entry: &DeletionJournalEntry) -> anyhow::Result<(&Path, &Path)> {
+    let Some(StagedBytes::Path { live, staged }) = entry.staged.first() else {
+        anyhow::bail!("a repository move entry does not begin with the Git directory");
+    };
+    Ok((Path::new(live), Path::new(staged)))
+}
+
+/// Bring the operation behind `entry` to one of its two ends and forget it.
+/// Whoever calls this has made sure that nobody is running it.
+async fn settle_entry(
+    storage: &dyn BlobStorage,
+    db: Option<&rg_db::DatabaseConnection>,
+    deletion_id: &str,
+    entry: &DeletionJournalEntry,
+) -> Ended {
+    let settled = match entry.disposition {
+        Disposition::Destroy | Disposition::Keep => {
+            settle_moved_bytes(storage, db, deletion_id, entry).await
+        }
+        Disposition::RepositoryCreation
+        | Disposition::AttachmentCreation
+        | Disposition::ArtifactCreation
+        | Disposition::CacheCreation
+        | Disposition::PackageFileCreation
+        | Disposition::ReleaseAssetCreation => {
+            settle_creation(storage, db, deletion_id, entry).await
+        }
+    };
+    if matches!(settled, Settled::Failed) {
+        return Ended::FAILED;
+    }
+    Ended {
+        settled,
+        is_over: forget(storage, deletion_id).await,
+    }
+}
+
+async fn settle_creation(
+    storage: &dyn BlobStorage,
+    db: Option<&rg_db::DatabaseConnection>,
+    deletion_id: &str,
+    entry: &DeletionJournalEntry,
+) -> Settled {
+    let Some(db) = db else {
+        tracing::warn!(
+            deletion_id,
+            what = entry.what,
+            "storage publication recovery needs the database; its bytes were left in place rather \
+             than guessed about"
+        );
+        return Settled::Failed;
+    };
+    let owner_exists = match entry.disposition {
+        Disposition::RepositoryCreation => repository_creation_exists(db, entry).await,
+        Disposition::AttachmentCreation => attachment_creation_exists(db, entry).await,
+        Disposition::ArtifactCreation => artifact_creation_exists(db, entry).await,
+        Disposition::CacheCreation => cache_creation_exists(db, entry).await,
+        Disposition::PackageFileCreation => package_file_creation_exists(db, entry).await,
+        Disposition::ReleaseAssetCreation => release_asset_creation_exists(db, entry).await,
+        Disposition::Destroy | Disposition::Keep => {
+            unreachable!("only creations are settled here")
+        }
+    };
+    let is_repository = entry.disposition == Disposition::RepositoryCreation;
+    match owner_exists {
+        Ok(true) => {
+            tracing::info!(
+                deletion_id,
+                what = entry.what,
+                "left published bytes where their committed metadata names them"
+            );
+            Settled::Kept
+        }
+        Ok(false) if is_repository => {
+            if discard_uncommitted_repository_creation(storage, entry).await {
+                Settled::DiscardedCreation
+            } else {
+                Settled::Failed
+            }
+        }
+        Ok(false) => {
+            if discard_uncommitted_publication(storage, entry).await {
+                Settled::DiscardedPublication
+            } else {
+                Settled::Failed
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                deletion_id,
+                what = entry.what,
+                error = %format!("{error:#}"),
+                "failed to check whether an interrupted storage publication committed; its bytes \
+                 were left in place"
+            );
+            Settled::Failed
+        }
+    }
+}
+
+async fn settle_moved_bytes(
+    storage: &dyn BlobStorage,
+    db: Option<&rg_db::DatabaseConnection>,
+    deletion_id: &str,
+    entry: &DeletionJournalEntry,
+) -> Settled {
+    let verdict = match decide(storage, db, deletion_id, entry).await {
+        Ok(verdict) => verdict,
+        Err(error) => {
+            tracing::warn!(
+                deletion_id,
+                what = entry.what,
+                error = %format!("{error:#}"),
+                "failed to find out which way an interrupted operation went; its bytes were left \
+                 where they are rather than guessed about"
+            );
+            return Settled::Failed;
+        }
+    };
+    let (finished, settled) = match verdict {
+        Verdict::Restore => (restore(storage, entry).await, Settled::Restored),
+        Verdict::Destroy => {
+            let destroyed = destroy(storage, entry).await;
+            (
+                settle_deleted_repository(db, entry).await && destroyed,
+                Settled::Destroyed,
+            )
+        }
+        Verdict::Tombstone => (
+            settle_deleted_repository(db, entry).await,
+            Settled::Tombstoned,
+        ),
+        Verdict::Keep => (true, Settled::Kept),
+    };
+    if !finished {
+        return Settled::Failed;
+    }
+    match settled {
+        Settled::Kept => tracing::info!(
+            deletion_id,
+            what = entry.what,
+            "left the bytes of an interrupted move where its committed metadata already names them"
+        ),
+        Settled::Tombstoned => tracing::warn!(
+            deletion_id,
+            what = entry.what,
+            "a repository was deleted by a run that stopped before recording it; its bytes stay \
+             aside, and `plombir-git list-tombstones` lists them"
+        ),
+        _ => {}
+    }
+    settled
+}
+
+/// The pass over the journal alone, the way a start beside another server makes
+/// it. No test here has anybody else at work, so the locks may be anywhere.
+#[cfg(test)]
+async fn recover_interrupted_deletions(
+    storage: &dyn BlobStorage,
+    older_than: Duration,
+    db: Option<&rg_db::DatabaseConnection>,
+) -> RecoveryReport {
+    let locks = tempfile::tempdir().unwrap();
+    let mut put_off = HashMap::new();
+    let mut pass = RecoveryPass {
+        repo_root: locks.path(),
+        mode: if older_than.is_zero() {
+            Mode::Alone
+        } else {
+            Mode::Start(older_than)
+        },
+        put_off: &mut put_off,
+    };
+    settle_journal(storage, db, &mut pass).await
+}
+
+/// Which way the operation behind an entry went, and so what its bytes are owed.
+enum Verdict {
+    /// The metadata never changed: back to the name it still looks at.
+    Restore,
+    /// The metadata is gone: nothing names these bytes.
+    Destroy,
+    /// A repository is gone, but nothing recorded it: aside, for an operator.
+    Tombstone,
+    /// The metadata names the place the bytes were moved to.
+    Keep,
+}
+
+/// Decide an entry whose bytes were moved aside.
+///
+/// The marker decides when it is there. Without one the row is asked, and asked in
+/// a way that waits for a `COMMIT` the dead process may have sent
+/// ([`rg_db::read_decided`]). An error is doubt, and the caller leaves everything
+/// as it is. Without its row, what was smaller than a repository is destroyed, as
+/// somebody had asked, and a repository waits for an operator.
+///
+/// An entry that names no row, because an older version wrote it or
+/// because there is none, has its bytes put back unasked: they are under private
+/// keys, so being wrong costs space.
+async fn decide(
+    storage: &dyn BlobStorage,
+    db: Option<&rg_db::DatabaseConnection>,
+    deletion_id: &str,
+    entry: &DeletionJournalEntry,
+) -> anyhow::Result<Verdict> {
+    let committed = storage.exists(&committed_key(deletion_id)?).await?;
+    match (committed, entry.disposition) {
+        (true, Disposition::Destroy) => Ok(Verdict::Destroy),
+        (true, Disposition::Keep) => Ok(Verdict::Keep),
+        (false, Disposition::Destroy) => {
+            if let Some(row) = &entry.row {
+                return Ok(if row.is_there(asked(db)?).await? {
+                    Verdict::Restore
+                } else {
+                    Verdict::Destroy
+                });
+            }
+            let Some(repo_id) = entry.deleted_repository() else {
+                return Ok(Verdict::Restore);
+            };
+            match rg_db::read_decided::<Repository>(asked(db)?, repo_id).await? {
+                Some(repo) if repo.deleted_at.is_none() => Ok(Verdict::Restore),
+                _ => Ok(Verdict::Tombstone),
+            }
+        }
+        (false, Disposition::Keep) => decide_move(asked(db)?, entry).await,
+        (
+            _,
+            Disposition::RepositoryCreation
+            | Disposition::AttachmentCreation
+            | Disposition::ArtifactCreation
+            | Disposition::CacheCreation
+            | Disposition::PackageFileCreation
+            | Disposition::ReleaseAssetCreation,
+        ) => anyhow::bail!("a creation entry has no bytes moved aside"),
+    }
+}
+
+/// The database an undecided entry needs an answer from.
+fn asked(db: Option<&rg_db::DatabaseConnection>) -> anyhow::Result<&rg_db::DatabaseConnection> {
+    db.ok_or_else(|| anyhow::anyhow!("only the database can say what became of the row"))
+}
+
+/// Decide a move without a marker by the address its repository has now.
+///
+/// The row changes its address in one transaction, after every byte has moved.
+/// So a row still at the source means the move never committed, and any other
+/// address means it did — the destination, or somewhere a later move took it
+/// from there.
+async fn decide_move(
+    db: &rg_db::DatabaseConnection,
+    entry: &DeletionJournalEntry,
+) -> anyhow::Result<Verdict> {
+    let (source, destination) = addresses(entry)?;
+    let repo_id = entry
+        .repo_id
+        .ok_or_else(|| anyhow::anyhow!("a repository move entry names no repository"))?;
+
+    let live = rg_db::read_decided::<Repository>(db, repo_id)
+        .await?
+        .filter(|repository| repository.deleted_at.is_none());
+    let Some(repository) = live else {
+        // Deleted since. The deletion took the bytes from the address the row
+        // had, so bytes still at the destination were never committed there.
+        anyhow::ensure!(
+            !tokio::fs::try_exists(destination).await?,
+            "repository {repo_id} is deleted and its directory is still at {}",
+            destination.display()
+        );
+        return Ok(Verdict::Keep);
+    };
+    let namespace =
+        crate::repo::service::repository_namespace_name(db, repository.owner_id, repository.org_id)
+            .await?;
+    let (source_namespace, source_name) = repository_address(source)?;
+    if namespace == source_namespace && repository.name == source_name {
+        Ok(Verdict::Restore)
+    } else {
+        Ok(Verdict::Keep)
+    }
+}
+
+/// The `<namespace>` and `<name>` of a `<repo root>/<namespace>/<name>.git`.
+fn repository_address(path: &Path) -> anyhow::Result<(&str, &str)> {
+    let name = path
+        .file_name()
+        .and_then(|file| file.to_str())
+        .and_then(|file| file.strip_suffix(".git"));
+    let namespace = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|namespace| namespace.to_str());
+    namespace.zip(name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} is not a <namespace>/<name>.git path, so no row can be asked about it",
+            path.display()
+        )
+    })
+}
+
+/// Settle what a repository deletion owes the database after its row is gone.
+///
+/// The deletion does this itself once it has committed, and a run that died
+/// there did not: the code index would go on holding the source of a deleted
+/// repository, and the repository it was forked from would go on counting it.
+/// Answers whether nothing is owed any more.
+async fn settle_deleted_repository(
+    db: Option<&rg_db::DatabaseConnection>,
+    entry: &DeletionJournalEntry,
+) -> bool {
+    let (Some(db), Some(repo_id)) = (db, entry.deleted_repository()) else {
+        return true;
+    };
+    let settled = async {
+        crate::search::code_indexer::CodeIndexer::new(db.clone())
+            .delete_repository_index(repo_id)
+            .await?;
+        if let Some(origin) = rg_db::ops::repo_ops::origin_of_retired(db, repo_id).await? {
+            rg_db::ops::repo_ops::update_forks_count(db, origin).await?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(error) = settled {
+        tracing::warn!(
+            deletion_id = entry.deletion_id,
+            repo_id,
+            error = %format!("{error:#}"),
+            "failed to clear the code index or the fork count of a deleted repository"
+        );
+        return false;
+    }
+    true
+}
+
+/// Whether the directory a creation entry names belongs to a live repository.
+///
+/// The entry's `(owner_id, org_id, name)` is the identity of the create that
+/// died, and it answers only "did *that* create commit". The directory is
+/// addressed by path, and a path is spelled from a **name**: once the account
+/// is gone and its name registered again, the same path is the new holder's
+/// repository while the old id still answers "absent". So a "no" by id is
+/// followed by the question the removal actually depends on — does any live
+/// row resolve to this path today (F67).
+///
+/// An error is doubt, and the caller leaves the bytes and the entry alone.
 async fn repository_creation_exists(
     db: &rg_db::DatabaseConnection,
     entry: &DeletionJournalEntry,
 ) -> anyhow::Result<bool> {
     let [StagedBytes::RepositoryCreation {
+        path,
         owner_id,
         org_id,
         name,
@@ -829,11 +2453,82 @@ async fn repository_creation_exists(
     else {
         anyhow::bail!("repository creation journal entry has an invalid payload");
     };
-    let repository = match org_id {
-        Some(org_id) => rg_db::ops::repo_ops::find_by_org_and_name(db, *org_id, name).await?,
-        None => rg_db::ops::repo_ops::find_personal_by_owner_and_name(db, *owner_id, name).await?,
+    let repository =
+        rg_db::ops::repo_ops::find_decided_in_namespace(db, *owner_id, *org_id, name).await?;
+    if repository.is_some() {
+        return Ok(true);
+    }
+
+    let Some(repo_id) = live_repository_at(db, Path::new(path)).await? else {
+        return Ok(false);
     };
-    Ok(repository.is_some())
+    tracing::warn!(
+        deletion_id = entry.deletion_id,
+        what = entry.what,
+        path,
+        repo_id,
+        "the path of an interrupted repository creation belongs to another live repository now; \
+         its directory was left alone"
+    );
+    Ok(true)
+}
+
+/// The id of the live repository whose bytes sit at `path`, a
+/// `<repo root>/<namespace>/<name>.git`.
+///
+/// Fails — rather than answering "nobody" — when the path cannot be read as
+/// that shape, and when a live row matches it in every way but letter case:
+/// whether those two spellings are one directory is the filesystem's answer,
+/// and the caller is about to delete recursively.
+async fn live_repository_at(
+    db: &rg_db::DatabaseConnection,
+    path: &Path,
+) -> anyhow::Result<Option<i64>> {
+    use rg_db::ops::{org_ops, owner_name_ops, repo_ops, user_ops};
+
+    let (namespace, name) = repository_address(path)?;
+
+    // Users and organizations share the directory tree, so both are asked, by
+    // the exact spelling and by the folded one. A name that predates the case
+    // rule holds no folded key and is found only by the first two lookups.
+    let mut users = Vec::new();
+    let mut orgs = Vec::new();
+    users.extend(user_ops::find_by_username(db, namespace).await?);
+    orgs.extend(org_ops::get_org_by_name(db, namespace).await?);
+    if let Some((kind, id)) = owner_name_ops::find_holder_in_any_case(db, namespace).await? {
+        if kind == "org" {
+            orgs.extend(org_ops::get_org(db, id).await?);
+        } else {
+            users.extend(user_ops::find_by_id(db, id).await?);
+        }
+    }
+    let holders = users
+        .into_iter()
+        .map(|user| (user.id, None, user.username))
+        .chain(
+            orgs.into_iter()
+                .map(|org| (org.owner_id, Some(org.id), org.name)),
+        );
+
+    let mut differs_by_case = None;
+    for (owner_id, org_id, holder) in holders {
+        for repository in
+            repo_ops::find_in_namespace_in_any_case(db, owner_id, org_id, name).await?
+        {
+            if holder == namespace && repository.name == name {
+                return Ok(Some(repository.id));
+            }
+            differs_by_case = Some(format!("{holder}/{}", repository.name));
+        }
+    }
+    if let Some(live) = differs_by_case {
+        anyhow::bail!(
+            "live repository {live} differs from {} only by letter case, and the two may be one \
+             directory",
+            path.display()
+        );
+    }
+    Ok(None)
 }
 
 async fn attachment_creation_exists(
@@ -876,8 +2571,29 @@ async fn package_file_creation_exists(
     rg_db::ops::package_file_ops::exists_by_storage_path(db, blob_key).await
 }
 
-async fn discard_uncommitted_repository_creation(entry: &DeletionJournalEntry) -> bool {
-    let [StagedBytes::RepositoryCreation { path, .. }] = entry.staged.as_slice() else {
+async fn release_asset_creation_exists(
+    db: &rg_db::DatabaseConnection,
+    entry: &DeletionJournalEntry,
+) -> anyhow::Result<bool> {
+    use rg_db::entities::release_asset;
+    use sea_orm::ColumnTrait as _;
+    let [StagedBytes::ReleaseAssetCreation { asset_id, .. }] = entry.staged.as_slice() else {
+        anyhow::bail!("release asset creation journal entry has an invalid payload");
+    };
+    let row = sea_orm::Condition::all().add(release_asset::Column::Id.eq(*asset_id));
+    Ok(rg_db::find_decided::<release_asset::Entity>(db, row)
+        .await?
+        .is_some())
+}
+
+async fn discard_uncommitted_repository_creation(
+    storage: &dyn BlobStorage,
+    entry: &DeletionJournalEntry,
+) -> bool {
+    let [StagedBytes::RepositoryCreation {
+        path, lfs_objects, ..
+    }] = entry.staged.as_slice()
+    else {
         return false;
     };
     let path = Path::new(path);
@@ -904,7 +2620,13 @@ async fn discard_uncommitted_repository_creation(entry: &DeletionJournalEntry) -
         );
         return false;
     }
-    match tokio::fs::remove_dir_all(path).await {
+    // While the directory is there nobody else can have the name. Once it is
+    // gone these keys can be somebody's, which is also why an entry without a
+    // directory leaves them alone.
+    if !discard_lfs_copies(storage, entry, lfs_objects).await {
+        return false;
+    }
+    match operation_lock::remove_dir_all(path).await {
         Ok(()) => {
             tracing::info!(
                 deletion_id = entry.deletion_id,
@@ -927,12 +2649,39 @@ async fn discard_uncommitted_repository_creation(entry: &DeletionJournalEntry) -
     }
 }
 
+/// Remove the LFS objects copied for a fork that was not made, and answer
+/// whether none is left.
+async fn discard_lfs_copies(
+    storage: &dyn BlobStorage,
+    entry: &DeletionJournalEntry,
+    keys: &[String],
+) -> bool {
+    let mut all_gone = true;
+    for key in keys {
+        let deleted = match BlobKey::new(key) {
+            Ok(key) => storage.delete(&key).await.map_err(anyhow::Error::from),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = deleted {
+            tracing::warn!(
+                deletion_id = entry.deletion_id,
+                what = entry.what,
+                key,
+                error = %format!("{error:#}"),
+                "failed to remove an LFS object copied for a fork that was not made"
+            );
+            all_gone = false;
+        }
+    }
+    all_gone
+}
+
 async fn discard_uncommitted_publication(
     storage: &dyn BlobStorage,
     entry: &DeletionJournalEntry,
 ) -> bool {
     if let [StagedBytes::CacheCreation { path, .. }] = entry.staged.as_slice() {
-        return match tokio::fs::remove_file(path).await {
+        return match operation_lock::remove_file(std::path::Path::new(path)).await {
             Ok(()) => {
                 tracing::info!(
                     deletion_id = entry.deletion_id,
@@ -960,7 +2709,8 @@ async fn discard_uncommitted_publication(
     let blob_key = match entry.staged.as_slice() {
         [StagedBytes::AttachmentCreation { blob_key }]
         | [StagedBytes::ArtifactCreation { blob_key }]
-        | [StagedBytes::PackageFileCreation { blob_key }] => blob_key,
+        | [StagedBytes::PackageFileCreation { blob_key }]
+        | [StagedBytes::ReleaseAssetCreation { blob_key, .. }] => blob_key,
         _ => return false,
     };
     let key = match BlobKey::new(blob_key) {
@@ -1000,12 +2750,18 @@ async fn discard_uncommitted_publication(
     }
 }
 
-async fn read_entry(
+/// The entry under `key`, or nothing when its operation has closed it since the
+/// journal was listed.
+async fn read_entry_if_there(
     storage: &dyn BlobStorage,
     key: &BlobKey,
-) -> anyhow::Result<DeletionJournalEntry> {
-    let body = storage.get(key).await?;
-    Ok(serde_json::from_slice(&body)?)
+) -> anyhow::Result<Option<DeletionJournalEntry>> {
+    let body = match storage.get(key).await {
+        Ok(body) => body,
+        Err(_) if !storage.exists(key).await? => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(serde_json::from_slice(&body)?))
 }
 
 /// Put every representation back where the surviving metadata expects it.
@@ -1060,6 +2816,7 @@ async fn restore(storage: &dyn BlobStorage, entry: &DeletionJournalEntry) -> boo
                         finished = false;
                     }
                 }
+                remove_emptied_tombstone(storage, &entry.deletion_id, &staged_key).await;
             }
             StagedBytes::Path { live, staged } => {
                 if !restore_path(entry, Path::new(live), Path::new(staged)).await {
@@ -1077,7 +2834,8 @@ async fn restore(storage: &dyn BlobStorage, entry: &DeletionJournalEntry) -> boo
             StagedBytes::AttachmentCreation { .. }
             | StagedBytes::ArtifactCreation { .. }
             | StagedBytes::CacheCreation { .. }
-            | StagedBytes::PackageFileCreation { .. } => {
+            | StagedBytes::PackageFileCreation { .. }
+            | StagedBytes::ReleaseAssetCreation { .. } => {
                 tracing::warn!(
                     deletion_id = entry.deletion_id,
                     what = entry.what,
@@ -1093,7 +2851,10 @@ async fn restore(storage: &dyn BlobStorage, entry: &DeletionJournalEntry) -> boo
 async fn restore_path(entry: &DeletionJournalEntry, live: &Path, staged: &Path) -> bool {
     match tokio::fs::symlink_metadata(staged).await {
         // Never moved, or already put back.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            remove_emptied_staging(staged).await;
+            return true;
+        }
         Err(error) => {
             tracing::warn!(
                 deletion_id = entry.deletion_id,
@@ -1109,9 +2870,9 @@ async fn restore_path(entry: &DeletionJournalEntry, live: &Path, staged: &Path) 
 
     // `rename` replaces a destination file without a word, so the check is what
     // stands between this pass and whatever took the live name since. A rename
-    // is not atomic against a concurrent creator either, but this pass runs
-    // before the process serves anything, and the age bound is what covers a
-    // second process.
+    // is not atomic against a concurrent creator either, but nobody creates
+    // anything there meanwhile: a repository's address is taken for as long as
+    // its row is, and every other name here is private to one operation.
     match tokio::fs::symlink_metadata(live).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -1156,7 +2917,7 @@ async fn restore_path(entry: &DeletionJournalEntry, live: &Path, staged: &Path) 
         }
     }
 
-    if let Err(error) = tokio::fs::rename(staged, live).await {
+    if let Err(error) = operation_lock::rename(staged, live).await {
         tracing::warn!(
             deletion_id = entry.deletion_id,
             what = entry.what,
@@ -1168,6 +2929,7 @@ async fn restore_path(entry: &DeletionJournalEntry, live: &Path, staged: &Path) 
         );
         return false;
     }
+    remove_emptied_staging(staged).await;
     tracing::info!(
         deletion_id = entry.deletion_id,
         what = entry.what,
@@ -1176,6 +2938,98 @@ async fn restore_path(entry: &DeletionJournalEntry, live: &Path, staged: &Path) 
         "restored the bytes of a deletion a previous run did not survive"
     );
     true
+}
+
+/// Where the bytes of a repository being deleted are kept, as
+/// `<repository>/<deletion>/<what they are>`.
+const REPOSITORY_STAGING: &str = "_deleted/repositories";
+
+/// Remove the directories of repository deletions that hold nothing and have not
+/// been touched for `older_than`. Older versions left them, and no journal entry
+/// names them. One that cannot be read or removed is only listed to the operator
+/// for longer.
+async fn remove_abandoned_stagings(repo_root: &Path, older_than: Duration) {
+    for root in [repo_root.to_path_buf(), repo_root.join("_oci_uploads")] {
+        let staging = root.join(REPOSITORY_STAGING);
+        let abandoned =
+            tokio::task::spawn_blocking(move || remove_empty_stagings(&staging, older_than)).await;
+        for deletion in abandoned.unwrap_or_default() {
+            tracing::info!(path = %deletion.display(), "removed the empty directory of a deletion");
+            remove_emptied_staging(&deletion).await;
+        }
+    }
+}
+
+/// Remove what [`remove_abandoned_stagings`] is after, and name it.
+fn remove_empty_stagings(staging: &Path, older_than: Duration) -> Vec<PathBuf> {
+    let directories = |of: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(of)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect()
+    };
+    directories(staging)
+        .into_iter()
+        .flat_map(|repository| directories(&repository))
+        .filter(|deletion| {
+            let mut tree = Vec::new();
+            matches!(empty_tree(deletion, older_than, &mut tree), Ok(true))
+                && tree
+                    .iter()
+                    .all(|directory| std::fs::remove_dir(directory).is_ok())
+        })
+        .collect()
+}
+
+/// Whether there are only directories below `directory`, each untouched for
+/// `older_than`. Collects them, the innermost first.
+fn empty_tree(
+    directory: &Path,
+    older_than: Duration,
+    tree: &mut Vec<PathBuf>,
+) -> std::io::Result<bool> {
+    if !is_older_than(directory.metadata()?.modified()?.into(), older_than) {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || !empty_tree(&entry.path(), older_than, tree)? {
+            return Ok(false);
+        }
+    }
+    tree.push(directory.to_path_buf());
+    Ok(true)
+}
+
+/// Remove the directories that `vacated`, bytes of a deleted repository, was the
+/// last thing in. An empty one named by a deletion is listed to the operator as
+/// bytes that deletion left behind.
+///
+/// Only one operation at a time works on a repository, so nothing is being put
+/// into them meanwhile. A path anywhere else is left alone.
+pub(crate) async fn remove_emptied_staging(vacated: &Path) {
+    let parents = || vacated.ancestors().skip(1);
+    let Some(depth) = parents().position(|parent| parent.ends_with(REPOSITORY_STAGING)) else {
+        return;
+    };
+    for directory in parents().take(depth) {
+        match tokio::fs::remove_dir(directory).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::debug!(
+                    path = %directory.display(),
+                    %error,
+                    "left a deletion staging directory in place; it is not empty unless the error \
+                     says otherwise"
+                );
+                return;
+            }
+        }
+    }
 }
 
 /// Destroy the tombstone of a deletion whose metadata is already gone.
@@ -1219,6 +3073,7 @@ async fn destroy(storage: &dyn BlobStorage, entry: &DeletionJournalEntry) -> boo
                         finished = false;
                     }
                 }
+                remove_emptied_tombstone(storage, &entry.deletion_id, &staged_key).await;
             }
             StagedBytes::Path { staged, .. } => {
                 if !destroy_path(entry, Path::new(staged)).await {
@@ -1236,7 +3091,8 @@ async fn destroy(storage: &dyn BlobStorage, entry: &DeletionJournalEntry) -> boo
             StagedBytes::AttachmentCreation { .. }
             | StagedBytes::ArtifactCreation { .. }
             | StagedBytes::CacheCreation { .. }
-            | StagedBytes::PackageFileCreation { .. } => {
+            | StagedBytes::PackageFileCreation { .. }
+            | StagedBytes::ReleaseAssetCreation { .. } => {
                 tracing::warn!(
                     deletion_id = entry.deletion_id,
                     what = entry.what,
@@ -1249,10 +3105,46 @@ async fn destroy(storage: &dyn BlobStorage, entry: &DeletionJournalEntry) -> boo
     finished
 }
 
+/// Remove the directory behind `key` if nothing is left in it.
+///
+/// Returns whether it is gone. Only a local backend has directories at all, and
+/// a directory that still holds something is the ordinary answer, not a fault:
+/// `remove_dir` never takes anything with it.
+pub(crate) async fn remove_empty_directory(storage: &dyn BlobStorage, key: &BlobKey) -> bool {
+    let Some(path) = storage.local_path(key) else {
+        return false;
+    };
+    match tokio::fs::remove_dir(&path).await {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Drop the directory a deletion parked its objects in, once a recovery pass
+/// has moved or destroyed the last of them.
+///
+/// A deletion that parks several objects gives them one directory named after
+/// itself. The inventory of leftover deletions reads that name, so an empty one
+/// would be reported to the operator as bytes still waiting for a decision.
+async fn remove_emptied_tombstone(storage: &dyn BlobStorage, deletion_id: &str, staged: &BlobKey) {
+    let Some((parent, _)) = staged.as_str().rsplit_once('/') else {
+        return;
+    };
+    if parent.rsplit('/').next() != Some(deletion_id) {
+        return;
+    }
+    if let Ok(parent) = BlobKey::new(parent) {
+        remove_empty_directory(storage, &parent).await;
+    }
+}
+
 async fn destroy_path(entry: &DeletionJournalEntry, staged: &Path) -> bool {
     let metadata = match tokio::fs::symlink_metadata(staged).await {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            remove_emptied_staging(staged).await;
+            return true;
+        }
         Err(error) => {
             tracing::warn!(
                 deletion_id = entry.deletion_id,
@@ -1269,9 +3161,9 @@ async fn destroy_path(entry: &DeletionJournalEntry, staged: &Path) -> bool {
     // sweep makes: nothing here creates one, so its presence means something
     // this pass does not understand put it there.
     let removed = if metadata.is_dir() {
-        tokio::fs::remove_dir_all(staged).await
+        operation_lock::remove_dir_all(staged).await
     } else if metadata.is_file() {
-        tokio::fs::remove_file(staged).await
+        operation_lock::remove_file(staged).await
     } else {
         tracing::warn!(
             deletion_id = entry.deletion_id,
@@ -1283,6 +3175,7 @@ async fn destroy_path(entry: &DeletionJournalEntry, staged: &Path) -> bool {
     };
     match removed {
         Ok(()) => {
+            remove_emptied_staging(staged).await;
             tracing::info!(
                 deletion_id = entry.deletion_id,
                 what = entry.what,
@@ -1498,6 +3391,10 @@ mod tests {
             staged_at: Utc::now() - chrono::Duration::from_std(age).unwrap(),
             staged,
             disposition,
+            repo_id: None,
+            locked: false,
+            server: None,
+            row: None,
         };
         storage
             .put(
@@ -1601,6 +3498,86 @@ mod tests {
             .exists(),
             "a finished deletion must not leave its commit marker"
         );
+    }
+
+    /// A package deletion parks each file below one directory of its own. A pass
+    /// that finishes or undoes it must not leave that directory for the
+    /// inventory of leftover deletions to report.
+    #[tokio::test]
+    async fn a_deletion_of_several_objects_leaves_no_empty_directory() {
+        const ID: &str = "abababababababababababababababab";
+        for committed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = storage(root.path());
+            let parked = format!("_deleted/package-deletions/alice/demo/rubygems/foo/1.0.0/{ID}");
+            let live = "packages/alice/demo/rubygems/foo/1.0.0/objects";
+            let mut pairs = Vec::new();
+            for object in ["0", "1"] {
+                let staged = BlobKey::new(format!("{parked}/{object}")).unwrap();
+                storage
+                    .put(&BlobKey::new(format!("{staged}/foo.gem")).unwrap(), b"gem")
+                    .await
+                    .unwrap();
+                let live = BlobKey::new(format!("{live}/{object}")).unwrap();
+                pairs.push(StagedBytes::blob_prefix(&live, &staged));
+            }
+            open_aged(&storage, ID, "package version", pairs, AN_HOUR_AND_A_HALF).await;
+            if committed {
+                mark_committed(&storage, ID).await.unwrap();
+            }
+
+            recover_interrupted_deletions(&storage, INTERRUPTED_DELETION_AGE, None).await;
+
+            for object in ["0", "1"] {
+                assert_eq!(
+                    root.path().join(live).join(object).join("foo.gem").exists(),
+                    !committed,
+                    "object {object}, committed: {committed}"
+                );
+            }
+            assert!(
+                !root.path().join(&parked).exists(),
+                "the emptied tombstone is still there, committed: {committed}"
+            );
+        }
+    }
+
+    /// The directories a repository deletion moved, as opposed to its blobs.
+    #[tokio::test]
+    async fn a_settled_deletion_leaves_no_empty_staging_directory() {
+        for commits in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = storage(root.path());
+            let deletion_id = "33333333333333333333333333333333";
+            let staging = root
+                .path()
+                .join("_oci_uploads/_deleted/repositories/7")
+                .join(deletion_id);
+            let live = root.path().join("_oci_uploads/oci-uploads/alice/demo");
+            let staged = staging.join("oci-uploads");
+            write_file(&staged.join("session"), "layer bytes");
+            open_aged(
+                &storage,
+                deletion_id,
+                "registry uploads",
+                vec![StagedBytes::path(&live, &staged).unwrap()],
+                AN_HOUR_AND_A_HALF,
+            )
+            .await;
+            if commits {
+                mark_committed(&storage, deletion_id).await.unwrap();
+            }
+
+            let report =
+                recover_interrupted_deletions(&storage, INTERRUPTED_DELETION_AGE, None).await;
+
+            assert_eq!(report.failed, 0, "commits: {commits}, {report:?}");
+            assert_eq!(live.exists(), !commits, "{report:?}");
+            assert!(
+                !staging.exists(),
+                "commits: {commits}: an empty staging directory stayed"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1793,14 +3770,33 @@ mod tests {
     }
 
     /// The other side of the same kill: the row never moved, so the bytes have
-    /// to come back to the name it still points at. This branch is shared with
-    /// a deletion, and that is the point — only the marker's meaning differs.
+    /// to come back to the name it still points at. The entry carries no
+    /// repository id, the way an earlier build wrote it, so it is the two
+    /// addresses that are asked about.
     #[tokio::test]
     async fn an_uncommitted_move_puts_its_bytes_back_under_the_source() {
         let root = tempfile::tempdir().unwrap();
         let storage = storage(root.path());
+        let (db, owner_id) = repository_db().await;
+        let now = Utc::now();
+        rg_db::ops::repo_ops::create(
+            &db,
+            rg_db::entities::repository::ActiveModel {
+                owner_id: Set(owner_id),
+                name: Set("demo".to_string()),
+                is_private: Set(false),
+                default_branch: Set("main".to_string()),
+                stars_count: Set(0),
+                forks_count: Set(0),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
 
-        let source = root.path().join("alice/demo.git");
+        let source = root.path().join("creation-recovery/demo.git");
         let destination = root.path().join("bob/demo.git");
         write_file(&destination.join("HEAD"), "ref: refs/heads/main");
         open_aged_with(
@@ -1813,7 +3809,8 @@ mod tests {
         )
         .await;
 
-        let report = recover_interrupted_deletions(&storage, INTERRUPTED_DELETION_AGE, None).await;
+        let report =
+            recover_interrupted_deletions(&storage, INTERRUPTED_DELETION_AGE, Some(&db)).await;
 
         assert_eq!(
             report,
@@ -1899,6 +3896,87 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "a recovered attachment publication must not leave its intent behind"
+        );
+    }
+
+    /// Entries of another server, written this very second: how old they are says
+    /// nothing, and whether that server lives says everything. When it does not,
+    /// an upload without a row is discarded, and a deletion whose row is gone is
+    /// finished.
+    #[tokio::test]
+    async fn what_another_server_began_waits_until_that_server_is_gone() {
+        const OTHER: i64 = 0x0123_4567_89ab_cdef;
+        let root = tempfile::tempdir().unwrap();
+        let storage = storage(root.path());
+        let (db, _) = repository_db().await;
+        let uploaded = BlobKey::new("attachments/7/upload/evidence.txt").unwrap();
+        let live = BlobKey::new("artifacts/jobs/7/report.zip").unwrap();
+        let staged = BlobKey::new("_deleted/artifact-deletions/1/aside").unwrap();
+        storage.put(&uploaded, b"an upload").await.unwrap();
+        storage.put(&staged, b"a deletion").await.unwrap();
+        for (deletion_id, disposition, bytes, row) in [
+            (
+                "11111111111111111111111111111111",
+                Disposition::AttachmentCreation,
+                StagedBytes::attachment_creation(&uploaded),
+                None,
+            ),
+            (
+                "22222222222222222222222222222222",
+                Disposition::Destroy,
+                StagedBytes::blob_prefix(&live, &staged),
+                Some(DeletedRow::Artifact(1)),
+            ),
+        ] {
+            let entry = DeletionJournalEntry {
+                deletion_id: deletion_id.to_string(),
+                what: "work of another server".to_string(),
+                staged_at: Utc::now(),
+                staged: vec![bytes],
+                disposition,
+                repo_id: None,
+                locked: false,
+                server: Some(OTHER),
+                row,
+            };
+            write_entry(&storage, &entry).await.unwrap();
+        }
+
+        let running = operation_lock::attempt(root.path(), Subject::Server(OTHER))
+            .await
+            .unwrap()
+            .expect("nobody else has this number");
+        let report = RecoveryWatch::default().pass(&db, root.path()).await;
+        assert_eq!(
+            report,
+            RecoveryReport {
+                retained: 2,
+                ..RecoveryReport::default()
+            }
+        );
+        assert!(storage.exists(&uploaded).await.unwrap());
+        assert!(storage.exists(&staged).await.unwrap());
+
+        drop(running);
+        let report = RecoveryWatch::default().pass(&db, root.path()).await;
+        assert_eq!(
+            report,
+            RecoveryReport {
+                discarded_publications: 1,
+                destroyed: 1,
+                ..RecoveryReport::default()
+            }
+        );
+        assert!(!storage.exists(&uploaded).await.unwrap());
+        assert!(!storage.exists(&staged).await.unwrap());
+        assert!(!storage.exists(&live).await.unwrap());
+        assert!(journalled_deletion_ids(&storage).await.unwrap().is_empty());
+        assert!(
+            crate::lease::announced_servers(root.path())
+                .await
+                .unwrap()
+                .is_empty(),
+            "no entry names the server any more, and its file stayed"
         );
     }
 
@@ -2289,6 +4367,65 @@ mod tests {
         );
     }
 
+    /// Versions before this one left the directory of a deletion behind once its
+    /// bytes were gone, and no journal entry names it any more.
+    #[tokio::test]
+    async fn the_empty_directory_of_an_old_deletion_goes_with_the_next_start() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, _) = repository_db().await;
+        let backdate = |path: &Path| {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - AN_HOUR_AND_A_HALF)
+                .unwrap();
+        };
+        for staging in [
+            "_deleted/repositories",
+            "_oci_uploads/_deleted/repositories",
+        ] {
+            let staging = root.path().join(staging);
+            let empty = staging.join("7/11111111111111111111111111111111");
+            let nested = staging.join("8/22222222222222222222222222222222");
+            let holding = staging.join("8/33333333333333333333333333333333");
+            let young = staging.join("9/44444444444444444444444444444444");
+            for directory in [&empty, &nested.join("artifacts/jobs"), &young] {
+                std::fs::create_dir_all(directory).unwrap();
+            }
+            write_file(&holding.join("packages/demo.tgz"), "bytes");
+            std::fs::create_dir_all(holding.join("lfs")).unwrap();
+            for directory in [
+                &empty,
+                &nested.join("artifacts/jobs"),
+                &nested.join("artifacts"),
+                &nested,
+                &holding.join("packages"),
+                &holding.join("lfs"),
+                &holding,
+            ] {
+                backdate(directory);
+            }
+
+            let report =
+                recover_interrupted_storage_at(&db, root.path(), INTERRUPTED_DELETION_AGE).await;
+
+            assert_eq!(report, RecoveryReport::default());
+            assert!(!empty.exists(), "an old empty directory stayed");
+            assert!(!staging.join("7").exists(), "so did the one it was in");
+            assert!(!nested.exists(), "an old tree without a file stayed");
+            assert!(holding.join("packages/demo.tgz").exists());
+            assert!(
+                holding.join("lfs").exists(),
+                "a deletion with bytes is whole"
+            );
+            assert!(young.exists(), "another server can be about to fill it");
+
+            recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await;
+
+            assert!(!young.exists(), "nobody else is here to fill it");
+            assert!(holding.join("packages/demo.tgz").exists());
+        }
+    }
+
     /// The cache variant of the post-write/pre-upsert crash: the final archive
     /// is not a spool any more, and row-driven retention cannot discover it.
     #[tokio::test]
@@ -2476,6 +4613,156 @@ mod tests {
             path.join("HEAD").is_file(),
             "a missing marker must not let recovery delete a repository whose row exists"
         );
+    }
+
+    /// An entry of a creation whose row never committed, by an account that is
+    /// gone. Its id answers "no such repository" forever, whoever holds the
+    /// name the path is spelled from today.
+    async fn stale_creation_entry(storage: &dyn BlobStorage, id: &str, path: &Path, name: &str) {
+        open_repository_creation(
+            storage,
+            id,
+            "repository creation",
+            path,
+            i64::from(i32::MAX),
+            None,
+            name,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// F67: the entry names its victim by path and used to decide by account
+    /// id, so a name that had changed hands had its new holder's repository
+    /// destroyed at the next restart.
+    #[tokio::test]
+    async fn a_stale_creation_entry_spares_the_account_that_holds_the_name_now() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = storage(root.path());
+        let (db, owner_id) = repository_db().await;
+        let path = root.path().join("creation-recovery/dotfiles.git");
+        stale_creation_entry(
+            &storage,
+            "a1111111111111111111111111111111",
+            &path,
+            "dotfiles",
+        )
+        .await;
+        crate::repo::service::create_repo(
+            &db,
+            owner_id,
+            "dotfiles",
+            None,
+            false,
+            root.path(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let report = recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await;
+
+        assert!(
+            path.join("HEAD").is_file(),
+            "a stale creation entry destroyed the repository of the name's new holder"
+        );
+        assert_eq!(
+            report,
+            RecoveryReport {
+                kept: 1,
+                ..RecoveryReport::default()
+            }
+        );
+        assert!(
+            journalled_deletion_ids(&storage).await.unwrap().is_empty(),
+            "the entry has nothing left to claim and must not be asked again"
+        );
+    }
+
+    /// The same path, held by an organization this time: its repositories sit
+    /// in another namespace of the same directory tree.
+    #[tokio::test]
+    async fn a_stale_creation_entry_spares_the_organization_that_holds_the_name_now() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = storage(root.path());
+        let (db, owner_id) = repository_db().await;
+        let org =
+            rg_db::ops::org_ops::create_org(&db, "reused-name", None, None, owner_id, "public")
+                .await
+                .unwrap();
+        let path = root.path().join("reused-name/dotfiles.git");
+        stale_creation_entry(
+            &storage,
+            "b1111111111111111111111111111111",
+            &path,
+            "dotfiles",
+        )
+        .await;
+        crate::repo::service::create_repo(
+            &db,
+            owner_id,
+            "dotfiles",
+            None,
+            false,
+            root.path(),
+            Some(org.id),
+        )
+        .await
+        .unwrap();
+        assert!(path.join("HEAD").is_file(), "fixture: wrong storage path");
+
+        let report = recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await;
+
+        assert!(
+            path.join("HEAD").is_file(),
+            "a stale creation entry destroyed the organization's repository"
+        );
+        assert_eq!(report.kept, 1);
+        assert_eq!(report.discarded_creations, 0);
+    }
+
+    /// Whether `Creation-Recovery/Dotfiles.git` and
+    /// `creation-recovery/dotfiles.git` are one directory is the filesystem's
+    /// answer, not the database's. A live row that differs from the path only
+    /// by case is doubt, and doubt keeps the bytes and the entry.
+    #[tokio::test]
+    async fn a_live_row_in_another_case_keeps_the_directory_and_the_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = storage(root.path());
+        let (db, owner_id) = repository_db().await;
+        crate::repo::service::create_repo(
+            &db,
+            owner_id,
+            "dotfiles",
+            None,
+            false,
+            root.path(),
+            None,
+        )
+        .await
+        .unwrap();
+        let path = root.path().join("Creation-Recovery/Dotfiles.git");
+        write_file(&path.join("HEAD"), "ref: refs/heads/main");
+        let entry_id = "c1111111111111111111111111111111";
+        stale_creation_entry(&storage, entry_id, &path, "Dotfiles").await;
+
+        let report = recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await;
+
+        assert!(
+            path.join("HEAD").is_file(),
+            "a directory a live row may own was removed"
+        );
+        assert_eq!(
+            report,
+            RecoveryReport {
+                failed: 1,
+                ..RecoveryReport::default()
+            }
+        );
+        assert!(journalled_deletion_ids(&storage)
+            .await
+            .unwrap()
+            .contains(entry_id));
     }
 
     /// An entry a build without dispositions wrote carries no field at all, and

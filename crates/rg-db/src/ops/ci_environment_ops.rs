@@ -2,6 +2,7 @@ use crate::entities::{
     ci_environment, ci_environment_approval, pipeline_job,
     user::{self, Entity as UserEntity},
 };
+use crate::exact;
 use crate::user_grants::{self, Target};
 use anyhow::{Context, Result};
 use sea_orm::sea_query::{Expr, Query};
@@ -30,7 +31,11 @@ pub async fn find_by_name(
 ) -> Result<Option<ci_environment::Model>> {
     ci_environment::Entity::find()
         .filter(ci_environment::Column::RepoId.eq(repo_id))
-        .filter(ci_environment::Column::Name.eq(name))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            ci_environment::Column::Name,
+            name,
+        ))
         .one(db)
         .await
         .context("db: find CI environment by name")
@@ -57,11 +62,23 @@ pub async fn create_with_approvers(
     model: ci_environment::ActiveModel,
     allowed_approver_ids: Vec<i64>,
 ) -> Result<ci_environment::Model> {
+    crate::contention::retry_transaction("create a CI environment", || {
+        create_with_approvers_once(db, model.clone(), allowed_approver_ids.clone())
+    })
+    .await
+}
+
+async fn create_with_approvers_once(
+    db: &DatabaseConnection,
+    model: ci_environment::ActiveModel,
+    allowed_approver_ids: Vec<i64>,
+) -> Result<ci_environment::Model> {
     let transaction = db
         .begin()
         .await
         .context("db: begin CI environment grant write")?;
     let result: Result<ci_environment::Model> = async {
+        user_grants::lock_principals(&transaction, &allowed_approver_ids).await?;
         let created = model
             .insert(&transaction)
             .await
@@ -129,10 +146,37 @@ pub async fn update_with_approvers(
     updated_at: chrono::DateTime<chrono::Utc>,
     allowed_approver_ids: Vec<i64>,
 ) -> Result<Option<ci_environment::Model>> {
+    crate::contention::retry_transaction("update a CI environment", || {
+        update_with_approvers_once(
+            db,
+            id,
+            repo_id,
+            name.clone(),
+            protected,
+            required_approvals,
+            updated_at,
+            allowed_approver_ids.clone(),
+        )
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_with_approvers_once(
+    db: &DatabaseConnection,
+    id: i64,
+    repo_id: i64,
+    name: String,
+    protected: bool,
+    required_approvals: i32,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    allowed_approver_ids: Vec<i64>,
+) -> Result<Option<ci_environment::Model>> {
     let transaction = db
         .begin()
         .await
         .context("db: begin CI environment grant update")?;
+    user_grants::lock_principals(&transaction, &allowed_approver_ids).await?;
     ci_environment::Entity::update_many()
         .col_expr(
             ci_environment::Column::UpdatedAt,
@@ -252,6 +296,10 @@ pub async fn allowed_approver_ids(
 /// gone, which is not the same outcome as "deleted" and must not be answered
 /// as one.
 pub async fn delete(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a CI environment", || delete_once(db, id)).await
+}
+
+async fn delete_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
     let transaction = db.begin().await?;
     ci_environment::Entity::update_many()
         .col_expr(

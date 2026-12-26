@@ -20,11 +20,13 @@ const check = path.join(scriptsDir, 'server-side-ref-policy-contract-check.mjs')
 const fixture = scratchDir(path.join(tmpdir(), 'plombir-git-ref-policy-'));
 const sources = [
   'crates/rg-git/src/protocol/receive_pack.rs',
+  'crates/rg-git/src/kept_refs.rs',
   'crates/rg-core/src/repo/service.rs',
   'crates/rg-core/src/pull_request/service.rs',
   'crates/rg-core/src/pull_request/merge_queue.rs',
   'crates/rg-core/src/mirror/service.rs',
   'crates/rg-core/src/import/service.rs',
+  'crates/rg-core/src/import/pull_heads.rs',
   'crates/rg-ci/src/actions.rs',
 ];
 
@@ -89,6 +91,15 @@ try {
   expectRed(
     'dropped commit verification mutation',
     'no longer verifies the created commit before publishing',
+  );
+
+  writeFileSync(
+    repoService,
+    cleanRepoService.replace('        push_policy.record_publication(&commit_sha)?;\n', ''),
+  );
+  expectRed(
+    'dropped push record mutation',
+    'does not record whose commit it publishes before the branch moves',
   );
 
   writeFileSync(
@@ -161,13 +172,14 @@ try {
 
   const mergeQueue = path.join(fixture, 'crates/rg-core/src/pull_request/merge_queue.rs');
   const cleanMergeQueue = readFileSync(mergeQueue, 'utf8');
-  writeFileSync(
-    mergeQueue,
-    cleanMergeQueue.replace(
-      '"fetch",\n                    &head_repo_path',
-      '"fetch",\n                    "--tags",\n                    &head_repo_path',
-    ),
+  const taggedMergeQueue = cleanMergeQueue.replace(
+    /"fetch",(\s+)&head_repo_path/,
+    '"fetch",$1"--tags",$1&head_repo_path',
   );
+  if (taggedMergeQueue === cleanMergeQueue) {
+    throw new Error('the merge queue no longer fetches a fork head the way this mutation expects');
+  }
+  writeFileSync(mergeQueue, taggedMergeQueue);
   expectRed('object transfer stores tags mutation', 'is classified object-transfer-only but stores refs');
   writeFileSync(mergeQueue, cleanMergeQueue);
 

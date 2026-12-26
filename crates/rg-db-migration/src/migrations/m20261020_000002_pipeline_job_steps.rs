@@ -19,6 +19,8 @@
 use sea_orm::DatabaseBackend;
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 pub const NAME: &str = "m20261020_000002_pipeline_job_steps";
@@ -119,18 +121,17 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name(KEY_INDEX)
-                    .table(PipelineJobSteps::Table)
-                    .col(PipelineJobSteps::JobId)
-                    .col(PipelineJobSteps::Number)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PipelineJobSteps::Table,
+            KEY_INDEX,
+            Index::create()
+                .col(PipelineJobSteps::JobId)
+                .col(PipelineJobSteps::Number)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
         Ok(())
     }
 

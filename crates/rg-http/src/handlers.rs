@@ -436,6 +436,23 @@ async fn smtp_check(host: &str, port: u16) -> Check {
     smtp_check_from(probe, host, port)
 }
 
+/// What `/health` says of the SSH server. Why it is down names its address or
+/// the path of its key, so that goes to the log.
+fn ssh_check(state: rg_core::ssh_state::SshState) -> Check {
+    use rg_core::ssh_state::SshState;
+
+    match state {
+        SshState::Listening => Check::ok(),
+        SshState::Starting => Check {
+            status: "starting",
+            diagnostic: None,
+        },
+        SshState::Down(reason) => {
+            Check::failed("down", format!("Git over SSH is not served: {reason}"))
+        }
+    }
+}
+
 /// `GET /livez`: the process is up and its router answers.
 ///
 /// Nothing else, on purpose. This is what an orchestrator restarts on, and a
@@ -453,7 +470,10 @@ pub(crate) async fn livez() -> impl IntoResponse {
 /// The two dependencies without which no request can do its work, and only
 /// those: git is checked once at startup and reported by `/health`, and SMTP is
 /// optional by design — an outbound mail relay that is unreachable must not take
-/// the instance out of rotation or mark its container unhealthy.
+/// the instance out of rotation or mark its container unhealthy. Nor must the SSH
+/// server: this answers for HTTP, which works without it, and taking HTTP away
+/// as well would only make the outage bigger. `/health` and `plombir_git_ssh_up`
+/// tell of SSH.
 pub(crate) async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     let mut checks = serde_json::Map::new();
     let db_ok = record(&mut checks, "database", database_check(&state).await);
@@ -495,8 +515,8 @@ async fn database_check(state: &AppState) -> Check {
 /// `GET /health`: the full report — every dependency, and which build this is.
 ///
 /// The status code follows what the instance cannot serve without: the
-/// database, the repository storage and git. SMTP is reported and does not
-/// decide it. Mail is optional, and an unreachable relay used to turn `/health`
+/// database, the repository storage and git. SMTP and the SSH server are
+/// reported and do not decide it. Mail is optional, and an unreachable relay used to turn `/health`
 /// into a `503` — which Docker's `HEALTHCHECK` read as an unhealthy container and
 /// the web UI's readiness check read as a backend that is not up, for an outage
 /// that stops nothing but outgoing mail (card_0d7755e0dfe0).
@@ -525,6 +545,8 @@ pub(crate) async fn health(State(state): State<AppState>) -> impl IntoResponse {
         Err(error) => Check::failed("error", format!("git command gateway unusable: {error}")),
     };
     let git_ok = record(&mut checks, "git", git_check);
+
+    record(&mut checks, "ssh", ssh_check(rg_core::ssh_state::current()));
 
     // SMTP: reported, never decisive, and probed at most once a minute.
     match state.smtp_config {
@@ -633,6 +655,19 @@ pub(crate) async fn openapi_handler(
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn a_dead_ssh_server_is_named_in_public_and_explained_in_the_log() {
+        use rg_core::ssh_state::SshState;
+
+        let down = ssh_check(SshState::Down("bind 10.0.0.7:22: in use".into()));
+        assert_eq!(down.status, "down");
+        assert!(down
+            .diagnostic
+            .is_some_and(|reason| reason.contains("10.0.0.7:22")));
+        assert!(ssh_check(SshState::Listening).is_ok());
+        assert_eq!(ssh_check(SshState::Starting).status, "starting");
+    }
 
     #[test]
     fn a_missing_bundle_and_an_unreadable_one_get_different_statuses() {

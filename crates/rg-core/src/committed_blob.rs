@@ -3,15 +3,20 @@
 //!
 //! Two steps, always in this order, shared by every reader that has to hold a
 //! committed file whole in order to parse it: pin the branch to the commit that
-//! answered, then take the blob's size out of the listing that had to run
-//! anyway. Neither `git cat-file blob` nor the gateway collecting its output
-//! caps the bytes it hands back, so a ceiling spent *after* the read costs
-//! exactly the memory it was declared to save — and the size is chosen by
-//! whoever can push to the repository.
+//! answered, then ask for the blob's size. Nothing that reads a blob caps the
+//! bytes it hands back, so a ceiling spent *after* the read costs exactly the
+//! memory it was declared to save — and the size is chosen by whoever can push
+//! to the repository.
+//!
+//! [`CommittedFiles`] is for a reader that looks in many places: it opens the
+//! repository once and starts no process, where a listing per place and a
+//! process per file came to 35 of them for one form (card_b66ea260e2d8).
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use gix::bstr::{BString, ByteSlice};
 use rg_git::cli_gateway::GitCommandGateway;
 
 /// Ceiling on the `git ls-tree -lz <ref> -- <path>` listing that answers a
@@ -23,41 +28,171 @@ use rg_git::cli_gateway::GitCommandGateway;
 /// entry: the exact case a size lookup exists to avoid measuring in memory.
 const BLOB_SIZE_LISTING_LIMIT_BYTES: u64 = 64 * 1024;
 
-/// The commit a branch points at, or `None` when the branch is not there.
+/// Ceiling on one tree object read on the way to a file. A tree is held whole to
+/// be searched, and how many entries it has is chosen by whoever can push; this
+/// is more than a million of them.
+const PATH_TREE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How much of what was read is kept for the next lookup. The candidates of one
+/// reader share their directories.
+const OBJECT_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The files of one commit.
 ///
-/// The resolved commit id rather than the ref name, because a reader makes more
-/// than one read against it: a listing per candidate path plus a blob for the
-/// one it settles on. A ref that moved between two of them would answer from
-/// two different trees — including the case that matters here, a size taken
-/// from one blob and the bytes then read from another. A commit id cannot move.
-pub(crate) fn verified_branch_commit(
-    git: &GitCommandGateway,
-    repository_path: &Path,
-    branch: &str,
-) -> Result<Option<String>> {
-    let branch_ref = format!("refs/heads/{branch}");
-    let output = git.run(
-        &["show-ref", "--verify", "--quiet", &branch_ref],
-        Some(repository_path),
-    )?;
-    if !output.success() {
-        if output.status.code() == Some(1) {
+/// Of a commit rather than of a branch, because a reader looks more than once: a
+/// ref that moved in between would answer from two different trees — including
+/// the case that matters here, a size taken from one blob and the bytes then
+/// read from another. A commit cannot move.
+pub(crate) struct CommittedFiles {
+    repository: gix::Repository,
+    root: gix::ObjectId,
+    /// The directories asked about so far, and which of them are none.
+    directories: HashMap<String, Option<gix::ObjectId>>,
+}
+
+impl CommittedFiles {
+    /// The files at the head of `branch`, or `None` when there is no such branch.
+    pub(crate) fn of_branch(repository_path: &Path, branch: &str) -> Result<Option<Self>> {
+        let mut repository = rg_git::repository::open(repository_path)
+            .with_context(|| format!("failed to open {}", repository_path.display()))?;
+        repository.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
+
+        let name = format!("refs/heads/{branch}");
+        if gix::validate::reference::name(name.as_bytes().as_bstr()).is_err() {
+            // No branch can be called that.
             return Ok(None);
         }
-        output.ensure_success()?;
+        let root = {
+            let Some(mut reference) = repository
+                .try_find_reference(name.as_str())
+                .with_context(|| format!("failed to look up `{name}`"))?
+                // Asked for a name that does not exist, gix goes on to look for a
+                // tag or a remote branch that ends in it.
+                .filter(|reference| reference.name().as_bstr() == name.as_str())
+            else {
+                return Ok(None);
+            };
+            reference
+                .peel_to_commit()
+                .with_context(|| format!("`{name}` names no commit"))?
+                .tree_id()
+                .with_context(|| format!("failed to read the commit of `{name}`"))?
+                .detach()
+        };
+        Ok(Some(Self {
+            repository,
+            root,
+            directories: HashMap::new(),
+        }))
     }
 
-    let commit_spec = format!("{branch_ref}^{{commit}}");
-    let output = git.run(
-        &["rev-parse", "--verify", "--quiet", &commit_spec],
-        Some(repository_path),
-    )?;
-    output.ensure_success()?;
-    let commit = output.stdout_str().trim().to_string();
-    if commit.is_empty() {
-        anyhow::bail!("`{commit_spec}` verified but named no commit");
+    /// The files directly inside `directory` (`""` is the root), as names and
+    /// blobs. Symbolic links are among them, as they are for git; directories and
+    /// submodules are not. Empty when there is no such directory.
+    ///
+    /// The list is held whole, so a directory whose tree is larger than `limit`
+    /// bytes is refused before it is read.
+    pub(crate) fn list(
+        &mut self,
+        directory: &str,
+        limit: u64,
+    ) -> Result<Vec<(BString, gix::ObjectId)>> {
+        let Some(id) = self.directory(directory)? else {
+            return Ok(Vec::new());
+        };
+        let tree = self.tree(id, directory, limit)?;
+        let mut files = Vec::new();
+        for entry in tree.iter() {
+            let entry = entry.with_context(|| format!("failed to read `{directory}`"))?;
+            if entry.mode().is_blob_or_symlink() {
+                files.push((entry.filename().to_owned(), entry.object_id()));
+            }
+        }
+        Ok(files)
     }
-    Ok(Some(commit))
+
+    /// The blob at `path` and its size, or `None` when no file is there. A
+    /// directory or a submodule at `path` is not the file being looked for, and
+    /// lets the reader go on to the next place.
+    pub(crate) fn find(&mut self, path: &str) -> Result<Option<(gix::ObjectId, u64)>> {
+        let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let Some(directory_id) = self.directory(directory)? else {
+            return Ok(None);
+        };
+        match self.entry(directory_id, directory, name)? {
+            Some((mode, id)) if mode.is_blob_or_symlink() => Ok(Some((id, self.size(id)?))),
+            _ => Ok(None),
+        }
+    }
+
+    /// The size of a blob, from its header: to be held against a ceiling before
+    /// [`Self::read`].
+    pub(crate) fn size(&self, blob: gix::ObjectId) -> Result<u64> {
+        Ok(self
+            .repository
+            .find_header(blob)
+            .with_context(|| format!("failed to look up blob {blob}"))?
+            .size())
+    }
+
+    pub(crate) fn read(&self, blob: gix::ObjectId) -> Result<Vec<u8>> {
+        Ok(self
+            .repository
+            .find_blob(blob)
+            .with_context(|| format!("failed to read blob {blob}"))?
+            .take_data())
+    }
+
+    fn directory(&mut self, path: &str) -> Result<Option<gix::ObjectId>> {
+        if path.is_empty() {
+            return Ok(Some(self.root));
+        }
+        if let Some(known) = self.directories.get(path) {
+            return Ok(*known);
+        }
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let found = match self.directory(parent)? {
+            Some(parent_id) => self
+                .entry(parent_id, parent, name)?
+                .filter(|(mode, _)| mode.is_tree())
+                .map(|(_, id)| id),
+            None => None,
+        };
+        self.directories.insert(path.to_string(), found);
+        Ok(found)
+    }
+
+    fn entry(
+        &self,
+        directory: gix::ObjectId,
+        path: &str,
+        name: &str,
+    ) -> Result<Option<(gix::objs::tree::EntryMode, gix::ObjectId)>> {
+        let tree = self.tree(directory, path, PATH_TREE_LIMIT_BYTES)?;
+        for entry in tree.iter() {
+            let entry = entry.with_context(|| format!("failed to read `{path}`"))?;
+            if entry.filename() == name {
+                return Ok(Some((entry.mode(), entry.object_id())));
+            }
+        }
+        Ok(None)
+    }
+
+    fn tree(&self, id: gix::ObjectId, path: &str, limit: u64) -> Result<gix::Tree<'_>> {
+        let size = self
+            .repository
+            .find_header(id)
+            .with_context(|| format!("failed to look up the directory `{path}`"))?
+            .size();
+        if size > limit {
+            return Err(crate::error::invalid_request(format!(
+                "the directory `{path}` has too many entries to be read"
+            )));
+        }
+        self.repository
+            .find_tree(id)
+            .with_context(|| format!("failed to read the directory `{path}`"))
+    }
 }
 
 /// The size git records for the blob at `path`, or `None` when `git_ref` holds

@@ -598,3 +598,53 @@ async fn the_last_administrator_cannot_step_down() {
         false
     );
 }
+
+/// The list used to answer everybody to `?q=`, as if nobody had asked.
+#[tokio::test]
+async fn an_administrator_finds_a_user_by_name_or_address() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let (admin, _) = register_full(&base, "seeker", "root@example.com").await;
+    let (_, ivan) = register_full(&base, "ivan", "first@example.org").await;
+    register_full(&base, "maria", "maria_x@example.com").await;
+    rg_db::ops::user_ops::update_by_id(
+        &db,
+        ivan,
+        Some(Some("Иван Петров".to_string())),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("name the user")
+    .expect("the user exists");
+
+    let find = |query: &'static str| {
+        let request = reqwest::Client::new()
+            .get(format!("{base}/api/v1/admin/users"))
+            .query(&[("q", query), ("per_page", "2")])
+            .bearer_auth(&admin);
+        async move {
+            let response = request.send().await.expect("list users");
+            assert_eq!(response.status(), 200, "{query}");
+            let body: serde_json::Value = response.json().await.expect("a page of users");
+            let mut names: Vec<String> = body["data"]
+                .as_array()
+                .expect("users")
+                .iter()
+                .map(|user| user["username"].as_str().unwrap().to_string())
+                .collect();
+            names.sort();
+            (names, body["pagination"]["total"].as_i64().unwrap())
+        }
+    };
+    assert_eq!(find("IVA").await, (vec!["ivan".to_string()], 1));
+    assert_eq!(find("петров иван").await, (vec!["ivan".to_string()], 1));
+    assert_eq!(find("example.org").await, (vec!["ivan".to_string()], 1));
+    // `_` and `%` stand for themselves.
+    assert_eq!(find("a_x@").await, (vec!["maria".to_string()], 1));
+    assert_eq!(find("%").await, (vec![], 0));
+    assert_eq!(find("nobody").await, (vec![], 0));
+    // The total counts what was found, not the page or the instance.
+    assert_eq!(find("example").await.1, 3);
+    assert_eq!(find("  ").await.1, 3);
+}

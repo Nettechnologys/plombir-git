@@ -5,6 +5,11 @@ use sea_orm::DatabaseConnection;
 
 use rg_db::ops::org_ops;
 
+use crate::audit::{AuditActor, AuditEvent};
+use crate::deletion_recovery::{RecoveryPass, WhenBusy};
+use crate::deletion_request;
+use crate::operation_lock::{self, Subject};
+
 /// An organization's display name and description are one-line fields,
 /// `VARCHAR(255)` on MySQL.
 fn check_org_lengths(display_name: Option<&str>, description: Option<&str>) -> Result<()> {
@@ -42,6 +47,48 @@ pub async fn report_invalid_visibility(db: &DatabaseConnection) {
     }
 }
 
+/// Whether a member holding `role` may bring a repository into `org` — create
+/// it there, fork or transfer it in, import it.
+///
+/// The one place that decides it, for every door and for the clients the API
+/// tells: a new repository takes a name in the organization's namespace, so it
+/// is a right over the organization and not something membership brings along,
+/// unless an owner has said so for this organization.
+pub fn may_create_repositories(org: &rg_db::entities::organization::Model, role: &str) -> bool {
+    may_reuse_addresses(role) || (org.members_can_create_repos && role == "member")
+}
+
+/// Whether a member holding `role` may give a repository a name that still
+/// leads to another one, left behind by a rename or a transfer.
+///
+/// Whoever follows that address arrives at the new repository from then on
+/// (audit finding F6). That is why `members_can_create_repos` does not reach
+/// this far: it hands out free names.
+pub fn may_reuse_addresses(role: &str) -> bool {
+    matches!(role, "owner" | "admin")
+}
+
+fn check_org_role(role: &str) -> Result<()> {
+    if matches!(role, "owner" | "admin" | "member") {
+        Ok(())
+    } else {
+        Err(crate::error::invalid_request(
+            "role must be 'owner', 'admin', or 'member'",
+        ))
+    }
+}
+
+/// Whether `user_id` is a bot, which no organization may be owned by.
+///
+/// Running an organization asks for a signed-in session and nobody signs in as
+/// a bot, so one owned by a bot can be neither managed nor deleted by anybody
+/// (audit finding F11).
+async fn is_bot(db: &DatabaseConnection, user_id: i64) -> Result<bool> {
+    Ok(rg_db::ops::user_ops::find_by_id(db, user_id)
+        .await?
+        .is_some_and(|user| user.is_bot()))
+}
+
 /// Create a new organization.
 pub async fn create_org(
     db: &DatabaseConnection,
@@ -58,6 +105,13 @@ pub async fn create_org(
 
     // Check visibility
     check_org_visibility(visibility)?;
+
+    if is_bot(db, owner_id).await? {
+        return Err(crate::error::forbidden(
+            "a bot cannot own an organization; create it from a person's account and add the bot \
+             as a member",
+        ));
+    }
 
     // The one answer both the pre-read and a losing insert give, so a caller
     // cannot tell which of the two noticed — and so the response code does not
@@ -95,12 +149,12 @@ pub async fn get_org_by_name(
     org_ops::get_org_by_name(db, name).await
 }
 
-/// List organizations for a user.
-pub async fn list_user_orgs(
+/// The organizations a user is a member of, each with the role they hold in it.
+pub async fn list_user_orgs_with_roles(
     db: &DatabaseConnection,
     user_id: i64,
-) -> Result<Vec<rg_db::entities::organization::Model>> {
-    org_ops::list_user_orgs(db, user_id).await
+) -> Result<Vec<(rg_db::entities::organization::Model, String)>> {
+    org_ops::list_user_orgs_with_roles(db, user_id).await
 }
 
 /// Update an organization.
@@ -110,14 +164,22 @@ pub async fn update_org(
     display_name: Option<&str>,
     description: Option<&str>,
     visibility: Option<&str>,
+    members_can_create_repos: Option<bool>,
 ) -> Result<rg_db::entities::organization::Model> {
     check_org_lengths(display_name, description)?;
     if let Some(visibility) = visibility {
         check_org_visibility(visibility)?;
     }
-    org_ops::update_org(db, id, display_name, description, visibility)
-        .await?
-        .ok_or_else(|| crate::error::not_found("organization"))
+    org_ops::update_org(
+        db,
+        id,
+        display_name,
+        description,
+        visibility,
+        members_can_create_repos,
+    )
+    .await?
+    .ok_or_else(|| crate::error::not_found("organization"))
 }
 
 /// Who is asking for an organization to be deleted.
@@ -147,6 +209,13 @@ pub enum OrgDeleteActor {
 /// repository deletion before removing the organization row. Each repository
 /// is individually atomic; if a later one fails, the organization and every
 /// repository not yet retired remain retryable and the request is an error.
+///
+/// A process that dies part-way leaves the claim, and with it the obligation:
+/// `finish_interrupted_org_deletions` takes it up.
+///
+/// `audit` is the line about it in the audit log, which goes in with the
+/// transaction that removes the row, whichever process comes to that
+/// ([`crate::deletion_request`]).
 pub async fn delete_org(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -154,6 +223,7 @@ pub async fn delete_org(
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     id: i64,
     actor: OrgDeleteActor,
+    audit: &AuditEvent,
 ) -> Result<()> {
     let org = org_ops::get_org(db, id)
         .await?
@@ -166,6 +236,40 @@ pub async fn delete_org(
         OrgDeleteActor::Owner(_) | OrgDeleteActor::InstanceAdmin => {}
     }
 
+    // Held until the organization is gone or open again, whatever happens to the
+    // request, so that recovery can tell a deletion under way from a dead one.
+    let subject = Subject::Organization(id);
+    let lock = operation_lock::take(repo_root, subject).await?;
+    lock.scope(async {
+        // One that is claimed already is a deletion a dead process left. It will
+        // be finished in the name of whoever asked for that one.
+        if !org_ops::org_is_active(db, id).await? {
+            return Err(crate::error::not_found("organization"));
+        }
+        deletion_request::keep(repo_root, subject, audit).await?;
+        claim_and_delete_org(
+            db,
+            repo_root,
+            blob_storage,
+            oci_storage,
+            id,
+            &org.name,
+            audit,
+        )
+        .await
+    })
+    .await
+}
+
+async fn claim_and_delete_org(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    id: i64,
+    org_name: &str,
+    audit: &AuditEvent,
+) -> Result<()> {
     // Close the namespace before inventorying it. Two concurrent deletes both
     // passed their gate; this claim is the one statement only one of them can win, and
     // the loser gets the same 404 as a request for an organization that was
@@ -179,30 +283,160 @@ pub async fn delete_org(
     if !org_ops::begin_org_retirement(db, id).await? {
         return Err(crate::error::not_found("organization"));
     }
+    finish_claimed_org_deletion(
+        db,
+        repo_root,
+        blob_storage,
+        oci_storage,
+        id,
+        org_name,
+        audit,
+        WhenBusy::GiveUp,
+    )
+    .await
+}
 
+/// Carry the deletion of a claimed organization to one of its two ends: it is
+/// gone with its storage, or it is open again and the error says why.
+#[allow(clippy::too_many_arguments)]
+async fn finish_claimed_org_deletion(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    id: i64,
+    org_name: &str,
+    audit: &AuditEvent,
+    when_busy: WhenBusy,
+) -> Result<()> {
     if let Err(error) =
-        retire_org_repositories(db, repo_root, blob_storage, oci_storage, id, &org.name).await
+        retire_org_repositories(db, repo_root, blob_storage, oci_storage, id, org_name).await
     {
+        if when_busy == WhenBusy::KeepTheClaim && operation_lock::is_busy(&error) {
+            return Err(error);
+        }
         // The failure is retryable — the organization and every repository not
         // yet retired are exactly where they were — so the namespace has to
         // reopen with them.
-        release_retirement_claim(db, id).await;
+        release_retirement_claim(db, repo_root, id).await;
         return Err(error);
     }
+    crate::repo::service::remove_empty_namespace(repo_root, org_name).await;
 
     // The claim outlives every failure until the row it marks is gone, this one
     // included: a deletion that retired the storage and then could not remove
     // the row would otherwise leave a marked organization with no repositories
     // left, which no retry could ever claim again and no request could reopen.
-    match org_ops::delete_org(db, id).await {
+    match org_ops::delete_org_with_audit(db, id, &audit.entry()).await {
         // Nothing left to release — the row the marker lived on is gone.
-        Ok(true) => Ok(()),
-        Ok(false) => Err(crate::error::not_found("organization")),
+        Ok(deleted) => {
+            deletion_request::forget(repo_root, Subject::Organization(id)).await;
+            if deleted {
+                Ok(())
+            } else {
+                Err(crate::error::not_found("organization"))
+            }
+        }
         Err(error) => {
-            release_retirement_claim(db, id).await;
+            release_retirement_claim(db, repo_root, id).await;
             Err(error)
         }
     }
+}
+
+/// Finish the organization deletions a previous run did not survive: the
+/// organization's side of
+/// [`finish_interrupted_user_deletions`](crate::user::service::finish_interrupted_user_deletions),
+/// on the same terms.
+pub(crate) async fn finish_interrupted_org_deletions(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    pass: &mut RecoveryPass<'_>,
+) -> Result<crate::deletion_recovery::SettledRetirements> {
+    let mut settled = crate::deletion_recovery::SettledRetirements::default();
+    for org in org_ops::list_org_retirements(db).await? {
+        let subject = Subject::Organization(org.id);
+        let Some(lock) = pass.take_claim(subject, &mut settled).await else {
+            continue;
+        };
+        // Read again: whoever held the lock until now may have finished it, and
+        // the database may still be busy with their last commit.
+        match rg_db::read_decided::<rg_db::entities::organization::Entity>(db, org.id).await {
+            Ok(Some(org)) if org.deleted_at.is_some() => {}
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    org_id = org.id,
+                    error = %format!("{error:#}"),
+                    "could not find out whether an interrupted deletion is still wanted; it is \
+                     left claimed for a later pass"
+                );
+                pass.give_up_for_now(subject);
+                settled.failed += 1;
+                continue;
+            }
+        }
+        let nameless = AuditEvent::new(
+            &AuditActor::none(),
+            "org.delete",
+            Some("org"),
+            Some(org.id),
+            Some(&org.name),
+            None,
+            None,
+        );
+        let audit = match deletion_request::read_after_restart(repo_root, subject, nameless).await {
+            Ok(audit) => audit,
+            Err(error) => {
+                tracing::warn!(
+                    org_id = org.id,
+                    error = %format!("{error:#}"),
+                    "could not find out who asked for an interrupted deletion; it is left claimed \
+                     for a later pass"
+                );
+                pass.give_up_for_now(subject);
+                settled.failed += 1;
+                continue;
+            }
+        };
+        let finished = lock
+            .scope(finish_claimed_org_deletion(
+                db,
+                repo_root,
+                blob_storage,
+                oci_storage,
+                org.id,
+                &org.name,
+                &audit,
+                WhenBusy::KeepTheClaim,
+            ))
+            .await;
+        let Err(error) = finished else {
+            settled.finished += 1;
+            continue;
+        };
+        if operation_lock::is_busy(&error) {
+            // One of its repositories is being moved or deleted by somebody
+            // else. The claim stays, for the pass after they are done.
+            settled.retained += 1;
+            continue;
+        }
+        tracing::warn!(
+            org_id = org.id,
+            error = %format!("{error:#}"),
+            "could not finish an organization deletion a previous run did not survive; the \
+             organization is open again and can be deleted anew"
+        );
+        if org_ops::org_is_active(db, org.id).await? {
+            settled.reopened += 1;
+        } else {
+            pass.give_up_for_now(subject);
+            settled.failed += 1;
+        }
+    }
+    Ok(settled)
 }
 
 /// How many times the retirement loop re-reads the organization's repositories
@@ -283,51 +517,123 @@ async fn retire_org_repositories(
 /// can only be reported: the organization stays visible and readable, but no
 /// repository can be created in it until the marker is cleared by hand or by a
 /// retried deletion that succeeds.
-async fn release_retirement_claim(db: &DatabaseConnection, id: i64) {
-    if let Err(error) = org_ops::abort_org_retirement(db, id).await {
-        tracing::error!(
+async fn release_retirement_claim(db: &DatabaseConnection, repo_root: &std::path::Path, id: i64) {
+    match org_ops::abort_org_retirement(db, id).await {
+        Ok(()) => deletion_request::forget(repo_root, Subject::Organization(id)).await,
+        Err(error) => tracing::error!(
             org_id = id,
             error = %format!("{error:#}"),
             "failed to reopen an organization whose deletion was aborted — no repository can be \
              created in it until its `deleted_at` marker is cleared"
-        );
+        ),
     }
 }
 
+/// The refusal both ways of handing a bot the `owner` role give.
+fn bot_owner_refusal() -> anyhow::Error {
+    crate::error::invalid_request("a bot cannot own an organization; give it another role")
+}
+
+pub(crate) fn last_owner_refusal() -> anyhow::Error {
+    crate::error::conflict(
+        "this is the organization's last owner; give the owner role to another person first",
+    )
+}
+
+pub(crate) fn role_needed_refusal(needed: org_ops::RoleNeeded) -> anyhow::Error {
+    crate::error::forbidden(match needed {
+        org_ops::RoleNeeded::Owner => "only organization owners can do this",
+        org_ops::RoleNeeded::AdminOrOwner => "only organization owners and admins can do this",
+    })
+}
+
 /// Add a member to an organization.
+///
+/// Somebody already in it is a conflict that changes nothing: a role is
+/// changed by [`change_org_member_role`], not by adding the member again.
 pub async fn add_org_member(
     db: &DatabaseConnection,
     org_id: i64,
     user_id: i64,
     role: &str,
 ) -> Result<rg_db::entities::organization_member::Model> {
-    if role != "owner" && role != "admin" && role != "member" {
-        return Err(crate::error::invalid_request(
-            "role must be 'owner', 'admin', or 'member'",
-        ));
+    check_org_role(role)?;
+    if role == "owner" && is_bot(db, user_id).await? {
+        return Err(bot_owner_refusal());
     }
-    let member = org_ops::add_org_member(db, org_id, user_id, role).await?;
+    let member = org_ops::add_org_member(db, org_id, user_id, role)
+        .await
+        .map_err(|error| {
+            if rg_db::is_unique_violation_anyhow(&error) {
+                crate::error::conflict("this user is already a member of the organization")
+            } else {
+                error
+            }
+        })?;
     // Org membership grants access across all org repos — flush perm cache.
     crate::repo::service::invalidate_perm_cache_all(db);
     Ok(member)
 }
 
-/// Remove a member from an organization.
+/// Change a member's role, keeping the membership and the team seats.
+///
+/// `from` is the role the caller saw; one that has changed since is a conflict.
+/// `by` is who asks, and [`org_ops::change_org_member_role`] decides whether
+/// they may. Laying down or taking away the last `owner` role is refused the
+/// way removing that member is.
+pub async fn change_org_member_role(
+    db: &DatabaseConnection,
+    org_id: i64,
+    user_id: i64,
+    from: &str,
+    to: &str,
+    by: i64,
+) -> Result<rg_db::entities::organization_member::Model> {
+    check_org_role(to)?;
+    if to == "owner" && is_bot(db, user_id).await? {
+        return Err(bot_owner_refusal());
+    }
+    let member = match org_ops::change_org_member_role(db, org_id, user_id, from, to, by).await? {
+        org_ops::ChangeOrgMemberRoleOutcome::Changed(member) => member,
+        org_ops::ChangeOrgMemberRoleOutcome::NotMember => {
+            return Err(crate::error::not_found("organization member"));
+        }
+        org_ops::ChangeOrgMemberRoleOutcome::LastOwner => return Err(last_owner_refusal()),
+        org_ops::ChangeOrgMemberRoleOutcome::NotAllowed(needed) => {
+            return Err(role_needed_refusal(needed));
+        }
+        org_ops::ChangeOrgMemberRoleOutcome::Stale => {
+            return Err(crate::error::conflict(
+                "the member's role has just been changed by someone else; look again",
+            ));
+        }
+    };
+    crate::repo::service::invalidate_perm_cache_all(db);
+    Ok(member)
+}
+
+/// Remove a member from an organization, on behalf of `by`: the member, or
+/// somebody whose role lets them.
 ///
 /// The last member holding the `owner` role stays, refused as a conflict: the
 /// organization would be left with nobody who may delete it or give the role
 /// to anyone else. See [`org_ops::remove_org_member`] for what else moves.
-pub async fn remove_org_member(db: &DatabaseConnection, org_id: i64, user_id: i64) -> Result<()> {
-    match org_ops::remove_org_member(db, org_id, user_id).await? {
+pub async fn remove_org_member(
+    db: &DatabaseConnection,
+    org_id: i64,
+    user_id: i64,
+    by: i64,
+) -> Result<()> {
+    match org_ops::remove_org_member(db, org_id, user_id, by).await? {
         org_ops::RemoveOrgMemberOutcome::Removed => {}
         org_ops::RemoveOrgMemberOutcome::NotMember => {
             return Err(crate::error::not_found("organization member"));
         }
         org_ops::RemoveOrgMemberOutcome::LastOwner => {
-            return Err(crate::error::conflict(
-                "this is the organization's last owner; give the owner role to another member \
-                 before removing it",
-            ));
+            return Err(last_owner_refusal());
+        }
+        org_ops::RemoveOrgMemberOutcome::NotAllowed(needed) => {
+            return Err(role_needed_refusal(needed));
         }
     }
     crate::repo::service::invalidate_perm_cache_all(db);
@@ -376,7 +682,17 @@ pub async fn create_team(
         check("name", name, MAX_LINE_CHARS)?;
         check_optional("description", description, MAX_LINE_CHARS)?;
     }
-    org_ops::create_team(db, org_id, name, description, permission).await
+    org_ops::create_team(db, org_id, name, description, permission)
+        .await
+        .map_err(|error| {
+            if rg_db::is_unique_violation_anyhow(&error) {
+                crate::error::conflict(format!(
+                    "the organization already has a team named '{name}'"
+                ))
+            } else {
+                error
+            }
+        })
 }
 
 /// List teams for an organization.
@@ -430,6 +746,9 @@ pub async fn add_team_member(
                     crate::error::invalid_request(
                         "add the user to the organization before adding them to a team",
                     )
+                }
+                None if rg_db::is_unique_violation_anyhow(&error) => {
+                    crate::error::conflict("this user is already a member of the team")
                 }
                 None => error,
             },
@@ -491,8 +810,11 @@ pub async fn notify_membership_change(
         .unwrap_or_else(|| "Someone".to_string());
     let org_name = &org.name;
     let title = match (membership, change) {
-        (Membership::Org { role }, AccessChange::Granted | AccessChange::Changed) => {
+        (Membership::Org { role }, AccessChange::Granted) => {
             format!("{actor} added you to {org_name} as {role}")
+        }
+        (Membership::Org { role }, AccessChange::Changed) => {
+            format!("{actor} changed your role in {org_name} to {role}")
         }
         (Membership::Org { .. }, AccessChange::Revoked) => {
             format!("{actor} removed you from {org_name}")
@@ -577,11 +899,11 @@ mod org_retirement_race_tests {
                 uuid::Uuid::new_v4().simple()
             )),
         };
-        let url = format!("sqlite://{}?mode=rwc", temp.path.display());
+        crate::test_support::write_migrated_database(&temp.path).await;
+        let url = format!("sqlite://{}", temp.path.display());
         let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
             .await
             .expect("connect to throwaway database");
-        rg_db::run_migrations(&db).await.expect("run migrations");
         (db, temp)
     }
 
@@ -745,6 +1067,7 @@ mod org_retirement_race_tests {
             &oci_storage_for(&repo_root),
             org_id,
             OrgDeleteActor::Owner(owner_id),
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect_err("a second deletion retired an organization already being retired");
@@ -799,6 +1122,7 @@ mod org_retirement_race_tests {
             ),
             org_id,
             OrgDeleteActor::Owner(owner_id),
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await;
         assert!(
@@ -882,6 +1206,7 @@ mod org_retirement_race_tests {
                     &oci_storage_for(&delete_root),
                     org_id,
                     OrgDeleteActor::Owner(owner_id),
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
             };
@@ -904,7 +1229,11 @@ mod org_retirement_race_tests {
                 assert!(
                     !repo_root.join(format!("{org_name}/moving.git")).exists(),
                     "attempt {attempt}: the deleted organization left the transferred \
-                     repository's Git tree on disk"
+                     repository's Git tree on disk (transfer: {:?})",
+                    transferred
+                        .as_ref()
+                        .map(|repo| repo.id)
+                        .map_err(|e| format!("{e:#}")),
                 );
             }
             // And a transfer that lost must have put the repository back where
@@ -982,6 +1311,7 @@ mod org_retirement_race_tests {
                     &oci_storage_for(&delete_root),
                     org_id,
                     OrgDeleteActor::Owner(owner_id),
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
             };
@@ -1083,6 +1413,7 @@ mod org_retirement_race_tests {
                     &oci_storage_for(&delete_root),
                     org_id,
                     OrgDeleteActor::Owner(owner_id),
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
             };

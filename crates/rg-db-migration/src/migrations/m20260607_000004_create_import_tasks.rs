@@ -6,6 +6,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -121,37 +123,31 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Index: lookup by user
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_import_tasks_user")
-                    .table(ImportTask::Table)
-                    .col(ImportTask::UserId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            ImportTask::Table,
+            "idx_import_tasks_user",
+            Index::create().col(ImportTask::UserId).to_owned(),
+        )
+        .await?;
 
         // Index: lookup by repo
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_import_tasks_repo")
-                    .table(ImportTask::Table)
-                    .col(ImportTask::RepoId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            ImportTask::Table,
+            "idx_import_tasks_repo",
+            Index::create().col(ImportTask::RepoId).to_owned(),
+        )
+        .await?;
 
         // Index: active imports for polling
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_import_tasks_status")
-                    .table(ImportTask::Table)
-                    .col(ImportTask::Status)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            ImportTask::Table,
+            "idx_import_tasks_status",
+            Index::create().col(ImportTask::Status).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

@@ -1,7 +1,10 @@
-use crate::entities::{package, package::Entity as Package};
+use crate::entities::{package, package::Entity as Package, package_registry};
+use crate::exact;
+use crate::package_name_key::package_name_key;
 use sea_orm::*;
 
-/// Create a new package entry.
+/// Create a new package entry. A name the registry has under another spelling
+/// is a unique violation, like the name itself.
 pub async fn create(
     db: &DatabaseConnection,
     registry_id: i64,
@@ -13,12 +16,14 @@ pub async fn create(
 ) -> Result<package::Model, DbErr> {
     use package::ActiveModel;
     let now = chrono::Utc::now();
+    let registry = registry(db, registry_id).await?;
 
     let pkg = ActiveModel {
         id: sea_orm::NotSet,
         package_registry_id: Set(registry_id),
         owner_id: Set(owner_id),
         name: Set(name.to_string()),
+        protocol_name_key: Set(Some(package_name_key(&registry.package_type, name))),
         description: Set(description.map(|s| s.to_string())),
         homepage: Set(homepage.map(|s| s.to_string())),
         repository_url: Set(repository_url.map(|s| s.to_string())),
@@ -31,11 +36,22 @@ pub async fn create(
     pkg.insert(db).await
 }
 
-/// Ensure a package row exists for `(registry_id, name)` (get-or-create).
+async fn registry(
+    db: &DatabaseConnection,
+    registry_id: i64,
+) -> Result<package_registry::Model, DbErr> {
+    package_registry::Entity::find_by_id(registry_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound(format!("package registry {registry_id}")))
+}
+
+/// Ensure the package `name` exists in a registry (get-or-create), under
+/// whatever spelling it was first published.
 ///
 /// Same shape, and same reason, as `package_registry_ops::find_or_create`: the
-/// lookup and the insert are separate statements, and `idx_package_registry_name`
-/// is UNIQUE on `(package_registry_id, name)`. Two CI jobs publishing *different
+/// lookup and the insert are separate statements, and the name's protocol key is
+/// UNIQUE in the registry. Two CI jobs publishing *different
 /// versions of the same new package* — the ordinary case, not an exotic one —
 /// both read `None` and both insert; the loser would get a 5xx on a request
 /// that contradicts nothing.
@@ -54,7 +70,16 @@ pub async fn find_or_create(
     homepage: Option<&str>,
     repository_url: Option<&str>,
 ) -> Result<package::Model, DbErr> {
-    if let Some(existing) = find_by_registry_and_name(db, registry_id, name).await? {
+    let registry = registry(db, registry_id).await?;
+    let found = || async {
+        Ok::<_, DbErr>(
+            find_every_spelling(db, &registry, name)
+                .await?
+                .into_iter()
+                .next(),
+        )
+    };
+    if let Some(existing) = found().await? {
         return Ok(existing);
     }
 
@@ -71,7 +96,7 @@ pub async fn find_or_create(
     {
         Ok(created) => Ok(created),
         Err(error) if crate::is_unique_violation(&error) => {
-            match find_by_registry_and_name(db, registry_id, name).await? {
+            match found().await? {
                 Some(winner) => Ok(winner),
                 // Not there after all, so the collision was on some other
                 // constraint. Report the original failure.
@@ -82,7 +107,7 @@ pub async fn find_or_create(
     }
 }
 
-/// Find a package by registry and name.
+/// Find a package by registry and name, as written.
 pub async fn find_by_registry_and_name(
     db: &DatabaseConnection,
     registry_id: i64,
@@ -90,9 +115,74 @@ pub async fn find_by_registry_and_name(
 ) -> Result<Option<package::Model>, DbErr> {
     Package::find()
         .filter(package::Column::PackageRegistryId.eq(registry_id))
-        .filter(package::Column::Name.eq(name))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package::Column::Name,
+            name,
+        ))
         .one(db)
         .await
+}
+
+/// The package `name` of a registry under every spelling its protocol takes for
+/// the same: the one spelled `name` first, then the one that holds the key,
+/// then the oldest.
+///
+/// More than one only where the registry had several before names had keys; see
+/// [`package::Model::protocol_name_key`].
+pub async fn find_every_spelling(
+    db: &DatabaseConnection,
+    registry: &package_registry::Model,
+    name: &str,
+) -> Result<Vec<package::Model>, DbErr> {
+    let key = package_name_key(&registry.package_type, name);
+    let mut found: Vec<package::Model> = Package::find()
+        .filter(package::Column::PackageRegistryId.eq(registry.id))
+        .filter(
+            Condition::any()
+                .add(exact::eq(
+                    db.get_database_backend(),
+                    package::Column::ProtocolNameKey,
+                    &key,
+                ))
+                .add(package::Column::ProtocolNameKey.is_null()),
+        )
+        .all(db)
+        .await?;
+    found.retain(|package| {
+        package.protocol_name_key.is_some()
+            || package_name_key(&registry.package_type, &package.name) == key
+    });
+    found.sort_by_key(|package| {
+        (
+            package.name != name,
+            package.protocol_name_key.is_none(),
+            package.id,
+        )
+    });
+    Ok(found)
+}
+
+/// Take a package's row for the rest of `transaction`.
+///
+/// What clients are told about a package is spread over its versions, their
+/// files and its tags. Whatever changes one of them takes this row first, so a
+/// transaction that has it reads the package as it will be when it commits.
+///
+/// It is an `UPDATE` rather than a `SELECT .. FOR UPDATE`, which SQLite does
+/// not have: as the first statement it takes SQLite's writer slot before
+/// anything is read, and on MySQL it comes before the snapshot of the reads.
+/// A package that is gone is left for those reads to find.
+pub async fn lock(transaction: &DatabaseTransaction, id: i64) -> Result<(), DbErr> {
+    Package::update_many()
+        .col_expr(
+            package::Column::UpdatedAt,
+            sea_query::Expr::col(package::Column::UpdatedAt).into(),
+        )
+        .filter(package::Column::Id.eq(id))
+        .exec(transaction)
+        .await?;
+    Ok(())
 }
 
 /// Refresh the package-level metadata carried by a newly published version.

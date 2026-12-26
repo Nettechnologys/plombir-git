@@ -11,10 +11,8 @@
 //! event; editing it rewrites that copy and deleting it removes the event, or a
 //! secret taken down from the comment would still be read from the timeline.
 //!
-//! Deleting a comment or an issue removes the attachments uploaded into it
-//! first, through [`crate::attachment::delete_attachment`]: the attachment rows
-//! would go with their parent by foreign key, and the stored files with them
-//! would be left behind with nothing that can find them again.
+//! The attachments go with what they were uploaded into, their files last: see
+//! `crate::attachment::Removal`.
 
 use anyhow::Result;
 use sea_orm::DatabaseConnection;
@@ -24,7 +22,7 @@ use rg_db::entities::issue_comment::Model as IssueComment;
 use rg_db::entities::pull_request::Model as PullRequest;
 use rg_db::entities::review_comment::Model as ReviewComment;
 
-use crate::attachment::AttachmentTarget;
+use crate::attachment::Removal;
 use crate::blob_storage::BlobStorage;
 
 /// Who is acting on a comment.
@@ -115,14 +113,18 @@ pub async fn delete_issue_comment(
 ) -> Result<IssueComment> {
     let comment = issue_comment_in(db, repo_id, comment_id).await?;
     moderator.may_change(comment.author_id, "comment")?;
-    let target = AttachmentTarget::IssueComment(comment.id);
-    for attachment in
-        rg_db::ops::attachment_ops::list_by_issue_comment(db, repo_id, comment.id).await?
-    {
-        crate::attachment::delete_attachment(db, storage, repo_id, target, attachment.id).await?;
-    }
-    if !rg_db::ops::issue_comment_ops::delete_by_id(db, comment.id).await? {
-        return Err(crate::error::not_found("comment"));
+    let removal = Removal::declare(
+        db,
+        storage,
+        rg_db::ops::attachment_ops::in_issue_comment(comment.id),
+    )
+    .await?;
+    match rg_db::ops::issue_comment_ops::delete_with_attachments(db, comment.id).await? {
+        Some(blob_keys) => removal.finish(blob_keys).await,
+        None => {
+            removal.withdraw().await;
+            return Err(crate::error::not_found("comment"));
+        }
     }
     Ok(comment)
 }
@@ -161,21 +163,28 @@ pub async fn delete_review_comment(
     comment_id: i64,
     moderator: Moderator,
 ) -> Result<ReviewComment> {
+    use rg_db::ops::review_comment_ops::ReviewCommentDeletion;
+
     let comment = review_comment_in(db, repo_id, number, comment_id).await?;
     moderator.may_change(comment.author_id, "comment")?;
-    if rg_db::ops::review_comment_ops::has_replies(db, comment.id).await? {
-        return Err(crate::error::conflict(
-            "this comment opens a thread others replied to; delete the replies first",
-        ));
-    }
-    let target = AttachmentTarget::ReviewComment(comment.id);
-    for attachment in
-        rg_db::ops::attachment_ops::list_by_review_comment(db, repo_id, comment.id).await?
-    {
-        crate::attachment::delete_attachment(db, storage, repo_id, target, attachment.id).await?;
-    }
-    if !rg_db::ops::review_comment_ops::delete_by_id(db, comment.id).await? {
-        return Err(crate::error::not_found("comment"));
+    let removal = Removal::declare(
+        db,
+        storage,
+        rg_db::ops::attachment_ops::in_review_comment(comment.id),
+    )
+    .await?;
+    match rg_db::ops::review_comment_ops::delete_with_attachments(db, comment.id).await? {
+        ReviewCommentDeletion::Deleted { blob_keys } => removal.finish(blob_keys).await,
+        ReviewCommentDeletion::Gone => {
+            removal.withdraw().await;
+            return Err(crate::error::not_found("comment"));
+        }
+        ReviewCommentDeletion::HasReplies => {
+            removal.withdraw().await;
+            return Err(crate::error::conflict(
+                "this comment opens a thread others replied to; delete the replies first",
+            ));
+        }
     }
     // And the timeline events that copied its text.
     let events = rg_db::ops::pr_event_ops::ids_for_comment(db, comment.pr_id, comment.id).await?;
@@ -196,19 +205,8 @@ pub async fn delete_issue(
     let issue = rg_db::ops::issue_ops::find_by_repo_and_number(db, repo_id, number)
         .await?
         .ok_or_else(|| crate::error::not_found("issue"))?;
-    for comment in rg_db::ops::issue_comment_ops::list_by_issue(db, issue.id).await? {
-        let target = AttachmentTarget::IssueComment(comment.id);
-        for attachment in
-            rg_db::ops::attachment_ops::list_by_issue_comment(db, repo_id, comment.id).await?
-        {
-            crate::attachment::delete_attachment(db, storage, repo_id, target, attachment.id)
-                .await?;
-        }
-    }
-    let target = AttachmentTarget::Issue(issue.id);
-    for attachment in rg_db::ops::attachment_ops::list_by_issue(db, repo_id, issue.id).await? {
-        crate::attachment::delete_attachment(db, storage, repo_id, target, attachment.id).await?;
-    }
+    let removal =
+        Removal::declare(db, storage, rg_db::ops::attachment_ops::in_issue(issue.id)).await?;
     // Spent before the row goes: if the delete then fails the number is
     // merely skipped, never handed to the next issue while links to this one
     // still exist.
@@ -219,8 +217,12 @@ pub async fn delete_issue(
         issue.number,
     )
     .await?;
-    if !rg_db::ops::issue_ops::delete_by_id(db, issue.id).await? {
-        return Err(crate::error::not_found("issue"));
+    match rg_db::ops::issue_ops::delete_with_attachments(db, issue.id).await? {
+        Some(blob_keys) => removal.finish(blob_keys).await,
+        None => {
+            removal.withdraw().await;
+            return Err(crate::error::not_found("issue"));
+        }
     }
     // Notifications and subscriptions point at the issue by a polymorphic
     // subject, which no foreign key can follow.
@@ -237,6 +239,14 @@ pub async fn delete_issue(
 const MERGED_PR_IS_NOT_DELETABLE: &str =
     "a merged pull request is the record of commits in its base branch and cannot be deleted";
 
+/// What became of a pull request that was to be deleted.
+pub enum PullRequestRemoval {
+    Deleted(Box<PullRequest>),
+    /// It was merged after all, and its row says so now. The merge's hooks may
+    /// never have run.
+    Merged(Box<crate::pull_request::MergeResult>),
+}
+
 /// Delete pull request `number` of `repository` with everything in it — review
 /// comments, reviews, reviewer requests, its timeline, attachments, a pending
 /// merge-queue entry, notifications and subscriptions — and cancel the CI it
@@ -246,29 +256,44 @@ const MERGED_PR_IS_NOT_DELETABLE: &str =
 /// Only an `open` or `closed` pull request goes. A merged one is the record of
 /// commits that are now in its base branch, and one being merged — by hand or
 /// by the queue — is about to be: both are a conflict, not a missing resource.
-/// The final state check happens under the row lock in the deleting
-/// transaction, so a merge that wins the race keeps its record.
+/// The lock of its merge is held from before the state is read to the end, so no
+/// merge begins meanwhile. No lock is waited for, so the merge queue, which asks
+/// for this one while it holds its own, cannot block it. The deleting transaction
+/// looks at the state once more, for servers that know nothing of the lock.
 ///
-/// The server keeps no git ref of its own per pull request — `refs/pull/N/head`
-/// is only the name its pipelines are recorded under, and the namespace is
-/// reserved against pushes — so the one ref to remove is a queued entry's
-/// `refs/merge-queue/<id>`, which cancelling the entry does.
+/// Two kinds of refs go with it: a queued entry's `refs/merge-queue/<id>`, which
+/// cancelling the entry removes, and the ones that keep its commits
+/// ([`crate::pull_request::held_commits`]), removed once the row is gone.
+/// `refs/pull/N/head` is only the name its pipelines are recorded under.
 pub async fn delete_pull_request(
-    db: &DatabaseConnection,
+    db: &impl crate::db::DbPools,
     storage: &dyn BlobStorage,
     repo_root: &std::path::Path,
     repository: &rg_db::entities::repository::Model,
     number: i64,
     actor_id: i64,
-) -> Result<PullRequest> {
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+) -> Result<PullRequestRemoval> {
     use crate::pull_request::merge_queue::{self, CancelOutcome};
+    use crate::pull_request::StateChange;
     use rg_db::ops::pull_request_ops::PrDeletion;
 
-    let repo_id = repository.id;
-    let pr = rg_db::ops::pull_request_ops::find_by_repo_and_number(db, repo_id, number)
+    let pools = db.owned();
+    let db = db.read();
+    let pr = rg_db::ops::pull_request_ops::find_by_repo_and_number(db, repository.id, number)
         .await?
         .ok_or_else(|| crate::error::not_found("pull request"))?;
-    if pr.state != "open" && pr.state != "closed" {
+    let no_merge =
+        match crate::pull_request::begin_state_change(&pools, repo_root, pr.id, delivery_tracker)
+            .await?
+        {
+            StateChange::Allowed(lock) => lock,
+            StateChange::Merged(merged) => return Ok(PullRequestRemoval::Merged(merged)),
+        };
+    let pr = rg_db::ops::pull_request_ops::find_by_id(db, pr.id)
+        .await?
+        .ok_or_else(|| crate::error::not_found("pull request"))?;
+    if pr.was_merged() || (pr.state != "open" && pr.state != "closed") {
         return Err(crate::error::conflict(MERGED_PR_IS_NOT_DELETABLE));
     }
     if merge_queue::cancel(db, repo_root, repository, &pr, actor_id).await?
@@ -280,32 +305,35 @@ pub async fn delete_pull_request(
     }
     crate::pull_request::ci::cancel_pull_request_ci(db, &pr, "the pull request was deleted").await;
 
-    for comment in rg_db::ops::review_comment_ops::list_by_pr(db, pr.id).await? {
-        let target = AttachmentTarget::ReviewComment(comment.id);
-        for attachment in
-            rg_db::ops::attachment_ops::list_by_review_comment(db, repo_id, comment.id).await?
-        {
-            crate::attachment::delete_attachment(db, storage, repo_id, target, attachment.id)
-                .await?;
-        }
-    }
-    let target = AttachmentTarget::PullRequest(pr.id);
-    for attachment in rg_db::ops::attachment_ops::list_by_pull_request(db, repo_id, pr.id).await? {
-        crate::attachment::delete_attachment(db, storage, repo_id, target, attachment.id).await?;
-    }
-
+    let namespace =
+        crate::repo::service::repository_namespace_name(db, repository.owner_id, repository.org_id)
+            .await?;
+    let repo_path = repo_root.join(format!("{namespace}/{}.git", repository.name));
+    let removal = Removal::declare(
+        db,
+        storage,
+        rg_db::ops::attachment_ops::in_pull_request(pr.id),
+    )
+    .await?;
     match rg_db::ops::pull_request_ops::delete_with_dependents(db, pr.id).await? {
-        PrDeletion::Deleted => {}
-        PrDeletion::Gone => return Err(crate::error::not_found("pull request")),
+        PrDeletion::Deleted { blob_keys } => removal.finish(blob_keys).await,
+        PrDeletion::Gone => {
+            removal.withdraw().await;
+            return Err(crate::error::not_found("pull request"));
+        }
         PrDeletion::Refused { .. } => {
-            return Err(crate::error::conflict(MERGED_PR_IS_NOT_DELETABLE))
+            removal.withdraw().await;
+            return Err(crate::error::conflict(MERGED_PR_IS_NOT_DELETABLE));
         }
     }
+    no_merge
+        .scope(crate::pull_request::held_commits::forget(&repo_path, pr.id))
+        .await;
     crate::notification::thread::forget_subject(
         db,
         crate::notification::thread::SubjectKind::PullRequest,
         pr.id,
     )
     .await?;
-    Ok(pr)
+    Ok(PullRequestRemoval::Deleted(Box::new(pr)))
 }

@@ -1,5 +1,7 @@
 //! Database operations for repositories.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use chrono::Utc;
 use sea_orm::{
@@ -19,6 +21,7 @@ use crate::entities::{
     package, package_file, package_registry, package_version, repository_transfer_lease, runner,
     user,
 };
+use crate::namespace_locks::{lock_accounts, lock_organizations};
 
 /// Count non-deleted repositories — backs the `plombir_git_repositories` gauge.
 pub async fn count_non_deleted(db: &DatabaseConnection) -> Result<u64> {
@@ -65,6 +68,23 @@ pub async fn list_schedulable_after(
         .context("db: list live repositories")
 }
 
+/// The live repositories with an id above `after_id`, mirrors included, in
+/// pages of `limit`.
+pub async fn list_live_after(
+    db: &DatabaseConnection,
+    after_id: i64,
+    limit: u64,
+) -> Result<Vec<Repo>> {
+    RepoEntity::find()
+        .filter(repository::Column::DeletedAt.is_null())
+        .filter(repository::Column::Id.gt(after_id))
+        .order_by_asc(repository::Column::Id)
+        .limit(limit)
+        .all(db)
+        .await
+        .context("db: list live repositories")
+}
+
 /// Find a non-deleted repository by ID.
 pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Repo>> {
     RepoEntity::find_by_id(id)
@@ -74,18 +94,35 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Repo>
         .context("db: find repo by id")
 }
 
-/// The live repositories among `ids`, in one query. An id that matches
-/// nothing, or a soft-deleted repository, is simply absent.
-pub async fn find_by_ids(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<Repo>> {
+/// What a repository that is already deleted was forked from, while its row is
+/// still there to say. `None` also when it is not.
+pub async fn origin_of_retired(db: &DatabaseConnection, id: i64) -> Result<Option<i64>> {
+    Ok(RepoEntity::find_by_id(id)
+        .filter(repository::Column::DeletedAt.is_not_null())
+        .one(db)
+        .await
+        .context("db: find the origin of a deleted repo")?
+        .and_then(|repo| repo.origin_repo_id))
+}
+
+/// The repositories among `ids` that are not deleted and that `viewer_id` may
+/// read, in no particular order — for a listing of rows that outlive the
+/// reader's access to what they name.
+pub async fn find_by_ids_visible_to(
+    db: &DatabaseConnection,
+    ids: &[i64],
+    viewer_id: Option<i64>,
+) -> Result<Vec<Repo>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     RepoEntity::find()
         .filter(repository::Column::Id.is_in(ids.iter().copied()))
         .filter(repository::Column::DeletedAt.is_null())
+        .filter(visible_to(viewer_id))
         .all(db)
         .await
-        .context("db: find repos by id")
+        .context("db: find visible repos by id")
 }
 
 /// Find a repo in a user's **personal** namespace — `owner_id` *and* no
@@ -252,6 +289,35 @@ pub async fn find_by_org_and_name(
         .await
         .context("db: find repo by org and name")?;
     Ok(exactly_named(candidates, name))
+}
+
+/// The live repository `name` of one namespace, as [`find_by_org_and_name`] and
+/// [`find_personal_by_owner_and_name`] find it, once every transaction that may
+/// be creating it is decided ([`crate::find_decided`]).
+pub async fn find_decided_in_namespace(
+    db: &DatabaseConnection,
+    owner_id: i64,
+    org_id: Option<i64>,
+    name: &str,
+) -> Result<Option<Repo>> {
+    let namespace = match org_id {
+        Some(org_id) => Condition::all().add(repository::Column::OrgId.eq(org_id)),
+        None => Condition::all()
+            .add(repository::Column::OwnerId.eq(owner_id))
+            .add(repository::Column::OrgId.is_null()),
+    };
+    // For the wait only. What it finds can be spelled in another case.
+    crate::find_decided::<RepoEntity>(
+        db,
+        namespace
+            .add(repository::Column::Name.eq(name))
+            .add(repository::Column::DeletedAt.is_null()),
+    )
+    .await?;
+    match org_id {
+        Some(org_id) => find_by_org_and_name(db, org_id, name).await,
+        None => find_personal_by_owner_and_name(db, owner_id, name).await,
+    }
 }
 
 /// The live repository of one namespace whose name is `name` in any case —
@@ -495,6 +561,36 @@ pub async fn list_non_ascii_names(db: &DatabaseConnection) -> Result<Vec<(String
 /// rename or transfer is released in the same transaction: the new repository
 /// owns the address now (card_e83bf21a5e5b).
 pub async fn create(db: &DatabaseConnection, model: RepoActiveModel) -> Result<Repo> {
+    create_with_lfs_objects(db, model, Vec::new()).await
+}
+
+/// [`create`] a repository together with the LFS objects it already stores,
+/// as `(oid, size)`. Nobody can find the repository without all of them, so
+/// nobody can fork it, or pull from it, half filled (card_a4d189b0974c).
+///
+/// `owner_id` of a repository in an organization is the owner the organization
+/// names when the row is written, whatever the caller put there: that account
+/// may have left, and its repositories been handed over, since the caller
+/// looked (card_8f62efb07651). Whoever goes on with the repository takes the
+/// owner from the row that is returned.
+///
+/// An error that is not [`crate::CommitOutcomeUnknown`] leaves no row.
+pub async fn create_with_lfs_objects(
+    db: &DatabaseConnection,
+    model: RepoActiveModel,
+    objects: Vec<(String, i64)>,
+) -> Result<Repo> {
+    crate::contention::retry_transaction("create a repository", || {
+        create_once(db, model.clone(), objects.clone())
+    })
+    .await
+}
+
+async fn create_once(
+    db: &DatabaseConnection,
+    mut model: RepoActiveModel,
+    objects: Vec<(String, i64)>,
+) -> Result<Repo> {
     let address = match (&model.owner_id, &model.org_id, &model.name) {
         (ActiveValue::Set(owner_id), org_id, ActiveValue::Set(name)) => {
             let org_id = match org_id {
@@ -509,13 +605,24 @@ pub async fn create(db: &DatabaseConnection, model: RepoActiveModel) -> Result<R
         _ => None,
     };
     let transaction = db.begin().await.context("db: begin create repo")?;
-    if let Some((namespace, name)) = address {
-        crate::ops::repo_redirect_ops::release(&transaction, namespace, &name).await?;
+    // The organization before the account it names, so that a handover is either
+    // over and seen here or finds this row.
+    if let ActiveValue::Set(Some(org_id)) = model.org_id {
+        super::org_ops::lock_org(&transaction, org_id).await?;
+        if let Some(org) = super::org_ops::recorded_owner(&transaction, org_id).await? {
+            model.owner_id = Set(org);
+        }
     }
+    // The row next: it takes the owner's account through its foreign key, and
+    // a transfer to the same address holds that account when it comes for the
+    // redirect ([`crate::namespace_locks`]).
     let repo = model
         .insert(&transaction)
         .await
         .context("db: create repo")?;
+    if let Some((namespace, name)) = address {
+        crate::ops::repo_redirect_ops::release(&transaction, namespace, &name).await?;
+    }
     if let Some(source_id) = repo.origin_repo_id {
         if RepoEntity::find_by_id(source_id)
             .one(&transaction)
@@ -532,10 +639,23 @@ pub async fn create(db: &DatabaseConnection, model: RepoActiveModel) -> Result<R
             .await?;
         }
     }
-    transaction
-        .commit()
-        .await
-        .context("db: commit create repo")?;
+    let now = chrono::Utc::now();
+    let objects = objects
+        .into_iter()
+        .map(|(oid, size)| crate::entities::lfs_object::ActiveModel {
+            id: ActiveValue::NotSet,
+            repo_id: ActiveValue::Set(repo.id),
+            oid: ActiveValue::Set(oid),
+            size: ActiveValue::Set(size),
+            uploaded: ActiveValue::Set(true),
+            created_at: ActiveValue::Set(now),
+            publisher_token: ActiveValue::Set(None),
+            publisher_since: ActiveValue::Set(None),
+            last_claimed_at: ActiveValue::Set(None),
+        })
+        .collect();
+    super::lfs_object_ops::insert_many(&transaction, objects).await?;
+    crate::commit_transaction(transaction, "db: commit create repo").await?;
     Ok(repo)
 }
 
@@ -569,6 +689,18 @@ pub async fn set_default_branch(db: &DatabaseConnection, id: i64, branch: &str) 
 /// Returns whether a live row was updated — `false` means the repository was
 /// deleted underneath the caller.
 pub async fn update_settings(
+    db: &DatabaseConnection,
+    id: i64,
+    description: Option<Option<String>>,
+    is_private: Option<bool>,
+) -> Result<bool> {
+    crate::contention::retry_transaction("change repository settings", || {
+        update_settings_once(db, id, description.clone(), is_private)
+    })
+    .await
+}
+
+async fn update_settings_once(
     db: &DatabaseConnection,
     id: i64,
     description: Option<Option<String>>,
@@ -628,6 +760,27 @@ pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Take back what [`create_with_lfs_objects`] wrote. No foreign key ties the
+/// objects to the repository, so they are named here.
+pub async fn delete_with_lfs_objects(db: &DatabaseConnection, id: i64) -> Result<()> {
+    use crate::entities::lfs_object;
+
+    let transaction = db.begin().await.context("db: begin undo create repo")?;
+    lfs_object::Entity::delete_many()
+        .filter(lfs_object::Column::RepoId.eq(id))
+        .exec(&transaction)
+        .await
+        .context("db: delete the LFS objects of a repo")?;
+    RepoEntity::delete_by_id(id)
+        .exec(&transaction)
+        .await
+        .context("db: delete repo")?;
+    transaction
+        .commit()
+        .await
+        .context("db: commit undo create repo")
+}
+
 /// Whether the guarded soft-delete committed, or found a writer whose bytes it
 /// would have orphaned.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -671,6 +824,32 @@ pub async fn soft_delete_unless_mirror_syncing(
     db: &DatabaseConnection,
     id: i64,
     stale_before: DateTimeUtc,
+) -> Result<RepositoryRetirement> {
+    crate::contention::retry_transaction("retire a repository", || {
+        soft_delete_unless_mirror_syncing_once(db, id, stale_before, None)
+    })
+    .await
+}
+
+/// [`soft_delete_unless_mirror_syncing`] together with the line about it in the
+/// audit log: both, or neither. A deletion that is refused writes no line.
+pub async fn soft_delete_with_audit(
+    db: &DatabaseConnection,
+    id: i64,
+    stale_before: DateTimeUtc,
+    audit: &super::audit_log_ops::AuditEntry,
+) -> Result<RepositoryRetirement> {
+    crate::contention::retry_transaction("retire a repository", || {
+        soft_delete_unless_mirror_syncing_once(db, id, stale_before, Some(audit))
+    })
+    .await
+}
+
+async fn soft_delete_unless_mirror_syncing_once(
+    db: &DatabaseConnection,
+    id: i64,
+    stale_before: DateTimeUtc,
+    audit: Option<&super::audit_log_ops::AuditEntry>,
 ) -> Result<RepositoryRetirement> {
     let transaction = db
         .begin()
@@ -742,6 +921,13 @@ pub async fn soft_delete_unless_mirror_syncing(
         .exec(&transaction)
         .await
         .context("db: retire repository push mirrors")?;
+    // Who pushed what is asked when a pull request is merged, and nothing is
+    // merged into or out of a deleted repository.
+    crate::entities::branch_push::Entity::delete_many()
+        .filter(crate::entities::branch_push::Column::RepositoryId.eq(id))
+        .exec(&transaction)
+        .await
+        .context("db: retire the record of repository pushes")?;
 
     // A soft delete cannot cascade to runners. Return any jobs still owned by
     // one before removing its credential; both writes must roll back with the
@@ -769,6 +955,7 @@ pub async fn soft_delete_unless_mirror_syncing(
         &[],
     )
     .await?;
+    super::audit_log_ops::insert_with(&transaction, audit).await?;
     transaction
         .commit()
         .await
@@ -955,12 +1142,16 @@ pub enum TransferLeaseBid {
 /// while a claim that lands afterwards meets the lease in
 /// `delete_repo`'s quiescence gate and backs off retryably.
 ///
-/// The insert comes first deliberately. SQLite has no row-level `FOR UPDATE`, so
-/// `lock_exclusive` below is a no-op there and the transaction's first *write* is
-/// what acquires its single writer slot — the same ordering
-/// [`transfer_owner`] relies on, and for the same reason: a read followed by a
-/// write leaves a lock-upgrade window in which a retirement can become the
-/// writer and then wait on this transaction's read snapshot.
+/// On PostgreSQL and MySQL the source is locked first: the lease names the
+/// repository, so inserting it locks that row, and a repository comes after its
+/// namespace ([`crate::namespace_locks`]).
+///
+/// On SQLite the insert comes first deliberately. It has no row-level
+/// `FOR UPDATE`, so the transaction's first *write* is what acquires its single
+/// writer slot — the same ordering [`transfer_owner`] relies on, and for the
+/// same reason: a read followed by a write leaves a lock-upgrade window in which
+/// a retirement can become the writer and then wait on this transaction's read
+/// snapshot.
 // Wide by design: the repository, the source lifecycle it verifies, the two
 // namespaces recorded for the operator and the staleness horizon are all inputs
 // to one decision.
@@ -982,6 +1173,12 @@ pub async fn bid_for_transfer_lease(
         .begin()
         .await
         .context("db: begin repository transfer lease bid")?;
+
+    let locked_source = if transaction.get_database_backend() == DatabaseBackend::Sqlite {
+        None
+    } else {
+        Some(locked_source_verdict(&transaction, source_owner_id, source_org_id).await?)
+    };
 
     Lease::insert(repository_transfer_lease::ActiveModel {
         id: NotSet,
@@ -1053,7 +1250,11 @@ pub async fn bid_for_transfer_lease(
         outcome,
         TransferLeaseBid::Granted | TransferLeaseBid::TakenOver
     ) {
-        match locked_source_verdict(&transaction, source_owner_id, source_org_id).await? {
+        let source = match locked_source {
+            Some(source) => source,
+            None => locked_source_verdict(&transaction, source_owner_id, source_org_id).await?,
+        };
+        match source {
             TransferSource::AccountClosed => outcome = TransferLeaseBid::SourceAccountClosed,
             TransferSource::OrganizationClosed => {
                 outcome = TransferLeaseBid::SourceOrganizationClosed
@@ -1101,38 +1302,49 @@ enum TransferSource {
 }
 
 /// Read the source lifecycle under an exclusive lock.
+async fn locked_source_verdict(
+    transaction: &DatabaseTransaction,
+    owner_id: i64,
+    org_id: Option<i64>,
+) -> Result<TransferSource> {
+    let organizations = lock_organizations(transaction, org_id).await?;
+    let accounts = lock_accounts(transaction, source_account(owner_id, org_id)).await?;
+    Ok(source_verdict(owner_id, org_id, &organizations, &accounts))
+}
+
+/// The account a repository is moving out of, if it is not an organization.
+///
+/// An organization's repository names an account too, but its namespace is the
+/// organization, and no account deletion retires it. That account may have left
+/// the organization since the caller read the row, so what became of it says
+/// nothing about the move.
+fn source_account(owner_id: i64, org_id: Option<i64>) -> Option<i64> {
+    org_id.is_none().then_some(owner_id)
+}
+
+/// Judge the source by its locked rows.
 ///
 /// Deliberately keyed on `deleted_at` alone and not on `is_active`, unlike the
 /// destination: deactivation says nothing about whether the namespace still
 /// exists, and the repositories of a merely deactivated account are not storage
 /// anybody is retiring. Only the retirement claim means "these bytes are being
 /// collected by somebody else".
-async fn locked_source_verdict(
-    transaction: &DatabaseTransaction,
+fn source_verdict(
     owner_id: i64,
     org_id: Option<i64>,
-) -> Result<TransferSource> {
-    let owner = user::Entity::find_by_id(owner_id)
-        .lock_exclusive()
-        .one(transaction)
-        .await
-        .context("db: lock repository transfer source account")?;
-    if owner.is_none_or(|owner| owner.deleted_at.is_some()) {
-        return Ok(TransferSource::AccountClosed);
-    }
-
+    organizations: &HashMap<i64, organization::Model>,
+    accounts: &HashMap<i64, user::Model>,
+) -> TransferSource {
     if let Some(org_id) = org_id {
-        let org = organization::Entity::find_by_id(org_id)
-            .lock_exclusive()
-            .one(transaction)
-            .await
-            .context("db: lock repository transfer source organization")?;
-        if org.is_none_or(|org| org.deleted_at.is_some()) {
-            return Ok(TransferSource::OrganizationClosed);
-        }
+        return match organizations.get(&org_id) {
+            Some(org) if org.deleted_at.is_none() => TransferSource::Open,
+            _ => TransferSource::OrganizationClosed,
+        };
     }
-
-    Ok(TransferSource::Open)
+    match accounts.get(&owner_id) {
+        Some(owner) if owner.deleted_at.is_none() => TransferSource::Open,
+        _ => TransferSource::AccountClosed,
+    }
 }
 
 /// Release a transfer lease. Returns whether this token still held it — `false`
@@ -1150,6 +1362,16 @@ pub async fn release_transfer_lease(
         .await
         .context("db: release repository transfer lease")?;
     Ok(released.rows_affected > 0)
+}
+
+/// The transfer leases there are, whoever holds them.
+pub async fn list_transfer_leases(
+    db: &DatabaseConnection,
+) -> Result<Vec<repository_transfer_lease::Model>> {
+    repository_transfer_lease::Entity::find()
+        .all(db)
+        .await
+        .context("db: list repository transfer leases")
 }
 
 /// Whether a repository's storage is being moved right now.
@@ -1184,7 +1406,8 @@ pub enum TransferOwnerOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TransferDestination {
-    Open,
+    /// Open, and the account its repositories name.
+    Open(i64),
     AccountClosed,
     OrganizationClosed,
 }
@@ -1196,11 +1419,6 @@ async fn write_repository_owner(
     org_id: Option<i64>,
     name: &str,
 ) -> Result<Repo> {
-    // This must be the first statement on SQLite: an UPDATE acquires its one
-    // writer slot immediately. A SELECT followed by UPDATE leaves a lock-upgrade
-    // window where retirement can become the writer and then wait for this
-    // transaction's read snapshot to close while this transaction waits for
-    // retirement — resolved only by the busy timeout.
     let updated = RepoEntity::update_many()
         .col_expr(repository::Column::OwnerId, Expr::value(owner_id))
         .col_expr(repository::Column::OrgId, Expr::value(org_id))
@@ -1224,15 +1442,15 @@ async fn write_repository_owner(
 /// Lock both lifecycle ends of a transfer and report whether each still admits
 /// it.
 ///
-/// PostgreSQL/MySQL render these reads as `SELECT .. FOR UPDATE`, serializing
-/// them with the retirement claims. SQLite omits that clause, so its caller
-/// first performs the repository update and thereby becomes the database's
-/// sole writer before reaching this check.
+/// PostgreSQL/MySQL lock the rows, serializing this with the retirement claims
+/// and with every change of an organization's membership, in the order
+/// [`crate::namespace_locks`] states. SQLite locks nothing here, so its caller
+/// writes first and thereby becomes the database's sole writer before reaching
+/// this check.
 ///
-/// Rows are taken in ascending id order, accounts before organizations, and
-/// every row is taken before any verdict is formed. Deciding one end and then
-/// locking the other would let two transfers moving repositories in opposite
-/// directions take the same two account rows in opposite orders and deadlock.
+/// `destination_owner_id` is what the caller read. For an organization the
+/// account its row names under the lock takes its place: the one that was read
+/// may have left since.
 async fn lock_transfer_lifecycles(
     transaction: &DatabaseTransaction,
     source_owner_id: i64,
@@ -1240,64 +1458,60 @@ async fn lock_transfer_lifecycles(
     destination_owner_id: i64,
     destination_org_id: Option<i64>,
 ) -> Result<(TransferDestination, TransferSource)> {
-    let mut user_ids = vec![source_owner_id, destination_owner_id];
-    user_ids.sort_unstable();
-    user_ids.dedup();
-    let mut users = std::collections::HashMap::new();
-    for id in user_ids {
-        let locked = user::Entity::find_by_id(id)
-            .lock_exclusive()
-            .one(transaction)
-            .await
-            .context("db: lock a repository transfer lifecycle account")?;
-        users.insert(id, locked);
-    }
-
-    let mut org_ids: Vec<i64> = [source_org_id, destination_org_id]
-        .into_iter()
-        .flatten()
-        .collect();
-    org_ids.sort_unstable();
-    org_ids.dedup();
-    let mut orgs = std::collections::HashMap::new();
-    for id in org_ids {
-        let locked = organization::Entity::find_by_id(id)
-            .lock_exclusive()
-            .one(transaction)
-            .await
-            .context("db: lock a repository transfer lifecycle organization")?;
-        orgs.insert(id, locked);
-    }
-
-    let account = |id: &i64| users.get(id).and_then(Option::as_ref);
-    let organization = |id: &i64| orgs.get(id).and_then(Option::as_ref);
-
-    let destination = if !account(&destination_owner_id)
-        .is_some_and(|owner| owner.is_active && owner.deleted_at.is_none())
-    {
-        TransferDestination::AccountClosed
-    } else if destination_org_id.is_some_and(|org_id| {
-        !organization(&org_id)
-            .is_some_and(|org| org.owner_id == destination_owner_id && org.deleted_at.is_none())
-    }) {
-        TransferDestination::OrganizationClosed
-    } else {
-        TransferDestination::Open
+    let organizations = lock_organizations(
+        transaction,
+        source_org_id.into_iter().chain(destination_org_id),
+    )
+    .await?;
+    let destination_owner = match destination_org_id {
+        None => Some(destination_owner_id),
+        Some(org_id) => organizations
+            .get(&org_id)
+            .filter(|org| org.deleted_at.is_none())
+            .map(|org| org.owner_id),
     };
+    let accounts = lock_accounts(
+        transaction,
+        source_account(source_owner_id, source_org_id)
+            .into_iter()
+            .chain(destination_owner),
+    )
+    .await?;
 
-    // The source is judged on `deleted_at` alone — see [`locked_source_verdict`]
-    // for why `is_active` is the wrong question on this side.
-    let source = if account(&source_owner_id).is_none_or(|owner| owner.deleted_at.is_some()) {
-        TransferSource::AccountClosed
-    } else if source_org_id
-        .is_some_and(|org_id| organization(&org_id).is_none_or(|org| org.deleted_at.is_some()))
-    {
-        TransferSource::OrganizationClosed
-    } else {
-        TransferSource::Open
+    let destination = match destination_owner {
+        None => TransferDestination::OrganizationClosed,
+        Some(id) => match accounts.get(&id) {
+            Some(owner) if owner.is_active && owner.deleted_at.is_none() => {
+                TransferDestination::Open(id)
+            }
+            _ => TransferDestination::AccountClosed,
+        },
     };
-
+    let source = source_verdict(source_owner_id, source_org_id, &organizations, &accounts);
     Ok((destination, source))
+}
+
+/// Where the keys of one registry's objects begin before and after a move, both
+/// ending in `/`.
+///
+/// Taken from the caller and not built here: a key does not spell every name
+/// the way the row does — a leading dot is percent-encoded — and the one place
+/// that knows how is the blob storage in `rg-core`, which moves the bytes by the
+/// same two prefixes. Built from the names here, they pointed the rows of
+/// `.github` at keys that do not exist (F66).
+#[derive(Clone, Copy, Debug)]
+pub struct MovedKeyPrefix<'a> {
+    pub source: &'a str,
+    pub destination: &'a str,
+}
+
+impl MovedKeyPrefix<'_> {
+    /// The key `recorded` becomes, or nothing for a key outside the moved
+    /// prefix.
+    fn moved(&self, recorded: &str) -> Option<String> {
+        let suffix = recorded.strip_prefix(self.source)?;
+        Some(format!("{}{suffix}", self.destination))
+    }
 }
 
 /// Move a repository row and the namespace-bearing metadata of its registries
@@ -1335,6 +1549,8 @@ pub async fn transfer_owner(
     destination_namespace: &str,
     repo_name: &str,
     destination_repo_name: &str,
+    package_keys: MovedKeyPrefix<'_>,
+    oci_keys: MovedKeyPrefix<'_>,
 ) -> Result<TransferOwnerOutcome> {
     let transaction = db.begin().await.context("db: begin repository transfer")?;
 
@@ -1343,26 +1559,23 @@ pub async fn transfer_owner(
     // inventory sees the moved row; if deletion wins, the marker is visible and
     // this transaction changes nothing.
     //
-    // SQLite has no row-level `FOR UPDATE`. Its first write is the lock, so do
-    // the repository update first there. A trigger (or an already-running
-    // retirement) can still mark/remove the destination before this check; in
-    // that case the whole transaction is rolled back, including the owner
-    // update and every trigger side effect.
-    let sqlite = transaction.get_database_backend() == DatabaseBackend::Sqlite;
-    let moved = if sqlite {
-        Some(
-            write_repository_owner(
-                &transaction,
-                repo_id,
-                owner_id,
-                org_id,
-                destination_repo_name,
+    // SQLite has no row-level `FOR UPDATE`. Its first write is the lock, so
+    // write there first, the owner the row already has: the one the caller read
+    // may be deleted by now, and a row cannot name an account that is not there,
+    // however briefly. A SELECT followed by an UPDATE would leave a window where
+    // retirement becomes the writer and then waits for this transaction's read
+    // snapshot to close, while this transaction waits for retirement.
+    if transaction.get_database_backend() == DatabaseBackend::Sqlite {
+        RepoEntity::update_many()
+            .col_expr(
+                repository::Column::OwnerId,
+                Expr::col(repository::Column::OwnerId).into(),
             )
-            .await?,
-        )
-    } else {
-        None
-    };
+            .filter(repository::Column::Id.eq(repo_id))
+            .exec(&transaction)
+            .await
+            .context("db: become the writer before a repository transfer")?;
+    }
     let (admission, source) = lock_transfer_lifecycles(
         &transaction,
         source_owner_id,
@@ -1371,45 +1584,40 @@ pub async fn transfer_owner(
         org_id,
     )
     .await?;
-    let refusal = match (admission, source) {
+    let admitted = match (admission, source) {
         (TransferDestination::AccountClosed, _) => {
-            Some(TransferOwnerOutcome::DestinationAccountClosed)
+            Err(TransferOwnerOutcome::DestinationAccountClosed)
         }
         (TransferDestination::OrganizationClosed, _) => {
-            Some(TransferOwnerOutcome::DestinationOrganizationClosed)
+            Err(TransferOwnerOutcome::DestinationOrganizationClosed)
         }
-        (TransferDestination::Open, TransferSource::AccountClosed) => {
-            Some(TransferOwnerOutcome::SourceAccountClosed)
+        (TransferDestination::Open(_), TransferSource::AccountClosed) => {
+            Err(TransferOwnerOutcome::SourceAccountClosed)
         }
-        (TransferDestination::Open, TransferSource::OrganizationClosed) => {
-            Some(TransferOwnerOutcome::SourceOrganizationClosed)
+        (TransferDestination::Open(_), TransferSource::OrganizationClosed) => {
+            Err(TransferOwnerOutcome::SourceOrganizationClosed)
         }
-        (TransferDestination::Open, TransferSource::Open) => None,
+        (TransferDestination::Open(owner_id), TransferSource::Open) => Ok(owner_id),
     };
-    if let Some(refusal) = refusal {
-        transaction
-            .rollback()
-            .await
-            .context("db: roll back repository transfer across a closed namespace")?;
-        return Ok(refusal);
-    }
-    // Resolve the backend-dependent write order while the transaction can
-    // still roll back. Keeping the row in an Option until after commit made a
-    // violated internal invariant a process panic after the database had
-    // already made the transfer durable.
-    let moved = match moved {
-        Some(moved) => moved,
-        None => {
-            write_repository_owner(
-                &transaction,
-                repo_id,
-                owner_id,
-                org_id,
-                destination_repo_name,
-            )
-            .await?
+    // From here on the owner as the locked rows name it, not as it was read.
+    let owner_id = match admitted {
+        Ok(owner_id) => owner_id,
+        Err(refusal) => {
+            transaction
+                .rollback()
+                .await
+                .context("db: roll back repository transfer across a closed namespace")?;
+            return Ok(refusal);
         }
     };
+    let moved = write_repository_owner(
+        &transaction,
+        repo_id,
+        owner_id,
+        org_id,
+        destination_repo_name,
+    )
+    .await?;
     // The address the repository left leads to it from now on, and the one it
     // took is no longer anyone else's redirect — in the transaction that moves
     // it, so the two can never disagree (card_e83bf21a5e5b).
@@ -1423,9 +1631,6 @@ pub async fn transfer_owner(
     )
     .await?;
 
-    let source_package_prefix = format!("packages/{source_namespace}/{repo_name}/");
-    let destination_package_prefix =
-        format!("packages/{destination_namespace}/{destination_repo_name}/");
     let registries = package_registry::Entity::find()
         .filter(package_registry::Column::RepoId.eq(repo_id))
         .all(&transaction)
@@ -1451,15 +1656,11 @@ pub async fn transfer_owner(
                     .all(&transaction)
                     .await?;
                 for file in files {
-                    let Some(suffix) = file
-                        .storage_path
-                        .strip_prefix(&source_package_prefix)
-                        .map(str::to_owned)
-                    else {
+                    let Some(moved_key) = package_keys.moved(&file.storage_path) else {
                         continue;
                     };
                     let mut active: package_file::ActiveModel = file.into();
-                    active.storage_path = Set(format!("{destination_package_prefix}{suffix}"));
+                    active.storage_path = Set(moved_key);
                     active.update(&transaction).await?;
                 }
             }
@@ -1471,9 +1672,6 @@ pub async fn transfer_owner(
         .one(&transaction)
         .await?
     {
-        let source_oci_prefix = format!("oci/{source_namespace}/{repo_name}/");
-        let destination_oci_prefix =
-            format!("oci/{destination_namespace}/{destination_repo_name}/");
         let oci_repo_id = oci_repo.id;
         let mut active: oci_repository::ActiveModel = oci_repo.into();
         active.namespace = Set(format!("{destination_namespace}/{destination_repo_name}"));
@@ -1486,15 +1684,11 @@ pub async fn transfer_owner(
             .all(&transaction)
             .await?;
         for blob in blobs {
-            let Some(suffix) = blob
-                .storage_path
-                .strip_prefix(&source_oci_prefix)
-                .map(str::to_owned)
-            else {
+            let Some(moved_key) = oci_keys.moved(&blob.storage_path) else {
                 continue;
             };
             let mut active: oci_blob::ActiveModel = blob.into();
-            active.storage_path = Set(format!("{destination_oci_prefix}{suffix}"));
+            active.storage_path = Set(moved_key);
             active.update(&transaction).await?;
         }
     }

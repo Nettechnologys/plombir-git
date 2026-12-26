@@ -1,4 +1,5 @@
 use crate::entities::{npm_dist_tag, npm_dist_tag_set, package_version};
+use crate::exact;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::*;
 
@@ -41,12 +42,16 @@ pub async fn is_initialized(db: &impl ConnectionTrait, package_id: i64) -> Resul
 
 /// Set or move one tag atomically.  Concurrent writers serialize at the
 /// database's `(package_id, tag)` unique key; the last committed write wins.
+///
+/// `false` when the database takes `tag` for another one of the package, as MySQL
+/// does with two that only look the same. The statement has then moved that other
+/// tag, and the caller has to roll its transaction back.
 pub async fn upsert(
     db: &impl ConnectionTrait,
     package_id: i64,
     tag: &str,
     version_id: i64,
-) -> Result<(), DbErr> {
+) -> Result<bool, DbErr> {
     npm_dist_tag::Entity::insert(npm_dist_tag::ActiveModel {
         id: NotSet,
         package_id: Set(package_id),
@@ -64,13 +69,29 @@ pub async fn upsert(
     )
     .exec_without_returning(db)
     .await?;
-    Ok(())
+    if db.get_database_backend() != DbBackend::MySql {
+        return Ok(true);
+    }
+    let set = npm_dist_tag::Entity::find()
+        .filter(npm_dist_tag::Column::PackageId.eq(package_id))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            npm_dist_tag::Column::Tag,
+            tag,
+        ))
+        .one(db)
+        .await?;
+    Ok(set.is_some())
 }
 
 pub async fn delete(db: &impl ConnectionTrait, package_id: i64, tag: &str) -> Result<bool, DbErr> {
     let result = npm_dist_tag::Entity::delete_many()
         .filter(npm_dist_tag::Column::PackageId.eq(package_id))
-        .filter(npm_dist_tag::Column::Tag.eq(tag))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            npm_dist_tag::Column::Tag,
+            tag,
+        ))
         .exec(db)
         .await?;
     Ok(result.rows_affected == 1)

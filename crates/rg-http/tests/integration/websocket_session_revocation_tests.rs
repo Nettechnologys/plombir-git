@@ -20,14 +20,11 @@
 use futures::StreamExt;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::common::ws::handshake_request;
+use crate::common::ws::{handshake_request, stays_open_and_silent, Socket};
 use crate::common::{register_full, spawn_test_app_with_overrides, StateOverrides};
 
 const PASSWORD: &str = "Qz7$wRtm";
 const NEW_PASSWORD: &str = "Nw9#pLqz";
-
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// A notification socket that has greeted its client — so a close afterwards is
 /// the re-check and not a handshake that never worked.
@@ -58,9 +55,7 @@ async fn open_greeted_socket(base: &str, token: &str) -> Socket {
 /// after the revocation is equally good evidence that the re-check hangs up on
 /// everyone.
 async fn stays_open(socket: &mut Socket) -> bool {
-    tokio::time::timeout(std::time::Duration::from_secs(4), socket.next())
-        .await
-        .is_err()
+    stays_open_and_silent(socket, std::time::Duration::from_secs(4)).await
 }
 
 /// Wait for the server to end the socket.

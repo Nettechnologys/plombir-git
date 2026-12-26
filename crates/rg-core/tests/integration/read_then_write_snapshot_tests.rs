@@ -415,3 +415,31 @@ async fn an_agent_profile_save_survives_a_writer_committing_mid_transaction() {
         assert_eq!(stored.max_iterations, max_iterations);
     }
 }
+
+/// card_4a1cd436d0bf: the claim begins with a write to `issues`, whose
+/// full-text index a new connection opens first.
+#[tokio::test]
+async fn a_claim_of_imported_records_waits_for_the_writer() {
+    use rg_core::import::reattribution::{claim, ClaimOutcome, SourceIdentity};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let db = fresh_db(directory.path()).await;
+    let user = account(&db, "claimant").await;
+    let url = format!("sqlite://{}", directory.path().join("test.db").display());
+    let late = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .expect("connect");
+    let identity = SourceIdentity {
+        service: "github",
+        account_id: 7,
+        login: "claimant".into(),
+    };
+
+    let holder = hold_the_write_lock(&db).await;
+    let claimed = claim(&late, user, &[identity], &[1]).await;
+    holder.await.expect("the holding writer");
+    assert_eq!(
+        claimed.expect("the claim must wait for the writer"),
+        ClaimOutcome::default()
+    );
+}

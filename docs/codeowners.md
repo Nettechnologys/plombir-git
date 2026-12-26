@@ -19,8 +19,9 @@ reviews holds nothing up.
 
 **Whose approval counts.** When branch protection requires approvals, an
 approval counts toward that number only if it comes from a person with write
-access to the repository, checked at merge time, who is neither the author nor
-— for a pull request a bot opened — the bot's owner. Approvals from bots, and
+access to the repository, checked at merge time, who took no part in the change:
+who neither opened the pull request nor pushed its commits, and owns no bot that
+did ([the whole list](branch-protection.md#whose-approval-counts)). Approvals from bots, and
 from collaborators who may only read, are shown on the pull request but do not
 count. So an owner named here needs write access for their approval to
 satisfy the rule.

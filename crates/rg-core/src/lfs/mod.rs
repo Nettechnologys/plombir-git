@@ -1,6 +1,8 @@
 //! LFS service — Git Large File Storage: batch API, upload, download, compression.
+pub mod activity;
 pub mod fetch;
 pub mod gc;
+pub(crate) mod hold;
 pub mod locks;
 pub mod pointer;
 pub mod receive;

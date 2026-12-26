@@ -23,13 +23,18 @@ pub async fn cargo_index_config(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((owner, name)): Path<(String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let base_url = match package_base_url(&state, &headers) {
         Ok(url) => url,
         Err(e) => return e.into_response(),
     };
-    let json = rg_core::package_registry::build_cargo_index_config(&base_url, &owner, &name);
+    let json = rg_core::package_registry::build_cargo_index_config(
+        &base_url,
+        &owner,
+        &name,
+        repo.is_private,
+    );
 
     (
         StatusCode::OK,
@@ -56,6 +61,7 @@ pub async fn cargo_index_config(
 /// be confused.
 pub async fn cargo_sparse_index(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     params: axum::extract::RawPathParams,
     CiRead::<Packages> { .. }: CiRead<Packages>,
 ) -> axum::response::Response {
@@ -75,35 +81,43 @@ pub async fn cargo_sparse_index(
         );
     }
 
-    let versions = match rg_core::package_registry::service::list_versions(
-        &state.db, &owner, &name, "cargo", pkg_name,
+    let base_url = match package_base_url(&state, &headers) {
+        Ok(url) => url,
+        Err(e) => return e.into_response(),
+    };
+    let index_url = rg_core::package_registry::cargo_index_url(&base_url, &owner, &name);
+
+    let crates = match rg_core::package_registry::service::list_crate_versions(
+        &state.db, &owner, &name, pkg_name,
     )
     .await
     {
-        Ok(v) => v,
+        Ok(found) => found,
         Err(e) => return package_error_response(e),
     };
-
-    let entries: Vec<rg_core::package_registry::CargoIndexVersion<'_>> = versions
-        .iter()
-        .map(|v| rg_core::package_registry::CargoIndexVersion {
-            version: v.version.as_str(),
-            sha256: v.sha256.as_deref(),
-            yanked: !v.is_install_candidate(),
-            // Dependencies and features live only in the manifest inside the
-            // `.crate`; the adapter lifted them here at publish, and this is
-            // where cargo's resolver reads them back.
-            metadata: v.metadata.as_deref(),
-        })
-        .collect();
 
     // A row this registry cannot read is this registry's failure. Serving the
     // entry anyway would tell cargo the crate has no dependencies — resolution
     // then succeeds on that and the build dies at `unresolved import`.
-    let body = match rg_core::package_registry::build_sparse_index(pkg_name, &entries) {
-        Ok(body) => body,
-        Err(e) => return package_error_response(e),
-    };
+    let mut body = String::new();
+    for (crate_name, versions) in &crates {
+        let entries: Vec<rg_core::package_registry::CargoIndexVersion<'_>> = versions
+            .iter()
+            .map(|v| rg_core::package_registry::CargoIndexVersion {
+                version: v.version.as_str(),
+                sha256: v.sha256.as_deref(),
+                yanked: !v.is_install_candidate(),
+                // Dependencies and features live only in the manifest inside the
+                // `.crate`; the adapter lifted them here at publish, and this is
+                // where cargo's resolver reads them back.
+                metadata: v.metadata.as_deref(),
+            })
+            .collect();
+        match rg_core::package_registry::build_sparse_index(crate_name, &index_url, &entries) {
+            Ok(lines) => body.push_str(&lines),
+            Err(e) => return package_error_response(e),
+        }
+    }
 
     (
         StatusCode::OK,
@@ -308,7 +322,8 @@ pub async fn cargo_publish_new(
             .into_response()
         }
     };
-    let metadata = match inspection {
+    let published_deps = &metadata["deps"];
+    let mut metadata = match inspection {
         Err(error) => {
             return err(
                 StatusCode::BAD_REQUEST,
@@ -327,6 +342,14 @@ pub async fn cargo_publish_new(
                 metadata.name, metadata.version
             ),
         );
+    }
+
+    if let Some(stored) = metadata
+        .protocol_metadata
+        .as_deref()
+        .and_then(|stored| rg_core::package_registry::remember_own_index(stored, published_deps))
+    {
+        metadata.protocol_metadata = Some(stored);
     }
 
     // `publish_package` is bypassed because the identity check above already
@@ -422,7 +445,7 @@ pub(crate) async fn cargo_set_yanked(
         &name,
         "cargo",
         &crate_name,
-        &version,
+        version.as_str().into(),
         yanked,
     )
     .await

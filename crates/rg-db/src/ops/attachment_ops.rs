@@ -8,12 +8,21 @@ use crate::entities::attachment::{
     self, ActiveModel as AttachmentActiveModel, Entity as AttachmentEntity,
     Model as AttachmentModel,
 };
+use crate::entities::{issue_comment, review_comment};
 
+/// Record an attachment. An error that is not [`crate::CommitOutcomeUnknown`]
+/// leaves no row.
 pub async fn create(
     db: &DatabaseConnection,
     model: AttachmentActiveModel,
 ) -> Result<AttachmentModel> {
-    model.insert(db).await.context("db: create attachment")
+    let transaction = db.begin().await.context("db: begin create attachment")?;
+    let created = model
+        .insert(&transaction)
+        .await
+        .context("db: create attachment")?;
+    crate::commit_transaction(transaction, "db: commit create attachment").await?;
+    Ok(created)
 }
 
 /// Read an attachment by its instance-wide primary key.
@@ -41,15 +50,27 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Attac
 /// prove the row absent before deleting an interrupted publication. The blob
 /// key is instance-wide unique and indexed by the attachment migration.
 pub async fn exists_by_blob_key(db: &DatabaseConnection, blob_key: &str) -> Result<bool> {
-    Ok(AttachmentEntity::find()
-        .select_only()
-        .column(attachment::Column::Id)
-        .filter(attachment::Column::BlobKey.eq(blob_key))
-        .into_tuple::<i64>()
-        .one(db)
+    let named = Condition::all().add(attachment::Column::BlobKey.eq(blob_key));
+    Ok(crate::find_decided::<AttachmentEntity>(db, named)
         .await
         .context("db: find attachment by blob key")?
         .is_some())
+}
+
+/// The attachment whose file is kept under `uuid` in repository `repo_id`, once
+/// every transaction that may be changing it is decided. For recovery, which
+/// finds files and asks whose they are.
+pub async fn find_decided(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    uuid: &str,
+) -> Result<Option<AttachmentModel>> {
+    let named = Condition::all()
+        .add(attachment::Column::RepoId.eq(repo_id))
+        .add(attachment::Column::Uuid.eq(uuid));
+    crate::find_decided::<AttachmentEntity>(db, named)
+        .await
+        .context("db: find the attachment of a file")
 }
 
 pub async fn list_by_issue(
@@ -106,6 +127,68 @@ async fn list_for_target(
         .context("db: list attachments for target")
 }
 
+/// The attachments of an issue and of its comments.
+pub fn in_issue(issue_id: i64) -> Condition {
+    let comments = sea_query::Query::select()
+        .column(issue_comment::Column::Id)
+        .from(issue_comment::Entity)
+        .and_where(issue_comment::Column::IssueId.eq(issue_id))
+        .to_owned();
+    Condition::any()
+        .add(attachment::Column::IssueId.eq(issue_id))
+        .add(attachment::Column::IssueCommentId.in_subquery(comments))
+}
+
+/// The attachments of a pull request and of its review comments.
+pub fn in_pull_request(pr_id: i64) -> Condition {
+    let comments = sea_query::Query::select()
+        .column(review_comment::Column::Id)
+        .from(review_comment::Entity)
+        .and_where(review_comment::Column::PrId.eq(pr_id))
+        .to_owned();
+    Condition::any()
+        .add(attachment::Column::PullRequestId.eq(pr_id))
+        .add(attachment::Column::ReviewCommentId.in_subquery(comments))
+}
+
+/// The attachments of one issue comment.
+pub fn in_issue_comment(comment_id: i64) -> Condition {
+    Condition::all().add(attachment::Column::IssueCommentId.eq(comment_id))
+}
+
+/// The attachments of one review comment.
+pub fn in_review_comment(comment_id: i64) -> Condition {
+    Condition::all().add(attachment::Column::ReviewCommentId.eq(comment_id))
+}
+
+/// The keys the files of `these` attachments have in the blob storage.
+pub async fn blob_keys<C: ConnectionTrait>(db: &C, these: Condition) -> Result<Vec<String>> {
+    AttachmentEntity::find()
+        .select_only()
+        .column(attachment::Column::BlobKey)
+        .filter(these)
+        .order_by_asc(attachment::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list the files of attachments")
+}
+
+/// Delete `these` attachments with what they hang on, whose rows the
+/// transaction holds, and return the keys of their files.
+pub(crate) async fn delete_all(
+    transaction: &DatabaseTransaction,
+    these: Condition,
+) -> Result<Vec<String>> {
+    let keys = blob_keys(transaction, these.clone()).await?;
+    AttachmentEntity::delete_many()
+        .filter(these)
+        .exec(transaction)
+        .await
+        .context("db: delete attachments with what they hang on")?;
+    Ok(keys)
+}
+
 pub async fn repo_size(db: &DatabaseConnection, repo_id: i64) -> Result<i64> {
     let (_, bytes) = super::aggregate::count_and_sum(
         db,
@@ -160,9 +243,11 @@ pub async fn increment_download_count(db: &DatabaseConnection, id: i64) -> Resul
 /// `rows_affected` is what stops a route from confirming a deletion that a
 /// concurrent request had already performed.
 pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    let transaction = db.begin().await.context("db: begin delete attachment")?;
     let result = AttachmentEntity::delete_by_id(id)
-        .exec(db)
+        .exec(&transaction)
         .await
         .context("db: delete attachment")?;
+    crate::commit_transaction(transaction, "db: commit delete attachment").await?;
     Ok(result.rows_affected > 0)
 }

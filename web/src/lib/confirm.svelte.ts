@@ -15,6 +15,10 @@ export interface ConfirmRequest {
 	confirmLabel: string;
 	/** `danger` (default) for irreversible actions, `primary` otherwise. */
 	tone?: 'danger' | 'primary';
+	/** What the action touches, one line each. */
+	details?: { title: string; lines: string[] };
+	/** Something the action does along, if left ticked. */
+	option?: { label: string; checked: boolean };
 }
 
 interface PendingConfirm extends ConfirmRequest {
@@ -26,10 +30,14 @@ export interface Confirmer {
 	/** Resolves `true` on the action button, `false` on Cancel, Escape or the backdrop. */
 	ask(request: ConfirmRequest): Promise<boolean>;
 	answer(confirmed: boolean): void;
+	/** Whether `option` of the last question is ticked; `false` when it had none. */
+	readonly optionChecked: boolean;
+	setOption(checked: boolean): void;
 }
 
 export function createConfirmer(): Confirmer {
 	let pending = $state<PendingConfirm | null>(null);
+	let optionChecked = $state(false);
 
 	function answer(confirmed: boolean) {
 		const current = pending;
@@ -46,9 +54,16 @@ export function createConfirmer(): Confirmer {
 			// its caller must not act on an answer the user never gave.
 			answer(false);
 			return new Promise<boolean>((resolve) => {
+				optionChecked = request.option?.checked ?? false;
 				pending = { ...request, resolve };
 			});
 		},
 		answer,
+		get optionChecked() {
+			return optionChecked;
+		},
+		setOption(checked) {
+			optionChecked = checked;
+		},
 	};
 }

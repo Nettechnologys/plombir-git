@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use sea_orm::prelude::DateTimeUtc;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, SimpleExpr};
 use sea_orm::*;
 
 use crate::entities::lfs_object::{self, ActiveModel, Entity as LfsEntity, Model as LfsObject};
@@ -52,26 +52,25 @@ pub async fn list_uploaded_by_repo(
         .context("db: list uploaded LFS objects of a repository")
 }
 
-/// Rows per `INSERT` in [`create_many`]: seven bound columns each stays well
+/// Rows per `INSERT` in [`insert_many`]: seven bound columns each stays well
 /// under SQLite's and PostgreSQL's limits on parameters per statement.
 const CREATE_MANY_CHUNK: usize = 500;
 
-/// Record `models` in one transaction, so a repository ends up with all of
-/// them or none.
-pub async fn create_many(db: &DatabaseConnection, models: Vec<ActiveModel>) -> Result<()> {
-    if models.is_empty() {
-        return Ok(());
-    }
-    let txn = db.begin().await.context("db: begin LFS object batch")?;
+/// Record `models` in the caller's transaction, so a repository ends up with
+/// all of them or none.
+pub(crate) async fn insert_many(
+    transaction: &DatabaseTransaction,
+    models: Vec<ActiveModel>,
+) -> Result<()> {
     let mut models = models.into_iter().peekable();
     while models.peek().is_some() {
         let chunk: Vec<ActiveModel> = models.by_ref().take(CREATE_MANY_CHUNK).collect();
         LfsEntity::insert_many(chunk)
-            .exec(&txn)
+            .exec(transaction)
             .await
             .context("db: insert LFS object batch")?;
     }
-    txn.commit().await.context("db: commit LFS object batch")
+    Ok(())
 }
 
 /// Outcome of a bid for an object's publication lease.
@@ -165,6 +164,68 @@ pub async fn release_publication_lease(
         .await
         .context("db: release LFS publication lease")?;
     Ok(released.rows_affected > 0)
+}
+
+/// What the token of a removal ends with from when its bytes go.
+const REMOVING: &str = "-removing";
+
+/// The token under which the holder of `token` deletes an object's bytes.
+pub fn removing_token(token: &str) -> String {
+    format!("{token}{REMOVING}")
+}
+
+/// Whether the bytes of an object may be gone already, though its row says that
+/// they are stored.
+pub(crate) fn is_removing() -> SimpleExpr {
+    lfs_object::Column::PublisherToken.ends_with(REMOVING)
+}
+
+/// Go from the lease `token` to the one its holder deletes the bytes under,
+/// [`removing_token`], and start its time anew. Returns whether `token` still
+/// held it: `false` means it was taken over, and whoever has it now may be
+/// storing the very bytes the caller is about to delete.
+///
+/// From here on the lease is not simply given back when its holder is gone:
+/// the row would promise bytes that are not there ([`abandon_removal`]).
+pub async fn begin_removal(db: &DatabaseConnection, id: i64, token: &str) -> Result<bool> {
+    let begun = LfsEntity::update_many()
+        .col_expr(
+            lfs_object::Column::PublisherToken,
+            Expr::value(removing_token(token)),
+        )
+        .col_expr(
+            lfs_object::Column::PublisherSince,
+            Expr::value(chrono::Utc::now()),
+        )
+        .filter(lfs_object::Column::Id.eq(id))
+        .filter(lfs_object::Column::PublisherToken.eq(token))
+        .exec(db)
+        .await
+        .context("db: begin the removal of an LFS object")?;
+    Ok(begun.rows_affected > 0)
+}
+
+/// Leave the removal of an object half done: its bytes may be gone or not, so
+/// the row no longer says that they are stored. The next upload stores them, or
+/// finds them, and the next clean-up removes the row. Returns whether `token`,
+/// from [`removing_token`], still held the lease.
+pub async fn abandon_removal(db: &DatabaseConnection, id: i64, token: &str) -> Result<bool> {
+    let abandoned = LfsEntity::update_many()
+        .col_expr(lfs_object::Column::Uploaded, Expr::value(false))
+        .col_expr(
+            lfs_object::Column::PublisherToken,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            lfs_object::Column::PublisherSince,
+            Expr::value(Option::<DateTimeUtc>::None),
+        )
+        .filter(lfs_object::Column::Id.eq(id))
+        .filter(lfs_object::Column::PublisherToken.eq(token))
+        .exec(db)
+        .await
+        .context("db: abandon the removal of an LFS object")?;
+    Ok(abandoned.rows_affected > 0)
 }
 
 /// How many objects of `repo_id` are stored, and how many bytes they declare.
@@ -297,7 +358,7 @@ pub async fn lease_unused_for_removal(
 }
 
 /// Remove object row `id` of `repo_id` once its stored bytes are gone — only
-/// while `token`, from [`lease_unused_for_removal`], still holds its lease.
+/// while `token`, from [`removing_token`], still holds its lease.
 /// Returns whether the row went.
 pub async fn delete_leased(
     db: &DatabaseConnection,
@@ -403,14 +464,51 @@ mod unused_object_tests {
             PublicationLeaseBid::Busy,
             "an upload started publishing an object being removed"
         );
+        assert!(!begin_removal(&db, row.id, "upload").await.unwrap());
+        assert!(begin_removal(&db, row.id, "prune").await.unwrap());
+        assert!(
+            !claim_uploaded(&db, 1, &row.oid, now).await.unwrap(),
+            "a push was told an object whose bytes are going is stored"
+        );
+        let removing = removing_token("prune");
         assert!(!delete_leased(&db, 1, row.id, "upload").await.unwrap());
-        assert!(delete_leased(&db, 1, row.id, "prune").await.unwrap());
+        assert!(delete_leased(&db, 1, row.id, &removing).await.unwrap());
         assert_eq!(
             bid_for_publication_lease(&db, row.id, "upload", cutoff)
                 .await
                 .unwrap(),
             PublicationLeaseBid::Gone,
             "a removed row must not read as a lease someone else holds"
+        );
+    }
+
+    /// A removal that did not come to its end leaves the object to be uploaded
+    /// again, and never a row that promises bytes that are gone.
+    #[tokio::test]
+    async fn an_abandoned_removal_promises_nothing_and_holds_nothing() {
+        let (db, row) = object("2020-01-01T00:00:00Z").await;
+        let now = chrono::Utc::now();
+        assert!(lease_unused_for_removal(&db, 1, row.id, "prune", now)
+            .await
+            .unwrap());
+        assert!(begin_removal(&db, row.id, "prune").await.unwrap());
+
+        assert!(!abandon_removal(&db, row.id, "prune").await.unwrap());
+        assert!(abandon_removal(&db, row.id, &removing_token("prune"))
+            .await
+            .unwrap());
+
+        let left = find_by_repo_and_oid(&db, 1, &row.oid)
+            .await
+            .unwrap()
+            .expect("the row stays for the next upload");
+        assert!(!left.uploaded);
+        assert_eq!(left.publisher_token, None);
+        assert_eq!(
+            bid_for_publication_lease(&db, row.id, "upload", now)
+                .await
+                .unwrap(),
+            PublicationLeaseBid::Granted
         );
     }
 }

@@ -170,3 +170,82 @@ async fn a_git_exec_beyond_the_shared_ceiling_is_refused() {
     assert!(stderr.contains("try again"), "{stderr:?}");
     drop(held);
 }
+
+/// Start `git-lfs-transfer` on a channel of its own: the channel once the server
+/// speaks the protocol on it, or what it said instead.
+async fn lfs_session(
+    session: &russh::client::Handle<AcceptAnyServer>,
+) -> Result<russh::Channel<russh::client::Msg>, String> {
+    let mut channel = session.channel_open_session().await.unwrap();
+    channel
+        .exec(
+            true,
+            "git-lfs-transfer '/ssh-limits-owner/repo.git' download",
+        )
+        .await
+        .unwrap();
+    let mut said = String::new();
+    loop {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(20), channel.wait())
+            .await
+            .expect("the server says nothing to git-lfs-transfer");
+        match message {
+            Some(ChannelMsg::Data { data }) => {
+                said.push_str(&String::from_utf8_lossy(&data));
+                if said.contains("version=1") {
+                    return Ok(channel);
+                }
+            }
+            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                said.push_str(&String::from_utf8_lossy(&data));
+            }
+            None | Some(ChannelMsg::Close) => return Err(said),
+            Some(_) => {}
+        }
+    }
+}
+
+/// W9E-R1: a `git-lfs-transfer` session may rest for hours, and one account
+/// could hold as many as it opened connections for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_account_cannot_hold_lfs_sessions_without_end() {
+    let fixture = fixture().await;
+    let mut connections = Vec::new();
+    let mut held = Vec::new();
+    let refusal = 'held: loop {
+        let connection = authenticated(&fixture).await;
+        for _ in 0..16 {
+            match lfs_session(&connection).await {
+                Ok(channel) => held.push(channel),
+                Err(refusal) => break 'held refusal,
+            }
+        }
+        connections.push(connection);
+        assert!(
+            held.len() < 200,
+            "200 LFS sessions of one account were accepted: there is no bound"
+        );
+    };
+    assert!(refusal.contains("as many git operations"), "{refusal:?}");
+    // git-lfs runs eight workers for a push.
+    assert!(
+        held.len() >= 8 * 8,
+        "the bound must leave room for several pushes at once, refused at {}",
+        held.len()
+    );
+
+    // One that ends gives its place back.
+    held.pop().unwrap().close().await.unwrap();
+    let connection = authenticated(&fixture).await;
+    let mut started = Err(String::new());
+    for _ in 0..50 {
+        started = lfs_session(&connection).await;
+        if started.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    if let Err(refusal) = started {
+        panic!("the place of a session that ended did not come back: {refusal}");
+    }
+}

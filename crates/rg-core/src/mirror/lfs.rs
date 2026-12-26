@@ -19,6 +19,12 @@
 //! stopped between the fetch of the refs and the fetch of the objects starts
 //! the next pass from the old tips rather than from the new ones.
 //!
+//! What was read is only as good as the reading, so the file begins with the
+//! number of it ([`crate::lfs::pointer::READING`]). A record of an earlier
+//! reading, or one from before readings had numbers, counts as none: a pointer
+//! that reading took for ordinary content is found by one pass over the whole
+//! history (card_9cf91536748a).
+//!
 //! The file lives in the clone directory, not in a ref: the clone is a
 //! `--mirror` and `git remote update --prune` deletes every local ref the
 //! upstream does not have.
@@ -32,7 +38,7 @@ use sea_orm::DatabaseConnection;
 use crate::lfs::fetch::{LfsFetchFailure, LfsFetchOutcome, LfsFetcher, LfsSourceGuard};
 
 /// The commits the clone's refs pointed at after the last complete LFS pass,
-/// one hex id per line.
+/// one hex id per line, below the [`reading_line`] of that pass.
 pub(crate) const SYNCED_TIPS_FILE: &str = "plombir-lfs-synced-tips";
 
 /// What one mirror pass did about LFS objects.
@@ -74,9 +80,8 @@ pub(crate) async fn fetch_new_objects(
 
     let mut outcome = LfsFetchOutcome::default();
     if !pointers.is_empty() {
-        // Read now rather than when the mirror was selected: the objects are
-        // published under the repository's current `<owner>/<name>`, and a
-        // pass can run for minutes after the row was read.
+        // Where the objects arrive. A pass can run for minutes, and each one is
+        // stored where the repository is once it is here.
         let (owner, name) = crate::repo::service::repository_identity(db, repo_id).await?;
         let storage = crate::blob_storage::instance_blob_storage(repo_root);
         let mut fetcher = LfsFetcher::new(
@@ -101,7 +106,9 @@ pub(crate) async fn fetch_new_objects(
 
     if outcome.failed.is_empty() {
         let tips_path = clone.to_path_buf();
+        let lease = crate::lease::current();
         crate::blocking::run_blocking_git("mirror LFS tips record", move || {
+            let _lease = lease;
             record_synced_tips(&tips_path, &tips)
         })
         .await?;
@@ -133,9 +140,15 @@ fn new_pointers(
     Ok(Some((tips, pointers)))
 }
 
+/// How a record of what was read for LFS objects says with which reading.
+pub(super) fn reading_line() -> String {
+    format!("reading {}", crate::lfs::pointer::READING)
+}
+
 /// The recorded tips, or `None` when there is no usable record — a first pass,
-/// a clone from before this existed, a file someone damaged. Each of those
-/// reads the whole store, which costs time and never misses an object.
+/// a clone from before this existed, a record of an earlier reading, a file
+/// someone damaged. Each of those reads the whole store, which costs time and
+/// never misses an object.
 fn read_synced_tips(clone: &Path) -> Option<Vec<String>> {
     let path = clone.join(SYNCED_TIPS_FILE);
     let text = match std::fs::read_to_string(&path) {
@@ -151,8 +164,17 @@ fn read_synced_tips(clone: &Path) -> Option<Vec<String>> {
             return None;
         }
     };
+    let mut lines = text.lines();
+    if lines.next() != Some(reading_line().as_str()) {
+        tracing::info!(
+            path = %path.display(),
+            "the mirror's record of LFS-synced tips was made by another version of the server; \
+             reading the whole history once more"
+        );
+        return None;
+    }
     let mut tips = Vec::new();
-    for line in text.lines().filter(|line| !line.is_empty()) {
+    for line in lines.filter(|line| !line.is_empty()) {
         if gix::ObjectId::from_hex(line.as_bytes()).is_err() {
             tracing::warn!(
                 path = %path.display(),
@@ -176,7 +198,9 @@ fn record_synced_tips(clone: &Path, tips: &[String]) -> Result<()> {
         "{SYNCED_TIPS_FILE}.{}",
         uuid::Uuid::new_v4().simple()
     ));
-    let mut text = tips.join("\n");
+    let mut text = reading_line();
+    text.push('\n');
+    text.push_str(&tips.join("\n"));
     text.push('\n');
     std::fs::write(&staging, text).map_err(|error| {
         crate::platform::fs::path_error(
@@ -686,6 +710,62 @@ mod tests {
         assert_eq!(scanned_oids(&clone), None);
     }
 
+    /// card_9cf91536748a: a server that did not take a pointer with an empty line
+    /// for one wrote down that everything had arrived. Nothing moves upstream any
+    /// more, and the object has to come all the same — once: the pass after that
+    /// reads nothing again.
+    #[tokio::test]
+    async fn an_object_an_older_server_passed_over_arrives_with_the_next_pass() {
+        let db = crate::test_support::migrated_memory_database().await;
+        let repo_id = repository(&db).await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let repo_root = directory.path().join("repos");
+        let clone = crate::mirror::service::mirror_clone_path(&repo_root, repo_id);
+        std::fs::create_dir_all(&clone).expect("create the clone");
+        git(&clone, &["init", "-q", "-b", "main"]);
+        git(&clone, &["config", "user.name", "mirror lfs test"]);
+        git(&clone, &["config", "user.email", "mirror@example.invalid"]);
+        let payload: &[u8] = b"behind an empty line";
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\n\noid sha256:{}\nsize {}\n",
+            oid_of(payload),
+            payload.len()
+        );
+        std::fs::write(clone.join("passed-over.bin"), pointer).expect("write pointer");
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-qm", "one"]);
+        let clone = clone.join(".git");
+        let tips = crate::lfs::pointer::commit_tips(&clone).expect("read the tips");
+        std::fs::write(
+            clone.join(SYNCED_TIPS_FILE),
+            format!("{}\n", tips.join("\n")),
+        )
+        .expect("write the record of an older server");
+
+        let source = Upstream::spawn().await;
+        source.give(payload);
+        let url = source.remote_url();
+        for (pass, fetched) in [("first", 1), ("second", 0)] {
+            let outcome = fetch_new_objects(
+                &db,
+                &repo_root,
+                repo_id,
+                &clone,
+                &url,
+                None,
+                &Loopback,
+                crate::storage_quota::StorageLimits::default(),
+                crate::clone_budget::PassAllowance::unlimited(),
+            )
+            .await
+            .expect("a pass that only the upstream can fail");
+            assert_eq!(outcome.fetched, fetched, "{pass} pass");
+            assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        }
+        assert_eq!(served(&repo_root, payload).await.as_deref(), Some(payload));
+        assert_eq!(scanned_oids(&clone), None);
+    }
+
     /// A record naming a commit the clone no longer has — a force-push
     /// upstream and a `gc` since — cannot bound the walk, and a damaged record
     /// cannot either; both read the whole store rather than miss an object.
@@ -702,7 +782,7 @@ mod tests {
         everything.sort();
 
         for record in ["f".repeat(40), "not a commit id".to_string()] {
-            std::fs::write(clone.join(".git").join(SYNCED_TIPS_FILE), &record)
+            record_synced_tips(&clone.join(".git"), std::slice::from_ref(&record))
                 .expect("write record");
             assert_eq!(
                 scanned_oids(&clone.join(".git")),

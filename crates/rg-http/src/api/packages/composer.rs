@@ -25,7 +25,9 @@ pub async fn composer_packages_json(
     .await
     {
         Ok(p) => p,
-        Err(e) => return package_error_response(e),
+        // Nothing published yet: an empty repository, not a missing one.
+        Err(error) if package_is_absent(&error) => Vec::new(),
+        Err(error) => return package_error_response(error),
     };
 
     let mut json_output = String::new();

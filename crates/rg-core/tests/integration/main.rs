@@ -21,6 +21,7 @@
 //! `-E 'test(wiki_revision_tests::)'`. Isolation is unaffected — nextest, which
 //! is the gate, already runs every test in its own process.
 
+mod abandoned_lease_tests;
 mod common;
 
 mod auto_merge_check_failure_tests;
@@ -28,19 +29,28 @@ mod auto_merge_head_pinning_tests;
 mod closed_pull_request_diff_tests;
 mod code_index_contention_tests;
 mod code_index_push_refresh_tests;
+mod commit_in_flight_tests;
 mod create_unique_race_tests;
 mod encryption_key_check_tests;
 mod encryption_rekey_tests;
+mod import_from_api_tests;
 mod import_gitea_live_tests;
 mod import_wiki_tests;
+mod interrupted_publication_tests;
+mod lfs_race_tests;
 mod local_number_race_tests;
 mod merge_bookkeeping_failure_tests;
+mod merge_lock_tests;
 mod mirror_create_race_tests;
+mod pull_request_backfill_tests;
+mod pull_request_base_race_tests;
 mod read_then_write_snapshot_tests;
+mod release_publication_tests;
 mod request_write_contention_tests;
 mod status_check_gate_tests;
 mod suggestion_line_endings_tests;
 mod unborn_head_adoption_tests;
+mod unconfirmed_commit_tests;
 mod url_credentials_at_rest_tests;
 mod watch_notification_tests;
 mod webhook_secret_at_rest_tests;

@@ -360,12 +360,12 @@ pub struct CodeSearchResult {
         ("owner" = String, Path, description = "Repository owner"),
         ("name" = String, Path, description = "Repository name"),
         ("q" = String, Query, description = "Search query"),
-        ("ref" = Option<String>, Query, description = "Branch/tag/SHA (default: default branch)"),
+        ("ref" = Option<String>, Query, description = "The default branch, by name or as HEAD: the only ref the index holds. Any other is refused"),
         ("limit" = Option<i64>, Query, description = "Max results (1-100, default 20)"),
     ),
     responses(
         (status = 200, description = "Code search results", body = Vec<CodeSearchResult>),
-        (status = 400, description = "Invalid limit or repository not indexed"),
+        (status = 400, description = "Invalid limit, repository not indexed, or a ref other than the default branch"),
         (status = 404, description = "Repository not found"),
     ),
     tag = "ai",
@@ -378,6 +378,15 @@ pub async fn ai_search_code(
 ) -> Result<(StatusCode, Json<Vec<CodeSearchResult>>), AppError> {
     let limit = ai_limit(params.limit)?;
     let offset = 0u64;
+    if let Some(git_ref) = params.r#ref.as_deref().filter(|name| !name.is_empty()) {
+        let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+        if git_ref != "HEAD" && branch != repo.default_branch {
+            return Err(AppError::bad_request(format!(
+                "code search covers the default branch only: leave `ref` out or name '{}'",
+                repo.default_branch
+            )));
+        }
+    }
 
     let indexer = rg_core::search::code_indexer::CodeIndexer::new(state.db.clone());
 

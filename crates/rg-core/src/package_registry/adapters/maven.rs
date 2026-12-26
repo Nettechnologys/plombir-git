@@ -26,8 +26,11 @@
 //! Plombir Git serves the directory listing at:
 //!   `GET /api/v1/repos/{owner}/{repo}/packages/maven/{groupId}/{artifactId}/`
 
+use std::ops::ControlFlow;
+
 use crate::package_registry::adapter::{ExtractedMetadata, PackageAdapter};
 use crate::package_registry::artifact::{read_manifest_to_string, PackageArtifact};
+use crate::package_registry::own_manifest::{unpacked_budget, visit_tar_gz};
 
 /// How much of an upload spelled `.pom` may be parsed as one.
 ///
@@ -64,7 +67,7 @@ impl PackageAdapter for MavenAdapter {
             extract_from_filename(filename)
         } else if artifact.starts_with(&[0x1f, 0x8b])? {
             // May be a tar.gz bundle of Maven artifacts — try to find a .pom inside
-            extract_from_tarball(artifact)
+            extract_from_tarball(artifact, unpacked_budget(artifact))
         } else {
             // Try POM XML detection
             let head = artifact.head(200)?;
@@ -345,23 +348,19 @@ fn extract_from_filename(filename: &str) -> Result<ExtractedMetadata, anyhow::Er
 }
 
 /// Extract metadata from a tar.gz bundle (Maven assembly or reactor build).
-fn extract_from_tarball(artifact: &PackageArtifact) -> Result<ExtractedMetadata, anyhow::Error> {
-    let tar = flate2::read::GzDecoder::new(artifact.reader()?);
-    let mut archive = tar::Archive::new(tar);
-
+fn extract_from_tarball(
+    artifact: &PackageArtifact,
+    budget: u64,
+) -> Result<ExtractedMetadata, anyhow::Error> {
     let mut pom_content = None;
-
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.to_path_buf();
-        let path_str = path.to_string_lossy();
-
-        // Look for .pom files
-        if path_str.ends_with(".pom") && !path_str.contains("target/") {
+    visit_tar_gz(artifact, budget, |path, mut entry| {
+        // A `.pom` under `target/` is a build's copy.
+        if path.ends_with(".pom") && !path.contains("target/") {
             pom_content = Some(read_manifest_to_string(&mut entry, "the bundled .pom")?);
-            break;
+            return Ok(ControlFlow::Break(()));
         }
-    }
+        Ok(ControlFlow::Continue(()))
+    })?;
 
     let xml =
         pom_content.ok_or_else(|| anyhow::anyhow!("no .pom file found in Maven tar.gz bundle"))?;
@@ -438,6 +437,400 @@ pub struct MavenVersionEntry {
     pub updated: String,
 }
 
+/// What a file name says in the Maven layout:
+/// `{artifactId}-{version}[-{classifier}].{extension}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MavenFileName {
+    /// Of a snapshot stored under the time of its build. `None` for a release,
+    /// and for a snapshot stored as `…-SNAPSHOT`.
+    pub build: Option<MavenSnapshotBuild>,
+    pub classifier: Option<String>,
+    pub extension: String,
+}
+
+/// One deployment of a snapshot, `20261226.101010-3`. Ordered by time.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MavenSnapshotBuild {
+    /// `yyyyMMdd.HHmmss`, in UTC.
+    timestamp: String,
+    number: u32,
+}
+
+impl MavenSnapshotBuild {
+    /// Split `20261226.101010-3` off the start of `text`.
+    fn split_off(text: &str) -> Option<(Self, &str)> {
+        let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+        let timestamp = text.get(..15)?;
+        let (day, time) = timestamp.split_once('.')?;
+        if day.len() != 8 || !digits(day) || !digits(time) {
+            return None;
+        }
+        let rest = text[15..].strip_prefix('-')?;
+        let end = rest
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let build = Self {
+            timestamp: timestamp.to_owned(),
+            number: rest[..end].parse().ok()?,
+        };
+        Some((build, &rest[end..]))
+    }
+
+    /// The way metadata writes the time of a build, without the dot.
+    fn updated(&self) -> String {
+        self.timestamp.replace('.', "")
+    }
+}
+
+impl MavenFileName {
+    /// Read `filename` as a file of `artifact_id` at `version`; `None` when it
+    /// is not one.
+    pub fn parse(artifact_id: &str, version: &str, filename: &str) -> Option<Self> {
+        let rest = filename.strip_prefix(artifact_id)?.strip_prefix('-')?;
+        let timestamped = version.strip_suffix("SNAPSHOT").and_then(|base| {
+            // `base` keeps its dash: `1.1.0-`.
+            MavenSnapshotBuild::split_off(rest.strip_prefix(base)?)
+        });
+        let (build, rest) = match timestamped {
+            Some((build, rest)) => (Some(build), rest),
+            None => (None, rest.strip_prefix(version)?),
+        };
+        let (classifier, extension) = if let Some(extension) = rest.strip_prefix('.') {
+            (None, extension)
+        } else {
+            let rest = rest.strip_prefix('-')?;
+            let (classifier, extension) = split_extension(rest)?;
+            (Some(classifier.to_owned()), extension)
+        };
+        // `1.0.1.jar` is a file of 1.0.1, not one of 1.0 with a `1.jar` after it.
+        let first_word = extension.split('.').next().unwrap_or(extension);
+        if first_word.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        Some(Self {
+            build,
+            classifier,
+            extension: extension.to_owned(),
+        })
+    }
+
+    /// Whether the registry can tell what this file has to be. A POM and an
+    /// archive are read before they are stored; what Gradle, the signing and
+    /// the SBOM plugins put beside them is known by its name only.
+    pub fn has_a_known_format(&self) -> bool {
+        let last_word = self.extension.rsplit('.').next().unwrap_or_default();
+        ["pom", "jar", "war", "aar", "ear"]
+            .iter()
+            .any(|known| last_word.eq_ignore_ascii_case(known))
+    }
+}
+
+/// Split `sources.jar.asc` into the classifier and the extension. Both may
+/// have dots in them (`jdk1.8.jar`, `dist.tar.gz`), so the extension is the
+/// last word and those before it that belong to it.
+fn split_extension(text: &str) -> Option<(&str, &str)> {
+    let mut start = text.rfind('.')?;
+    loop {
+        let last = &text[start + 1..];
+        let Some(previous) = text[..start].rfind('.') else {
+            break;
+        };
+        let word = &text[previous + 1..start];
+        let belongs = match last.split('.').next().unwrap_or(last) {
+            // A signature is named after the whole file it signs.
+            "asc" | "sigstore" => true,
+            "json" => word == "sigstore",
+            "gz" | "bz2" | "xz" | "zst" | "Z" => word == "tar",
+            _ => false,
+        };
+        if !belongs {
+            break;
+        }
+        start = previous;
+    }
+    (start > 0).then(|| (&text[..start], &text[start + 1..]))
+}
+
+/// Generate the `maven-metadata.xml` of one snapshot version, which tells a
+/// resolver under what name its newest build is stored.
+///
+/// Derived from the names of the stored files, for the reason the version list
+/// is derived from the rows. `<snapshot>` names the newest build with a POM:
+/// Gradle reads nothing else, and a deployment in progress has sent only some
+/// of its files. `<snapshotVersions>` names the newest build of every file.
+///
+/// `None` when no file carries the time of its build: such a snapshot is
+/// stored under its own version, and that is where a client looks without
+/// metadata.
+pub fn build_maven_snapshot_metadata_xml<'a>(
+    group_id: &str,
+    artifact_id: &str,
+    version: &str,
+    filenames: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    use std::collections::BTreeMap;
+
+    let base = version.strip_suffix("-SNAPSHOT")?;
+    let mut newest: BTreeMap<(String, String), MavenSnapshotBuild> = BTreeMap::new();
+    let mut with_a_pom: Option<MavenSnapshotBuild> = None;
+    for filename in filenames {
+        let Some(MavenFileName {
+            build: Some(build),
+            classifier,
+            extension,
+        }) = MavenFileName::parse(artifact_id, version, filename)
+        else {
+            continue;
+        };
+        if classifier.is_none() && extension == "pom" && with_a_pom.as_ref() < Some(&build) {
+            with_a_pom = Some(build.clone());
+        }
+        let entry = newest
+            .entry((classifier.unwrap_or_default(), extension))
+            .or_insert_with(|| build.clone());
+        if *entry < build {
+            *entry = build;
+        }
+    }
+    let last = newest.values().max()?;
+    let current = with_a_pom.as_ref().unwrap_or(last);
+
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata modelVersion=\"1.1.0\">\n  \
+         <groupId>{}</groupId>\n  <artifactId>{}</artifactId>\n  <version>{}</version>\n  \
+         <versioning>\n    <snapshot>\n      <timestamp>{}</timestamp>\n      \
+         <buildNumber>{}</buildNumber>\n    </snapshot>\n    <lastUpdated>{}</lastUpdated>\n    \
+         <snapshotVersions>\n",
+        escape_xml(group_id),
+        escape_xml(artifact_id),
+        escape_xml(version),
+        current.timestamp,
+        current.number,
+        last.updated(),
+    );
+    for ((classifier, extension), build) in &newest {
+        xml.push_str("      <snapshotVersion>\n");
+        if !classifier.is_empty() {
+            xml.push_str(&format!(
+                "        <classifier>{}</classifier>\n",
+                escape_xml(classifier)
+            ));
+        }
+        xml.push_str(&format!(
+            "        <extension>{}</extension>\n        <value>{}-{}-{}</value>\n        \
+             <updated>{}</updated>\n      </snapshotVersion>\n",
+            escape_xml(extension),
+            escape_xml(base),
+            build.timestamp,
+            build.number,
+            build.updated(),
+        ));
+    }
+    xml.push_str("    </snapshotVersions>\n  </versioning>\n</metadata>\n");
+    Some(xml)
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    use std::io::Write as _;
+
+    use super::{extract_from_tarball, MavenAdapter, PackageAdapter as _};
+    use crate::package_registry::artifact::PackageArtifact;
+
+    const POM: &str = "<project><groupId>org.example</groupId>\
+        <artifactId>bundled</artifactId><version>1.2.3</version></project>";
+
+    fn gzip(tar: &[u8]) -> Vec<u8> {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(tar).unwrap();
+        gzip.finish().unwrap()
+    }
+
+    fn member(path: &str, kind: tar::EntryType, content: &[u8]) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.set_path(path).unwrap();
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(content.len() as u64);
+        header.set_cksum();
+        let mut member = header.as_bytes().to_vec();
+        member.extend_from_slice(content);
+        member.resize(member.len().next_multiple_of(512), 0);
+        member
+    }
+
+    fn coordinates(bundle: Vec<u8>) -> anyhow::Result<String> {
+        let bundle = PackageArtifact::from_bytes(bundle);
+        let metadata = MavenAdapter.extract_metadata("bundled-1.2.3.tar.gz", &bundle)?;
+        Ok(format!("{}@{}", metadata.name, metadata.version))
+    }
+
+    #[test]
+    fn a_bundle_is_described_by_the_first_pom_that_was_not_built() {
+        let file = tar::EntryType::Regular;
+        let mut head = member("demo/target/other.pom", file, b"<project/>");
+        head.extend(member("demo/pom.xml", file, b"<project/>"));
+        head.extend(member("demo/bundled.pom", file, POM.as_bytes()));
+        head.extend(member("demo/later.pom", file, b"<project/>"));
+        assert_eq!(
+            coordinates(gzip(&head)).unwrap(),
+            "org.example:bundled@1.2.3"
+        );
+    }
+
+    /// Nothing but the reader's own bound ends the search through a member that
+    /// unpacks to more than a package its size does.
+    #[test]
+    fn a_bundle_is_not_unpacked_without_end() {
+        let file = tar::EntryType::Regular;
+        let pom = member("bundled.pom", file, POM.as_bytes());
+        let mut tar = member("zeros", file, &vec![0; 1 << 20]);
+        tar.extend(&pom);
+        let whole = tar.len() as u64;
+        // Two gzip streams in a row are one to whoever reads them all.
+        let mut bundle = gzip(&tar[..tar.len() - pom.len()]);
+        bundle.extend(gzip(&pom));
+        let bundle = PackageArtifact::from_bytes(bundle);
+
+        let metadata = extract_from_tarball(&bundle, whole).unwrap();
+        assert_eq!(metadata.name, "org.example:bundled");
+        let refused = extract_from_tarball(&bundle, whole / 2)
+            .expect_err("more was unpacked than the budget allows");
+        assert!(
+            format!("{refused:#}").contains("unpacks to more"),
+            "{refused:#}"
+        );
+    }
+
+    /// The tar reader holds what describes a member in memory, whatever its size.
+    #[test]
+    fn a_bundle_cannot_describe_a_member_in_megabytes() {
+        let bundle = |length: usize| {
+            let name = vec![b'a'; length];
+            let mut tar = member("LongLink", tar::EntryType::GNULongName, &name);
+            tar.extend(member("short", tar::EntryType::Regular, b""));
+            tar.extend(member(
+                "bundled.pom",
+                tar::EntryType::Regular,
+                POM.as_bytes(),
+            ));
+            gzip(&tar)
+        };
+        assert_eq!(
+            coordinates(bundle(300)).unwrap(),
+            "org.example:bundled@1.2.3"
+        );
+        let refused = coordinates(bundle(2 * 1024 * 1024)).expect_err("a name of 2 MiB is held");
+        assert!(
+            format!("{refused:#}").contains("unpacks to more"),
+            "{refused:#}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{build_maven_snapshot_metadata_xml, MavenFileName};
+
+    fn parsed(version: &str, filename: &str) -> Option<(Option<String>, Option<String>, String)> {
+        MavenFileName::parse("my-lib", version, filename).map(|name| {
+            (
+                name.build
+                    .map(|build| format!("{}-{}", build.timestamp, build.number)),
+                name.classifier,
+                name.extension,
+            )
+        })
+    }
+
+    #[test]
+    fn a_file_name_is_read_from_the_coordinates_it_was_uploaded_to() {
+        let some = |text: &str| Some(text.to_owned());
+        for (version, filename, build, classifier, extension) in [
+            ("1.0", "my-lib-1.0.pom", None, None, "pom"),
+            ("1.0", "my-lib-1.0.tar.gz", None, None, "tar.gz"),
+            (
+                "1.0",
+                "my-lib-1.0-sources.jar",
+                None,
+                some("sources"),
+                "jar",
+            ),
+            ("1.0", "my-lib-1.0-jdk1.8.jar", None, some("jdk1.8"), "jar"),
+            (
+                "1.0",
+                "my-lib-1.0-dist.tar.gz.asc",
+                None,
+                some("dist"),
+                "tar.gz.asc",
+            ),
+            (
+                "1.0",
+                "my-lib-1.0-sources.jar.sigstore.json",
+                None,
+                some("sources"),
+                "jar.sigstore.json",
+            ),
+            (
+                "1.1-SNAPSHOT",
+                "my-lib-1.1-20261226.101010-12-sources.jar",
+                some("20261226.101010-12"),
+                some("sources"),
+                "jar",
+            ),
+            ("1.1-SNAPSHOT", "my-lib-1.1-SNAPSHOT.jar", None, None, "jar"),
+        ] {
+            assert_eq!(
+                parsed(version, filename),
+                Some((build, classifier, extension.to_owned())),
+                "{filename}"
+            );
+        }
+        for (version, filename) in [
+            ("1.0", "my-lib-1.0"),
+            ("1.0", "my-lib-1.0."),
+            ("1.0", "my-lib-1.0-sources"),
+            ("1.0", "my-lib-1.01.jar"),
+            ("1.0", "my-lib-1.0.1.jar"),
+            ("1.0", "my-lib-2.0.jar"),
+            ("1.0", "other-1.0.jar"),
+            ("1.1-SNAPSHOT", "my-lib-1.1.jar"),
+            ("1.1-SNAPSHOT", "my-lib-1.1-20261226-12.jar"),
+            ("1.1-SNAPSHOT", "my-lib-1.1-\u{44f}20261226.1010-1.jar"),
+        ] {
+            assert_eq!(parsed(version, filename), None, "{filename}");
+        }
+    }
+
+    #[test]
+    fn a_deployment_in_progress_does_not_move_the_current_build() {
+        let old = [
+            "my-lib-1.1-20261226.101010-9.jar",
+            "my-lib-1.1-20261226.101010-9.pom",
+        ];
+        let new = "my-lib-1.1-20261226.101011-10.jar";
+        let metadata = |files: &[&str]| {
+            build_maven_snapshot_metadata_xml(
+                "com.example",
+                "my-lib",
+                "1.1-SNAPSHOT",
+                files.iter().copied(),
+            )
+        };
+        let xml = metadata(&[old[0], old[1], new]).unwrap();
+        assert!(xml.contains("<buildNumber>9</buildNumber>"), "{xml}");
+        assert!(
+            xml.contains("<value>1.1-20261226.101011-10</value>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<lastUpdated>20261226101011</lastUpdated>"),
+            "{xml}"
+        );
+        assert_eq!(metadata(&["my-lib-1.1-SNAPSHOT.jar"]), None);
+    }
+}
+
 fn escape_xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -496,13 +889,16 @@ mod metadata_tests {
 /// The digest algorithms a Maven checksum sidecar carries.
 ///
 /// `mvn deploy` uploads `<artifact>.sha1` and `<artifact>.md5` next to each
-/// file, and a resolver fetches them back to verify what it downloaded. Neither
-/// is stored: a checksum is a claim about bytes the registry already holds, so
-/// it is verified on the way in and recomputed on the way out (card_11d8655a9cd8).
+/// file, Gradle `.sha256` and `.sha512` too, and a resolver fetches them back to
+/// verify what it downloaded. None is stored: a checksum is a claim about bytes
+/// the registry already holds, so it is verified on the way in and recomputed on
+/// the way out (card_11d8655a9cd8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MavenChecksum {
     Sha1,
     Md5,
+    Sha256,
+    Sha512,
 }
 
 impl MavenChecksum {
@@ -512,6 +908,8 @@ impl MavenChecksum {
         match self {
             Self::Sha1 => hex::encode(sha1::Sha1::digest(data)),
             Self::Md5 => hex::encode(md5::Md5::digest(data)),
+            Self::Sha256 => hex::encode(sha2::Sha256::digest(data)),
+            Self::Sha512 => hex::encode(sha2::Sha512::digest(data)),
         }
     }
 
@@ -539,12 +937,19 @@ impl MavenChecksum {
         match self {
             Self::Sha1 => digest_file::<sha1::Sha1>(path).await,
             Self::Md5 => digest_file::<md5::Md5>(path).await,
+            Self::Sha256 => digest_file::<sha2::Sha256>(path).await,
+            Self::Sha512 => digest_file::<sha2::Sha512>(path).await,
         }
     }
 
     /// `matrix-1.0.0.jar.sha1` → the file it describes and the algorithm.
     pub fn split_sidecar(filename: &str) -> Option<(&str, Self)> {
-        for (suffix, algorithm) in [(".sha1", Self::Sha1), (".md5", Self::Md5)] {
+        for (suffix, algorithm) in [
+            (".sha1", Self::Sha1),
+            (".md5", Self::Md5),
+            (".sha256", Self::Sha256),
+            (".sha512", Self::Sha512),
+        ] {
             if let Some(target) = filename.strip_suffix(suffix) {
                 if !target.is_empty() {
                     return Some((target, algorithm));
@@ -596,7 +1001,12 @@ mod checksum_tests {
             .collect();
         tokio::fs::write(&path, &payload).await.unwrap();
 
-        for algorithm in [MavenChecksum::Sha1, MavenChecksum::Md5] {
+        for algorithm in [
+            MavenChecksum::Sha1,
+            MavenChecksum::Md5,
+            MavenChecksum::Sha256,
+            MavenChecksum::Sha512,
+        ] {
             assert_eq!(
                 algorithm.hex_file(&path).await.unwrap(),
                 algorithm.hex(&payload),

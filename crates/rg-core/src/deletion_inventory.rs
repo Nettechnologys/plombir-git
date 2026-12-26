@@ -6,7 +6,10 @@
 //! exists: every tombstone an instance accumulated *before* it — a
 //! `<name>.deleted-<id>` sibling left beside a live file, a subtree parked
 //! under `_deleted/` — was made by a build that recorded nothing, so the
-//! startup pass does not see it and never will.
+//! startup pass does not see it and never will. The startup pass adds to them
+//! one kind of its own: a repository whose deletion was never recorded as
+//! committed but whose row is gone. It drops the journal entry and leaves the
+//! bytes for this report, because the row's absence is all it has to go by.
 //!
 //! Walking the disk and deciding is the design that was deliberately not
 //! taken. Without a journal entry, "put these bytes back or destroy them" has
@@ -37,6 +40,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 
 use crate::deletion_recovery::{self, COMMITTED, DELETED, JOURNAL};
+use crate::deletion_request::REQUESTS;
 
 /// The suffix every move-aside deletion appends to the live file name.
 const DELETED_SUFFIX: &str = ".deleted-";
@@ -162,7 +166,7 @@ fn is_deletion_id(text: &str) -> bool {
 /// The split is from the right: a tombstone of a tombstone (a live file that
 /// was itself once staged and put back) keeps the earlier suffix as part of its
 /// live name, and the last one is the one this deletion added.
-fn staged_sibling(file_name: &str) -> Option<(String, Option<String>, &str)> {
+pub(crate) fn staged_sibling(file_name: &str) -> Option<(String, Option<String>, &str)> {
     let (live, tail) = file_name.rsplit_once(DELETED_SUFFIX)?;
     if live.is_empty() {
         return None;
@@ -270,9 +274,9 @@ pub async fn inventory(repo_root: &Path) -> anyhow::Result<Inventory> {
 /// Walk `_deleted/`, whose children are deletion staging families rather than
 /// live data.
 ///
-/// The journal and the commit markers live here too, and they are the one thing
-/// under this root that is bookkeeping rather than bytes — skipped by name, at
-/// the only level they can appear at.
+/// The journal, the commit markers and the requests live here too, and they are
+/// the one thing under this root that is bookkeeping rather than bytes — skipped
+/// by name, at the only level they can appear at.
 async fn collect_staging_tree(
     staging_root: &Path,
     journalled: &BTreeSet<String>,
@@ -305,7 +309,7 @@ async fn collect_staging_tree(
             let path = entry.path();
             let file_name = entry.file_name().to_string_lossy().into_owned();
 
-            if trail.is_empty() && (file_name == JOURNAL || file_name == COMMITTED) {
+            if trail.is_empty() && [JOURNAL, COMMITTED, REQUESTS].contains(&file_name.as_str()) {
                 continue;
             }
 

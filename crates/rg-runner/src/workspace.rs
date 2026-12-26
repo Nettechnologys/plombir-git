@@ -16,14 +16,21 @@ const WORKSPACE_DOWNLOAD_SUFFIX: &str = ".workspace.download.tar";
 const ARTIFACT_SUFFIX: &str = ".artifact.tar";
 const CACHE_DOWNLOAD_SUFFIX: &str = ".cache.download.tar";
 const CACHE_ARCHIVE_SUFFIX: &str = ".cache.tar";
+/// See [`crate::job_mark`] for these three.
+const MARK_SUFFIX: &str = ".job.lock";
+const MARK_DRAFT_SUFFIX: &str = ".job.lock.new";
+const PROCESSES_SUFFIX: &str = ".processes.lock";
 /// Every file name a job writes beside its workspace, and so every one the
 /// startup sweep has to recognise. A cache transfer is up to a gigabyte; one
 /// left by a `SIGKILL` mid-transfer that no sweep knows stays in `TMPDIR`.
-const OWNED_FILE_SUFFIXES: [&str; 4] = [
+const OWNED_FILE_SUFFIXES: [&str; 7] = [
     WORKSPACE_DOWNLOAD_SUFFIX,
     ARTIFACT_SUFFIX,
     CACHE_DOWNLOAD_SUFFIX,
     CACHE_ARCHIVE_SUFFIX,
+    MARK_SUFFIX,
+    MARK_DRAFT_SUFFIX,
+    PROCESSES_SUFFIX,
 ];
 
 /// Longest execution deadline the server can hand an external runner.
@@ -50,7 +57,7 @@ fn jobs_root_in(temp_root: &Path) -> PathBuf {
     temp_root.join(RUNNER_DIRECTORY).join(JOBS_DIRECTORY)
 }
 
-fn job_workspace_path_in(temp_root: &Path, job_id: i64) -> PathBuf {
+pub(crate) fn job_workspace_path_in(temp_root: &Path, job_id: i64) -> PathBuf {
     // Job ids belong to one server, not to the host. A fresh, unguessable
     // suffix also separates two processes registered as the same runner during
     // a rolling restart; neither cleanup can name the other's live checkout.
@@ -87,6 +94,50 @@ pub(crate) fn cache_archive_path(workspace: &Path) -> PathBuf {
     workspace.with_extension(CACHE_ARCHIVE_SUFFIX.trim_start_matches('.'))
 }
 
+pub(crate) fn job_mark_path(workspace: &Path) -> PathBuf {
+    workspace.with_extension(MARK_SUFFIX.trim_start_matches('.'))
+}
+
+pub(crate) fn job_mark_draft_path(workspace: &Path) -> PathBuf {
+    workspace.with_extension(MARK_DRAFT_SUFFIX.trim_start_matches('.'))
+}
+
+pub(crate) fn job_processes_path(workspace: &Path) -> PathBuf {
+    workspace.with_extension(PROCESSES_SUFFIX.trim_start_matches('.'))
+}
+
+/// The archives a job may have beside its `workspace`.
+pub(crate) fn job_files(workspace: &Path) -> [PathBuf; 4] {
+    [
+        workspace_download_spool_path(workspace),
+        job_artifact_path(workspace),
+        cache_download_spool_path(workspace),
+        cache_archive_path(workspace),
+    ]
+}
+
+/// The workspaces of the jobs that have a mark, whether or not they still exist
+/// themselves.
+pub(crate) fn marked_workspaces(temp_root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let jobs_root = jobs_root_in(temp_root);
+    let entries = match std::fs::read_dir(&jobs_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let stem = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(MARK_SUFFIX));
+        if let Some(stem) = stem.filter(|stem| is_owned_job_stem(stem)) {
+            found.push(jobs_root.join(stem));
+        }
+    }
+    Ok(found)
+}
+
 fn is_owned_job_stem(value: &str) -> bool {
     // Recognise old numeric names too, so work abandoned by a prior version
     // remains recoverable. The UUID form is used for every new job.
@@ -113,9 +164,15 @@ fn is_stale(metadata: &std::fs::Metadata, older_than: Duration) -> bool {
         .is_some_and(|age| age >= older_than)
 }
 
+/// Where whoever cleans up after another runner looks for its jobs: the root
+/// [`job_workspace_path`] puts them under.
+pub(crate) fn cleanup_root() -> PathBuf {
+    std::env::temp_dir()
+}
+
 /// Retire runner-owned job entries left by a process that could not clean up.
 pub(crate) async fn sweep_stale_job_entries(older_than: Duration) -> SweepReport {
-    sweep_stale_job_entries_in(&std::env::temp_dir(), older_than).await
+    sweep_stale_job_entries_in(&cleanup_root(), older_than).await
 }
 
 async fn sweep_stale_job_entries_in(temp_root: &Path, older_than: Duration) -> SweepReport {
@@ -165,7 +222,17 @@ async fn sweep_stale_job_entries_in(temp_root: &Path, older_than: Duration) -> S
         };
         let owned_directory = metadata.is_dir() && is_owned_job_stem(name);
         let owned_file = metadata.is_file() && is_owned_file_name(name);
-        if (!owned_directory && !owned_file) || !is_stale(&metadata, older_than) {
+        // Whoever holds the mark sees to the rest, and with nobody holding it
+        // `stop_abandoned_jobs` does, however long that takes.
+        let marked = match name.split('.').next() {
+            Some(stem) if owned_directory || owned_file => {
+                tokio::fs::try_exists(job_mark_path(&jobs_root.join(stem)))
+                    .await
+                    .unwrap_or(true)
+            }
+            _ => false,
+        };
+        if (!owned_directory && !owned_file) || marked || !is_stale(&metadata, older_than) {
             if owned_directory || owned_file {
                 report.retained += 1;
             }
@@ -196,9 +263,9 @@ async fn sweep_stale_job_entries_in(temp_root: &Path, older_than: Duration) -> S
 #[cfg(test)]
 mod tests {
     use super::{
-        cache_archive_path, cache_download_spool_path, job_artifact_path, job_workspace_path_in,
-        sweep_stale_job_entries_in, workspace_download_spool_path, SweepReport,
-        STALE_JOB_ENTRY_AGE,
+        cache_archive_path, cache_download_spool_path, job_artifact_path, job_mark_path,
+        job_processes_path, job_workspace_path_in, sweep_stale_job_entries_in,
+        workspace_download_spool_path, SweepReport, STALE_JOB_ENTRY_AGE,
     };
     use std::path::Path;
     use std::time::{Duration, SystemTime};
@@ -333,6 +400,35 @@ mod tests {
             &unknown,
         ] {
             assert!(live.exists(), "{} was removed", live.display());
+        }
+    }
+
+    /// A mark that old is of a job whose container could not be stopped yet, with
+    /// Docker down for two days: without it nobody would come back for it.
+    #[tokio::test]
+    async fn a_marked_job_is_not_forgotten_however_old_it_is() {
+        let temp_root = tempfile::tempdir().expect("temporary root");
+        let workspace = job_workspace_path_in(temp_root.path(), 1);
+        let mark = job_mark_path(&workspace);
+        let processes = job_processes_path(&workspace);
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(&mark, b"container").expect("mark");
+        std::fs::write(&processes, b"").expect("file of the processes");
+        let old = STALE_JOB_ENTRY_AGE + Duration::from_secs(60);
+        age(&workspace, old, true);
+        age(&mark, old, false);
+        age(&processes, old, false);
+
+        sweep_stale_job_entries_in(temp_root.path(), STALE_JOB_ENTRY_AGE).await;
+        for kept in [&mark, &processes, &workspace] {
+            assert!(kept.exists(), "{} was removed", kept.display());
+        }
+
+        // Without the mark the rest is as old as anything else.
+        std::fs::remove_file(&mark).expect("remove the mark");
+        sweep_stale_job_entries_in(temp_root.path(), STALE_JOB_ENTRY_AGE).await;
+        for swept in [&processes, &workspace] {
+            assert!(!swept.exists(), "{} was not retired", swept.display());
         }
     }
 

@@ -417,6 +417,28 @@ async fn monolithic_put_without_a_preceding_patch_still_publishes_the_blob() {
     crate::common::assert_blob_push_created(complete, payload.len()).await;
 }
 
+/// The server took the last bytes and could not store the blob. That is what a
+/// client tries again, and the bytes of the first attempt must not be in its way.
+#[tokio::test]
+async fn a_final_put_can_be_repeated_after_the_store_failed() {
+    let app = crate::common::fault::spawn_test_app_for_fault_sweep().await;
+    let (token, _) = register_full(&app.base, "again", "again@example.invalid").await;
+    create_repo(&app.base, &token, "image").await;
+    let payload = b"0123456789";
+    let digest = sha256(payload);
+    let (location, _) = start_upload(&app.base, &token, "again", "image").await;
+    let begun = patch_range(&app.base, &token, &location, "0-3", &payload[..4]).await;
+    assert_eq!(begun.status(), 202);
+
+    let finish = || put_range(&app.base, &token, &location, &digest, "4-9", &payload[4..]);
+    app.blob_faults.fail_put_file();
+    assert_eq!(finish().await.status(), 500);
+    app.blob_faults.heal();
+    let repeated = finish().await;
+    let (status, said) = (repeated.status(), repeated.text().await.unwrap());
+    assert_eq!(status, 201, "{said}");
+}
+
 #[tokio::test]
 async fn final_put_and_patch_on_one_session_do_not_interleave_bytes() {
     let (base, _repo_root, oci_root) = spawn_test_app_with_oci_root().await;

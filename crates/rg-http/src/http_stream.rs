@@ -64,13 +64,16 @@ const RESPONSE_CHANNEL_DEPTH: usize = 4;
 /// the stream short of that length, which the client sees as a broken transfer.
 ///
 /// `idle_secs == 0` disables the bound (plain, unbounded streaming).
-pub(crate) fn buffered_body_with_idle(output: Vec<u8>, idle_secs: u64) -> Body {
+pub(crate) fn buffered_body_with_idle(
+    output: impl Into<axum::body::Bytes>,
+    idle_secs: u64,
+) -> Body {
+    let mut buf = output.into();
     let (tx, rx) =
         tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(RESPONSE_CHANNEL_DEPTH);
     let idle = (idle_secs > 0).then(|| std::time::Duration::from_secs(idle_secs));
 
     tokio::spawn(async move {
-        let mut buf = axum::body::Bytes::from(output);
         while !buf.is_empty() {
             let take = buf.len().min(RESPONSE_CHUNK_BYTES);
             // `split_to` moves the head out and shrinks `buf`, so the unsent
@@ -471,9 +474,8 @@ where
 /// Stream `inner` through, hashing every byte, and **fail the transfer** if the
 /// bytes do not hash to `expected`.
 ///
-/// The buffered downloads (release assets, CI artifacts, cache entries) verify
-/// their digest over the complete `Vec` *before* the first byte leaves the
-/// handler, so a corrupted blob is a clean `500` there. A payload served
+/// A payload that is in memory already is verified *before* the first byte leaves
+/// the handler, so a corrupted blob is a clean `500` there. A payload served
 /// straight off the disk cannot do that without buffering it — which is exactly
 /// what the streaming path exists to avoid — so the check moves to where the
 /// bytes are: the digest is computed as they pass, and the verdict lands at
@@ -495,39 +497,54 @@ where
 /// unavoidable without buffering the whole payload; the mismatch is therefore
 /// also logged with `label`, so an operator learns the blob store is rotting
 /// without waiting for a user to report a bad download.
-pub(crate) fn sha256_verified_stream<S>(
+///
+/// `verdict` is told how the check ended, before the withheld chunk goes out: the
+/// length of what matched, or `None` for a mismatch. A stream that was not read to
+/// its end has no verdict.
+pub(crate) fn sha256_verified_stream<S, V>(
     inner: S,
     expected: String,
     label: String,
+    verdict: V,
 ) -> impl futures::Stream<Item = std::io::Result<axum::body::Bytes>>
 where
     S: futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Unpin,
+    V: FnOnce(Option<u64>),
 {
     use sha2::{Digest, Sha256};
 
     // `None` marks the stream as finished (either drained or already failed), so
     // `unfold` stops instead of polling a spent inner stream. The third element
     // is the withheld chunk — the one already hashed but not yet handed on.
-    let start = Some((inner, Sha256::new(), None::<axum::body::Bytes>));
+    let start = Some((
+        inner,
+        Sha256::new(),
+        None::<axum::body::Bytes>,
+        0u64,
+        verdict,
+    ));
     futures::stream::unfold(start, move |state| {
         let expected = expected.clone();
         let label = label.clone();
         async move {
-            let (mut inner, mut hasher, mut withheld) = state?;
+            let (mut inner, mut hasher, mut withheld, mut length, verdict) = state?;
             loop {
                 match futures::StreamExt::next(&mut inner).await {
                     Some(Ok(chunk)) => {
                         hasher.update(&chunk);
+                        length += chunk.len() as u64;
                         // Release the previous chunk now that a successor exists
                         // — proof this one is not the last. On the very first
                         // chunk there is nothing to release yet, so read on.
                         if let Some(ready) = withheld.replace(chunk) {
-                            return Some((Ok(ready), Some((inner, hasher, withheld))));
+                            let rest = Some((inner, hasher, withheld, length, verdict));
+                            return Some((Ok(ready), rest));
                         }
                     }
                     Some(Err(error)) => return Some((Err(error), None)),
                     None => {
                         let actual = hex::encode(hasher.finalize());
+                        verdict((actual == expected).then_some(length));
                         if actual == expected {
                             // Verified: the withheld tail is safe to hand over.
                             return withheld.map(|last| (Ok(last), None));
@@ -561,13 +578,10 @@ const FILE_HASH_BUF_BYTES: usize = 128 * 1024;
 /// Hex-encoded SHA-256 of a local file, computed by streaming the file in
 /// bounded [`FILE_HASH_BUF_BYTES`] windows.
 ///
-/// The download paths that verify a stored file's integrity used to read the
-/// whole file into a `Vec` first and only then hash it, so every cache /
-/// artifact download cost the server the archive's own size in heap (see
-/// `card_f357f874d69e`). This is the twin of the upload-side
-/// `stage_cache_archive`, which folds the digest into a bounded reader; both
-/// halves of the round trip now agree that the archive size sets a disk bound,
-/// not a heap one.
+/// Reading the file into a `Vec` to hash it cost the server the archive's own
+/// size in heap (`card_f357f874d69e`). This is what records the digest of an
+/// artifact published from disk; a download checks a file against its digest on
+/// the way out instead (`crate::stored_file`).
 pub(crate) async fn hash_local_file(path: &std::path::Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt as _;
@@ -603,8 +617,8 @@ pub(crate) async fn open_local_file_for_stream(
 /// Stream `file` as the response body under the same idle guard
 /// [`buffered_body_with_idle`] gives an already-buffered one.
 ///
-/// Intended for handlers that have already verified the file's digest with
-/// [`hash_local_file`] and are handing the file itself to the socket — a slow
+/// For a file that has no recorded digest to be checked against; one that has
+/// goes out through `crate::stored_file`. A slow
 /// or stalled client trips the idle window and the producer drops the file
 /// handle immediately, instead of pinning it (and the socket) until the kernel
 /// resets the connection.
@@ -636,8 +650,12 @@ mod tests {
                 .map(|chunk| Ok(axum::body::Bytes::copy_from_slice(chunk)))
                 .collect::<Vec<_>>(),
         );
-        let stream =
-            sha256_verified_stream(inner, expected.to_string(), "test payload".to_string());
+        let stream = sha256_verified_stream(
+            inner,
+            expected.to_string(),
+            "test payload".to_string(),
+            |_| (),
+        );
         let mut delivered = Vec::new();
         let mut failed = false;
         let mut stream = std::pin::pin!(stream);

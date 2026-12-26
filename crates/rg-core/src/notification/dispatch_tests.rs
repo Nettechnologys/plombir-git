@@ -681,7 +681,7 @@ async fn organization_owner_copies_recheck_role_but_personal_revocation_notice_s
     org_ops::create_team(&db, org.id, "operators", None, "admin")
         .await
         .unwrap();
-    org_ops::remove_org_member(&db, org.id, user.id)
+    org_ops::remove_org_member(&db, org.id, user.id, user.id)
         .await
         .unwrap();
     let pending = notification_delivery::Entity::find()

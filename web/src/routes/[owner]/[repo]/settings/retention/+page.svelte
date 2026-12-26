@@ -11,6 +11,9 @@
   let artifactDays = $state(30);
   let cacheDays = $state(7);
   let loading = $state(true);
+  // The numbers above are placeholders until the policy is here: a form over
+  // them would save the placeholders.
+  let loaded = $state(false);
   let busy = $state(false);
   let error = $state('');
   let message = $state('');
@@ -24,6 +27,7 @@
     artifactDays = 30;
     cacheDays = 7;
     loading = true;
+    loaded = false;
     busy = false;
     error = '';
     message = '';
@@ -47,6 +51,7 @@
       const policy = await ciRetention.get(expectedOwner, expectedRepo);
       if (policyRequests.owns(claim, owner, repo) && isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
         fillPolicy(policy);
+        loaded = true;
         error = '';
       }
     } catch (e: any) {
@@ -58,6 +63,11 @@
         loading = false;
       }
     }
+  }
+
+  function retry() {
+    error = '';
+    void load(owner, repo, routeGeneration);
   }
 
   async function save(event: SubmitEvent) {
@@ -122,6 +132,8 @@
   {#if message}<div class="message" role="status">{message}</div>{/if}
   {#if loading}
     <p>{t('settings.retention.loading')}</p>
+  {:else if !loaded}
+    <button type="button" class="btn" onclick={retry}>{t('common.retry')}</button>
   {:else}
     <form onsubmit={save}>
       <label for="artifact-days">{t('settings.retention.artifact_days')}</label>

@@ -57,6 +57,11 @@ pub struct Model {
     pub base_sha: Option<String>,
     /// For fork PRs: the repository where head_branch lives (null = same as repo_id)
     pub head_repo_id: Option<i64>,
+    /// The head was written in a repository of another server: an imported pull
+    /// request from a fork, whose branch the import keeps here. Nobody with
+    /// access to this repository has vouched for the code, so its CI waits for
+    /// an approval like a fork's (`rg_core::pull_request::external_head`).
+    pub head_is_external: bool,
     /// The head commit a maintainer has permitted CI to run for.
     ///
     /// Keyed on the SHA rather than on the PR so that the permission cannot
@@ -104,6 +109,21 @@ impl Related<super::repository::Entity> for Entity {
 impl Related<super::user::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Author.def()
+    }
+}
+
+impl Model {
+    /// Whether this was merged, whatever `state` says: up to v0.4.6 a merged pull
+    /// request could be opened or closed again. An import may know the time of the
+    /// merge without the commit, or the other way round. `base_sha` proves nothing,
+    /// a pull request closed without a merge has one too.
+    pub fn was_merged(&self) -> bool {
+        self.state == "merged"
+            || self.merged_at.is_some()
+            || self
+                .merge_commit_sha
+                .as_deref()
+                .is_some_and(|sha| !sha.is_empty())
     }
 }
 

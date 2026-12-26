@@ -103,6 +103,49 @@ pub async fn nuget_publish(
     .await
 }
 
+/// DELETE /api/v1/repos/{owner}/{name}/packages/nuget/publish/{id}/{version}
+///
+/// `dotnet nuget delete`. The protocol leaves it to the server whether that
+/// removes the package or takes it off the list, and nuget.org takes it off:
+/// a project that names the version exactly keeps restoring. So does this
+/// server; a package is deleted for good in the web interface.
+pub async fn nuget_unlist(
+    State(state): State<AppState>,
+    RepoWrite { actor_id, .. }: RepoWrite,
+    Path((owner, name, pkg_name, version)): Path<(String, String, String, String)>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    let pkg_name = match resolve_nuget_id(&state, &owner, &name, &pkg_name).await {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
+    let versions = match rg_core::package_registry::service::list_versions(
+        &state.db, &owner, &name, "nuget", &pkg_name,
+    )
+    .await
+    {
+        Ok(versions) => versions,
+        Err(error) => return package_error_response(error),
+    };
+    let Some(found) = versions
+        .iter()
+        .find(|stored| rg_core::package_registry::nuget_versions_match(&stored.version, &version))
+    else {
+        return err_text(
+            StatusCode::NOT_FOUND,
+            &format!("package '{pkg_name}' has no version '{version}'"),
+        );
+    };
+    match withdraw_version(
+        &state, actor_id, &headers, &owner, &name, "nuget", &pkg_name, found,
+    )
+    .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(response) => response,
+    }
+}
+
 // ── NuGet Protocol Endpoints ──────────────────────────────
 
 /// GET /api/v1/repos/{owner}/{name}/packages/nuget/index.json
@@ -363,8 +406,8 @@ pub async fn nuget_search(
 /// Ids are case-insensitive and every v3 URL carries the lowercase form, so
 /// `dotnet restore` of `Matrix.NuGet` asks for `matrix.nuget` while the registry
 /// stores what the nuspec said. Matching the path segment literally therefore
-/// missed every id with a capital in it — the same defect PyPI already fixed
-/// with [`resolve_pypi_project`] (card_dba77cceec56).
+/// missed every id with a capital in it — the defect PyPI had as well
+/// (card_dba77cceec56).
 ///
 /// One query, and an exact spelling still wins over a case-folded one, so a
 /// registry that somehow holds two ids differing only in case keeps answering
@@ -472,6 +515,7 @@ pub async fn nuget_flat_container_download(
         String,
     )>,
     CiRead::<Packages> { .. }: CiRead<Packages>,
+    asked: Asked,
 ) -> axum::response::Response {
     let pkg_name = match resolve_nuget_id(&state, &owner, &name, &pkg_name).await {
         Ok(resolved) => resolved,
@@ -517,11 +561,12 @@ pub async fn nuget_flat_container_download(
 
     serve_package_file(
         &state,
+        &asked,
         &owner,
         &name,
         "nuget",
         &pkg_name,
-        &found.version,
+        found.address(),
         &file.filename,
     )
     .await
@@ -540,7 +585,7 @@ pub(crate) async fn nuget_autocomplete_versions(
     requested: &str,
     params: &NuGetSearchParams,
 ) -> Result<Vec<String>, axum::response::Response> {
-    let resolved = resolve_nuget_id(state, owner, repo, requested).await?;
+    let wanted = rg_core::package_registry::normalize_package_id(requested);
     let packages = nuget_search_packages(
         state,
         owner,
@@ -552,7 +597,7 @@ pub(crate) async fn nuget_autocomplete_versions(
 
     Ok(packages
         .into_iter()
-        .find(|pkg| pkg.summary.name == resolved)
+        .find(|pkg| rg_core::package_registry::normalize_package_id(&pkg.summary.name) == wanted)
         .map(|pkg| {
             pkg.versions
                 .into_iter()

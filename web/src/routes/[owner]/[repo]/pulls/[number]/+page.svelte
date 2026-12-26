@@ -4,6 +4,8 @@
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import AttachmentPanel from '#lib/components/AttachmentPanel.svelte';
   import BotBadge from '#lib/components/BotBadge.svelte';
+  import CommitStatuses from '#lib/components/CommitStatuses.svelte';
+  import DiffTruncationNote from '#lib/components/DiffTruncationNote.svelte';
   import ImportedBadge from '#lib/components/ImportedBadge.svelte';
   import ImportedPeople from '#lib/components/ImportedPeople.svelte';
   import Modal from '#lib/components/Modal.svelte';
@@ -14,6 +16,8 @@
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { optionalSection, sectionOr } from '#lib/optionalSection';
+  import { isHeadMoved } from '#lib/api/error';
+  import { hasLineCounts, omittedPatchNote } from '#lib/diffOmission';
   import type { DiffLine, MergeQueueEntry, PrDiff } from '#lib/api/pulls';
   import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
   import { revealHash } from '#lib/htmlUrlTargets';
@@ -35,6 +39,13 @@
   // list could not be read" are different facts about a pull request, and only
   // one of them is something the reader can act on.
   let unavailableSections = $state<string[]>([]);
+  // The commit the reader has in front of them, sent with every approval and
+  // merge. The diff and the pull request arrive in two answers, and a push
+  // between them makes them differ: what was read is the diff
+  // (card_c9e98b4c8bf4). While it is not there nothing was seen, and nothing is
+  // approved or merged: `pr.head_sha` would be a commit nobody looked at.
+  let seenHead = $derived<string | null>(diffData?.head_sha ?? null);
+  let headMoved = $state(false);
   let diffUnavailable = $derived(unavailableSections.includes('diff'));
   let unavailableLabels = $derived(
     unavailableSections
@@ -52,6 +63,7 @@
   let activeTab = $state('conversation');
   let mergeStrategy = $state('merge');
   let merging = $state(false);
+  let settlingMerge = $state(false);
   // Off by default: deleting someone's branch is opt-in per merge. The server
   // reports the outcome beside the merge — a kept branch is not a failed merge
   // (card_2060696224ff).
@@ -66,7 +78,7 @@
   let managingReviewer = $state(false);
   let updatingDraft = $state(false);
   let resolvingCommentId = $state<number | null>(null);
-  let commentTarget = $state<{ key: string; path: string; line: number; side: 'LEFT' | 'RIGHT' } | null>(null);
+  let commentTarget = $state<{ key: string; path: string; line: number; side: 'LEFT' | 'RIGHT'; commitId?: string } | null>(null);
   let inlineCommentBody = $state('');
   let submittingInlineComment = $state(false);
   let suggestingChange = $state(false);
@@ -78,7 +90,7 @@
   let rootComments = $derived(reviewComments.filter((comment) => !comment.reply_to_id));
   let applicableSuggestions = $derived(rootComments.filter((comment) =>
     comment.suggestion !== null && comment.suggestion !== undefined &&
-    !comment.suggestion_applied_at && comment.commit_id === pr?.head_sha
+    !comment.suggestion_applied_at && comment.commit_named && comment.commit_id === pr?.head_sha
   ));
   let queuedEntry = $derived(mergeQueue.find((entry) => entry.pr_number === number));
   let dismissTargetId = $state<number | null>(null);
@@ -121,13 +133,23 @@
   // makes the approval expire on the next push to the fork — an approval that
   // outlived the diff it was given for would be worth nothing
   // (card_3c0751fbf09d).
-  // CI waits for a person's approval of the head on two kinds of pull request:
-  // one from a fork, and one whose head an agent run wrote (`agent_written`,
-  // ADR-0001 D4). Both get the button; the server decides which heads it holds.
+  // CI waits for a person's approval of the head on three kinds of pull request:
+  // one from a fork, one an import brought from outside into a branch here
+  // (`head_is_external`), and one whose head an agent run wrote
+  // (`agent_written`, ADR-0001 D4). All get the button; the server decides
+  // which heads it holds.
   let headIsFork = $derived(pr?.head_repo_id !== null && pr?.head_repo_id !== undefined);
+  let headIsImported = $derived(pr?.head_is_external === true);
+  let ciHoldText = $derived(
+    headIsFork
+      ? { held: t('pulls.fork_ci.held'), explanation: t('pulls.fork_ci.explanation') }
+      : headIsImported
+        ? { held: t('pulls.fork_ci.imported_held'), explanation: t('pulls.fork_ci.imported_explanation') }
+        : { held: t('pulls.fork_ci.agent_held'), explanation: t('pulls.fork_ci.agent_explanation') }
+  );
   let hasApprovableForkHead = $derived(
     pr?.state === 'open' &&
-    (headIsFork || pr?.agent_written === true) &&
+    (headIsFork || headIsImported || pr?.agent_written === true) &&
     !!pr?.head_sha
   );
   let ciHeldForFork = $derived(hasApprovableForkHead && pr?.ci_approved_sha !== pr?.head_sha);
@@ -170,6 +192,7 @@
     applyingSuggestionId = null;
     applyingSuggestions = false;
     merging = false;
+    settlingMerge = false;
     managingAutoMerge = false;
     managingMergeQueue = false;
     dismissingReviewId = null;
@@ -181,6 +204,7 @@
     commentDeleteBusy = false;
     commentDeleteError = '';
     error = '';
+    headMoved = false;
     loading = true;
     void loadPR(expectedOwner, expectedRepo, expectedNumber, routeGeneration);
   });
@@ -305,10 +329,14 @@
     mutationBusy = true;
     setOperationBusy?.(true);
     error = '';
+    headMoved = false;
     try {
       await work(route);
     } catch (e: any) {
-      if (isCurrentRoute(route)) error = e.message;
+      if (isCurrentRoute(route)) {
+        headMoved = isHeadMoved(e);
+        error = headMoved ? t('pulls.head_moved') : e.message;
+      }
     } finally {
       if (isCurrentRoute(route)) {
         setOperationBusy?.(false);
@@ -338,6 +366,7 @@
     try {
       loading = true;
       error = '';
+      headMoved = false;
       const [prData, diffResult, reviewResult, commentsResult, timelineResult, reviewersResult, queueResult] = await Promise.all([
         pulls.get(expectedOwner, expectedRepo, expectedNumber),
         optionalSection(pulls.diff(expectedOwner, expectedRepo, expectedNumber), 'the diff of this pull request'),
@@ -355,7 +384,7 @@
       reviewComments = sectionOr(commentsResult, 'comments', [], missing) || [];
       timeline = sectionOr(timelineResult, 'timeline', [], missing) || [];
       selectedSuggestionIds = selectedSuggestionIds.filter((id) =>
-        reviewComments.some((comment) => comment.id === id && !comment.suggestion_applied_at && comment.commit_id === prData.head_sha)
+        reviewComments.some((comment) => comment.id === id && !comment.suggestion_applied_at && comment.commit_named && comment.commit_id === prData.head_sha)
       );
       requestedReviewers = sectionOr(reviewersResult, 'reviewers', [], missing) || [];
       mergeQueue = sectionOr(queueResult, 'merge_queue', [], missing) || [];
@@ -385,9 +414,9 @@
   }
 
   async function approveForkCi() {
-    // The head the banner was rendered for: a push since is the server's 409,
-    // not an approval of a commit the person has not seen.
-    const reviewedHead = pr?.head_sha;
+    // A push since is the server's 409, not an approval of a commit the person
+    // has not seen.
+    const reviewedHead = seenHead;
     if (!reviewedHead) return;
     await runMutation(
       async (route) => {
@@ -462,7 +491,9 @@
   }
 
   function startInlineComment(target: { key: string; path: string; line: number; side: 'LEFT' | 'RIGHT' }, content: string) {
-    commentTarget = target;
+    // The line is a number in the file of this commit. A reload while the
+    // comment is being written may bring another one, where it is another line.
+    commentTarget = { ...target, commitId: diffData?.head_sha };
     inlineCommentBody = '';
     suggestingChange = false;
     suggestedContent = content;
@@ -483,6 +514,7 @@
           line: isSuggestion ? target.line + rangeLength - 1 : target.line,
           start_line: isSuggestion ? target.line : undefined,
           side: target.side,
+          commit_id: target.commitId,
           start_side: isSuggestion ? target.side : undefined,
           body,
           suggestion: isSuggestion ? suggestion : undefined,
@@ -537,9 +569,11 @@
     const strategy = mergeStrategy;
     const deleteBranch = deleteHeadBranch;
     const branch = pr?.head_branch ?? '';
+    const head = seenHead;
+    if (!head) return;
     await runMutation(
       async (route) => {
-        const outcome = await pulls.merge(route.owner, route.repo, route.number, strategy, {
+        const outcome = await pulls.merge(route.owner, route.repo, route.number, strategy, head, {
           deleteHeadBranch: deleteBranch,
         });
         if (!isCurrentRoute(route)) return;
@@ -556,11 +590,36 @@
     );
   }
 
-  async function enableAutoMerge() {
-    const strategy = mergeStrategy;
+  /**
+   * Say what became of a merge the server was interrupted in and cannot tell
+   * about. It refuses while somebody is at work on the merge, and may find by now
+   * that it took place, so the pull request is read again either way.
+   */
+  async function settleMerge(state: 'open' | 'closed') {
     await runMutation(
       async (route) => {
-        const outcome = await pulls.enableAutoMerge(route.owner, route.repo, route.number, strategy);
+        let refusal: unknown = null;
+        try {
+          await pulls.update(route.owner, route.repo, route.number, { state });
+        } catch (e) {
+          refusal = e;
+        }
+        if (isCurrentRoute(route)) {
+          await loadPR(route.owner, route.repo, route.number, route.generation);
+        }
+        if (refusal) throw refusal;
+      },
+      (busy) => settlingMerge = busy,
+    );
+  }
+
+  async function enableAutoMerge() {
+    const strategy = mergeStrategy;
+    const head = seenHead;
+    if (!head) return;
+    await runMutation(
+      async (route) => {
+        const outcome = await pulls.enableAutoMerge(route.owner, route.repo, route.number, strategy, head);
         if (!isCurrentRoute(route)) return;
         autoMergeReason = outcome.reason || '';
         await loadPR(route.owner, route.repo, route.number, route.generation);
@@ -583,9 +642,11 @@
 
   async function enqueueMerge() {
     const strategy = mergeStrategy;
+    const head = seenHead;
+    if (!head) return;
     await runMutation(
       async (route) => {
-        await pulls.enqueueMerge(route.owner, route.repo, route.number, strategy);
+        await pulls.enqueueMerge(route.owner, route.repo, route.number, strategy, head);
         if (isCurrentRoute(route)) {
           await loadPR(route.owner, route.repo, route.number, route.generation);
         }
@@ -640,8 +701,10 @@
   async function handleSubmitReview() {
     const body = reviewBody;
     const verdict = reviewVerdict;
+    const head = seenHead;
+    if (verdict === 'approve' && !head) return;
     await runMutation(async (route) => {
-      await reviews.submit(route.owner, route.repo, route.number, body, verdict);
+      await reviews.submit(route.owner, route.repo, route.number, body, verdict, head);
       if (!isCurrentRoute(route)) return;
       reviewBody = '';
       reviewVerdict = 'comment';
@@ -666,7 +729,12 @@
   <RepoHeader {owner} {repo} activeTab="pulls" starsCount={0} />
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <div class="error-banner" class:head-moved={headMoved} role="alert">
+      {error}
+      {#if headMoved}
+        <button class="btn-link" onclick={reloadPR} disabled={loading}>{t('pulls.head_moved_reload')}</button>
+      {/if}
+    </div>
   {/if}
 
   {#if loading}
@@ -770,15 +838,19 @@
             {/if}
           </section>
 
+          {#if pr.state === 'open' && permission.canWrite && !seenHead}
+            {@render changesNotLoaded()}
+          {/if}
+
           <!-- Fork CI approval -->
           {#if ciHeldForFork}
             <div class="ci-held">
               <div>
-                <strong>{headIsFork ? t('pulls.fork_ci.held') : t('pulls.fork_ci.agent_held')}</strong>
-                <span>{headIsFork ? t('pulls.fork_ci.explanation') : t('pulls.fork_ci.agent_explanation')}</span>
+                <strong>{ciHoldText.held}</strong>
+                <span>{ciHoldText.explanation}</span>
               </div>
               {#if permission.canWrite}
-                <button class="btn-secondary ci-approve" onclick={approveForkCi} disabled={mutationBusy || approvingCi}>
+                <button class="btn-secondary ci-approve" onclick={approveForkCi} disabled={mutationBusy || approvingCi || !seenHead}>
                   {approvingCi ? t('pulls.fork_ci.approving') : t('pulls.fork_ci.approve')}
                 </button>
               {/if}
@@ -786,7 +858,7 @@
           {:else if hasApprovableForkHead && permission.canWrite}
             <div class="ci-reapproval">
               <p>{t('pulls.fork_ci.reapprove_explanation')}</p>
-              <button type="button" class="btn btn-outline ci-reapprove" onclick={approveForkCi} disabled={mutationBusy || approvingCi}>
+              <button type="button" class="btn btn-outline ci-reapprove" onclick={approveForkCi} disabled={mutationBusy || approvingCi || !seenHead}>
                 {approvingCi ? t('pulls.fork_ci.approving') : t('pulls.fork_ci.reapprove')}
               </button>
             </div>
@@ -805,7 +877,25 @@
             </div>
           {/if}
 
+          {#if pr.head_sha}<CommitStatuses {owner} {repo} sha={pr.head_sha} />{/if}
+
           <!-- Merge box -->
+          {#if pr.state === 'merging'}
+            <div class="merge-unfinished" role="status">
+              <strong>{pr.merge_undecided ? t('pulls.unfinished.undecided_title') : t('pulls.unfinished.under_way_title')}</strong>
+              <p>{pr.merge_undecided ? t('pulls.unfinished.undecided') : t('pulls.unfinished.under_way')}</p>
+              {#if pr.merge_undecided && permission.canWrite}
+                <div class="merge-row">
+                  <button type="button" class="btn-secondary merge-close" onclick={() => settleMerge('closed')} disabled={mutationBusy || settlingMerge}>
+                    {t('pulls.unfinished.close')}
+                  </button>
+                  <button type="button" class="btn-secondary merge-reopen" onclick={() => settleMerge('open')} disabled={mutationBusy || settlingMerge}>
+                    {t('pulls.unfinished.reopen')}
+                  </button>
+                </div>
+              {/if}
+            </div>
+          {/if}
           {#if pr.state === 'open'}
             <div class="merge-box">
               {#if pr.is_draft}
@@ -842,13 +932,13 @@
                     <option value="squash">{t('pulls.merge.strategy.squash')}</option>
                     <option value="rebase">{t('pulls.merge.strategy.rebase')}</option>
                   </select>
-                  <button class="btn-merge" onclick={handleMerge} disabled={mutationBusy || merging}>
+                  <button class="btn-merge" onclick={handleMerge} disabled={mutationBusy || merging || !seenHead}>
                     {merging ? t('pulls.merge.merging') : t('pulls.merge.button')}
                   </button>
-                  <button class="btn-secondary" onclick={enableAutoMerge} disabled={mutationBusy || managingAutoMerge}>
+                  <button class="btn-secondary" onclick={enableAutoMerge} disabled={mutationBusy || managingAutoMerge || !seenHead}>
                     {managingAutoMerge ? t('pulls.merge.enabling_auto') : t('pulls.merge.enable_auto')}
                   </button>
-                  <button class="btn-secondary" onclick={enqueueMerge} disabled={mutationBusy || managingMergeQueue}>
+                  <button class="btn-secondary" onclick={enqueueMerge} disabled={mutationBusy || managingMergeQueue || !seenHead}>
                     {managingMergeQueue ? t('pulls.merge.joining_queue') : t('pulls.merge.join_queue')}
                   </button>
                 </div>
@@ -947,7 +1037,7 @@
                   <AttachmentPanel {owner} {repo} target="pulls/comments" targetId={comment.id} canWrite={permission.canWrite} />
                   {#if comment.suggestion !== null && comment.suggestion !== undefined}
                     <div class="suggestion-block">
-                      {#if !comment.suggestion_applied_at && comment.commit_id === pr.head_sha && permission.canWrite}
+                      {#if !comment.suggestion_applied_at && comment.commit_named && comment.commit_id === pr.head_sha && permission.canWrite}
                         <label class="suggestion-select">
                           <input
                             type="checkbox"
@@ -965,6 +1055,8 @@
                       {/if}
                       {#if comment.suggestion_applied_at}
                         <span>{t('pulls.suggestion.applied')}</span>
+                      {:else if !comment.commit_named}
+                        <small>{t('pulls.suggestion.make_again')}</small>
                       {:else if permission.canWrite}
                         <button class="btn-secondary" disabled={mutationBusy || applyingSuggestionId === comment.id} onclick={() => applySuggestion(comment)}>
                           {t('pulls.suggestion.apply')}
@@ -1006,12 +1098,15 @@
               <span class="addition-text">+{diffData.stats.total_additions}</span>
               <span class="deletion-text">−{diffData.stats.total_deletions}</span>
             </div>
+            <DiffTruncationNote diff={diffData} />
             {#each diffData.files_changed as file (file.path)}
+              {@const omitted = omittedPatchNote(file, t)}
               <section class="diff-file">
                 <header class="diff-file-header">
                   <code>{file.path}</code>
-                  <span><span class="addition-text">+{file.additions}</span> <span class="deletion-text">−{file.deletions}</span></span>
+                  {#if hasLineCounts(file)}<span><span class="addition-text">+{file.additions}</span> <span class="deletion-text">−{file.deletions}</span></span>{/if}
                 </header>
+                {#if omitted}<p class="patch-omitted">{omitted}</p>{/if}
                 <div class="diff-lines">
                   {#each file.lines as line, index (`${file.path}:${index}`)}
                     {@const target = commentLocation(file.path, line, index)}
@@ -1039,6 +1134,8 @@
                             {/if}
                             {#if comment.suggestion_applied_at}
                               <span>{t('pulls.suggestion.applied')}</span>
+                            {:else if !comment.commit_named}
+                              <small>{t('pulls.suggestion.make_again')}</small>
                             {:else if permission.canWrite}
                               <button class="btn-secondary" disabled={mutationBusy || applyingSuggestionId === comment.id} onclick={() => applySuggestion(comment)}>
                                 {t('pulls.suggestion.apply')}
@@ -1108,8 +1205,11 @@
               {t('pulls.review.verdict_changes')}
             </label>
           </div>
+          {#if reviewVerdict === 'approve' && !seenHead}
+            {@render changesNotLoaded()}
+          {/if}
           <textarea bind:value={reviewBody} rows="4" placeholder={t('pulls.review.placeholder')} disabled={mutationBusy}></textarea>
-          <button class="btn-primary" onclick={handleSubmitReview} disabled={mutationBusy || !reviewBody.trim()}>
+          <button class="btn-primary" onclick={handleSubmitReview} disabled={mutationBusy || !reviewBody.trim() || (reviewVerdict === 'approve' && !seenHead)}>
             {t('pulls.review.submit')}
           </button>
         </div>
@@ -1132,6 +1232,13 @@
      reply in a thread must not read as its owner's own (card_691280137be7). -->
 {#snippet commentAuthor(comment: any)}
   <div class="comment-author"><strong>{comment.author || t('common.unknown')}</strong><BotBadge owner={comment.author_bot_owner} /></div>
+{/snippet}
+
+{#snippet changesNotLoaded()}
+  <div class="changes-not-loaded" role="status">
+    <span>{t('pulls.changes_not_loaded')}</span>
+    <button type="button" class="btn-secondary" onclick={reloadPR} disabled={loading}>{t('pulls.changes_load')}</button>
+  </div>
 {/snippet}
 
 {#snippet reviewComment(comment: any, isReply: boolean)}
@@ -1319,6 +1426,9 @@
   .auto-merge-pending > div { display: flex; flex-direction: column; gap: 4px; }
   .auto-merge-pending small { color: var(--text-secondary); }
   .queue-summary { display: flex; flex-direction: column; gap: 4px; margin: -8px 0 16px; padding: 10px 16px; border: 1px solid var(--border); border-radius: var(--radius); color: var(--text-secondary); font-size: 12px; }
+  .merge-unfinished { margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning, var(--border)); border-radius: var(--radius); background: var(--bg-tertiary); }
+  .merge-unfinished p { margin: 8px 0; color: var(--text-secondary); }
+  .changes-not-loaded { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning, var(--border)); border-radius: var(--radius); background: var(--bg-tertiary); }
   .ci-held { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning, var(--border)); border-radius: var(--radius); background: var(--bg-tertiary); }
   .ci-held > div { display: flex; flex-direction: column; gap: 4px; }
   .ci-held span { color: var(--text-secondary); font-size: 12px; }
@@ -1370,6 +1480,7 @@
   .deletion-text { color: var(--red); }
   .diff-file { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
   .diff-file-header { display: flex; justify-content: space-between; padding: 10px 12px; background: var(--bg-tertiary); border-bottom: 1px solid var(--border); font-size: 13px; }
+  .patch-omitted { margin: 0; padding: 10px 12px; color: var(--text-secondary); font-size: 13px; }
   .diff-lines { overflow-x: auto; }
   .diff-line {
     display: grid;

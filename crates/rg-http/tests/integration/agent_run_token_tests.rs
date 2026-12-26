@@ -212,7 +212,9 @@ impl Fixture {
         (dir, checkout, sha)
     }
 
+    /// Commit `path` to `branch`, which starts from `main` if it is new.
     async fn commit_file(&self, token: &str, branch: &str, path: &str) -> reqwest::StatusCode {
+        let is_new = self.head(&format!("refs/heads/{branch}")).is_none();
         self.http
             .post(format!(
                 "{}/api/v1/repos/alice/app/contents/{path}",
@@ -221,6 +223,7 @@ impl Fixture {
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "branch": branch, "content": "agent\n", "message": "agent commit",
+                "from": is_new.then_some("main"),
             }))
             .send()
             .await
@@ -495,14 +498,13 @@ async fn a_run_token_merges_nothing() {
     );
 
     // The person merges what the agent could not.
+    let pull = format!("{}/api/v1/repos/alice/app/pulls/{}", f.base, numbers[0]);
+    let head = crate::common::head_of(&pull, &f.alice).await;
     let merged = f
         .http
-        .post(format!(
-            "{}/api/v1/repos/alice/app/pulls/{}/merge",
-            f.base, numbers[0]
-        ))
+        .post(format!("{pull}/merge"))
         .bearer_auth(&f.alice)
-        .json(&serde_json::json!({ "strategy": "merge" }))
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
         .send()
         .await
         .unwrap();

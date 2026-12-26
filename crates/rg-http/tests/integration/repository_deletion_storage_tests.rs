@@ -260,7 +260,7 @@ async fn delete_repository_retires_the_mirror_clone_and_the_scheduler_leaves_it_
     model.next_sync_at =
         sea_orm::ActiveValue::Set(Some(chrono::Utc::now() - chrono::Duration::seconds(60)));
     model.password_encrypted = sea_orm::ActiveValue::Set(Some("hunter2".to_string()));
-    rg_db::ops::mirror_ops::update(&db, model)
+    sea_orm::ActiveModelTrait::update(model, &db)
         .await
         .expect("make the mirror due");
     assert_eq!(

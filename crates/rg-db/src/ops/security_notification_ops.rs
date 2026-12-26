@@ -20,6 +20,17 @@ pub async fn org_owners(db: &impl ConnectionTrait, org_id: i64) -> Result<Vec<i6
         .collect())
 }
 
+/// Who owns `repo_id`: the person, or the owners of its organization.
+pub async fn repo_owners(db: &impl ConnectionTrait, repo_id: i64) -> Result<Vec<i64>> {
+    let Some(repo) = repository::Entity::find_by_id(repo_id).one(db).await? else {
+        return Ok(Vec::new());
+    };
+    match repo.org_id {
+        Some(org_id) => org_owners(db, org_id).await,
+        None => Ok(vec![repo.owner_id]),
+    }
+}
+
 pub async fn repo_event(
     db: &impl ConnectionTrait,
     repo_id: i64,

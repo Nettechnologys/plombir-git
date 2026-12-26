@@ -487,6 +487,134 @@ async fn a_tool_confined_token_works_only_through_mcp_and_only_for_its_tools() {
     assert!(!failed, "{created}");
 }
 
+/// A status a protection rule waits for opens a protected branch, so a token
+/// kept off those branches may not report one. Any other status it may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_kept_off_protected_branches_cannot_report_a_required_check() {
+    let f = fixture(StateOverrides::default()).await;
+    let (status, answer) = f
+        .post(
+            &f.alice,
+            "/repos/alice/app/branches/protection",
+            serde_json::json!({
+                "branch_name": "main", "require_pr": true,
+                "require_status_check": true, "required_status_checks": ["ci/build"],
+            }),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {answer}");
+    let kept_off = f.bot_token(serde_json::json!({ "name": "kept-off" })).await;
+    let trusted = f
+        .bot_token(serde_json::json!({ "name": "trusted", "deny_protected_merge": false }))
+        .await;
+    let head = crate::common::latest_commit(&f.base, &f.alice, "alice/app").await;
+
+    let direct = format!("/repos/alice/app/statuses/{head}");
+    let webhook = "/repos/alice/app/webhooks/external/ci".to_string();
+    let report = |context: &str, state: &str| serde_json::json!({ "context": context, "state": state, "sha": head });
+    for path in [&direct, &webhook] {
+        for state in ["success", "failure"] {
+            let (status, answer) = f.post(&kept_off, path, report("ci/build", state)).await;
+            assert_eq!(status, 403, "{path} {state}: {answer}");
+        }
+        let (status, answer) = f.post(&kept_off, path, report("ci/lint", "success")).await;
+        assert!(status.is_success(), "{path}: {status} {answer}");
+        let (status, answer) = f.post(&trusted, path, report("ci/build", "success")).await;
+        assert!(status.is_success(), "{path}: {status} {answer}");
+    }
+    let denied = f.denials("required_status_check").await;
+    assert_eq!(denied.len(), 4, "{denied:?}");
+    assert_eq!(denied[0]["context"], "ci/build", "{denied:?}");
+}
+
+/// MySQL compares names in a collation that takes no notice of an invisible
+/// character, of how an accent is composed, or (MariaDB) of a space at the end.
+/// There a report on such a double of a required check took the one row the check
+/// has on the commit, and the CI that runs it was refused from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_double_of_a_required_check_is_not_a_name_of_a_check() {
+    let f = fixture(StateOverrides::default()).await;
+    let protection = "/repos/alice/app/branches/protection";
+    let rule = |branch: &str, checks: &[&str]| {
+        serde_json::json!({
+            "branch_name": branch, "require_pr": true,
+            "require_status_check": true, "required_status_checks": checks,
+        })
+    };
+    let required = ["ci/build", "ci/caf\u{e9}", "\u{2699}\u{fe0f} Build"];
+    let (status, answer) = f.post(&f.alice, protection, rule("main", &required)).await;
+    assert!(status.is_success(), "{status} {answer}");
+    let kept_off = f.bot_token(serde_json::json!({ "name": "kept-off" })).await;
+    let trusted = f
+        .bot_token(serde_json::json!({ "name": "trusted", "deny_protected_merge": false }))
+        .await;
+    let head = crate::common::latest_commit(&f.base, &f.alice, "alice/app").await;
+    let direct = format!("/repos/alice/app/statuses/{head}");
+    let webhook = "/repos/alice/app/webhooks/external/ci".to_string();
+    let report =
+        |context: &str| serde_json::json!({ "context": context, "state": "success", "sha": head });
+
+    for double in [
+        "ci/build\u{200b}",
+        "ci/\u{ad}build",
+        "ci/build\u{1}",
+        "ci/build\u{fe0f}",
+        "ci/build ",
+        "ci/cafe\u{301}",
+    ] {
+        for path in [&direct, &webhook] {
+            for token in [&kept_off, &trusted] {
+                let (status, answer) = f.post(token, path, report(double)).await;
+                assert_eq!(status, 400, "{path} {double:?}: {answer}");
+            }
+        }
+        let (status, answer) = f.post(&f.alice, protection, rule("other", &[double])).await;
+        assert_eq!(status, 400, "a rule on {double:?}: {answer}");
+    }
+    // An emoji is written with such characters, and names a job all the same.
+    // Without them it is still that check.
+    for path in [&direct, &webhook] {
+        for context in ["\u{2699}\u{fe0f} Build", "\u{2699} Build"] {
+            let (status, answer) = f.post(&kept_off, path, report(context)).await;
+            assert_eq!(status, 403, "{path} {context:?}: {answer}");
+        }
+        for context in required {
+            let (status, answer) = f.post(&trusted, path, report(context)).await;
+            assert!(status.is_success(), "{path} {context:?}: {status} {answer}");
+        }
+    }
+}
+
+/// A commit id in upper case names the same commit, when a report is read as
+/// when it is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reports_on_a_commit_are_found_by_its_id_in_any_case() {
+    let f = fixture(StateOverrides::default()).await;
+    let head = crate::common::latest_commit(&f.base, &f.alice, "alice/app")
+        .await
+        .to_uppercase();
+    let (status, answer) = f
+        .post(
+            &f.alice,
+            &format!("/repos/alice/app/statuses/{head}"),
+            serde_json::json!({ "context": "ci/build", "state": "success" }),
+        )
+        .await;
+    assert_eq!(status, 201, "{answer}");
+    let read = |what: &'static str| {
+        let url = format!("{}/api/v1/repos/alice/app/commits/{head}/{what}", f.base);
+        let request = f.http.get(url).bearer_auth(&f.alice);
+        async move {
+            let answer = request.send().await.unwrap();
+            answer.json::<serde_json::Value>().await.unwrap()
+        }
+    };
+    let statuses = read("statuses").await;
+    assert_eq!(statuses[0]["context"], "ci/build", "{statuses}");
+    let combined = read("status").await;
+    assert_eq!(combined["state"], "success", "{combined}");
+}
+
 /// A token kept off protected branches cannot merge into one, schedule a merge
 /// into one, or commit to one through the contents API — while a token of the
 /// same bot without that narrowing can, which is what proves each refusal is
@@ -568,6 +696,11 @@ async fn a_token_kept_off_protected_branches_cannot_write_there() {
         assert_eq!(response.status(), 403, "{schedule}");
     }
 
+    let head = crate::common::head_of(
+        &format!("{}/api/v1/repos/alice/app/pulls/{number}", f.base),
+        &f.alice,
+    )
+    .await;
     let merge = |token: &str| {
         f.http
             .post(format!(
@@ -575,7 +708,7 @@ async fn a_token_kept_off_protected_branches_cannot_write_there() {
                 f.base
             ))
             .bearer_auth(token.to_string())
-            .json(&serde_json::json!({ "strategy": "merge" }))
+            .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
             .send()
     };
     assert_eq!(merge(&kept_off).await.unwrap().status(), 403);
@@ -711,6 +844,11 @@ async fn a_lone_owner_merges_the_bots_pull_request_and_the_bot_cannot() {
     let number = response.json::<serde_json::Value>().await.unwrap()["number"]
         .as_i64()
         .unwrap();
+    let head = crate::common::head_of(
+        &format!("{}/api/v1/repos/alice/app/pulls/{number}", f.base),
+        &f.alice,
+    )
+    .await;
     let merge = |token: &str| {
         f.http
             .post(format!(
@@ -718,7 +856,7 @@ async fn a_lone_owner_merges_the_bots_pull_request_and_the_bot_cannot() {
                 f.base
             ))
             .bearer_auth(token.to_string())
-            .json(&serde_json::json!({ "strategy": "merge" }))
+            .json(&serde_json::json!({ "strategy": "merge", "head_sha": head }))
             .send()
     };
 
@@ -731,7 +869,7 @@ async fn a_lone_owner_merges_the_bots_pull_request_and_the_bot_cannot() {
             f.base
         ))
         .bearer_auth(&f.alice)
-        .json(&serde_json::json!({ "action": "approve" }))
+        .json(&serde_json::json!({ "action": "approve", "commit_id": head }))
         .send()
         .await
         .unwrap();
@@ -944,7 +1082,20 @@ async fn every_token_of_a_bot_spends_one_budget() {
         )
         .await;
     assert!(!failed);
-    assert_eq!(f.get(&second, "/repos/alice/app").await, 429);
+    let refused = f
+        .http
+        .get(format!("{}/api/v1/repos/alice/app", f.base))
+        .bearer_auth(&second)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 429);
+    let wait: u64 = refused.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("the refusal says when to come back");
+    assert!((1..=60).contains(&wait), "{wait}");
     assert_eq!(f.get(&f.alice, "/repos/alice/app").await, 200);
 }
 
@@ -995,11 +1146,13 @@ impl Fixture {
 
     /// Approve `alice/app#number` as `token`.
     async fn approve(&self, token: &str, number: i64) {
+        let pull = format!("{}/api/v1/repos/alice/app/pulls/{number}", self.base);
+        let head = crate::common::head_of(&pull, &self.alice).await;
         let (status, body) = self
             .post(
                 token,
                 &format!("/repos/alice/app/pulls/{number}/reviews"),
-                serde_json::json!({ "action": "approve" }),
+                serde_json::json!({ "action": "approve", "commit_id": head }),
             )
             .await;
         assert_eq!(status, 201, "{body}");
@@ -1104,7 +1257,7 @@ async fn an_agents_pull_request_merges_only_after_a_code_owner_approves() {
             "write_file",
             serde_json::json!({
                 "owner": "alice", "repo": "app", "path": "src/agent.rs",
-                "branch": "agent/answer", "message": "Add the answer",
+                "branch": "agent/answer", "from": "main", "message": "Add the answer",
                 "content": "pub fn answer() -> i32 { 41 }\n",
             }),
         )
@@ -1243,7 +1396,7 @@ async fn an_agents_pull_request_merges_only_after_a_code_owner_approves() {
         .post(
             &f.alice,
             &merge_path,
-            serde_json::json!({ "strategy": "merge" }),
+            serde_json::json!({ "strategy": "merge", "head_sha": head }),
         )
         .await;
     assert_eq!(status, 403, "a merge with no counted approval: {refused}");
@@ -1275,7 +1428,10 @@ async fn an_agents_pull_request_merges_only_after_a_code_owner_approves() {
         .tool(
             &agent,
             "merge_pr",
-            serde_json::json!({ "owner": "alice", "repo": "app", "number": number, "strategy": "merge" }),
+            serde_json::json!({
+                "owner": "alice", "repo": "app", "number": number,
+                "strategy": "merge", "head_sha": head,
+            }),
         )
         .await;
     assert!(
@@ -1288,7 +1444,7 @@ async fn an_agents_pull_request_merges_only_after_a_code_owner_approves() {
         .post(
             &f.alice,
             &merge_path,
-            serde_json::json!({ "strategy": "merge" }),
+            serde_json::json!({ "strategy": "merge", "head_sha": head }),
         )
         .await;
     assert_eq!(
@@ -1674,13 +1830,14 @@ async fn a_review_thread_names_its_authors_and_only_an_edit_marks_one_edited() {
             .send()
     };
 
+    let head = crate::common::head_of(&pr, &f.alice).await;
     let response = send(
         reqwest::Method::POST,
         format!("{pr}/comments"),
         &f.alice,
         serde_json::json!({
             "path": "feature.txt", "line": 1, "side": "RIGHT",
-            "body": "Shout it", "suggestion": "FEATURE\n",
+            "body": "Shout it", "suggestion": "FEATURE\n", "commit_id": head,
         }),
     )
     .await
@@ -1799,4 +1956,206 @@ async fn a_review_thread_names_its_authors_and_only_an_edit_marks_one_edited() {
         updated.unwrap() > created.unwrap(),
         "an edit is an edit: {edited}"
     );
+}
+
+// ── The audit row of a tool call (card_e574bdc1b5c0) ────────────────────────
+
+/// The most an `audit_log` row of a tool call may take in either text column.
+const AUDIT_ROW_BYTES: usize = 8 * 1024;
+
+fn assert_bounded(row: &rg_db::entities::audit_log::Model) -> serde_json::Value {
+    let name = row.resource_name.as_deref().unwrap_or_default();
+    assert!(
+        name.chars().count() <= 255,
+        "the Resource column is VARCHAR(255), got {} characters",
+        name.chars().count()
+    );
+    assert!(
+        !name.contains('\0'),
+        "PostgreSQL refuses a NUL in a text column, and the row with it"
+    );
+    let details = row.details.as_deref().unwrap_or_default();
+    assert!(
+        details.len() <= AUDIT_ROW_BYTES,
+        "the details of one tool call take {} bytes",
+        details.len()
+    );
+    serde_json::from_str(details).expect("the details stay valid JSON")
+}
+
+/// Whatever a tool call names — a tool, a repository, a path — its audit row
+/// is written and takes a bounded size: the text is the caller's, up to the
+/// four megabytes of a request, and a column that refuses it loses the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_call_leaves_one_audit_row_of_a_bounded_size() {
+    let f = fixture(StateOverrides::default()).await;
+    let token = f.bot_token(serde_json::json!({ "name": "agent" })).await;
+    let long = "x".repeat(1024 * 1024);
+
+    let calls = [
+        serde_json::json!({ "name": long, "arguments": {} }),
+        serde_json::json!({
+            "name": "read_file",
+            "arguments": { "owner": long, "repo": long, "path": "README.md" },
+        }),
+        serde_json::json!({
+            "name": "read_file",
+            "arguments": { "owner": "alice", "repo": "app", "path": long },
+        }),
+        serde_json::json!({
+            "name": "get_issue",
+            "arguments": { "owner": "ali\0ce", "repo": "app", "number": 1 },
+        }),
+    ];
+    for params in &calls {
+        let (status, body) = f.mcp(&token, "tools/call", params.clone()).await;
+        assert_eq!(status, 200, "{}", body["error"]);
+    }
+
+    let rows = f.audit("agent.mcp_tool_call").await;
+    assert_eq!(rows.len(), calls.len(), "one row per tool call");
+    let details: Vec<serde_json::Value> = rows.iter().map(assert_bounded).collect();
+    assert!(
+        details[0]["tool"].is_null(),
+        "a tool this server does not have is not recorded as one: {}",
+        details[0]
+    );
+    assert!(
+        details[0]["unknown_tool"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("xxx")),
+        "the row still says what was asked for: {}",
+        details[0]
+    );
+    assert_eq!(details[1]["tool"], "read_file");
+    assert_eq!(details[2]["tool"], "read_file");
+    assert_eq!(rows[2].resource_name.as_deref(), Some("alice/app"));
+    assert!(rows[2].resource_id.is_some());
+    assert!(details[2]["path"]
+        .as_str()
+        .is_some_and(|path| path.starts_with("xxx")));
+}
+
+/// The refusal of a narrowed token names the tool it asked for, and that name
+/// is the caller's text as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_tool_call_leaves_an_audit_row_of_a_bounded_size() {
+    let f = fixture(StateOverrides::default()).await;
+    let token = f
+        .bot_token(serde_json::json!({ "name": "agent", "mcp_tools": ["get_issue"] }))
+        .await;
+    let (status, _) = f
+        .mcp(
+            &token,
+            "tools/call",
+            serde_json::json!({ "name": "x".repeat(1024 * 1024), "arguments": {} }),
+        )
+        .await;
+    assert_eq!(status, 403);
+
+    let rows = f.audit("agent.scope_denied").await;
+    assert_eq!(rows.len(), 1);
+    let details = assert_bounded(&rows[0]);
+    assert_eq!(details["reason"], "mcp_tool");
+    assert!(details["token_id"].is_i64(), "{details}");
+}
+
+/// An agent that hangs up while its tool works does not get out of the audit
+/// log: the tool goes on on the blocking pool whether or not anybody waits,
+/// so the row it owes has to be written whether or not anybody waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_call_whose_client_left_is_still_in_the_audit_log() {
+    use std::future::Future as _;
+    use tower::ServiceExt as _;
+
+    let f = fixture(StateOverrides::default()).await;
+    let token = f.bot_token(serde_json::json!({ "name": "agent" })).await;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/v1/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "create_issue",
+                    "arguments": { "owner": "alice", "repo": "app", "title": "Left behind" },
+                },
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    // hyper drops the future of a request whose connection is gone. This one
+    // is polled by hand, so it stands still between two polls: once the issue
+    // is there the tool has run, and the handler has not been asked again.
+    let mut call = Box::pin(f.app.clone().oneshot(request));
+    let mut left = false;
+    for _ in 0..5_000 {
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        assert!(
+            call.as_mut().poll(&mut context).is_pending(),
+            "the call ended before its client could leave; the test proves nothing"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let filed = rg_db::entities::issue::Entity::find()
+            .filter(rg_db::entities::issue::Column::Title.eq("Left behind"))
+            .one(&f.db)
+            .await
+            .unwrap();
+        if filed.is_some() {
+            left = true;
+            break;
+        }
+    }
+    assert!(left, "the tool never filed its issue");
+    drop(call);
+
+    for _ in 0..200 {
+        if !f.audit("agent.mcp_tool_call").await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let rows = f.audit("agent.mcp_tool_call").await;
+    assert_eq!(rows.len(), 1, "the tool ran and left no row");
+    let details = assert_bounded(&rows[0]);
+    assert_eq!(details["tool"], "create_issue");
+    assert_eq!(details["is_error"], false);
+    assert!(
+        details["credential"]["token_id"].is_i64(),
+        "the row says which token it came through: {details}"
+    );
+}
+
+/// A token that ended before it was made is refused, for a bot as for a person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_cannot_be_created_already_expired() {
+    let f = fixture(StateOverrides::default()).await;
+    let a_minute_ago = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+    for path in ["/users/tokens", "/users/bots/alice-agent/tokens"] {
+        for expires_at in ["2020-01-01T00:00:00Z", a_minute_ago.as_str()] {
+            let (status, body) = f
+                .post(
+                    &f.alice,
+                    path,
+                    serde_json::json!({ "name": "stale", "expires_at": expires_at }),
+                )
+                .await;
+            assert_eq!(status, 400, "{path} {expires_at}: {body}");
+            assert!(body["token"].is_null(), "{path}: {body}");
+            assert!(body.to_string().contains("expires_at"), "{path}: {body}");
+        }
+        let tomorrow = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        let (status, body) = f
+            .post(
+                &f.alice,
+                path,
+                serde_json::json!({ "name": "fresh", "expires_at": tomorrow }),
+            )
+            .await;
+        assert_eq!(status, 201, "{path}: {body}");
+    }
 }

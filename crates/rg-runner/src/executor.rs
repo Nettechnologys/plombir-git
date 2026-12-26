@@ -11,12 +11,17 @@ pub(crate) fn resolved_cache(
     let (Some(template), Some(paths)) = (&job.cache_key, &job.cache_paths) else {
         return Ok(None);
     };
-    let mut key = template.clone();
-    for (name, value) in variables {
-        key = key
-            .replace(&format!("${{{name}}}"), value)
-            .replace(&format!("${name}"), value);
-    }
+    cache_of(template, paths, variables).map(Some)
+}
+
+/// The cache `template` names with the job's `variables`, and the paths kept
+/// under it.
+pub(crate) fn cache_of(
+    template: &str,
+    paths: &[String],
+    variables: &[(String, String)],
+) -> Result<(String, Vec<String>)> {
+    let key = rg_process::cache_key::fill_cache_key(template, variables);
     if key.is_empty() || key.len() > 512 {
         anyhow::bail!("cache key must contain 1-512 bytes");
     }
@@ -38,7 +43,7 @@ pub(crate) fn resolved_cache(
             anyhow::bail!("cache path must stay within workspace: {path}");
         }
     }
-    Ok(Some((key, paths.clone())))
+    Ok((key, paths.to_vec()))
 }
 
 /// The artifact this job publishes, checked against what the server will
@@ -52,6 +57,11 @@ pub(crate) fn resolved_artifacts(job: &PollJobResponse) -> Result<Option<(String
     let (Some(name), Some(paths)) = (&job.artifact_name, &job.artifact_paths) else {
         return Ok(None);
     };
+    artifact_of(name, paths).map(Some)
+}
+
+/// [`resolved_artifacts`] of an artifact on its own.
+pub(crate) fn artifact_of(name: &str, paths: &[String]) -> Result<(String, Vec<String>)> {
     if name.is_empty() || name.len() > 100 {
         anyhow::bail!("artifact name must contain 1-100 characters");
     }
@@ -79,7 +89,7 @@ pub(crate) fn resolved_artifacts(job: &PollJobResponse) -> Result<Option<(String
             anyhow::bail!("artifact path must stay within workspace: {path}");
         }
     }
-    Ok(Some((name.clone(), paths.clone())))
+    Ok((name.to_owned(), paths.to_vec()))
 }
 
 /// Pack the declared paths, resolved inside `workspace`, into a `tar` at
@@ -171,9 +181,24 @@ pub(crate) async fn run_job_local(
 /// job interrupted mid-flight. The last two spelt the name out inline.
 pub(crate) fn job_container_name(job_id: i64) -> String {
     format!(
-        "plombir-git-runner-job-{job_id}-{}",
+        "{JOB_CONTAINER_PREFIX}{job_id}-{}",
         uuid::Uuid::new_v4().simple()
     )
+}
+
+const JOB_CONTAINER_PREFIX: &str = "plombir-git-runner-job-";
+
+/// Whether `name` is one [`job_container_name`] gives.
+pub(crate) fn is_job_container_name(name: &str) -> bool {
+    name.strip_prefix(JOB_CONTAINER_PREFIX)
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(job_id, nonce)| {
+            job_id
+                .parse::<i64>()
+                .is_ok_and(|parsed| parsed.to_string() == job_id)
+                && uuid::Uuid::try_parse(nonce)
+                    .is_ok_and(|parsed| parsed.simple().to_string() == nonce)
+        })
 }
 
 /// Execute a job script inside a Docker container — behind the egress proxy
@@ -266,7 +291,7 @@ async fn run_container(
     proxy: Option<&str>,
 ) -> (i32, String) {
     // The image is found or pulled with the operator's credentials, then
-    // `docker run` starts its ID with the job's variables; see
+    // the container is created from its ID with the job's variables; see
     // `rg_process::docker_job`.
     let prepared = match rg_process::docker_job::prepare(
         "docker",
@@ -292,6 +317,9 @@ async fn run_container(
         }
         Err(rg_process::docker_job::PrepareFailed::ImageUnavailable(unavailable)) => {
             return (unavailable.exit_code, unavailable.log)
+        }
+        Err(rg_process::docker_job::PrepareFailed::NotStarted(not_started)) => {
+            return (not_started.exit_code, not_started.log)
         }
     };
 
@@ -761,6 +789,7 @@ mod tests {
     fn resolves_cache_key_from_polled_environment_and_rejects_escape() {
         let job = PollJobResponse {
             job_id: 1,
+            attempt: None,
             name: "cache".into(),
             script: vec![],
             image: None,
@@ -776,6 +805,7 @@ mod tests {
             services: Vec::new(),
             secrets: None,
             egress: None,
+            actions: Vec::new(),
         };
         let cache = resolved_cache(&job, &[("CI_SHA".into(), "abc".into())])
             .unwrap()
@@ -786,5 +816,41 @@ mod tests {
             ..job
         };
         assert!(resolved_cache(&invalid, &[]).is_err());
+    }
+
+    /// card_787f94d4f679: the key this runner makes of a template is the one
+    /// the embedded runner makes (`rg_ci::runner`, the test of this name).
+    #[test]
+    fn a_cache_key_names_whole_variables() {
+        let env = [
+            ("CI", "true"),
+            ("CI_COMMIT_SHA", "abc123"),
+            ("DEPS", "of-$CI-${CI}"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        for (template, expected) in [
+            ("deps-$CI_COMMIT_SHA", "deps-abc123"),
+            ("deps-${CI_COMMIT_SHA}", "deps-abc123"),
+            ("$CI/$CI_COMMIT_SHA-$CI", "true/abc123-true"),
+            ("$DEPS", "of-$CI-${CI}"),
+            ("${DEPS}", "of-$CI-${CI}"),
+            ("$CI_COMMIT/${CI_COMMIT}", "$CI_COMMIT/${CI_COMMIT}"),
+            ("5$ $$ ${CI", "5$ $$ ${CI"),
+        ] {
+            let job = serde_json::from_value::<PollJobResponse>(serde_json::json!({
+                "job_id": 1,
+                "pipeline_id": 1,
+                "repo_id": 1,
+                "name": "build",
+                "commit_sha": "abc123",
+                "script": [],
+                "timeout": 60,
+                "cache_key": template,
+                "cache_paths": ["target"],
+            }))
+            .unwrap();
+            let (key, _) = resolved_cache(&job, &env).unwrap().unwrap();
+            assert_eq!(key, expected, "{template}");
+        }
     }
 }

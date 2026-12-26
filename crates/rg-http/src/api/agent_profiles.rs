@@ -102,8 +102,12 @@ pub struct AgentProfileResponse {
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-async fn response(state: &AppState, saved: SavedProfile) -> Result<AgentProfileResponse, AppError> {
-    let full_names = repository_full_names(state, &saved.repository_ids)
+async fn response(
+    state: &AppState,
+    viewer: i64,
+    saved: SavedProfile,
+) -> Result<AgentProfileResponse, AppError> {
+    let full_names = repository_full_names(state, Some(viewer), &saved.repository_ids)
         .await
         .map_err(AppError::from)?;
     let mut repositories: Vec<String> = saved
@@ -166,7 +170,7 @@ pub async fn get_agent_profile(
         Ok(None) => return AppError::not_found("this bot has no agent profile").into_response(),
         Err(error) => return AppError::from(error).into_response(),
     };
-    match response(&state, saved).await {
+    match response(&state, user_id, saved).await {
         Ok(body) => (StatusCode::OK, Json(body)).into_response(),
         Err(error) => error.into_response(),
     }
@@ -184,6 +188,8 @@ pub async fn get_agent_profile(
     request_body = AgentProfileRequest,
     responses(
         (status = 200, description = "Saved", body = AgentProfileResponse),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "A login session is required to change a model key", body = serde_json::Value),
@@ -280,9 +286,9 @@ pub async fn put_agent_profile(
     .await;
     // A run the profile no longer allows — switched off, or its repository
     // taken off the list — stops now (card_b391e92474a0).
-    stop_withdrawn_runs(&state, &bot).await;
-    match response(&state, saved).await {
-        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+    let runs = stop_withdrawn_runs(&state, &bot).await;
+    match response(&state, user_id, saved).await {
+        Ok(body) => super::agent_runs::withdrawn_answer(runs, serde_json::json!(body)),
         Err(error) => error.into_response(),
     }
 }
@@ -296,6 +302,8 @@ pub async fn put_agent_profile(
     tag = "Users",
     params(("bot" = String, Path, description = "The bot's username")),
     responses(
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 204, description = "Deleted"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 404, description = "No such bot of the caller's, or it has no agent profile", body = serde_json::Value),
@@ -333,14 +341,18 @@ pub async fn delete_agent_profile(
         None,
     )
     .await;
-    stop_withdrawn_runs(&state, &bot).await;
-    StatusCode::NO_CONTENT.into_response()
+    let runs = stop_withdrawn_runs(&state, &bot).await;
+    super::agent_runs::withdrawn_answer(runs, serde_json::Value::Null)
 }
 
 /// Stop the active runs of `bot` its profile, as just written, no longer
 /// allows. The profile write already happened, so a failure here does not undo
-/// it: it is logged, and the recovery loop asks the same question every minute.
-async fn stop_withdrawn_runs(state: &AppState, bot: &rg_db::entities::user::Model) {
+/// it: it is logged and told, and the recovery loop asks the same question every
+/// minute.
+async fn stop_withdrawn_runs(
+    state: &AppState,
+    bot: &rg_db::entities::user::Model,
+) -> rg_core::left_access::RunsEnded {
     if let Err(error) =
         rg_core::agent::run::end_runs_withdrawn_by_profile(&state.db_pools(), bot).await
     {
@@ -349,5 +361,7 @@ async fn stop_withdrawn_runs(state: &AppState, bot: &rg_db::entities::user::Mode
             error = %format!("{error:#}"),
             "the runs an agent profile no longer allows could not be stopped; recovery will retry"
         );
+        return rg_core::left_access::RunsEnded::WithinAMinute;
     }
+    rg_core::left_access::RunsEnded::Now
 }

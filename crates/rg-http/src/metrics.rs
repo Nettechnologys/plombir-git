@@ -321,7 +321,7 @@ pub mod security {
 /// Business-level metrics.
 /// Tracks entity counts that matter for the product: users, repos, issues, PRs, etc.
 pub mod business {
-    use prometheus::{IntCounter, IntCounterVec, IntGauge, Opts, Registry};
+    use prometheus::{IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry};
     use std::sync::OnceLock;
 
     /// Counter: total user registrations.
@@ -370,9 +370,15 @@ pub mod business {
     /// backup. A counter alone cannot answer "when was the last backup?" —
     /// which is the only question that matters — so the alert
     /// (`BackupTooOld` in `deploy/prometheus/alerts.yml`) reads this.
-    /// Stays 0 until the first successful run, so "never backed up" and
-    /// "backed up long ago" are both alertable.
-    pub static DB_BACKUP_LAST_SUCCESS: OnceLock<IntGauge> = OnceLock::new();
+    /// 0 while there is no backup, so "never backed up" and "backed up long
+    /// ago" are both alertable. A vector without labels, because it has to be
+    /// able to have no value: without a schedule there is nothing to alert on.
+    pub static DB_BACKUP_LAST_SUCCESS: OnceLock<IntGaugeVec> = OnceLock::new();
+
+    /// Gauge: whether the SSH server accepts connections. No value until it is
+    /// known, for the same reason. `SshServerDown` in
+    /// `deploy/prometheus/alerts.yml` reads this.
+    pub static SSH_UP: OnceLock<IntGaugeVec> = OnceLock::new();
 
     /// Gauge: enabled push mirrors whose last pass failed.
     pub static PUSH_MIRRORS_FAILING: OnceLock<IntGauge> = OnceLock::new();
@@ -485,14 +491,29 @@ pub mod business {
             .map_err(|_| prometheus::Error::Msg("DB_BACKUPS already set".into()))?;
         registry.register(Box::new(bk))?;
 
-        let bt = IntGauge::with_opts(Opts::new(
-            "plombir_git_db_backup_last_success_timestamp_seconds",
-            "Unix timestamp of the last successful scheduled database backup (0 = never)",
-        ))?;
+        let bt = IntGaugeVec::new(
+            Opts::new(
+                "plombir_git_db_backup_last_success_timestamp_seconds",
+                "Unix timestamp of the last successful scheduled database backup (0 = never)",
+            ),
+            &[],
+        )?;
         DB_BACKUP_LAST_SUCCESS
             .set(bt.clone())
             .map_err(|_| prometheus::Error::Msg("DB_BACKUP_LAST_SUCCESS already set".into()))?;
         registry.register(Box::new(bt))?;
+
+        let su = IntGaugeVec::new(
+            Opts::new(
+                "plombir_git_ssh_up",
+                "Whether the SSH server accepts connections (1 = yes, 0 = no)",
+            ),
+            &[],
+        )?;
+        SSH_UP
+            .set(su.clone())
+            .map_err(|_| prometheus::Error::Msg("SSH_UP already set".into()))?;
+        registry.register(Box::new(su))?;
 
         let pf = IntGauge::with_opts(Opts::new(
             "plombir_git_push_mirrors_failing",
@@ -748,24 +769,35 @@ pub mod recorder {
         }
     }
 
-    /// Record a finished scheduled database backup run.
-    ///
-    /// A successful run also stamps
-    /// `plombir_git_db_backup_last_success_timestamp_seconds`, because the alert
-    /// worth having is "the last backup is older than N hours", and a counter
-    /// that stops increasing is indistinguishable from a quiet instance.
+    /// Record a finished scheduled database backup run. When the last good one
+    /// was is a question of its own, see [`sample_process_state`].
     pub fn db_backup(success: bool) {
         if let Some(c) = business::DB_BACKUPS.get() {
             let status = if success { "success" } else { "failed" };
             c.with_label_values(&[status]).inc();
         }
-        if success {
-            if let Some(g) = business::DB_BACKUP_LAST_SUCCESS.get() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                g.set(now);
+    }
+
+    /// Bring the gauges that `rg-core` holds the value of up to date, for the
+    /// scrape that is about to read them.
+    pub fn sample_process_state() {
+        use rg_core::ssh_state::SshState;
+
+        let ssh_up = match rg_core::ssh_state::current() {
+            SshState::Starting => None,
+            SshState::Listening => Some(1),
+            SshState::Down(_) => Some(0),
+        };
+        for (gauge, value) in [
+            (
+                &business::DB_BACKUP_LAST_SUCCESS,
+                rg_core::metrics_hook::last_db_backup(),
+            ),
+            (&business::SSH_UP, ssh_up),
+        ] {
+            // What has no value has never had one, so there is none to take back.
+            if let (Some(gauge), Some(value)) = (gauge.get(), value) {
+                gauge.with_label_values(&[]).set(value);
             }
         }
     }
@@ -850,7 +882,10 @@ pub async fn metrics_handler(
     axum::extract::State(state): axum::extract::State<crate::AppState>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    gate(&state.metrics_access, &headers).unwrap_or_else(|| render(REGISTRY.get()))
+    gate(&state.metrics_access, &headers).unwrap_or_else(|| {
+        recorder::sample_process_state();
+        render(REGISTRY.get())
+    })
 }
 
 /// The refusal for a request [`MetricsAccess`] does not admit, if any.

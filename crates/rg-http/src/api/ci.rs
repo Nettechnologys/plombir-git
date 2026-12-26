@@ -32,6 +32,9 @@ struct PipelineResponse {
     /// when the repository no longer holds that commit (a force-push followed
     /// by garbage collection) or the commit could not be read.
     commit_message: Option<String>,
+    /// The pipeline this one waits for: they share a `concurrency` group, which
+    /// runs one at a time. Absent when it waits for none.
+    waits_for: Option<i64>,
     started_at: Option<String>,
     finished_at: Option<String>,
     created_at: String,
@@ -98,22 +101,23 @@ struct JobStepResponse {
 }
 
 impl JobStepResponse {
-    /// The step as the job it belongs to now stands. A job that ended — it was
-    /// canceled, it timed out, its runner went away — leaves the steps it never
-    /// got to (or never finished) as they were; they did not run, and saying
-    /// `running` under a finished job would claim they still might.
-    fn of(step: rg_db::ops::pipeline_step_ops::StepSummary, job_status: &str) -> Self {
-        let unfinished = matches!(step.status.as_str(), "pending" | "running");
-        let status = if unfinished && !rg_db::ops::pipeline_ops::is_active_pipeline_work(job_status)
-        {
-            if job_status == "skipped" {
-                "skipped".to_string()
-            } else {
-                "cancelled".to_string()
+    /// The step as the job it belongs to now stands. A job ends its steps with
+    /// itself; one that an older server ended left them `running` or `pending`,
+    /// and they are shown as they would have ended: a finished job has no step
+    /// that still might run.
+    fn of(step: rg_db::ops::pipeline_step_ops::StepSummary, job: &JobSummaryResponse) -> Self {
+        let mut finished_at = step.finished_at.map(|t| t.to_string());
+        let mut status = step.status;
+        if !rg_db::ops::pipeline_ops::is_active_pipeline_work(&job.status) {
+            match status.as_str() {
+                "running" => {
+                    status = "cancelled".to_string();
+                    finished_at = finished_at.or_else(|| job.finished_at.clone());
+                }
+                "pending" => status = "skipped".to_string(),
+                _ => {}
             }
-        } else {
-            step.status
-        };
+        }
         Self {
             number: step.number,
             name: step.name,
@@ -122,7 +126,7 @@ impl JobStepResponse {
             exit_code: step.exit_code,
             has_log: step.has_log,
             started_at: step.started_at.map(|t| t.to_string()),
-            finished_at: step.finished_at.map(|t| t.to_string()),
+            finished_at,
         }
     }
 }
@@ -144,11 +148,10 @@ async fn attach_steps(
         by_job.entry(step.job_id).or_default().push(step);
     }
     for job in jobs {
-        job.steps = by_job
-            .remove(&job.id)
-            .unwrap_or_default()
+        let steps = by_job.remove(&job.id).unwrap_or_default();
+        job.steps = steps
             .into_iter()
-            .map(|step| JobStepResponse::of(step, &job.status))
+            .map(|step| JobStepResponse::of(step, job))
             .collect();
     }
     Ok(())
@@ -275,7 +278,8 @@ struct JobLogResponse {
 #[serde(deny_unknown_fields)]
 pub struct TriggerPipelineRequest {
     /// The ref to build: `refs/heads/…` / `refs/tags/…` verbatim, a bare name
-    /// read as a branch. Absent or empty → the repository's default branch.
+    /// read as a branch. Absent or empty → the repository's default branch. Any
+    /// other ref is answered like one that does not exist.
     ///
     /// The wire name is `ref`, which is what every client and every other
     /// trigger path in this codebase calls it. It used to be `ref_name` on the
@@ -397,6 +401,14 @@ pub async fn list_pipelines(
                 Ok(subjects) => subjects,
                 Err(error) => return error.into_response(),
             };
+            let waits_for = match rg_db::ops::pipeline_concurrency_ops::waits_for(
+                &state.db, &pipelines,
+            )
+            .await
+            {
+                Ok(waits_for) => waits_for,
+                Err(error) => return AppError::from(error).into_response(),
+            };
             let links = crate::html_url::Links::new(&state, &owner, &name);
             let resp: Vec<PipelineResponse> = pipelines
                 .into_iter()
@@ -405,6 +417,7 @@ pub async fn list_pipelines(
                     let mut pipeline = PipelineResponse {
                         html_url: links.pipeline(p.id),
                         commit_message: subjects.get(&p.commit_sha).cloned(),
+                        waits_for: waits_for.get(&p.id).copied(),
                         id: p.id,
                         repo_id: p.repo_id,
                         commit_sha: p.commit_sha,
@@ -463,7 +476,7 @@ pub async fn get_workflow_dispatch_schema(
     }
 
     let ref_name = canonical_pipeline_ref(params.ref_name.as_deref(), &repo.default_branch);
-    let commit_sha = match resolve_commit_sha(&repo_path, &ref_name).await {
+    let commit_sha = match resolve_named_ref(&repo_path, &ref_name).await {
         Ok(Some(sha)) => sha,
         Ok(None) => {
             return AppError::bad_request(format!("cannot resolve commit SHA for ref {ref_name}"))
@@ -580,12 +593,18 @@ pub async fn get_pipeline(
     let mut stages_with_jobs: Vec<StageWithJobsResponse> = Vec::with_capacity(stages.len());
     for stage in stages {
         let jobs = jobs_by_stage.remove(&stage.id).unwrap_or_default();
+        // A stage none of whose jobs ran failed nothing, and passed nothing.
+        let nothing_ran = !jobs.is_empty() && jobs.iter().all(|job| job.status == "skipped");
         let mut stage = StageResponse {
             id: stage.id,
             pipeline_id: stage.pipeline_id,
             name: stage.name,
             stage_order: stage.stage_order,
-            status: stage.status,
+            status: if nothing_ran && stage.status == "success" {
+                "skipped".to_string()
+            } else {
+                stage.status
+            },
             started_at: stage.started_at.map(|t| t.to_string()),
             finished_at: stage.finished_at.map(|t| t.to_string()),
         };
@@ -608,10 +627,21 @@ pub async fn get_pipeline(
         Err(error) => return error.into_response(),
     };
 
+    let waits_for = match rg_db::ops::pipeline_concurrency_ops::waits_for(
+        &state.db,
+        std::slice::from_ref(&pipeline),
+    )
+    .await
+    {
+        Ok(waits_for) => waits_for.get(&pipeline.id).copied(),
+        Err(error) => return AppError::from(error).into_response(),
+    };
+
     let mut resp = PipelineDetailResponse {
         pipeline: PipelineResponse {
             html_url: crate::html_url::Links::new(&state, &owner, &name).pipeline(pipeline.id),
             commit_message,
+            waits_for,
             id: pipeline.id,
             repo_id: pipeline.repo_id,
             commit_sha: pipeline.commit_sha,
@@ -818,7 +848,7 @@ pub async fn get_job_step_log(
     ),
     responses(
         (status = 200, description = "Manual job released", body = serde_json::Value),
-        (status = 409, description = "Job is not awaiting manual action, or was already released", body = serde_json::Value),
+        (status = 409, description = "Job is not awaiting manual action, was already released, or runs code from outside whose CI nobody approved", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
@@ -850,6 +880,11 @@ pub async fn play_job(
     // useful thing it can do.
     if pipeline.status != "manual" || job.status != "manual" || job.when_condition != "manual" {
         return AppError::conflict("job is not awaiting manual action").into_response();
+    }
+    if let Err(held) =
+        refuse_held_code(&state, &repo, &pipeline.ref_name, &pipeline.commit_sha).await
+    {
+        return held.into_response();
     }
     // Resolve the only fallible spawn prerequisite before publishing
     // `pending`. The production CI engine's post-commit resume is an
@@ -906,6 +941,23 @@ pub async fn play_job(
     .into_response()
 }
 
+/// Refuse to build code from outside the repository before somebody approved
+/// this commit on its pull request. Asked wherever a person starts a pipeline
+/// or lets a waiting one go on: the caller's own rights are not that approval.
+pub(crate) async fn refuse_held_code(
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+    ref_name: &str,
+    commit_sha: &str,
+) -> Result<(), AppError> {
+    use rg_core::pull_request::external_head;
+
+    if external_head::is_held(&state.db, repo, ref_name, commit_sha).await? {
+        return Err(AppError::conflict(external_head::HELD));
+    }
+    Ok(())
+}
+
 /// POST /api/v1/repos/:owner/:name/pipelines
 /// Manually trigger a pipeline.
 #[utoipa::path(
@@ -921,7 +973,7 @@ pub async fn play_job(
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
-        (status = 409, description = "The selected ref disappeared while the pipeline was being created", body = serde_json::Value),
+        (status = 409, description = "The selected ref disappeared while the pipeline was being created, or holds imported code or an agent's, whose CI nobody approved", body = serde_json::Value),
     ),
 )]
 pub async fn trigger_pipeline(
@@ -963,7 +1015,14 @@ pub async fn trigger_pipeline(
     // the branch it should have used was sitting in the row the gate had
     // already read.
     let ref_name = canonical_pipeline_ref(body.ref_name.as_deref(), &repo.default_branch);
-    let commit_sha = match resolve_commit_sha(&repo_path, &ref_name).await {
+    if let Err(error) = rg_core::text_limits::check(
+        "the full name of the ref",
+        &ref_name,
+        rg_core::text_limits::MAX_LINE_CHARS,
+    ) {
+        return AppError::from(error).into_response();
+    }
+    let commit_sha = match resolve_named_ref(&repo_path, &ref_name).await {
         Ok(Some(sha)) => sha,
         Ok(None) => {
             // Naming the ref is the whole point: the caller has to be able to
@@ -974,6 +1033,9 @@ pub async fn trigger_pipeline(
         }
         Err(e) => return AppError::from(e).into_response(),
     };
+    if let Err(held) = refuse_held_code(&state, &repo, &ref_name, &commit_sha).await {
+        return held.into_response();
+    }
 
     // Check if CI config exists. The wording lives in `rg_core::ci` next to the
     // gate itself: this used to say `no .plombir-git-ci.yml found`, which lied to
@@ -1073,7 +1135,7 @@ pub async fn trigger_pipeline(
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
-        (status = 409, description = "The pipeline ref no longer exists", body = serde_json::Value),
+        (status = 409, description = "The pipeline ref no longer exists, or holds imported code or an agent's, whose CI nobody approved", body = serde_json::Value),
     ),
 )]
 pub async fn retry_pipeline(
@@ -1131,6 +1193,14 @@ pub async fn retry_pipeline(
         Ok(None) => {}
         Ok(Some(gone)) => return gone.into_response(),
         Err(error) => return AppError::from(error).into_response(),
+    }
+
+    // The approval given for it then may have been withdrawn, or the branch
+    // may only now be known to hold somebody else's code.
+    if let Err(held) =
+        refuse_held_code(&state, &repo, &pipeline.ref_name, &pipeline.commit_sha).await
+    {
+        return held.into_response();
     }
 
     // The same run again means the same inputs again. They are read back from
@@ -1464,6 +1534,10 @@ fn missing_pipeline_ref(ref_name: &str) -> AppError {
 /// What keeps such a run alive is the pull request being open; once it is
 /// merged or closed its runs are cancelled (`cancel_pull_request_ci`), and a
 /// retry must not start them again.
+///
+/// A ref of the server's own is gone as well, except for the merge group that
+/// is built from one: a run by hand could be started there once
+/// (card_11b94dc347ac).
 async fn gone_pipeline_ref(
     db: &rg_db::DatabaseConnection,
     repo_id: i64,
@@ -1482,6 +1556,11 @@ async fn gone_pipeline_ref(
                 ))
             }));
         }
+    }
+    if rg_git::ref_advertisement::is_server_owned(ref_name)
+        && !rg_core::pull_request::external_head::is_merge_group(trigger_type, ref_name)
+    {
+        return Ok(Some(missing_pipeline_ref(ref_name)));
     }
     Ok(resolve_commit_sha(repo_path, ref_name)
         .await?
@@ -1548,6 +1627,21 @@ async fn reconcile_published_pipeline_ref(
         // destructive cancellation, matching the post-push producer contract.
         Err(error) => Err(AppError::from(error)),
     }
+}
+
+/// The commit of the ref a client names to have it built or to see its form. A
+/// name that is neither a branch nor a tag is answered like an absent one, so
+/// the answer does not say whether the server keeps something there.
+async fn resolve_named_ref(
+    repo_path: &std::path::Path,
+    ref_name: &str,
+) -> anyhow::Result<Option<String>> {
+    if rg_git::refname::is_branch_or_tag(ref_name) {
+        return resolve_commit_sha(repo_path, ref_name).await;
+    }
+    rg_git::refname::validate_refname(ref_name)
+        .map_err(|_| rg_core::error::invalid_request("invalid ref name"))?;
+    Ok(None)
 }
 
 async fn resolve_commit_sha(
@@ -1718,6 +1812,7 @@ mod tests {
             triggered_by: Some(5),
             run_name: Some(text()),
             commit_message: Some(text()),
+            waits_for: Some(2),
             started_at: Some(text()),
             finished_at: Some(text()),
             created_at: text(),
@@ -1798,6 +1893,38 @@ mod tests {
             resolve_commit_sha_sync(temp.path(), "refs/heads/missing").unwrap(),
             None
         );
+    }
+
+    /// card_11b94dc347ac: a merge group lives on a ref of the server's and is
+    /// built again from there. Nothing else is, whatever its row says.
+    #[tokio::test]
+    async fn only_a_merge_group_runs_again_from_a_ref_of_the_servers() {
+        let (temp, sha, _) = commit_repo();
+        let db = sea_orm::Database::connect("sqlite::memory:")
+            .await
+            .expect("connect test database");
+        let group = "refs/merge-queue/1";
+        let kept = "refs/plombir/pr/1/head";
+        let pushed = "refs/custom/build";
+        for ref_name in [group, kept, pushed] {
+            rg_git::cli_gateway::GitCommandGateway::new()
+                .expect("git must be installed")
+                .run_or_bail(&["update-ref", ref_name, &sha], Some(temp.path()))
+                .expect("write the ref");
+        }
+        for (event, ref_name, runs) in [
+            ("merge_group", group, true),
+            ("merge_group", kept, false),
+            ("workflow_dispatch", group, false),
+            ("workflow_dispatch", kept, false),
+            // A person pushed that one, and the push started its pipeline.
+            ("push", pushed, true),
+        ] {
+            let gone = gone_pipeline_ref(&db, 1, temp.path(), event, ref_name)
+                .await
+                .expect("look the ref up");
+            assert_eq!(gone.is_none(), runs, "{event} of {ref_name}");
+        }
     }
 
     #[test]

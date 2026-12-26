@@ -134,14 +134,46 @@ where
     Ok(max.map_or(0, |m| m.number).max(retired) + 1)
 }
 
-/// Delete an issue row; its comments, labels and the rest of what hangs off
-/// it go with it by foreign key. `false` when it was already gone.
-pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let deleted = IssueEntity::delete_by_id(id)
-        .exec(db)
-        .await
-        .context("db: delete issue")?;
-    Ok(deleted.rows_affected == 1)
+/// Delete an issue; its comments, labels and the rest of what hangs off it go
+/// with it by foreign key. Returns the keys of the files its attachments leave in
+/// the blob storage, or `None` when the issue was already gone.
+pub async fn delete_with_attachments(
+    db: &DatabaseConnection,
+    id: i64,
+) -> Result<Option<Vec<String>>> {
+    use crate::entities::issue_comment;
+
+    crate::contention::retry_transaction("delete issue", || async move {
+        let txn = db.begin().await.context("db: begin issue delete")?;
+        let issue = IssueEntity::find_by_id(id)
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .context("db: lock issue")?;
+        if issue.is_none() {
+            return Ok(None);
+        }
+        // Held, so that nobody attaches anything to them any more.
+        issue_comment::Entity::find()
+            .select_only()
+            .column(issue_comment::Column::Id)
+            .filter(issue_comment::Column::IssueId.eq(id))
+            .lock_exclusive()
+            .into_tuple::<i64>()
+            .all(&txn)
+            .await
+            .context("db: lock issue comments")?;
+        let blob_keys =
+            crate::ops::attachment_ops::delete_all(&txn, crate::ops::attachment_ops::in_issue(id))
+                .await?;
+        IssueEntity::delete_by_id(id)
+            .exec(&txn)
+            .await
+            .context("db: delete issue")?;
+        txn.commit().await.context("db: commit issue delete")?;
+        Ok(Some(blob_keys))
+    })
+    .await
 }
 
 #[cfg(test)]

@@ -33,6 +33,8 @@ function organization(name: string) {
 		description: `${name} description`,
 		visibility: 'public',
 		created_at: timestamp,
+		viewer_role: 'admin',
+		viewer_can_create_repositories: true,
 	};
 }
 
@@ -187,6 +189,26 @@ describe('dashboard optional section availability', () => {
 		expect(rendered!.container.textContent).toContain('acme');
 		expect(rendered!.container.querySelector('.owner-availability')).toBeNull();
 		expect(element<HTMLButtonElement>(rendered!.container, 'button[type="submit"]').disabled).toBe(false);
+	});
+
+	// card_ae5803b9e525: the server refuses a plain member's repository, so the
+	// form offers only the organizations it says would accept one.
+	it('offers only the organizations this account may create in', async () => {
+		orgs.list.mockResolvedValue([
+			organization('runs-this'),
+			{
+				...organization('belongs-here'),
+				viewer_role: 'member',
+				viewer_can_create_repositories: false,
+			},
+		]);
+
+		await openCreateForm();
+
+		const offered = Array.from(
+			rendered!.container.querySelectorAll<HTMLOptionElement>('.owner-select option'),
+		).map((option) => option.value);
+		expect(offered).toEqual(['', 'runs-this']);
 	});
 
 	it('keeps a successful empty organization list quiet and personal', async () => {

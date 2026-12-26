@@ -393,6 +393,29 @@ async fn an_unverified_address_on_a_closed_provider_does_not_say_whether_it_is_t
     assert_nothing_attached(&app, &taken, squatter_id).await;
 }
 
+/// card_3c13f24b88ab: an account that kept an older spelling of the address
+/// holds the mailbox like any other. The first sign-in is told to link it, and
+/// gets no second account.
+#[tokio::test]
+async fn an_older_spelling_of_the_address_is_a_taken_address() {
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+    let app = Harness::start(victim(Some(true)), true).await;
+    let (_, holder_id) = register_full(&app.base, "holder", "victim@corp.example").await;
+    let mut holder = rg_db::ops::user_ops::find_by_id(&app.db, holder_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    holder.email = Set("Victim@Corp.Example".to_string());
+    holder.update(&app.db).await.unwrap();
+
+    let response = app.sign_in().await;
+
+    response.outcome.assert_refused("/login", "link_required");
+    assert_nothing_attached(&app, &response, holder_id).await;
+}
+
 /// The same unverified address on a provider that does create accounts: it
 /// cannot be created (the address is taken) and it is not adopted either.
 #[tokio::test]
@@ -767,4 +790,100 @@ async fn remembered_sso_choice_is_signed_and_bound_to_this_round_trip() {
         refused.outcome.assert_refused("/login", "state_invalid");
         assert!(issued_session(&refused.headers).is_none());
     }
+}
+
+/// card_87f5f7b8ea29: the provider's answer arrives as a GET, so maintenance
+/// mode let everything behind it through — a sign-in, a new account, a new
+/// link. Only an administrator's existing identity signs in now.
+#[tokio::test]
+async fn maintenance_lets_only_an_administrators_identity_through_the_callback() {
+    use crate::maintenance_mode_tests::{rows_besides_the_login_log, set_maintenance};
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+    let person = |sub: &str| Profile {
+        sub: sub.to_string(),
+        email: format!("{sub}@corp.example"),
+        email_verified: Some(true),
+    };
+    // A provider that may create accounts: the strictest case.
+    let app = Harness::start(person("member"), true).await;
+    let set_admin = |id: i64, is_admin: bool| {
+        let db = app.db.clone();
+        async move {
+            let mut user = rg_db::ops::user_ops::find_by_id(&db, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .into_active_model();
+            user.is_admin = Set(is_admin);
+            user.update(&db).await.unwrap();
+        }
+    };
+    let (admin, admin_id) = register_full(&app.base, "sso-admin", "sso-admin@home.example").await;
+    set_admin(admin_id, true).await;
+    let (member, member_id) = register_full(&app.base, "sso-member", "m@home.example").await;
+    let (_, cookies, _) = app.start_link(&member).await;
+    app.callback(&cookies).await;
+    assert_eq!(app.links_of_user(member_id).await, 1);
+    // Asked for before the mode, finished during it.
+    app.sign_in_as(person("late"));
+    let (_, late_link, _) = app.start_link(&admin).await;
+    let logins = app.successful_logins(member_id).await;
+    assert_eq!(set_maintenance(&app.base, &admin, true).await.status(), 200);
+
+    app.callback(&late_link)
+        .await
+        .outcome
+        .assert_refused("/settings/security", "maintenance");
+    assert!(app.link_of("late").await.is_none(), "a link was written");
+
+    app.sign_in_as(person("stranger"));
+    let stranger = app.sign_in().await;
+    stranger.outcome.assert_refused("/login", "maintenance");
+    assert!(app.link_of("stranger").await.is_none());
+    assert!(
+        rg_db::ops::user_ops::find_by_email(&app.db, "stranger@corp.example")
+            .await
+            .unwrap()
+            .is_none(),
+        "an account was created during maintenance"
+    );
+
+    app.sign_in_as(person("member"));
+    let untouched = rows_besides_the_login_log(&app.db).await;
+    let refused = app.sign_in().await;
+    refused.outcome.assert_refused("/login", "maintenance");
+    assert_eq!(issued_session(&refused.headers), None);
+    assert_eq!(app.successful_logins(member_id).await, logins);
+    assert_eq!(rows_besides_the_login_log(&app.db).await, untouched);
+
+    // An administrator inside the brute-force lock is nobody the mode admits
+    // either: the same answer, and the link is not marked as used.
+    set_admin(member_id, true).await;
+    let lock = |until: Option<chrono::DateTime<chrono::Utc>>| {
+        let db = app.db.clone();
+        async move {
+            let mut user = rg_db::ops::user_ops::find_by_id(&db, member_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .into_active_model();
+            user.locked_until = Set(until);
+            user.update(&db).await.unwrap();
+        }
+    };
+    lock(Some(chrono::Utc::now() + chrono::Duration::hours(1))).await;
+    let untouched = rows_besides_the_login_log(&app.db).await;
+    let refused = app.sign_in().await;
+    refused.outcome.assert_refused("/login", "maintenance");
+    assert_eq!(issued_session(&refused.headers), None);
+    assert_eq!(rows_besides_the_login_log(&app.db).await, untouched);
+    lock(None).await;
+
+    let signed_in = app.sign_in().await;
+    let session = issued_session(&signed_in.headers).expect("the administrator signs in");
+    assert_eq!(
+        set_maintenance(&app.base, &session, false).await.status(),
+        200
+    );
 }

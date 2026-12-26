@@ -6,6 +6,7 @@
 use crate::entities::{
     oci_blob, oci_manifest, oci_publication_lease, oci_repository, oci_tag, oci_upload,
 };
+use crate::exact;
 use chrono::Utc;
 use sea_orm::prelude::DateTimeUtc;
 use sea_orm::sea_query::{Expr, OnConflict};
@@ -192,7 +193,11 @@ async fn find_tag<C: ConnectionTrait>(
     use oci_tag::Entity as Tag;
     Tag::find()
         .filter(oci_tag::Column::OciRepositoryId.eq(oci_repo_id))
-        .filter(oci_tag::Column::Tag.eq(tag))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            oci_tag::Column::Tag,
+            tag,
+        ))
         .one(db)
         .await
 }
@@ -253,7 +258,11 @@ pub async fn delete_tag(
 ) -> Result<bool, DbErr> {
     Ok(oci_tag::Entity::delete_many()
         .filter(oci_tag::Column::OciRepositoryId.eq(oci_repo_id))
-        .filter(oci_tag::Column::Tag.eq(tag))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            oci_tag::Column::Tag,
+            tag,
+        ))
         .exec(db)
         .await?
         .rows_affected
@@ -276,6 +285,19 @@ pub async fn delete_manifest_by_digest(
     digest: &str,
 ) -> Result<ManifestDeleteOutcome, DbErr> {
     let transaction = db.begin().await?;
+    if transaction.get_database_backend() == DatabaseBackend::Sqlite {
+        // Take the write lock before the first read. A transaction that has
+        // read is refused it at once while anyone else writes, whatever
+        // `busy_timeout` says (see `crate::contention`).
+        oci_repository::Entity::update_many()
+            .col_expr(
+                oci_repository::Column::UpdatedAt,
+                Expr::col(oci_repository::Column::UpdatedAt).into(),
+            )
+            .filter(oci_repository::Column::Id.eq(oci_repo_id))
+            .exec(&transaction)
+            .await?;
+    }
     let Some(manifest) = oci_manifest::Entity::find()
         .filter(oci_manifest::Column::OciRepositoryId.eq(oci_repo_id))
         .filter(oci_manifest::Column::Digest.eq(digest))
@@ -397,7 +419,7 @@ pub async fn insert_digest_manifest(
     manifest_json: &str,
     schema_version: i32,
     referenced_blob_digests: &[String],
-) -> Result<ManifestInsertOutcome, DbErr> {
+) -> anyhow::Result<ManifestInsertOutcome> {
     use oci_manifest::Entity as Manifest;
 
     let transaction = db.begin().await?;
@@ -428,13 +450,11 @@ pub async fn insert_digest_manifest(
         }
         TryInsertResult::Conflicted => ManifestInsertOutcome::Existing,
         TryInsertResult::Empty => {
-            return Err(DbErr::Custom(
-                "digest manifest insert unexpectedly contained no values".to_string(),
-            ));
+            anyhow::bail!("digest manifest insert unexpectedly contained no values");
         }
     };
 
-    transaction.commit().await?;
+    crate::commit_transaction(transaction, "db: commit OCI manifest").await?;
     Ok(outcome)
 }
 
@@ -467,11 +487,11 @@ async fn upsert_tag_manifest_once(
     new_manifest_json: &str,
     new_schema_version: i32,
     referenced_blob_digests: &[String],
-) -> Result<oci_manifest::Model, (DbErr, bool)> {
+) -> Result<oci_manifest::Model, (anyhow::Error, bool)> {
     use oci_manifest::Entity as Manifest;
     use oci_tag::Entity as Tag;
 
-    let transaction = db.begin().await.map_err(|error| (error, false))?;
+    let transaction = db.begin().await.map_err(|error| (error.into(), false))?;
     Manifest::insert(manifest_model(
         oci_repo_id,
         new_digest,
@@ -491,19 +511,19 @@ async fn upsert_tag_manifest_once(
     .do_nothing()
     .exec(&transaction)
     .await
-    .map_err(|error| (error, false))?;
+    .map_err(|error| (error.into(), false))?;
 
     let manifest = Manifest::find()
         .filter(oci_manifest::Column::OciRepositoryId.eq(oci_repo_id))
         .filter(oci_manifest::Column::Digest.eq(new_digest))
         .one(&transaction)
         .await
-        .map_err(|error| (error, false))?
+        .map_err(|error| (error.into(), false))?
         .ok_or_else(|| {
             (
-                DbErr::Custom(format!(
+                anyhow::anyhow!(
                     "OCI manifest {new_digest} was absent after conflict-safe insertion"
-                )),
+                ),
                 false,
             )
         })?;
@@ -513,17 +533,21 @@ async fn upsert_tag_manifest_once(
         .col_expr(oci_tag::Column::OciManifestId, Expr::value(manifest.id))
         .col_expr(oci_tag::Column::UpdatedAt, Expr::value(now))
         .filter(oci_tag::Column::OciRepositoryId.eq(oci_repo_id))
-        .filter(oci_tag::Column::Tag.eq(tag))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            oci_tag::Column::Tag,
+            tag,
+        ))
         .exec(&transaction)
         .await
-        .map_err(|error| (error, false))?;
+        .map_err(|error| (error.into(), false))?;
 
     // `rows_affected` is not a presence test: MySQL reports zero when the tag
     // already named this image. Read back through this transaction so an
     // idempotent re-push does not fall into INSERT and collide with itself.
     let started_without_tag = find_tag(&transaction, oci_repo_id, tag)
         .await
-        .map_err(|error| (error, false))?
+        .map_err(|error| (error.into(), false))?
         .is_none();
 
     if started_without_tag {
@@ -537,15 +561,14 @@ async fn upsert_tag_manifest_once(
         }
         .insert(&transaction)
         .await
-        .map_err(|error| (error, true))?;
+        .map_err(|error| (error.into(), true))?;
     }
 
     claim_referenced_blobs(&transaction, oci_repo_id, referenced_blob_digests)
         .await
-        .map_err(|error| (error, started_without_tag))?;
+        .map_err(|error| (error.into(), started_without_tag))?;
 
-    transaction
-        .commit()
+    crate::commit_transaction(transaction, "db: commit OCI tag")
         .await
         .map_err(|error| (error, started_without_tag))?;
     Ok(manifest)
@@ -577,7 +600,7 @@ pub async fn upsert_tag_manifest(
     new_manifest_json: &str,
     new_schema_version: i32,
     referenced_blob_digests: &[String],
-) -> Result<oci_manifest::Model, DbErr> {
+) -> anyhow::Result<oci_manifest::Model> {
     let write_once = || {
         upsert_tag_manifest_once(
             db,
@@ -594,7 +617,7 @@ pub async fn upsert_tag_manifest(
 
     match write_once().await {
         Ok(manifest) => Ok(manifest),
-        Err((error, true)) if crate::is_unique_violation(&error) => {
+        Err((error, true)) if crate::is_unique_violation_anyhow(&error) => {
             // The failed transaction is gone before this query.  PostgreSQL
             // aborts a transaction after a constraint error, so re-reading in
             // it would turn a recoverable tag race into another database error.
@@ -756,7 +779,7 @@ pub async fn insert_blob(
     media_type: &str,
     size: i64,
     storage_path: &str,
-) -> Result<(), DbErr> {
+) -> anyhow::Result<()> {
     let now = Utc::now();
     let m = oci_blob::ActiveModel {
         id: NotSet,
@@ -767,6 +790,7 @@ pub async fn insert_blob(
         storage_path: Set(storage_path.to_string()),
         created_at: Set(now),
     };
+    let transaction = db.begin().await?;
     oci_blob::Entity::insert(m)
         .on_conflict(
             OnConflict::columns([oci_blob::Column::OciRepositoryId, oci_blob::Column::Digest])
@@ -776,9 +800,9 @@ pub async fn insert_blob(
                 .do_nothing_on([oci_blob::Column::Id])
                 .to_owned(),
         )
-        .exec_without_returning(db)
+        .exec_without_returning(&transaction)
         .await?;
-    Ok(())
+    crate::commit_transaction(transaction, "db: commit OCI blob").await
 }
 
 /// Prove, inside the caller's transaction, that this repository owns every blob
@@ -1039,6 +1063,27 @@ pub async fn bid_for_publication_lease(
     }
 
     Ok(PublicationLeaseBid::Busy)
+}
+
+/// Let a publication lease run from now on again. Returns whether this token
+/// still held it: once it was taken over, or given back, there is nothing to
+/// prolong.
+pub async fn renew_publication_lease(
+    db: &DatabaseConnection,
+    storage_key: &str,
+    token: &str,
+) -> Result<bool, DbErr> {
+    use oci_publication_lease::Entity as Lease;
+    let renewed = Lease::update_many()
+        .col_expr(
+            oci_publication_lease::Column::Since,
+            Expr::value(Utc::now()),
+        )
+        .filter(oci_publication_lease::Column::StorageKey.eq(storage_key))
+        .filter(oci_publication_lease::Column::Token.eq(token))
+        .exec(db)
+        .await?;
+    Ok(renewed.rows_affected > 0)
 }
 
 /// Release a publication lease. Returns whether this token still held it —

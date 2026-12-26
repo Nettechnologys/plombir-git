@@ -11,16 +11,22 @@
 //! }
 //! ```
 
+mod close;
 pub mod contention;
+mod decided;
 pub mod entities;
 #[cfg(test)]
 mod entity_schema_guard;
+pub mod exact;
 #[cfg(test)]
 mod fts_rebuild_tests;
+pub mod instance_schema;
+pub mod namespace_locks;
 pub mod notification;
 pub mod ops;
 #[cfg(test)]
 mod query_plan_tests;
+pub mod server_presence;
 pub mod sqlite_process_guard;
 /// Contention helpers for tests, here and in `rg-db-migration`'s, which reach
 /// them through the `test-support` feature of their dev-dependency on this
@@ -30,6 +36,8 @@ pub mod test_support;
 pub mod token_digest;
 pub mod user_grants;
 
+pub use close::close;
+pub use decided::{commit_transaction, find_decided, read_decided, CommitOutcomeUnknown};
 pub use token_digest::token_digest;
 
 // The schema history lives in `rg-db-migration`, below this crate, so an edit
@@ -37,7 +45,8 @@ pub use token_digest::token_digest;
 // have always used.
 use rg_db_migration::serialized_user_grants;
 pub use rg_db_migration::{
-    migration_lock, migrations, package_version_key, prepare_sql, run_migrations,
+    concurrency_key, email_address, migration_lock, migration_names, migrations, package_name_key,
+    package_version_key, prepare_sql, run_migrations,
 };
 
 use std::any::Any;
@@ -50,7 +59,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sea_orm::sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
 };
 use sea_orm::SqlxSqliteConnector;
 
@@ -69,9 +78,25 @@ pub enum DbBackend {
 }
 
 /// Redact a password embedded in a database URL before logging or returning
-/// the URL in an error. Usernames, hosts, ports, database names and query
-/// options remain visible for diagnostics.
+/// the URL in an error. Usernames, hosts, ports, database names and the other
+/// query options remain visible for diagnostics.
 pub fn redact_database_url(db_url: &str) -> String {
+    let shown = redact_url_password(db_url);
+    // PostgreSQL takes the password as an option as well.
+    let Some((address, options)) = shown.split_once('?') else {
+        return shown;
+    };
+    let options: Vec<&str> = options
+        .split('&')
+        .map(|option| match option.split_once('=') {
+            Some(("password", _)) => "password=***",
+            _ => option,
+        })
+        .collect();
+    format!("{address}?{}", options.join("&"))
+}
+
+fn redact_url_password(db_url: &str) -> String {
     let Some(scheme_end) = db_url.find("://") else {
         return "<invalid database URL>".to_string();
     };
@@ -106,9 +131,10 @@ pub fn redact_database_url(db_url: &str) -> String {
 /// `sqlite3:`, about bare `sqlite:` and about which spellings mean memory, so
 /// a URL could be file-backed to one caller and not to the next.
 ///
-/// The path is returned exactly as the URL spells it, relative included:
-/// callers that need a filesystem answer resolve it themselves, and the one
-/// that reports it to an operator wants to show both forms anyway.
+/// The path is the one the connection opens, so `%20` in the URL is a space in
+/// it (card_889f99d29038). A relative path stays relative: callers that need a
+/// filesystem answer resolve it themselves, and the one that reports it to an
+/// operator wants to show both forms anyway.
 pub fn sqlite_database_file(db_url: &str) -> Option<PathBuf> {
     let rest = db_url
         .strip_prefix("sqlite://")
@@ -116,9 +142,22 @@ pub fn sqlite_database_file(db_url: &str) -> Option<PathBuf> {
         .or_else(|| db_url.strip_prefix("sqlite:"))
         .or_else(|| db_url.strip_prefix("sqlite3:"))?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let is_memory = matches!(path, "" | ":memory:" | "/:memory:")
+    // A name that is not UTF-8 is refused by the connection; it is given back
+    // as it was written, for the message about it.
+    let path = urlencoding::decode(path).unwrap_or(path.into());
+    let is_memory = matches!(path.as_ref(), "" | ":memory:" | "/:memory:")
         || query.split('&').any(|pair| pair == "mode=memory");
-    (!is_memory).then(|| PathBuf::from(path))
+    if is_memory {
+        return None;
+    }
+    Some(PathBuf::from(path.as_ref()))
+}
+
+/// The `database_url` of the SQLite file at `path`, created when it is missing:
+/// the reverse of [`sqlite_database_file`].
+pub fn sqlite_database_url(path: &str) -> String {
+    let path = path.replace('%', "%25").replace('?', "%3F");
+    format!("sqlite://{path}?mode=rwc")
 }
 
 /// Infer the backend from a `database_url` scheme.
@@ -448,6 +487,13 @@ pub async fn open_write_pool(
     }
 }
 
+/// What is left of the `-wal` file once its contents are in the database.
+///
+/// SQLite reuses the file and never makes it smaller by itself, so one large
+/// write, a migration or a rebuilt index, left it at that size for as long as
+/// the server ran. It still grows as far as a write needs.
+const WAL_SIZE_LIMIT_BYTES: &str = "67108864";
+
 /// Connect to SQLite with PRAGMA optimization.
 ///
 /// PRAGMAs are attached to the sqlx [`SqliteConnectOptions`] so they are applied
@@ -455,14 +501,20 @@ pub async fn open_write_pool(
 /// after an idle timeout. (The previous approach ran the PRAGMAs once after
 /// connect, which silently lost per-connection settings such as `foreign_keys`
 /// and `busy_timeout` whenever the pool re-established a connection.)
+///
+/// Refuses a database whose files `restore-db` is replacing or was killed while
+/// replacing, and keeps the next restore away until SQLite has closed the file.
 async fn connect_sqlite(
     db_url: &str,
     connect_secs: u64,
     idle_secs: u64,
     max_connections: u32,
 ) -> Result<DatabaseConnection> {
+    let files = sqlite_process_guard::share_files(db_url)
+        .with_context(|| format!("failed to connect to database: {db_url}"))?;
+
     // Per-connection options — applied on every connect by sqlx.
-    let conn_opts = SqliteConnectOptions::from_str(db_url)
+    let mut conn_opts = SqliteConnectOptions::from_str(db_url)
         .with_context(|| format!("invalid sqlite url: {db_url}"))?
         .create_if_missing(true) // honour `?mode=rwc`
         .journal_mode(SqliteJournalMode::Wal) // WAL for reader/writer concurrency
@@ -471,7 +523,20 @@ async fn connect_sqlite(
         .foreign_keys(true) // enforce FK constraints
         .pragma("cache_size", "-64000") // 64MB page cache
         .pragma("temp_store", "MEMORY") // temp tables in RAM
-        .pragma("mmap_size", "268435456"); // 256MB memory-mapped I/O
+        .pragma("mmap_size", "268435456") // 256MB memory-mapped I/O
+        .pragma("journal_size_limit", WAL_SIZE_LIMIT_BYTES);
+
+    if let Some(files) = files {
+        // No statement uses this collation; it is how a connection owns the lock.
+        // The pool keeps these options for its whole life, and SQLite drops the
+        // function of a connection only after it has closed the file. A hold
+        // beside the pool would end earlier: a dropped pool closes its
+        // connections, checkpointing and removing the WAL, on their own threads.
+        conn_opts = conn_opts.collation("PLOMBIR_GIT_OPEN_FILES", move |left, right| {
+            let _held = &files;
+            left.cmp(right)
+        });
+    }
 
     // WAL allows concurrent readers; writers serialise (busy_timeout absorbs
     // brief overlaps). Keep min_connections low to stay light on idle.
@@ -480,12 +545,50 @@ async fn connect_sqlite(
         .min_connections(1)
         .acquire_timeout(Duration::from_secs(connect_secs))
         .idle_timeout(Duration::from_secs(idle_secs))
+        .after_connect(|connection, _pool| {
+            Box::pin(async move {
+                if let Err(error) = open_full_text_indexes(connection).await {
+                    // The connection works; its first write may be refused.
+                    tracing::warn!(%error, "could not open the full-text indexes of a new connection");
+                }
+                Ok(())
+            })
+        })
         .connect_with(conn_opts)
         .await
         .with_context(|| format!("failed to connect to database: {db_url}"))?;
 
     tracing::info!("Applied SQLite PRAGMAs via per-connection options");
     Ok(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool))
+}
+
+/// Open the full-text indexes of a new connection before anybody writes on it.
+///
+/// SQLite would open them while it prepares the first statement that may write
+/// to one, by a trigger or a foreign key included. That reads, and inside a
+/// transaction SQLite lets nobody who has read wait for the writer: the
+/// statement is refused at once, whatever `busy_timeout` says, although the
+/// transaction began with it in order to wait.
+async fn open_full_text_indexes(
+    connection: &mut SqliteConnection,
+) -> Result<(), sea_orm::sqlx::Error> {
+    use sea_orm::sqlx;
+
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master \
+         WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'",
+    )
+    .persistent(false)
+    .fetch_all(&mut *connection)
+    .await?;
+    for index in indexes {
+        let statement = format!("SELECT 1 FROM \"{}\" LIMIT 0", index.replace('"', "\"\""));
+        sqlx::query(&statement)
+            .persistent(false)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Connect to PostgreSQL. The sqlx Postgres driver is always linked (SeaORM's
@@ -711,6 +814,35 @@ where
 mod tests {
     use super::*;
 
+    /// The lease, the presence check, the backup and the restore ask
+    /// [`sqlite_database_file`], and the connection asks sqlx. Two answers
+    /// mean two files (card_889f99d29038).
+    #[test]
+    fn the_database_file_is_the_one_the_connection_opens() {
+        use sea_orm::sqlx::sqlite::SqliteConnectOptions;
+
+        for url in [
+            "sqlite:///data/plombir-git.db",
+            "sqlite:///data/my%20files/plombir-git.db?mode=rwc",
+            "sqlite:///data/what%3F/100%25.db?mode=rwc",
+            "sqlite:///data/100%/plombir-git.db",
+            "sqlite://./%D0%B4%D0%B0%D0%BD%D0%BD%D1%8B%D0%B5.db",
+            "sqlite:a+b.db",
+        ] {
+            let opened: SqliteConnectOptions = url.parse().unwrap();
+            assert_eq!(
+                sqlite_database_file(url).as_deref(),
+                Some(opened.get_filename()),
+                "{url}"
+            );
+        }
+        // SQLite opens a database in memory under this name, however it was
+        // written.
+        for url in ["sqlite::memory:", "sqlite://%3Amemory%3A"] {
+            assert_eq!(sqlite_database_file(url), None, "{url}");
+        }
+    }
+
     #[test]
     fn a_database_server_gets_a_wider_default_pool_than_sqlite() {
         assert_eq!(
@@ -829,6 +961,10 @@ mod tests {
         assert_eq!(
             redact_database_url("sqlite:///tmp/plombir-git.db?mode=rwc"),
             "sqlite:///tmp/plombir-git.db?mode=rwc"
+        );
+        assert_eq!(
+            redact_database_url("postgres://db.internal/x?user=git&password=super-secret&a=b"),
+            "postgres://db.internal/x?user=git&password=***&a=b"
         );
 
         let error = detect_backend("custom://root:top-secret@db/plombir-git")

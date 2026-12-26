@@ -20,16 +20,22 @@
 use sea_orm::EntityTrait;
 
 use crate::common::{
-    create_repo, register_full, spawn_test_app_with_db, spawn_test_app_with_webhook_secret,
+    create_initialised_repo, latest_commit, register_full, spawn_test_app_with_db,
+    spawn_test_app_with_webhook_secret,
 };
 
-const BODY: &str = r#"{"context":"jenkins/pipe","state":"success"}"#;
+fn body(sha: &str) -> String {
+    format!(r#"{{"context":"jenkins/pipe","state":"success","sha":"{sha}"}}"#)
+}
 
+/// A private repository with one commit.
 async fn create_private_repo(base: &str, token: &str, name: &str) {
     let resp = reqwest::Client::new()
         .post(format!("{base}/api/v1/repos"))
         .bearer_auth(token)
-        .json(&serde_json::json!({"name": name, "is_private": true}))
+        .json(&serde_json::json!({
+            "name": name, "is_private": true, "auto_init": true, "readme": "default",
+        }))
         .send()
         .await
         .unwrap();
@@ -54,11 +60,12 @@ async fn add_collaborator(
     assert_eq!(resp.status(), 201, "add_collaborator '{username}' failed");
 }
 
-/// Post to the endpoint, optionally signed, optionally authenticated.
+/// Post a report on `sha`, optionally signed, optionally authenticated.
 async fn post_status(
     base: &str,
     owner: &str,
     repo: &str,
+    sha: &str,
     token: Option<&str>,
     signature: Option<String>,
 ) -> reqwest::StatusCode {
@@ -67,7 +74,7 @@ async fn post_status(
             "{base}/api/v1/repos/{owner}/{repo}/webhooks/external/ci"
         ))
         .header("content-type", "application/json")
-        .body(BODY.to_string());
+        .body(body(sha));
     if let Some(token) = token {
         req = req.bearer_auth(token);
     }
@@ -95,8 +102,17 @@ async fn outsider_cannot_write_a_commit_status_to_a_private_repo() {
     let (owner_token, _owner_id) = register_full(&base, "xci_owner", "xci_o@e.com").await;
     let (outsider_token, _outsider_id) = register_full(&base, "xci_outsider", "xci_x@e.com").await;
     create_private_repo(&base, &owner_token, "secret").await;
+    let sha = latest_commit(&base, &owner_token, "xci_owner/secret").await;
 
-    let status = post_status(&base, "xci_owner", "secret", Some(&outsider_token), None).await;
+    let status = post_status(
+        &base,
+        "xci_owner",
+        "secret",
+        &sha,
+        Some(&outsider_token),
+        None,
+    )
+    .await;
     assert_eq!(
         status, 404,
         "a logged-in outsider wrote a commit status into a private repository"
@@ -108,7 +124,7 @@ async fn outsider_cannot_write_a_commit_status_to_a_private_repo() {
     );
 
     // Baseline in the same test: the gate is closed, not the endpoint.
-    let status = post_status(&base, "xci_owner", "secret", Some(&owner_token), None).await;
+    let status = post_status(&base, "xci_owner", "secret", &sha, Some(&owner_token), None).await;
     assert_eq!(
         status, 200,
         "the owner cannot post to their own repository — the fixture is broken, \
@@ -122,14 +138,15 @@ async fn anonymous_cannot_write_a_commit_status() {
     let (base, db) = spawn_test_app_with_db().await;
     let (owner_token, _owner_id) = register_full(&base, "xcia_owner", "xcia_o@e.com").await;
     create_private_repo(&base, &owner_token, "secret").await;
+    let sha = latest_commit(&base, &owner_token, "xcia_owner/secret").await;
 
-    let status = post_status(&base, "xcia_owner", "secret", None, None).await;
+    let status = post_status(&base, "xcia_owner", "secret", &sha, None, None).await;
     assert_eq!(status, 404, "an anonymous caller reached the handler");
     assert_eq!(commit_status_count(&db).await, 0);
 
     // A repository that does not exist answers the same 404, so the endpoint is
     // not an existence oracle for anonymous callers either.
-    let status = post_status(&base, "xcia_owner", "nosuchrepo", None, None).await;
+    let status = post_status(&base, "xcia_owner", "nosuchrepo", &sha, None, None).await;
     assert_eq!(
         status, 404,
         "an anonymous caller was told whether the repository exists"
@@ -144,9 +161,18 @@ async fn outsider_cannot_write_a_commit_status_to_a_public_repo() {
     let (owner_token, _owner_id) = register_full(&base, "xcip_owner", "xcip_o@e.com").await;
     let (outsider_token, _outsider_id) =
         register_full(&base, "xcip_outsider", "xcip_x@e.com").await;
-    create_repo(&base, &owner_token, "open").await;
+    create_initialised_repo(&base, &owner_token, "open").await;
+    let sha = latest_commit(&base, &owner_token, "xcip_owner/open").await;
 
-    let status = post_status(&base, "xcip_owner", "open", Some(&outsider_token), None).await;
+    let status = post_status(
+        &base,
+        "xcip_owner",
+        "open",
+        &sha,
+        Some(&outsider_token),
+        None,
+    )
+    .await;
     assert_eq!(
         status, 403,
         "any logged-in user painted the commits of a public repository"
@@ -163,6 +189,7 @@ async fn read_access_is_not_enough_but_write_access_is() {
     let (reader_token, _reader_id) = register_full(&base, "xcic_reader", "xcic_r@e.com").await;
     let (writer_token, _writer_id) = register_full(&base, "xcic_writer", "xcic_w@e.com").await;
     create_private_repo(&base, &owner_token, "secret").await;
+    let sha = latest_commit(&base, &owner_token, "xcic_owner/secret").await;
     add_collaborator(
         &base,
         &owner_token,
@@ -182,13 +209,29 @@ async fn read_access_is_not_enough_but_write_access_is() {
     )
     .await;
 
-    let status = post_status(&base, "xcic_owner", "secret", Some(&reader_token), None).await;
+    let status = post_status(
+        &base,
+        "xcic_owner",
+        "secret",
+        &sha,
+        Some(&reader_token),
+        None,
+    )
+    .await;
     assert_eq!(
         status, 403,
         "a read-only collaborator wrote a commit status"
     );
 
-    let status = post_status(&base, "xcic_owner", "secret", Some(&writer_token), None).await;
+    let status = post_status(
+        &base,
+        "xcic_owner",
+        "secret",
+        &sha,
+        Some(&writer_token),
+        None,
+    )
+    .await;
     assert_eq!(
         status, 200,
         "a write collaborator was refused — the gate is above the level it should be"
@@ -206,12 +249,13 @@ async fn a_valid_signature_does_not_authorize_an_outsider() {
     let (outsider_token, _outsider_id) =
         register_full(&base, "xcis_outsider", "xcis_x@e.com").await;
     create_private_repo(&base, &owner_token, "secret").await;
+    let sha = latest_commit(&base, &owner_token, "xcis_owner/secret").await;
 
     let signature = {
         use hmac::{Hmac, Mac};
         use sha2::Sha256;
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-        mac.update(BODY.as_bytes());
+        mac.update(body(&sha).as_bytes());
         format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
     };
 
@@ -219,6 +263,7 @@ async fn a_valid_signature_does_not_authorize_an_outsider() {
         &base,
         "xcis_owner",
         "secret",
+        &sha,
         Some(&outsider_token),
         Some(signature.clone()),
     )
@@ -235,10 +280,86 @@ async fn a_valid_signature_does_not_authorize_an_outsider() {
         &base,
         "xcis_owner",
         "secret",
+        &sha,
         Some(&owner_token),
         Some(signature),
     )
     .await;
     assert_eq!(status, 200, "a correctly signed owner request was refused");
     assert_eq!(commit_status_count(&db).await, 1);
+}
+
+/// A report is about one commit of the repository it is sent to. Without
+/// `sha` it used to be stored against no commit at all and answered `200`.
+#[tokio::test]
+async fn a_report_names_a_commit_of_its_own_repository() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "xcin_owner", "xcin_o@e.com").await;
+    create_private_repo(&base, &token, "mine").await;
+    create_private_repo(&base, &token, "other").await;
+    let sha = latest_commit(&base, &token, "xcin_owner/mine").await;
+    // A commit of its own: `auto_init` may give two repositories the same one.
+    let written = reqwest::Client::new()
+        .post(format!(
+            "{base}/api/v1/repos/xcin_owner/other/contents/other.txt"
+        ))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "branch": "main", "content": "other\n", "message": "other",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(written.status().is_success(), "{}", written.status());
+    let foreign = latest_commit(&base, &token, "xcin_owner/other").await;
+    assert_ne!(foreign, sha);
+
+    let post = |body: serde_json::Value| {
+        let request = reqwest::Client::new()
+            .post(format!(
+                "{base}/api/v1/repos/xcin_owner/mine/webhooks/external/ci"
+            ))
+            .bearer_auth(&token)
+            .json(&body)
+            .send();
+        async move {
+            let response = request.await.unwrap();
+            (response.status(), response.text().await.unwrap())
+        }
+    };
+    let report = |sha: &str| serde_json::json!({ "context": "jenkins/pipe", "state": "success", "sha": sha });
+
+    let (status, answer) =
+        post(serde_json::json!({ "context": "jenkins/pipe", "state": "success" })).await;
+    assert_eq!(status, 400, "a report about no commit: {answer}");
+    assert!(answer.contains("sha"), "{answer}");
+    for malformed in ["", "main", &sha[..12]] {
+        let (status, answer) = post(report(malformed)).await;
+        assert_eq!(status, 400, "`{malformed}`: {answer}");
+    }
+    for unknown in ["0".repeat(40), foreign] {
+        let (status, answer) = post(report(&unknown)).await;
+        assert_eq!(status, 404, "`{unknown}`: {answer}");
+    }
+    assert_eq!(
+        commit_status_count(&db).await,
+        0,
+        "a refused report was stored"
+    );
+
+    // However the id is spelled, the report is about that commit.
+    let (status, answer) = post(report(&sha.to_uppercase())).await;
+    assert_eq!(status, 200, "{answer}");
+    let listed: serde_json::Value = reqwest::Client::new()
+        .get(format!(
+            "{base}/api/v1/repos/xcin_owner/mine/commits/{sha}/statuses"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed[0]["context"], "jenkins/pipe", "{listed}");
 }

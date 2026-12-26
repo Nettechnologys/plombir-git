@@ -402,9 +402,8 @@ async fn a_deactivation_closes_a_notification_socket_that_is_already_open() {
     // account intact. Silence here is what proves the re-check does not simply
     // hang up on everyone.
     assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(4), socket.next())
-            .await
-            .is_err(),
+        crate::common::ws::stays_open_and_silent(&mut socket, std::time::Duration::from_secs(4))
+            .await,
         "the re-check closed a socket whose account is in good standing"
     );
 

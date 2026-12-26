@@ -65,8 +65,8 @@ impl OidcTransportPolicy {
                 crate::net::HttpOrigin::from_config(value, "plaintext OIDC opt-in origin")?;
             if origin.scheme != "http" {
                 anyhow::bail!(
-                    "plaintext OIDC opt-in origin '{}' must use http",
-                    value.trim()
+                    "{} must use http",
+                    crate::net::name_address("plaintext OIDC opt-in origin", value)
                 );
             }
             origins.insert(origin);
@@ -82,7 +82,7 @@ impl OidcTransportPolicy {
     /// Require HTTPS unless the exact HTTP origin has an operator exception.
     pub fn require_confidential_endpoint(&self, raw: &str, endpoint: &str) -> Result<()> {
         let url = reqwest::Url::parse(raw)
-            .with_context(|| format!("invalid OIDC {endpoint} endpoint '{raw}'"))?;
+            .with_context(|| format!("invalid OIDC {endpoint} endpoint"))?;
         match url.scheme() {
             "https" => Ok(()),
             "http"
@@ -206,7 +206,7 @@ impl SsoUserInfo {
         if email.is_empty() {
             return Err(SsoIdentityDefect::MissingEmail);
         }
-        if !crate::user::service::valid_email(email) {
+        if rg_db::email_address::canonical_email(email).is_none() {
             return Err(SsoIdentityDefect::MalformedEmail);
         }
         // Only an explicit denial refuses the login. A provider that says
@@ -242,6 +242,10 @@ impl SsoUserInfo {
         self.provider_username = sanitize_username(&self.provider_username)
             .or_else(|| username_from_email(&self.email))
             .ok_or(SsoIdentityDefect::UnusableUsername)?;
+
+        // The spelling the account lookup and the stored row share.
+        self.email = rg_db::email_address::canonical_email(&self.email)
+            .ok_or(SsoIdentityDefect::MalformedEmail)?;
 
         Ok(SsoIdentity(self))
     }
@@ -395,8 +399,7 @@ async fn authorize_url(
     // after a literal `?`: Azure AD B2C names its policy in the authorization
     // endpoint itself (`…/authorize?p=b2c_1_signin`), and a second `?` would
     // fold our parameters into the value of `p`.
-    let mut url = reqwest::Url::parse(&base_url)
-        .with_context(|| format!("invalid authorization endpoint '{base_url}'"))?;
+    let mut url = reqwest::Url::parse(&base_url).context("invalid authorization endpoint")?;
     let query = match url.query().filter(|query| !query.is_empty()) {
         Some(existing) => format!("{existing}&{ours}"),
         None => ours,
@@ -1454,7 +1457,7 @@ mod tests {
 
     #[test]
     fn surrounding_whitespace_never_reaches_the_stored_account() {
-        let identity = profile(" provider-uid-1 ", " alice ", " alice@example.com ")
+        let identity = profile(" provider-uid-1 ", " alice ", " Alice@Example.com ")
             .into_identity()
             .expect("trimmed values are usable");
 

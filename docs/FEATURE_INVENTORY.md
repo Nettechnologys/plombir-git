@@ -16,7 +16,8 @@ Paths below are relative to `crates/` unless stated otherwise.
 | Git request body limits | ✅ 🔒 | `rg-http/src/routes.rs` |
 | Git subprocess timeout and termination | ✅ 🔒 | `rg-git/src/cli_gateway.rs`; default 120 seconds |
 | Stream wall-clock limit | ✅ 🔒 | `rg-http/src/git_http.rs`, `rg-ssh/src/lib.rs`; `[timeouts].git_stream_secs`, default 300, 0 disables |
-| Idle stream limit | ✅ 🔒 | `rg-git/src/io_timeout.rs`, HTTP and SSH call sites; `[timeouts].git_idle_secs`, default 30, 0 disables |
+| Idle stream limit | ✅ 🔒 | `rg-git/src/io_timeout.rs`, HTTP and SSH call sites; `[timeouts].git_idle_secs`, default 30, 0 disables; over HTTP it covers clone, fetch and push |
+| HTTP connection limits | ✅ 🔒 | `rg-http/src/http_server.rs`; `[server].max_http_connections` (4096), `[timeouts].http_header_secs` (75), `http_idle_secs` (60, every request but clone, fetch and push), 0 disables each |
 | Outgoing pack memory bound | 🟡 🔒 | Upload bodies are spooled with limits; generated download packs can still be assembled in memory |
 
 ## Authentication and authorization
@@ -85,7 +86,7 @@ Paths below are relative to `crates/` unless stated otherwise.
 | AI tree endpoint | ✅ 🔒 | `rg-http/src/api/ai.rs` `ai_repo_tree`, same listing as `GET /repos/{owner}/{name}/tree`; MCP `ai_repo_tree` calls it |
 | Bot accounts and scoped tokens | ✅ 🔒 | `rg-core/src/user/bots.rs`, `rg-http/src/agent_scope.rs` |
 | Agent activity audit | ✅ 🔒 | `rg-core/src/audit/audit.rs` |
-| Human approval for bot-authored PRs | ✅ 🔒 | `rg-core/src/branch_protection/service.rs` |
+| Human approval for bot-authored PRs | ✅ 🔒 | `rg-core/src/branch_protection/service.rs`; whose change it is: `rg-core/src/branch_protection/authorship.rs` |
 
 ## Deliberately out of scope
 

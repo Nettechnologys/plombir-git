@@ -13,14 +13,14 @@
 //! is a full scan of the child table per deleted parent.
 
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, QuerySelect,
-    QueryTrait, Statement,
+    ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, EntityTrait,
+    QuerySelect, QueryTrait, Statement,
 };
 
 use crate::entities::user;
 use crate::ops::{
-    issue_ops, notification_ops, pipeline_ops, pull_request_ops, release_ops, repo_ops,
-    repo_star_ops, webhook_ops,
+    agent_run_ops, issue_ops, notification_ops, pipeline_ops, pull_request_ops, release_ops,
+    repo_ops, repo_star_ops, user_ops, webhook_ops,
 };
 
 async fn migrated() -> DatabaseConnection {
@@ -141,23 +141,76 @@ async fn paginated_listings_read_their_page_off_an_index() {
     }
 }
 
+/// card_52a7ff1102ac: lookups for a handful of rows that read every row of their
+/// table, or of their repository. The statements are the ones the server sends,
+/// taken off the connection.
+#[tokio::test]
+async fn lookups_of_a_few_rows_read_only_those() {
+    use std::sync::{Arc, Mutex};
+
+    let mut db = migrated().await;
+    let sent: Arc<Mutex<Vec<Statement>>> = Arc::default();
+    let sink = Arc::clone(&sent);
+    db.set_metric_callback(move |info| sink.lock().unwrap().push(info.statement.clone()));
+
+    agent_run_ops::write_ref_prefixes(&db, 1)
+        .await
+        .expect("list the ref prefixes of a repository's runs");
+    agent_run_ops::active_runs(&db)
+        .await
+        .expect("list the active runs");
+    user_ops::list_user_retirements(&db)
+        .await
+        .expect("list the accounts being deleted");
+    let sent = std::mem::take(&mut *sent.lock().unwrap());
+
+    let indexes = [
+        "idx_agent_runs_repository_prefix",
+        "idx_agent_runs_active",
+        "idx_users_retired",
+    ];
+    assert_eq!(sent.len(), indexes.len(), "one statement each: {sent:?}");
+    for (statement, index) in sent.into_iter().zip(indexes) {
+        let what = statement.sql.clone();
+        let plan: Vec<String> = db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                format!("EXPLAIN QUERY PLAN {}", statement.sql),
+                statement.values.map(|values| values.0).unwrap_or_default(),
+            ))
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.try_get::<String>("", "detail").expect("plan detail"))
+            .collect();
+        assert_ordered_by_index(&what, &plan, index);
+    }
+}
+
 /// The runner poll runs every three seconds per runner. It must start from the
 /// pending jobs, not from the repository's pipelines — those grow with every
 /// push for as long as the repository exists.
 #[tokio::test]
 async fn runner_poll_starts_from_the_pending_jobs() {
     let db = migrated().await;
-    let plan = plan(&db, pipeline_ops::pending_jobs_query(1)).await;
+    for query in [
+        pipeline_ops::pending_jobs_page_query(1, 0, 50),
+        pipeline_ops::active_pending_jobs_query(1),
+    ] {
+        let plan = plan(&db, query).await;
 
-    let first = plan.first().expect("a plan has at least one step");
-    assert!(
-        first.contains("pipeline_jobs") && first.contains("idx_pipeline_jobs_status_runner"),
-        "the poll does not start from the pending jobs — {plan:#?}"
-    );
-    assert!(
-        !plan.iter().any(|step| step.starts_with("SCAN ")),
-        "the poll scans a table — {plan:#?}"
-    );
+        let first = plan.first().expect("a plan has at least one step");
+        assert!(
+            first.contains("pipeline_jobs"),
+            "the poll does not start from the pending jobs — {plan:#?}"
+        );
+        assert_ordered_by_index("runner poll", &plan, "idx_pipeline_jobs_repo_status");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_runner_job_stops_group")),
+            "the poll reads every job ever left to stop — {plan:#?}"
+        );
+    }
 }
 
 /// Every foreign-key column is the leading column of some index, so deleting
@@ -308,6 +361,7 @@ async fn repository_inventory_walks_bind_one_value_however_long_the_history() {
         package_registry_id: Set(registry.id),
         owner_id: Set(owner.id),
         name: Set("walked".to_string()),
+        protocol_name_key: Set(Some("walked".to_string())),
         is_public: Set(true),
         download_count: Set(0),
         created_at: Set(now),
@@ -376,4 +430,188 @@ async fn repository_inventory_walks_bind_one_value_however_long_the_history() {
         vec![1],
         "the package inventory must be one statement binding only the repository id"
     );
+}
+
+/// How the server reads the first table of `statement`: access type, index and
+/// how much of it. The whole plan is printed.
+async fn server_plan(db: &DatabaseConnection, what: &str, statement: Statement) -> Vec<String> {
+    use sea_orm::sqlx::{raw_sql, Row as _};
+
+    println!("{what}: {statement}");
+    if statement.db_backend != DatabaseBackend::MySql {
+        let explain = Statement::from_string(
+            statement.db_backend,
+            format!("EXPLAIN (COSTS OFF) {statement}"),
+        );
+        let rows = db.query_all(explain).await.expect("explain a statement");
+        let plan = rows.iter().map(|row| row.try_get("", "QUERY PLAN"));
+        let plan: Vec<String> = plan.collect::<Result<_, _>>().expect("a line of the plan");
+        println!("    {}", plan.join("\n    "));
+        return plan;
+    }
+    // Not prepared: MySQL names other columns when it prepares an `EXPLAIN` than
+    // when it runs one, and sqlx goes by the first.
+    let rows = raw_sql(&format!("EXPLAIN FORMAT=TRADITIONAL {statement}"))
+        .fetch_all(db.get_mysql_connection_pool())
+        .await
+        .expect("explain a statement");
+    let explained = |row: usize, column: &str| -> String {
+        rows[row]
+            .try_get_unchecked::<Option<String>, _>(column)
+            .expect("a column of EXPLAIN")
+            .unwrap_or_else(|| "NULL".into())
+    };
+    for row in 0..rows.len() {
+        for column in ["type", "possible_keys", "key", "key_len", "ref", "Extra"] {
+            println!("    {column}: {}", explained(row, column));
+        }
+    }
+    ["type", "key", "key_len"]
+        .map(|column| explained(0, column))
+        .to_vec()
+}
+
+/// Comparing a name byte for byte must not cost the index that finds it
+/// (card_68c0134891d0). Each query is explained as the server sends it and as it
+/// was before, with the comparison of the column alone.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn an_exact_name_is_found_through_the_same_index_on_a_server_database() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    let db = crate::connect_with_pool(&url, crate::TEST_CONNECT_TIMEOUT_SECS, 60, 2)
+        .await
+        .expect("connect to the disposable server database");
+    crate::run_migrations(&db).await.expect("run migrations");
+    let backend = db.get_database_backend();
+
+    // MySQL answers for a row that is not there without choosing an index.
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let name = format!("plan{}", &suffix[..10]);
+    let user = user_ops::create_user(&db, &name, &format!("{name}@example.com"), "", "Plan")
+        .await
+        .expect("create user");
+    let now = chrono::Utc::now();
+    let repository = |name: String| {
+        repo_ops::create(
+            &db,
+            crate::entities::repository::ActiveModel {
+                owner_id: sea_orm::Set(user.id),
+                name: sea_orm::Set(name),
+                is_private: sea_orm::Set(false),
+                default_branch: sea_orm::Set("main".to_string()),
+                stars_count: sea_orm::Set(0),
+                forks_count: sea_orm::Set(0),
+                created_at: sea_orm::Set(now),
+                updated_at: sea_orm::Set(now),
+                ..Default::default()
+            },
+        )
+    };
+    let repo = repository(name.clone())
+        .await
+        .expect("create repository")
+        .id;
+    let busy = repository(format!("{name}-busy"))
+        .await
+        .expect("create the other repository")
+        .id;
+    let (tag, branch, ref_name) = ("v\u{e9}", "\u{e9}tude", "refs/heads/\u{e9}tude");
+    release_ops::create(
+        &db,
+        crate::entities::release::ActiveModel {
+            repo_id: sea_orm::Set(repo),
+            tag_name: sea_orm::Set(tag.to_string()),
+            target_commitish: sea_orm::Set("main".to_string()),
+            title: sea_orm::Set(tag.to_string()),
+            is_draft: sea_orm::Set(false),
+            is_prerelease: sea_orm::Set(false),
+            author_id: sea_orm::Set(Some(user.id)),
+            created_at: sea_orm::Set(now),
+            updated_at: sea_orm::Set(now),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create release");
+    let pull_request = |repo: i64, number: i64| crate::entities::pull_request::ActiveModel {
+        repo_id: sea_orm::Set(repo),
+        number: sea_orm::Set(number),
+        title: sea_orm::Set("plan".to_string()),
+        state: sea_orm::Set("open".to_string()),
+        is_draft: sea_orm::Set(false),
+        auto_merge_enabled: sea_orm::Set(false),
+        author_id: sea_orm::Set(user.id),
+        head_branch: sea_orm::Set(branch.to_string()),
+        base_branch: sea_orm::Set("main".to_string()),
+        created_at: sea_orm::Set(now),
+        updated_at: sea_orm::Set(now),
+        ..Default::default()
+    };
+    pull_request_ops::create(&db, pull_request(repo, 1))
+        .await
+        .expect("create pull request");
+    pipeline_ops::create_pipeline(&db, repo, &"5".repeat(40), ref_name, "push", None)
+        .await
+        .expect("create pipeline");
+    // A table of a few rows is read whole whatever indexes it has, so another
+    // repository fills them, and the server counts the rows again.
+    crate::entities::pull_request::Entity::insert_many(
+        (1..=300).map(|number| pull_request(busy, number)),
+    )
+    .exec(&db)
+    .await
+    .expect("fill the pull requests");
+    for _ in 0..150 {
+        pipeline_ops::create_pipeline(&db, busy, &"6".repeat(40), ref_name, "push", None)
+            .await
+            .expect("fill the pipelines");
+    }
+    // Other tests share the database: nothing of this waits for a runner.
+    db.execute_unprepared(&format!(
+        "UPDATE pipelines SET status = 'success' WHERE repo_id = {busy}"
+    ))
+    .await
+    .expect("finish the pipelines");
+    for table in ["releases", "pull_requests", "pipelines"] {
+        let analyze = match backend {
+            DatabaseBackend::MySql => format!("ANALYZE TABLE {table}"),
+            _ => format!("ANALYZE {table}"),
+        };
+        db.execute_unprepared(&analyze)
+            .await
+            .expect("count the rows");
+    }
+
+    // For any other database `exact::eq` is the comparison of the column alone.
+    let plain = DatabaseBackend::Sqlite;
+    // MySQL finds the pull requests of a branch by no index at all, and did so
+    // before: card_58b3937f1af0. Here only the plan staying the same is asked.
+    for (what, indexed, exact, before) in [
+        (
+            "the release of a tag",
+            true,
+            release_ops::by_tag_query(backend, repo, tag).build(backend),
+            release_ops::by_tag_query(plain, repo, tag).build(backend),
+        ),
+        (
+            "the open pull requests of a branch",
+            false,
+            pull_request_ops::open_with_head_query(backend, repo, branch).build(backend),
+            pull_request_ops::open_with_head_query(plain, repo, branch).build(backend),
+        ),
+        (
+            "the active pipelines of a ref",
+            true,
+            pipeline_ops::active_on_ref_query(backend, repo, ref_name).build(backend),
+            pipeline_ops::active_on_ref_query(plain, repo, ref_name).build(backend),
+        ),
+    ] {
+        let exact = server_plan(&db, what, exact).await;
+        let before = server_plan(&db, &format!("{what}, before"), before).await;
+        assert_eq!(exact, before, "{what}: another way to the rows");
+        if indexed && backend == DatabaseBackend::MySql {
+            assert_ne!(exact[1], "NULL", "{what}: no index is used");
+        }
+    }
 }

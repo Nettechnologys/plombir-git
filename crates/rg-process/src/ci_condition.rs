@@ -3,10 +3,10 @@
 //! Two scopes read the same grammar. A **job** condition is evaluated once:
 //! against the event when the pipeline graph is written, or — for a job that
 //! lists `needs:` — once its stage is reached, when it may also read what the
-//! needed jobs left. A job that needs none has only `success()`, always true:
-//! nothing ran before it. For one that lists `needs:` the status functions
-//! answer for the jobs it needs and the jobs those need ([`JobStatus`]), so
-//! `if: failure()` runs it after one of them failed. A **step** condition is
+//! needed jobs left. The status functions answer for the jobs it needs and the
+//! jobs those need ([`JobStatus`]), so `if: failure()` runs it after one of
+//! them failed; for a job that needs none nobody failed
+//! ([`JobStatus::NOTHING_NEEDED`]). A **step** condition is
 //! evaluated by the runner between two steps, so the status functions answer
 //! for the steps that ran before it — `success()`, `failure()`, `always()`,
 //! `cancelled()`. In either scope a condition that names none of them means
@@ -23,21 +23,74 @@ use std::collections::HashMap;
 enum Value {
     Bool(bool),
     String(String),
+    /// A matrix value, whose type is not kept: `true` may be the boolean or the
+    /// text, and is read as whichever the condition asks for.
+    Untyped(String),
 }
 impl Value {
     fn truthy(&self) -> bool {
         match self {
             Self::Bool(value) => *value,
             Self::String(value) => !value.is_empty(),
+            Self::Untyped(value) => !value.is_empty() && value != "false",
         }
     }
     fn text(&self) -> String {
         match self {
             Self::Bool(value) => value.to_string(),
-            Self::String(value) => value.clone(),
+            Self::String(value) | Self::Untyped(value) => value.clone(),
+        }
+    }
+    /// As GitHub casts it to compare it with a value of another type; `NaN`,
+    /// which equals nothing, for a text that is no number.
+    fn number(&self) -> f64 {
+        let text = match self {
+            Self::Bool(value) => return f64::from(*value),
+            Self::String(value) | Self::Untyped(value) => value.trim(),
+        };
+        let in_base =
+            |digits: &str, base| u32::from_str_radix(digits, base).map_or(f64::NAN, f64::from);
+        if text.is_empty() {
+            0.0
+        } else if let Some(digits) = text.strip_prefix("0x") {
+            in_base(digits, 16)
+        } else if let Some(digits) = text.strip_prefix("0o") {
+            in_base(digits, 8)
+        } else if text.contains(|ch: char| ch.is_ascii_alphabetic() && !matches!(ch, 'e' | 'E')) {
+            // `inf` and `nan` are numbers to Rust alone.
+            f64::NAN
+        } else {
+            text.parse().unwrap_or(f64::NAN)
         }
     }
 }
+
+/// `text` as GitHub compares it: case is ignored in any alphabet, letter by
+/// letter — a letter whose capital is several (`ß`) is only itself, and so is
+/// one beyond ASCII whose capital is not (`ı`).
+fn without_case(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            let mut upper = ch.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(single), None) if ch.is_ascii() || !single.is_ascii() => single,
+                _ => ch,
+            }
+        })
+        .collect()
+}
+
+/// `==` of two values: texts as texts, and two of different types as numbers,
+/// so that `true == 'true'` is false.
+fn same(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Bool(_), Value::String(_)) | (Value::String(_), Value::Bool(_)) => {
+            left.number() == right.number()
+        }
+        _ => without_case(&left.text()) == without_case(&right.text()),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
     Ident(String),
@@ -102,8 +155,8 @@ pub struct StepStatus {
     pub cancelled: bool,
 }
 
-/// What the status functions of the condition of a job that lists `needs:`
-/// answer, once those jobs have finished.
+/// What the status functions of a job's condition answer, once the jobs it
+/// needs have finished.
 ///
 /// They speak for every job it needs and every job those need in turn, as on
 /// GitHub: `notify: needs: test, if: failure()` runs when `build`, which `test`
@@ -116,6 +169,15 @@ pub struct JobStatus {
     pub any_failed: bool,
     /// Every one of them succeeded — none failed, was canceled or skipped.
     pub all_succeeded: bool,
+}
+
+impl JobStatus {
+    /// Of a job that needs no other: as on GitHub, `success()` and `always()`
+    /// are true there, `failure()` and `cancelled()` false.
+    pub const NOTHING_NEEDED: Self = Self {
+        any_failed: false,
+        all_succeeded: true,
+    };
 }
 
 /// Whose status the status functions of a condition answer for.
@@ -145,19 +207,20 @@ fn valid_matrix_key(key: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
 }
 
+/// Accept the condition of a job that needs no other, or name what it cannot
+/// read.
 pub fn validate_condition(input: &str) -> Result<()> {
     evaluate_with(
         input,
         |name| known_context_name(name).then(String::new),
-        None,
+        Some(Status::Job(JobStatus::NOTHING_NEEDED)),
     )
     .map(|_| ())
 }
 
 /// [`validate_condition`] for a job that lists `needs:`: it may read what the
 /// needed jobs left — `needs.<job>.outputs.<name>` and `needs.<job>.result` —
-/// because such a job is decided only once they have finished, and the status
-/// functions answer for them ([`JobStatus`]). Not `steps.*`: a job's `if:` is
+/// because such a job is decided only once they have finished. Not `steps.*`: a job's `if:` is
 /// read before any of its steps run. Whether each one names a job this one
 /// needs is the workflow reader's question.
 ///
@@ -211,6 +274,159 @@ pub fn runs_after_failure(input: &str) -> bool {
     status_functions(input)
         .iter()
         .any(|function| function != "success")
+}
+
+/// Why a runner below [`crate::ci_steps::BUILT_IN_CONDITIONS_PROTOCOL`] may
+/// answer the `if:` of a step otherwise than [`evaluate_step_condition`] does.
+///
+/// Empty only for a condition both answer the same whatever its names hold: a
+/// comparison this cannot tell the types of counts as one that differs. A line
+/// too many costs a glance at the log, and one too few a deploy nobody expected.
+pub fn answered_otherwise_before(input: &str) -> Vec<&'static str> {
+    // Neither asks an absent one, and one that is no condition stops the job on
+    // either.
+    let tokens = unwrap_expression(input).and_then(tokenize);
+    let Some(tokens) = tokens.ok().filter(|tokens| tokens[..] != [Token::End]) else {
+        return Vec::new();
+    };
+    let mut reader = Differences {
+        tokens: &tokens,
+        position: 0,
+        depth: 0,
+        found: Default::default(),
+    };
+    if reader.either().is_none() || reader.peek() != &Token::End {
+        return vec!["it may be read in another way"];
+    }
+    reader.found.into_iter().collect()
+}
+
+/// What a part of a condition may be, and what it says where that is known.
+#[derive(Default)]
+struct Kind<'a> {
+    boolean: bool,
+    text: bool,
+    literal: Option<&'a str>,
+}
+impl Kind<'_> {
+    fn boolean() -> Self {
+        Self {
+            boolean: true,
+            ..Self::default()
+        }
+    }
+    /// Whether it is a text none of whose characters is `is_a_letter`.
+    fn is_without(&self, is_a_letter: fn(char) -> bool) -> bool {
+        self.literal
+            .is_some_and(|text| !text.chars().any(is_a_letter))
+    }
+}
+
+/// Reads a condition for what its parts are, not for what they say, and keeps
+/// where an older evaluator differs. `None` for what it does not know.
+struct Differences<'a> {
+    tokens: &'a [Token],
+    position: usize,
+    depth: usize,
+    found: std::collections::BTreeSet<&'static str>,
+}
+impl<'a> Differences<'a> {
+    fn peek(&self) -> &'a Token {
+        self.tokens.get(self.position).unwrap_or(&Token::End)
+    }
+    fn take(&mut self) -> &'a Token {
+        let token = self.peek();
+        self.position += 1;
+        token
+    }
+    /// `&&` and `||` alike give one of their operands.
+    fn either(&mut self) -> Option<Kind<'a>> {
+        let mut kind = self.comparison()?;
+        while matches!(self.peek(), Token::And | Token::Or) {
+            self.take();
+            let other = self.comparison()?;
+            kind = Kind {
+                boolean: kind.boolean || other.boolean,
+                text: kind.text || other.text,
+                literal: None,
+            };
+        }
+        Some(kind)
+    }
+    fn comparison(&mut self) -> Option<Kind<'a>> {
+        let left = self.operand()?;
+        if !matches!(self.peek(), Token::Eq | Token::Ne) {
+            return Some(left);
+        }
+        self.take();
+        let right = self.operand()?;
+        if left.boolean && right.text || left.text && right.boolean {
+            self.found.insert(
+                "true and false are compared with a text by their spelling, so that true equals \
+                 'true' and false does not equal ''",
+            );
+        }
+        // Beside a text without such letters, one with them is never equal.
+        let foreign = |ch: char| !ch.is_ascii() && ch.is_alphabetic();
+        if left.text && right.text && !left.is_without(foreign) && !right.is_without(foreign) {
+            self.found
+                .insert("== and != tell a letter beyond a-z from its capital");
+        }
+        Some(Kind::boolean())
+    }
+    fn operand(&mut self) -> Option<Kind<'a>> {
+        if self.depth >= MAX_NESTING {
+            return None;
+        }
+        self.depth += 1;
+        let kind = match self.take() {
+            Token::Not => self.operand().map(|_| Kind::boolean()),
+            Token::Bool(_) => Some(Kind::boolean()),
+            Token::String(text) => Some(Kind {
+                text: true,
+                literal: Some(text),
+                ..Kind::default()
+            }),
+            Token::LParen => self
+                .either()
+                .filter(|_| matches!(self.take(), Token::RParen)),
+            Token::Ident(name) if self.peek() == &Token::LParen => self.function(name),
+            Token::Ident(name) => {
+                let of_the_matrix = name.starts_with("matrix.");
+                if of_the_matrix {
+                    self.found
+                        .insert("a matrix value that is false counts as true");
+                }
+                Some(Kind {
+                    boolean: of_the_matrix,
+                    text: true,
+                    literal: None,
+                })
+            }
+            _ => None,
+        };
+        self.depth -= 1;
+        kind
+    }
+    fn function(&mut self, name: &str) -> Option<Kind<'a>> {
+        self.take();
+        let name = name.to_ascii_lowercase();
+        if matches!(name.as_str(), "startswith" | "endswith" | "contains") {
+            let text = self.either()?;
+            if !matches!(self.take(), Token::Comma) {
+                return None;
+            }
+            let part = self.either()?;
+            if !text.is_without(char::is_alphabetic) && !part.is_without(char::is_alphabetic) {
+                self.found.insert(
+                    "contains(), startsWith() and endsWith() tell upper case from lower case",
+                );
+            }
+        } else if !STATUS_FUNCTIONS.contains(&name.as_str()) {
+            return None;
+        }
+        matches!(self.take(), Token::RParen).then(Kind::boolean)
+    }
 }
 
 /// Whether a condition reads `needs.*`, outside its quoted strings — whether it
@@ -287,8 +503,10 @@ pub fn evaluate_text(input: &str, context: &HashMap<String, String>) -> Result<S
     Ok(result.text())
 }
 
+/// Evaluate a condition that waits for no job: that of a job that needs none,
+/// or one that calls no status function.
 pub fn evaluate_condition(input: &str, context: &HashMap<String, String>) -> Result<bool> {
-    evaluate_with(input, |name| lookup(context, name), None).map(|outcome| outcome.value)
+    evaluate_job_condition(input, context, JobStatus::NOTHING_NEEDED)
 }
 
 /// Evaluate a step condition between two steps.
@@ -314,7 +532,7 @@ pub fn evaluate_step_condition(
     })
 }
 
-/// Evaluate the condition of a job that lists `needs:`, once they finished.
+/// Evaluate the condition of a job once the jobs it needs have finished.
 ///
 /// One that names no status function is read as `success() && <condition>`,
 /// as a step condition is.
@@ -541,16 +759,12 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
             Token::Eq => {
                 self.take();
                 let right = self.parse_unary()?;
-                Ok(Value::Bool(
-                    left == right || left.text().eq_ignore_ascii_case(&right.text()),
-                ))
+                Ok(Value::Bool(same(&left, &right)))
             }
             Token::Ne => {
                 self.take();
                 let right = self.parse_unary()?;
-                Ok(Value::Bool(
-                    !(left == right || left.text().eq_ignore_ascii_case(&right.text())),
-                ))
+                Ok(Value::Bool(!same(&left, &right)))
             }
             _ => Ok(left),
         }
@@ -576,7 +790,11 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
             }
             Token::Ident(name) if self.peek() == &Token::LParen => self.parse_function(&name),
             Token::Ident(name) => (self.resolver)(&name)
-                .map(Value::String)
+                .map(if name.starts_with("matrix.") {
+                    Value::Untyped
+                } else {
+                    Value::String
+                })
                 .with_context(|| format!("unsupported or unavailable condition context '{name}'")),
             token => bail!("unexpected token in condition: {token:?}"),
         }
@@ -592,15 +810,11 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
                 bail!("{name}() does not accept arguments");
             }
             let Some(status) = self.status else {
-                // The condition of a job that needs no other job: nothing ran
-                // before it, so only `success()` has an answer, and it is yes.
+                // An expression that is no condition: it has nobody's status.
                 if lower == "success" {
                     return Ok(Value::Bool(true));
                 }
-                bail!(
-                    "{name}() has no meaning in the condition of a job that lists no `needs:`: \
-                     in a job condition it answers for the jobs it needs"
-                );
+                bail!("{name}() has a meaning only in an `if:`");
             };
             self.named_status = true;
             return Ok(Value::Bool(match (lower.as_str(), status) {
@@ -624,7 +838,7 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
         if self.take() != Token::RParen {
             bail!("{name}() requires two arguments");
         }
-        let (left, right) = (left.text(), right.text());
+        let (left, right) = (without_case(&left.text()), without_case(&right.text()));
         Ok(Value::Bool(match lower.as_str() {
             "startswith" => left.starts_with(&right),
             "endswith" => left.ends_with(&right),
@@ -725,6 +939,85 @@ mod tests {
         assert!(evaluate_condition("github.ref_name == 'release'", &context).unwrap());
         assert!(!evaluate_condition("github.ref_name != 'RELEASE'", &context).unwrap());
     }
+    /// card_9430b5af79cd: GitHub's `contains`, `startsWith` and `endsWith` are
+    /// "not case sensitive", and it "ignores case when comparing strings" — in
+    /// any alphabet.
+    /// W10E-N3: two values of one type are compared as they are, two of
+    /// different types as numbers — GitHub's rule. `true == 'true'` is `1 == NaN`.
+    #[test]
+    fn values_of_different_types_are_compared_as_numbers() {
+        let context = HashMap::from([
+            ("env.EMPTY".to_owned(), String::new()),
+            ("env.OFF".to_owned(), "false".to_owned()),
+            ("steps.s.outputs.on".to_owned(), "true".to_owned()),
+            ("matrix.on".to_owned(), "true".to_owned()),
+            ("matrix.off".to_owned(), "false".to_owned()),
+            ("matrix.os".to_owned(), "linux".to_owned()),
+        ]);
+        for (condition, expected) in [
+            ("true == 'true'", false),
+            ("'true' == true", false),
+            ("true != 'true'", true),
+            ("steps.s.outputs.on == true", false),
+            ("steps.s.outputs.on == 'TRUE'", true),
+            ("true == '1'", true),
+            ("true == ' 1.0 '", true),
+            ("true == '1e0'", true),
+            ("true == '0x1'", true),
+            ("true == '0o1'", true),
+            ("true == 'inf'", false),
+            ("false == ''", true),
+            ("false == '0'", true),
+            ("false == 'false'", false),
+            ("env.EMPTY == false", true),
+            ("env.OFF == false", false),
+            ("env.OFF", true),
+            ("contains('abc', 'b') == 'true'", false),
+            ("contains('abc', 'b') == true", true),
+            // A matrix keeps no type here: `[true, false]` reads as it does on
+            // GitHub, and so does `['true', 'false']` where it is compared.
+            ("matrix.on == true", true),
+            ("matrix.on == 'true'", true),
+            ("matrix.off == false", true),
+            ("matrix.off != true", true),
+            ("matrix.on", true),
+            ("matrix.off", false),
+            ("!matrix.off", true),
+            ("matrix.os", true),
+        ] {
+            assert_eq!(
+                evaluate_condition(condition, &context).unwrap(),
+                expected,
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
+    fn string_functions_ignore_case_as_comparisons_do() {
+        let context = HashMap::from([
+            ("github.ref".into(), "refs/heads/Main".into()),
+            ("github.ref_name".into(), "Релиз".into()),
+        ]);
+        for condition in [
+            "contains(github.ref, 'mAIN')",
+            "startsWith(github.ref, 'REFS/heads/')",
+            "endsWith(github.ref, '/main')",
+            "contains(github.ref_name, 'РЕЛ')",
+            "github.ref_name == 'релиз'",
+        ] {
+            assert!(
+                evaluate_condition(condition, &context).unwrap(),
+                "{condition}"
+            );
+            assert!(
+                !evaluate_condition(&format!("!({condition})"), &context).unwrap(),
+                "!({condition})"
+            );
+        }
+        assert!(!evaluate_condition("contains(github.ref, 'dev')", &context).unwrap());
+        assert!(!evaluate_condition("github.ref_name != 'РЕЛИЗ'", &context).unwrap());
+    }
     #[test]
     fn step_status_functions_answer_for_the_steps_before() {
         let context = HashMap::from([("github.ref".into(), "refs/heads/main".into())]);
@@ -772,9 +1065,9 @@ mod tests {
     fn rejects_unknown_context_functions_and_syntax() {
         assert!(validate_condition("secrets.TOKEN == 'x'").is_err());
         assert!(validate_condition("hashFiles('**')").is_err());
-        assert!(validate_condition("always()").is_err());
-        assert!(validate_condition("failure()").is_err());
+        assert!(validate_condition("always(1)").is_err());
         assert!(validate_condition("github.ref ==").is_err());
+        assert!(evaluate_text("always()", &HashMap::new()).is_err());
     }
 
     /// A job that lists `needs:` may read what they left, and nothing a step
@@ -864,9 +1157,105 @@ mod tests {
         ] {
             assert!(validate_job_condition(refused).is_err(), "{refused}");
         }
-        // A job that needs none still has only `success()`.
-        assert!(validate_condition("failure()").is_err());
-        assert!(validate_condition("success()").is_ok());
+    }
+
+    /// card_93a30b544980: nobody ran before a job that needs no other, so
+    /// nobody failed — and `needs.*` names nobody.
+    #[test]
+    fn job_status_functions_have_an_answer_where_nothing_is_needed() {
+        let context = HashMap::from([("github.ref".into(), "refs/heads/main".into())]);
+        for (condition, expected) in [
+            ("success()", true),
+            ("always()", true),
+            ("!cancelled()", true),
+            ("${{ always() && github.ref == 'refs/heads/main' }}", true),
+            ("always() && github.ref == 'refs/heads/dev'", false),
+            ("failure()", false),
+            ("cancelled()", false),
+            ("failure() || github.ref == 'refs/heads/main'", true),
+        ] {
+            validate_condition(condition).unwrap_or_else(|error| panic!("{condition}: {error}"));
+            assert_eq!(
+                evaluate_condition(condition, &context).unwrap(),
+                expected,
+                "{condition}"
+            );
+        }
+        assert!(validate_condition("always() && needs.a.result == ''").is_err());
+    }
+
+    #[test]
+    fn what_an_older_runner_may_answer_otherwise_is_named() {
+        const FUNCTIONS: &str = "contains(), startsWith() and endsWith()";
+        const BOOLEANS: &str = "true and false are compared with a text";
+        const LETTERS: &str = "== and != tell a letter beyond a-z";
+        const MATRIX: &str = "a matrix value that is false counts as true";
+        const UNREAD: &str = "it may be read in another way";
+        let deep = format!("{}true", "!".repeat(1 << 20));
+        for (condition, expected) in [
+            ("env.DEPLOY == true", &[BOOLEANS][..]),
+            ("(env.DEPLOY) == true", &[BOOLEANS]),
+            ("false != env.DEPLOY", &[BOOLEANS]),
+            ("!env.SKIP == 'true'", &[BOOLEANS]),
+            ("!!env.SKIP != ('false')", &[BOOLEANS]),
+            ("always() == 'true'", &[BOOLEANS]),
+            ("'true' == (env.A == 'x')", &[BOOLEANS]),
+            ("(env.A && always()) == 'true'", &[BOOLEANS]),
+            ("(env.A && always()) == true", &[BOOLEANS]),
+            (
+                "env.A == 'x' && (env.B == 'y' || env.C == true)",
+                &[BOOLEANS],
+            ),
+            ("matrix.on == 'true'", &[MATRIX, BOOLEANS]),
+            ("matrix.on", &[MATRIX]),
+            ("!matrix.on && success()", &[MATRIX]),
+            ("env.DEPLOY == 'true'", &[]),
+            ("${{ env.DEPLOY == 'x == true' }}", &[]),
+            ("(env.A == 'x') == true", &[]),
+            ("!(env.A == 'x') != !env.B", &[]),
+            ("success() || env.DEPLOY != ''", &[]),
+            ("env.CITY == 'évry'", &[LETTERS]),
+            ("env.ARROW == '→'", &[]),
+            ("env.A == env.B", &[LETTERS]),
+            ("(env.A || 'x') == env.B", &[LETTERS]),
+            ("startsWith(github.ref, 'refs/tags/v')", &[FUNCTIONS]),
+            ("!ENDSWITH('Release', env.A)", &[FUNCTIONS]),
+            ("contains(env.A, always())", &[FUNCTIONS]),
+            ("contains(env.A == 'x', '1.')", &[]),
+            ("contains(github.ref_name, '.') && failure()", &[]),
+            (
+                "contains(github.ref, 'v') == 'true'",
+                &[FUNCTIONS, BOOLEANS],
+            ),
+            ("hashFiles('x') == ''", &[UNREAD]),
+            ("env.A == 'x' == true", &[UNREAD]),
+            ("contains(env.A)", &[UNREAD]),
+            ("(env.A", &[UNREAD]),
+            ("== true", &[UNREAD]),
+            (deep.as_str(), &[UNREAD]),
+            ("'never closed", &[]),
+            ("", &[]),
+        ] {
+            let found = answered_otherwise_before(condition);
+            assert!(
+                found.len() == expected.len()
+                    && found
+                        .iter()
+                        .zip(expected)
+                        .all(|(found, start)| found.starts_with(start)),
+                "{}: {found:?}",
+                &condition[..condition.len().min(60)]
+            );
+        }
+    }
+
+    /// `ı` has a capital of ASCII, and no text of ASCII equals one with it.
+    #[test]
+    fn a_text_of_ascii_equals_no_other_letters() {
+        for (left, right, equal) in [("maın", "MAIN", false), ("évry", "ÉVRY", true)] {
+            let text = |text: &str| Value::String(text.to_owned());
+            assert_eq!(same(&text(left), &text(right)), equal, "{left}");
+        }
     }
 
     #[test]

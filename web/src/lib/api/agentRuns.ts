@@ -37,6 +37,9 @@ export const agentRuns = {
     request<AgentRun[]>(`${repoPath(owner, repo)}/issues/${number}/agent-runs`),
   cancel: (owner: string, repo: string, id: number) =>
     request<{ cancelled: boolean }>(`${repoPath(owner, repo)}/agent-runs/${id}/cancel`, { method: 'POST' }),
+  /** The bot owner's cancel: works in a repository they cannot read. */
+  cancelForBot: (bot: string, id: number) =>
+    request<{ cancelled: boolean }>(`/users/bots/${encodeURIComponent(bot)}/agent-runs/${id}/cancel`, { method: 'POST' }),
   forBot: (bot: string) => request<AgentRun[]>(`/users/bots/${encodeURIComponent(bot)}/agent-runs`),
 };
 

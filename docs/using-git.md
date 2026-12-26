@@ -53,7 +53,7 @@ mirrors** (or `POST /api/v1/repos/<owner>/<repo>/push_mirrors` with `url`,
 `username`, `password`), and after every change to the repository — a push over
 HTTPS or SSH, a web edit, a merge — its branches and tags are pushed to them.
 Mirrors that do not push on every change go out on their interval
-(`sync_interval_seconds`, `0` for none), and **Push now** sends one at once.
+(`sync_interval_seconds`, up to a year, `0` for none), and **Push now** sends one at once.
 
 The push runs in the background, never on the push that triggered it: a remote
 that is down or refuses the credential does not slow down or fail anything
@@ -112,6 +112,30 @@ Nothing goes over HTTPS. Where `ssh` can multiplex, git-lfs runs its transfer
 workers as extra channels on the second connection, without new
 authentications. `git lfs pull` takes one connection.
 
+While one worker carries a large object, the others wait for the next hundred
+objects. The server keeps such a waiting session for up to 12 hours after it
+last moved, checked or locked an object; `[timeouts].git_idle_secs` applies only
+while a request or an object is on its way.
+
+One account may hold 128 `git-lfs-transfer` sessions at once (deploy keys: one
+address), and the server 512 in all. One more is refused with a message that
+says so.
+
+An SSH connection on which no command has run for 10 minutes is closed, also
+when the client answers the server's questions or sends its own
+(`ServerAliveInterval`). A `ControlMaster` opens a new one at the next command.
+
+The `git-receive-pack` of the push is open and silent all that time. The server
+waits for its first command for `[timeouts].git_stream_secs` (300 s by default)
+counted from the last LFS byte that reached the repository, over SSH or HTTPS,
+so an upload may take as long as it needs. An upload that goes to another LFS
+server, or to another Plombir Git server on the same storage, is not seen: raise
+`git_stream_secs` there.
+
+A push over SSH is held to the rules that stand once all of it has arrived, not
+to those of the moment it was opened: branch and tag protection, LFS locks,
+maintenance mode, and whether the key and the account may still write.
+
 Where every connection needs a person — a key with a passphrase and no agent,
 an agent that asks for confirmation, a FIDO key that wants a touch — make it
 one authentication for all of them, client side:
@@ -128,8 +152,10 @@ To see where a push stops, run it with
 `GIT_TRACE=1 GIT_TRANSFER_TRACE=1 GIT_SSH_COMMAND="ssh -v" git push`: each
 `exec git-lfs-…` and its authentication is in the output, with timings. The
 server logs every SSH key it accepts with the number of unregistered keys the
-client offered before it (`rejected_publickeys`), a connection that ends
-without authenticating, every `git-lfs-transfer` session it starts and ends,
+client offered before it (`rejected_publickeys`), every connection that tried to
+log in and ended without it — one warning with its address and how many
+passwords, unregistered keys and registered keys without a signature it tried —
+every `git-lfs-transfer` session it starts and ends,
 and every LFS request over HTTPS, refusals included
 (`lfs request refused … status=401`): a `401` on the batch means a password was
 given where a personal access token is needed.
@@ -148,6 +174,10 @@ mirror's own credential, reading only the commits since the last complete
 pass. An object the upstream does not give leaves the mirror in `error`, with
 the missing objects named by oid and path, and is asked for again on the next
 sync.
+
+After an update that makes the server recognise more files as LFS pointers, the
+first sync of each mirror, in either direction, reads the whole history once and
+brings the objects that were passed over before.
 
 The file view shows an LFS file as the file: an image inline, other content
 as a download, from `GET /api/v1/repos/<owner>/<repo>/raw/<path>`. The blob
@@ -173,4 +203,23 @@ settings list the locks (**LFS locks**) and show what the LFS store holds
 (**LFS storage**): its size, its objects, and the objects no branch, tag or
 pull request points at any more, which an administrator can remove. Objects
 uploaded in the last 24 hours are never offered, since a push uploads them
-before it moves its ref.
+before it moves its ref. A file counts as pointing at an object whenever
+git-lfs would read it so, blank lines included, and also when it only looks like
+a pointer: one with its lines out of order, or one padded with spaces. The first
+1024 bytes of a file decide, and files above 1 MiB are never taken for one. When
+in doubt the object stays.
+
+The server looks at the refs again right before it removes anything, and keeps
+the objects if they changed. While the repository is being renamed, transferred,
+deleted or imported into, the removal answers `409`. An edit made in the browser or through the API, and
+an applied suggestion, answer `409` when the file would point at an object that
+is being removed at that moment: upload the object again and retry.
+
+A fork gets its own copy of the LFS objects its branches and tags point at,
+tip or history. Objects only the source's store holds do not come along: what a
+force-push took back, what only a pull request points at, what was uploaded and
+never committed. The fork appears once it has all of them. If the source has
+lost one that the fork's history points at, forking answers `409`: after a
+clean-up that ran at the same time a second attempt succeeds or no longer needs
+the object, while bytes missing from the source's storage have to be restored
+there first.

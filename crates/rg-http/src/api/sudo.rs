@@ -176,7 +176,7 @@ async fn confirm_first_factor(
         confirm_directory_password(state, headers, user, password).await?;
         return Ok("ldap");
     }
-    if !crate::api::mfa::has_local_password(user) {
+    if !user.has_local_password() {
         return Err(AppError::bad_request(format!(
             "this account signs in through {}; sign in again through it, or use a passkey",
             user.auth_provider
@@ -198,6 +198,7 @@ async fn confirm_directory_password(
     if password.is_empty() {
         return Err(AppError::bad_request("the directory password is required"));
     }
+    let (ip_address, user_agent) = crate::api::audit::extract_ip_and_ua(headers);
     let bound = match rg_core::user::service::login_with_configured_auth(
         &state.db,
         &user.username,
@@ -205,17 +206,36 @@ async fn confirm_directory_password(
         &state.encryption_key,
         &state.ldap_transport_policy,
         crate::client_ip::from_headers(headers),
+        // The account is signed in already; this proves it is still there.
+        rg_core::user::service::SignInAudience::Everyone,
     )
     .await
     {
         // The directory has to vouch for *this* account, not for whichever
         // one the name resolved to by the time it answered.
         Ok(outcome) => outcome.user.id == user.id,
+        // The directory said yes and the lock no. That is the answer: settled
+        // below as a wrong password, it would be a strike if the lock ran out
+        // in between, and the strike would set the lock again.
+        Err(error) if error.is::<rg_core::auth::lockout::AccountLocked>() => {
+            if let Err(error) = rg_db::ops::login_log_ops::log_attempt(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                CHANNEL,
+                ip_address.as_deref(),
+                user_agent.as_deref(),
+                false,
+                Some("account_locked"),
+            )
+            .await
+            {
+                tracing::warn!(user_id = user.id, error = %format!("{error:#}"), "failed to record a confirmation refused by the lock");
+            }
+            return Err(AppError::unauthorized("account is temporarily locked"));
+        }
         Err(error) => match error.to_string().as_str() {
             "invalid credentials" => false,
-            "account is temporarily locked" => {
-                return Err(AppError::unauthorized("account is temporarily locked"));
-            }
             "account is disabled" => {
                 return Err(AppError::unauthorized("account is disabled"));
             }
@@ -224,10 +244,9 @@ async fn confirm_directory_password(
             _ => return Err(AppError::from(error)),
         },
     };
-    let (ip_address, user_agent) = crate::api::audit::extract_ip_and_ua(headers);
-    let attempt = rg_core::auth::lockout::settle_password_attempt(
+    let attempt = rg_core::auth::lockout::settle_directory_attempt(
         &state.db,
-        Some(user),
+        user,
         bound,
         rg_core::auth::lockout::AttemptOrigin {
             login: &user.username,

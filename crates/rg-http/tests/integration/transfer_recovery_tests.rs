@@ -151,7 +151,7 @@ async fn repo_visible_at(base: &str, token: &str, owner: &str, name: &str) -> bo
 async fn a_transfer_killed_before_its_commit_puts_every_namespace_back() {
     let (base, _db, state) = spawn_test_app_with_state().await;
     let (token, _) = register_full(&base, "tr-before", "tr-before@example.com").await;
-    create_repo(&base, &token, "demo").await;
+    let repo_id = create_repo(&base, &token, "demo").await;
     create_org(&base, &token, "trbeforecorp").await;
     seed_namespace_objects(&*state.blob_storage, "tr-before", "demo").await;
 
@@ -165,10 +165,10 @@ async fn a_transfer_killed_before_its_commit_puts_every_namespace_back() {
     // Exactly what an interrupted transfer leaves: the entry it wrote before
     // the first rename, and the renames themselves. The ownership row is
     // untouched — that is the half the kill stopped.
-    deletion_recovery::open_move(
+    deletion_recovery::open_repository_move(
         &*state.blob_storage,
         "0123456789abcdef0123456789abcdef",
-        "repository transfer",
+        repo_id,
         transfer_journal(&state.repo_root, "tr-before", "trbeforecorp", "demo"),
     )
     .await
@@ -233,7 +233,7 @@ async fn a_transfer_killed_before_its_commit_puts_every_namespace_back() {
 async fn a_transfer_killed_after_its_commit_keeps_the_bytes_the_new_row_names() {
     let (base, _db, state) = spawn_test_app_with_state().await;
     let (token, _) = register_full(&base, "tr-after", "tr-after@example.com").await;
-    create_repo(&base, &token, "demo").await;
+    let repo_id = create_repo(&base, &token, "demo").await;
     create_org(&base, &token, "trafteracorp").await;
     seed_namespace_objects(&*state.blob_storage, "tr-after", "demo").await;
 
@@ -251,10 +251,10 @@ async fn a_transfer_killed_after_its_commit_keeps_the_bytes_the_new_row_names() 
     // Now the kill: between the ownership commit and the entry being dropped,
     // both the entry and its marker are on disk and the next startup reads
     // them. Written here because a successful transfer clears its own.
-    deletion_recovery::open_move(
+    deletion_recovery::open_repository_move(
         &*state.blob_storage,
         "fedcba9876543210fedcba9876543210",
-        "repository transfer",
+        repo_id,
         transfer_journal(&state.repo_root, "tr-after", "trafteracorp", "demo"),
     )
     .await

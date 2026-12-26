@@ -3,12 +3,17 @@
 //! Supports importing repositories and their metadata (issues, PRs,
 //! labels, milestones, releases, wiki) from external platforms.
 
+mod answers;
 pub mod github_client;
 pub mod gitlab_client;
+mod names;
+mod objects;
+mod pull_heads;
 pub mod reattribution;
 pub mod receipt;
 pub mod release_assets;
 pub mod service;
+mod source_refs;
 pub mod trust;
 
 /// Turn a source platform's non-success response into an error the person who
@@ -40,11 +45,62 @@ pub(crate) fn source_api_refusal(
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => detail.context(
             crate::error::InvalidRequest::new("the source platform refused the import token"),
         ),
-        reqwest::StatusCode::TOO_MANY_REQUESTS => detail.context(crate::error::Conflict::new(
-            "the source platform is rate-limiting this import; start it again later",
-        )),
+        reqwest::StatusCode::TOO_MANY_REQUESTS => rate_limited(detail, None),
         _ => detail,
     }
+}
+
+fn rate_limited(
+    detail: anyhow::Error,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) -> anyhow::Error {
+    let when = match until {
+        Some(until) => format!("after {} UTC", until.format("%Y-%m-%d %H:%M")),
+        None => "later".to_owned(),
+    };
+    detail.context(crate::error::Conflict::new(format!(
+        "the source platform is rate-limiting this import; start it again {when}"
+    )))
+}
+
+/// The error for `response`, which is not a success: [`source_api_refusal`],
+/// except that a spent quota is told apart from a refused token. GitHub answers
+/// `403` to both, and says which one it is in the headers or in the message.
+pub(crate) async fn refused_answer(platform: &str, response: reqwest::Response) -> anyhow::Error {
+    let status = response.status();
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<i64>().ok())
+    };
+    let spent = header("x-ratelimit-remaining") == Some(0);
+    let delay = header("retry-after");
+    let reset = header("x-ratelimit-reset").filter(|_| spent);
+    let body = answers::beginning_of(response).await;
+
+    let over_quota = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || (status == reqwest::StatusCode::FORBIDDEN
+            && (spent || delay.is_some() || body.to_ascii_lowercase().contains("rate limit")));
+    if !over_quota {
+        return source_api_refusal(platform, status, &body);
+    }
+    // A time the source names is repeated only when it can be a quota's.
+    let now = chrono::Utc::now();
+    let until = delay
+        .map(|seconds| now.timestamp().saturating_add(seconds))
+        .into_iter()
+        .chain(reset)
+        .max()
+        .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+        .filter(|at| *at > now && *at < now + chrono::Duration::days(1))
+        // Shown to the minute, so rounded up to be true.
+        .map(|at| at + chrono::Duration::minutes(1));
+    rate_limited(
+        anyhow::anyhow!("{platform} API error ({status}): {body}"),
+        until,
+    )
 }
 
 /// A raw-socket HTTP server for the pagination tests of both clients.

@@ -8,6 +8,7 @@ const production = loadProductionRust(path.resolve('crates'));
 assert.deepEqual(checkPrivateForkSources(production), [], 'baseline must be green');
 const service = path.resolve('crates/rg-core/src/pull_request/service.rs');
 const queue = path.resolve('crates/rg-core/src/pull_request/merge_queue.rs');
+const held = path.resolve('crates/rg-core/src/pull_request/held_commits.rs');
 const policy = path.resolve('crates/rg-core/src/pull_request/fork_source.rs');
 const mutations = [
   [service, 'fork_source::may_publish(', 'fork_source::unchecked('],
@@ -16,6 +17,10 @@ const mutations = [
   [policy, 'can_write_repo(', 'can_read_repo('],
   [policy, 'is_usable()', 'is_active'],
   [policy, 'let verdict = is_live(', 'let verdict = unchecked('],
+  [held, 'fork_source::resolve(db, pr)', 'fork_source::unchecked(db, pr)'],
+  [held, 'Source::Unavailable => Err(', 'Source::Unavailable => publish('],
+  // A row that is moved before its head is on a ref (card_67ac65da9504).
+  [policy, 'hold(pr.clone()).await?', 'hold(pr.clone()).await.unwrap_or(HeadConsent::Stands)'],
 ];
 for (const [file, oldText, newText] of mutations) {
   const changed = new Map(production);
@@ -23,7 +28,7 @@ for (const [file, oldText, newText] of mutations) {
   changed.set(file, changed.get(file).replace(oldText, newText));
   assert(checkPrivateForkSources(changed).length, `gate survived removing ${oldText}`);
 }
-for (const sink of ['run_fork_fetch', 'compare_and_swap_open_head_sha', 'update_open_head_sha', 'advance_open_head_sha']) {
+for (const sink of ['run_fork_fetch', 'bring_from_fork', 'move_head', 'compare_and_swap_open_head_sha', 'move_open_head_without_consent', 'update_open_head_sha', 'advance_open_head_sha']) {
   const changed = new Map(production);
   changed.set(path.resolve('crates/rg-core/src/pull_request/unreviewed.rs'), `fn bypass() { ${sink}(); }`);
   assert(checkPrivateForkSources(changed).length, `unreviewed ${sink} bypass survived`);
@@ -33,4 +38,4 @@ assert(checkDirectForkFetches(
   new Map([[bypass, 'fn bypass() { git.run(&[       ]); }']]),
   new Map([[bypass, 'fn bypass() { git.run(&["fetch"]); }']]),
 ).length, 'a new direct Git fetch bypass survived');
-console.log('Private fork source regression: 11 mutations rejected');
+console.log('Private fork source regression: 17 mutations rejected');

@@ -448,7 +448,7 @@ git push -u origin {repoInfo?.default_branch || 'main'}</code></pre>
           <div class="toolbar-actions">
             <GoToFile {owner} {repo} {ref} />
             {#if canWriteRepo(repoInfo?.viewer_permission)}
-              <a href={`/${owner}/${repo}/new`} class="btn btn-outline new-file-link">
+              <a href={`/${owner}/${repo}/new${buildRepoQuery(ref, '')}`} class="btn btn-outline new-file-link">
                 <svg class="icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 2.5v11M2.5 8h11" /></svg>
                 {t('repo.new_file', 'New file')}
               </a>

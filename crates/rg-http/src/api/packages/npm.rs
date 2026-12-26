@@ -1,5 +1,7 @@
 //! npm registry protocol: packument scan and publish, dist-tags, attestations.
 
+use rg_core::package_registry::{NpmDeprecation, NpmPackage, NpmPackageChanges};
+
 use super::*;
 
 /// Heap budget for the part of an npm publish document that is not attachment data.
@@ -690,13 +692,19 @@ pub(crate) fn decode_npm_tarball_range(
 /// See [`npm_access_matches_repository`].
 #[derive(Deserialize, ToSchema)]
 pub struct NpmPublishPackument {
-    #[serde(rename = "_id")]
+    /// Always there in a publish, and compared with the name.
+    #[serde(rename = "_id", default)]
     pub id: String,
+    /// The state of the package this document was read in, as the registry
+    /// named it. A publish has none.
+    #[serde(rename = "_rev", default)]
+    pub revision: Option<String>,
     pub name: String,
-    #[serde(rename = "dist-tags")]
+    #[serde(rename = "dist-tags", default)]
     pub dist_tags: BTreeMap<String, String>,
     pub versions: BTreeMap<String, NpmPublishVersion>,
-    #[serde(rename = "_attachments")]
+    /// Empty when `npm deprecate` sends back a document it has changed.
+    #[serde(rename = "_attachments", default)]
     pub attachments: BTreeMap<String, NpmPublishAttachment>,
     /// `null` when the publisher expressed no preference, which npm's own CLI
     /// sends whenever `--access` is absent.
@@ -708,6 +716,9 @@ pub struct NpmPublishPackument {
 pub struct NpmPublishVersion {
     pub name: String,
     pub version: String,
+    /// The message of `npm deprecate`; empty to take one back.
+    #[serde(default)]
+    pub deprecated: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -1145,6 +1156,30 @@ pub(crate) fn npm_packument_error_response(error: NpmPackumentError) -> axum::re
     }
 }
 
+/// Spool a document npm sent and read everything but the attachment data.
+pub(crate) async fn receive_npm_packument(
+    state: &AppState,
+    body: Body,
+    limit: usize,
+) -> Result<StagedNpmPackument, axum::response::Response> {
+    let body = stage_request_artifact(state, body, limit).await?;
+    match tokio::task::spawn_blocking(move || parse_staged_npm_packument(body)).await {
+        Ok(parsed) => parsed.map_err(npm_packument_error_response),
+        Err(error) => Err(AppError::internal(format!(
+            "npm packument parser task did not complete: {error}"
+        ))
+        .into_response()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NpmPackumentQuery {
+    /// `true` when npm is about to change the package and send the document
+    /// back.
+    #[serde(default)]
+    write: Option<String>,
+}
+
 /// GET /api/v1/repos/:owner/:name/packages/npm/:pkg_name
 ///
 /// npm registry "abbreviated" metadata protocol.
@@ -1153,78 +1188,295 @@ pub async fn npm_registry_metadata(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((owner, name, pkg_name)): Path<(String, String, String)>,
+    Query(query): Query<NpmPackumentQuery>,
     CiRead::<Packages> { .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    let versions = match rg_core::package_registry::service::list_versions(
-        &state.db, &owner, &name, "npm", &pkg_name,
-    )
-    .await
-    {
-        Ok(v) => v,
+    let package = match NpmPackage::load(&state.db, &owner, &name, &pkg_name).await {
+        Ok(package) => package,
         Err(e) => return package_error_response(e),
     };
-
     let base_url = match package_base_url(&state, &headers) {
         Ok(url) => url,
         Err(e) => return e.into_response(),
     };
+    let mut document = match package.document(&base_url, &owner, &name, &pkg_name) {
+        Ok(document) => document,
+        Err(e) => return package_error_response(e),
+    };
+    if query.write.as_deref() == Some("true") {
+        let revision = match package.revision(&owner, &name, &pkg_name) {
+            Ok(revision) => revision,
+            Err(e) => return package_error_response(e),
+        };
+        document["_rev"] = revision.into();
+        // `npm unpublish` reads `latest` out of it without asking whether there
+        // are any tags.
+        if document.get("dist-tags").is_none() {
+            document["dist-tags"] = serde_json::json!({});
+        }
+    }
 
-    let npm_versions: Vec<rg_core::package_registry::NpmVersionInfo> = versions
-        .iter()
-        // npm has no version-level yank marker. Leaving the object in the
-        // packument makes an exact request install it as if it were live.
-        .filter(|v| v.is_install_candidate())
-        .map(|v| {
-            // Find the tgz file
-            let tgz_file = v
-                .files
-                .iter()
-                .find(|f| f.filename.ends_with(".tgz") || f.filename.ends_with(".tar.gz"));
+    (StatusCode::OK, Json(document)).into_response()
+}
 
-            rg_core::package_registry::NpmVersionInfo {
-                version: v.version.clone(),
-                description: None, // Version-level descriptions come from package detail
-                // Digests of the tarball itself — the file the `dist` block
-                // makes its promises about. The version-level `sha256` is only
-                // the first file's and is used as a fallback for a version
-                // stored before the per-file digests existed.
-                sha256: tgz_file.and_then(|f| v.sha256_of(f)),
-                sha1: tgz_file.and_then(|f| f.sha1.clone()),
-                sha512: tgz_file.and_then(|f| f.sha512.clone()),
-                filename: tgz_file.map(|f| f.filename.clone()),
-                yanked: !v.is_install_candidate(),
-                // Dependency tables live only in the `package.json` inside the
-                // `.tgz`; the adapter lifted them here at publish, and this is
-                // where npm's resolver reads them back.
-                metadata: v.metadata.clone(),
-            }
-        })
-        .collect();
+/// The longest message `npm deprecate` may attach. Every client that resolves
+/// the package downloads it with each version that has one.
+const MAX_NPM_DEPRECATION_CHARS: usize = 1024;
 
-    let dist_tags = match rg_core::package_registry::service::list_npm_dist_tags(
-        &state.db, &owner, &name, &pkg_name,
+/// Change a package npm has read, and journal what was changed once it is
+/// committed.
+async fn commit_npm_changes(
+    state: &AppState,
+    actor_id: i64,
+    headers: &axum::http::HeaderMap,
+    (owner, name, pkg_name): (&str, &str, &str),
+    revision: Option<&str>,
+    plan: impl Fn(&NpmPackage) -> anyhow::Result<NpmPackageChanges> + Send + Sync,
+) -> Result<(), axum::response::Response> {
+    let actor = rg_core::audit::AuditActor::resolve(&state.db, actor_id)
+        .await
+        .map_err(package_error_response)?;
+    let changes = rg_core::package_registry::change_npm_package(
+        &state.db,
+        (owner, name, pkg_name),
+        revision,
+        plan,
     )
     .await
-    {
-        Ok(tags) => tags,
-        Err(e) => return package_error_response(e),
-    };
+    .map_err(package_error_response)?;
+    for deprecation in &changes.deprecations {
+        let action = if deprecation.message.is_empty() {
+            "package.undeprecate"
+        } else {
+            "package.deprecate"
+        };
+        rg_core::audit::record(
+            &state.db,
+            &actor,
+            action,
+            Some("package_version"),
+            None,
+            Some(&format!(
+                "{owner}/{name}/{pkg_name}@{}",
+                deprecation.version
+            )),
+            Some(headers),
+            Some(serde_json::json!({
+                "repo": format!("{owner}/{name}"),
+                "pkg_type": "npm",
+                "pkg_name": pkg_name,
+                "version": deprecation.version,
+                "message": deprecation.message,
+            })),
+        )
+        .await;
+    }
+    for (tag, number) in &changes.dist_tags {
+        record_npm_dist_tag_event(
+            state,
+            &actor,
+            "package.dist_tag.set",
+            (owner, name, pkg_name, tag),
+            Some(number),
+            headers,
+        )
+        .await;
+    }
+    for version in &changes.withdrawn {
+        record_withdrawal(
+            state, &actor, headers, owner, name, "npm", pkg_name, version,
+        )
+        .await;
+    }
+    Ok(())
+}
 
-    // Same as the cargo index above: an unreadable row must not be served as a
-    // packument saying the version depends on nothing.
-    let metadata = match rg_core::package_registry::build_npm_metadata_with_dist_tags(
-        &pkg_name,
-        &npm_versions,
-        &dist_tags,
-        &base_url,
-        &owner,
-        &name,
-    ) {
-        Ok(metadata) => metadata,
-        Err(e) => return package_error_response(e),
-    };
+/// Apply a document npm read, changed and sent back without a tarball.
+///
+/// Only what npm changes this way is taken from it: the deprecation messages
+/// and, `with_removals`, the versions left out and the tags moved off them.
+/// Everything else in it is the registry's own and is not read.
+pub(crate) async fn change_npm_package(
+    state: &AppState,
+    actor_id: i64,
+    headers: &axum::http::HeaderMap,
+    (owner, name, pkg_name): (&str, &str, &str),
+    document: &NpmPublishPackument,
+    with_removals: bool,
+) -> Result<(), axum::response::Response> {
+    if document.name != pkg_name {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "npm package name mismatch: URL names '{pkg_name}', packument names '{}'",
+                document.name
+            ),
+        ));
+    }
+    commit_npm_changes(
+        state,
+        actor_id,
+        headers,
+        (owner, name, pkg_name),
+        document.revision.as_deref(),
+        |package| plan_npm_changes(package, document, with_removals),
+    )
+    .await
+}
 
-    (StatusCode::OK, Json(metadata)).into_response()
+/// What `document` changes about the package it was read from.
+fn plan_npm_changes(
+    package: &NpmPackage,
+    document: &NpmPublishPackument,
+    with_removals: bool,
+) -> anyhow::Result<NpmPackageChanges> {
+    use rg_core::error::invalid_request;
+
+    let mut changes = NpmPackageChanges::default();
+    for (number, sent) in &document.versions {
+        let Some(version) = package.version(number) else {
+            return Err(invalid_request(format!(
+                "npm version '{number}' is not published here, and the packument carries no \
+                 tarball for it"
+            )));
+        };
+        let Some(message) = sent.deprecated.as_ref().and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let changed =
+            rg_core::package_registry::with_npm_deprecation(version.metadata.as_deref(), message)?;
+        if let Some(metadata) = changed {
+            rg_core::text_limits::check("deprecation message", message, MAX_NPM_DEPRECATION_CHARS)?;
+            rg_core::text_limits::refuse_nul("deprecation message", message)?;
+            changes.deprecations.push(NpmDeprecation {
+                version_id: version.id,
+                version: version.version.clone(),
+                message: message.to_owned(),
+                metadata,
+            });
+        }
+    }
+    if with_removals {
+        for (tag, number) in &document.dist_tags {
+            if package.dist_tags.get(tag) == Some(number) {
+                continue;
+            }
+            if !document.versions.contains_key(number) {
+                return Err(invalid_request(format!(
+                    "npm dist-tag '{tag}' names version '{number}', which is not kept"
+                )));
+            }
+            changes.dist_tags.push((tag.clone(), number.clone()));
+        }
+        changes.withdrawn.extend(
+            package
+                .versions
+                .iter()
+                .filter(|version| !document.versions.contains_key(&version.version))
+                .cloned(),
+        );
+    }
+    Ok(changes)
+}
+
+pub(crate) fn npm_changed() -> axum::response::Response {
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+/// PUT …/packages/npm/{package}/-rev/{revision}
+///
+/// `npm unpublish <name>@<version>` sends the document without the version. The
+/// version is withdrawn, as `gem yank` withdraws one: no client is offered it,
+/// its number stays taken, and the owner can bring it back.
+pub async fn npm_unpublish_version(
+    State(state): State<AppState>,
+    RepoWrite { actor_id, .. }: RepoWrite,
+    Path((owner, name, pkg_name, revision)): Path<(String, String, String, String)>,
+    headers: axum::http::HeaderMap,
+    body: Body,
+) -> axum::response::Response {
+    let staged = match receive_npm_packument(&state, body, MAX_NPM_PACKUMENT_METADATA_BYTES).await {
+        Ok(staged) => staged,
+        Err(response) => return response,
+    };
+    let mut document = staged.packument;
+    if !document.attachments.is_empty() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "a tarball is published at the address of the package",
+        );
+    }
+    document.revision = Some(revision);
+    let package = (owner.as_str(), name.as_str(), pkg_name.as_str());
+    match change_npm_package(&state, actor_id, &headers, package, &document, true).await {
+        Ok(()) => npm_changed(),
+        Err(response) => response,
+    }
+}
+
+/// DELETE …/packages/npm/{package}/-rev/{revision} — `npm unpublish <name>`,
+/// and of its only version.
+pub async fn npm_unpublish_package(
+    State(state): State<AppState>,
+    RepoWrite { actor_id, .. }: RepoWrite,
+    Path((owner, name, pkg_name, revision)): Path<(String, String, String, String)>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    let package = (owner.as_str(), name.as_str(), pkg_name.as_str());
+    let changed = commit_npm_changes(
+        &state,
+        actor_id,
+        &headers,
+        package,
+        Some(&revision),
+        |package| {
+            Ok(NpmPackageChanges {
+                withdrawn: package.versions.clone(),
+                ..Default::default()
+            })
+        },
+    );
+    match changed.await {
+        Ok(()) => npm_changed(),
+        Err(response) => response,
+    }
+}
+
+/// DELETE …/packages/npm/{package}/{version}/{file}/-rev/{revision}
+///
+/// The last request of `npm unpublish <name>@<version>`, for the tarball. The
+/// version was withdrawn by the one before; sent alone, this withdraws it.
+pub async fn npm_unpublish_tarball(
+    State(state): State<AppState>,
+    RepoWrite { actor_id, .. }: RepoWrite,
+    Path((owner, name, pkg_name, version, _file, revision)): Path<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    )>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    let package = (owner.as_str(), name.as_str(), pkg_name.as_str());
+    let changed = commit_npm_changes(
+        &state,
+        actor_id,
+        &headers,
+        package,
+        Some(&revision),
+        |package| {
+            Ok(NpmPackageChanges {
+                withdrawn: package.version(&version).cloned().into_iter().collect(),
+                ..Default::default()
+            })
+        },
+    );
+    match changed.await {
+        Ok(()) => npm_changed(),
+        Err(response) => response,
+    }
 }
 
 #[cfg(test)]

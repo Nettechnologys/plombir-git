@@ -1,6 +1,7 @@
 import { request } from './_base.svelte';
 import { buildUserRef } from './userRef';
 import { repoPath } from './repoPath';
+import type { LeftAccess, RunsStopping } from './leftAccess';
 
 export interface Collaborator {
   id: number;
@@ -11,6 +12,8 @@ export interface Collaborator {
   display_name: string | null;
   /** A bot account, which may be an agent (ADR-0001). */
   is_bot?: boolean;
+  /** Whose bot it is. */
+  bot_owner?: string | null;
   permission: 'read' | 'write' | 'admin' | string;
   created_at: string;
 }
@@ -42,5 +45,14 @@ export const collaborators = {
   // Passing the wrong one is at least no longer silent: a delete that matches
   // no row answers 404 instead of 204, so this rejects rather than pretending.
   remove: (owner: string, repo: string, id: number) =>
-    request<void>(`${repoPath(owner, repo)}/collaborators/${id}`, { method: 'DELETE' }),
+    request<RunsStopping | undefined>(`${repoPath(owner, repo)}/collaborators/${id}`, { method: 'DELETE' }),
+  /** What somebody leaves behind here, by their **user** id. */
+  leftAccess: (owner: string, repo: string, id: number) =>
+    request<LeftAccess>(`${repoPath(owner, repo)}/collaborators/${id}/left-access`),
+  /** `remove`, taking along what `leftAccess` lists. */
+  removeWithLeftAccess: (owner: string, repo: string, id: number) =>
+    request<{ revoked: LeftAccess['left'] } & RunsStopping>(
+      `${repoPath(owner, repo)}/collaborators/${id}?revoke_left_access=true`,
+      { method: 'DELETE' },
+    ),
 };

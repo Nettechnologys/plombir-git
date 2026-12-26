@@ -933,7 +933,7 @@ pub struct PasskeyLoginResponse {
         (status = 401, description = "Missing, expired, or already-answered challenge, invalid credential, or locked account", body = serde_json::Value),
         (status = 409, description = "Another assertion advanced this credential first; retry the login", body = serde_json::Value),
         (status = 500, description = "The advanced signature counter could not be serialized or stored", body = serde_json::Value),
-        (status = 503, description = "The advanced signature counter could not be stored: the database is unreachable", body = serde_json::Value),
+        (status = 503, description = "The advanced signature counter could not be stored: the database is unreachable; or `MAINTENANCE_MODE`: only an administrator can sign in, and an assertion that does not verify gets this answer too", body = serde_json::Value),
     ),
 )]
 pub async fn login_finish(
@@ -978,8 +978,30 @@ pub async fn login_finish(
         AppError::unauthorized("passkey authentication failed")
     })?;
 
-    // The assertion verified, so this ceremony's challenge is spent here — once,
-    // by whichever request gets there first. Everything below issues or mutates
+    // The lock, read only now that the assertion has proved possession
+    // (card_05245ed87f97). Before the assertion it was an oracle: `login_start`
+    // needs nothing but a username, so the lock state of every account with a
+    // passkey was readable without a secret. Like the password door
+    // (`AccountLocked` after `verify_password_or_dummy`), a locked account
+    // answers exactly what a bad signature gets, and nothing is written: no
+    // session follows, so the challenge stays unspent and the counter as it was.
+    if user
+        .locked_until
+        .is_some_and(|locked_until| locked_until > chrono::Utc::now())
+    {
+        tracing::warn!(
+            user_id = user.id,
+            "passkey assertion verified for a locked account; refusing the login"
+        );
+        return Err(AppError::unauthorized("passkey authentication failed"));
+    }
+
+    // As with the lock: only a verified assertion gets this far, and a sign-in
+    // that does not follow leaves the challenge as it was.
+    crate::middleware::admit_sign_in(&state, &user).await?;
+
+    // This sign-in goes ahead, so its challenge is spent here — once, by
+    // whichever request gets there first. Everything below issues or mutates
     // something, and none of it may happen twice for one challenge.
     //
     // Deliberately the same `401 passkey authentication failed` a bad signature
@@ -989,24 +1011,6 @@ pub async fn login_finish(
         tracing::warn!(
             user_id = user.id,
             "passkey login challenge had already been answered; refusing the replay"
-        );
-        return Err(AppError::unauthorized("passkey authentication failed"));
-    }
-
-    // The lock, read only now that the assertion has proved possession and its
-    // challenge is spent (card_05245ed87f97). Before the assertion it was an
-    // oracle: `login_start` needs nothing but a username, so the lock state of
-    // every account with a passkey was readable without a secret. Like the
-    // password door (`AccountLocked` after `verify_password_or_dummy`), a
-    // locked account answers exactly what a bad signature gets, and the
-    // counter is left alone: no session follows, so nothing advanced here.
-    if user
-        .locked_until
-        .is_some_and(|locked_until| locked_until > chrono::Utc::now())
-    {
-        tracing::warn!(
-            user_id = user.id,
-            "passkey assertion verified for a locked account; refusing the login"
         );
         return Err(AppError::unauthorized("passkey authentication failed"));
     }

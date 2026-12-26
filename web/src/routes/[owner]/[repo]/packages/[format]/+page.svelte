@@ -6,13 +6,18 @@
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
   import { packageFormatLabel } from '#lib/packageFormats';
-  import { packageInstallSnippet, packageInstallText } from '#lib/packageInstall';
+  import {
+    packageInstallSnippet,
+    packageInstallText,
+    packagePublicSourceOption,
+  } from '#lib/packageInstall';
 
   const t = createT();
 
   let owner = $derived(page.params.owner!);
   let repo = $derived(page.params.repo!);
   let format = $derived(page.params.format!);
+  let publicSource = $derived(packagePublicSourceOption(format));
 
   let packageList = $state<any[]>([]);
   let loading = $state(true);
@@ -91,6 +96,9 @@
       <p>{t('packages.no_packages')}</p>
     </div>
   {:else}
+    {#if publicSource}
+      <p class="install-note">{t('packages.public_dependencies', { option: publicSource })}</p>
+    {/if}
     <div class="package-list">
       {#each packageList as pkg}
         <div class="package-card">
@@ -197,6 +205,11 @@
 
   .package-meta {
     font-size: 13px;
+    color: var(--text-muted);
+    margin-bottom: 12px;
+  }
+
+  .install-note {
     color: var(--text-muted);
     margin-bottom: 12px;
   }

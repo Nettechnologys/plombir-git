@@ -23,6 +23,8 @@
 use sea_orm::{ConnectionTrait, DatabaseBackend};
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -47,16 +49,14 @@ impl MigrationTrait for Migration {
                 }
             };
             connection.execute_unprepared(statement).await?;
-            manager
-                .create_index(
-                    Index::create()
-                        .name("idx_users_bot_owner_id")
-                        .table(Users::Table)
-                        .col(Users::BotOwnerId)
-                        .to_owned(),
-                )
-                .await?;
         }
+        create_index_if_absent(
+            manager,
+            Users::Table,
+            "idx_users_bot_owner_id",
+            Index::create().col(Users::BotOwnerId).to_owned(),
+        )
+        .await?;
 
         for (column, definition) in [
             (
@@ -141,16 +141,15 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_access_token_repositories_repository")
-                    .table(AccessTokenRepositories::Table)
-                    .col(AccessTokenRepositories::RepositoryId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            AccessTokenRepositories::Table,
+            "idx_access_token_repositories_repository",
+            Index::create()
+                .col(AccessTokenRepositories::RepositoryId)
+                .to_owned(),
+        )
+        .await?;
         Ok(())
     }
 

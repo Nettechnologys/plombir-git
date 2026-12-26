@@ -1699,11 +1699,22 @@ impl RepositoryActionLoader<'_> {
                 "failed to open the action repository {owner}/{repo}: {error}"
             ))
         })?;
-        let sha = resolve_local_ref(&repository, git_ref)?.ok_or_else(|| {
+        let absent = || {
             ActionLoadError::Refused(format!(
                 "{owner}/{repo} on this instance has no tag, branch or commit `{git_ref}`"
             ))
-        })?;
+        };
+        let sha = resolve_local_ref(&repository, git_ref)?.ok_or_else(absent)?;
+        // The object database holds more than the repository's readers are
+        // shown: the head of a private fork's pull request, what a force push
+        // took off a branch. An id that names such a commit is refused as every
+        // read by id refuses it, in the words of a commit that is not there.
+        if is_full_sha(git_ref)
+            && !rg_git::ref_advertisement::commit_visible_to_clients(&instance.path, &sha)
+                .map_err(ActionLoadError::Failed)?
+        {
+            return Err(absent());
+        }
         let manifest = read_manifest(&repository, &sha, path)?;
         Ok(LoadedAction {
             sha,

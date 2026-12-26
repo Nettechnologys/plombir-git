@@ -195,6 +195,33 @@ pub(crate) async fn name_allow_list(
         .collect())
 }
 
+/// A protection rule, of a branch, a tag or a deployment, for a reader who may,
+/// or may not, see its allow-list.
+///
+/// The rules of a public repository are public — the branch list marks the
+/// protected ones — but whose account passes them is told only to those who
+/// write to the repository (audit finding F14). For the rest the list is left
+/// out rather than empty: an empty list is a rule without exceptions.
+pub(crate) fn shown_to<T: serde::Serialize>(
+    rule: T,
+    writer: bool,
+) -> Result<serde_json::Value, crate::error::AppError> {
+    let mut shown = serde_json::to_value(rule).map_err(crate::error::AppError::internal)?;
+    if let (false, Some(fields)) = (writer, shown.as_object_mut()) {
+        for list in [
+            "allowed_push_users",
+            "allowed_push_user_ids",
+            "allowed_users",
+            "allowed_user_ids",
+            "allowed_approvers",
+            "allowed_approver_ids",
+        ] {
+            fields.remove(list);
+        }
+    }
+    Ok(shown)
+}
+
 /// The accounts a set of rows names, keyed by id.
 ///
 /// The mirror of [`UserRef`] on the way out: a membership row carries a
@@ -222,9 +249,11 @@ impl UserRef {
     /// Read one free-text identifier the way a person types it.
     ///
     /// A form field asks for "user", not for one of three keys, so something
-    /// has to decide which key the answer becomes: a bare run of digits is an
-    /// id (anyone who genuinely has one keeps working), anything containing
-    /// `@` is an e-mail, everything else is a username. The browser side makes
+    /// has to decide which key the answer becomes: `#42` is an id, anything
+    /// containing `@` is an e-mail, everything else is a username. A bare run
+    /// of digits is a username too, because an account may be called `12345`:
+    /// reading it as an id handed the access to whoever has that number
+    /// (card_0e74866642dd). No username contains a `#`. The browser side makes
     /// the same three-way choice in `web/src/lib/api/userRef.ts::buildUserRef`;
     /// this is the server's copy for endpoints whose body carries the
     /// identifier as a single string rather than as the flattened [`UserRef`].
@@ -236,13 +265,15 @@ impl UserRef {
     /// answered, in one place and with one message.
     pub fn from_identifier(identifier: &str) -> Self {
         let identifier = identifier.trim();
-        if !identifier.is_empty() && identifier.bytes().all(|byte| byte.is_ascii_digit()) {
-            if let Ok(user_id) = identifier.parse::<i64>() {
-                return Self {
-                    user_id: Some(user_id),
-                    ..Self::default()
-                };
-            }
+        let marked_id = identifier
+            .strip_prefix('#')
+            .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|id| id.parse::<i64>().ok());
+        if let Some(user_id) = marked_id {
+            return Self {
+                user_id: Some(user_id),
+                ..Self::default()
+            };
         }
         if identifier.contains('@') {
             return Self {

@@ -166,7 +166,9 @@
         myOrgs = [];
         organizationsUnavailable = true;
       } else {
-        myOrgs = result;
+        // Only where the server lets this account create: an organization it
+        // merely belongs to would answer the form with a 403.
+        myOrgs = result.filter((org) => org.viewer_can_create_repositories === true);
         organizationsUnavailable = false;
       }
       organizationsLoading = false;
@@ -280,7 +282,7 @@
     <div class="create-form">
       <h2>{t('dashboard.create_form.title')}</h2>
       <form onsubmit={handleCreate}>
-        <!-- Owner: the personal account, or an organization this account belongs to -->
+        <!-- Owner: the personal account, or an organization this account may create in -->
         {#if organizationsUnavailable}
           <div class="partial-banner owner-availability" role="alert">
             <span>

@@ -6,8 +6,10 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono;
+use rg_core::repo::refs::resolve_client_ref;
 use serde::{Deserialize, Serialize};
 
+use crate::api::history_reads::{Ask, Question, Reading};
 use crate::api::repo_access::{CiRead, RepoContents, RepoWrite};
 use crate::error::AppError;
 use crate::AppState;
@@ -64,6 +66,10 @@ const MAX_COMMIT_LOG_LIMIT: i64 = 100;
 /// How far `GET /log?skip=` may page into one history.
 const MAX_COMMIT_LOG_SKIP: usize = 100_000;
 
+/// How many commits the history of one path is searched in. A path that changed
+/// long ago would otherwise cost the whole history on every look at it.
+const PATH_LOG_WALK_LIMIT: usize = 100_000;
+
 /// Whether `git_ref` is the branch `HEAD` names while that branch is unborn —
 /// the spelling of an empty repository's default branch.
 fn names_unborn_head(repo_path: &std::path::Path, git_ref: &str) -> bool {
@@ -95,10 +101,18 @@ fn commit_log_limit(limit: Option<i64>) -> Result<usize, AppError> {
 /// Request body for creating/updating a file.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct CreateOrUpdateFileRequest {
-    /// Branch name (default: repo's default branch)
+    /// Branch name (default: repo's default branch). One that does not exist is
+    /// refused unless `from` says what it starts from.
     #[serde(default)]
     pub branch: Option<String>,
-    /// File content (UTF-8 string, not base64)
+    /// Creates `branch` and starts it here: a branch, a tag or a commit id. The
+    /// file is then checked against what it is there. The new branch may not be
+    /// named like a tag or a full commit id.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// File content (UTF-8 string, not base64). Content with U+FFFD replacement
+    /// characters is refused over a file that is not UTF-8: it is the lossy
+    /// reading of `GET /blob`, and saving it would destroy the file's text.
     pub content: String,
     /// Commit message
     pub message: String,
@@ -177,6 +191,11 @@ pub struct BlobContent {
     pub content: String,
     pub encoding: String, // "utf-8" | "base64" | "none"
     pub is_binary: bool,
+    /// True when the file is text to this API (no NUL byte) but not valid
+    /// UTF-8 — CP1251, KOI8-R, Latin-1. `content` then has U+FFFD in place of
+    /// every byte that did not decode: good enough to read, not to save back.
+    /// The exact bytes are at `GET /repos/{owner}/{name}/raw/{path}`.
+    pub lossy: bool,
     /// True when the blob is larger than `MAX_BLOB_API_BYTES` and was therefore
     /// NOT read into memory or encoded: `content` is empty and `encoding` is
     /// "none" (only `size`/`sha` are meaningful). Clients should fetch the file
@@ -539,7 +558,7 @@ fn branch_names(repo: &gix::Repository) -> anyhow::Result<Vec<String>> {
         BlobQuery,
     ),
     responses(
-        (status = 200, description = "The committed blob. A Git LFS pointer file also carries `lfs: {oid, size, available}`; its content is served by `/repos/{owner}/{name}/raw/{path}`", body = serde_json::Value),
+        (status = 200, description = "The committed blob. A Git LFS pointer file also carries `lfs: {oid, size, available}`; its content is served by `/repos/{owner}/{name}/raw/{path}`. `lossy: true` marks a text file that is not UTF-8: its undecodable bytes are U+FFFD in `content`, which must not be saved back", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 404, description = "Repository or ref not found", body = serde_json::Value),
         (status = 500, description = "Repository storage or commit history could not be read", body = serde_json::Value),
@@ -644,10 +663,14 @@ pub async fn get_blame(
         return AppError::from(error).into_response();
     }
     let git_ref = params.r#ref.unwrap_or_else(|| "HEAD".to_string());
-    match rg_core::blocking::run_blocking_git("read repository blame", move || {
-        blame_content(&repo_path, &git_ref, &path)
-    })
-    .await
+    // `git blame` walks the history too. It is its own process with its own
+    // deadline, so only the wait for a slot ends with the request.
+    match state
+        .history_reads
+        .run("read repository blame", move |_| {
+            blame_content(&repo_path, &git_ref, &path)
+        })
+        .await
     {
         Ok(Some(lines)) => (StatusCode::OK, Json(lines)).into_response(),
         Ok(None) => {
@@ -675,7 +698,7 @@ fn blame_content(
         ));
     }
     let commit = repo
-        .find_object(resolve_content_ref(&repo, git_ref, repo_path)?.detach())?
+        .find_object(resolve_client_ref(&repo, git_ref, repo_path)?.detach())?
         .peel_to_commit()
         .context("blame ref is not a commit")?;
     let commit_sha = commit.id.to_string();
@@ -805,6 +828,7 @@ mod blame_tests {
     ),
     responses(
         (status = 200, description = "The file's bytes; an LFS object for a pointer file", content_type = "application/octet-stream"),
+        (status = 206, description = "The part of an LFS object that `Range` asked for", content_type = "application/octet-stream"),
         (status = 400, description = "The path is not a file", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 404, description = "Repository, ref, file, or the LFS object a pointer names not found", body = serde_json::Value),
@@ -818,6 +842,7 @@ pub async fn get_raw(
     }: CiRead<RepoContents>,
     Path((owner, repo, path)): Path<(String, String, String)>,
     Query(params): Query<BlobQuery>,
+    asked: crate::stored_file::Asked,
 ) -> axum::response::Response {
     if let Err(e) = rg_core::platform::validate_repo_path(&owner) {
         return AppError::bad_request(e.to_string()).into_response();
@@ -869,8 +894,14 @@ pub async fn get_raw(
                     }
                     Err(e) => return AppError::from(e).into_response(),
                 };
-                let mut response =
-                    crate::api::lfs::lfs_object_response(&state, &owner, &repo, &pointer.oid).await;
+                let mut response = crate::api::lfs::lfs_object_response(
+                    &state,
+                    &asked,
+                    &owner,
+                    &repo,
+                    &pointer.oid,
+                )
+                .await;
                 if response.status() == StatusCode::OK
                     && !response
                         .headers()
@@ -890,7 +921,7 @@ pub async fn get_raw(
                 let length = data.len();
                 let mut response = (
                     StatusCode::OK,
-                    crate::http_stream::buffered_body_with_idle(data, state.git_idle_timeout_secs),
+                    crate::http_stream::buffered_body_with_idle(data, state.http_idle_timeout_secs),
                 )
                     .into_response();
                 if let Ok(value) = axum::http::HeaderValue::from_str(&length.to_string()) {
@@ -958,7 +989,7 @@ async fn stream_large_blob(
         crate::http_stream::split_git_child(child).context("git cat-file has no output")?;
     let body = crate::http_stream::git_child_body_with_idle(
         stream,
-        state.git_idle_timeout_secs,
+        state.http_idle_timeout_secs,
         crate::http_stream::GitStreamSource {
             job_id: None,
             repo_path,
@@ -990,13 +1021,17 @@ fn inline_image_type(path: &str) -> Option<&'static str> {
 }
 
 /// Type, disposition and the headers that keep committed content from running
-/// as this origin. Applied to a `200` only: a refusal keeps its JSON envelope.
+/// as this origin. Applied to the file and to a part of it only: a refusal keeps
+/// its JSON envelope.
 fn raw_file_headers(
     mut response: axum::response::Response,
     path: &str,
 ) -> axum::response::Response {
     use axum::http::{header, HeaderValue};
-    if response.status() != StatusCode::OK {
+    if !matches!(
+        response.status(),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT
+    ) {
         return response;
     }
     let filename = path.rsplit('/').next().unwrap_or(path);
@@ -1040,7 +1075,7 @@ fn raw_file_headers(
         ("skip" = Option<u64>, Query, description = "Commits of the same walk to page past (default 0)"),
     ),
     responses(
-        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 200, description = "The commits, newest first; `complete: false` when the bounded search for changes of `path` stopped before the end of the history", body = serde_json::Value),
         (status = 400, description = "Invalid repository path, ambiguous ref, or non-positive limit", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 404, description = "Repository or ref not found", body = serde_json::Value),
@@ -1050,7 +1085,9 @@ fn raw_file_headers(
 )]
 pub async fn get_log(
     State(state): State<AppState>,
-    CiRead::<RepoContents> { .. }: CiRead<RepoContents>,
+    CiRead::<RepoContents> {
+        repo: repository, ..
+    }: CiRead<RepoContents>,
     Path((owner, repo)): Path<(String, String)>,
     Query(params): Query<LogQuery>,
 ) -> impl IntoResponse {
@@ -1075,33 +1112,48 @@ pub async fn get_log(
     }
 
     let git_ref = params.r#ref.clone().unwrap_or_else(|| "HEAD".to_string());
-    let file_path = params.path.unwrap_or_default();
+    let file_path = params
+        .path
+        .unwrap_or_default()
+        .trim_matches('/')
+        .to_string();
 
     // Bounded like the page itself: a reader pages a screen at a time, and an
     // unbounded skip would let one request walk a whole history for nothing.
     let skip = params.skip.unwrap_or(0).min(MAX_COMMIT_LOG_SKIP as u64) as usize;
 
-    let result = rg_core::blocking::run_blocking_git("read repository commit log", {
-        let repo_path = repo_path.clone();
-        let git_ref = git_ref.clone();
-        move || {
-            let result = get_commit_log(&repo_path, &git_ref, &file_path, skip, limit);
-            let emptiness = if result.is_err()
-                && (git_ref == "HEAD" || names_unborn_head(&repo_path, &git_ref))
-            {
-                Some(classify_repo_emptiness(&repo_path))
-            } else {
-                None
-            };
-            Ok((result, emptiness))
-        }
-    })
-    .await;
+    let ask = Ask {
+        what: "read repository commit log",
+        repository: repository.id,
+        repo_path: repo_path.clone(),
+        git_ref: git_ref.clone(),
+        question: Question::Log {
+            path: file_path.clone(),
+            skip,
+            limit,
+        },
+    };
+    let result = state
+        .history_reads
+        .answer(ask, move |reading| {
+            commit_log(reading, &file_path, skip, limit, PATH_LOG_WALK_LIMIT)
+        })
+        .await;
     match result {
-        Ok((Ok(log), _)) => {
-            (StatusCode::OK, Json(serde_json::json!({ "commits": log }))).into_response()
-        }
-        Ok((Err(e), emptiness)) => {
+        Ok(log) => log.into_response(),
+        Err(e) => {
+            let emptiness = rg_core::blocking::run_blocking_git(
+                "tell an empty history from an unreadable one",
+                move || {
+                    let head = git_ref == "HEAD" || names_unborn_head(&repo_path, &git_ref);
+                    Ok(head.then(|| classify_repo_emptiness(&repo_path)))
+                },
+            )
+            .await;
+            let emptiness = match emptiness {
+                Ok(emptiness) => emptiness,
+                Err(e) => return AppError::from(e).into_response(),
+            };
             // An unborn HEAD is the one rev-parse failure that means a healthy
             // empty history. Keep that response distinct from a missing ref
             // (typed 404), a HEAD that lost its branch (typed 409 naming both
@@ -1114,7 +1166,10 @@ pub async fn get_log(
                     RepoEmptiness::Empty => {
                         return (
                             StatusCode::OK,
-                            Json(serde_json::json!({ "commits": Vec::<CommitEntry>::new() })),
+                            Json(CommitLog {
+                                commits: Vec::new(),
+                                complete: true,
+                            }),
                         )
                             .into_response();
                     }
@@ -1129,7 +1184,6 @@ pub async fn get_log(
             // would turn every mistyped `?ref=` into an error-level event.
             AppError::from(e).into_response()
         }
-        Err(e) => AppError::from(e).into_response(),
     }
 }
 
@@ -1256,7 +1310,7 @@ fn list_tree_entries(
     // commit had left the object store, so a broken repository kept arriving
     // as a client miss (card_7cb31c61cee2). Both boundaries below therefore
     // come from APIs whose `None` means absence and nothing else.
-    let commit_id = resolve_content_ref(&repo, git_ref, repo_path)?;
+    let commit_id = resolve_client_ref(&repo, git_ref, repo_path)?;
 
     let mut tree = commit_id
         .object()
@@ -1384,7 +1438,7 @@ fn resolve_blob(
     // repository losing objects kept answering `404 file not found`
     // (card_7cb31c61cee2). Ref and path are resolved separately below, each
     // through an API whose `None` means absence and nothing else.
-    let commit_id = resolve_content_ref(repo, git_ref, repo_path)?;
+    let commit_id = resolve_client_ref(repo, git_ref, repo_path)?;
 
     let tree = commit_id
         .object()
@@ -1452,6 +1506,7 @@ fn get_blob_content(
             content: String::new(),
             encoding: "none".to_string(),
             is_binary: false,
+            lossy: false,
             too_large: true,
             lfs: None,
         });
@@ -1483,15 +1538,16 @@ fn get_blob_content(
     // Check if binary by looking for null bytes
     let is_binary = data.contains(&0);
 
-    let (content, encoding) = if is_binary {
+    let (content, encoding, lossy) = if is_binary {
         use base64::Engine as _;
         let s = base64::engine::general_purpose::STANDARD.encode(data);
-        (s, "base64".to_string())
+        (s, "base64", false)
     } else {
-        (
-            String::from_utf8_lossy(data).to_string(),
-            "utf-8".to_string(),
-        )
+        // Borrowed exactly when every byte was valid UTF-8; U+FFFD in the
+        // result proves nothing, a UTF-8 file may contain it.
+        let text = String::from_utf8_lossy(data);
+        let lossy = matches!(text, std::borrow::Cow::Owned(_));
+        (text.into_owned(), "utf-8", lossy)
     };
 
     Ok(BlobContent {
@@ -1499,11 +1555,64 @@ fn get_blob_content(
         sha: object_id.to_string(),
         size,
         content,
-        encoding,
+        encoding: encoding.to_string(),
         is_binary,
+        lossy,
         too_large: false,
         lfs,
     })
+}
+
+/// Refuse an edit that would write a lossy reading of a file back over it.
+///
+/// A client that reads a CP1251 file as JSON holds U+FFFD where its characters
+/// were, and saving that text destroys them. The web editor does not offer the
+/// edit, but it is not the only client: an MCP agent and a script that reads,
+/// changes and writes back get here with the same text.
+///
+/// Judged by the blob the caller says it replaces, not by looking the path up
+/// again: `create_or_update_file` answers `409` unless that is exactly the blob
+/// at the path, so nothing can change between this check and the write. For the
+/// same reason an id that names no blob here is left for it to refuse.
+fn refuse_lossy_overwrite(
+    repo_path: &std::path::Path,
+    path: &str,
+    replaced_sha: &str,
+) -> anyhow::Result<()> {
+    let Ok(id) = gix::ObjectId::from_hex(replaced_sha.as_bytes()) else {
+        return Ok(());
+    };
+    let repo = rg_git::repository::open(repo_path)
+        .map_err(|e| crate::error::repository_storage_open_error(repo_path, e))?;
+    let Some(header) = repo
+        .try_find_header(id)
+        .with_context(|| format!("reading blob header {id} before replacing it"))?
+    else {
+        return Ok(());
+    };
+    if header.kind() != gix::object::Kind::Blob {
+        return Ok(());
+    }
+    // This API never gave out the text of such a file, and reading it whole to
+    // find out is the memory cost the limit exists to avoid.
+    if header.size() > MAX_BLOB_API_BYTES {
+        return Err(rg_core::error::invalid_request(format!(
+            "the new content of '{path}' contains U+FFFD replacement characters, and the current \
+             file is over the {MAX_BLOB_API_BYTES}-byte limit, so it cannot be checked that they \
+             do not replace text in another encoding; commit this change with git"
+        )));
+    }
+    let current = repo
+        .find_object(id)
+        .with_context(|| format!("reading blob {id} before replacing it"))?;
+    if std::str::from_utf8(&current.data).is_err() {
+        return Err(rg_core::error::invalid_request(format!(
+            "'{path}' is not UTF-8 text, and the new content has U+FFFD replacement characters \
+             where its bytes could not be decoded; saving it would destroy them. Edit the file \
+             with git, or send its text converted to UTF-8"
+        )));
+    }
+    Ok(())
 }
 
 fn get_blob_size(repo: &gix::Repository, oid: gix::ObjectId) -> anyhow::Result<i64> {
@@ -1587,170 +1696,16 @@ pub(super) fn lookup_tree_path(
     Ok(None)
 }
 
-/// Resolve the documented ref forms of the content endpoints — branch, tag,
-/// commit SHA, `HEAD` — without asking `rev_parse_single` to encode both
-/// absence and a broken ref/object store in its one error value.
-pub(super) fn resolve_content_ref<'repo>(
-    repo: &'repo gix::Repository,
-    git_ref: &str,
-    repo_path: &std::path::Path,
-) -> anyhow::Result<gix::Id<'repo>> {
-    use gix::prelude::ObjectIdExt as _;
-
-    if git_ref == "HEAD" {
-        let head = repo.head().with_context(|| {
-            format!(
-                "reading HEAD before resolving content ref in {}",
-                repo_path.display()
-            )
-        })?;
-
-        return head
-            .try_into_peeled_id()
-            .with_context(|| format!("resolving HEAD in {}", repo_path.display()))?
-            .ok_or_else(|| anyhow::Error::new(rg_core::error::NotFound::new("ref")));
-    }
-
-    // A spelling Git's own ref grammar rejects is a deterministic client
-    // mistake, not a storage failure. `try_find_reference` refuses `main^`,
-    // `@{-1}`, `refs/heads/-x` and `a..b` too, but only as an anonymous gix
-    // validation error, which `AppError::from` could report to the caller as
-    // nothing but a 500 — the one answer that invites a retry of a request that
-    // can never succeed.
-    //
-    // A commit SHA, full or abbreviated, needs no exception here: hex digits
-    // spell a legal branch name, so a SHA passes this gate and is resolved
-    // against the object database further down.
-    let malformed = if git_ref.starts_with("refs/") {
-        rg_git::refname::validate_refname(git_ref).is_err()
-    } else {
-        rg_git::refname::validate_branch_name(git_ref).is_err()
-    };
-    if malformed {
-        // Fixed text: the rejected ref is caller-chosen and reaches the client
-        // verbatim in the response body, the same reason
-        // `validate_repo_file_path` does not echo its input.
-        return Err(rg_core::error::invalid_request("invalid ref name"));
-    }
-
-    // The namespaces the server writes for itself — a fork pull request's
-    // scratch head, the merge queue's groups, an import's pull request heads —
-    // are no ref a client is shown, and fetch refuses them; read here by full
-    // name they were the same objects through a second door
-    // (card_7443e2b0ba2c). Answered as an absent ref, so the refusal does not
-    // say that one exists.
-    if rg_git::ref_advertisement::is_server_owned(git_ref) {
-        return Err(anyhow::Error::new(rg_core::error::NotFound::new("ref")));
-    }
-
-    // The API documents branch, tag, and fully qualified ref names. The
-    // `Option` from this lookup is the one honest "the client named no such
-    // ref" outcome; malformed ref data and I/O errors remain server failures.
-    let ref_names = if git_ref.starts_with("refs/") {
-        vec![git_ref.to_owned()]
-    } else {
-        vec![
-            format!("refs/heads/{git_ref}"),
-            format!("refs/tags/{git_ref}"),
-        ]
-    };
-    for ref_name in ref_names {
-        let Some(mut reference) =
-            repo.try_find_reference(ref_name.as_str())
-                .with_context(|| {
-                    format!(
-                        "looking up content ref '{}' in {}",
-                        ref_name,
-                        repo_path.display()
-                    )
-                })?
-        else {
-            continue;
-        };
-
-        return reference.peel_to_id().with_context(|| {
-            format!(
-                "resolving content ref '{}' in {}",
-                ref_name,
-                repo_path.display()
-            )
-        });
-    }
-
-    // A commit SHA — full or abbreviated — is also a documented ref form. It
-    // has no reference namespace to look up, so it is resolved against the
-    // object database, and only after the named-ref branch above has ruled out
-    // a real reference of the same spelling. `lookup_prefix` is what keeps the
-    // boundary honest here too: its `None` is "no object has this id", while an
-    // object database that cannot be scanned is an `Err`. Routed through
-    // `rev_parse_single` both came back as `404 ref not found`.
-    if let Ok(prefix) = gix::hash::Prefix::from_hex(git_ref) {
-        let resolution = repo.objects.lookup_prefix(prefix, None).with_context(|| {
-            format!(
-                "looking up content ref '{}' in the object database of {}",
-                git_ref,
-                repo_path.display()
-            )
-        })?;
-        let id = match resolution {
-            None => return Err(anyhow::Error::new(rg_core::error::NotFound::new("ref"))),
-            Some(Ok(id)) => id.attach(repo),
-            // An ambiguous SHA prefix is a malformed request, not an absent ref
-            // and not a storage failure.
-            Some(Err(())) => return Err(rg_core::error::invalid_request("ref SHA is ambiguous")),
-        };
-        return visible_commit_by_id(id, git_ref, repo_path);
-    }
-
-    Err(anyhow::Error::new(rg_core::error::NotFound::new("ref")))
+/// One page of a history.
+#[derive(Serialize)]
+struct CommitLog {
+    commits: Vec<CommitEntry>,
+    /// `false` when the search stopped at its limit: older commits may change
+    /// the path as well.
+    complete: bool,
 }
 
-/// `id`, a commit (or a tag of one) the client named by its id, when the
-/// client may read it: when it is reachable from a ref the repository shows
-/// clients, as a fetch requires (card_7443e2b0ba2c). The object database holds
-/// more than that — a fork pull request's head is fetched into the base
-/// repository to diff or merge it — and a token confined to this repository
-/// must not read another one's code through it.
-///
-/// A tree or blob is no documented ref form and is refused outright: what
-/// carries one is the commit a client should name instead. Every refusal is
-/// the absent ref's `404`, so it does not tell that the object exists.
-fn visible_commit_by_id<'repo>(
-    id: gix::Id<'repo>,
-    git_ref: &str,
-    repo_path: &std::path::Path,
-) -> anyhow::Result<gix::Id<'repo>> {
-    let not_found = || anyhow::Error::new(rg_core::error::NotFound::new("ref"));
-    let object = id.object().with_context(|| {
-        format!(
-            "reading content ref '{git_ref}' from the object database of {}",
-            repo_path.display()
-        )
-    })?;
-    let commit = match object.kind {
-        gix::object::Kind::Commit => id.detach(),
-        gix::object::Kind::Tag => match object.peel_to_kind(gix::object::Kind::Commit) {
-            Ok(commit) => commit.id,
-            Err(_) => return Err(not_found()),
-        },
-        gix::object::Kind::Tree | gix::object::Kind::Blob => return Err(not_found()),
-    };
-    let visible =
-        rg_git::ref_advertisement::commit_visible_to_clients(repo_path, &commit.to_string())
-            .with_context(|| {
-                format!(
-                    "checking that content ref '{git_ref}' is reachable in {}",
-                    repo_path.display()
-                )
-            })?;
-    if visible {
-        Ok(id)
-    } else {
-        Err(not_found())
-    }
-}
-
-/// The history of `git_ref`, newest first: `limit` commits after the first
+/// The history of the commit read, newest first: `limit` commits after the first
 /// `skip`, counting only the commits that change `path` when one is given.
 ///
 /// "Changes `path`" is git's own default reading of `git log -- <path>`: a
@@ -1759,27 +1714,31 @@ fn visible_commit_by_id<'repo>(
 /// the path exists in it. `path` used to be accepted and ignored, so the latest
 /// commits of a subdirectory were the latest commits of the whole repository
 /// (card_2e320f5287d7). `skip` lets a reader page past the first screen of
-/// history the same walk produced.
-fn get_commit_log(
-    repo_path: &std::path::Path,
-    git_ref: &str,
+/// history the same walk produced. The search for a path reads at most
+/// `walk_limit` commits.
+fn commit_log(
+    reading: &Reading<'_>,
     path: &str,
     skip: usize,
     limit: usize,
-) -> anyhow::Result<Vec<CommitEntry>> {
+    walk_limit: usize,
+) -> anyhow::Result<CommitLog> {
     let path = path.trim_matches('/');
-    let repo = rg_git::repository::open(repo_path)
-        .map_err(|e| crate::error::repository_storage_open_error(repo_path, e))?;
+    let Reading {
+        repo,
+        repo_path,
+        git_ref,
+        ..
+    } = *reading;
 
     let mut entries = Vec::new();
-
-    let head_id = resolve_content_ref(&repo, git_ref, repo_path)?;
+    let mut complete = true;
 
     // Resolving a ref only proves that its name carries an object id; it does
     // not prove that the object store can supply that commit. Read it before
     // starting the best-effort walk so a missing HEAD/branch target is a 5xx,
     // never a plausible `404 ref not found` or an empty successful history.
-    head_id.object().with_context(|| {
+    repo.find_object(reading.tip).with_context(|| {
         format!(
             "reading commit-log target object for ref '{}' in {}",
             git_ref,
@@ -1791,9 +1750,7 @@ fn get_commit_log(
     // traversal or decoding failure is indistinguishable from healthy history.
     // Keep the repository/ref/object context for the server log, but fail the
     // whole request so the client receives a sanitized 5xx instead of a lie.
-    // Use rev_walk to traverse commit history.
-    let walk = repo.rev_walk([head_id]);
-    let walk_iter = walk.all().with_context(|| {
+    let mut walk = GitLogWalk::starting_at(repo, reading.tip).with_context(|| {
         format!(
             "starting commit-log walk for ref '{}' in {}",
             git_ref,
@@ -1801,40 +1758,29 @@ fn get_commit_log(
         )
     })?;
     let mut matched = 0_usize;
-    for info in walk_iter {
-        if entries.len() >= limit {
-            break;
-        }
-
-        let info = info.with_context(|| {
+    let mut read = 0_usize;
+    while entries.len() < limit {
+        reading.go_on()?;
+        let Some(commit) = walk.next_commit().with_context(|| {
             format!(
                 "reading commit-log entry for ref '{}' in {}",
                 git_ref,
                 repo_path.display()
             )
-        })?;
+        })?
+        else {
+            break;
+        };
+        let commit_id = commit.id;
 
-        let commit_id = info.id;
-        let object = repo.find_object(commit_id).with_context(|| {
-            format!(
-                "reading commit '{}' while walking ref '{}' in {}",
-                commit_id,
-                git_ref,
-                repo_path.display()
-            )
-        })?;
-
-        let commit = object.try_into_commit().with_context(|| {
-            format!(
-                "decoding commit '{}' while walking ref '{}' in {}",
-                commit_id,
-                git_ref,
-                repo_path.display()
-            )
-        })?;
-
+        // Without a path every commit read is one asked for.
+        if !path.is_empty() && read == walk_limit {
+            complete = false;
+            break;
+        }
+        read += 1;
         if !path.is_empty()
-            && !commit_changes_path(&repo, &commit, path).with_context(|| {
+            && !commit_changes_path(repo, &commit, path).with_context(|| {
                 format!(
                     "comparing '{path}' of commit '{commit_id}' with its parents in {}",
                     repo_path.display()
@@ -1851,7 +1797,84 @@ fn get_commit_log(
         entries.push(commit_entry(&commit, git_ref, repo_path)?);
     }
 
-    Ok(entries)
+    Ok(CommitLog {
+        commits: entries,
+        complete,
+    })
+}
+
+/// The commits reachable from a tip in the order `git log` prints them: by
+/// commit time, newest first, and for commits made in the same second the one
+/// reached first.
+///
+/// `gix` sorts by commit time as well, but leaves commits of one second in no
+/// order, and a second is how close together the commits of a rebase, of a
+/// merge or of a script are.
+struct GitLogWalk<'repo> {
+    repo: &'repo gix::Repository,
+    /// Commit time and the turn in which the commit was reached; the turn is
+    /// also its key in `reached`.
+    queue: std::collections::BinaryHeap<(i64, std::cmp::Reverse<usize>)>,
+    reached: std::collections::HashMap<usize, gix::Commit<'repo>>,
+    seen: std::collections::HashSet<gix::ObjectId>,
+    /// The parents of the commit given out last. They are read only when another
+    /// commit is asked for.
+    next: Vec<gix::ObjectId>,
+    /// Commits whose parents a shallow clone left behind.
+    boundary: std::collections::HashSet<gix::ObjectId>,
+}
+
+impl<'repo> GitLogWalk<'repo> {
+    fn starting_at(repo: &'repo gix::Repository, tip: gix::ObjectId) -> anyhow::Result<Self> {
+        let boundary = repo
+            .shallow_commits()
+            .context("reading the boundary of a shallow repository")?
+            .map(|commits| commits.iter().copied().collect())
+            .unwrap_or_default();
+        Ok(Self {
+            repo,
+            queue: Default::default(),
+            reached: Default::default(),
+            seen: Default::default(),
+            next: vec![tip],
+            boundary,
+        })
+    }
+
+    fn reach(&mut self, id: gix::ObjectId) -> anyhow::Result<()> {
+        let turn = self.seen.len();
+        if !self.seen.insert(id) {
+            return Ok(());
+        }
+        let commit = self
+            .repo
+            .find_commit(id)
+            .with_context(|| format!("reading commit '{id}'"))?;
+        let time = commit
+            .committer()
+            .with_context(|| format!("decoding the committer of commit '{id}'"))?
+            .seconds();
+        self.queue.push((time, std::cmp::Reverse(turn)));
+        self.reached.insert(turn, commit);
+        Ok(())
+    }
+
+    fn next_commit(&mut self) -> anyhow::Result<Option<gix::Commit<'repo>>> {
+        for id in std::mem::take(&mut self.next) {
+            self.reach(id)?;
+        }
+        let Some((_, std::cmp::Reverse(turn))) = self.queue.pop() else {
+            return Ok(None);
+        };
+        let commit = self
+            .reached
+            .remove(&turn)
+            .context("a queued commit has been taken already")?;
+        if !self.boundary.contains(&commit.id) {
+            self.next = commit.parent_ids().map(|id| id.detach()).collect();
+        }
+        Ok(Some(commit))
+    }
 }
 
 /// One commit as the history endpoints list it: first line of the message,
@@ -1922,7 +1945,7 @@ pub(super) fn commit_entry(
     })
 }
 
-/// Whether `commit` changes `path` — see [`get_commit_log`]: not TREESAME to
+/// Whether `commit` changes `path` — see [`commit_log`]: not TREESAME to
 /// any parent at that path, or a root commit that has it.
 fn commit_changes_path(
     repo: &gix::Repository,
@@ -2099,7 +2122,7 @@ pub async fn get_commit_signature(
         ("sha" = String, Path, description = "Full or abbreviated commit id"),
     ),
     responses(
-        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 200, description = "The changes between `parent_sha` and `sha`. `truncated` says that a file or a patch was left out, `truncation_reason` why, and `files_complete` whether every changed file is listed; a file without its patch has `patch: null` and the reason in `patch_omitted`", body = serde_json::Value),
         (status = 400, description = "The SHA is not hex, or is ambiguous", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 404, description = "Repository or commit not found", body = serde_json::Value),
@@ -2289,6 +2312,33 @@ async fn commit_author(
 
 // ── File creation/update/delete handlers ──────────────────────────
 
+/// The commit a branch an edit creates starts from. `from` is read as `?ref=` of
+/// the page the author was looking at is, so that the branch starts from what
+/// they saw.
+fn new_branch_start(repo_path: &std::path::Path, from: &str) -> anyhow::Result<String> {
+    let nothing = || {
+        rg_core::error::invalid_request("`from` names no branch, tag or commit of this repository")
+    };
+    let repo = rg_git::repository::open(repo_path)
+        .map_err(|e| crate::error::repository_storage_open_error(repo_path, e))?;
+    let id = match resolve_client_ref(&repo, from, repo_path) {
+        Ok(id) => id,
+        Err(error) if error.is::<rg_core::error::NotFound>() => return Err(nothing()),
+        Err(error) => return Err(error),
+    };
+    let object = id.object().with_context(|| {
+        format!(
+            "reading the start '{from}' of a new branch in {}",
+            repo_path.display()
+        )
+    })?;
+    // A tag may name a tree or a file.
+    if object.kind != gix::object::Kind::Commit {
+        return Err(nothing());
+    }
+    Ok(id.to_string())
+}
+
 /// Create or update a file in a repository.
 /// POST /api/v1/repos/:owner/:name/contents/:path
 #[utoipa::path(
@@ -2306,7 +2356,7 @@ async fn commit_author(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
         (status = 404, description = "Not found", body = serde_json::Value),
-        (status = 409, description = "Conflict (SHA mismatch)", body = serde_json::Value),
+        (status = 409, description = "The file is no longer the one `sha` names, the edit changes nothing, `branch` does not exist and `from` is absent, or the file is a pointer to an LFS object that is being removed", body = serde_json::Value),
         (status = 413, description = "File content exceeds the API limit", body = serde_json::Value),
     ),
 )]
@@ -2319,6 +2369,11 @@ pub async fn create_or_update_file(
     }: RepoWrite,
     Json(req): Json<CreateOrUpdateFileRequest>,
 ) -> impl IntoResponse {
+    // The body of this route may carry a NUL, in the file (see `crate::nul`);
+    // the message is text like any other.
+    if req.message.contains('\0') {
+        return AppError::bad_request(crate::nul::REFUSAL).into_response();
+    }
     // Validate owner/repo
     if let Err(e) = rg_core::platform::validate_repo_path(&owner) {
         return AppError::bad_request(e.to_string()).into_response();
@@ -2335,6 +2390,35 @@ pub async fn create_or_update_file(
     let branch = req.branch.unwrap_or(repo_model.default_branch.clone());
     let repo_path = state.repo_root.join(format!("{}/{}.git", owner, repo));
 
+    let new_branch_from = match req.from.clone() {
+        Some(from) => {
+            let repo_path = repo_path.clone();
+            match rg_core::blocking::run_blocking_git(
+                "reading what a new branch starts from",
+                move || new_branch_start(&repo_path, &from),
+            )
+            .await
+            {
+                Ok(commit) => Some(commit),
+                Err(e) => return AppError::from(e).into_response(),
+            }
+        }
+        None => None,
+    };
+
+    // Only such content can be a lossy reading, so ordinary edits cost nothing.
+    if let Some(replaced_sha) = req.sha.clone().filter(|_| req.content.contains('\u{FFFD}')) {
+        let (repo_path, path) = (repo_path.clone(), path.clone());
+        if let Err(e) = rg_core::blocking::run_blocking_git(
+            "checking the encoding of an edited file",
+            move || refuse_lossy_overwrite(&repo_path, &path, &replaced_sha),
+        )
+        .await
+        {
+            return AppError::from(e).into_response();
+        }
+    }
+
     // Call business logic
     match rg_core::repo::service::create_or_update_file(
         &state.db,
@@ -2346,6 +2430,7 @@ pub async fn create_or_update_file(
         &req.content,
         &req.message,
         &branch,
+        new_branch_from.as_deref(),
         req.sha.as_deref(),
         &user.username,
         &user.email,
@@ -2477,8 +2562,8 @@ pub async fn delete_file(
 pub struct CreateBranchRequest {
     /// The new branch's name, without `refs/heads/`.
     pub name: String,
-    /// What it starts from: a branch, a tag or a commit id. Default: the
-    /// repository's default branch.
+    /// What it starts from: a branch, a tag or the id of a commit one of them
+    /// reaches. Default: the repository's default branch.
     #[serde(default)]
     pub from: Option<String>,
 }
@@ -2509,10 +2594,10 @@ pub struct RefChangeResponse {
     request_body = CreateBranchRequest,
     responses(
         (status = 201, description = "Created", body = RefChangeResponse),
-        (status = 400, description = "Invalid name, or `from` names no commit", body = serde_json::Value),
+        (status = 400, description = "Invalid name, one like a full commit id, or `from` names no commit", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "A token kept off protected branches", body = serde_json::Value),
-        (status = 409, description = "The branch exists, or a push rule refuses it", body = serde_json::Value),
+        (status = 409, description = "The branch exists, a tag has the name, or a push rule refuses it", body = serde_json::Value),
     ),
 )]
 pub async fn create_branch(
@@ -2535,6 +2620,14 @@ pub async fn create_branch(
     let path_for_task = repo_path.clone();
     let repo_id = repo_model.id;
     let branch = req.name;
+    let (path_to_check, name) = (repo_path.clone(), branch.clone());
+    if let Err(e) = rg_core::blocking::run_blocking_git("checking a new branch's name", move || {
+        rg_core::repo::service::refuse_ambiguous_new_branch(&path_to_check, &name)
+    })
+    .await
+    {
+        return AppError::from(e).into_response();
+    }
     match state
         .run_ref_change(repo_path, owner, repo, actor_id, async move {
             rg_core::repo::refs::create_branch(
@@ -2581,7 +2674,7 @@ pub async fn create_branch(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "A token kept off protected branches", body = serde_json::Value),
         (status = 404, description = "No such branch", body = serde_json::Value),
-        (status = 409, description = "Default or protected branch, or it moved meanwhile", body = serde_json::Value),
+        (status = 409, description = "Default or protected branch, one open pull requests go into, or it moved meanwhile", body = serde_json::Value),
     ),
 )]
 pub async fn delete_branch(
@@ -2787,11 +2880,26 @@ mod tests {
     use rg_git::cli_gateway::GitOutput;
 
     use super::{
-        classify_repo_emptiness, commit_log_limit, get_blob_content, get_commit_log,
+        classify_repo_emptiness, commit_log, commit_log_limit, get_blob_content,
         gpg_signature_from_output, head_without_branch_error, list_branch_refs, list_tag_names,
         list_tree_entries, names_unborn_head, AppError, CommitEntry, RepoEmptiness,
         SignatureVerdict, TreeEntryKind,
     };
+
+    /// The log of a ref, searched to its end.
+    fn get_commit_log(
+        repo_path: &std::path::Path,
+        git_ref: &str,
+        path: &str,
+        skip: usize,
+        limit: usize,
+    ) -> anyhow::Result<Vec<CommitEntry>> {
+        crate::api::history_reads::read_ref(repo_path, git_ref, |reading| {
+            let log = commit_log(reading, path, skip, limit, usize::MAX)?;
+            assert!(log.complete);
+            Ok(log.commits)
+        })
+    }
 
     #[derive(Clone, Default)]
     struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -3584,6 +3692,90 @@ mod tests {
         assert_eq!(paged, messages(&all), "pages must tile the one walk");
         let docs_paged = get_commit_log(&work, "HEAD", "docs", 1, 1).unwrap();
         assert_eq!(messages(&docs_paged), vec![messages(&docs)[1]]);
+    }
+
+    /// card_3cd50483d20c: the search for a path ends after a number of commits,
+    /// and only one that has not seen the whole history says so.
+    #[test]
+    fn the_search_for_a_path_stops_at_its_limit_and_says_so() {
+        let (_dir, work) = repository_with_history();
+        let log = |path: &str, limit: usize, walk_limit: usize| {
+            crate::api::history_reads::read_ref(&work, "HEAD", |reading| {
+                commit_log(reading, path, 0, limit, walk_limit)
+            })
+            .unwrap()
+        };
+        let commits = log("", 50, usize::MAX).commits.len();
+        let all = log("docs", 50, commits);
+        assert!(all.complete, "the last commit is within the limit");
+        let cut = log("docs", 50, commits - 1);
+        assert!(!cut.complete);
+        assert!(messages(&all.commits).starts_with(&messages(&cut.commits)));
+        assert!(log("docs", 1, commits).complete, "the page is full");
+        assert!(log("", 50, 1).complete, "nothing is searched for");
+    }
+
+    /// card_a4705474e77b: in a history with a merge the walk took one commit
+    /// from each side in turn, so yesterday's commit stood between two of
+    /// today's. The order is `git log`'s: by commit time, and for commits made
+    /// in the same second the one reached first.
+    #[test]
+    fn the_commit_log_of_a_merged_history_reads_like_git_log() {
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        for (what, seconds_between_commits) in [("a minute apart", 60), ("one second", 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let work = dir.path().join("work");
+            git.run_or_bail(&["init", "-q", "-b", "main", work.to_str().unwrap()], None)
+                .unwrap();
+            for args in [
+                ["config", "user.name", "Repository content test"],
+                ["config", "user.email", "repo-content@example.com"],
+                ["config", "commit.gpgsign", "false"],
+            ] {
+                git.run_or_bail(&args, Some(&work)).unwrap();
+            }
+            let mut clock = 1_700_000_000_i64;
+            let mut dated = |args: &[&str]| {
+                clock += seconds_between_commits;
+                let date = format!("{clock} +0000");
+                git.run_with_env(
+                    args,
+                    Some(&work),
+                    &[
+                        ("GIT_AUTHOR_DATE", date.as_str()),
+                        ("GIT_COMMITTER_DATE", date.as_str()),
+                    ],
+                )
+                .unwrap()
+                .ensure_success()
+                .unwrap();
+            };
+            let commit = |name| ["commit", "-q", "--allow-empty", "-m", name];
+            let checkout = |args: &[&str]| git.run_or_bail(args, Some(&work)).unwrap();
+
+            dated(&commit("root"));
+            checkout(&["checkout", "-q", "-b", "side"]);
+            for name in ["side 1", "side 2", "side 3"] {
+                dated(&commit(name));
+            }
+            checkout(&["checkout", "-q", "main"]);
+            for name in ["main 1", "main 2", "main 3"] {
+                dated(&commit(name));
+            }
+            dated(&["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+
+            let expected = git
+                .run(&["log", "--format=%s"], Some(&work))
+                .unwrap()
+                .stdout_str()
+                .to_string();
+            let expected: Vec<&str> = expected.lines().collect();
+            assert_eq!(expected.len(), 8, "{expected:?}");
+            let log = get_commit_log(&work, "HEAD", "", 0, 50).unwrap();
+            assert_eq!(messages(&log), expected, "commits {what}");
+            let page = get_commit_log(&work, "HEAD", "", 2, 3).unwrap();
+            assert_eq!(messages(&page), expected[2..5], "commits {what}");
+        }
     }
 
     /// The unborn default branch, asked for by name, is the empty history `HEAD`

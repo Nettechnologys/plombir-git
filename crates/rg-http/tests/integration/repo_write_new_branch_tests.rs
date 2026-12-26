@@ -1,6 +1,7 @@
 //! A file written to a branch that does not exist yet creates that branch —
-//! and the branch has to be the default branch plus that file
-//! (card_25220b69c295).
+//! and the branch has to be what it starts from plus that file
+//! (card_25220b69c295). What it starts from is said in `from`; without it the
+//! write is refused (card_843fb75f436b, `edit_target_branch_tests`).
 //!
 //! The service reached a missing branch through `git clone --no-checkout` and
 //! `git checkout -b`. That clone writes no index, so the new branch started at
@@ -77,7 +78,8 @@ async fn a_new_branch_is_the_default_branch_plus_the_written_file() {
         &token,
         "src/new.rs",
         serde_json::json!({
-            "branch": "topic/new", "content": "new\n", "message": "start a branch",
+            "branch": "topic/new", "from": "main",
+            "content": "new\n", "message": "start a branch",
         }),
     )
     .await;
@@ -100,7 +102,7 @@ async fn a_new_branch_is_the_default_branch_plus_the_written_file() {
     );
 }
 
-/// The new branch is the default branch's tree, so that is what "already
+/// The new branch is the tree it starts from, so that is what "already
 /// exists" and "the current blob" are judged against.
 #[tokio::test]
 async fn a_new_branch_judges_the_file_against_the_default_branch() {
@@ -111,7 +113,9 @@ async fn a_new_branch_judges_the_file_against_the_default_branch() {
         &base,
         &token,
         "README.md",
-        serde_json::json!({ "branch": "topic/a", "content": "clobbered\n", "message": "m" }),
+        serde_json::json!({
+            "branch": "topic/a", "from": "main", "content": "clobbered\n", "message": "m",
+        }),
     )
     .await;
     assert_eq!(
@@ -133,7 +137,8 @@ async fn a_new_branch_judges_the_file_against_the_default_branch() {
         &token,
         "README.md",
         serde_json::json!({
-            "branch": "topic/b", "content": "updated\n", "message": "m", "sha": readme["sha"],
+            "branch": "topic/b", "from": "main",
+            "content": "updated\n", "message": "m", "sha": readme["sha"],
         }),
     )
     .await;

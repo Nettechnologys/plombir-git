@@ -304,7 +304,11 @@ async fn a_release_insert_that_fails_for_another_reason_is_not_reported_as_a_dup
 ///
 /// `guard` is the trigger's `WHEN`; the planted row carries a description no
 /// guard matches, so it cannot re-arm the injector.
-async fn plant_namespace_conflict(db: &sea_orm::DatabaseConnection, name: &str, guard: &str) {
+pub(crate) async fn plant_namespace_conflict(
+    db: &sea_orm::DatabaseConnection,
+    name: &str,
+    guard: &str,
+) {
     db.execute_unprepared(&format!(
         "CREATE TRIGGER {name} BEFORE INSERT ON repositories WHEN {guard} \
          BEGIN \

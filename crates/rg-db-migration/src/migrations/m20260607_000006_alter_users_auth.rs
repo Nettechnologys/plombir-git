@@ -1,6 +1,8 @@
 //! Migration: alter users table for LDAP/SSO/2FA support.
 use sea_orm_migration::prelude::*;
 
+use super::resumable::add_column_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -9,120 +11,90 @@ impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         // SQLite supports ADD COLUMN one at a time.
         // auth_provider: "local" | "ldap" | "oauth2"
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Users::Table)
-                    .add_column(
-                        ColumnDef::new(UsersCol::AuthProvider)
-                            .string_len(20)
-                            .not_null()
-                            .default("local"),
-                    )
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            Users::Table,
+            ColumnDef::new(UsersCol::AuthProvider)
+                .string_len(20)
+                .not_null()
+                .default("local"),
+        )
+        .await?;
 
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Users::Table)
-                    .add_column(ColumnDef::new(UsersCol::LdapDn).string_len(512).null())
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            Users::Table,
+            ColumnDef::new(UsersCol::LdapDn).string_len(512).null(),
+        )
+        .await?;
 
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Users::Table)
-                    .add_column(ColumnDef::new(UsersCol::LdapUid).string_len(255).null())
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            Users::Table,
+            ColumnDef::new(UsersCol::LdapUid).string_len(255).null(),
+        )
+        .await?;
 
         // totp_secret is encrypted with AES-GCM before storage
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Users::Table)
-                    .add_column(ColumnDef::new(UsersCol::TotpSecret).string_len(128).null())
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            Users::Table,
+            ColumnDef::new(UsersCol::TotpSecret).string_len(128).null(),
+        )
+        .await?;
 
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Users::Table)
-                    .add_column(
-                        ColumnDef::new(UsersCol::MfaEnabled)
-                            .boolean()
-                            .not_null()
-                            .default(false),
-                    )
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            Users::Table,
+            ColumnDef::new(UsersCol::MfaEnabled)
+                .boolean()
+                .not_null()
+                .default(false),
+        )
+        .await?;
 
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Users::Table)
-                    .add_column(ColumnDef::new(UsersCol::MfaType).string_len(20).null())
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            Users::Table,
+            ColumnDef::new(UsersCol::MfaType).string_len(20).null(),
+        )
+        .await?;
 
         // backup codes: JSON array of hashed codes, stored as TEXT
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Users::Table)
-                    .add_column(ColumnDef::new(UsersCol::BackupCodes).text().null())
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            Users::Table,
+            ColumnDef::new(UsersCol::BackupCodes).text().null(),
+        )
+        .await?;
 
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Users::Table)
-                    .add_column(
-                        ColumnDef::new(UsersCol::LastLoginAt)
-                            .timestamp_with_time_zone()
-                            .null(),
-                    )
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            Users::Table,
+            ColumnDef::new(UsersCol::LastLoginAt)
+                .timestamp_with_time_zone()
+                .null(),
+        )
+        .await?;
 
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Users::Table)
-                    .add_column(
-                        ColumnDef::new(UsersCol::LoginAttempts)
-                            .integer()
-                            .not_null()
-                            .default(0),
-                    )
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            Users::Table,
+            ColumnDef::new(UsersCol::LoginAttempts)
+                .integer()
+                .not_null()
+                .default(0),
+        )
+        .await?;
 
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Users::Table)
-                    .add_column(
-                        ColumnDef::new(UsersCol::LockedUntil)
-                            .timestamp_with_time_zone()
-                            .null(),
-                    )
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            Users::Table,
+            ColumnDef::new(UsersCol::LockedUntil)
+                .timestamp_with_time_zone()
+                .null(),
+        )
+        .await?;
 
         Ok(())
     }

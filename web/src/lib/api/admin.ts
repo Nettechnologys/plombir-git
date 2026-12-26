@@ -1,5 +1,7 @@
 import { request, qs, type PaginatedResponse } from './_base.svelte';
+import { NO_TIMEOUT } from './timeouts';
 import { pathSegment } from './repoPath';
+import type { RunsStopping } from './leftAccess';
 
 export interface AdminUser {
   id: number;
@@ -28,6 +30,8 @@ export interface AdminOrg {
   /** `null` when the owner id resolves to no account; the column falls back to the number. */
   owner_username: string | null;
   owner_display_name: string | null;
+  /** `false` when only bots or blocked accounts hold the `owner` role, so nobody can manage it. */
+  has_person_owner: boolean;
   visibility: string;
   created_at: string;
   updated_at: string;
@@ -157,12 +161,13 @@ export interface SsoProviderPayload {
 }
 
 export const admin = {
-  listUsers: (page?: number, perPage?: number) =>
-    request<PaginatedResponse<AdminUser>>(`/admin/users${qs({ page, per_page: perPage })}`),
+  /** `q`: every word stands in the username, the display name or the address. */
+  listUsers: (page?: number, perPage?: number, q?: string) =>
+    request<PaginatedResponse<AdminUser>>(`/admin/users${qs({ page, per_page: perPage, q })}`),
   getUser: (id: number) =>
     request<AdminUser>(`/admin/users/${id}`),
   updateUser: (id: number, data: UpdateUserData) =>
-    request<AdminUser>(`/admin/users/${id}`, {
+    request<AdminUser & RunsStopping>(`/admin/users/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     }),
@@ -185,13 +190,13 @@ export const admin = {
   resetUserMfa: (id: number) =>
     request<AdminUser>(`/admin/users/${id}/mfa/reset`, { method: 'POST' }),
   deleteUser: (id: number) =>
-    request<{ deleted: boolean }>(`/admin/users/${id}`, { method: 'DELETE' }),
+    request<{ deleted: boolean }>(`/admin/users/${id}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
   listOrgs: (page?: number, perPage?: number) =>
     request<PaginatedResponse<AdminOrg>>(`/admin/orgs${qs({ page, per_page: perPage })}`),
   getOrg: (name: string) =>
     request<AdminOrg>(`/admin/orgs/${pathSegment(name)}`),
   deleteOrg: (name: string) =>
-    request<{ deleted: boolean }>(`/admin/orgs/${pathSegment(name)}`, { method: 'DELETE' }),
+    request<{ deleted: boolean }>(`/admin/orgs/${pathSegment(name)}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
   listAuditLogs: (query?: AuditLogQuery) =>
     request<AuditLogResponse>(`/admin/audit/logs${qs({
       page: query?.page,

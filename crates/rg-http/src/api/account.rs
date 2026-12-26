@@ -252,6 +252,7 @@ pub struct InitialPasswordRequest {
         (status = 400, description = "The new password breaks a rule", body = serde_json::Value),
         (status = 401, description = "Invalid credentials, or the account is locked", body = serde_json::Value),
         (status = 409, description = "No password change is pending for this account — sign in normally", body = serde_json::Value),
+        (status = 503, description = "`MAINTENANCE_MODE`: only an administrator can sign in, and a wrong password gets this answer too", body = serde_json::Value),
     ),
 )]
 pub async fn set_initial_password(
@@ -282,7 +283,11 @@ pub async fn set_initial_password(
         Err(error) => return AppError::from(error).into_response(),
     };
     let (ip_address, user_agent) = crate::api::audit::extract_ip_and_ua(&headers);
-    let attempt = match rg_core::auth::lockout::settle_password_attempt(
+    // Maintenance mode is a part of the settlement: a right password of an
+    // ordinary user must not clear its strikes, and whether it is right enough
+    // to be told about maintenance depends on the lock, which is read there.
+    let audience = crate::middleware::sign_in_audience(&state).await;
+    let attempt = match rg_core::auth::lockout::settle_sign_in(
         &state.db,
         found.as_ref(),
         password_ok,
@@ -292,10 +297,17 @@ pub async fn set_initial_password(
             ip_address: ip_address.as_deref(),
             user_agent: user_agent.as_deref(),
         },
+        audience,
     )
     .await
     {
         Ok(attempt) => attempt,
+        Err(error) if error.is::<rg_core::user::service::AdministratorsOnly>() => {
+            return AppError::Maintenance(
+                crate::middleware::MAINTENANCE_SIGN_IN_REFUSAL.to_string(),
+            )
+            .into_response();
+        }
         Err(error) => return AppError::from(error).into_response(),
     };
     match attempt {
@@ -671,7 +683,7 @@ pub struct DeleteAccountRequest {
         (status = 400, description = "The confirmation is missing or does not match", body = serde_json::Value),
         (status = 403, description = "A login session and recent proof of the enrolled factor are required (`reason: sudo_required`)", body = serde_json::Value),
         (status = 401, description = "The password is wrong, or the account is locked", body = serde_json::Value),
-        (status = 409, description = "The account is the instance's only administrator, or still owns organizations", body = serde_json::Value),
+        (status = 409, description = "The account is the instance's only administrator, still owns organizations, or one of its repositories is being moved right now", body = serde_json::Value),
     ),
 )]
 pub async fn delete_account(
@@ -684,7 +696,7 @@ pub async fn delete_account(
         Ok(user) => user,
         Err(error) => return error.into_response(),
     };
-    if user.mfa_enabled || !crate::api::mfa::has_local_password(&user) {
+    if user.mfa_enabled || !user.has_local_password() {
         if let Err(error) = require_sudo_for_user(&claims, &user, &state.jwt_secret) {
             return error.into_response();
         }
@@ -728,35 +740,39 @@ pub async fn delete_account(
         Ok(actor) => actor,
         Err(error) => return error.into_response(),
     };
-    match rg_core::user::service::delete_user(
-        &state.db,
-        &state.repo_root,
-        state.blob_storage.as_ref(),
-        state.oci_storage.as_ref(),
-        user_id,
-    )
-    .await
-    {
-        Ok(()) => {
-            rg_core::audit::record(
-                &state.db,
-                &actor,
-                "user.delete_account",
-                Some("user"),
-                Some(user_id),
-                Some(&user.username),
-                Some(&headers),
-                None,
+    let audit = rg_core::audit::AuditEvent::new(
+        &actor,
+        "user.delete_account",
+        Some("user"),
+        Some(user_id),
+        Some(&user.username),
+        Some(&headers),
+        None,
+    );
+    let is_https = crate::public_url::request_is_https(&state, &headers);
+    // As long as its repositories take, which is longer than a browser waits:
+    // cut half way, the account would stay claimed for good (F41).
+    let operation = state.clone();
+    let deleted = state
+        .tracked_ref_operation(async move {
+            rg_core::user::service::delete_user(
+                &operation.db,
+                &operation.repo_root,
+                operation.blob_storage.as_ref(),
+                operation.oci_storage.as_ref(),
+                user_id,
+                &audit,
             )
-            .await;
-            let is_https = crate::public_url::request_is_https(&state, &headers);
-            (
-                StatusCode::OK,
-                [(header::SET_COOKIE, build_clear_cookie(is_https))],
-                Json(serde_json::json!({ "deleted": true })),
-            )
-                .into_response()
-        }
+            .await
+        })
+        .await;
+    match deleted {
+        Ok(()) => (
+            StatusCode::OK,
+            [(header::SET_COOKIE, build_clear_cookie(is_https))],
+            Json(serde_json::json!({ "deleted": true })),
+        )
+            .into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
 }

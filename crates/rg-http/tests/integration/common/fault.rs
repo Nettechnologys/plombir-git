@@ -106,7 +106,44 @@ pub struct BlobFaults {
     get: Arc<AtomicBool>,
     delete: Arc<AtomicBool>,
     delete_prefix: Arc<AtomicBool>,
+    restore: Arc<AtomicBool>,
     panic_put_file: Arc<AtomicBool>,
+    pauses: Arc<std::sync::Mutex<Vec<Pause>>>,
+}
+
+/// A change to the store that a [`Pause`] stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreStep {
+    Delete,
+    /// Named by where it moves from.
+    MovePrefix,
+    /// From a file or from memory.
+    PutFile,
+}
+
+/// One change to the store that has begun and waits for the test.
+#[derive(Clone)]
+pub struct Pause {
+    step: StoreStep,
+    begins_with: String,
+    reached: Arc<tokio::sync::Semaphore>,
+    go_on: Arc<tokio::sync::Semaphore>,
+}
+
+#[allow(dead_code)]
+impl Pause {
+    /// Wait until the change is about to be made.
+    pub async fn reached(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(60), self.reached.acquire())
+            .await
+            .unwrap_or_else(|_| panic!("no {:?} of {}…", self.step, self.begins_with))
+            .expect("the semaphore stays open")
+            .forget();
+    }
+
+    pub fn go_on(&self) {
+        self.go_on.add_permits(1);
+    }
 }
 
 /// Not every switch has a test yet; the set is complete because a harness that
@@ -143,6 +180,38 @@ impl BlobFaults {
         self.delete_prefix.store(true, Ordering::SeqCst);
     }
 
+    /// Fail only to take back what a deletion set aside: every move that begins
+    /// in the deletions' own namespace. Setting it aside still succeeds.
+    pub fn fail_restore(&self) {
+        self.restore.store(true, Ordering::SeqCst);
+    }
+
+    /// Stop the next `step` on a key that begins with `begins_with`, once.
+    pub fn pause(&self, step: StoreStep, begins_with: &str) -> Pause {
+        let pause = Pause {
+            step,
+            begins_with: begins_with.to_string(),
+            reached: Arc::new(tokio::sync::Semaphore::new(0)),
+            go_on: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        self.pauses.lock().unwrap().push(pause.clone());
+        pause
+    }
+
+    async fn wait_at(&self, step: StoreStep, key: &BlobKey) {
+        let pause = {
+            let mut pauses = self.pauses.lock().unwrap();
+            let at = pauses.iter().position(|pause| {
+                pause.step == step && key.as_str().starts_with(&pause.begins_with)
+            });
+            at.map(|at| pauses.remove(at))
+        };
+        if let Some(pause) = pause {
+            pause.reached.add_permits(1);
+            pause.go_on.acquire().await.expect("it stays open").forget();
+        }
+    }
+
     /// Take the whole blob store away at once — what the sweep needs, where a
     /// per-endpoint test wants exactly one method to fail.
     pub fn fail_everything(&self) {
@@ -166,6 +235,7 @@ impl BlobFaults {
             &self.get,
             &self.delete,
             &self.delete_prefix,
+            &self.restore,
             &self.panic_put_file,
         ] {
             flag.store(false, Ordering::SeqCst);
@@ -219,6 +289,7 @@ impl BlobStorage for FaultyBlobStorage {
             if self.faults.put.load(Ordering::SeqCst) {
                 return Err(injected("blob storage put", key));
             }
+            self.faults.wait_at(StoreStep::PutFile, key).await;
             self.inner.put(key, data).await
         })
     }
@@ -235,6 +306,7 @@ impl BlobStorage for FaultyBlobStorage {
             if self.faults.panic_put_file.load(Ordering::SeqCst) {
                 panic!("injected panic in blob storage put_file for {key}");
             }
+            self.faults.wait_at(StoreStep::PutFile, key).await;
             self.inner.put_file(key, source).await
         })
     }
@@ -273,6 +345,7 @@ impl BlobStorage for FaultyBlobStorage {
             if self.faults.delete.load(Ordering::SeqCst) {
                 return Err(injected("blob storage delete", key));
             }
+            self.faults.wait_at(StoreStep::Delete, key).await;
             self.inner.delete(key).await
         })
     }
@@ -290,9 +363,13 @@ impl BlobStorage for FaultyBlobStorage {
         destination: &'a BlobKey,
     ) -> BoxFuture<'a, rg_core::blob_storage::Result<bool>> {
         Box::pin(async move {
-            if self.faults.delete.load(Ordering::SeqCst) {
+            if self.faults.delete.load(Ordering::SeqCst)
+                || (self.faults.restore.load(Ordering::SeqCst)
+                    && source.as_str().starts_with("_deleted/"))
+            {
                 return Err(injected("blob storage prefix move", source));
             }
+            self.faults.wait_at(StoreStep::MovePrefix, source).await;
             self.inner.move_prefix(source, destination).await
         })
     }

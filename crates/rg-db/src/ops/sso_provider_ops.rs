@@ -6,6 +6,7 @@ use crate::entities::oauth_account;
 use crate::entities::sso_provider;
 pub use crate::entities::sso_provider::Entity;
 use crate::entities::user;
+use crate::exact;
 
 /// List all configured SSO providers (admin use).
 pub async fn list_all(db: &DatabaseConnection) -> Result<Vec<sso_provider::Model>, DbErr> {
@@ -30,7 +31,11 @@ pub async fn find_by_slug(
     slug: &str,
 ) -> Result<Option<sso_provider::Model>, DbErr> {
     Entity::find()
-        .filter(sso_provider::Column::Slug.eq(slug))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            sso_provider::Column::Slug,
+            slug,
+        ))
         .one(db)
         .await
 }
@@ -201,7 +206,11 @@ async fn count_identities_on<C: ConnectionTrait>(
             .await
     } else {
         oauth_account::Entity::find()
-            .filter(oauth_account::Column::Provider.eq(slug))
+            .filter(exact::eq(
+                db.get_database_backend(),
+                oauth_account::Column::Provider,
+                slug,
+            ))
             .count(db)
             .await
     }
@@ -283,7 +292,11 @@ pub async fn update_settings(
         // `(provider, provider_user_id)` pair mean two people, which is a
         // refusal and not a repair.
         let held = oauth_account::Entity::find()
-            .filter(oauth_account::Column::Provider.eq(input.slug))
+            .filter(exact::eq(
+                txn.get_database_backend(),
+                oauth_account::Column::Provider,
+                input.slug,
+            ))
             .count(&txn)
             .await?;
         if held > 0 {
@@ -296,7 +309,11 @@ pub async fn update_settings(
         // and an administrator renaming a provider is not a sign-in.
         let carried = oauth_account::Entity::update_many()
             .col_expr(oauth_account::Column::Provider, Expr::value(input.slug))
-            .filter(oauth_account::Column::Provider.eq(previous_slug.as_str()))
+            .filter(exact::eq(
+                txn.get_database_backend(),
+                oauth_account::Column::Provider,
+                &previous_slug,
+            ))
             .exec(&txn)
             .await?;
         moved_identities = carried.rows_affected;

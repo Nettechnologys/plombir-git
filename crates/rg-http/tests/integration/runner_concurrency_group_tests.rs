@@ -1,0 +1,208 @@
+//! A `concurrency.group` stays busy while a canceled job is still at work on a
+//! registered runner (card_61894acf4908).
+//!
+//! The server ends a canceled job in its database at once. The runner hears of
+//! it within fifteen seconds, stops the job, and reports its end, which is
+//! answered `409` because the job has ended already. In between the next deploy
+//! of the group used to begin beside the canceled one.
+//!
+//! The runner here is what one sends over HTTP, one request at a time.
+
+use axum::http::StatusCode;
+use sea_orm::ConnectionTrait;
+
+use super::runner_lost_job_tests::{seed, Seeded};
+use crate::common::spawn_test_app_with_db;
+
+/// The pipelines of `jobs` are of one group, in this order.
+async fn in_one_group(db: &rg_db::DatabaseConnection, jobs: &[&Seeded]) {
+    for job in jobs {
+        db.execute_unprepared(&format!(
+            "UPDATE pipelines SET concurrency_group = 'deploy', concurrency_key = 'deploy' \
+             WHERE id = {}",
+            job.pipeline_id
+        ))
+        .await
+        .unwrap();
+    }
+}
+
+/// The pipeline the one of `job` waits for, as its page says.
+async fn waits_for(db: &rg_db::DatabaseConnection, job: &Seeded) -> Option<i64> {
+    let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, job.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap();
+    rg_db::ops::pipeline_concurrency_ops::waits_for(db, &[pipeline])
+        .await
+        .unwrap()
+        .remove(&job.pipeline_id)
+}
+
+/// Another runner of the same repository.
+async fn another_runner(db: &rg_db::DatabaseConnection, job: &Seeded, name: &str) -> Seeded {
+    let repo_id = rg_db::ops::pipeline_ops::get_pipeline(db, job.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .repo_id;
+    let (runner, token) =
+        rg_db::ops::runner_ops::register_runner(db, repo_id, name, "[]", None, None, None)
+            .await
+            .unwrap();
+    Seeded {
+        runner_id: runner.id,
+        token,
+        pipeline_id: job.pipeline_id,
+        job_id: job.job_id,
+    }
+}
+
+fn handed_out(polled: Option<serde_json::Value>) -> Option<i64> {
+    polled.map(|job| job["job_id"].as_i64().expect("the id of a job"))
+}
+
+/// A deploy that runs and is canceled, and the next one of its group.
+async fn canceled_mid_job(
+    base: &str,
+    db: &rg_db::DatabaseConnection,
+    name: &str,
+) -> (Seeded, Seeded, i64) {
+    let canceled = seed(base, db, name, "deploy").await;
+    let next = canceled.next_job(db).await;
+    in_one_group(db, &[&canceled, &next]).await;
+    let attempt = canceled.begin(base).await;
+    assert!(
+        rg_db::ops::pipeline_ops::cancel_pipeline_chain(db, canceled.pipeline_id)
+            .await
+            .unwrap()
+    );
+    (canceled, next, attempt)
+}
+
+#[tokio::test]
+async fn a_group_is_busy_until_the_runner_has_stopped_the_canceled_job() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let (canceled, next, attempt) = canceled_mid_job(&base, &db, "group-stops").await;
+    let idle = another_runner(&db, &next, "idle").await;
+
+    assert_eq!(
+        handed_out(idle.poll(&base, "none").await),
+        None,
+        "the next deploy began while the canceled one was at work"
+    );
+    assert_eq!(waits_for(&db, &next).await, Some(canceled.pipeline_id));
+
+    assert_eq!(
+        canceled
+            .report(
+                &base,
+                "finish",
+                attempt,
+                serde_json::json!({"status": "failed", "exit_code": -1})
+            )
+            .await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(waits_for(&db, &next).await, None);
+    assert_eq!(
+        handed_out(idle.poll(&base, "none").await),
+        Some(next.job_id),
+        "the canceled job has stopped, and its group is still busy"
+    );
+}
+
+/// A runner that was killed, or one of an old version that never asks whether
+/// its job was canceled, reports nothing. It does not keep the group for ever.
+#[tokio::test]
+async fn a_group_does_not_wait_for_ever_for_a_runner_that_says_nothing() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let (_canceled, next, _attempt) = canceled_mid_job(&base, &db, "group-silence").await;
+    let idle = another_runner(&db, &next, "idle").await;
+    assert_eq!(
+        handed_out(idle.poll(&base, "none").await),
+        None,
+        "the next deploy began while the canceled one was at work"
+    );
+
+    db.execute_unprepared("UPDATE runner_job_stops SET held_until = '2026-01-01T00:00:00+00:00'")
+        .await
+        .unwrap();
+    assert_eq!(waits_for(&db, &next).await, None);
+    assert_eq!(
+        handed_out(idle.poll(&base, "none").await),
+        Some(next.job_id)
+    );
+}
+
+/// `strategy.fail-fast` cancels the variants that run beside the one that
+/// failed, and with that the pipeline is over.
+#[tokio::test]
+async fn a_group_is_busy_while_a_variant_canceled_by_fail_fast_is_at_work() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let failing = seed(&base, &db, "group-matrix", "exit 1").await;
+    let stage_id = failing.job(&db).await.stage_id;
+    let variant = rg_db::ops::pipeline_ops::create_job(
+        &db, stage_id, "deploy 2", "deploy", None, None, None, None, None, None, false, None, None,
+        None,
+    )
+    .await
+    .unwrap();
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET matrix_group = 'deploy', matrix_fail_fast = 1 \
+         WHERE stage_id = {stage_id}"
+    ))
+    .await
+    .unwrap();
+    let next = failing.next_job(&db).await;
+    in_one_group(&db, &[&failing, &next]).await;
+    let mut slow = another_runner(&db, &failing, "slow").await;
+    slow.job_id = variant.id;
+    let failed = failing.begin(&base).await;
+    let canceled = slow.begin(&base).await;
+    let ended = serde_json::json!({"status": "failed", "exit_code": 1});
+    assert_eq!(
+        failing.report(&base, "finish", failed, ended.clone()).await,
+        StatusCode::OK
+    );
+    assert_eq!(slow.job(&db).await.status, "canceled");
+    assert_eq!(failing.pipeline_status(&db).await, "failed");
+
+    assert_eq!(
+        handed_out(failing.poll(&base, "none").await),
+        None,
+        "the next deploy began while a canceled variant of this one was at work"
+    );
+    assert_eq!(
+        slow.report(&base, "finish", canceled, ended).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        handed_out(failing.poll(&base, "none").await),
+        Some(next.job_id)
+    );
+}
+
+/// The server refuses the start of a job that has ended, so one that was handed
+/// out and not started never runs.
+#[tokio::test]
+async fn a_canceled_job_that_never_started_holds_no_group() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let canceled = seed(&base, &db, "group-unstarted", "deploy").await;
+    let next = canceled.next_job(&db).await;
+    in_one_group(&db, &[&canceled, &next]).await;
+    assert_eq!(
+        handed_out(canceled.poll(&base, "none").await),
+        Some(canceled.job_id)
+    );
+    assert!(
+        rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, canceled.pipeline_id)
+            .await
+            .unwrap()
+    );
+    let idle = another_runner(&db, &next, "idle").await;
+    assert_eq!(
+        handed_out(idle.poll(&base, "none").await),
+        Some(next.job_id)
+    );
+}

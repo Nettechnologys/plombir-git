@@ -52,6 +52,7 @@ async fn insert_pr(
             merge_commit_sha: Set(None),
             base_sha: Set(None),
             head_repo_id: Set(None),
+            head_is_external: Set(false),
             ci_approved_sha: Set(None),
             ci_approved_by: Set(None),
             ci_approved_at: Set(None),
@@ -89,7 +90,7 @@ async fn post_merge(base: &str, prefix: &str, token: &str, strategy: &str) -> re
             "{base}/api/v1/repos/{prefix}-owner/{prefix}-repo/pulls/1/merge"
         ))
         .bearer_auth(token)
-        .json(&serde_json::json!({"strategy": strategy}))
+        .json(&serde_json::json!({"strategy": strategy, "head_sha": "0".repeat(40)}))
         .send()
         .await
         .expect("request")

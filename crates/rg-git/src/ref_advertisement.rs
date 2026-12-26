@@ -45,15 +45,23 @@ pub struct RefAdvertisement {
 ///
 /// * `refs/forks/` — the scratch copy of a fork pull request's head, fetched
 ///   into the base repository to diff or merge it. Removed when that operation
-///   ends; older versions left one per pull request behind.
+///   ends, or by the daily pass if its process died; older versions left one per
+///   pull request behind.
 /// * `refs/merge-queue/` — the merge-group commit of a queued pull request,
 ///   kept so the commit outlives the pass that built it. Runners receive the
 ///   workspace as an archive, not by fetching this ref.
 /// * `refs/imported-pulls/` — the head of every pull request an import brought
 ///   from its source, so the commits of one whose branch was deleted stay in
 ///   the repository instead of being collected as unreachable.
-pub const SERVER_PRIVATE_NAMESPACES: &[&str] =
-    &["refs/forks/", "refs/merge-queue/", "refs/imported-pulls/"];
+/// * `refs/plombir/` — the commits a pull request needs whatever becomes of its
+///   branches (`refs/plombir/pr/<id>/…`): its head, the base and the commit of
+///   its merge, and the heads people reviewed. Written through [`crate::kept_refs`].
+pub const SERVER_PRIVATE_NAMESPACES: &[&str] = &[
+    "refs/forks/",
+    "refs/merge-queue/",
+    "refs/imported-pulls/",
+    "refs/plombir/",
+];
 
 /// Whether `refname` lies in one of [`SERVER_PRIVATE_NAMESPACES`].
 pub fn is_server_private(refname: &str) -> bool {
@@ -87,7 +95,16 @@ pub fn is_server_owned(refname: &str) -> bool {
 /// The refs a protocol advertisement shows a client: [`collect`] without the
 /// server's private namespaces.
 pub fn collect_for_clients(repo_path: &Path) -> Result<RefAdvertisement> {
-    let mut advertisement = collect(repo_path)?;
+    collect_for_clients_from(&open(repo_path)?, repo_path)
+}
+
+/// [`collect_for_clients`] for a caller that has more to read from `repo`, which
+/// is the one at `repo_path`.
+pub(crate) fn collect_for_clients_from(
+    repo: &gix::Repository,
+    repo_path: &Path,
+) -> Result<RefAdvertisement> {
+    let mut advertisement = collect_from(repo, repo_path)?;
     advertisement
         .refs
         .retain(|(_, refname)| !is_server_private(refname));
@@ -251,13 +268,19 @@ fn reachable_from_advertised_refs(repo_path: &Path, commit: &str) -> Result<bool
 /// accepted here is the explicit `gix::head::Kind::Unborn` state represented by
 /// `Head::try_into_peeled_id()` as `Ok(None)`.
 pub fn collect(repo_path: &Path) -> Result<RefAdvertisement> {
-    let repo = crate::repository::open(repo_path).with_context(|| {
+    collect_from(&open(repo_path)?, repo_path)
+}
+
+pub(crate) fn open(repo_path: &Path) -> Result<gix::Repository> {
+    crate::repository::open(repo_path).with_context(|| {
         format!(
             "failed to open repository for ref advertisement: {}",
             repo_path.display()
         )
-    })?;
+    })
+}
 
+fn collect_from(repo: &gix::Repository, repo_path: &Path) -> Result<RefAdvertisement> {
     let head = repo
         .head()
         .with_context(|| format!("failed to read HEAD in {}", repo_path.display()))?;
@@ -372,7 +395,7 @@ mod tests {
         );
         assert_eq!(
             collect(&repo_path).unwrap().refs.len(),
-            6,
+            7,
             "the server's own view keeps every ref"
         );
     }

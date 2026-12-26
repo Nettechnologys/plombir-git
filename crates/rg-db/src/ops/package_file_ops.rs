@@ -1,6 +1,7 @@
 use crate::entities::{
     package, package_file, package_file::Entity as PackageFile, package_registry, package_version,
 };
+use crate::exact;
 use anyhow::Context;
 use sea_orm::*;
 
@@ -52,12 +53,12 @@ pub async fn exists_by_storage_path(
     db: &DatabaseConnection,
     storage_path: &str,
 ) -> anyhow::Result<bool> {
-    Ok(PackageFile::find()
-        .select_only()
-        .column(package_file::Column::Id)
-        .filter(package_file::Column::StoragePath.eq(storage_path))
-        .into_tuple::<i64>()
-        .one(db)
+    let named = exact::eq(
+        db.get_database_backend(),
+        package_file::Column::StoragePath,
+        storage_path,
+    );
+    Ok(crate::find_decided::<PackageFile>(db, named)
         .await
         .context("db: find package file by storage path")?
         .is_some())
@@ -72,6 +73,76 @@ pub async fn list_by_version(
         .filter(package_file::Column::VersionId.eq(version_id))
         .all(db)
         .await
+}
+
+/// List all files of several versions, those of one version in the order they
+/// were added.
+pub async fn list_by_versions(
+    db: &impl ConnectionTrait,
+    version_ids: &[i64],
+) -> Result<Vec<package_file::Model>, DbErr> {
+    let mut files = Vec::new();
+    // A database takes only so many parameters in one statement.
+    for ids in version_ids.chunks(500) {
+        files.extend(
+            PackageFile::find()
+                .filter(package_file::Column::VersionId.is_in(ids.iter().copied()))
+                .order_by_asc(package_file::Column::Id)
+                .all(db)
+                .await?,
+        );
+    }
+    Ok(files)
+}
+
+/// The versions of a registry's packages that hold a file called `filename`.
+///
+/// A gem is asked for by its file name alone, whatever package it is in.
+pub async fn versions_holding(
+    db: &impl ConnectionTrait,
+    registry_id: i64,
+    filename: &str,
+) -> Result<Vec<package_version::Model>, DbErr> {
+    let packages = package::Entity::find()
+        .select_only()
+        .column(package::Column::Id)
+        .filter(package::Column::PackageRegistryId.eq(registry_id))
+        .into_query();
+    let holders = PackageFile::find()
+        .select_only()
+        .column(package_file::Column::VersionId)
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package_file::Column::Filename,
+            filename,
+        ))
+        .into_query();
+    package_version::Entity::find()
+        .filter(package_version::Column::PackageId.in_subquery(packages))
+        .filter(package_version::Column::Id.in_subquery(holders))
+        .order_by_asc(package_version::Column::Id)
+        .all(db)
+        .await
+}
+
+/// The versions of every package `repo_id` publishes, as a subquery:
+/// repo → package_registry → packages → package_versions.
+fn version_ids_of_repo(repo_id: i64) -> sea_query::SelectStatement {
+    let registry_ids = package_registry::Entity::find()
+        .select_only()
+        .column(package_registry::Column::Id)
+        .filter(package_registry::Column::RepoId.eq(repo_id))
+        .into_query();
+    let package_ids = package::Entity::find()
+        .select_only()
+        .column(package::Column::Id)
+        .filter(package::Column::PackageRegistryId.in_subquery(registry_ids))
+        .into_query();
+    package_version::Entity::find()
+        .select_only()
+        .column(package_version::Column::Id)
+        .filter(package_version::Column::PackageId.in_subquery(package_ids))
+        .into_query()
 }
 
 /// Every package-file storage path owned by `repo_id`, walked
@@ -93,28 +164,73 @@ pub async fn list_storage_paths_by_repo(
     db: &DatabaseConnection,
     repo_id: i64,
 ) -> Result<Vec<String>, DbErr> {
-    let registry_ids = package_registry::Entity::find()
-        .select_only()
-        .column(package_registry::Column::Id)
-        .filter(package_registry::Column::RepoId.eq(repo_id))
-        .into_query();
-    let package_ids = package::Entity::find()
-        .select_only()
-        .column(package::Column::Id)
-        .filter(package::Column::PackageRegistryId.in_subquery(registry_ids))
-        .into_query();
-    let version_ids = package_version::Entity::find()
-        .select_only()
-        .column(package_version::Column::Id)
-        .filter(package_version::Column::PackageId.in_subquery(package_ids))
-        .into_query();
     PackageFile::find()
         .select_only()
         .column(package_file::Column::StoragePath)
-        .filter(package_file::Column::VersionId.in_subquery(version_ids))
+        .filter(package_file::Column::VersionId.in_subquery(version_ids_of_repo(repo_id)))
         .into_tuple()
         .all(db)
         .await
+}
+
+/// The id and storage path of every package file `repo_id` holds, walked as in
+/// [`list_storage_paths_by_repo`].
+pub async fn list_storage_paths_with_ids_by_repo(
+    db: &DatabaseConnection,
+    repo_id: i64,
+) -> Result<Vec<(i64, String)>, DbErr> {
+    PackageFile::find()
+        .select_only()
+        .column(package_file::Column::Id)
+        .column(package_file::Column::StoragePath)
+        .filter(package_file::Column::VersionId.in_subquery(version_ids_of_repo(repo_id)))
+        .order_by_asc(package_file::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await
+}
+
+/// The files recorded under exactly `storage_path`.
+pub async fn ids_at_storage_path(
+    db: &DatabaseConnection,
+    storage_path: &str,
+) -> Result<Vec<i64>, DbErr> {
+    PackageFile::find()
+        .select_only()
+        .column(package_file::Column::Id)
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package_file::Column::StoragePath,
+            storage_path,
+        ))
+        .into_tuple()
+        .all(db)
+        .await
+}
+
+/// Point a file row at the key its bytes live under, unless the row has come to
+/// name another key than `recorded` in the meantime. Answers whether it did.
+pub async fn replace_storage_path(
+    db: &DatabaseConnection,
+    id: i64,
+    recorded: &str,
+    storage_path: &str,
+) -> Result<bool, DbErr> {
+    Ok(PackageFile::update_many()
+        .col_expr(
+            package_file::Column::StoragePath,
+            sea_query::Expr::value(storage_path.to_string()),
+        )
+        .filter(package_file::Column::Id.eq(id))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package_file::Column::StoragePath,
+            recorded,
+        ))
+        .exec(db)
+        .await?
+        .rows_affected
+        > 0)
 }
 
 /// How many package files `repo_id` holds, and how many bytes they declare.
@@ -122,37 +238,15 @@ pub async fn list_storage_paths_by_repo(
 /// The walk is repo → registry → packages → versions → files, as in
 /// [`list_storage_paths_by_repo`], ending in one `COUNT`/`SUM`.
 pub async fn repo_usage(db: &DatabaseConnection, repo_id: i64) -> anyhow::Result<(u64, i64)> {
-    let registry_ids = package_registry::Entity::find()
-        .select_only()
-        .column(package_registry::Column::Id)
-        .filter(package_registry::Column::RepoId.eq(repo_id))
-        .into_query();
-    let package_ids = package::Entity::find()
-        .select_only()
-        .column(package::Column::Id)
-        .filter(package::Column::PackageRegistryId.in_subquery(registry_ids))
-        .into_query();
-    let version_ids = package_version::Entity::find()
-        .select_only()
-        .column(package_version::Column::Id)
-        .filter(package_version::Column::PackageId.in_subquery(package_ids))
-        .into_query();
     super::aggregate::count_and_sum(
         db,
-        PackageFile::find().filter(package_file::Column::VersionId.in_subquery(version_ids)),
+        PackageFile::find()
+            .filter(package_file::Column::VersionId.in_subquery(version_ids_of_repo(repo_id))),
         package_file::Column::Id,
         package_file::Column::Size,
         "db: sum the package files of a repository",
     )
     .await
-}
-
-/// Find a file by id.
-pub async fn find_by_id(
-    db: &DatabaseConnection,
-    id: i64,
-) -> Result<Option<package_file::Model>, DbErr> {
-    PackageFile::find_by_id(id).one(db).await
 }
 
 /// Delete all files for a version.

@@ -87,7 +87,7 @@ use std::fs;
 
 use reqwest::{Client, StatusCode};
 use rg_http::route_table::{Access, RouteFact};
-use sea_orm::Set;
+use sea_orm::{ActiveModelTrait, Set};
 
 use crate::common::answer::Answer;
 use crate::common::route_path::placeholders;
@@ -131,6 +131,13 @@ const NOT_A_ROW_ID: &[(&str, &str)] = &[
         "a bot's username — an account the caller owns, addressed by name. `fill` points it at \
          the owner's seeded bot, so the token id under it is probed here; another person's bot \
          and no bot at all answering the same `404` is held by `agent_accounts_tests`",
+    ),
+    (
+        "name",
+        "an organization's name, on `DELETE /orgs/{name}/membership`: the row it removes is the \
+         caller's own membership, found by the caller's id, so there is no id to walk. That an \
+         outsider of a private organization and a name nobody uses get one answer is held by \
+         `org_roles_tests::a_member_leaves_on_their_own_and_the_last_owner_does_not`",
     ),
 ];
 
@@ -200,6 +207,8 @@ struct Seeded {
     /// `/users/bots/{bot}/tokens/{id}` is an instance-wide key like any other.
     bot: String,
     bot_token: i64,
+    /// A run of that bot, still going: cancelling it is what its owner may do.
+    agent_run: i64,
 }
 
 /// What this sweep can do about one resource.
@@ -219,6 +228,7 @@ fn coverage(resource: &str, path: &str, seeded: &Seeded) -> Coverage {
         "passkeys" => Coverage::Probe(seeded.passkey),
         "imports" => Coverage::Probe(seeded.import),
         "notifications" => Coverage::Probe(seeded.notification),
+        "agent-runs" => Coverage::Probe(seeded.agent_run),
         _ => Coverage::Unclassified,
     }
 }
@@ -363,6 +373,34 @@ async fn seed(fx: &Fixture, db: &rg_db::DatabaseConnection, owner_id: i64) -> Se
             "bot token",
         )
         .await;
+    let repository = fx
+        .create(
+            "/api/v1/repos",
+            serde_json::json!({ "name": "sweep" }),
+            "repository",
+        )
+        .await;
+    let bot_id = rg_db::ops::user_ops::find_by_username(db, &bot)
+        .await
+        .expect("look the bot up")
+        .expect("the bot exists")
+        .id;
+    // Its row only: a real one needs an agent to start.
+    let agent_run = rg_db::entities::agent_run::ActiveModel {
+        bot_id: Set(bot_id),
+        repository_id: Set(repository),
+        iteration: Set(1),
+        triggered_by: Set(owner_id),
+        trigger_key: Set("user-scope-sweep".to_string()),
+        status: Set("running".to_string()),
+        active: Set(Some(true)),
+        created_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("seed agent run")
+    .id;
 
     Seeded {
         token,
@@ -373,6 +411,7 @@ async fn seed(fx: &Fixture, db: &rg_db::DatabaseConnection, owner_id: i64) -> Se
         notification,
         bot,
         bot_token,
+        agent_run,
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::common::answer::Answer;
-use crate::common::ws::handshake_request;
+use crate::common::ws::{handshake_request, stays_open_and_silent};
 use crate::common::{
     register_full, spawn_test_app_with_db, spawn_test_app_with_overrides, StateOverrides,
 };
@@ -20,7 +20,7 @@ async fn create_private_job(
         .1
 }
 
-async fn create_job_in_repo(
+pub(crate) async fn create_job_in_repo(
     base: &str,
     db: &rg_db::DatabaseConnection,
     token: &str,
@@ -220,9 +220,7 @@ async fn a_repository_turning_private_closes_an_outsider_job_log_socket() {
     // Baseline on live access: several re-check intervals with the repository
     // still public, and the socket stays up.
     assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(4), socket.next())
-            .await
-            .is_err(),
+        stays_open_and_silent(&mut socket, std::time::Duration::from_secs(4)).await,
         "the re-check closed a socket whose reader may still read"
     );
 
@@ -299,9 +297,7 @@ async fn retirement_or_delete_wins_job_log_owner_finalization() {
         // Several healthy ticks prove that the close below is lifecycle loss,
         // not a socket which was doomed before the trigger was installed.
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(4), socket.next())
-                .await
-                .is_err(),
+            stays_open_and_silent(&mut socket, std::time::Duration::from_secs(4)).await,
             "the owner finalizer closed a healthy job-log socket"
         );
 
@@ -395,9 +391,7 @@ async fn a_logout_closes_a_job_log_socket_the_revoked_session_opened() {
     // the close below means "revoked" and not "this socket was never going to
     // survive".
     assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(4), socket.next())
-            .await
-            .is_err(),
+        stays_open_and_silent(&mut socket, std::time::Duration::from_secs(4)).await,
         "the re-check closed a socket whose session is in good standing"
     );
 

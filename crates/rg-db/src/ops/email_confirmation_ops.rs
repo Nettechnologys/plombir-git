@@ -14,6 +14,7 @@ use crate::entities::email_confirmation::{
     self, Entity, Model, PURPOSE_EMAIL_CHANGE, PURPOSE_EMAIL_VERIFY, PURPOSE_NOTICE,
     PURPOSE_REGISTRATION,
 };
+use crate::exact;
 
 /// Whether any mail — a link or a notice — went to `email` after `since`.
 ///
@@ -26,7 +27,11 @@ pub async fn mailed_since(
     since: DateTime<Utc>,
 ) -> Result<bool> {
     Ok(Entity::find()
-        .filter(email_confirmation::Column::Email.eq(email))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            email_confirmation::Column::Email,
+            email,
+        ))
         .filter(email_confirmation::Column::CreatedAt.gt(since))
         .one(db)
         .await
@@ -51,7 +56,11 @@ pub async fn replace_pending_registration(
         let transaction = db.begin().await.context("db: begin pending registration")?;
         Entity::delete_many()
             .filter(email_confirmation::Column::Purpose.eq(PURPOSE_REGISTRATION))
-            .filter(email_confirmation::Column::Email.eq(email))
+            .filter(exact::eq(
+                db.get_database_backend(),
+                email_confirmation::Column::Email,
+                email,
+            ))
             .exec(&transaction)
             .await
             .context("db: drop the earlier pending registration")?;

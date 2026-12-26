@@ -43,17 +43,72 @@
 //! The silence is the client working, not a slow drip, so an idle trip there
 //! killed every push whose LFS upload outlasted the window (card_627912af0312).
 //! The caller still bounds that wait; the signal tells it when the peer spoke.
+//!
+//! ## Waiting for the next request
+//!
+//! A session that serves one request after another has such a wait before each
+//! of them. [`IdleTimeout::rest_between_requests`] gives those waits a window
+//! of their own: the code that reads the requests says with [`PeerRest::begin`]
+//! that it expects a new one, and the first byte of it ends the rest, so a
+//! request that stalls half-way is still caught by the idle window. The window
+//! is one for all the rests in a row: only [`PeerRest::earned`] starts it anew,
+//! so a peer whose requests do nothing does not stay for ever.
 
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
+
+/// Whether the peer owes nothing right now: every request it sent is answered,
+/// and when it sends the next one is its own business. See
+/// [`IdleTimeout::rest_between_requests`].
+#[derive(Clone, Debug, Default)]
+pub struct PeerRest(Arc<Mutex<Rest>>);
+
+#[derive(Debug, Default)]
+struct Rest {
+    on: bool,
+    /// The begin of the first rest since the peer last did something.
+    since: Option<Instant>,
+}
+
+impl PeerRest {
+    fn lock(&self) -> MutexGuard<'_, Rest> {
+        // Two plain fields: a poisoned lock still holds the truth.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A new request is expected and no byte of it has been read. The next byte
+    /// off the stream ends the rest.
+    pub fn begin(&self) {
+        let mut rest = self.lock();
+        rest.on = true;
+        rest.since.get_or_insert_with(Instant::now);
+    }
+
+    /// The peer did what the session is there for: the next rest has the whole
+    /// window again.
+    pub fn earned(&self) {
+        self.lock().since = None;
+    }
+
+    fn end(&self) {
+        self.lock().on = false;
+    }
+
+    /// What is left of `window`, when the peer rests.
+    fn left_of(&self, window: Duration) -> Option<Duration> {
+        let rest = self.lock();
+        let since = rest.since.filter(|_| rest.on)?;
+        Some(window.saturating_sub(since.elapsed()))
+    }
+}
 
 /// See the [module docs](self). `T` must be `Unpin` (every transport we wrap —
 /// `ChannelStream`, tokio duplex halves, `BufReader` over them — already is),
@@ -69,6 +124,9 @@ pub struct IdleTimeout<T> {
     /// Set by [`Self::idle_after_first_read`]: notified once, when the first
     /// read completes. While it is still here the read direction has no timer.
     first_read: Option<Arc<Notify>>,
+    /// Set by [`Self::rest_between_requests`]: the read window while the peer
+    /// rests, in place of `idle`.
+    rest: Option<(PeerRest, Duration)>,
 }
 
 impl<T> IdleTimeout<T> {
@@ -80,7 +138,16 @@ impl<T> IdleTimeout<T> {
             read_sleep: None,
             write_sleep: None,
             first_read: None,
+            rest: None,
         }
+    }
+
+    /// Give the read direction `window` instead of the idle window while
+    /// `rest` is on, for all the rests until [`PeerRest::earned`] together. A
+    /// disabled watchdog stays disabled.
+    pub fn rest_between_requests(mut self, rest: PeerRest, window: Duration) -> Self {
+        self.rest = Some((rest, window));
+        self
     }
 
     /// Do not watch the read direction until the peer's first read completes
@@ -148,12 +215,20 @@ impl<T: AsyncRead + Unpin> AsyncRead for IdleTimeout<T> {
                 if let Some(spoke) = this.first_read.take() {
                     spoke.notify_one();
                 }
+                if let Some((rest, _)) = &this.rest {
+                    rest.end();
+                }
                 Poll::Ready(res)
             }
             // The peer has not spoken yet: its silence is the caller's to bound.
             Poll::Pending if this.first_read.is_some() => Poll::Pending,
             Poll::Pending => {
-                if idle_elapsed(&mut this.read_sleep, this.idle, cx) {
+                let resting = this
+                    .rest
+                    .as_ref()
+                    .and_then(|(rest, window)| rest.left_of(*window));
+                let window = this.idle.map(|idle| resting.unwrap_or(idle));
+                if idle_elapsed(&mut this.read_sleep, window, cx) {
                     this.read_sleep = None;
                     return Poll::Ready(Err(timed_out("read")));
                 }
@@ -229,6 +304,45 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// card_a257909bb053: a wait for the next request has its own window, and
+    /// the first byte of the request puts the idle window back. Requests that do
+    /// nothing share one such window (W9E-R1).
+    #[tokio::test(start_paused = true)]
+    async fn a_resting_peer_has_a_window_of_its_own_until_it_speaks() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let rest = PeerRest::default();
+        let mut reader = IdleTimeout::from_secs(client, 1)
+            .rest_between_requests(rest.clone(), Duration::from_secs(100));
+        let mut byte = [0u8; 1];
+
+        rest.begin();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            server.write_all(&[0x42]).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        reader.read_exact(&mut byte).await.unwrap();
+
+        let spoke = tokio::time::Instant::now();
+        let stalled = reader.read_exact(&mut byte).await.unwrap_err();
+        assert_eq!(stalled.kind(), io::ErrorKind::TimedOut);
+        assert!(spoke.elapsed() < Duration::from_secs(2));
+
+        // 91 of the 100 seconds are over.
+        rest.begin();
+        let rested = tokio::time::Instant::now();
+        let gone = reader.read_exact(&mut byte).await.unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::TimedOut, "a rest has an end");
+        assert!(rested.elapsed() < Duration::from_secs(10));
+
+        rest.earned();
+        rest.begin();
+        let rested = tokio::time::Instant::now();
+        let gone = reader.read_exact(&mut byte).await.unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::TimedOut);
+        assert!(rested.elapsed() >= Duration::from_secs(100));
+    }
 
     /// A slow-drip read trips the idle timer close to the window, not the far
     /// larger wall-clock budget: the writer sends one byte, then goes quiet for

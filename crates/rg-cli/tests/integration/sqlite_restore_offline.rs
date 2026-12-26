@@ -210,6 +210,8 @@ async fn restore_refuses_a_live_sqlite_pool_without_touching_any_database_file()
     let backup = rg_db::connect_with_pool(&backup_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
         .await
         .unwrap();
+    // `restore-db` takes only a database of this project.
+    rg_db::run_migrations(&backup).await.unwrap();
     backup
         .execute_unprepared("CREATE TABLE marker (value TEXT NOT NULL)")
         .await
@@ -269,6 +271,19 @@ async fn restore_refuses_a_live_sqlite_pool_without_touching_any_database_file()
     assert_eq!(live_row.try_get::<String>("", "value").unwrap(), "live");
     live.close().await.unwrap();
     drop(server_guard);
+    // `close` answers before the connections have let go of the file, and a
+    // restore refuses a database that is still open.
+    let open_lock =
+        std::fs::File::open(format!("{}.open.plombir-git.lock", database_path.display())).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while open_lock.try_lock().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the closed pool still holds its lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    drop(open_lock);
 
     let restored = run_restore(&database_url, &backup_path);
     let restored_output = command_output(&restored);

@@ -46,7 +46,7 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
-use sea_orm::{ActiveModelTrait, DatabaseConnection};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 #[cfg(test)]
@@ -54,7 +54,10 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::blob_storage::{BlobKey, BlobStorage};
+use crate::lease::LeaseHold;
+use crate::lfs::hold::{HeldObject, ObjectHold, SeenObjects};
 use crate::platform::fs::discard_file;
+use crate::repo::service::{keep_storage_for_upload, StorageInPlace};
 use rg_db::entities::lfs_object;
 use rg_db::ops::lfs_object_ops;
 
@@ -1021,6 +1024,8 @@ struct PublicationLease {
     /// holder. A taken-over lease cannot prove the previous holder is gone, so
     /// bytes found under the key may still be theirs.
     exclusive: bool,
+    /// Gives the lease back should the upload be dropped.
+    hold: LeaseHold,
 }
 
 /// Publish the compressed bytes and commit the metadata under an exclusive
@@ -1052,7 +1057,10 @@ async fn publish_object(
             }
         }
     };
-    let published = publish_under_lease(db, storage, &request, &lease).await;
+    let published = lease
+        .hold
+        .scope(publish_under_lease(db, storage, &request, &lease))
+        .await;
     release_publication_lease(db, &lease, request.oid).await;
     published
 }
@@ -1075,7 +1083,11 @@ async fn acquire_publication_lease(
     object_id: i64,
     oid: &str,
 ) -> Result<LeaseOutcome> {
-    let token = uuid::Uuid::new_v4().to_string();
+    let token = crate::lease::new_token();
+    let hold = LeaseHold::new("the publication lease of an LFS object", {
+        let (db, token) = (db.clone(), token.clone());
+        async move { lfs_object_ops::release_publication_lease(&db, object_id, &token).await }
+    });
     let deadline = std::time::Instant::now() + PUBLICATION_LEASE_WAIT;
     let mut backoff = PUBLICATION_LEASE_POLL_MIN;
 
@@ -1088,6 +1100,7 @@ async fn acquire_publication_lease(
                     object_id,
                     token,
                     exclusive: true,
+                    hold,
                 }))
             }
             lfs_object_ops::PublicationLeaseBid::TakenOver => {
@@ -1100,13 +1113,18 @@ async fn acquire_publication_lease(
                     object_id,
                     token,
                     exclusive: false,
+                    hold,
                 }));
             }
-            lfs_object_ops::PublicationLeaseBid::Gone => return Ok(LeaseOutcome::RowGone),
+            lfs_object_ops::PublicationLeaseBid::Gone => {
+                hold.forget();
+                return Ok(LeaseOutcome::RowGone);
+            }
             lfs_object_ops::PublicationLeaseBid::Busy => {}
         }
 
         if std::time::Instant::now() >= deadline {
+            hold.forget();
             return Err(LfsPublicationBusy {
                 oid: oid.to_string(),
                 waited_seconds: PUBLICATION_LEASE_WAIT.as_secs(),
@@ -1122,7 +1140,12 @@ async fn acquire_publication_lease(
 /// had already been taken over, which is worth saying out loud — the request
 /// that took it over may have published bytes this one still believes are its.
 async fn release_publication_lease(db: &DatabaseConnection, lease: &PublicationLease, oid: &str) {
-    match lfs_object_ops::release_publication_lease(db, lease.object_id, &lease.token).await {
+    let released =
+        lfs_object_ops::release_publication_lease(db, lease.object_id, &lease.token).await;
+    if released.is_ok() {
+        lease.hold.forget();
+    }
+    match released {
         Ok(true) => {}
         Ok(false) => tracing::warn!(
             oid = %oid,
@@ -1186,12 +1209,48 @@ async fn mark_uploaded(
 
     let mut model: lfs_object::ActiveModel = obj.into();
     model.uploaded = sea_orm::Set(true);
-    if let Err(error) = model.update(db).await {
-        discard_stored_blob(db, storage, request, publication, lease).await;
+    // The ref that will point at these bytes comes after them, and the row may
+    // be much older than they are: an upload that never finished leaves it
+    // behind for the next attempt. Written while the lease is still held, so
+    // [`crate::lfs::gc::prune`] cannot take the row in between.
+    model.last_claimed_at = sea_orm::Set(Some(Utc::now()));
+    if let Err(error) = save_uploaded(db, model).await {
+        discard_unless_committed(db, storage, request, publication, lease, &error).await;
         return Err(error).context("db: update LFS object after store");
     }
 
     Ok(())
+}
+
+async fn save_uploaded(db: &DatabaseConnection, row: lfs_object::ActiveModel) -> Result<()> {
+    let transaction = db.begin().await?;
+    row.update(&transaction).await?;
+    rg_db::commit_transaction(transaction, "db: commit a stored LFS object").await
+}
+
+/// [`discard_stored_blob`] after `error`, unless that came from a `COMMIT` which
+/// may have gone through. The row is there either way, so the bytes are not
+/// lost sight of: the next upload finds them, and so does the clean-up of the
+/// repository's objects.
+async fn discard_unless_committed(
+    db: &DatabaseConnection,
+    storage: &dyn BlobStorage,
+    request: &PublicationRequest<'_>,
+    publication: BlobPublication,
+    lease: &PublicationLease,
+    error: &anyhow::Error,
+) {
+    if error.is::<rg_db::CommitOutcomeUnknown>() {
+        tracing::warn!(
+            oid = %request.oid,
+            repo_id = request.repo_id,
+            blob_key = %request.key,
+            error = %format!("{error:#}"),
+            "kept an LFS blob: it is not known whether its row was saved as uploaded"
+        );
+        return;
+    }
+    discard_stored_blob(db, storage, request, publication, lease).await;
 }
 
 /// Roll back a blob whose row will never claim it as uploaded.
@@ -1289,13 +1348,53 @@ pub async fn object_claims_upload(
 ///
 /// Ownership of `uncompressed_path` transfers here: the caller stages the
 /// upload and this function retires it, whichever way it ends.
-#[allow(clippy::too_many_arguments)]
+///
+/// The row does not say where the bytes are: a download looks under the name the
+/// repository has by then. So they are stored where it is now, and it stays
+/// there until the row is written ([`keep_storage_for_upload`]).
 pub async fn store_object_from_file(
     db: &DatabaseConnection,
     repo_id: i64,
     storage: &dyn BlobStorage,
-    owner: &str,
-    repo: &str,
+    repo_root: &std::path::Path,
+    oid: &str,
+    uncompressed_path: &std::path::Path,
+    original_size: i64,
+) -> Result<()> {
+    let place = match keep_storage_for_upload(db, repo_root, repo_id).await {
+        Ok(place) => place,
+        Err(error) => {
+            discard_file("uncompressed LFS upload", uncompressed_path);
+            return Err(error);
+        }
+    };
+    let spool = spool_in_place(repo_root, &place, uncompressed_path).await;
+    let stored = store_object_in_place(db, repo_id, storage, &place, oid, &spool, original_size);
+    place.lock.scope(stored).await
+}
+
+/// Where the spool that was opened as `path` is now. It lies in the LFS directory
+/// of its repository, and moves with it.
+pub(crate) async fn spool_in_place(
+    repo_root: &std::path::Path,
+    place: &StorageInPlace,
+    path: &std::path::Path,
+) -> PathBuf {
+    let moved = path
+        .file_name()
+        .map(|name| lfs_root(repo_root, &place.owner, &place.name).join(name));
+    match moved {
+        Some(moved) if tokio::fs::try_exists(&moved).await.unwrap_or(false) => moved,
+        _ => path.to_path_buf(),
+    }
+}
+
+/// [`store_object_from_file`] for a caller that holds `place` already.
+pub(crate) async fn store_object_in_place(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    storage: &dyn BlobStorage,
+    place: &StorageInPlace,
     oid: &str,
     uncompressed_path: &std::path::Path,
     original_size: i64,
@@ -1323,8 +1422,8 @@ pub async fn store_object_from_file(
         db,
         repo_id,
         storage,
-        owner,
-        repo,
+        &place.owner,
+        &place.name,
         oid,
         staged,
         original_size,
@@ -1413,17 +1512,16 @@ async fn stream_compress_and_store(
 
 /// Run one complete LFS compression phase without occupying a Tokio worker.
 ///
-/// The operation owns the paths it traverses. Its inner IO error is preserved,
-/// while a panic or cancellation receives enough context to identify the
-/// publication phase that failed.
+/// The operation owns the paths it traverses, and keeps the repository they lie
+/// in where it is until it is done, whether or not anybody waits for it still.
+/// Its inner IO error is preserved, while a panic or cancellation receives
+/// enough context to identify the publication phase that failed.
 async fn run_blocking_lfs_compression<T, F>(operation: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    tokio::task::spawn_blocking(operation)
-        .await
-        .context("LFS compression blocking task failed")?
+    crate::blocking::change_repository("LFS compression", operation).await
 }
 
 /// Commit a staged, already-compressed LFS object under the size it actually
@@ -1570,18 +1668,62 @@ pub struct LfsRepository<'a> {
     pub name: &'a str,
 }
 
-/// What [`copy_repository_objects`] carried over.
-#[derive(Debug, Default)]
-pub struct LfsObjectsCopied {
-    /// Objects the destination now serves as its own.
-    pub copied: usize,
-    /// Objects the source has an uploaded row for but no bytes. The source
-    /// answers `404` to them already, so the destination does too: copying
-    /// the row would promise an object nobody can serve.
-    pub missing: Vec<String>,
+/// The repository that receives the copies: the namespace it is in, and the
+/// journal entry of its creation, which has to know of them.
+pub(crate) struct CopyDestination<'a> {
+    pub owner: &'a str,
+    pub journal: &'a dyn BlobStorage,
+    pub creation_id: &'a str,
 }
 
-/// Give `destination` every stored LFS object of `source`, as its own.
+/// The objects [`copy_repository_objects`] put in place for a repository that
+/// has no row yet.
+#[derive(Debug, Default)]
+pub(crate) struct CopiedObjects {
+    objects: Vec<HeldObject>,
+    keys: Vec<BlobKey>,
+}
+
+impl CopiedObjects {
+    /// `(oid, size)` of each, for the rows that will name them.
+    pub(crate) fn rows(&self) -> Vec<(String, i64)> {
+        self.objects
+            .iter()
+            .map(|object| (object.oid.clone(), object.size))
+            .collect()
+    }
+
+    /// Remove the copies of a repository that is not made after all, and answer
+    /// whether none is left.
+    ///
+    /// No row will ever name what is left. It is found by the journal entry of
+    /// that repository, and only while its directory keeps the name from
+    /// everybody else, so both have to stay.
+    pub(crate) async fn discard(self, storage: &dyn BlobStorage) -> bool {
+        let mut all_gone = true;
+        for key in &self.keys {
+            if let Err(error) = storage.delete(key).await {
+                tracing::warn!(
+                    key = %key,
+                    %error,
+                    "an LFS object copied for a repository that was not made could not be \
+                     removed; recovery tries again"
+                );
+                all_gone = false;
+            }
+        }
+        all_gone
+    }
+}
+
+/// Give `<owner>/<source.name>`, a fresh clone of `source` that has no row yet,
+/// the stored LFS objects its own history needs, as its own.
+///
+/// Which those are is read from the clone and not from the source's rows or
+/// refs. The source also stores what a force-push took back, what only a pull
+/// request holds and what was uploaded and never committed. Whoever forks
+/// administers the fork and can list and read its whole store, so all of that
+/// would become theirs.
 ///
 /// Both halves of an object are per repository — the `(repo_id, oid)` row the
 /// batch API looks up and the bytes under a key built from `<owner>/<name>` —
@@ -1594,85 +1736,107 @@ pub struct LfsObjectsCopied {
 ///
 /// The bytes are shared where the backend can share them
 /// ([`BlobStorage::put_file_shared`]), so on local storage a copy is one hard
-/// link per object rather than a second set of gigabytes. The rows go in one
-/// transaction after every object is in place, and a failure removes the keys
-/// this call published: the destination ends with all of the source's objects
-/// or none of them, never a partial set that answers `404` at random.
-pub async fn copy_repository_objects(
+/// link per object rather than a second set of gigabytes.
+///
+/// The source goes on living meanwhile. The objects are held there while they
+/// are copied ([`crate::lfs::hold`]). One of `seen`, what the source stored
+/// before it was cloned, or of what it stores now, that its clean-up has removed
+/// by the time it is to be held, is a conflict: the clone names it, and nobody
+/// has it to give. So are bytes that are missing under a held row. After a
+/// failure nothing is left behind, or the error says that something is
+/// ([`crate::deletion_recovery::left_bytes_behind`]).
+///
+/// `limits` is the budget the copy is held to. What counts is what it receives:
+/// the source may store more than one repository is allowed now, in objects the
+/// copy never sees. A refusal comes before the first copy.
+pub(crate) async fn copy_repository_objects(
     db: &DatabaseConnection,
     storage: &dyn BlobStorage,
     repo_root: &std::path::Path,
     source: LfsRepository<'_>,
-    destination: LfsRepository<'_>,
-) -> Result<LfsObjectsCopied> {
-    let objects = lfs_object_ops::list_uploaded_by_repo(db, source.id).await?;
-    let legacy_root = lfs_root(repo_root, source.owner, source.name);
+    destination: CopyDestination<'_>,
+    mut seen: SeenObjects,
+    limits: &crate::storage_quota::StorageLimits,
+) -> Result<CopiedObjects> {
+    let owner = destination.owner;
+    let clone = repo_root.join(format!("{owner}/{}.git", source.name));
+    seen.look_again(db).await?;
+    let needed = crate::lfs::gc::referenced_oids(&clone, seen.oids().clone()).await?;
+    let (mut hold, objects) = ObjectHold::of_stored(db, &needed, &seen).await?;
 
-    let mut published: Vec<BlobKey> = Vec::new();
-    let mut missing: Vec<String> = Vec::new();
-    let result = async {
-        let mut rows = Vec::with_capacity(objects.len());
-        for object in &objects {
-            let Some(key) =
-                copy_object_bytes(storage, &legacy_root, source, destination, &object.oid).await?
-            else {
-                missing.push(object.oid.clone());
-                continue;
-            };
-            published.push(key);
-            rows.push(lfs_object::ActiveModel {
-                id: sea_orm::NotSet,
-                repo_id: sea_orm::Set(destination.id),
-                oid: sea_orm::Set(object.oid.clone()),
-                size: sea_orm::Set(object.size),
-                uploaded: sea_orm::Set(true),
-                created_at: sea_orm::Set(Utc::now()),
-                publisher_token: sea_orm::Set(None),
-                publisher_since: sea_orm::Set(None),
-                last_claimed_at: sea_orm::Set(None),
-            });
+    if let Some(limit) = limits.repo_quota_bytes {
+        let bytes = objects.iter().fold(0_u64, |sum, object| {
+            sum.saturating_add(u64::try_from(object.size).unwrap_or(0))
+        });
+        if crate::storage_quota::exceeds(0, bytes, limit).is_some() {
+            return Err(crate::error::payload_too_large(format!(
+                "a fork of {}/{} would hold {bytes} byte(s) of LFS objects, beyond the \
+                 {limit}-byte repository limit ([limits].repo_quota_mb)",
+                source.owner, source.name
+            )));
         }
-        lfs_object_ops::create_many(db, rows).await
+    }
+
+    // Under which of its two keys an object goes is known only once its bytes
+    // are found, and both are this repository's.
+    let mut keys = Vec::with_capacity(2 * objects.len());
+    for object in &objects {
+        for compressed in [true, false] {
+            keys.push(lfs_object_key(owner, source.name, &object.oid, compressed)?);
+        }
+    }
+    crate::deletion_recovery::record_lfs_copies(
+        destination.journal,
+        destination.creation_id,
+        &keys,
+    )
+    .await?;
+
+    let legacy_root = lfs_root(repo_root, source.owner, source.name);
+    let mut copied = CopiedObjects::default();
+    let result = async {
+        for object in objects {
+            hold.renew_if_due(db).await?;
+            let key = copy_object_bytes(storage, &legacy_root, source, owner, &object.oid)
+                .await?
+                .ok_or_else(|| {
+                    crate::error::conflict(format!(
+                        "{}/{} records LFS object {} as stored, but its bytes are not in \
+                         storage; a fork would lack it",
+                        source.owner, source.name, object.oid
+                    ))
+                })?;
+            copied.keys.push(key);
+            copied.objects.push(object);
+        }
+        hold.ensure_live()
     }
     .await;
-
     if let Err(error) = result {
-        for key in &published {
-            if let Err(cleanup) = storage.delete(key).await {
-                tracing::warn!(
-                    key = %key,
-                    error = %cleanup,
-                    "an LFS object copied for a repository that did not get its objects could \
-                     not be removed; it is unreferenced and safe to delete"
-                );
-            }
-        }
-        return Err(error.context(format!(
-            "failed to copy the LFS objects of {}/{} to {}/{}",
-            source.owner, source.name, destination.owner, destination.name
-        )));
+        let error = error.context(format!(
+            "failed to copy the LFS objects of {}/{} to {owner}/{}",
+            source.owner, source.name, source.name
+        ));
+        let all_gone = copied.discard(storage).await;
+        return Err(crate::deletion_recovery::unless_restored(all_gone, error));
     }
-
-    Ok(LfsObjectsCopied {
-        copied: published.len(),
-        missing,
-    })
+    Ok(copied)
 }
 
-/// Put one object's bytes under `destination`'s key. `Ok(None)` is the one
-/// outcome that proves the source has no bytes for `oid`; every other failure
-/// is an error.
+/// Put one object's bytes under the key they have in `<owner>/<source.name>`.
+/// `Ok(None)` is the one outcome that proves the source has no bytes for `oid`;
+/// every other failure is an error.
 async fn copy_object_bytes(
     storage: &dyn BlobStorage,
     legacy_root: &std::path::Path,
     source: LfsRepository<'_>,
-    destination: LfsRepository<'_>,
+    owner: &str,
     oid: &str,
 ) -> Result<Option<BlobKey>> {
     let Some(bytes) = locate_object_bytes(storage, legacy_root, source, oid).await? else {
         return Ok(None);
     };
-    let to = lfs_object_key(destination.owner, destination.name, oid, bytes.compressed)?;
+    let to = lfs_object_key(owner, source.name, oid, bytes.compressed)?;
     match &bytes.location {
         StoredObjectLocation::Local(path) => storage.put_file_shared(&to, path).await?,
         StoredObjectLocation::Remote(from) => storage.put(&to, &storage.get(from).await?).await?,
@@ -1755,7 +1919,37 @@ pub struct LfsObjectsAdopted {
 ///
 /// An object the destination already records as uploaded is left alone, which
 /// is the same test its batch API answers downloads by.
+///
+/// Neither repository is moved meanwhile ([`keep_storage_for_upload`]), and the
+/// names `source` and `destination` came with only say which are meant.
 pub async fn adopt_objects(
+    db: &DatabaseConnection,
+    storage: &dyn BlobStorage,
+    repo_root: &std::path::Path,
+    source: LfsRepository<'_>,
+    destination: LfsRepository<'_>,
+    oids: &[String],
+) -> Result<LfsObjectsAdopted> {
+    let base = keep_storage_for_upload(db, repo_root, destination.id).await?;
+    let adoption = async {
+        let fork = keep_storage_for_upload(db, repo_root, source.id).await?;
+        let source = LfsRepository {
+            id: source.id,
+            owner: &fork.owner,
+            name: &fork.name,
+        };
+        let destination = LfsRepository {
+            id: destination.id,
+            owner: &base.owner,
+            name: &base.name,
+        };
+        let adopted = adopt_objects_in_place(db, storage, repo_root, source, destination, oids);
+        fork.lock.scope(adopted).await
+    };
+    base.lock.scope(adoption).await
+}
+
+async fn adopt_objects_in_place(
     db: &DatabaseConnection,
     storage: &dyn BlobStorage,
     repo_root: &std::path::Path,
@@ -1848,7 +2042,8 @@ mod blob_publication_tests {
     use super::{
         compress_data, decompress_data, find_or_register_object, lfs_object_key,
         publish_compressed_object, run_blocking_lfs_compression, store_object,
-        store_object_from_file, PublicationRequest, PublicationSource, StagedLfsPublication,
+        store_object_in_place, PublicationRequest, PublicationSource, StagedLfsPublication,
+        StorageInPlace,
     };
     use crate::blob_storage::{
         BlobKey, BlobMetadata, BlobStorage, LocalBlobStorage, Result as BlobResult,
@@ -2253,6 +2448,72 @@ mod blob_publication_tests {
         hex::encode(<sha2::Sha256 as sha2::Digest>::digest(payload))
     }
 
+    /// The repository of these tests, which have no row for it.
+    async fn in_place(root: &std::path::Path) -> StorageInPlace {
+        let repository = crate::operation_lock::Subject::Repository(1);
+        StorageInPlace {
+            lock: crate::operation_lock::share(root, repository)
+                .await
+                .unwrap(),
+            owner: "owner".to_string(),
+            name: "repo".to_string(),
+        }
+    }
+
+    /// Dropping an upload does not stop the thread that compresses it. Until that
+    /// thread is done, nobody may move or delete the directory it writes to
+    /// (review of card_ba653ce89a35, R2).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_compression_keeps_its_repository_where_it_is() {
+        use crate::operation_lock::{take, Subject};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // Whoever compresses this file waits for the test to be done with it.
+        let spool = root.join("arrived.tmp");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&spool)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success());
+
+        let place = in_place(&root).await;
+        let db = setup_db().await;
+        let upload = tokio::spawn({
+            let (root, spool) = (root.clone(), spool.clone());
+            async move {
+                let storage = LocalBlobStorage::new(root);
+                let oid = oid(b"abandoned");
+                let stored = store_object_in_place(&db, 1, &storage, &place, &oid, &spool, 9);
+                place.lock.scope(stored).await
+            }
+        });
+        let compressing =
+            tokio::task::spawn_blocking(move || std::fs::File::options().write(true).open(&spool));
+        let compressing = tokio::time::timeout(std::time::Duration::from_secs(60), compressing)
+            .await
+            .expect("the compression begins")
+            .unwrap()
+            .unwrap();
+        upload.abort();
+        assert!(upload.await.unwrap_err().is_cancelled());
+
+        let repository = Subject::Repository(1);
+        assert!(
+            take(&root, repository).await.is_err(),
+            "the repository was given away with a thread still writing to it"
+        );
+        drop(compressing);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while take(&root, repository).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("nobody writes to it any more");
+    }
+
     async fn insert_uploaded_object(
         db: &DatabaseConnection,
         repo_id: i64,
@@ -2466,6 +2727,82 @@ mod blob_publication_tests {
         );
     }
 
+    /// card_a9cb58373053: an upload that never finished leaves its row behind,
+    /// and the next attempt completes that row. Judged by the row's age alone
+    /// the bytes just received were an old orphan, free to be removed before
+    /// the push they belong to moved its ref.
+    #[tokio::test]
+    async fn an_upload_into_an_old_unfinished_row_is_kept_until_its_push_lands() {
+        const PAYLOAD: &[u8] = b"stored at the second attempt, two days later";
+        let dir = tempfile::tempdir().unwrap();
+        let db = setup_db().await;
+        let repo_root = dir.path().join("repos");
+        let repo_path = repo_root.join("owner/repo.git");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .unwrap()
+            .run(&["init", "-q", "--bare"], Some(&repo_path))
+            .unwrap()
+            .ensure_success()
+            .unwrap();
+        let storage = LocalBlobStorage::new(dir.path().join("blobs"));
+        let oid = oid(PAYLOAD);
+        let abandoned = rg_db::ops::lfs_object_ops::create(
+            &db,
+            lfs_object::ActiveModel {
+                id: NotSet,
+                repo_id: Set(1),
+                oid: Set(oid.clone()),
+                size: Set(PAYLOAD.len() as i64),
+                uploaded: Set(false),
+                created_at: Set(chrono::Utc::now() - chrono::Duration::days(2)),
+                publisher_token: Set(None),
+                publisher_since: Set(None),
+                last_claimed_at: Set(None),
+            },
+        )
+        .await
+        .unwrap();
+
+        store_object(&db, 1, &storage, "owner", "repo", &oid, PAYLOAD)
+            .await
+            .unwrap();
+
+        // A removal that had read the row before the upload decides here.
+        let now = chrono::Utc::now();
+        assert!(
+            !rg_db::ops::lfs_object_ops::lease_unused_for_removal(
+                &db,
+                1,
+                abandoned.id,
+                "removal",
+                now - crate::lfs::gc::ORPHAN_GRACE,
+            )
+            .await
+            .unwrap(),
+            "bytes stored a moment ago were leased for removal"
+        );
+        let pruned = crate::lfs::gc::prune(
+            &db,
+            &storage,
+            &repo_root,
+            super::LfsRepository {
+                id: 1,
+                owner: "owner",
+                name: "repo",
+            },
+            &repo_path,
+            std::slice::from_ref(&oid),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pruned.deleted, Vec::<String>::new(), "{pruned:?}");
+        let key = lfs_object_key("owner", "repo", &oid, true).unwrap();
+        assert!(storage.exists(&key).await.unwrap());
+    }
+
     /// Both publication sources must carry the publication outcome to
     /// `mark_uploaded`: the buffered source exercises the same rollback branch
     /// without pretending to be a second production upload API.
@@ -2509,12 +2846,11 @@ mod blob_publication_tests {
 
         let source = dir.path().join("file-retry.upload");
         std::fs::write(&source, file_payload).unwrap();
-        let file_error = store_object_from_file(
+        let file_error = store_object_in_place(
             &db,
             1,
             &storage,
-            "owner",
-            "repo",
+            &in_place(dir.path()).await,
             &file_oid,
             &source,
             file_payload.len() as i64,
@@ -2609,12 +2945,11 @@ mod blob_publication_tests {
         let source = dir.path().join("upload.bin");
         std::fs::write(&source, payload).unwrap();
 
-        store_object_from_file(
+        store_object_in_place(
             &db,
             1,
             &storage,
-            "owner",
-            "repo",
+            &in_place(dir.path()).await,
             &oid,
             &source,
             payload.len() as i64,
@@ -2666,12 +3001,11 @@ mod blob_publication_tests {
         let file_key = lfs_object_key("owner", "repo", &file_oid, true).unwrap();
         let source = dir.path().join("new-file.upload");
         std::fs::write(&source, file_payload).unwrap();
-        store_object_from_file(
+        store_object_in_place(
             &db,
             1,
             &storage,
-            "owner",
-            "repo",
+            &in_place(dir.path()).await,
             &file_oid,
             &source,
             file_payload.len() as i64,
@@ -2740,18 +3074,18 @@ mod blob_publication_tests {
         // lease and its bytes already under the shared key.
         let source = dir.path().join("second.upload");
         std::fs::write(&source, payload).unwrap();
+        let place = in_place(dir.path()).await;
         let second = tokio::spawn({
             let db = db.clone();
             let storage = Arc::clone(&second_storage);
             let oid = oid.clone();
             let source = source.clone();
             async move {
-                store_object_from_file(
+                store_object_in_place(
                     &db,
                     1,
                     storage.as_ref(),
-                    "owner",
-                    "repo",
+                    &place,
                     &oid,
                     &source,
                     payload.len() as i64,
@@ -3125,5 +3459,131 @@ mod ssh_grant_tests {
         ] {
             assert_eq!(parse_actor_token(rejected), None, "{rejected}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fork_copy_tests {
+    use super::*;
+    use crate::blob_storage::LocalBlobStorage;
+    use sea_orm::{ConnectionTrait, Set};
+
+    fn git(directory: &std::path::Path, args: &[&str]) {
+        rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .unwrap()
+            .run(args, Some(directory))
+            .unwrap()
+            .ensure_success()
+            .unwrap();
+    }
+
+    /// An object that was uploaded while the source was cloned is in the second
+    /// list only. Gone before it could be held, it is one the source stored and
+    /// the fork lacks, not one that was never there.
+    #[tokio::test]
+    async fn an_object_seen_only_after_the_clone_and_gone_since_is_a_conflict() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let db = crate::test_support::migrated_memory_database().await;
+        let storage = LocalBlobStorage::new(root);
+        let source = LfsRepository {
+            id: 1,
+            owner: "source",
+            name: "assets",
+        };
+        // Held in the order of their ids.
+        let (first, second) = ("a".repeat(64), "b".repeat(64));
+
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q"]);
+        for oid in [&first, &second] {
+            std::fs::write(
+                work.join(format!("{}.bin", &oid[..1])),
+                format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 7\n"),
+            )
+            .unwrap();
+        }
+        git(&work, &["add", "."]);
+        git(
+            &work,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "two pointers",
+            ],
+        );
+        std::fs::create_dir(root.join("forker")).unwrap();
+        git(
+            root,
+            &["clone", "-q", "--bare", "work", "forker/assets.git"],
+        );
+
+        let before_clone = SeenObjects::stored_by(&db, source.id).await.unwrap();
+        for oid in [&first, &second] {
+            let key = lfs_object_key(source.owner, source.name, oid, false).unwrap();
+            storage.put(&key, b"content").await.unwrap();
+            lfs_object_ops::create(
+                &db,
+                lfs_object::ActiveModel {
+                    id: sea_orm::NotSet,
+                    repo_id: Set(source.id),
+                    oid: Set(oid.clone()),
+                    size: Set(7),
+                    uploaded: Set(true),
+                    created_at: Set(chrono::Utc::now()),
+                    publisher_token: Set(None),
+                    publisher_since: Set(None),
+                    last_claimed_at: Set(None),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        // Between the second list and the hold on `second`.
+        db.execute_unprepared(&format!(
+            "CREATE TRIGGER clean_up_the_source AFTER UPDATE ON lfs_objects \
+             WHEN NEW.oid = '{first}' AND NEW.last_claimed_at IS NOT NULL \
+             BEGIN DELETE FROM lfs_objects WHERE oid = '{second}'; END"
+        ))
+        .await
+        .unwrap();
+
+        crate::deletion_recovery::open_repository_creation(
+            &storage,
+            "fork",
+            "repository fork",
+            &root.join("forker/assets.git"),
+            1,
+            None,
+            source.name,
+        )
+        .await
+        .unwrap();
+        let error = copy_repository_objects(
+            &db,
+            &storage,
+            root,
+            source,
+            CopyDestination {
+                owner: "forker",
+                journal: &storage,
+                creation_id: "fork",
+            },
+            before_clone,
+            &Default::default(),
+        )
+        .await
+        .map(|copied| copied.rows())
+        .expect_err("the fork would lack an object its source stored");
+
+        assert!(error.is::<crate::error::Conflict>(), "{error:#}");
+        assert!(format!("{error:#}").contains(&second), "{error:#}");
     }
 }

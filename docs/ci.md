@@ -19,7 +19,9 @@ nothing exists the trigger is refused with a message naming every path. Workflow
 that refusal: a push to the branch of a repository whose only workflow is
 `on: pull_request` simply runs nothing — no pipeline, the way Gitea and GitHub
 treat it — while a manual run or a retry of such an event answers `400` naming
-the event and the ref. The native format is also the supported escape hatch
+the event and the ref. A manual run takes a branch or a tag; any other ref, such
+as the ones the server keeps for pull requests, is answered like one that does not
+exist. The native format is also the supported escape hatch
 for everything the Actions subset cannot express.
 
 **Unknown keys are refused, not ignored.** Every job block, the `concurrency`
@@ -205,7 +207,7 @@ The value must be an image reference, `[registry[:port]/]path[:tag][@digest]`
 (an IPv6 registry is written in brackets, digests are `sha256:`, `sha384:` or
 `sha512:`). Anything else — `--privileged`, `-v/:/host` — is refused when the
 pipeline is created, with the job and the rule in the error, and the runners
-refuse it again before `docker run`.
+refuse it again before they create a container.
 
 **Rootful and rootless Docker are both supported.** The container runs with
 `--cap-drop ALL`, so it can write to the mounted workspace only as the
@@ -231,7 +233,8 @@ nothing is left out of the pipeline.
 
 Exported into the job's environment. Names must look like `[A-Za-z_][A-Za-z0-9_]*`;
 a name that does not is refused when the pipeline is created. A name the runner
-sets itself (`CI`, `CI_*`) is ignored, and the job log says which ones.
+sets itself (`CI`, `CI_*`, `PLOMBIR_GIT`, `PLOMBIR_GIT_DOLLAR`) is ignored, and
+the job log says which ones.
 
 A job that runs in a container gets its variables through the runner's own
 `docker` client, which runs on the host. Names that would reconfigure that
@@ -263,7 +266,8 @@ fired.
 ### `when`
 
 `on_success` (the default) runs the job as part of the pipeline. `manual` holds
-it until someone starts it from the UI or the API. Any other value is refused
+it until someone starts it from the UI or the API, which is possible once the
+stages before it have finished. Any other value is refused
 with a message naming the job and the two accepted values.
 
 ### `if`
@@ -277,7 +281,8 @@ accepted as a synonym.
   variables and `matrix.NAME` for the current matrix variant.
 - Operators: `==`, `!=`, `&&`, `||`, `!`, parentheses; string literals in single
   quotes, a quote inside one doubled (`'it''s'`) as on GitHub, a backslash an
-  ordinary character; `true` / `false`.
+  ordinary character; `true` / `false`. Two texts are compared without regard to
+  case, a text and a boolean as numbers, as on GitHub: `true == 'true'` is false.
 - Functions: `startsWith(a, b)`, `endsWith(a, b)`, `contains(a, b)`, `success()`.
 
 Anything else — an unknown context name, an unsupported function — is refused
@@ -360,7 +365,9 @@ the key:
 A job's log is shown while the job runs, on both the embedded runner and an
 external one, not only once it has ended. The live text is masked before it
 is stored or sent to the job page, including a secret that the border of two
-pieces of output cuts in half, and its base64 and percent-encoded forms. When
+pieces of output cuts in half, and its base64 and percent-encoded forms —
+base64 of a longer value the secret is part of, such as `user:password` in an
+`Authorization: Basic` header, included. When
 the job ends, the runner stores the whole log once more and the job page
 reads it from the start: that log is the one the job keeps.
 
@@ -369,6 +376,62 @@ reach stops showing the log live for the rest of the job; the whole log still
 arrives at the end. An external runner sends the live log as numbered pieces
 (`x-job-log-seq`), so a piece it sends again after a lost answer is written
 once.
+
+### A job that is interrupted
+
+A job whose server is stopped or killed in the middle runs again from the
+start, on the same job page. What it had printed stays: the job's log keeps the
+text of the interrupted attempt where it was, followed by the logs of its steps
+and a line that says the attempt was interrupted, and the next attempt writes
+after that. All interrupted attempts of one job keep at most 8 MiB together,
+headings included. A log that reaches the limit ends with a line that says so,
+and nothing of a later interrupted attempt is added to it.
+
+The embedded runner never runs a job beside itself. It works on a pipeline
+under a file lock, `<repository root>/.locks/pipeline-<id>.lock`, and whatever
+works in the pipeline's workspace keeps that lock: the processes of a job that
+runs on the host, the `git` that checks the sources out, and the Docker client
+that starts a container. So after `kill -9` of the server the next one leaves
+the pipeline alone while any of them is still working, and goes on with it within
+a minute or so of its end. The server's log says that a pipeline is still being
+executed. To have it sooner, find who holds the lock and end those processes:
+
+```sh
+fuser -v <repository root>/.locks/pipeline-<id>.lock
+```
+
+A daemon that a job started and left running holds the lock too, for as long as
+it lives. Do not delete the lock file: a lock belongs to the file, and the next
+server would lock a new one beside the job that is still working.
+
+A container belongs to the Docker daemon and outlives the server too. Its ID is
+written to `_ci_workspaces/<repository id>/<pipeline id>.containers` under the
+repository root before it starts; if that cannot be done, or the daemon does not
+say who it is, the container is not started and the job fails with the reason.
+The next server removes the containers it finds there before it touches the
+workspace. When it cannot show that they are gone, the pipeline waits and its
+first waiting job says so in its log. That is so when Docker does not answer, and
+when the containers were started by another daemon: a server on another host with
+the same storage, for one. A daemon is told by its ID; one that has none, such as
+Podman, by the address in the Docker context or `DOCKER_HOST` and the name of
+this machine, and one without either is never taken for the same. If the
+containers are gone for good, delete the `.containers` file and the pipeline
+goes on. The containers of a pipeline that was canceled in the meantime are
+removed as well, at the start of the server or within a minute or so.
+
+The workspace of a pipeline that has finished, `_ci_workspaces/<repository
+id>/<pipeline id>`, goes at the next start of the server if the one before was
+killed. It stays while the lock is held, while a process works in it, and while
+its `.containers` file is there. What cannot be deleted, such as files a
+container wrote as root, is one line in the server's log.
+
+On a file system without file locks only one server may run, and a pipeline
+interrupted there is not continued: cancel it and start it again.
+
+A job on an external runner outlives a restart of the server. When the runner
+itself is killed in the middle, the job ends as `failed` with the reason in its
+log and is not run again by itself: see
+[When a runner loses a job](runner.md#when-a-runner-loses-a-job).
 
 ## Secrets and workload identity
 
@@ -497,7 +560,10 @@ build:
 
 - `key` may reference the job's environment as `$NAME` or `${NAME}`, which is
   how you get one cache per branch (`cargo-${CI_REF}`) instead of one shared by
-  every ref. After substitution it must be 1–512 bytes.
+  every ref. Both spellings give the same key. `$NAME` reads the longest name it
+  can, as in a shell, so write `${NAME}` before a letter, a digit or `_`. A name
+  the job does not have stays as written, and a value is not searched for
+  references of its own. After substitution the key must be 1–512 bytes.
 - `paths` takes 1–64 entries. Each must stay inside the workspace: an absolute
   path or one containing `..` is refused.
 - A cache miss, a failed restore or a failed save **never** fails the job — the
@@ -573,7 +639,7 @@ deploy:
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
 | `group` | string | — | The group this pipeline joins. **Required** when the block is present. |
-| `cancel_in_progress` | bool | `false` | Cancel the running pipelines of the group instead of refusing the new one. |
+| `cancel_in_progress` | bool | `false` | Cancel the running pipeline of the group instead of waiting for it. |
 
 - `group` may use `${{ ref }}` (the full ref) and `${{ branch }}` (the short
   branch name). The Actions spellings `${{ github.ref }}`,
@@ -584,9 +650,25 @@ deploy:
   **refused**. Left alone it would be one literal group shared by every ref of
   the repository, which under `cancel_in_progress` is a standing order to cancel
   whatever else is running.
-- With `cancel_in_progress: false`, triggering while the group is busy is
-  answered with a conflict naming the group and the number of active pipelines —
-  wait for them, or set the flag.
+- A group is compared without regard to case: `Deploy` and `deploy` are one.
+- With `cancel_in_progress: false`, a pipeline triggered while the group is busy
+  is created and waits, `pending`, until the one before it has finished. Its page
+  names the pipeline it waits for. One pipeline waits at most: a newer one takes
+  the place of the one that waited, which is `canceled` with the reason in the
+  log of its jobs.
+- A group is also busy while a registered runner stops a job of a canceled
+  pipeline, or one that `fail-fast` canceled. The runner hears of it within
+  fifteen seconds and reports when the job has stopped. If no report comes, the
+  group is free five minutes after the cancellation: the runner was killed, or
+  is older than this check, and a job it left may still be at work then.
+- The embedded runner also waits until what a canceled pipeline of the group
+  started has stopped: a job that is canceled while it runs is stopped within
+  half a minute, and one whose server was killed may have left a container or a
+  process behind. Containers it stops itself. The first waiting job says in its
+  log what it waits for; [A job that is interrupted](#a-job-that-is-interrupted)
+  says what to do about it.
+- A pipeline that stopped at a `manual` job or an approval still holds its group.
+  Run the job, or cancel the pipeline, to let the next one start.
 
 ## When the file is wrong
 

@@ -2,7 +2,9 @@
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait,
+};
 
 use crate::db::DbPools;
 use crate::db_retry::{classify, classify_anyhow};
@@ -287,13 +289,12 @@ async fn spawn_notify_watchers_issue_opened(
 ///
 /// `model.number` is set here; whatever the caller left in it is overwritten.
 ///
-/// This is also where an issue is *counted*, for the same reason
-/// `repos_created_total` is counted in `create_repo_with_opts`: two live paths
-/// bring an issue into existence — `create_issue` behind `POST .../issues`, and
-/// `import::service::create_imported_issue` replaying somebody else's tracker —
-/// and only this allocator is common to both. With the single producer in the
-/// REST handler, importing a repository with four hundred issues moved
-/// `plombir_git_issues_opened_total` by nothing.
+/// This is also where an issue is *counted* ([`count_opened`]), for the same
+/// reason `repos_created_total` is counted in `create_repo_with_opts`. The
+/// import, which writes an issue under the number it already has, counts it by
+/// the same function. When only the REST handler counted, importing a
+/// repository with four hundred issues moved `plombir_git_issues_opened_total`
+/// by nothing.
 ///
 /// An imported issue that arrives already closed is counted as closed too. The
 /// alternative — counting the arrival but never its terminal state — makes
@@ -306,7 +307,11 @@ pub(crate) async fn insert_with_repo_number(
     model: issue::ActiveModel,
     label_ids: Option<Vec<i64>>,
 ) -> Result<Issue> {
-    insert_counted(db, repo_id, model, label_ids, Numbering::Next).await
+    let issue =
+        insert_with_repo_number_gated(db, repo_id, model, label_ids, |_| std::future::ready(()))
+            .await?;
+    count_opened(&issue);
+    Ok(issue)
 }
 
 /// Insert one issue under exactly `number` — the number it had on the
@@ -316,43 +321,34 @@ pub(crate) async fn insert_with_repo_number(
 /// A number someone already holds is final, not a race to re-read past: the
 /// insert fails with the UNIQUE violation ([`rg_db::is_unique_violation_anyhow`]
 /// tells it apart) instead of taking another number, because a quietly moved
-/// number sends every reference to the wrong issue. Busy-backend outcomes are
-/// still retried, as for any create.
+/// number sends every reference to the wrong issue.
+///
+/// One statement of the transaction the import writes the whole issue in. The
+/// import retries that as a whole, and calls [`count_opened`] once it is
+/// committed.
 pub(crate) async fn insert_with_source_number(
-    db: &DatabaseConnection,
-    repo_id: i64,
+    db: &impl ConnectionTrait,
     number: i64,
-    model: issue::ActiveModel,
-    label_ids: Option<Vec<i64>>,
+    mut model: issue::ActiveModel,
 ) -> Result<Issue> {
-    insert_counted(db, repo_id, model, label_ids, Numbering::Source(number)).await
-}
-
-/// Which number the insert loop writes.
-#[derive(Clone, Copy, Debug)]
-enum Numbering {
-    /// The next free one, `MAX(number) + 1`, re-read after every lost race.
-    Next,
-    /// Exactly this one; see [`insert_with_source_number`].
-    Source(i64),
-}
-
-async fn insert_counted(
-    db: &DatabaseConnection,
-    repo_id: i64,
-    model: issue::ActiveModel,
-    label_ids: Option<Vec<i64>>,
-    numbering: Numbering,
-) -> Result<Issue> {
-    let issue = insert_with_repo_number_gated(db, repo_id, model, label_ids, numbering, |_| {
-        std::future::ready(())
+    model.number = Set(number);
+    model.insert(db).await.map_err(|error| {
+        let taken = rg_db::is_unique_violation(&error);
+        let error = anyhow::Error::new(error).context("db: create issue");
+        if taken {
+            error.context(format!("issue #{number} already exists in this repository"))
+        } else {
+            error
+        }
     })
-    .await?;
+}
+
+/// Count an issue that was just created.
+pub(crate) fn count_opened(issue: &Issue) {
     crate::metrics_hook::record_issue_opened();
     if issue.state == "closed" {
         crate::metrics_hook::record_issue_closed();
     }
-    Ok(issue)
 }
 
 /// The bounded allocate-then-insert loop behind [`insert_with_repo_number`].
@@ -366,7 +362,6 @@ async fn insert_with_repo_number_gated<F, Fut>(
     repo_id: i64,
     model: issue::ActiveModel,
     label_ids: Option<Vec<i64>>,
-    numbering: Numbering,
     after_allocate: F,
 ) -> Result<Issue>
 where
@@ -388,10 +383,7 @@ where
         };
 
         let numbered: Result<Issue> = async {
-            let number = match numbering {
-                Numbering::Next => issue_ops::next_number(&txn, repo_id).await?,
-                Numbering::Source(number) => number,
-            };
+            let number = issue_ops::next_number(&txn, repo_id).await?;
             after_allocate(attempt).await;
             let mut candidate = model.clone();
             candidate.number = Set(number);
@@ -410,12 +402,6 @@ where
                         "issue create failed and its transaction could not be rolled back: \
                          {rollback_error}"
                     ));
-                }
-                if let Numbering::Source(number) = numbering {
-                    if rg_db::is_unique_violation_anyhow(&error) {
-                        return Err(error)
-                            .context(format!("issue #{number} already exists in this repository"));
-                    }
                 }
                 if retry.is_worthwhile() && budget.may_retry() {
                     retry.wait(attempt).await;
@@ -567,10 +553,6 @@ pub async fn get_issue(
 /// `agent_runs` is how an assignment to a bot starts an agent run
 /// ([`crate::agent::run`]); `None` for a caller with no CI wiring, whose
 /// assignments start nothing.
-///
-/// `delivery_tracker` is where the milestone-completion watch fan-out is
-/// detached to; `None` = the process-global delivery tracker. See
-/// [`crate::notification::spawn_notify_watchers`].
 #[allow(clippy::too_many_arguments)]
 pub async fn update_issue(
     db: &impl crate::db::DbPools,
@@ -583,7 +565,6 @@ pub async fn update_issue(
     labels: Option<Vec<String>>,
     assignee_id: Option<Option<i64>>,
     milestone_id: Option<Option<i64>>,
-    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     actor_id: Option<i64>,
     agent_runs: Option<&crate::agent::run::AgentRunLauncher<'_>>,
 ) -> Result<Issue> {
@@ -597,6 +578,9 @@ pub async fn update_issue(
         body.as_deref(),
         crate::text_limits::MAX_BODY_CHARS,
     )?;
+    if title.as_ref().is_some_and(|title| title.trim().is_empty()) {
+        return Err(crate::error::invalid_request("issue title cannot be empty"));
+    }
     let pools = db.owned();
     let db = pools.read();
     let existing = get_issue(db, owner, repo_name, number).await?;
@@ -606,20 +590,38 @@ pub async fn update_issue(
         .filter(|id| Some(*id) != previous_assignee);
     let unassigned = previous_assignee
         .filter(|_| assignee_id.is_some_and(|assignee| assignee != previous_assignee));
+    // Taking the issue off a bot at work on it stops the run, which is not
+    // every writer's to do.
+    let stopped_runs = match unassigned {
+        Some(previous) => {
+            crate::agent::run::runs_to_unassign(db, existing.id, previous, actor_id).await?
+        }
+        None => Vec::new(),
+    };
     // An assignment to a bot asks it for a run (ADR-0001 D6). Its checks are
     // read here, inside the request: whether a person or a run's token made
     // the assignment is the request's credential. The run itself is written
     // below, in the assignment's own transaction (card_b391e92474a0).
     let agent_plan = match (agent_runs, new_assignee) {
-        (Some(launcher), Some(assignee)) => Some(
-            crate::agent::run::plan_assignment(&pools, launcher, &existing, assignee, actor_id)
-                .await,
-        ),
+        (Some(launcher), Some(assignee)) => {
+            // The run works from what this edit saves, not from what it
+            // replaces.
+            let mut saved = existing.clone();
+            if let Some(title) = &title {
+                saved.title.clone_from(title);
+            }
+            if let Some(body) = &body {
+                saved.body = Some(body.clone());
+            }
+            Some(
+                crate::agent::run::plan_assignment(&pools, launcher, &saved, assignee, actor_id)
+                    .await,
+            )
+        }
         _ => None,
     };
     let issue_id = existing.id;
     let issue_repo_id = existing.repo_id;
-    let issue_milestone_id = existing.milestone_id;
     let was_open = existing.state == "open";
     let edited = title.as_ref().is_some_and(|value| value != &existing.title)
         || body
@@ -630,9 +632,6 @@ pub async fn update_issue(
     let mut active: issue::ActiveModel = existing.into();
 
     if let Some(t) = title {
-        if t.trim().is_empty() {
-            return Err(crate::error::invalid_request("issue title cannot be empty"));
-        }
         active.title = Set(t);
     }
     if let Some(b) = body {
@@ -694,6 +693,7 @@ pub async fn update_issue(
             let active = active.clone();
             let label_ids = label_ids.clone();
             let trigger_key = trigger_key.clone();
+            let stopped_runs = &stopped_runs;
             async move {
                 let txn = db.begin().await.context("db: begin transaction")?;
                 let written: Result<_> = async {
@@ -705,8 +705,14 @@ pub async fn update_issue(
                     // assignment that started it, in the same transaction.
                     let ended = match unassigned {
                         Some(previous) => {
-                            crate::agent::run::end_for_unassignment(&txn, issue_id, previous)
-                                .await?
+                            crate::agent::run::end_for_unassignment(
+                                &txn,
+                                issue_id,
+                                previous,
+                                stopped_runs,
+                                actor_id,
+                            )
+                            .await?
                         }
                         None => Vec::new(),
                     };
@@ -821,21 +827,6 @@ pub async fn update_issue(
                     .await
             {
                 tracing::warn!(error = %format!("{e:#}"), "failed to trigger issue.closed webhook");
-            }
-
-            if let Some(mid) = issue_milestone_id {
-                if let Ok(remaining) =
-                    rg_db::ops::milestone_ops::count_open_by_milestone(db, issue_repo_id, mid).await
-                {
-                    if remaining == 0 {
-                        if let Err(e) =
-                            notify_milestone_closed(&pools, issue_repo_id, mid, delivery_tracker)
-                                .await
-                        {
-                            tracing::warn!(milestone_id = %mid, error = %format!("{e:#}"), "failed to notify milestone closed");
-                        }
-                    }
-                }
             }
         }
     }
@@ -964,11 +955,15 @@ pub async fn list_comments(
 
 // ── Helpers ─────────────────────────────────────────────────────────────
 
-/// Notify watchers and trigger webhook when all issues in a milestone are closed.
-async fn notify_milestone_closed(
+/// Tell the webhooks and the watchers that a milestone was closed.
+///
+/// For the caller that closed it, once: closing the last issue of a milestone
+/// does not close the milestone.
+pub async fn notify_milestone_closed(
     db: &impl crate::db::DbPools,
     repo_id: i64,
     milestone_id: i64,
+    actor_id: Option<i64>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<()> {
     let pools = db.owned();
@@ -987,7 +982,7 @@ async fn notify_milestone_closed(
     // Notify watchers about milestone completion. Missing rows mean that there
     // is no longer context to announce; a failed read is a different outcome
     // and must remain visible even though this best-effort side effect does not
-    // unwind the issue update that was already committed.
+    // unwind the closing that was already committed.
     let milestone = match rg_db::ops::milestone_ops::find_by_id(db, milestone_id).await {
         Ok(Some(milestone)) => milestone,
         Ok(None) => return Ok(()),
@@ -1018,14 +1013,26 @@ async fn notify_milestone_closed(
         }
     };
 
-    // Detached: closing the last issue of a milestone answers an HTTP request,
-    // and the fan-out below is a read check plus an insert for every subscriber.
+    // Whoever closed it is not told about it. An account that cannot be read
+    // costs that courtesy and nothing else.
+    let author_name = match actor_id {
+        Some(actor_id) => {
+            crate::notification::best_effort_user_by_id(db, actor_id, repo_id, "milestone", "actor")
+                .await
+                .map(|user| user.username)
+                .unwrap_or_default()
+        }
+        None => String::new(),
+    };
+
+    // Detached: closing a milestone answers an HTTP request, and the fan-out
+    // below is a read check plus an insert for every subscriber.
     crate::notification::spawn_notify_watchers(
         &pools,
         delivery_tracker.unwrap_or_else(|| crate::task_tracker::delivery_tracker()),
         crate::notification::WatchEvent {
             repo_id,
-            author_name: String::new(),
+            author_name,
             title: format!("Milestone {} in {}", "closed", repo.name),
             notification_type: "milestone".to_string(),
             body: Some(format!("Milestone '{}' {}", milestone.title, "closed")),
@@ -1147,7 +1154,6 @@ mod number_allocation_tests {
             repo_id,
             issue_model(repo_id, user_id, "first"),
             None,
-            Numbering::Next,
             gate(same_read.clone()),
         );
         let second = insert_with_repo_number_gated(
@@ -1155,7 +1161,6 @@ mod number_allocation_tests {
             repo_id,
             issue_model(repo_id, user_id, "second"),
             None,
-            Numbering::Next,
             gate(same_read.clone()),
         );
 
@@ -1180,26 +1185,16 @@ mod number_allocation_tests {
     async fn a_source_number_is_written_as_is_and_never_moved() {
         let (_dir, db, user_id, repo_id) = repo_fixture("issuesource").await;
 
-        let imported = insert_with_source_number(
-            &db,
-            repo_id,
-            41,
-            issue_model(repo_id, user_id, "from GitHub"),
-            None,
-        )
-        .await
-        .expect("a free source number is written");
+        let imported =
+            insert_with_source_number(&db, 41, issue_model(repo_id, user_id, "from GitHub"))
+                .await
+                .expect("a free source number is written");
         assert_eq!(imported.number, 41);
 
-        let error = insert_with_source_number(
-            &db,
-            repo_id,
-            41,
-            issue_model(repo_id, user_id, "imported twice"),
-            None,
-        )
-        .await
-        .expect_err("a held source number is not renumbered");
+        let error =
+            insert_with_source_number(&db, 41, issue_model(repo_id, user_id, "imported twice"))
+                .await
+                .expect_err("a held source number is not renumbered");
         assert!(rg_db::is_unique_violation_anyhow(&error), "{error:#}");
         assert!(
             format!("{error:#}").contains("issue #41 already exists"),
@@ -1237,7 +1232,6 @@ mod number_allocation_tests {
             repo_id,
             issue_model(repo_id, user_id, "mine"),
             None,
-            Numbering::Next,
             |attempt| {
                 let db = db.clone();
                 let planted = planted.clone();
@@ -1309,7 +1303,7 @@ mod notification_lookup_tests {
             .expect("drop milestones");
         let (logs, _guard) = CapturedLogs::capture();
 
-        notify_milestone_closed(&db, 7, 11, None)
+        notify_milestone_closed(&db, 7, 11, None, None)
             .await
             .expect("notification lookup failure stays best-effort");
 
@@ -1378,7 +1372,7 @@ mod notification_lookup_tests {
             .expect("break repository lookup without removing milestone");
         let (logs, _guard) = CapturedLogs::capture();
 
-        notify_milestone_closed(&db, repo.id, milestone.id, None)
+        notify_milestone_closed(&db, repo.id, milestone.id, None, None)
             .await
             .expect("notification lookup failure stays best-effort");
 

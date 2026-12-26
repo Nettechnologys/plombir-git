@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -62,15 +64,13 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Non-unique index: create separately for SQLite compatibility
-        manager
-            .create_index(
-                Index::create()
-                    .table(Labels::Table)
-                    .col(Labels::RepoId)
-                    .name("idx_labels_repo_id")
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Labels::Table,
+            "idx_labels_repo_id",
+            Index::create().col(Labels::RepoId).to_owned(),
+        )
+        .await?;
 
         // --- issue_labels ---
         manager
@@ -125,15 +125,13 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Non-unique index for issue_labels
-        manager
-            .create_index(
-                Index::create()
-                    .table(IssueLabels::Table)
-                    .col(IssueLabels::LabelId)
-                    .name("idx_issue_labels_label_id")
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            IssueLabels::Table,
+            "idx_issue_labels_label_id",
+            Index::create().col(IssueLabels::LabelId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

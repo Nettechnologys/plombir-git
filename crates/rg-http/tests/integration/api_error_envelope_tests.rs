@@ -132,6 +132,26 @@ fn concrete_path(pattern: &str) -> String {
     path
 }
 
+/// Whether npm itself talks to the paths of `pattern`. Its two neighbours are
+/// the JSON API of the web interface.
+fn is_read_by_npm(pattern: &str) -> bool {
+    pattern
+        .split_once("/packages/npm/")
+        .is_some_and(|(_, rest)| !matches!(rest, "list" | "publish"))
+}
+
+/// npm prints the `error` of a refusal as it is, so there it is the message
+/// itself (card_01faee5afcc5).
+async fn assert_npm_can_print(response: Response, label: &str) {
+    let body: serde_json::Value = response.json().await.unwrap();
+    for field in ["error", "code"] {
+        assert!(
+            body[field].as_str().is_some_and(|text| !text.is_empty()),
+            "{label}: npm finds no {field}: {body}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn every_recorded_api_path_wraps_an_unsupported_method_refusal() {
     let (base, facts) = spawn_test_app_with_routes().await;
@@ -149,6 +169,7 @@ async fn every_recorded_api_path_wraps_an_unsupported_method_refusal() {
     );
 
     let client = Client::new();
+    let mut npm_paths = 0;
     for (pattern, registered_methods) in paths {
         let unsupported_method = ["DELETE", "PATCH", "PUT", "POST", "GET", "OPTIONS", "TRACE"]
             .into_iter()
@@ -156,18 +177,24 @@ async fn every_recorded_api_path_wraps_an_unsupported_method_refusal() {
             .map(|method| Method::from_bytes(method.as_bytes()).expect("known HTTP method"))
             .unwrap_or_else(|| panic!("{pattern} accepts every available probe method"));
         let path = concrete_path(&pattern);
-        let response = client
-            .request(unsupported_method.clone(), format!("{base}{path}"))
+        let label = format!("{unsupported_method} {pattern}");
+        let ask = || client.request(unsupported_method.clone(), format!("{base}{path}"));
+        let mut request = ask();
+        if is_read_by_npm(&pattern) {
+            npm_paths += 1;
+            assert_npm_can_print(ask().send().await.unwrap(), &label).await;
+            // The web interface reads these addresses too, in the envelope.
+            request = request.header("sec-fetch-site", "same-origin");
+        }
+        let response = request
             .send()
             .await
-            .unwrap_or_else(|error| {
-                panic!("{unsupported_method} {pattern}: request failed: {error}")
-            });
-        let label = format!("{unsupported_method} {pattern}");
+            .unwrap_or_else(|error| panic!("{label}: request failed: {error}"));
         let (status, body) = api_error(response, &label).await;
         assert!(
             status.is_client_error(),
             "{label}: expected an early client refusal, got {status}: {body}"
         );
     }
+    assert!(npm_paths > 0, "no path of the npm protocol was asked");
 }

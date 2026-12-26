@@ -1,8 +1,7 @@
 //! Gitea-compatible Markdown issue and pull-request template discovery.
 
-use crate::committed_blob::{blob_size, verified_branch_commit};
+use crate::committed_blob::CommittedFiles;
 use anyhow::{Context, Result};
-use rg_git::cli_gateway::GitCommandGateway;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -26,13 +25,13 @@ const MAX_TEMPLATE_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 /// what a set of them runs out of.
 const MAX_TEMPLATE_FILE_COUNT: usize = 256;
 
-/// Ceiling on the raw `git ls-tree -lz` listing of ONE candidate directory.
+/// Ceiling on the tree object of ONE candidate directory.
 ///
 /// The set budget above is what bounds what discovery retains — but the
 /// listing that answers it has to be held whole to be parsed, and its size
 /// scales with what a repository happened to commit under the candidate
-/// path, not with what discovery would keep. A `ls-tree -l` record is under
-/// ~200 bytes; 8 MiB fits roughly 40 000 of them, orders above any
+/// path, not with what discovery would keep. An entry is some 30 bytes and
+/// its name; 8 MiB fits more than a hundred thousand of them, orders above any
 /// legitimate issue-template directory and still small enough that a
 /// pathological repository with a million-file `.github/ISSUE_TEMPLATE/`
 /// is refused before its listing enters heap.
@@ -271,8 +270,7 @@ pub fn discover_issue_templates(
     repository_path: &Path,
     default_branch: &str,
 ) -> Result<IssueTemplateDiscovery> {
-    let git = GitCommandGateway::new()?;
-    let Some(commit_ref) = verified_branch_commit(&git, repository_path, default_branch)? else {
+    let Some(mut files) = CommittedFiles::of_branch(repository_path, default_branch)? else {
         return Ok(IssueTemplateDiscovery::default());
     };
     let mut discovery = IssueTemplateDiscovery::default();
@@ -283,14 +281,14 @@ pub fn discover_issue_templates(
     let mut budget = TemplateSetBudget::new();
 
     for directory in ISSUE_TEMPLATE_DIRS {
-        let listing = list_directory(&git, repository_path, &commit_ref, directory, &mut budget)?;
+        let listing = list_directory(&mut files, directory, &mut budget)?;
         // An entry we could not even name is a template we failed to read, not
         // one that is absent — it joins the same diagnostics as a template that
         // failed to parse instead of vanishing from a confident `200`.
         discovery.errors.extend(listing.errors);
-        for filename in listing.names {
+        for (filename, blob) in listing.files {
             let path = format!("{directory}/{filename}");
-            match read_measured_template(&git, repository_path, &commit_ref, &path)
+            match read_measured_template(&files, &path, blob)
                 .and_then(|content| parse_markdown_template(&path, &content))
             {
                 Ok(template) => discovery.templates.push(template),
@@ -302,6 +300,34 @@ pub fn discover_issue_templates(
     }
 
     Ok(discovery)
+}
+
+/// The one template `file_name` names, as [`discover_issue_templates`] would
+/// list it, read from the default branch as it stands now.
+///
+/// The name comes from a request. Anything that is not a Markdown file directly
+/// inside one of [`ISSUE_TEMPLATE_DIRS`] is not a template, so no other file of
+/// the repository can be read as one.
+pub fn read_issue_template(
+    repository_path: &Path,
+    default_branch: &str,
+    file_name: &str,
+) -> Result<IssueTemplate> {
+    let unknown = || crate::error::invalid_request("the repository has no such issue template");
+    let is_candidate = file_name.rsplit_once('/').is_some_and(|(directory, name)| {
+        ISSUE_TEMPLATE_DIRS.contains(&directory) && name.to_ascii_lowercase().ends_with(".md")
+    });
+    if !is_candidate || file_name.contains('\0') {
+        return Err(unknown());
+    }
+    let Some(mut files) = CommittedFiles::of_branch(repository_path, default_branch)? else {
+        return Err(unknown());
+    };
+    let Some(content) = try_read_text_blob(&mut files, file_name)? else {
+        return Err(unknown());
+    };
+    parse_markdown_template(file_name, &content)
+        .context(crate::error::InvalidRequest::new("invalid issue template"))
 }
 
 /// What one discovery may still spend on the set it is assembling.
@@ -354,13 +380,11 @@ impl TemplateSetBudget {
 }
 
 pub fn read_issue_config(repository_path: &Path, default_branch: &str) -> Result<IssueConfig> {
-    let git = GitCommandGateway::new()?;
-    let Some(commit_ref) = verified_branch_commit(&git, repository_path, default_branch)? else {
+    let Some(mut files) = CommittedFiles::of_branch(repository_path, default_branch)? else {
         return Ok(IssueConfig::default());
     };
     for candidate in ISSUE_CONFIGS {
-        let Some(content) = try_read_text_blob(&git, repository_path, &commit_ref, candidate)?
-        else {
+        let Some(content) = try_read_text_blob(&mut files, candidate)? else {
             continue;
         };
         let config: IssueConfig = crate::yaml::from_str(&content)
@@ -382,18 +406,16 @@ pub fn read_pull_request_template(
     repository_path: &Path,
     default_branch: &str,
 ) -> Result<Option<PullRequestTemplate>> {
-    let git = GitCommandGateway::new()?;
-    let Some(commit_ref) = verified_branch_commit(&git, repository_path, default_branch)? else {
+    let Some(mut files) = CommittedFiles::of_branch(repository_path, default_branch)? else {
         return Ok(None);
     };
     for candidate in PULL_REQUEST_TEMPLATES {
         let found = match *candidate {
             PullRequestTemplatePath::Exact(path) => {
-                try_read_text_blob(&git, repository_path, &commit_ref, path)?
-                    .map(|content| (path.to_string(), content))
+                try_read_text_blob(&mut files, path)?.map(|content| (path.to_string(), content))
             }
             PullRequestTemplatePath::GitHub(directory) => {
-                read_github_pull_request_template(&git, repository_path, &commit_ref, directory)?
+                read_github_pull_request_template(&mut files, directory)?
             }
         };
         if let Some((file_name, content)) = found {
@@ -407,87 +429,44 @@ pub fn read_pull_request_template(
 /// root), as `(path, content)`.
 ///
 /// The name is matched without regard to case, so it cannot be asked for by
-/// path: one non-recursive `ls-tree -lz` names every entry of the directory
-/// and carries each size, which spends [`MAX_TEMPLATE_SIZE`] before the blob
-/// is read — the same order [`list_directory`] keeps. Two spellings in one
+/// path: every entry of the directory is looked at, and the size of the one
+/// chosen is held against [`MAX_TEMPLATE_SIZE`] before its blob is read — the
+/// same order [`list_directory`] keeps. Two spellings in one
 /// directory are ranked by [`GITHUB_PULL_REQUEST_TEMPLATE_NAMES`] and then by
 /// byte order, so `PULL_REQUEST_TEMPLATE.md` still wins over
 /// `pull_request_template.md`, as it did when both were exact candidates.
 fn read_github_pull_request_template(
-    git: &GitCommandGateway,
-    repository_path: &Path,
-    git_ref: &str,
+    files: &mut CommittedFiles,
     directory: &str,
 ) -> Result<Option<(String, String)>> {
-    let prefix = if directory.is_empty() {
-        String::new()
-    } else {
-        format!("{directory}/")
-    };
-    let mut arguments = vec!["ls-tree", "-lz", git_ref];
-    if !prefix.is_empty() {
-        arguments.extend(["--", prefix.as_str()]);
-    }
     // The root is a directory of the repository's choosing as much as any
-    // template directory is, so its listing is bounded the same way.
-    let output = git.run_bounded(
-        &arguments,
-        Some(repository_path),
-        ISSUE_TEMPLATE_LISTING_LIMIT_BYTES,
-    )?;
-    output.ensure_success()?;
-
-    let mut best: Option<(usize, String, Option<u64>)> = None;
-    for record in output.stdout.split(|byte| *byte == 0) {
-        let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
-            continue;
-        };
-        let Some(name) = record[tab + 1..].strip_prefix(prefix.as_bytes()) else {
-            continue;
-        };
-        let lowercase = name.to_ascii_lowercase();
-        let Some(rank) = GITHUB_PULL_REQUEST_TEMPLATE_NAMES
-            .iter()
-            .position(|candidate| candidate.as_bytes() == lowercase.as_slice())
-        else {
-            continue;
-        };
-        let mut fields = record[..tab]
-            .split(|byte| *byte == b' ')
-            .filter(|field| !field.is_empty());
-        let (Some(_mode), Some(kind), Some(_object), Some(size)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        // A directory named like the template is not one, exactly as for an
-        // exact candidate in `blob_size`.
-        if kind != b"blob" {
-            continue;
-        }
-        // Every accepted name is ASCII, and ASCII case folding keeps every
-        // other byte, so a name that matched is valid UTF-8.
-        let name = String::from_utf8_lossy(name).into_owned();
-        // A size we cannot read counts as over the ceiling, as in `blob_size`.
-        let size = std::str::from_utf8(size)
-            .ok()
-            .and_then(|size| size.parse::<u64>().ok());
-        if best
-            .as_ref()
-            .is_none_or(|(best_rank, best_name, _)| (rank, &name) < (*best_rank, best_name))
-        {
-            best = Some((rank, name, size));
-        }
-    }
-
-    let Some((_, name, size)) = best else {
+    // template directory is, so its listing is bounded the same way. A
+    // directory named like the template is not in it.
+    let best = files
+        .list(directory, ISSUE_TEMPLATE_LISTING_LIMIT_BYTES)?
+        .into_iter()
+        .filter_map(|(name, blob)| {
+            let lowercase = name.to_ascii_lowercase();
+            let rank = GITHUB_PULL_REQUEST_TEMPLATE_NAMES
+                .iter()
+                .position(|candidate| candidate.as_bytes() == lowercase.as_slice())?;
+            Some((rank, name, blob))
+        })
+        .min();
+    let Some((_, name, blob)) = best else {
         return Ok(None);
     };
-    let path = format!("{prefix}{name}");
-    if size.is_none_or(|size| size > MAX_TEMPLATE_SIZE as u64) {
+    // Every accepted name is ASCII, and ASCII case folding keeps every other
+    // byte, so a name that matched is valid UTF-8.
+    let path = if directory.is_empty() {
+        name.to_string()
+    } else {
+        format!("{directory}/{name}")
+    };
+    if files.size(blob)? > MAX_TEMPLATE_SIZE as u64 {
         anyhow::bail!("template is larger than {MAX_TEMPLATE_SIZE} bytes");
     }
-    let content = read_measured_template(git, repository_path, git_ref, &path)?;
+    let content = read_measured_template(files, &path, blob)?;
     Ok(Some((path, content)))
 }
 
@@ -499,28 +478,24 @@ fn read_github_pull_request_template(
 /// bounded thing to do.
 #[derive(Debug, Default)]
 struct DirectoryListing {
-    names: Vec<String>,
+    files: Vec<(String, gix::ObjectId)>,
     /// `(path, reason)`, ready to join `IssueTemplateDiscovery::errors`.
     errors: Vec<(String, String)>,
 }
 
 /// List the Markdown issue templates directly inside `directory`, with sizes.
 ///
-/// Three things this deliberately does in one `ls-tree` rather than in the
-/// caller's loop:
+/// Three things this deliberately does before the caller's loop rather than in
+/// it:
 ///
-/// - **Not recursive.** Only this directory's own files are templates, and the
-///   old `-r` had git walk every nested tree under it so this could discard
-///   the results — a directory of a million files somewhere below cost a full
-///   listing collected in memory and then thrown away. Git does that filtering
-///   now.
-/// - **`-l`, so the size arrives with the name.** It is what the per-file
-///   ceiling and the set budget are both spent against, and spending them here
-///   means every one of them is spent before the first `cat-file blob` runs.
-///   It also replaces one `git ls-tree` per template with one for the whole
-///   directory.
-/// - **The type field is read**, so a *directory* named `bug.md` is not offered
-///   as a template. Non-recursive listing is what makes that possible to see.
+/// - **Not recursive.** Only this directory's own files are templates, and a
+///   directory of a million files somewhere below must not cost their listing.
+/// - **The size is asked for with the name.** It is what the per-file ceiling
+///   and the set budget are both spent against, and spending them here means
+///   every one of them is spent before the first blob is read. A size is in the
+///   object's header, so asking does not read it.
+/// - **Only files**, so a *directory* named `bug.md` is not offered as a
+///   template.
 ///
 /// Git path bytes are not required to be UTF-8, and an entry we cannot decode
 /// is not an entry that is not there: the previous `from_utf8(..).ok()` dropped
@@ -528,68 +503,30 @@ struct DirectoryListing {
 /// an entry is reported instead, named with a lossy rendering — recognizable to
 /// an operator without pretending the bytes were ever valid UTF-8.
 fn list_directory(
-    git: &GitCommandGateway,
-    repository_path: &Path,
-    git_ref: &str,
+    files: &mut CommittedFiles,
     directory: &str,
     budget: &mut TemplateSetBudget,
 ) -> Result<DirectoryListing> {
-    let pathspec = format!("{directory}/");
-    // The listing itself must not be buffered without a cap: the set budget
-    // above bounds what discovery keeps, but not the raw output that answers
-    // it, and the size of that output is a property of the repository's
-    // committed shape — chosen by whoever can push. Refuse a listing bigger
-    // than any legitimate issue-template directory produces, before it ever
-    // enters heap.
-    let output = git.run_bounded(
-        &["ls-tree", "-lz", git_ref, "--", &pathspec],
-        Some(repository_path),
-        ISSUE_TEMPLATE_LISTING_LIMIT_BYTES,
-    )?;
-    output.ensure_success()?;
-    let prefix = format!("{directory}/");
     let mut listing = DirectoryListing::default();
-    for record in output.stdout.split(|byte| *byte == 0) {
-        let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
-            continue;
-        };
-        let Some(relative) = record[tab + 1..].strip_prefix(prefix.as_bytes()) else {
-            continue;
-        };
+    // The listing itself must not be held without a cap: the set budget above
+    // bounds what discovery keeps, but not the tree that answers it, and the
+    // size of that tree is a property of the repository's committed shape —
+    // chosen by whoever can push.
+    for (name, blob) in files.list(directory, ISSUE_TEMPLATE_LISTING_LIMIT_BYTES)? {
         // The `.md` gate runs on the raw bytes so an undecodable name is still
         // classified before it is reported.
-        if relative.is_empty()
-            || relative.contains(&b'/')
-            || !relative.to_ascii_lowercase().ends_with(b".md")
-        {
-            continue;
-        }
-        // The size field is right-aligned inside its column, so the separators
-        // are runs of spaces rather than single ones — the same parse
-        // `committed_blob::blob_size` makes of the same output.
-        let mut fields = record[..tab]
-            .split(|byte| *byte == b' ')
-            .filter(|field| !field.is_empty());
-        let (Some(_mode), Some(kind), Some(_object), Some(size)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        // A tree or submodule that happens to be named `bug.md` is not a
-        // template. Skipped rather than reported: nothing about it says the
-        // author meant it as one.
-        if kind != b"blob" {
+        if !name.to_ascii_lowercase().ends_with(b".md") {
             continue;
         }
 
-        let path = format!("{prefix}{}", String::from_utf8_lossy(relative));
+        let path = format!("{directory}/{name}");
         // Charged for every candidate, read or not: an entry that is never read
         // still costs a path and a diagnostic, so this is what bounds the error
         // list as well as the template list.
         budget.charge_file(&path)?;
 
-        let name = match std::str::from_utf8(relative) {
-            Ok(name) => name,
+        let name = match std::str::from_utf8(&name) {
+            Ok(name) => name.to_string(),
             Err(error) => {
                 listing.errors.push((
                     path,
@@ -599,76 +536,66 @@ fn list_directory(
             }
         };
 
-        // A size we cannot read counts as over the ceiling rather than as a
-        // template of unknown length, the same way `blob_size` treats it.
-        let size = std::str::from_utf8(size)
-            .ok()
-            .and_then(|size| size.parse::<u64>().ok());
-        let Some(size) = size.filter(|size| *size <= MAX_TEMPLATE_SIZE as u64) else {
+        let size = match files.size(blob) {
+            Ok(size) => size,
+            Err(error) => {
+                listing.errors.push((path, format!("{error:#}")));
+                continue;
+            }
+        };
+        if size > MAX_TEMPLATE_SIZE as u64 {
             listing.errors.push((
                 path,
                 format!("template is larger than {MAX_TEMPLATE_SIZE} bytes"),
             ));
             continue;
-        };
+        }
         // Only now, when this template is one the caller will actually hold.
         budget.charge_bytes(&path, size)?;
 
-        listing.names.push(name.to_string());
+        listing.files.push((name, blob));
     }
-    listing.names.sort();
+    listing.files.sort();
     Ok(listing)
 }
 
-fn try_read_text_blob(
-    git: &GitCommandGateway,
-    repository_path: &Path,
-    git_ref: &str,
-    path: &str,
-) -> Result<Option<String>> {
-    let Some(size) = blob_size(git, repository_path, git_ref, path)? else {
+fn try_read_text_blob(files: &mut CommittedFiles, path: &str) -> Result<Option<String>> {
+    let Some((blob, size)) = files.find(path)? else {
         return Ok(None);
     };
-    // The ceiling has to be spent before the memory it bounds. `cat-file blob`
-    // has no cap of its own, and neither has the gateway that collects its
-    // output, so a template measured only once it is decoded is a ceiling that
-    // costs exactly the memory it was declared to save — and the size is chosen
-    // by whoever can push to the repository, over a handle every reader of it
-    // can call. The blob API in `rg-http::api::repo_content` reads the object
-    // header first for the same reason.
+    // The ceiling has to be spent before the memory it bounds. Reading a blob
+    // has no cap of its own, so a template measured only once it is decoded is
+    // a ceiling that costs exactly the memory it was declared to save — and the
+    // size is chosen by whoever can push to the repository, over a handle every
+    // reader of it can call. The blob API in `rg-http::api::repo_content` reads
+    // the object header first for the same reason.
     if size > MAX_TEMPLATE_SIZE as u64 {
         anyhow::bail!("template is larger than {MAX_TEMPLATE_SIZE} bytes");
     }
 
-    let object = format!("{git_ref}:{path}");
-    let output = git.run(&["cat-file", "blob", &object], Some(repository_path))?;
-    output.ensure_success()?;
-    decode_template_content(path, output.stdout).map(Some)
+    decode_template_content(path, files.read(blob)?).map(Some)
 }
 
-/// Read a template [`list_directory`] has already measured and charged for.
+/// Read a template that has already been measured, by [`list_directory`], which
+/// also charged for it, or by [`read_github_pull_request_template`].
 ///
 /// No ceiling of its own, and that is the point: this path's ceiling is spent
-/// in `list_directory`, against the size in the same tree listing that produced
-/// the name, before any of these reads begin. `decode_template_content` is
-/// still the backstop that keeps that invariant honest.
+/// before any of these reads begin, against the size of the same blob.
+/// `decode_template_content` is still the backstop that keeps that invariant
+/// honest.
 fn read_measured_template(
-    git: &GitCommandGateway,
-    repository_path: &Path,
-    git_ref: &str,
+    files: &CommittedFiles,
     path: &str,
+    blob: gix::ObjectId,
 ) -> Result<String> {
-    let object = format!("{git_ref}:{path}");
-    let output = git.run(&["cat-file", "blob", &object], Some(repository_path))?;
-    output.ensure_success()?;
-    decode_template_content(path, output.stdout)
+    decode_template_content(path, files.read(blob)?)
 }
 
 /// The ceiling read a second time, over bytes that are already in hand.
 ///
 /// Not the guard that bounds the memory: [`try_read_text_blob`] spends the
-/// ceiling on the size before it reads anything, against a pinned commit, so the
-/// object it measured and the object it reads are the same one. This is the
+/// ceiling on the size before it reads anything, and the object it measured and
+/// the object it reads are the same one. This is the
 /// backstop that keeps that invariant honest — and the reason the number lives
 /// in one constant instead of two.
 fn decode_template_content(path: &str, data: Vec<u8>) -> Result<String> {
@@ -1276,7 +1203,7 @@ struct IssueContactLink {
         /// with the reason there is nothing to name. A phrase outside this list
         /// has to be added deliberately, which is what stops "none" quietly
         /// growing into a value nothing holds.
-        const PROSE_DEFAULTS: [(&str, &str); 5] = [
+        const PROSE_DEFAULTS: [(&str, &str); 4] = [
             (
                 "empty",
                 "the absence of a string or a list is not a value standing in for one — there \
@@ -1296,11 +1223,6 @@ struct IssueContactLink {
                 "`about` falls back to the body's excerpt, which is the template's own text — \
                  the paragraph under this table is the description, and there is no value to \
                  put here",
-            ),
-            (
-                "repository default",
-                "the repository's default branch, a per-repository value this crate never \
-                 chooses",
             ),
         ];
 
@@ -1861,11 +1783,9 @@ struct IssueContactLink {
     }
 
     /// The ordering is the whole fix, and it is invisible to the test above: a
-    /// ceiling spent after `git cat-file blob` has already collected the blob
-    /// produces exactly the same message, having first paid the memory it was
-    /// declared to save. `cat-file` has no cap of its own and neither has the
-    /// gateway that collects its output, so the order is asserted where it
-    /// lives.
+    /// ceiling spent after the blob has already been read produces exactly the
+    /// same message, having first paid the memory it was declared to save.
+    /// Reading has no cap of its own, so the order is asserted where it lives.
     #[test]
     fn the_template_ceiling_is_spent_before_the_blob_is_read() {
         let code = rust_source::production_rust_code_only(include_str!("issue_template.rs"));
@@ -1883,13 +1803,13 @@ struct IssueContactLink {
             "`try_read_text_blob` no longer names `MAX_TEMPLATE_SIZE`: nothing bounds the blob \
              it is about to read into memory",
         );
-        let read = body.find("git.run(").expect(
-            "`try_read_text_blob` no longer runs git — the anchor this ordering is asserted \
+        let read = body.find("files.read(").expect(
+            "`try_read_text_blob` no longer reads the blob — the anchor this ordering is asserted \
              against has moved, so the assertion below proves nothing",
         );
         assert!(
             ceiling < read,
-            "`try_read_text_blob` compares against `MAX_TEMPLATE_SIZE` only after `git.run` has \
+            "`try_read_text_blob` compares against `MAX_TEMPLATE_SIZE` only after `files.read` has \
              collected the blob: a 5 GiB file committed at a template path is then materialised \
              in full and refused afterwards"
         );
@@ -1964,8 +1884,8 @@ struct IssueContactLink {
         );
     }
 
-    /// The budget is spent against the tree listing, before a single
-    /// `cat-file blob` runs — a budget charged after the allocation costs
+    /// The budget is spent against the tree listing, before a single blob is
+    /// read — a budget charged after the allocation costs
     /// exactly the memory it was declared to save. Invisible to the two tests
     /// above: a set refused after being read is refused in the same words.
     #[test]
@@ -1987,7 +1907,7 @@ struct IssueContactLink {
              caller is about to read"
         );
         assert!(
-            !body.contains("cat-file"),
+            !body.contains("files.read("),
             "`list_directory` now reads blobs of its own: the budget it charges is no longer \
              spent strictly before every read it bounds"
         );
@@ -2012,18 +1932,12 @@ struct IssueContactLink {
         assert!(reader > 0, "anchor check");
     }
 
-    /// The listing must not walk nested trees it then discards: `-r` had git
-    /// collect every file under the template directory, at any depth, so this
-    /// could throw all but the top level away. The size comes with it, which is
-    /// what lets the budget be spent before any read.
+    /// The listing must not walk nested trees it then discards: `ls-tree -r` had
+    /// git collect every file under the template directory, at any depth, so
+    /// this could throw all but the top level away. The size comes with it,
+    /// which is what lets the budget be spent before any read.
     #[test]
     fn the_template_listing_is_neither_recursive_nor_nameless() {
-        // The boundary comes from the code-only view, which blanks literals and
-        // comments; the literal itself is decoded from the source at the same
-        // offsets, because the two views are byte-aligned. Reading the flags
-        // out of the code-only view would find nothing at all, and reading the
-        // boundary out of the source would let a comment stand in for the call.
-        let source = production_source();
         let code = rust_source::production_rust_code_only(include_str!("issue_template.rs"));
         let start = code
             .find("fn list_directory(")
@@ -2032,30 +1946,36 @@ struct IssueContactLink {
             .find("\nfn ")
             .map(|offset| start + 1 + offset)
             .unwrap_or(code.len());
-        // After `card_211609351853`, the listing is bounded through
-        // `run_bounded`. Match either form so the guard survives a swap
-        // between the two — what it asserts is the ls-tree flag shape.
-        let run = code[start..end]
-            .find("git.run_bounded(")
-            .or_else(|| code[start..end].find("git.run("))
-            .map(|offset| start + offset)
-            .expect("`list_directory` no longer runs git");
-
-        let arguments = &source[run..end.min(run + 200)];
+        let body = &code[start..end];
+        assert_eq!(
+            body.matches("files.list(").count(),
+            1,
+            "a template directory is listed once, by itself: {body}"
+        );
         assert!(
-            arguments.contains("\"-lz\""),
+            body.contains("files.size("),
             "the listing no longer asks for sizes, so the budget has nothing to charge against \
-             before the first read: {arguments}"
+             before the first read: {body}"
+        );
+
+        // And the listing itself stays in the one tree it was asked for.
+        let code = rust_source::production_rust_code_only(include_str!("committed_blob.rs"));
+        let start = code
+            .find("fn list(")
+            .expect("`CommittedFiles::list` must still exist");
+        let end = code[start + 1..]
+            .find("\n    pub(crate) fn ")
+            .map(|offset| start + 1 + offset)
+            .expect("`CommittedFiles::list` is not the last function");
+        let body = &code[start..end];
+        assert_eq!(
+            body.matches("self.tree(").count(),
+            1,
+            "the listing reads more than the one tree it was asked for: {body}"
         );
         assert!(
-            !arguments.contains("\"-rz\"") && !arguments.contains("\"-r\""),
-            "the listing walks every nested tree under the template directory again and \
-             discards the result: {arguments}"
-        );
-        assert!(
-            !arguments.contains("--name-only"),
-            "a name-only listing carries no size, so the ceiling would have to be re-asked per \
-             file and spent after the listing rather than with it: {arguments}"
+            !body.contains("traverse") && !body.contains("self.list("),
+            "the listing walks every nested tree under the directory: {body}"
         );
     }
 
@@ -2111,6 +2031,67 @@ struct IssueContactLink {
 
         assert_eq!(template.file_name, ".gitea/PULL_REQUEST_TEMPLATE.md");
         assert_eq!(template.content, "## Checklist\n");
+    }
+
+    /// card_b66ea260e2d8: git was started for every directory a template may lie
+    /// in and again for every template, 35 times for one "New issue" form.
+    #[test]
+    fn templates_are_found_without_starting_git() {
+        let names: Vec<String> = (0..20)
+            .map(|number| format!(".gitea/ISSUE_TEMPLATE/t{number}.md"))
+            .collect();
+        let mut files: Vec<(&str, &str)> =
+            names.iter().map(|name| (name.as_str(), "Body\n")).collect();
+        files.extend([
+            (
+                "docs/issue_template/config.yml",
+                "blank_issues_enabled: false\n",
+            ),
+            ("docs/pull_request_template.md", "## Docs\n"),
+        ]);
+        let (_directory, repository) = committed_repository(&files);
+        let (_, counted) = crate::test_support::git_commands_of(|| {
+            rg_git::cli_gateway::GitCommandGateway::new().unwrap()
+        });
+        assert_eq!(counted.len(), 1, "the counter sees no process: {counted:?}");
+
+        let (found, started) = crate::test_support::git_commands_of(|| {
+            (
+                discover_issue_templates(&repository, "main").unwrap(),
+                read_issue_config(&repository, "main").unwrap(),
+                read_pull_request_template(&repository, "main").unwrap(),
+            )
+        });
+
+        let (discovery, config, template) = found;
+        assert_eq!(discovery.templates.len(), 20, "{:?}", discovery.errors);
+        assert!(!config.blank_issues_enabled);
+        assert_eq!(
+            template.expect("a template").file_name,
+            "docs/pull_request_template.md"
+        );
+        assert!(started.is_empty(), "{started:#?}");
+    }
+
+    /// A branch is looked up by its full name and nothing else: a tag spelled
+    /// like one is not it.
+    #[test]
+    fn a_tag_that_is_spelled_like_the_default_branch_is_not_read_for_it() {
+        let (_directory, repository) =
+            committed_repository(&[(".gitea/ISSUE_TEMPLATE/bug.md", "Body\n")]);
+        rg_git::cli_gateway::GitCommandGateway::new()
+            .unwrap()
+            .run_or_bail(
+                &["update-ref", "refs/tags/refs/heads/gone", "HEAD"],
+                Some(&repository),
+            )
+            .unwrap();
+
+        for branch in ["gone", "no such branch", "main.lock"] {
+            let discovery = discover_issue_templates(&repository, branch).unwrap();
+            assert!(discovery.templates.is_empty(), "{branch}");
+            assert!(discovery.errors.is_empty(), "{branch}");
+        }
     }
 
     /// card_7c39212f8fff: a repository that moved here from GitLab keeps its

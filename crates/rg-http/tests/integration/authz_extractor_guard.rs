@@ -282,11 +282,10 @@ const ORG_GATE_OWNERS: &[&str] = &["api/repo_access.rs", "api/orgs.rs"];
 
 /// The file that *defines* the membership predicates.
 ///
-/// Nothing in it calls them — every one is a query of its own — so it needs no
-/// exemption today, and it deliberately does not get one in advance. The data
-/// layer holds no policy, so the first op that reuses a sibling internally is
-/// the moment to decide whether that reuse is a lookup or a rule; a sign-off
-/// written now would answer that question for whoever writes it.
+/// It is not exempt as a file: the data layer holds no policy, so every op that
+/// asks one of its siblings has to say whether that is a lookup or a rule. Four
+/// do, in [`ORG_MEMBERSHIP_FUNCTION_SIGNED_OFF`], and the next one is not covered
+/// by them.
 const MEMBERSHIP_OPS: &str = "rg-db/src/ops/org_ops.rs";
 
 /// The file outside `rg-http` that wraps the membership predicates.
@@ -308,13 +307,42 @@ const MEMBERSHIP_WRAPPER_HOME: &str = "rg-core/src/org/mod.rs";
 /// its reason, the way `rg-ssh` is carried in [`WORKSPACE_SIGNED_OFF`].
 const ORG_MEMBERSHIP_SIGNED_OFF: &[(&str, &str)] = &[];
 
-/// Background delivery must recheck an organization's current owners at send
-/// time; it has no HTTP caller. Only this function may ask, not its neighbors.
-const ORG_MEMBERSHIP_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[(
-    "rg-core/src/notification/dispatch.rs",
-    "prepare",
-    "filters queued owner notices against the recipient's current membership and owner role",
-)];
+/// Single functions outside `rg-http` that ask about membership, with the reason.
+/// Only the function named may ask, not its neighbors.
+const ORG_MEMBERSHIP_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
+    (
+        "rg-core/src/notification/dispatch.rs",
+        "prepare",
+        "filters queued owner notices against the recipient's current membership and owner role; \
+         background delivery has no HTTP caller",
+    ),
+    (
+        MEMBERSHIP_OPS,
+        "role_lacking",
+        "card_67f38287b170: a rule, asked a second time on purpose. The route's `OrgAdmin` gate \
+         has let the caller in; whether they still hold the role, and whether an owner's is at \
+         stake, is decided again under the lock the change is made under, where no gate can reach",
+    ),
+    (
+        MEMBERSHIP_OPS,
+        "remove_org_member_in",
+        "a lookup: reads the row it is about to delete, under the organization's lock. Who may \
+         ask is `role_lacking`'s answer",
+    ),
+    (
+        MEMBERSHIP_OPS,
+        "change_role_locked",
+        "a lookup: reads the row it is about to change, under the organization's lock. Who may \
+         ask is `role_lacking`'s answer",
+    ),
+    (
+        MEMBERSHIP_OPS,
+        "assign_owner_locked",
+        "card_2c68bc8dbffa: a lookup: reads the row it is about to change or finds that there is \
+         none, under the organization's lock. Only `plombir-git set-org-owner` calls it, which \
+         the operator runs on the server and no request reaches",
+    ),
+];
 
 /// The file that *defines* the permission predicates.
 ///
@@ -328,6 +356,15 @@ const ORG_MEMBERSHIP_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[(
 /// one is narrower: inside it, only the `can_*` family may ask. A service
 /// function that decides access is the defect, whichever crate it lives in.
 const PREDICATE_HOME: &str = "rg-core/src/repo/service.rs";
+
+/// The one function of [`PREDICATE_HOME`] outside the `can_*` family that asks
+/// about membership.
+///
+/// It admits nobody: `left_access` asks it what somebody *else* keeps in a
+/// repository once their grant is taken away. The rule is the family's, less the
+/// grant, and `what_is_held_without_a_grant_agrees_with_the_single_checks`, next
+/// to it, holds the two to the same answers.
+const RIGHTS_WITHOUT_A_GRANT: &str = "held_without_a_grant";
 
 /// Files outside `rg-http` that legitimately ask a permission predicate, with
 /// the reason.
@@ -397,6 +434,18 @@ const WORKSPACE_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
          and runs where no request exists, from auto-merge and the merge queue",
     ),
     (
+        "rg-core/src/branch_protection/service.rs",
+        "standing_change_requests",
+        "the other half of `tally_approvals`: a request for changes holds a merge only while the \
+         reviewer could have approved it — the subject is each reviewer, not the caller",
+    ),
+    (
+        "rg-core/src/branch_protection/authorship.rs",
+        "somebody_else_accepted",
+        "whether an already merged change was accepted by somebody who can write — the subjects \
+         are its approvers and whoever merged it, not the caller",
+    ),
+    (
         "rg-core/src/pull_request/ci.rs",
         "fork_head_ci_is_approved",
         "checks whether the recorded human approver still has write access before a fork head \
@@ -409,6 +458,20 @@ const WORKSPACE_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
          bot may write too; the subjects are the assigner and the bot, not the request's caller \
          alone, and the core asks for every door into `update_issue` — the HTTP route's own write \
          gate cannot stand in for the bot's",
+    ),
+    (
+        "rg-core/src/agent/run.rs",
+        "withdrawn",
+        "whether an active run may go on: the subjects are the person who started it and the bot, \
+         not whoever took their access away, and recovery asks it every minute with no request",
+    ),
+    (
+        "rg-core/src/agent/run.rs",
+        "runs_to_unassign",
+        "taking an issue from a bot at work on it stops the run, which asks for more than the \
+         write access `update_issue` is gated by: an admin of the repository may, like the run's \
+         starter and the bot's owner. No route can demand it up front, since only the core finds \
+         out that a run is at stake",
     ),
     (
         "rg-core/src/agent/trust.rs",
@@ -1136,7 +1199,7 @@ fn the_org_membership_predicate_is_not_decided_in_the_other_crates_either() {
     let mut offenders = home_offenders(
         PREDICATE_HOME,
         ORG_MEMBERSHIP,
-        |enclosing, _| enclosing.starts_with("can_"),
+        |enclosing, _| enclosing.starts_with("can_") || enclosing == RIGHTS_WITHOUT_A_GRANT,
         3,
     );
     // In the wrapper home, only a pass-through to its own namesake may ask.

@@ -13,6 +13,9 @@
 
   let mirror = $state<RepositoryMirror | null>(null);
   let loading = $state(true);
+  // Whether the server has said what is configured, "nothing" included. Until
+  // it has, an empty form would offer to create a mirror over the real one.
+  let loaded = $state(false);
   let saving = $state(false);
   let syncing = $state(false);
   let deleting = $state(false);
@@ -32,6 +35,7 @@
     routeGeneration += 1;
     fillForm(null);
     loading = true;
+    loaded = false;
     saving = false;
     syncing = false;
     deleting = false;
@@ -66,11 +70,13 @@
       const next = await mirrors.get(expectedOwner, expectedRepo);
       if (mirrorRequests.owns(claim, owner, repo) && isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
         fillForm(next);
+        loaded = true;
       }
     } catch (err: any) {
       if (mirrorRequests.owns(claim, owner, repo) && isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
         if (String(err?.message || '').toLowerCase().includes('no mirror configured')) {
           fillForm(null);
+          loaded = true;
         } else {
           error = err.message || t('settings.mirror.load_failed');
         }
@@ -205,6 +211,8 @@
 
   {#if loading}
     <div class="loading">{t('common.loading')}</div>
+  {:else if !loaded}
+    <button type="button" class="btn" onclick={() => void loadMirror(owner, repo, routeGeneration)}>{t('common.retry')}</button>
   {:else}
     <section class="section">
       <h2>{mirror ? t('settings.mirror.edit_title') : t('settings.mirror.create_title')}</h2>
@@ -241,7 +249,7 @@
 
         <div class="form-group small">
           <label for="mirror-interval">{t('settings.mirror.interval_hours')}</label>
-          <input id="mirror-interval" type="number" min="1" step="1" bind:value={intervalHours} disabled={saving} />
+          <input id="mirror-interval" type="number" min="1" max="8760" step="1" bind:value={intervalHours} disabled={saving} />
         </div>
 
         <div class="actions">

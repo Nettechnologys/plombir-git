@@ -2,7 +2,9 @@
 //!
 //! Reading a private repository permits a personal snapshot, not an ongoing
 //! subscription that publishes later commits into another repository.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::Path;
 
 use anyhow::Result;
 use rg_db::entities::{pull_request, repository};
@@ -77,67 +79,162 @@ async fn cached_is_live(
     Ok(verdict)
 }
 
+/// Move the open pull requests from `head_branch` to `head_sha`.
+///
+/// `hold` puts the new head of one pull request on a ref that keeps it, right
+/// before its row is moved, and says whether the consent to merge it covers that
+/// head. A row whose head could not be held, or whose consent could not be
+/// withdrawn, stays at the one it had and is returned as `unheld`, for the caller
+/// to try again.
+///
 /// Frozen rows owe no synchronize event/CI and must not keep the caller's
-/// convergence loop retrying. Return only currently authorized PRs.
-pub async fn refresh_open_heads(
+/// convergence loop retrying; neither do unheld ones. Return only the others.
+pub async fn refresh_open_heads<'c, H, F>(
     db: &DatabaseConnection,
     source_repo_id: i64,
     head_branch: &str,
     head_sha: Option<&str>,
-) -> Result<pull_request_ops::OpenHeadShaRefresh> {
+    hold: H,
+) -> Result<pull_request_ops::OpenHeadShaRefresh>
+where
+    H: Fn(pull_request::Model) -> F,
+    F: Future<Output = Result<HeadConsent<'c>>>,
+{
     let prs = pull_request_ops::list_open_with_head(db, source_repo_id, head_branch).await?;
     let mut stale_rows = 0;
+    let mut unheld = HashSet::new();
+    let mut moved = HashSet::new();
     let mut verdicts = HashMap::new();
     for pr in prs {
         if !cached_is_live(db, &pr, &mut verdicts).await? || pr.head_sha.as_deref() == head_sha {
             continue;
         }
-        if !pull_request_ops::compare_and_swap_open_head_sha(
-            db,
-            pr.id,
-            pr.head_sha.as_deref(),
-            head_sha,
-        )
-        .await?
-        {
-            stale_rows += 1;
+        let pr_id = pr.id;
+        let applied = async {
+            let consent = match head_sha {
+                Some(_) => hold(pr.clone()).await?,
+                // Without a branch there is nothing to merge. Whoever brings it
+                // back is asked about then.
+                None => HeadConsent::Stands,
+            };
+            move_head(db, &pr, head_sha, consent).await
+        }
+        .await;
+        match applied {
+            Ok(true) => {
+                moved.insert(pr_id);
+            }
+            Ok(false) => stale_rows += 1,
+            Err(error) => {
+                tell_unheld(&error, pr_id);
+                unheld.insert(pr_id);
+            }
         }
     }
     let mut open_prs = Vec::new();
     for pr in pull_request_ops::list_open_with_head(db, source_repo_id, head_branch).await? {
-        if cached_is_live(db, &pr, &mut verdicts).await? {
+        if !unheld.contains(&pr.id) && cached_is_live(db, &pr, &mut verdicts).await? {
             open_prs.push(pr);
         }
     }
     Ok(pull_request_ops::OpenHeadShaRefresh {
         open_prs,
         stale_rows,
+        unheld,
+        moved,
     })
 }
 
+/// Whether the consent people gave to merge a pull request covers the head it is
+/// about to get.
+#[derive(Clone, Copy, Debug)]
+pub enum HeadConsent<'c> {
+    /// It does, or it is not this caller's to question.
+    Stands,
+    /// It goes together with the old head.
+    Withdrawn {
+        cause: super::UnconsentedHeadMove,
+        /// Where the ref of a merge group nobody needs any more is.
+        repo_root: &'c Path,
+    },
+}
+
+impl<'c> HeadConsent<'c> {
+    pub(crate) fn of(cause: Option<super::UnconsentedHeadMove>, repo_root: &'c Path) -> Self {
+        match cause {
+            Some(cause) => Self::Withdrawn { cause, repo_root },
+            None => Self::Stands,
+        }
+    }
+}
+
+/// Move the row of `pr` to `head_sha`, and withdraw the consent that does not
+/// cover it in the same transaction. `false` is a lost compare-and-swap.
+async fn move_head(
+    db: &DatabaseConnection,
+    pr: &pull_request::Model,
+    head_sha: Option<&str>,
+    consent: HeadConsent<'_>,
+) -> Result<bool> {
+    let recorded = pr.head_sha.as_deref();
+    let (cause, repo_root) = match consent {
+        HeadConsent::Stands => {
+            return pull_request_ops::compare_and_swap_open_head_sha(db, pr.id, recorded, head_sha)
+                .await
+        }
+        HeadConsent::Withdrawn { cause, repo_root } => (cause, repo_root),
+    };
+    let reason = cause.details().to_string();
+    let Some(withdrawn) =
+        pull_request_ops::move_open_head_without_consent(db, pr.id, recorded, head_sha, &reason)
+            .await?
+    else {
+        return Ok(false);
+    };
+    super::service::after_consent_withdrawn(db, repo_root, pr, cause, withdrawn).await;
+    Ok(true)
+}
+
+fn tell_unheld(error: &anyhow::Error, pr_id: i64) {
+    tracing::error!(
+        pr_id,
+        error = %format!("{error:#}"),
+        "could not move a pull request to its new head; its row stays at the head it had"
+    );
+}
+
 /// A suggestion can move a branch shared by several PRs. The actor's access
-/// says nothing about each other PR author's publication authority.
-pub(crate) async fn advance_open_heads(
+/// says nothing about each other PR author's publication authority. `hold` as
+/// for [`refresh_open_heads`].
+pub(crate) async fn advance_open_heads<'c, H, F>(
     db: &DatabaseConnection,
     source_repo_id: i64,
     head_branch: &str,
     expected_head: &str,
     new_head: &str,
-) -> Result<u64> {
+    hold: H,
+) -> Result<u64>
+where
+    H: Fn(pull_request::Model) -> F,
+    F: Future<Output = Result<HeadConsent<'c>>>,
+{
     let mut changed = 0;
     let mut verdicts = HashMap::new();
     for pr in pull_request_ops::list_open_with_head(db, source_repo_id, head_branch).await? {
-        if pr.head_sha.as_deref() == Some(expected_head)
-            && cached_is_live(db, &pr, &mut verdicts).await?
-            && pull_request_ops::compare_and_swap_open_head_sha(
-                db,
-                pr.id,
-                Some(expected_head),
-                Some(new_head),
-            )
-            .await?
+        if pr.head_sha.as_deref() != Some(expected_head)
+            || !cached_is_live(db, &pr, &mut verdicts).await?
         {
-            changed += 1;
+            continue;
+        }
+        let moved = async {
+            let consent = hold(pr.clone()).await?;
+            move_head(db, &pr, Some(new_head), consent).await
+        }
+        .await;
+        match moved {
+            Ok(true) => changed += 1,
+            Ok(false) => {}
+            Err(error) => tell_unheld(&error, pr.id),
         }
     }
     Ok(changed)

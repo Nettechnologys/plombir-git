@@ -339,3 +339,95 @@ async fn admin_deletes_an_org_it_does_not_own_when_org_id_differs_from_owner_id(
         "instance admin is not the owner — the user-facing route still refuses"
     );
 }
+
+/// card_2c68bc8dbffa: an organization whose `owner` role no person can use is
+/// told apart in the administrator's list. Nobody but the instance can help it.
+#[tokio::test]
+async fn the_admin_org_listing_says_which_organization_nobody_can_manage() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let client = reqwest::Client::new();
+    let (admin_token, admin_id) =
+        register_full(&base, "unmanaged_admin", "unmanaged_admin@example.com").await;
+    rg_db::ops::user_ops::update_by_id(&db, admin_id, None, None, Some(true), None)
+        .await
+        .unwrap()
+        .expect("registered user must exist");
+    let (person_token, person) = register_full(&base, "org_person", "org_person@example.com").await;
+    let (_, blocked) = register_full(&base, "org_blocked", "org_blocked@example.com").await;
+    let bot = rg_db::ops::user_ops::create_bot(&db, person, "org-bot", "org-bot@example.com", None)
+        .await
+        .unwrap()
+        .id;
+    // Straight into the database: the API no longer makes a bot an owner.
+    for (name, owner) in [
+        ("kept-org", person),
+        ("bots-org", bot),
+        ("blocked-org", blocked),
+    ] {
+        rg_db::ops::org_ops::create_org(&db, name, None, None, owner, "public")
+            .await
+            .unwrap();
+    }
+    rg_db::ops::user_ops::update_by_id(&db, blocked, None, None, None, Some(false))
+        .await
+        .unwrap()
+        .expect("registered user must exist");
+
+    let get = |path: String| {
+        let request = client
+            .get(format!("{base}/api/v1/admin/orgs{path}"))
+            .bearer_auth(&admin_token);
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let list = get(String::new()).await;
+    for (name, managed) in [
+        ("kept-org", true),
+        ("bots-org", false),
+        ("blocked-org", false),
+    ] {
+        let row = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .expect("the organization is listed");
+        assert_eq!(row["has_person_owner"], managed, "{row}");
+        let single = get(format!("/{name}")).await;
+        assert_eq!(single["has_person_owner"], managed, "{single}");
+    }
+
+    // What `plombir-git set-org-owner` does. The person manages the
+    // organization from then on, and may delete it.
+    let bots_org = rg_db::ops::org_ops::get_org_by_name(&db, "bots-org")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let delete = || {
+        client
+            .delete(format!("{base}/api/v1/orgs/bots-org"))
+            .bearer_auth(&person_token)
+            .send()
+    };
+    assert_eq!(delete().await.unwrap().status(), 403, "baseline");
+    assert_eq!(
+        rg_db::ops::org_ops::assign_org_owner(&db, bots_org, person)
+            .await
+            .unwrap(),
+        rg_db::ops::org_ops::AssignOrgOwnerOutcome::Assigned { was: None }
+    );
+    assert_eq!(get("/bots-org".to_string()).await["has_person_owner"], true);
+    let deleted = delete().await.unwrap().status();
+    assert!(
+        deleted.is_success(),
+        "the new owner may delete it: {deleted}"
+    );
+}

@@ -211,14 +211,19 @@ jobs:
       - name: Run workspace tests
         run: cargo nextest run --workspace
 
-      # The stock clients against the registry and the LFS API: `docker` and
-      # `git lfs`, not our idea of what they send. `#[ignore]`d because a
-      # developer machine may lack either; this runner has both, and until this
-      # step nothing ran them anywhere (card_7404df85da21).
-      - name: Run stock Docker and Git LFS client tests
+      # The stock clients against the registries and the LFS API: `docker`,
+      # `cargo`, `git lfs`, `mvn`, `gradle`, `dotnet`, `gem`, `npm`, `twine` with
+      # `pip`, and `composer`, not our idea of what they send. `#[ignore]`d
+      # because a developer machine may lack one or be offline; this runner has
+      # them, and until this step nothing ran them anywhere
+      # (card_7404df85da21).
+      - name: Install twine, the one client the runner image lacks
+        run: pipx install twine
+      - name: Run stock Docker, Cargo, Git LFS and package client tests
         run: >-
           cargo nextest run -p rg-http --test integration --run-ignored only
           -E 'test(/^oci_live_client_tests::/) | test(/^lfs_locks_stock_client_tests::/)
+          | test(/^cargo_live_client_tests::/) | test(/^package_live_client_tests::/)
           | test(old_url_clone_with_lfs_checks_out_the_file_content)'
 
       # The step model's container half against a real daemon: one container
@@ -450,7 +455,7 @@ jobs:
   postgres-smoke:
     name: PostgreSQL migration, CRUD and FTS smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       postgres:
         # PostgreSQL 18.6. Pinned by the multi-platform index digest so a rerun
@@ -497,6 +502,12 @@ jobs:
       - name: Prove racing removals keep a PostgreSQL instance administered
         run: "cargo test -p rg-db -j 6 --test integration last_administrator_guard:: -- --ignored --nocapture"
 
+      - name: Prove an account deletion and an organization handover wait on PostgreSQL
+        run: "cargo test -p rg-db -j 6 --test integration org_member_removal_guards:: -- --ignored --nocapture"
+
+      - name: Prove a member leaving and a repository transfer wait on PostgreSQL
+        run: "cargo test -p rg-db -j 6 --test integration namespace_lock_order:: -- --ignored --nocapture"
+
       # The claim that the migration lock removed the need for `--test-threads=1`
       # on a server backend: this file's tests migrate the same database in
       # parallel, which is exactly what used to collide.
@@ -520,6 +531,10 @@ jobs:
       # them.
       - name: Prove the notification page query on PostgreSQL
         run: "cargo test -p rg-db -j 6 --test integration notification_due_order:: -- --nocapture"
+
+      # Statements every SQLite test ran and one server backend refused.
+      - name: Prove dialect-dependent statements on PostgreSQL
+        run: "cargo test -p rg-db -j 6 --test integration server_dialects:: -- --nocapture"
 
       - name: Prove single-use credentials hold on PostgreSQL
         run: >-
@@ -588,6 +603,44 @@ jobs:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_exclusive
         run: cargo test -p rg-db-migration -j 6 --lib the_references_install_over_orphans_on_a_server_database -- --ignored --nocapture
 
+      # Drops everything in the database it is given, so it gets its own.
+      - name: Create a PostgreSQL database to interrupt migrations in
+        run: >-
+          docker exec "${{ job.services.postgres.id }}"
+          createdb -U plombir_git plombir_git_interrupted
+
+      - name: Prove every migration survives being stopped after any statement on PostgreSQL
+        env:
+          PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
+        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_finishes_every_migration_stopped_after_any_statement -- --ignored --nocapture
+
+      - name: Prove a migration refuses a name taken by something else on PostgreSQL
+        env:
+          PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
+        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_keeps_what_it_finds_under_a_migrations_name -- --ignored --nocapture
+
+      - name: Prove a tag saved while the tags move is kept on PostgreSQL
+        env:
+          PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
+        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_keeps_a_tag_saved_while_the_tags_move -- --ignored --nocapture
+
+      - name: Prove servers and an encryption key rotation keep apart on PostgreSQL
+        run: cargo test -p rg-db -j 6 --lib servers_run_side_by_side_and_never_beside_a_rotation -- --ignored --nocapture
+
+      - name: Prove rotate-encryption-key refuses beside a server on PostgreSQL
+        run: cargo test -p rg-cli -j 6 rotate_encryption_key_refuses_a_database_a_server_runs_on -- --nocapture
+
+      # Rotates every secret in the database it is given, so it gets its own.
+      - name: Create a PostgreSQL database to rotate the encryption key of
+        run: >-
+          docker exec "${{ job.services.postgres.id }}"
+          createdb -U plombir_git plombir_git_rotation
+
+      - name: Prove every secret opens after a rotation on PostgreSQL
+        env:
+          PLOMBIR_GIT_TEST_ROTATION_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_rotation
+        run: cargo test -p rg-core --test integration -j 6 a_server_database_rotates_once_its_server_is_gone -- --ignored --nocapture
+
       - name: Run PostgreSQL runtime smoke
         run: cargo test -p rg-core --test multi_backend_smoke -j 6 -- --ignored --nocapture
 
@@ -615,7 +668,7 @@ jobs:
   mysql-smoke:
     name: MySQL migration, CRUD and FTS smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       mysql:
         # MySQL 8.4.13, pinned by digest for the reason given on postgres-smoke.
@@ -662,6 +715,12 @@ jobs:
       - name: Prove racing removals keep a MySQL instance administered
         run: "cargo test -p rg-db -j 6 --test integration last_administrator_guard:: -- --ignored --nocapture"
 
+      - name: Prove an account deletion and an organization handover wait on MySQL
+        run: "cargo test -p rg-db -j 6 --test integration org_member_removal_guards:: -- --ignored --nocapture"
+
+      - name: Prove a member leaving and a repository transfer wait on MySQL
+        run: "cargo test -p rg-db -j 6 --test integration namespace_lock_order:: -- --ignored --nocapture"
+
       - name: Prove a parallel rg-db test file migrates MySQL safely
         run: "cargo test -p rg-db -j 6 --test integration password_reset_token_single_use:: -- --nocapture"
 
@@ -683,6 +742,10 @@ jobs:
       # them.
       - name: Prove the notification page query on MySQL
         run: "cargo test -p rg-db -j 6 --test integration notification_due_order:: -- --nocapture"
+
+      # Statements every SQLite test ran and one server backend refused.
+      - name: Prove dialect-dependent statements on MySQL
+        run: "cargo test -p rg-db -j 6 --test integration server_dialects:: -- --nocapture"
 
       - name: Prove single-use credentials hold on MySQL
         run: >-
@@ -755,6 +818,50 @@ jobs:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_exclusive
         run: cargo test -p rg-db-migration -j 6 --lib the_references_install_over_orphans_on_a_server_database -- --ignored --nocapture
 
+      # MySQL commits each DDL statement by itself, so this is where a migration
+      # can be left half done. Drops everything in the database it is given.
+      - name: Create a MySQL database to interrupt migrations in
+        run: >-
+          docker exec "${{ job.services.mysql.id }}"
+          mysql -uroot -proot
+          -e "CREATE DATABASE plombir_git_interrupted; GRANT ALL ON plombir_git_interrupted.* TO 'plombir_git'@'%'"
+
+      - name: Prove every migration survives being stopped after any statement on MySQL
+        env:
+          PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_interrupted
+        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_finishes_every_migration_stopped_after_any_statement -- --ignored --nocapture
+
+      - name: Prove a migration refuses a name taken by something else on MySQL
+        env:
+          PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_interrupted
+        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_keeps_what_it_finds_under_a_migrations_name -- --ignored --nocapture
+
+      - name: Prove a tag saved while the tags move is kept on MySQL
+        env:
+          PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_interrupted
+        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_keeps_a_tag_saved_while_the_tags_move -- --ignored --nocapture
+
+      - name: Prove servers and an encryption key rotation keep apart on MySQL
+        run: cargo test -p rg-db -j 6 --lib servers_run_side_by_side_and_never_beside_a_rotation -- --ignored --nocapture
+
+      - name: Prove an exact name is found through its index on MySQL
+        run: cargo test -p rg-db -j 6 --lib an_exact_name_is_found_through_the_same_index_on_a_server_database -- --ignored --nocapture
+
+      - name: Prove rotate-encryption-key refuses beside a server on MySQL
+        run: cargo test -p rg-cli -j 6 rotate_encryption_key_refuses_a_database_a_server_runs_on -- --nocapture
+
+      # Rotates every secret in the database it is given, so it gets its own.
+      - name: Create a MySQL database to rotate the encryption key of
+        run: >-
+          docker exec "${{ job.services.mysql.id }}"
+          mysql -uroot -proot
+          -e "CREATE DATABASE plombir_git_rotation; GRANT ALL ON plombir_git_rotation.* TO 'plombir_git'@'%'"
+
+      - name: Prove every secret opens after a rotation on MySQL
+        env:
+          PLOMBIR_GIT_TEST_ROTATION_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_rotation
+        run: cargo test -p rg-core --test integration -j 6 a_server_database_rotates_once_its_server_is_gone -- --ignored --nocapture
+
       - name: Run MySQL runtime smoke
         run: cargo test -p rg-core --test multi_backend_smoke -j 6 -- --ignored --nocapture
 
@@ -784,6 +891,79 @@ jobs:
         env:
           PLOMBIR_GIT_PACKAGE_FILE_MIGRATION_TEST_DATABASE_URL: ${{ env.PLOMBIR_GIT_TEST_DATABASE_URL }}
         run: cargo test -p rg-db-migration -j 6 one_filename_per_version_is_owned_by_the_database -- --nocapture
+
+  # What a person does on a forge, over HTTP, on each of the three databases:
+  # an issue and its notification, a pull request to its merge, a push to the
+  # log of its pipeline, search, a package and a transfer. The same scenarios
+  # each time, so a feature one database refuses is red here before a release
+  # (card_e3f080a1e030). A job of its own: the smoke jobs above hold the
+  # statements and the migrations, and are long enough. One build serves all
+  # three runs.
+  forge-journeys:
+    name: Forge journeys on SQLite, PostgreSQL and MySQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      # The images are pinned as in postgres-smoke and mysql-smoke.
+      postgres:
+        image: postgres:18@sha256:edb0c08dc33befd0262ab3b5cf1c4f3f8cfd8b09e88c05b45adee29d6761ddb6
+        env:
+          POSTGRES_USER: plombir_git
+          POSTGRES_PASSWORD: plombir_git
+          POSTGRES_DB: plombir_git
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U plombir_git -d plombir_git"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      mysql:
+        image: mysql:8.4@sha256:76f0358884cb92d9a086d24e5671c38048d3fef40f2588703d73eb55392d6b69
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: plombir_git
+          MYSQL_USER: plombir_git
+          MYSQL_PASSWORD: plombir_git
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uplombir_git -pplombir_git"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Allow the migration account to create triggers with binary logging
+        run: >-
+          docker exec "${{ job.services.mysql.id }}"
+          mysql -uroot -proot
+          -e "SET GLOBAL log_bin_trust_function_creators = 1"
+
+      - name: Walk the journeys on SQLite
+        run: "cargo test -p rg-http --test integration -j 6 server_dialect_tests:: -- --nocapture"
+
+      - name: Walk the journeys on PostgreSQL
+        if: ${{ !cancelled() }}
+        env:
+          PLOMBIR_GIT_TEST_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git
+        run: "cargo test -p rg-http --test integration -j 6 server_dialect_tests:: -- --ignored --nocapture"
+
+      - name: Walk the journeys on MySQL
+        if: ${{ !cancelled() }}
+        env:
+          PLOMBIR_GIT_TEST_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git
+        run: "cargo test -p rg-http --test integration -j 6 server_dialect_tests:: -- --ignored --nocapture"
 
   contract-checks:
     name: Frontend/backend contract checks

@@ -4,6 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use rg_core::platform::fs::sync_directory_of;
+
+use crate::restore_swap::{beside, is_taken, name_for_the_copy, unique_beside, Recovered};
 
 pub(crate) async fn backup_sqlite_db(
     db_url: &str,
@@ -53,16 +56,24 @@ pub(crate) async fn backup_sqlite_db(
             output.display()
         );
     }
+    // The log of whatever used to be at this path would be replayed into the
+    // new backup by the first program that opens it.
+    if let Some(sidecar) = sidecar_with_content(output)? {
+        anyhow::bail!(
+            "refusing to write a backup to {}: {} belongs to another database and would be \
+             replayed into the backup when it is opened; remove it or choose a different backup \
+             output path",
+            output.display(),
+            sidecar.display()
+        );
+    }
     tracing::info!(db_url = %rg_db::redact_database_url(db_url), output = %output.display(), "Creating SQLite backup");
     // Through `dbconn`, not `rg_db` directly: that is where a file-backed
     // SQLite database that does not exist is refused instead of created
     // (card_8baddb74fa82), and where an unwritable data directory gains the
     // uid to `chown` to.
     //
-    // Both checks run before the destructive half below, and that order is the
-    // point: `--force` deletes the previous backup, so a refusal that arrived
-    // after it would have taken the last good copy with it — the same shape as
-    // `sol_47b6de319ff0`, one step later in the sequence.
+    // Both checks run before anything is written, so a refusal costs nothing.
     let db = crate::dbconn::connect_online(
         db_url,
         "plombir-git backup-db",
@@ -85,27 +96,63 @@ pub(crate) async fn backup_sqlite_db(
             })?;
         }
     }
-    if output.exists() {
-        std::fs::remove_file(output)
-            .with_context(|| format!("failed to remove existing backup: {}", output.display()))?;
+    // Written under a name of its own and renamed only once it is whole: a
+    // `VACUUM INTO` that fails halfway, or a host that loses power during it,
+    // must not have cost the operator the backup `--force` was replacing.
+    let partial = unique_beside(output, "partial");
+    let written = write_backup_snapshot(&db, &partial).await.and_then(|()| {
+        if !force && output.exists() {
+            anyhow::bail!(
+                "backup output appeared while the backup was being written: {} (use --force to \
+                 overwrite)",
+                output.display()
+            );
+        }
+        std::fs::rename(&partial, output)
+            .with_context(|| format!("failed to put the backup in place: {}", output.display()))
+    });
+    if let Err(error) = written {
+        rg_core::platform::fs::discard_file("partial database backup", &partial);
+        return Err(error);
     }
-
-    let output_str = output
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("backup output path is not valid UTF-8"))?;
-
-    use rg_db::sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-    db.execute(Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "VACUUM INTO ?",
-        [output_str.into()],
-    ))
-    .await
-    .context("SQLite VACUUM INTO backup failed")?;
+    // Not undone: the file is whole, and the one it replaced is gone. But a
+    // schedule that reads the exit status must not count it as a backup.
+    sync_directory_of(output).with_context(|| {
+        format!(
+            "the backup is in place at {}, but its directory could not be synced, so it is not \
+             confirmed that it survives a power loss",
+            output.display()
+        )
+    })?;
 
     tracing::info!(output = %output.display(), "SQLite backup complete");
     println!("Backup written to {}", output.display());
     Ok(())
+}
+
+/// Snapshot `db` into `partial` and wait for it to reach the disk.
+///
+/// SQLite does not sync the file `VACUUM INTO` writes, so without the explicit
+/// sync the rename that follows could replace a good backup with one the page
+/// cache still holds.
+async fn write_backup_snapshot(
+    db: &rg_db::DatabaseConnection,
+    partial: &Path,
+) -> anyhow::Result<()> {
+    use rg_db::sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let partial_str = partial
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("backup output path is not valid UTF-8"))?;
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "VACUUM INTO ?",
+        [partial_str.into()],
+    ))
+    .await
+    .context("SQLite VACUUM INTO backup failed")?;
+    rg_core::platform::fs::sync_file(partial)
+        .with_context(|| format!("failed to sync the backup to disk: {}", partial.display()))
 }
 
 /// Refuse to back up a database that has no tables in it.
@@ -157,50 +204,59 @@ fn sqlite_backup_source_path(db_url: &str) -> Option<PathBuf> {
     rg_db::sqlite_database_file(db_url)
 }
 
-pub(crate) fn restore_sqlite_db(db_url: &str, input: &PathBuf, force: bool) -> anyhow::Result<()> {
-    if !input.exists() {
-        anyhow::bail!("backup input does not exist: {}", input.display());
-    }
-    if !input.is_file() {
-        anyhow::bail!("backup input is not a file: {}", input.display());
+/// Replace the database `db_url` names with the backup at `input`.
+///
+/// The configured path is only ever changed by a rename, and only after the
+/// exact bytes about to be installed were written beside it, synced and found
+/// to be a Plombir Git database. The database they replace is renamed too —
+/// together with its write-ahead log, so it still opens with everything it
+/// held — and nothing here deletes it: a restore is run with one copy of the
+/// data left, and the operator may yet learn that this was the wrong backup.
+///
+/// Run where a restore was killed halfway, the command resolves that one and
+/// stops there; see [`crate::restore_swap`].
+pub(crate) async fn restore_sqlite_db(
+    db_url: &str,
+    input: &Path,
+    force: bool,
+) -> anyhow::Result<()> {
+    let target = sqlite_db_path_from_url(db_url)?;
+    // Until the lease is held another restore may be changing what is here, so
+    // this can only refuse, and prepare a directory nothing is in yet. With an
+    // interrupted restore to resolve it does not even refuse: that needs no
+    // backup.
+    if rg_db::sqlite_process_guard::interrupted_restore(db_url)?.is_none() {
+        refuse_an_unusable_input(input, &target)?;
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                // What lands here is a restored database — every password hash
+                // and sealed secret the instance has — so a directory created
+                // for it is not left at the ambient umask either.
+                rg_core::platform::fs::create_dir_all_owner_only(parent).with_context(|| {
+                    format!("failed to create database directory: {}", parent.display())
+                })?;
+            }
+        }
     }
 
-    let target = sqlite_db_path_from_url(db_url)?;
-    if target.try_exists().with_context(|| {
-        format!(
-            "failed to inspect target database path before restore: {}",
-            target.display()
-        )
-    })? && same_file::is_same_file(input, &target).with_context(|| {
-        format!(
-            "failed to compare backup input {} with target database {}",
-            input.display(),
-            target.display()
-        )
-    })? {
-        anyhow::bail!(
-            "refusing to restore: backup input and target database refer to the same file \
-             (input: {}, target: {}); choose a different backup input or target database path",
-            input.display(),
-            target.display()
-        );
+    // Held until the restored database is in place. A live pool otherwise keeps
+    // its old database/WAL inode open while this path starts naming an
+    // unrelated restored database, and a second restore could write its record
+    // over the one this run is about to look for.
+    let _process_guard = rg_db::sqlite_process_guard::acquire_restore(db_url)?;
+    if let Some(database) = rg_db::sqlite_process_guard::interrupted_restore(db_url)? {
+        return resolve_an_interrupted_restore(input, &database);
     }
+
+    // Again: the look above was skipped if an interrupted restore was there then.
+    refuse_an_unusable_input(input, &target)?;
     if target.exists() && !force {
         anyhow::bail!(
             "target database already exists: {} (stop Plombir Git and use --force to overwrite)",
             target.display()
         );
     }
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            // What lands here is a restored database — every password hash and
-            // sealed secret the instance has — so a directory created for it is
-            // not left at the ambient umask either.
-            rg_core::platform::fs::create_dir_all_owner_only(parent).with_context(|| {
-                format!("failed to create database directory: {}", parent.display())
-            })?;
-        }
-    }
+    let installed_at = resolve_restore_target(&target)?;
 
     // Restoring onto a machine that has no database yet is the whole point of
     // the command, so a target that is not there cannot be refused the way
@@ -214,44 +270,287 @@ pub(crate) fn restore_sqlite_db(db_url: &str, input: &PathBuf, force: bool) -> a
         crate::dbconn::MissingDatabase::CreateFromBackup,
     )?;
 
-    // The lease has to precede the first destructive step and remain alive
-    // through the copy. A live pool otherwise keeps its old database/WAL inode
-    // open while this path starts naming an unrelated restored database.
-    let _process_guard = rg_db::sqlite_process_guard::acquire_restore(db_url)?;
-
-    if force {
-        remove_sqlite_sidecar_files(&target)?;
+    // Beside the target, so the last step is a rename within one filesystem.
+    // The checks run on this copy and not on the input: what was checked is
+    // then what gets installed.
+    let staged = name_for_the_copy(&installed_at);
+    if let Err(error) = stage_restored_database(input, &staged).await {
+        rg_core::platform::fs::discard_file("staged copy of the backup", &staged);
+        return Err(error);
     }
-    std::fs::copy(input, &target).with_context(|| {
-        format!(
-            "failed to restore backup {} to {}",
-            input.display(),
-            target.display()
-        )
-    })?;
+    let kept = crate::restore_swap::replace_database(&staged, &installed_at)?;
 
     tracing::info!(input = %input.display(), target = %target.display(), "SQLite restore complete");
     println!("Restored {} to {}", input.display(), target.display());
+    for kept in &kept {
+        println!("Previous database file kept as {}", kept.display());
+    }
     Ok(())
 }
 
-fn remove_sqlite_sidecar_files(db_path: &Path) -> anyhow::Result<()> {
-    for suffix in ["", "-wal", "-shm"] {
-        let path = PathBuf::from(format!("{}{}", db_path.display(), suffix));
-        // Removed outright, and a file that is already gone is the goal, not a
-        // failure: SQLite deletes `-wal` and `-shm` itself when the last
-        // connection closes, so an `exists()` check followed by the removal
-        // raced that cleanup and failed the restore with "No such file or
-        // directory" on a file nobody needed any more.
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
+/// Finish or undo the restore a killed process left at `database`, and say
+/// which. It never goes on to a restore of its own: whoever ran the command had
+/// not seen this outcome, and may want another one now.
+///
+/// A success only when what was asked for is what is in place. A script that
+/// starts the server next must not take an undone restore, or one of another
+/// backup, for its own.
+fn resolve_an_interrupted_restore(input: &Path, database: &Path) -> anyhow::Result<()> {
+    match crate::restore_swap::recover(database)? {
+        Recovered::Undone => anyhow::bail!(
+            "undid the interrupted restore of {}: its files are back as they were before it, and \
+             nothing was restored from {}.\n  hint: to restore that backup, run the command again",
+            database.display(),
+            input.display()
+        ),
+        Recovered::Finished if matches!(same_content(input, database), Ok(true)) => {
+            println!(
+                "Finished the interrupted restore: {} is in place at {}",
+                input.display(),
+                database.display()
+            );
+            Ok(())
+        }
+        Recovered::Finished => anyhow::bail!(
+            "finished the interrupted restore of {}: the backup it was installing is in place. \
+             That is another file than {}, or that file cannot be read to tell, and nothing was \
+             restored from it.\n  hint: to restore it over this database, run the command again",
+            database.display(),
+            input.display()
+        ),
+    }
+}
+
+/// Whether two files hold the same bytes.
+fn same_content(one: &Path, other: &Path) -> anyhow::Result<bool> {
+    use std::io::{BufRead as _, BufReader};
+
+    let compare = || -> std::io::Result<bool> {
+        let (one, other) = (std::fs::File::open(one)?, std::fs::File::open(other)?);
+        if one.metadata()?.len() != other.metadata()?.len() {
+            return Ok(false);
+        }
+        let mut one = BufReader::with_capacity(1 << 16, one);
+        let mut other = BufReader::with_capacity(1 << 16, other);
+        loop {
+            let (left, right) = (one.fill_buf()?, other.fill_buf()?);
+            let length = left.len().min(right.len());
+            if length == 0 {
+                return Ok(left.len() == right.len());
+            }
+            if left[..length] != right[..length] {
+                return Ok(false);
+            }
+            one.consume(length);
+            other.consume(length);
+        }
+    };
+    compare().with_context(|| {
+        format!(
+            "failed to compare {} with {}",
+            one.display(),
+            other.display()
+        )
+    })
+}
+
+/// The first non-empty log beside `database`: its content is part of the
+/// database, or of another one that used to be there.
+fn sidecar_with_content(database: &Path) -> anyhow::Result<Option<PathBuf>> {
+    // `-shm` is an index over `-wal` and holds no data of its own.
+    for suffix in ["-wal", "-journal"] {
+        let sidecar = beside(database, suffix);
+        match std::fs::metadata(&sidecar) {
+            Ok(metadata) if metadata.len() > 0 => return Ok(Some(sidecar)),
+            Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(error).with_context(|| format!("failed to remove {}", path.display()));
+                return Err(error)
+                    .with_context(|| format!("failed to inspect {}", sidecar.display()))
             }
         }
     }
+    Ok(None)
+}
+
+/// Where the database file really is.
+///
+/// SQLite resolves a symlinked database before it names the `-wal` beside it,
+/// and a rename onto the link would replace the link and leave the database it
+/// points at — with its log — where it was.
+fn resolve_restore_target(target: &Path) -> anyhow::Result<PathBuf> {
+    match target.canonicalize() {
+        Ok(resolved) => {
+            anyhow::ensure!(
+                resolved.is_file(),
+                "target database is not a file: {}",
+                target.display()
+            );
+            Ok(resolved)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(
+                !is_taken(target)?,
+                "target database {} is a symlink to a file that does not exist; mount or create \
+                 the directory it points into, or pass the real path in --db-url",
+                target.display()
+            );
+            Ok(target.to_path_buf())
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "failed to resolve target database path: {}",
+                target.display()
+            )
+        }),
+    }
+}
+
+/// The checks that read nothing but names and the input, and change nothing.
+fn refuse_an_unusable_input(input: &Path, target: &Path) -> anyhow::Result<()> {
+    use std::io::Read as _;
+
+    if !input.exists() {
+        anyhow::bail!("backup input does not exist: {}", input.display());
+    }
+    if !input.is_file() {
+        anyhow::bail!("backup input is not a file: {}", input.display());
+    }
+    if target.try_exists().with_context(|| {
+        format!(
+            "failed to inspect target database path before restore: {}",
+            target.display()
+        )
+    })? && same_file::is_same_file(input, target).with_context(|| {
+        format!(
+            "failed to compare backup input {} with target database {}",
+            input.display(),
+            target.display()
+        )
+    })? {
+        anyhow::bail!(
+            "refusing to restore: backup input and target database refer to the same file \
+             (input: {}, target: {}); choose a different backup input or target database path",
+            input.display(),
+            target.display()
+        );
+    }
+
+    const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+    let mut header = Vec::with_capacity(SQLITE_MAGIC.len());
+    std::fs::File::open(input)
+        .and_then(|file| {
+            file.take(SQLITE_MAGIC.len() as u64)
+                .read_to_end(&mut header)
+        })
+        .with_context(|| format!("failed to read backup {}", input.display()))?;
+    anyhow::ensure!(
+        header == SQLITE_MAGIC,
+        "refusing to restore {}: it is not a SQLite database. Nothing was changed",
+        input.display()
+    );
+
+    // Resolved for the same reason as the target: the log is beside the file,
+    // not beside a link to it.
+    let resolved = input
+        .canonicalize()
+        .with_context(|| format!("failed to resolve backup path {}", input.display()))?;
+    if let Some(sidecar) = sidecar_with_content(&resolved)? {
+        anyhow::bail!(
+            "refusing to restore {}: {} holds changes that are not in the database file yet, and \
+             restoring the file alone would lose them. Nothing was changed.\n  hint: make the \
+             backup with `plombir-git backup-db`, which writes a single complete file \
+             (`--db-url` takes the path of this copy too)",
+            input.display(),
+            sidecar.display()
+        );
+    }
     Ok(())
+}
+
+/// Copy `input` to `staged`, owner-only, and check that the copy is a database
+/// this command may install.
+async fn stage_restored_database(input: &Path, staged: &Path) -> anyhow::Result<()> {
+    copy_owner_only(input, staged).with_context(|| {
+        format!(
+            "failed to copy backup {} to {}",
+            input.display(),
+            staged.display()
+        )
+    })?;
+
+    let refusal = || {
+        format!(
+            "refusing to restore {}: it is not a usable Plombir Git database. The current \
+             database was not changed",
+            input.display()
+        )
+    };
+    let db = crate::dbconn::open_file_for_inspection(staged)
+        .await
+        .with_context(refusal)?;
+    let verdict = inspect_backup(&db, input).await;
+    if let Err(error) = db.close().await {
+        tracing::debug!(%error, "closing the inspected backup failed");
+    }
+    verdict.with_context(refusal)
+}
+
+/// Every password hash and sealed secret of the instance is in this file, so
+/// it is created `0600` instead of taking the mode the backup happened to have.
+fn copy_owner_only(input: &Path, staged: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(input)?;
+    let mut copy = rg_core::platform::fs::create_new_owner_only(staged)?;
+    std::io::copy(&mut source, &mut copy)?;
+    copy.sync_all()
+}
+
+/// `quick_check` reports a damaged full-text index in these words. The index is
+/// derived from the tables, so it is no reason to refuse a backup in an outage.
+const DAMAGED_FTS_INDEX: [&str; 2] = [
+    "malformed inverted index for FTS5 table ",
+    "unable to validate the inverted index for FTS5 table ",
+];
+
+async fn inspect_backup(db: &rg_db::DatabaseConnection, input: &Path) -> anyhow::Result<()> {
+    use rg_db::sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let query = |sql: &str| Statement::from_string(DatabaseBackend::Sqlite, sql);
+
+    let mut problems = Vec::new();
+    for row in db
+        .query_all(query("PRAGMA quick_check"))
+        .await
+        .context("SQLite quick_check could not read the file")?
+    {
+        let line: String = row
+            .try_get_by_index(0)
+            .context("read a line of the SQLite quick_check report")?;
+        if DAMAGED_FTS_INDEX
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            tracing::warn!(
+                backup = %input.display(),
+                "the backup has a damaged full-text index ({line}); run `plombir-git rebuild-fts` \
+                 before starting the server"
+            );
+        } else if line != "ok" {
+            problems.push(line);
+        }
+    }
+    anyhow::ensure!(
+        problems.is_empty(),
+        "SQLite quick_check found damage: {}",
+        problems
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+
+    rg_db::instance_schema::refuse_a_foreign_database(db).await
 }
 
 fn sqlite_db_path_from_url(db_url: &str) -> anyhow::Result<PathBuf> {
@@ -368,6 +667,8 @@ mod scheduled_backup_restore_tests {
         let live_path = dir.path().join("plombir-git.db");
         let live_url = format!("sqlite://{}?mode=rwc", live_path.display());
         let live = connect(&live_url).await;
+        // `restore-db` takes only a database of this project.
+        rg_db::run_migrations(&live).await.unwrap();
         live.execute_unprepared("CREATE TABLE marker (v TEXT)")
             .await
             .unwrap();
@@ -384,7 +685,9 @@ mod scheduled_backup_restore_tests {
         // reading the original back.
         let restored_path = dir.path().join("restored.db");
         let restored_url = format!("sqlite://{}?mode=rwc", restored_path.display());
-        super::restore_sqlite_db(&restored_url, &snapshot.path, false).unwrap();
+        super::restore_sqlite_db(&restored_url, &snapshot.path, false)
+            .await
+            .unwrap();
 
         let restored = connect(&restored_url).await;
         let rows = restored

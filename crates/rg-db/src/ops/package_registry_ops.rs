@@ -82,3 +82,15 @@ pub async fn list_by_repo(
         .all(db)
         .await
 }
+
+/// Every repository that has a package registry, once each.
+pub async fn list_repo_ids(db: &DatabaseConnection) -> Result<Vec<i64>, DbErr> {
+    PackageRegistry::find()
+        .select_only()
+        .column(package_registry::Column::RepoId)
+        .distinct()
+        .order_by_asc(package_registry::Column::RepoId)
+        .into_tuple()
+        .all(db)
+        .await
+}

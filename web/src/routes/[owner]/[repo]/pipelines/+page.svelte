@@ -785,7 +785,7 @@
   function statusIcon(status: string): string {
     switch (status) {
       case 'success': return '✓';
-      case 'failed': case 'error': return '✗';
+      case 'failed': case 'failure': case 'error': return '✗';
       case 'running': return '⟳';
       case 'manual': return '▶';
       case 'waiting_approval': return '⏳';
@@ -798,7 +798,7 @@
   function statusColor(status: string): string {
     switch (status) {
       case 'success': return 'var(--green)';
-      case 'failed': case 'error': return 'var(--red)';
+      case 'failed': case 'failure': case 'error': return 'var(--red)';
       case 'running': return 'var(--accent)';
       case 'canceled': return 'var(--text-muted)';
       case 'skipped': return 'var(--text-muted)';
@@ -978,6 +978,9 @@
             <div><span class="text-secondary">{t('pipeline.commit')}:</span> <code>{selectedPipeline.commit_sha?.slice(0, 7)}</code></div>
             <div><span class="text-secondary">{t('pipeline.branch')}:</span> {selectedPipeline.ref}</div>
             <div><span class="text-secondary">{t('pipeline.duration')}:</span> {duration(selectedPipeline.started_at, selectedPipeline.finished_at)}</div>
+            {#if selectedPipeline.waits_for && selectedPipeline.status !== 'canceled'}
+              <div class="waits-for">{t('pipeline.waits_for', { id: String(selectedPipeline.waits_for) })}</div>
+            {/if}
           </div>
 
           <!-- Pipeline Flow Visualization -->
@@ -1005,7 +1008,7 @@
                   <!-- Jobs in this stage -->
                   <div class="jobs-flow">
                     {#each stage.jobs as job}
-                      <div class="job-card" class:running={job.status === 'running'} class:failed={job.status === 'failed'} onclick={() => viewJobLog(job.id)} onkeydown={(e) => openJobByKey(e, job.id)} role="button" tabindex="0">
+                      <div class="job-card" class:running={job.status === 'running'} class:failed={job.status === 'failed' || job.status === 'failure' || job.status === 'error'} onclick={() => viewJobLog(job.id)} onkeydown={(e) => openJobByKey(e, job.id)} role="button" tabindex="0">
                         <div class="job-status-icon" style="color:{statusColor(job.status)}">
                           {#if job.status === 'running'}
                             <span class="spin">{statusIcon(job.status)}</span>

@@ -237,7 +237,9 @@
       "confirm_password": "Repeat the new password",
       "set_password": "Set password and sign in",
       "remember_me": "Remember me for 30 days",
-      "remember_hint": "Renews when you use the site; sign in again after 90 days. Signing out ends sessions on all devices."
+      "remember_hint": "Renews when you use the site; sign in again after 90 days. Signing out ends sessions on all devices.",
+      "maintenance_notice": "The instance is in maintenance mode. Only an administrator can sign in until it ends.",
+      "maintenance_refused": "Maintenance is under way, and only an administrator can sign in. If you are an administrator, check your username and password."
     },
     "register": {
       "title": "Create your account",
@@ -304,6 +306,7 @@
       "email_not_verified": "{provider} creates accounts here only for confirmed addresses, and it did not confirm yours. Confirm it with {provider}, or sign in to an existing account and link {provider} under Settings → Security.",
       "account_disabled": "This account is disabled.",
       "account_locked": "This account is temporarily locked after too many failed attempts. Try again later.",
+      "maintenance": "The instance is in maintenance mode. Only an administrator can sign in, and nothing can be changed until it ends. If you are an administrator, sign in with your username and password.",
       "linked_elsewhere": "This {provider} identity is already linked to another account.",
       "provider_already_linked": "Your account is already linked to a {provider} identity. Unlink it first to link a different one.",
       "session_ended": "Your session ended before the link finished. Sign in and start linking again.",
@@ -329,7 +332,7 @@
     "create_form": {
       "title": "Create a new repository",
       "owner": "Owner",
-      "owner_hint": "Your account, or an organization you belong to.",
+      "owner_hint": "Your account, or an organization you own or administer.",
       "owner_loading": "Loading repository owner options...",
       "owner_unavailable": "Repository owner options could not be loaded.",
       "owner_unavailable_hint": "The shown target is {owner}. Retry before creating the repository.",
@@ -404,6 +407,8 @@
     "visibility": "Visibility",
     "visibility_public": "Public",
     "visibility_private": "Private",
+    "members_can_create_repos": "Members can create repositories",
+    "members_can_create_repos_hint": "This covers creating, forking, transferring in and importing. When it is off, only owners and admins can. A name that still redirects to a renamed repository stays with owners and admins either way.",
     "submit": "Create Organization",
     "submitting": "Creating...",
     "no_orgs": "No organizations yet",
@@ -449,11 +454,29 @@
     "load_team_members_failed": "Failed to load team members",
     "add_team_member_failed": "Failed to add the team member",
     "remove_team_member_failed": "Failed to remove the team member",
+    "role_of": "Role of {user}",
+    "change_role_failed": "Failed to change the role",
+    "leave": "Leave organization",
+    "leave_confirm": "Leave the organization {name}? You lose its private repositories and your teams; only an administrator of the organization can bring you back.",
+    "leave_failed": "Failed to leave the organization",
     "permission": {
       "read": "Read",
       "write": "Write",
       "admin": "Admin"
     }
+  },
+  "left_access": {
+    "runs_stopping": "An agent run started with that access is still going. It stops within a minute.",
+    "title": "These were set up by this person and will keep working:",
+    "revoke": "Also take these away",
+    "unknown": "What this person set up could not be checked. If the box below is ticked, whatever is found is taken away.",
+    "unattributed": "There are also keys, webhooks or mirrors without a recorded author. They will stay; review them in the settings.",
+    "deploy_key": "Deploy key {name}",
+    "webhook": "Webhook to {name}",
+    "push_mirror": "Push mirror to {name}",
+    "pull_mirror": "Mirror of {name}",
+    "bot": "Bot {name}",
+    "collaborator": "Direct access of {name}"
   },
   "repo": {
     "branches": {
@@ -563,12 +586,16 @@
       "branch": "Branch",
       "branch_placeholder": "Branch name...",
       "branch_required": "Branch is required",
+      "branch_missing": "Branch \"{branch}\" does not exist. Correct the name, or tick the box to create the branch.",
+      "create_branch": "Create the branch \"{branch}\", starting from {from}",
+      "not_a_branch": "You are looking at {ref}, which is a tag or a commit, not a branch. Name the branch to commit to; a new one will start from {ref}.",
       "tabs_label": "File editor views",
       "edit_tab": "Edit",
       "preview_tab": "Preview",
       "diff_tab": "Diff",
       "no_changes": "No changes.",
       "conflict": "This file changed since you opened it. Reload the latest version before saving.",
+      "conflict_other_branch": "Branch \"{branch}\" has another version of this file, so it was not overwritten. Save to the branch you opened the file from, or to a new one.",
       "reload_latest": "Reload latest",
       "save_failed": "Save failed: {message}",
       "saving": "Saving...",
@@ -591,8 +618,10 @@
       "deleting": "Deleting...",
       "delete_failed": "Delete failed: {message}",
       "delete_conflict": "This file changed since this page loaded. Reload before deleting.",
+      "delete_needs_branch": "You are looking at {ref}, which is a tag or a commit, not a branch. Open the file on a branch to delete it there.",
       "binary_file": "Binary file preview is not available in the browser.",
       "large_file": "Large files can be viewed but not edited in the browser.",
+      "not_utf8": "This file is not UTF-8 text. Characters that could not be decoded are shown as �, and editing in the browser is off because saving would destroy them. Download the file or edit it with git.",
       "edit_unavailable": "Browser editing is unavailable for this file.",
       "empty": "This file is empty.",
       "download": "Download",
@@ -793,7 +822,8 @@
     },
     "commits": {
       "history_for": "History for {path}",
-      "copy_sha": "Copy full commit hash"
+      "copy_sha": "Copy full commit hash",
+      "incomplete": "The search stopped after many commits; older ones were not searched."
     },
     "copy_name": "Copy repository name"
   },
@@ -884,6 +914,10 @@
     "delete_confirm_title": "Delete milestone"
   },
   "pulls": {
+    "head_moved": "This pull request has new commits since you opened the page, so nothing was approved or merged. Load the new changes, look at them and try again.",
+    "head_moved_reload": "Load the new changes",
+    "changes_not_loaded": "The changes of this pull request could not be loaded. Load them and look at them before you approve or merge.",
+    "changes_load": "Load the changes",
     "head_source_unavailable": "The source no longer permits updates to this pull request. Showing a previously fetched snapshot.",
     "delete": {
       "title": "Delete this pull request",
@@ -938,7 +972,11 @@
         "modified": "modified",
         "deleted": "deleted"
       },
-      "no_text_diff": "Binary file — no line diff to show."
+      "no_text_diff": "Binary file — no line diff to show.",
+      "file_too_large": "This file is too large to show here. Look at it in a clone.",
+      "diff_too_large": "Not shown: the changes before this file already fill the page. Look at it in a clone.",
+      "files_left_out": "Showing the first {shown} of {count} changed files. Look at the others in a clone.",
+      "patches_left_out": "Some of the changes are too large to show here."
     },
     "empty": "No {state} pull requests.",
     "state_label": {
@@ -953,12 +991,23 @@
     "state": {
       "open": "⑂ Open",
       "closed": "✓ Closed",
-      "merged": "⊛ Merged"
+      "merged": "⊛ Merged",
+      "merging": "⊛ Merging"
+    },
+    "unfinished": {
+      "under_way_title": "This pull request is being merged",
+      "under_way": "The page shows the result once it is loaded again. If the server was stopped during the merge, it finds out what became of it within about ten minutes.",
+      "undecided_title": "It is not known whether this pull request was merged",
+      "undecided": "The server was stopped while it was moving the base branch, and the branch does not contain the merge now. Look at the base branch. If the changes got there, or were taken off it on purpose, close the pull request. If they never got there, open it again and merge it.",
+      "close": "Close it: it was merged",
+      "reopen": "Open it again: it was not merged"
     },
     "fork_ci": {
       "reapprove": "Reapprove CI for this commit",
       "reapprove_explanation": "If the previous approver is inactive or no longer has write access, approve this commit again. CI can use this repository's secrets.",
       "held": "CI is held for this fork's head",
+      "imported_held": "CI is held for the imported head",
+      "imported_explanation": "This commit was imported from a fork, so nobody with write access here wrote it, and a pipeline is handed this repository's CI secrets. Look at the change — workflow files included — before approving. Approving covers this commit only — a new push to the branch holds CI again.",
       "agent_held": "CI is held for the agent's head",
       "agent_explanation": "An agent run wrote this commit, working from text other people wrote, and a pipeline is handed this repository's CI secrets. Look at the change — workflow files included — before approving. Approving covers this commit only — the agent's next push holds CI again.",
       "explanation": "A pipeline runs under this repository and is handed its CI secrets, so a fork's commits do not build until someone with write access has looked at them. Approving covers this commit only — a new push to the fork holds CI again.",
@@ -1072,7 +1121,8 @@
       "apply_selected": "Apply selected in one commit",
       "applying_selected": "Applying suggestions...",
       "apply": "Apply suggestion",
-      "applied": "Suggestion applied"
+      "applied": "Suggestion applied",
+      "make_again": "The server does not know which commit the lines of this suggestion are of, so it cannot be applied. Make the suggestion again on the current changes."
     },
     "page_title": "PR #{number}",
     "opened_by_author": "opened {date} by {author}",
@@ -1139,6 +1189,7 @@
     "approval_recorded": "Approval recorded",
     "condition": "Condition",
     "condition_skipped": "Skipped by condition",
+    "waits_for": "Waits for pipeline #{id}, which holds the same concurrency group",
     "no_pipelines": "No pipelines yet.",
     "hint": "Push a commit with {file} to trigger a pipeline.",
     "file": ".plombir-git-ci.yml",
@@ -1222,6 +1273,7 @@
     "search_button": "Search",
     "help_title": "Search Tips",
     "help_desc": "Use qualifiers to refine your search:",
+    "help_phrase": "Words together; without quotes, every word in any order",
     "help_repo": "Search in a specific repository",
     "help_author": "Search by author",
     "help_state": "Filter by issue state",
@@ -1520,15 +1572,17 @@
       "approvals_count": "{count} approval(s)",
       "status_checks_enabled": "Status checks",
       "force_push_allowed": "Force push allowed",
-      "signed_commits_required": "Signed commits required"
+      "signed_commits_required": "Signed commits required",
+      "bypassed_without_pr": "Direct pushes bypass this rule: turn on \"Require pull request\"",
+      "requires_pull_request": "Approvals and status checks belong to a pull request. Turn on \"Require pull request\" too, or anyone who can push goes around them."
     },
     "collaborators": {
       "title": "Collaborators",
-      "desc": "Grant repository access to existing users by username, email, or user ID.",
+      "desc": "Grant repository access to existing users by username, or by user ID written as #42.",
       "add_title": "Add collaborator",
       "user_id": "User ID",
-      "user_identifier": "Username, email, or user ID",
-      "user_placeholder": "octocat or octocat@example.com",
+      "user_identifier": "Username, or user ID as #42",
+      "user_placeholder": "octocat",
       "permission": "Permission",
       "add": "Add collaborator",
       "adding": "Adding...",
@@ -1541,9 +1595,10 @@
       "removed": "Collaborator removed.",
       "remove_confirm": "Remove {user} from this repository?",
       "remove_confirm_title": "Remove collaborator",
+      "bot_of": "bot of {user}",
       "unnamed_user": "User #{userId}",
       "user_id_required": "Enter a valid numeric user ID.",
-      "user_required": "Enter a username, email, or numeric user ID.",
+      "user_required": "Enter a username, or a user ID as #42.",
       "load_failed": "Failed to load collaborators",
       "add_failed": "Failed to add collaborator",
       "update_failed": "Failed to update permission",
@@ -1752,6 +1807,7 @@
     "error": "Error",
     "pending": "Pending",
     "no_status": "No status checks reported yet.",
+    "status_unavailable": "Status checks could not be loaded.",
     "context": "Context",
     "description": "Description",
     "details": "Details"
@@ -1764,6 +1820,8 @@
       "title": "User Management",
       "desc": "View and manage all users on this instance",
       "total": "{count} users total",
+      "search_placeholder": "Search by name or email",
+      "none_found": "No users found",
       "edit": "Edit User: {username}",
       "is_admin": "Site Admin",
       "is_active": "Active",
@@ -1809,6 +1867,8 @@
       "total": "{count} organizations total",
       "delete_confirm": "Delete Organization",
       "delete_warning": "Are you sure you want to delete organization \"{name}\"? All associated data will be lost.",
+      "no_person_owner": "Nobody can manage it",
+      "no_person_owner_hint": "Only bots or blocked accounts own this organization. Give it an owner on the server: plombir-git set-org-owner {name} <username>",
       "columns": {
         "name": "Name",
         "display_name": "Display Name",
@@ -1915,6 +1975,7 @@
         "oauth2_hint_before": "Plain OAuth2 recognises",
         "oauth2_hint_and": "and",
         "oauth2_hint_after": ". Anything else needs the OIDC type and a discovery URL.",
+        "oauth2_taken": "Both are already in the list above: edit the one you need instead of adding it.",
         "type": "Type",
         "type_oauth2": "OAuth2 (GitHub / GitLab)",
         "type_oidc": "OIDC (discovery URL)",
@@ -2022,6 +2083,7 @@
     "unyank": "Unyank",
     "yanked": "Yanked",
     "yanked_hint": "This version is withdrawn: installers no longer select it, but it is still listed and can be restored.",
+    "public_dependencies": "These commands ask this registry only. If a gem depends on public ones, add {option}.",
     "yank_hint": "Withdraw this version without deleting it. Reversible, and recorded in the audit log.",
     "delete_confirm": "Delete {name} {version}? This cannot be undone — yank instead to withdraw it reversibly.",
     "page_info": "Page {page} of {total}",
@@ -2252,6 +2314,7 @@
         "milestones": "Milestones",
         "issues": "Issues",
         "pull_requests": "Pull requests",
+        "fork_heads": "Open pull requests from forks",
         "comments": "Comments",
         "reviews": "Reviews",
         "review_comments": "Review comments",

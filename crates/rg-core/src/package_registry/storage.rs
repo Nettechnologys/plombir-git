@@ -6,6 +6,8 @@
 use crate::blob_storage::{BlobKey, BlobStorage, LocalBlobStorage};
 use crate::deletion_recovery;
 use crate::package_registry::artifact::PackageArtifact;
+use crate::storage_work::StorageWork;
+use rg_db::DatabaseConnection;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use std::io::Read;
@@ -140,17 +142,28 @@ impl PackageStorage {
         let digests = digests?;
 
         let publication_id = uuid::Uuid::new_v4().simple().to_string();
-        deletion_recovery::open_package_file_creation(self.backend.as_ref(), &publication_id, &key)
-            .await?;
+        let work = StorageWork::begin();
+        work.scope(deletion_recovery::open_package_file_creation(
+            self.backend.as_ref(),
+            &publication_id,
+            &key,
+        ))
+        .await?;
 
-        let stored = match &artifact {
-            PackageArtifact::Bytes(data) => self.backend.put(&key, data).await,
-            PackageArtifact::Spooled { path, .. } => self.backend.put_file(&key, path).await,
-        };
+        let stored = work
+            .scope(async {
+                match &artifact {
+                    PackageArtifact::Bytes(data) => self.backend.put(&key, data).await,
+                    PackageArtifact::Spooled { path, .. } => {
+                        self.backend.put_file(&key, path).await
+                    }
+                }
+            })
+            .await;
         let metadata = match stored {
             Ok(metadata) => metadata,
             Err(error) => {
-                self.cleanup_uncommitted_blob(&key, &publication_id, "blob write")
+                work.scope(self.cleanup_uncommitted_blob(&key, &publication_id, "blob write"))
                     .await;
                 return Err(error.into());
             }
@@ -162,6 +175,7 @@ impl PackageStorage {
             digests,
             storage_path: key.to_string(),
             publication_id,
+            work,
         })
     }
 
@@ -184,9 +198,11 @@ impl PackageStorage {
     }
 
     /// Remove one uncommitted request-private blob and close its intent only
-    /// when the delete proves there is nothing left for startup to recover.
+    /// when the delete proves there is nothing left to recover.
     pub(crate) async fn discard_uncommitted_file(&self, file: &StoredFile) -> Result<()> {
-        self.delete_file(&file.storage_path).await?;
+        file.work
+            .scope(self.delete_file(&file.storage_path))
+            .await?;
         deletion_recovery::close(self.backend.as_ref(), &file.publication_id).await;
         Ok(())
     }
@@ -204,7 +220,7 @@ impl PackageStorage {
                 failed_step,
                 error = %cleanup_error,
                 "package file publication failed and cleanup could not prove the blob absent; \
-                 the recovery entry remains for startup"
+                 the recovery entry remains"
             ),
         }
     }
@@ -262,18 +278,25 @@ impl PackageStorage {
         }
     }
 
-    /// Move a version's whole object prefix out of the live namespace.
+    /// Move the objects of one version out of the live namespace.
     ///
     /// Deleting the objects one by one is not a deletion boundary: a backend
     /// failure halfway through leaves a still-published version whose files are
     /// partly destroyed, and a metadata failure after the loop finished leaves
     /// the full metadata on bytes that no longer exist. Neither is reversible.
-    /// One atomic prefix move is, and a backend that cannot provide one refuses
-    /// here — before the live version has changed at all.
+    /// Atomic moves are: every one of them is written down before the first
+    /// runs, and a failure puts back what already moved. A backend that cannot
+    /// move atomically refuses on the first — before the live version has
+    /// changed at all.
     ///
-    /// `legacy_paths` are the absolute paths of rows written before the
-    /// blob-storage migration; they sit outside the prefix, so they are renamed
-    /// beside themselves and travel with the same tombstone.
+    /// `storage_paths` is what the version's file rows recorded, and nothing
+    /// else is touched. The `{name}/{version}` directory is *not* a unit of
+    /// deletion: every platform build of one gem number keeps its files there,
+    /// and a move of the directory took the siblings' bytes with it.
+    ///
+    /// Paths that are not blob keys are the absolute paths of rows written
+    /// before the blob-storage migration; those are renamed beside themselves
+    /// and travel with the same tombstone.
     #[allow(clippy::too_many_arguments)]
     pub async fn stage_version_deletion(
         &self,
@@ -282,10 +305,12 @@ impl PackageStorage {
         package_type: &str,
         name: &str,
         version: &str,
-        legacy_paths: &[String],
+        storage_paths: &[String],
         deletion_id: &str,
+        db: &DatabaseConnection,
+        repo_id: i64,
+        version_id: i64,
     ) -> Result<StagedPackageVersion> {
-        let live = self.version_key(owner, repo, package_type, name, version)?;
         let staged = BlobKey::from_segments([
             "_deleted",
             "package-deletions",
@@ -301,54 +326,74 @@ impl PackageStorage {
         // moves any of them, so the journal entry can be complete rather than
         // grown as the moves succeed. A planned pair that turns out to have
         // nothing behind it costs a recovery pass one `Ok(false)`.
-        let legacy: Vec<StagedLegacyPackageFile> = legacy_paths
-            .iter()
-            .filter_map(|path| {
-                let live = PathBuf::from(path);
-                let file_name = live.file_name()?.to_string_lossy().into_owned();
-                let staged = live.with_file_name(format!("{file_name}.deleted-{deletion_id}"));
-                Some(StagedLegacyPackageFile { live, staged })
-            })
-            .collect();
+        let mut objects: Vec<StagedPackageObject> = Vec::new();
+        let mut legacy: Vec<StagedLegacyPackageFile> = Vec::new();
+        for path in storage_paths {
+            if let Ok(key) = BlobKey::new(path.as_str()) {
+                let live = object_root(&key);
+                if objects.iter().any(|object| object.live == live) {
+                    continue;
+                }
+                let staged = BlobKey::new(format!("{staged}/{}", objects.len()))?;
+                objects.push(StagedPackageObject { live, staged });
+                continue;
+            }
+            let live = PathBuf::from(path);
+            let Some(file_name) = live.file_name() else {
+                continue;
+            };
+            let file_name = file_name.to_string_lossy().into_owned();
+            let staged = live.with_file_name(format!("{file_name}.deleted-{deletion_id}"));
+            legacy.push(StagedLegacyPackageFile { live, staged });
+        }
 
-        let mut journal = vec![deletion_recovery::StagedBytes::blob_prefix(&live, &staged)];
+        let mut journal: Vec<_> = objects
+            .iter()
+            .map(|object| deletion_recovery::StagedBytes::blob_prefix(&object.live, &object.staged))
+            .collect();
         for file in &legacy {
             journal.push(deletion_recovery::StagedBytes::path(
                 &file.live,
                 &file.staged,
             )?);
         }
-        deletion_recovery::open(
+        deletion_recovery::open_row_deletion(
             self.backend.as_ref(),
+            db,
             deletion_id,
             "package version",
+            Some(repo_id),
+            deletion_recovery::DeletedRow::PackageVersion(version_id),
             journal,
         )
         .await?;
 
         let mut staging = StagedPackageVersion {
-            live: live.clone(),
-            staged: staged.clone(),
+            staged,
             deletion_id: deletion_id.to_string(),
-            moved: false,
+            objects: Vec::new(),
             legacy: Vec::new(),
         };
 
-        match self.backend.move_prefix(&live, &staged).await {
-            Ok(true) => staging.moved = true,
-            // A version whose objects are already gone still owns its metadata,
-            // and removing that is the end state this call is asked for.
-            Ok(false) => {}
-            Err(error) => {
-                deletion_recovery::close(self.backend.as_ref(), deletion_id).await;
-                return Err(Error::new(error).context(format!(
-                    "failed to stage package version prefix {live} at {staged}"
-                )));
+        for object in objects {
+            match self.backend.move_prefix(&object.live, &object.staged).await {
+                Ok(true) => staging.objects.push(object),
+                // A file whose object is already gone still owns its metadata,
+                // and removing that is the end state this call is asked for.
+                Ok(false) => {}
+                Err(error) => {
+                    let failure = Error::new(error).context(format!(
+                        "failed to stage package object {} at {}",
+                        object.live, object.staged
+                    ));
+                    staging.restore(self).await;
+                    return Err(failure);
+                }
             }
         }
 
         for file in legacy {
-            match tokio::fs::rename(&file.live, &file.staged).await {
+            match crate::operation_lock::rename(&file.live, &file.staged).await {
                 Ok(()) => staging.legacy.push(file),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -376,7 +421,7 @@ impl PackageStorage {
             Err(_) => {
                 let path = Path::new(storage_path);
                 if path.exists() {
-                    tokio::fs::remove_file(path)
+                    crate::operation_lock::remove_file(path)
                         .await
                         .map_err(|error| legacy_path_error("package file", storage_path, &error))?;
                 }
@@ -430,24 +475,55 @@ struct StagedLegacyPackageFile {
     staged: PathBuf,
 }
 
+/// One package object, parked under the private prefix of its deletion.
+#[derive(Debug)]
+struct StagedPackageObject {
+    live: BlobKey,
+    staged: BlobKey,
+}
+
+/// What has to move for the object under `key` to be gone.
+///
+/// Every publish writes below an `objects/<id>/` directory of its own (see
+/// [`PackageStorage::file_key`]), and the directory goes with the file. An
+/// object stored before that layout existed sits directly in the directory its
+/// version shares, so there the file alone is the unit.
+pub(super) fn object_root(key: &BlobKey) -> BlobKey {
+    let mut parents = key.as_str().rsplitn(4, '/');
+    let _filename = parents.next();
+    let object_id = parents.next().unwrap_or_default();
+    let is_object_directory = parents.next() == Some("objects")
+        && object_id.len() == 32
+        && object_id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !is_object_directory {
+        return key.clone();
+    }
+    parent_key(key).unwrap_or_else(|| key.clone())
+}
+
+fn parent_key(key: &BlobKey) -> Option<BlobKey> {
+    let (parent, _) = key.as_str().rsplit_once('/')?;
+    BlobKey::new(parent).ok()
+}
+
 /// A package version's objects, parked under a private prefix.
 ///
 /// Produced by [`PackageStorage::stage_version_deletion`] and consumed exactly
 /// once: [`restore`](Self::restore) puts the version back when the metadata
 /// delete fails, [`retire`](Self::retire) destroys the tombstone after it
-/// commits. Everything the version owns — the portable prefix and any legacy
+/// commits. Everything the version owns — its portable objects and any legacy
 /// absolute paths — travels together, so a rollback restores a whole version
 /// rather than the part that happened to be reached first.
 #[derive(Debug)]
 pub struct StagedPackageVersion {
-    live: BlobKey,
+    /// The private prefix every object of this deletion is parked below.
     staged: BlobKey,
     /// The id the journal entry of this deletion is filed under, so whichever
     /// of [`restore`](Self::restore) / [`retire`](Self::retire) runs can close
     /// it — and so a run that reaches neither leaves it open for the startup
     /// pass to finish.
     deletion_id: String,
-    moved: bool,
+    objects: Vec<StagedPackageObject>,
     legacy: Vec<StagedLegacyPackageFile>,
 }
 
@@ -458,40 +534,55 @@ impl StagedPackageVersion {
     /// Compensation on an error path: the caller must still see the original
     /// failure, so a failed restore can only be reported — and it has to be,
     /// because the outcome it leaves is a published version pointing at bytes
-    /// parked under a name nothing else records.
+    /// parked under a name nothing else records. The journal records it, so the
+    /// entry of a restore that did not finish stays for the recovery pass.
     pub async fn restore(&self, storage: &PackageStorage) {
-        self.restore_representations(storage).await;
-        self.close_journal(storage).await;
+        if self.restore_representations(storage).await {
+            self.close_journal(storage).await;
+        }
     }
 
-    async fn restore_representations(&self, storage: &PackageStorage) {
+    /// Whether nothing is left parked.
+    async fn restore_representations(&self, storage: &PackageStorage) -> bool {
+        let mut complete = true;
         for file in self.legacy.iter().rev() {
-            if let Err(error) = tokio::fs::rename(&file.staged, &file.live).await {
+            if let Err(error) = crate::operation_lock::rename(&file.staged, &file.live).await {
                 tracing::warn!(
                     staged_at = %file.staged.display(),
                     belongs_at = %file.live.display(),
                     %error,
-                    "failed to restore a legacy package file after deletion aborted — the surviving version now points at missing bytes until the file is moved back by hand"
+                    "failed to restore a legacy package file after deletion aborted — the surviving version points at missing bytes until recovery puts the file back"
                 );
+                complete &= matches!(tokio::fs::try_exists(&file.staged).await, Ok(false));
             }
         }
-        if !self.moved {
-            return;
+        for object in self.objects.iter().rev() {
+            match storage
+                .backend
+                .move_prefix(&object.staged, &object.live)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(
+                    staged_prefix = %object.staged,
+                    live_prefix = %object.live,
+                    "failed to restore a package object after deletion aborted — the staged object disappeared and the surviving version now points at missing bytes"
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        staged_prefix = %object.staged,
+                        live_prefix = %object.live,
+                        %error,
+                        "failed to restore a package object after deletion aborted — the surviving version cannot reach it until recovery puts the object back"
+                    );
+                    complete = false;
+                }
+            }
         }
-        match storage.backend.move_prefix(&self.staged, &self.live).await {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(
-                staged_prefix = %self.staged,
-                live_prefix = %self.live,
-                "failed to restore a package version prefix after deletion aborted — the staged prefix disappeared and the surviving version now points at missing bytes"
-            ),
-            Err(error) => tracing::warn!(
-                staged_prefix = %self.staged,
-                live_prefix = %self.live,
-                %error,
-                "failed to restore a package version prefix after deletion aborted — the surviving version cannot reach it until the prefix is moved back by hand"
-            ),
-        }
+        // Only when everything really went back: an object that did not is
+        // still in there, and this removes nothing that holds anything.
+        deletion_recovery::remove_empty_directory(storage.backend.as_ref(), &self.staged).await;
+        complete
     }
 
     /// Forget the journal entry this deletion opened.
@@ -531,14 +622,14 @@ impl StagedPackageVersion {
         }
 
         for file in self.legacy {
-            match tokio::fs::remove_file(&file.staged).await {
+            match crate::operation_lock::remove_file(&file.staged).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     tracing::warn!(
                         staged_at = %file.staged.display(),
                         %error,
-                        "package version metadata is deleted, but a staged legacy file remains and must be removed by hand"
+                        "package version metadata is deleted, but a staged legacy file remains until recovery removes it"
                     );
                     if cleanup_error.is_none() {
                         cleanup_error = Some(
@@ -554,13 +645,12 @@ impl StagedPackageVersion {
             }
         }
 
-        if self.moved {
+        if !self.objects.is_empty() {
             if let Err(error) = storage.backend.delete_prefix(&self.staged).await {
                 tracing::warn!(
                     staged_prefix = %self.staged,
-                    live_prefix = %self.live,
                     %error,
-                    "package version metadata is deleted and its live prefix is free, but the staged objects remain and must be removed by hand"
+                    "package version metadata is deleted and its live names are free, but the staged objects remain until recovery removes them"
                 );
                 if cleanup_error.is_none() {
                     cleanup_error = Some(Error::new(error).context(format!(
@@ -568,6 +658,28 @@ impl StagedPackageVersion {
                         self.staged
                     )));
                 }
+            }
+        }
+
+        // `objects/` and the version directory are shared with every sibling
+        // build, so they go only once the last file has left them.
+        for object in &self.objects {
+            let mut directory = parent_key(&object.live);
+            let levels = if directory
+                .as_ref()
+                .is_some_and(|key| key.as_str().ends_with("/objects"))
+            {
+                2
+            } else {
+                1
+            };
+            for _ in 0..levels {
+                let Some(key) = directory else { break };
+                if !deletion_recovery::remove_empty_directory(storage.backend.as_ref(), &key).await
+                {
+                    break;
+                }
+                directory = parent_key(&key);
             }
         }
 
@@ -590,6 +702,8 @@ pub struct StoredFile {
     pub digests: FileDigests,
     pub storage_path: String,
     pub(crate) publication_id: String,
+    /// Keeps recovery from the file until whoever publishes it is done with this.
+    work: StorageWork,
 }
 
 /// Every digest of a stored file a package protocol may ask us to publish.
@@ -877,6 +991,7 @@ mod tests {
         let created = crate::package_registry::service::publish(
             &db,
             &storage,
+            root.path(),
             publish_info(author_id, two_files()),
             &crate::storage_quota::StorageLimits::default(),
         )
@@ -888,6 +1003,7 @@ mod tests {
         let added = crate::package_registry::service::publish(
             &db,
             &storage,
+            root.path(),
             publish_info(
                 author_id,
                 vec![
@@ -1015,7 +1131,18 @@ mod tests {
             .unwrap());
 
         let staged = storage
-            .stage_version_deletion("alice", "demo", "npm", "@scope/pkg", "1.0.0", &[], "abc123")
+            .stage_version_deletion(
+                "alice",
+                "demo",
+                "npm",
+                "@scope/pkg",
+                "1.0.0",
+                std::slice::from_ref(&stored.storage_path),
+                "abc123",
+                &no_rows().await,
+                1,
+                1,
+            )
             .await
             .unwrap();
         // Staging alone frees the live prefix — that is what makes the metadata
@@ -1031,7 +1158,18 @@ mod tests {
         );
 
         let staged = storage
-            .stage_version_deletion("alice", "demo", "npm", "@scope/pkg", "1.0.0", &[], "def456")
+            .stage_version_deletion(
+                "alice",
+                "demo",
+                "npm",
+                "@scope/pkg",
+                "1.0.0",
+                std::slice::from_ref(&stored.storage_path),
+                "def456",
+                &no_rows().await,
+                1,
+                1,
+            )
             .await
             .unwrap();
         staged.retire(&storage).await.unwrap();
@@ -1046,6 +1184,167 @@ mod tests {
                 .exists(),
             "retirement left the private tombstone behind"
         );
+        assert!(
+            !directory
+                .path()
+                .join("packages/alice/demo/npm/%40scope%2Fpkg/1.0.0")
+                .exists(),
+            "the last file left an empty version directory behind"
+        );
+    }
+
+    async fn store_build(storage: &PackageStorage, filename: &str) -> String {
+        storage
+            .store_file(
+                "alice",
+                "demo",
+                "rubygems",
+                "foo",
+                "1.0.0",
+                filename,
+                PackageArtifact::from_bytes(filename.as_bytes().to_vec()),
+            )
+            .await
+            .unwrap()
+            .storage_path
+    }
+
+    /// A database to ask about earlier deletions, of which there are none here.
+    async fn no_rows() -> rg_db::DatabaseConnection {
+        sea_orm::Database::connect("sqlite::memory:").await.unwrap()
+    }
+
+    async fn stage_builds(
+        storage: &PackageStorage,
+        storage_paths: &[String],
+        deletion_id: &str,
+    ) -> anyhow::Result<super::StagedPackageVersion> {
+        storage
+            .stage_version_deletion(
+                "alice",
+                "demo",
+                "rubygems",
+                "foo",
+                "1.0.0",
+                storage_paths,
+                deletion_id,
+                &no_rows().await,
+                1,
+                1,
+            )
+            .await
+    }
+
+    /// The version directory is shared: every platform build of a gem number
+    /// keeps its file there, in the current layout and in the one before it.
+    #[tokio::test]
+    async fn a_deletion_takes_the_recorded_files_and_leaves_their_neighbours() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PackageStorage::new(directory.path());
+        let ruby = store_build(&storage, "foo-1.0.0.gem").await;
+        let native = store_build(&storage, "foo-1.0.0-x86_64-linux.gem").await;
+        let old_layout = [
+            "packages/alice/demo/rubygems/foo/1.0.0/old.gem",
+            "packages/alice/demo/rubygems/foo/1.0.0/old-java.gem",
+        ];
+        let blobs = LocalBlobStorage::new(directory.path());
+        for key in old_layout {
+            blobs
+                .put(&BlobKey::new(key).unwrap(), key.as_bytes())
+                .await
+                .unwrap();
+        }
+
+        let staged = stage_builds(&storage, &[ruby.clone(), old_layout[0].to_string()], "abc")
+            .await
+            .unwrap();
+        staged.retire(&storage).await.unwrap();
+
+        for gone in [ruby.as_str(), old_layout[0]] {
+            assert!(storage.read_file(gone).await.is_err(), "{gone} is left");
+        }
+        assert_eq!(
+            storage.read_file(&native).await.unwrap(),
+            b"foo-1.0.0-x86_64-linux.gem"
+        );
+        assert_eq!(
+            storage.read_file(old_layout[1]).await.unwrap(),
+            old_layout[1].as_bytes()
+        );
+    }
+
+    /// The files move one at a time, so a failure can land between two of them.
+    /// What already moved has to come back, and nothing may stay behind for the
+    /// leftover report to call an unfinished deletion.
+    #[tokio::test]
+    async fn a_move_that_fails_part_way_puts_back_what_already_moved() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PackageStorage::new(directory.path());
+        let first = store_build(&storage, "first.gem").await;
+        let second = store_build(&storage, "second.gem").await;
+
+        // The name the second object is about to be parked under is taken, which
+        // is one of the things an atomic move refuses.
+        let staging = directory
+            .path()
+            .join("_deleted/package-deletions/alice/demo/rubygems/foo/1.0.0/abc");
+        std::fs::create_dir_all(staging.join("1")).unwrap();
+
+        stage_builds(&storage, &[first.clone(), second.clone()], "abc")
+            .await
+            .expect_err("the second move must fail");
+
+        assert_eq!(storage.read_file(&first).await.unwrap(), b"first.gem");
+        assert_eq!(storage.read_file(&second).await.unwrap(), b"second.gem");
+        assert!(
+            !staging.join("0").exists(),
+            "the object that moved first is still parked"
+        );
+
+        std::fs::remove_dir(staging.join("1")).unwrap();
+        let staged = stage_builds(&storage, &[first.clone(), second], "def")
+            .await
+            .unwrap();
+        staged.restore(&storage).await;
+        assert_eq!(storage.read_file(&first).await.unwrap(), b"first.gem");
+        assert!(
+            !staging.with_file_name("def").exists(),
+            "an undone deletion left its directory in the inventory of leftovers"
+        );
+    }
+
+    /// A file that could not be put back is reachable through the journal and
+    /// through nothing else.
+    #[tokio::test]
+    async fn a_deletion_whose_files_did_not_all_come_back_stays_in_the_journal() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PackageStorage::new(directory.path());
+        let blobs = LocalBlobStorage::new(directory.path());
+        let first = store_build(&storage, "first.gem").await;
+        let second = store_build(&storage, "second.gem").await;
+        let id = "0123456789abcdef0123456789abcdef";
+        let staged = stage_builds(&storage, &[first.clone(), second.clone()], id)
+            .await
+            .unwrap();
+
+        // Its place is taken, which is one of the things a move refuses.
+        let taken = directory.path().join(&first);
+        let taken = taken.parent().unwrap();
+        std::fs::create_dir_all(taken.join("other")).unwrap();
+        staged.restore(&storage).await;
+        assert_eq!(storage.read_file(&second).await.unwrap(), b"second.gem");
+        assert!(storage.read_file(&first).await.is_err());
+        let open = crate::deletion_recovery::journalled_deletion_ids(&blobs)
+            .await
+            .unwrap();
+        assert!(
+            open.iter().any(|entry| entry == id),
+            "nothing says where first.gem is any more: {open:?}"
+        );
+
+        std::fs::remove_dir_all(taken).unwrap();
+        staged.restore(&storage).await;
+        assert_eq!(storage.read_file(&first).await.unwrap(), b"first.gem");
     }
 
     /// A backend that cannot move a namespace atomically has no safe way to
@@ -1130,7 +1429,18 @@ mod tests {
             .unwrap();
 
         let refusal = storage
-            .stage_version_deletion("alice", "demo", "npm", "pkg", "1.0.0", &[], "abc123")
+            .stage_version_deletion(
+                "alice",
+                "demo",
+                "npm",
+                "pkg",
+                "1.0.0",
+                std::slice::from_ref(&stored.storage_path),
+                "abc123",
+                &no_rows().await,
+                1,
+                1,
+            )
             .await
             .expect_err("a backend with no atomic prefix move must refuse");
         assert!(

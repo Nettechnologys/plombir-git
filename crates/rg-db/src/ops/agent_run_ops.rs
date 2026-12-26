@@ -10,6 +10,7 @@ use sea_orm::*;
 
 use crate::entities::agent_run::{self, Entity as RunEntity, Model as AgentRun};
 use crate::entities::agent_run_attempt::Entity as AttemptEntity;
+use crate::entities::pull_request;
 
 /// The run attempt `attempt_id` belongs to, if the attempt still exists.
 pub async fn run_of_attempt(db: &DatabaseConnection, attempt_id: i64) -> Result<Option<AgentRun>> {
@@ -38,6 +39,40 @@ pub async fn is_agent_pull_request(db: &DatabaseConnection, pr_id: i64) -> Resul
         .await
         .context("db: count agent runs of pull request")?;
     Ok(runs > 0)
+}
+
+/// Whether an agent run opened, or iterates on, a pull request whose head is
+/// the branch `head_branch` of `repository_id`.
+pub async fn has_pull_request_from(
+    db: &DatabaseConnection,
+    repository_id: i64,
+    head_branch: &str,
+) -> Result<bool> {
+    let named_by = |column: agent_run::Column| {
+        RunEntity::find()
+            .select_only()
+            .column(column)
+            .filter(agent_run::Column::RepositoryId.eq(repository_id))
+            .filter(column.is_not_null())
+            .into_query()
+    };
+    let named = super::pull_request_ops::with_head_branch(
+        db.get_database_backend(),
+        repository_id,
+        head_branch,
+    )
+    .filter(
+        Condition::any()
+            .add(
+                pull_request::Column::Id
+                    .in_subquery(named_by(agent_run::Column::ResultPullRequestId)),
+            )
+            .add(pull_request::Column::Id.in_subquery(named_by(agent_run::Column::PullRequestId))),
+    )
+    .count(db)
+    .await
+    .context("db: look up the agent runs' pull requests of a branch")?;
+    Ok(named > 0)
 }
 
 /// Every ref prefix a run in `repository_id` was given to write under, once
@@ -141,7 +176,8 @@ pub async fn reserve_daily_run(
 }
 
 /// Point attempt `attempt_id` at the pipeline that carries it, if it points at
-/// none yet; `false` when another pipeline already does.
+/// none yet and has not ended; `false` when another pipeline already does, or
+/// when its run was cancelled before it got one.
 ///
 /// Called in the transaction that writes the pipeline, so an attempt that has
 /// a pipeline always says so, and a second enqueue of the same attempt (the
@@ -157,6 +193,7 @@ pub async fn link_attempt_pipeline(
         .col_expr(Column::PipelineId, sea_query::Expr::value(pipeline_id))
         .filter(Column::Id.eq(attempt_id))
         .filter(Column::PipelineId.is_null())
+        .filter(Column::FinishedAt.is_null())
         .exec(db)
         .await
         .context("db: point an agent run attempt at its pipeline")?;
@@ -196,6 +233,45 @@ pub async fn finish_run(
         .await
         .context("db: end an agent run")?;
     Ok(finished.rows_affected == 1)
+}
+
+/// The run whose attempt job `job_id` executes, if it is an agent run's.
+pub async fn run_id_of_job(db: &impl ConnectionTrait, job_id: i64) -> Result<Option<i64>> {
+    use crate::entities::agent_run_attempt::Column;
+    AttemptEntity::find()
+        .select_only()
+        .column(Column::RunId)
+        .filter(Column::PipelineId.in_subquery(super::pipeline_ops::pipeline_id_of_job(job_id)))
+        .into_tuple()
+        .one(db)
+        .await
+        .context("db: find the agent run of a job")
+}
+
+/// Lock run `run_id` until the end of the transaction `tx`, and read it as it
+/// is then. Whatever else of the run the transaction locks comes after this:
+/// the order is told at `lock_pipeline_for_transition` in `pipeline_ops`.
+///
+/// To be the transaction's first statement. SQLite ignores `FOR UPDATE`, and
+/// there this writes, so that the transaction has the writer's slot before it
+/// has read anything.
+pub async fn lock_run(tx: &impl ConnectionTrait, run_id: i64) -> Result<Option<AgentRun>> {
+    if tx.get_database_backend() == DbBackend::Sqlite {
+        RunEntity::update_many()
+            .filter(agent_run::Column::Id.eq(run_id))
+            .col_expr(
+                agent_run::Column::Status,
+                sea_query::Expr::col(agent_run::Column::Status).into(),
+            )
+            .exec(tx)
+            .await
+            .context("db: take the writer's slot for an agent run")?;
+    }
+    RunEntity::find_by_id(run_id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .context("db: lock an agent run")
 }
 
 /// The attempts of run `run_id`, oldest first.

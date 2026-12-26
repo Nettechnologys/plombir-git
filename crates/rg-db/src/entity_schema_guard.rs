@@ -79,6 +79,7 @@ probed_entities!(
     board,
     board_card,
     board_column,
+    branch_push,
     ci_cache_entry,
     ci_environment,
     ci_environment_approval,
@@ -94,6 +95,7 @@ probed_entities!(
     encryption_key_check,
     import_task,
     imported_assignment,
+    imported_object,
     instance_settings,
     instance_signing_key,
     issue,
@@ -157,6 +159,7 @@ probed_entities!(
     repository_transfer_lease,
     review_comment,
     runner,
+    runner_job_stop,
     ssh_key,
     sso_provider,
     team,
@@ -170,6 +173,7 @@ probed_entities!(
     webhook_delivery,
     wiki_page,
     wiki_revision,
+    withheld_push,
 );
 
 fn entities_dir() -> PathBuf {

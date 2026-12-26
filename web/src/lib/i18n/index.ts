@@ -1,7 +1,5 @@
-import { writable, derived } from 'svelte/store';
+import { writable } from 'svelte/store';
 import en from './translations/en.json';
-import zhCN from './translations/zh-CN.json';
-import ru from './translations/ru.json';
 import { activeLocale, setActiveLocale, type Locale } from './locale.svelte';
 import { parseServerTime } from '../serverTime';
 
@@ -10,11 +8,20 @@ export { activeLocale };
 
 type TranslationCatalog = typeof en;
 
-const translations: Record<Locale, TranslationCatalog> = {
-  'en': en,
-  'zh-CN': zhCN,
-  'ru': ru,
+// English comes with the app, the others when they are chosen: three catalogs
+// were 60% of the JavaScript of a first visit (card_788017c8dceb).
+const fetchCatalog: Record<Locale, () => Promise<{ default: TranslationCatalog }>> = {
+  'en': async () => ({ default: en }),
+  'zh-CN': () => import('./translations/zh-CN.json'),
+  'ru': () => import('./translations/ru.json'),
 };
+
+const translations: Partial<Record<Locale, TranslationCatalog>> = { 'en': en };
+
+/** Have the texts of `locale` at hand, so that switching to it is immediate. */
+export async function loadCatalog(locale: Locale): Promise<void> {
+  translations[locale] ??= (await fetchCatalog[locale]()).default;
+}
 
 const dateLocales: Record<Locale, string> = {
   'en': 'en-US',
@@ -27,7 +34,7 @@ function detectLocale(): Locale {
   if (typeof window === 'undefined') return 'en';
   try {
     const stored = localStorage.getItem('locale');
-    if (stored && Object.hasOwn(translations, stored)) return stored as Locale;
+    if (stored && Object.hasOwn(fetchCatalog, stored)) return stored as Locale;
   } catch {
     // Storage can be blocked by browser policy; language selection still works.
   }
@@ -44,15 +51,33 @@ function detectLocale(): Locale {
 // written together here so they can never disagree.
 function createLocaleStore() {
   const { subscribe, set } = writable<Locale>(activeLocale());
+  let wanted = activeLocale();
 
   function apply(locale: Locale) {
     setActiveLocale(locale);
     set(locale);
   }
 
+  // The language changes once its texts are here, all of them at once; until
+  // then the page stays as it is, and so it does when they cannot be fetched.
+  // Of two choices the later one counts, whichever arrives first.
+  async function choose(locale: Locale): Promise<void> {
+    wanted = locale;
+    if (!translations[locale]) {
+      try {
+        await loadCatalog(locale);
+      } catch (error) {
+        console.warn(`[i18n] The "${locale}" texts could not be loaded`, error);
+        return;
+      }
+      if (wanted !== locale) return;
+    }
+    apply(locale);
+  }
+
   return {
     subscribe,
-    set: (locale: Locale) => {
+    set: (locale: Locale): Promise<void> => {
       if (typeof window !== 'undefined') {
         try {
           localStorage.setItem('locale', locale);
@@ -60,18 +85,13 @@ function createLocaleStore() {
           // Keep the choice for this page even when it cannot be persisted.
         }
       }
-      apply(locale);
+      return choose(locale);
     },
-    init: () => {
-      apply(detectLocale());
-    },
+    init: (): Promise<void> => choose(detectLocale()),
   };
 }
 
 export const locale = createLocaleStore();
-
-// Current translations
-export const currentTranslations = derived(locale, ($locale) => translations[$locale]);
 
 // Translation function
 type NestedKeyOf<ObjectType extends object> = {
@@ -110,7 +130,7 @@ type Translator = {
 // Reads the `$state` locale, so any template, `$derived` or `$effect` that
 // calls `t()` re-runs when the language is switched.
 function activeCatalog(): TranslationCatalog {
-  return translations[activeLocale()];
+  return translations[activeLocale()] ?? en;
 }
 
 function resolveTranslation(

@@ -297,14 +297,22 @@ pub(crate) struct Routers {
 /// blunt registration spam and password guessing independently of the global
 /// limit (which is off by default); `search_rate_limiter` bounds anonymous
 /// global search, the most expensive read an unauthenticated caller can ask
-/// for.
+/// for; `registry_token_rate_limiter` bounds the container registry's token
+/// endpoint, whose password checks draw on `auth_rate_limiter`.
 pub(crate) fn create_router(
     state: AppState,
     rate_limiter: rate_limit::RateLimiter,
     auth_rate_limiter: rate_limit::RateLimiter,
     search_rate_limiter: rate_limit::RateLimiter,
+    registry_token_rate_limiter: rate_limit::RateLimiter,
 ) -> Router {
-    build_router(state, rate_limiter, auth_rate_limiter, search_rate_limiter)
+    build_router(
+        state,
+        rate_limiter,
+        auth_rate_limiter,
+        search_rate_limiter,
+        registry_token_rate_limiter,
+    )
 }
 
 /// Shared router builder used by both production and test routers.
@@ -329,12 +337,18 @@ fn build_router(
     rate_limiter: rate_limit::RateLimiter,
     auth_rate_limiter: rate_limit::RateLimiter,
     search_rate_limiter: rate_limit::RateLimiter,
+    registry_token_rate_limiter: rate_limit::RateLimiter,
 ) -> Router {
     // A slot of this router's own: the MCP endpoint dispatches into the router
     // that serves it, never into another one built from a clone of the state.
     state.mcp_router = api::mcp::McpRouterSlot::default();
     let slot = state.mcp_router.clone();
-    let routers = build_all_routes(&state, Some(&auth_rate_limiter), Some(&search_rate_limiter));
+    let routers = build_all_routes(
+        &state,
+        Some(&auth_rate_limiter),
+        Some(&search_rate_limiter),
+        Some(&registry_token_rate_limiter),
+    );
 
     let router = apply_middleware(
         with_spa_fallback(assemble(&routers), &state),
@@ -366,13 +380,13 @@ fn build_router(
 /// in it — the SSO callback's `code` and `state`, a reset `token`, a presigned
 /// signature — with a marker. Before the split the whole URI was recorded and
 /// every such secret was copied into each log line the request wrote. A
-/// request without a query records no `query` field at all.
+/// request without a query records no `query` field at all. The id is the one
+/// [`middleware::request_id_middleware`] settled on, never the header as sent.
 pub(crate) fn request_span(request: &axum::http::Request<axum::body::Body>) -> tracing::Span {
     let request_id = request
-        .headers()
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("-");
+        .extensions()
+        .get::<middleware::RequestId>()
+        .map_or("-", |id| id.0.as_str());
     let span = tracing::info_span!(
         "http_request",
         method = %request.method(),
@@ -401,6 +415,20 @@ fn apply_middleware(
             state.clone(),
             api::auth::session_standing_middleware,
         ))
+        // Outside the session gate, which reads the header this one fills in.
+        .layer(axum::middleware::from_fn(
+            crate::registry_challenge::accept_nuget_api_key,
+        ))
+        // Around the session gate, whose own refusals a package client has to
+        // understand too.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::registry_challenge::challenge_registry_clients,
+        ))
+        // Around both, so that it sees their refusals too.
+        .layer(axum::middleware::from_fn(
+            crate::npm_errors::explain_refusals_to_npm,
+        ))
         // Inside the request id, so the refusal names one, and inside CORS, so
         // a documented cross-origin frontend reads it; before the session is
         // looked at, because a forged request's session is the victim's.
@@ -414,8 +442,12 @@ fn apply_middleware(
         .layer(axum::middleware::from_fn(
             middleware::http_metrics_middleware,
         ))
-        .layer(axum::middleware::from_fn(middleware::request_id_middleware))
+        .layer(axum::middleware::from_fn(
+            middleware::log_refused_request_middleware,
+        ))
         .layer(TraceLayer::new_for_http().make_span_with(request_span))
+        // Outside the trace, whose span names the id.
+        .layer(axum::middleware::from_fn(middleware::request_id_middleware))
         .layer(build_cors_layer());
 
     // The per-IP limiter reads `ConnectInfo`, which only a real `axum::serve`
@@ -523,8 +555,13 @@ fn with_spa_fallback(router: Router<AppState>, state: &AppState) -> Router<AppSt
         axum::routing::any_service(
             ServeDir::new(spa_build_dir)
                 .append_index_html_on_directories(false)
+                .precompressed_br()
+                .precompressed_gzip()
                 .fallback(spa_fallback),
         )
+        .layer(axum::middleware::from_fn(
+            crate::static_files::static_file_headers,
+        ))
         .layer(axum::middleware::from_fn(protocol_subtrees_are_not_pages)),
     )
 }
@@ -683,7 +720,7 @@ fn assemble(routers: &Routers) -> Router<AppState> {
 /// Nesting would also make the recorded [`RouteFact`] a lie: the fact would
 /// read `/v2/` while the router served `/v2`, and the table is what the access
 /// sweep and the contract checks read.
-fn build_v2_routes(state: &AppState, auth_rl: &Wrap<'_>) -> (Router<AppState>, Vec<RouteFact>) {
+fn build_v2_routes(state: &AppState, token_rl: &Wrap<'_>) -> (Router<AppState>, Vec<RouteFact>) {
     // 10 GiB body limit for blob upload requests.
     let upload_limit = Wrap::body_limit(10 * 1024 * 1024 * 1024);
     // The manifest push buffers its body whole, so it carries the spec's own
@@ -692,6 +729,7 @@ fn build_v2_routes(state: &AppState, auth_rl: &Wrap<'_>) -> (Router<AppState>, V
     let manifest_limit = Wrap::body_limit(oci::MANIFEST_MAX_BYTES);
 
     let (router, facts) = RouteTable::new("")
+        .carried_out_on(state)
         // API version check
         // The spec's version check: answers `401` with a
         // `WWW-Authenticate` challenge to an anonymous client, which is how a
@@ -702,10 +740,11 @@ fn build_v2_routes(state: &AppState, auth_rl: &Wrap<'_>) -> (Router<AppState>, V
         .get(OCI_DISCOVERY, "/v2", oci::api_version_check)
         // Token authentication
         // Advertised as the `realm` of the challenge above — the two have to
-        // stay the same path. Public by necessity, and the one anonymous door
-        // besides `/users/login` that checks a password, so it carries the same
-        // stricter credential limiter.
-        .get_with(Public, "/v2/auth/token", oci::get_token, auth_rl)
+        // stay the same path. Public by necessity, asked for a token at every
+        // pull, and the one anonymous door besides `/users/login` that checks a
+        // password: its checks spend the credential budget of that login, and
+        // the requests a budget of their own.
+        .get_with(Public, "/v2/auth/token", oci::get_token, token_rl)
         // Tags
         .get(OCI_TOKEN, "/v2/{owner}/{repo}/tags/list", oci::list_tags)
         // Manifests
@@ -874,7 +913,8 @@ fn build_docs_routes(
 /// `.../maven/com.example/matrix-maven/…`. Two shapes carry the whole read side
 /// of the protocol:
 ///
-/// - `<group…>/<artifact>/maven-metadata.xml` — the version list;
+/// - `<group…>/<artifact>/maven-metadata.xml` — the version list, and with a
+///   `<version>-SNAPSHOT` before the name the newest build of that snapshot;
 /// - `<group…>/<artifact>/<version>/<file>` — the artifact itself.
 ///
 /// Axum matches a fixed number of segments, and a catch-all (`{*path}`) is not
@@ -888,12 +928,13 @@ fn build_docs_routes(
 /// segment that already carries the dots joins back to the same `groupId`, so
 /// `.../maven/com.example/matrix-maven/maven-metadata.xml` keeps working.
 ///
-/// Two known edges, both harmless and both a consequence of matching on shape:
-/// a SNAPSHOT's `<group…>/<artifact>/<version>/maven-metadata.xml` matches the
-/// metadata shape (the static filename wins over `{m…}`) and answers an empty
-/// version list, and a stored file name containing a `/` is no longer reachable
-/// under `maven/` through the generic `{*file}` route. Plombir Git publishes
-/// neither.
+/// The checksums of the metadata have the shape of a file, and the file routes
+/// answer them. Only in a group of one word is the path a segment too short for
+/// that, so there each has a route of its own.
+///
+/// One known edge, a consequence of matching on shape: a stored file name
+/// containing a `/` is no longer reachable under `maven/` through the generic
+/// `{*file}` route. Plombir Git publishes none.
 fn maven_layout_routes(table: RouteTable) -> RouteTable {
     const METADATA: [&str; MAVEN_MAX_GROUP_SEGMENTS] = [
         "/repos/{owner}/{name}/packages/maven/{m1}/{m2}/maven-metadata.xml",
@@ -912,7 +953,19 @@ fn maven_layout_routes(table: RouteTable) -> RouteTable {
         "/repos/{owner}/{name}/packages/maven/{m1}/{m2}/{m3}/{m4}/{m5}/{m6}/{m7}/{m8}/{m9}",
     ];
 
+    const METADATA_CHECKSUMS: [&str; 4] = [
+        "/repos/{owner}/{name}/packages/maven/{m1}/{m2}/maven-metadata.xml.sha1",
+        "/repos/{owner}/{name}/packages/maven/{m1}/{m2}/maven-metadata.xml.md5",
+        "/repos/{owner}/{name}/packages/maven/{m1}/{m2}/maven-metadata.xml.sha256",
+        "/repos/{owner}/{name}/packages/maven/{m1}/{m2}/maven-metadata.xml.sha512",
+    ];
+
     let mut table = table;
+    for path in METADATA_CHECKSUMS {
+        table = table
+            .get(RepoRead, path, api::packages::maven_metadata_checksum)
+            .put(RepoWrite, path, api::packages::maven_upload_metadata);
+    }
     for path in METADATA {
         table = table.get(RepoRead, path, api::packages::maven_metadata);
         // `mvn deploy` uploads its own `maven-metadata.xml` alongside the
@@ -995,10 +1048,13 @@ fn cargo_index_routes(table: RouteTable) -> RouteTable {
 /// The registry root is `.../packages/rubygems/` — that URL is what goes into
 /// `gem install --source` or a `Gemfile`. What hangs off it is not a matter of
 /// taste: `Gem::Source` asks for `versions` before anything else and reads the
-/// answer as a protocol choice. Served, and it resolves through `info/{gem}`;
-/// missing, and it falls back to the legacy Marshal index (`specs.4.8.gz`,
-/// `quick/Marshal.4.8/…`), which Plombir Git does not serve either — so the
-/// client's next stop is a 404 with no explanation.
+/// answer as a protocol choice. Served, and it resolves through `info/{gem}`.
+///
+/// `gem install` needs two things more before it downloads. It asks for the
+/// root itself first, and a root that is missing is a source without an index;
+/// and the specification of the gem it chose it takes from
+/// `quick/Marshal.4.8/`, whatever index it resolved with. `gem search`,
+/// `gem outdated` and `gem fetch` read the three `specs` lists.
 ///
 /// `gems/{file}` is not advertised anywhere and does not need to be: the client
 /// appends it to the source URL on its own. That makes it the only path a
@@ -1011,6 +1067,31 @@ fn cargo_index_routes(table: RouteTable) -> RouteTable {
 /// and the protocol spelling is the one a client cannot be asked to give up.
 fn rubygems_protocol_routes(table: RouteTable) -> RouteTable {
     table
+        .get(
+            RepoRead,
+            "/repos/{owner}/{name}/packages/rubygems/",
+            api::packages::rubygems_source_root,
+        )
+        .get(
+            RepoRead,
+            "/repos/{owner}/{name}/packages/rubygems/quick/Marshal.4.8/{file}",
+            api::packages::rubygems_quick_gemspec,
+        )
+        .get(
+            RepoRead,
+            "/repos/{owner}/{name}/packages/rubygems/specs.4.8.gz",
+            api::packages::rubygems_released_specs,
+        )
+        .get(
+            RepoRead,
+            "/repos/{owner}/{name}/packages/rubygems/latest_specs.4.8.gz",
+            api::packages::rubygems_latest_specs,
+        )
+        .get(
+            RepoRead,
+            "/repos/{owner}/{name}/packages/rubygems/prerelease_specs.4.8.gz",
+            api::packages::rubygems_prerelease_specs,
+        )
         .get(
             RepoRead,
             "/repos/{owner}/{name}/packages/rubygems/versions",
@@ -1040,6 +1121,11 @@ fn rubygems_protocol_routes(table: RouteTable) -> RouteTable {
             "/repos/{owner}/{name}/packages/rubygems/api/v1/gems",
             api::packages::rubygems_push,
         )
+        .delete(
+            RepoWrite,
+            "/repos/{owner}/{name}/packages/rubygems/api/v1/gems/yank",
+            api::packages::rubygems_yank,
+        )
 }
 
 /// Build every route the server serves, and the access level of each.
@@ -1057,6 +1143,7 @@ pub(crate) fn build_all_routes(
     state: &AppState,
     auth_rate_limiter: Option<&rate_limit::RateLimiter>,
     search_rate_limiter: Option<&rate_limit::RateLimiter>,
+    registry_token_rate_limiter: Option<&rate_limit::RateLimiter>,
 ) -> Routers {
     // Stricter per-route limiter for the credential endpoints, keyed by the
     // same client-IP resolution as the global limiter. `layer()` returns the
@@ -1080,6 +1167,17 @@ pub(crate) fn build_all_routes(
             rate_limit::anonymous_search_rate_limit,
         )),
         None => mr,
+    });
+    // The registry's token endpoint: a budget of its own for asking, and the
+    // credential budget above for every password it checks.
+    let registry_token_rl = Wrap::plain(|mr: MethodRouter<AppState>| {
+        match (registry_token_rate_limiter, auth_rate_limiter) {
+            (Some(tokens), Some(passwords)) => mr.layer(axum::middleware::from_fn_with_state(
+                (tokens.clone(), passwords.clone()),
+                rate_limit::registry_token_rate_limit,
+            )),
+            _ => mr,
+        }
     });
     // The runner token check. Applied per route rather than to a sub-router so
     // that every route still passes through the one table that declares it —
@@ -1173,6 +1271,7 @@ pub(crate) fn build_all_routes(
 
     // ── REST API routes ────────────────────────────────────────────────────
     let (api_v1, api_facts) = RouteTable::new("/api/v1")
+        .carried_out_on(state)
         // ── Instance ───────────────────────────────────────────────────────
         // Public on purpose: the banner announces maintenance to the people it
         // will affect, and behind the admin gate it reached none of them
@@ -1268,6 +1367,11 @@ pub(crate) fn build_all_routes(
             User,
             "/users/bots/{bot}/agent-runs",
             api::agent_runs::list_bot_agent_runs,
+        )
+        .post(
+            User,
+            "/users/bots/{bot}/agent-runs/{id}/cancel",
+            api::agent_runs::cancel_bot_agent_run,
         )
         // SSH keys
         .get(User, "/users/ssh-keys", api::ssh_keys::list_ssh_keys)
@@ -2184,7 +2288,7 @@ pub(crate) fn build_all_routes(
         )
         // ── Collaborators ──────────────────────────────────────────────────
         .get(
-            RepoRead,
+            RepoWrite,
             "/repos/{owner}/{name}/collaborators",
             api::collaborators::list_collaborators,
         )
@@ -2202,6 +2306,11 @@ pub(crate) fn build_all_routes(
             RepoAdmin,
             "/repos/{owner}/{name}/collaborators/{id}",
             api::collaborators::remove_collaborator,
+        )
+        .get(
+            RepoAdmin,
+            "/repos/{owner}/{name}/collaborators/{id}/left-access",
+            api::collaborators::collaborator_leftovers,
         )
         // ── Repository content ─────────────────────────────────────────────
         .get(
@@ -2481,11 +2590,22 @@ pub(crate) fn build_all_routes(
         .delete(OrgAdmin, "/orgs/{name}", api::orgs::delete_org)
         .get(OrgRead, "/orgs/{name}/members", api::orgs::list_org_members)
         .post(OrgAdmin, "/orgs/{name}/members", api::orgs::add_org_member)
+        .patch(
+            OrgAdmin,
+            "/orgs/{name}/members/{user_id}",
+            api::orgs::change_org_member_role,
+        )
         .delete(
             OrgAdmin,
             "/orgs/{name}/members/{user_id}",
             api::orgs::remove_org_member,
         )
+        .get(
+            OrgAdmin,
+            "/orgs/{name}/members/{user_id}/left-access",
+            api::orgs::org_member_leftovers,
+        )
+        .delete(User, "/orgs/{name}/membership", api::orgs::leave_org)
         .get(OrgRead, "/orgs/{name}/teams", api::orgs::list_org_teams)
         .post(OrgAdmin, "/orgs/{name}/teams", api::orgs::create_team)
         .get(OrgRead, "/orgs/{name}/teams/{team_id}", api::orgs::get_team)
@@ -2758,6 +2878,23 @@ pub(crate) fn build_all_routes(
             "/repos/{owner}/{name}/packages/npm/{pkg_name}",
             api::packages::publish_npm_packument,
         )
+        // `npm unpublish`: the document without a version, the tarball of that
+        // version, or the whole package.
+        .put(
+            RepoWrite,
+            "/repos/{owner}/{name}/packages/npm/{pkg_name}/-rev/{revision}",
+            api::packages::npm_unpublish_version,
+        )
+        .delete(
+            RepoWrite,
+            "/repos/{owner}/{name}/packages/npm/{pkg_name}/-rev/{revision}",
+            api::packages::npm_unpublish_package,
+        )
+        .delete(
+            RepoWrite,
+            "/repos/{owner}/{name}/packages/npm/{pkg_name}/{version}/{file}/-rev/{revision}",
+            api::packages::npm_unpublish_tarball,
+        )
         // `npm dist-tag` resolves these paths relative to the configured npm
         // registry root. They are separate from the packument route because a
         // tag is mutable while every published npm version is immutable.
@@ -2887,6 +3024,25 @@ pub(crate) fn build_all_routes(
             "/repos/{owner}/{name}/packages/nuget/publish",
             api::packages::nuget_publish,
             &package_envelope,
+        )
+        // The address `dotnet nuget push` really uses: the client puts a slash
+        // after the advertised one, whatever it was given.
+        .post_with(
+            RepoWrite,
+            "/repos/{owner}/{name}/packages/nuget/publish/",
+            api::packages::nuget_publish,
+            &package_envelope,
+        )
+        .put_with(
+            RepoWrite,
+            "/repos/{owner}/{name}/packages/nuget/publish/",
+            api::packages::nuget_publish,
+            &package_envelope,
+        )
+        .delete(
+            RepoWrite,
+            "/repos/{owner}/{name}/packages/nuget/publish/{id}/{version}",
+            api::packages::nuget_unlist,
         )
         // RubyGems compact index — see `rubygems_protocol_routes`.
         .with(rubygems_protocol_routes)
@@ -3236,7 +3392,7 @@ pub(crate) fn build_all_routes(
         error::api_rejection_envelope,
     ));
 
-    let (v2, v2_facts) = build_v2_routes(state, &auth_rl);
+    let (v2, v2_facts) = build_v2_routes(state, &registry_token_rl);
     // The docs router is built last because it needs the REST table: every
     // documented path is mounted under `/api/v1`, and the access level each of
     // them declares is what the published `security` is derived from.
@@ -3277,7 +3433,7 @@ pub(crate) fn build_test_router_with_facts(mut state: AppState) -> (Router, Vec<
     let slot = state.mcp_router.clone();
     // No auth limiter in tests: the limiter middleware extracts ConnectInfo,
     // which the test harness does not supply. Passing None skips that layer.
-    let routers = build_all_routes(&state, None, None);
+    let routers = build_all_routes(&state, None, None, None);
     let facts = routers.facts.clone();
 
     // Same stack as production, minus the rate limiter — see `apply_middleware`.

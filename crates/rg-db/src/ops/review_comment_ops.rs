@@ -60,21 +60,57 @@ pub async fn update_body(
     find_by_id(db, id).await
 }
 
-/// Whether any comment replies to `id`.
-pub async fn has_replies(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    Ok(CommentEntity::find()
-        .filter(review_comment::Column::ReplyToId.eq(id))
-        .count(db)
-        .await
-        .context("db: count review comment replies")?
-        > 0)
+/// What became of a review comment that was to be deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewCommentDeletion {
+    /// It is gone. What is left of its attachments are the files under these
+    /// keys of the blob storage.
+    Deleted { blob_keys: Vec<String> },
+    /// It was gone already.
+    Gone,
+    /// Others replied to it, and it stays.
+    HasReplies,
 }
 
-/// Delete a review comment. `false` when it was already gone.
-pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let deleted = CommentEntity::delete_by_id(id)
-        .exec(db)
-        .await
-        .context("db: delete review comment")?;
-    Ok(deleted.rows_affected == 1)
+/// Delete a review comment nobody replied to.
+pub async fn delete_with_attachments(
+    db: &DatabaseConnection,
+    id: i64,
+) -> Result<ReviewCommentDeletion> {
+    crate::contention::retry_transaction("delete review comment", || async move {
+        let txn = db
+            .begin()
+            .await
+            .context("db: begin review comment delete")?;
+        let comment = CommentEntity::find_by_id(id)
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .context("db: lock review comment")?;
+        if comment.is_none() {
+            return Ok(ReviewCommentDeletion::Gone);
+        }
+        let replies = CommentEntity::find()
+            .filter(review_comment::Column::ReplyToId.eq(id))
+            .count(&txn)
+            .await
+            .context("db: count review comment replies")?;
+        if replies > 0 {
+            return Ok(ReviewCommentDeletion::HasReplies);
+        }
+        let blob_keys = crate::ops::attachment_ops::delete_all(
+            &txn,
+            crate::ops::attachment_ops::in_review_comment(id),
+        )
+        .await?;
+        CommentEntity::delete_by_id(id)
+            .exec(&txn)
+            .await
+            .context("db: delete review comment")?;
+        txn.commit()
+            .await
+            .context("db: commit review comment delete")?;
+        Ok(ReviewCommentDeletion::Deleted { blob_keys })
+    })
+    .await
 }

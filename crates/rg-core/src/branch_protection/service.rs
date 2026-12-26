@@ -2,11 +2,14 @@
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{DatabaseConnection, EntityTrait, Set};
 
 use rg_db::entities::protected_branch::{self, Model as ProtectedBranch};
-use rg_db::entities::pull_request;
-use rg_db::ops::{pipeline_ops, pr_review_ops, protected_branch_ops};
+use rg_db::entities::{pull_request, repository};
+use rg_db::ops::{commit_status_ops, pipeline_ops, pr_review_ops, protected_branch_ops};
+
+use super::authorship::{ChangeAuthors, Untold};
+use crate::check_name::canonical;
 
 fn classify_grant_write_error(error: anyhow::Error) -> anyhow::Error {
     match rg_db::user_grants::invalid_principal_message(&error) {
@@ -14,6 +17,51 @@ fn classify_grant_write_error(error: anyhow::Error) -> anyhow::Error {
         None => error,
     }
 }
+
+/// The most approvals a rule may ask for. More than any review has, and far
+/// below a number nobody could mean.
+const MAX_REQUIRED_APPROVALS: i64 = 100;
+
+/// Refuse a rule that would not hold back what it says it does (F25,
+/// card_1b189c69b5ec).
+///
+/// - Zero approvals, or fewer, is a requirement everything meets.
+/// - Approvals and status checks belong to a pull request. Without
+///   `require_pr` a push straight to the branch needs neither, so the rule
+///   would only slow down those who open one.
+///
+/// A rule with every requirement off stays: it is how a branch is kept from
+/// being deleted or force-pushed and nothing else.
+fn validate_rule(
+    require_pr: bool,
+    require_status_check: bool,
+    require_approval: bool,
+    required_approvals: Option<i64>,
+) -> Result<()> {
+    if let Some(required) = required_approvals {
+        if !(1..=MAX_REQUIRED_APPROVALS).contains(&required) {
+            return Err(crate::error::invalid_request(format!(
+                "required_approvals must be between 1 and {MAX_REQUIRED_APPROVALS}, got \
+                 {required}; to ask for none, turn require_approval off"
+            )));
+        }
+    }
+    for (on, name) in [
+        (require_approval, "require_approval"),
+        (require_status_check, "require_status_check"),
+    ] {
+        if on && !require_pr {
+            return Err(crate::error::invalid_request(format!(
+                "{name} needs require_pr: without it anyone who can push changes the branch \
+                 directly and the rule is never asked"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The field of a rule a refused check name was given in.
+const CHECK_FIELD: &str = "required_status_checks";
 
 /// Create a branch protection rule.
 #[allow(clippy::too_many_arguments)]
@@ -33,6 +81,15 @@ pub async fn create_protection(
 ) -> Result<ProtectedBranch> {
     rg_git::protocol::receive_pack::validate_branch_protection_pattern(&branch_name)
         .map_err(crate::error::invalid_request)?;
+    validate_rule(
+        require_pr,
+        require_status_check,
+        require_approval,
+        required_approvals,
+    )?;
+    for name in required_status_checks.iter().flatten() {
+        crate::check_name::validate(CHECK_FIELD, name)?;
+    }
     let repo = resolve_repo(db, owner, repo_name).await?;
 
     // `Conflict`, not `InvalidRequest`: the branch name is well-formed and an
@@ -162,6 +219,15 @@ where
         protection.require_status_check = v;
     }
     if let Some(v) = required_status_checks {
+        // The settings page sends the whole rule. A name saved before names were
+        // checked stays, so that the rest of the rule can be changed.
+        let stored = protection.required_status_checks.as_deref();
+        let stored: Vec<String> = stored
+            .and_then(|names| serde_json::from_str(names).ok())
+            .unwrap_or_default();
+        for name in v.iter().filter(|name| !stored.contains(name)) {
+            crate::check_name::validate(CHECK_FIELD, name)?;
+        }
         // Same reasoning as the create path: `""` is not a list of no checks,
         // it is a value the merge gate cannot read.
         protection.required_status_checks =
@@ -207,6 +273,19 @@ pub async fn update_protection_for_repo(
     allowed_push_user_ids: Option<Vec<i64>>,
 ) -> Result<ProtectedBranch> {
     let protection = get_protection_for_repo(db, owner, repo_name, protection_id).await?;
+    // The rule this leaves behind, not the fields it names: turning
+    // `require_pr` off is what empties the approvals an earlier call asked for.
+    // A stored count is only looked at when it would be used, so a rule saved
+    // before counts were checked can still have its other fields changed.
+    let require_approval_after = require_approval.unwrap_or(protection.require_approval);
+    validate_rule(
+        require_pr.unwrap_or(protection.require_pr),
+        require_status_check.unwrap_or(protection.require_status_check),
+        require_approval_after,
+        required_approvals.or(protection
+            .required_approvals
+            .filter(|_| require_approval_after)),
+    )?;
     update_protection_after_read(
         db,
         protection,
@@ -273,25 +352,28 @@ pub struct MergeVerdict {
 
 /// The current approvals of a pull request, split into those a required
 /// approval count may rest on and those it may not.
+#[derive(Default)]
 struct ApprovalTally {
     counted: i64,
-    set_aside: usize,
+    /// Each approval that does not count: who gave it and why it does not.
+    set_aside: Vec<String>,
+    /// Set when nobody can be told from an author, and so none is counted.
+    untold: Option<Untold>,
 }
 
 /// Count the approvals branch protection accepts for the pull request's head.
 ///
-/// "Requires N approvals" means N people other than the one asking to merge
-/// looked at the change and had the standing to say yes. Three kinds of
-/// approval are recorded but cannot carry that meaning (card_25220b69c295):
+/// "Requires N approvals" means N people other than those who made the change
+/// looked at it and had the standing to say yes. Three kinds of approval are
+/// recorded but cannot carry that meaning (card_25220b69c295):
 ///
 /// - **A bot's.** An agent's verdict is not a review by a person, and one
 ///   owner's two bots could otherwise approve each other's pull requests and
 ///   meet any requirement with nobody looking. A bot may still post an
 ///   `approve` — it reads as advice — it just never counts.
-/// - **The author's side.** The author cannot approve their own pull request
-///   (`submit_review` refuses it), and a bot's pull request is its owner's: the
-///   bot acts for them, so the owner approving it is the author approving
-///   themselves. A different person has to.
+/// - **The authors' side.** Not only whoever opened the pull request, but
+///   everybody whose commits it brings, the owner of a bot that is one of them
+///   and whoever started an agent run that is: see [`ChangeAuthors`].
 /// - **A non-writer's.** Reviewing takes only read access, which on a public
 ///   repository is every account on the instance — a second account of the
 ///   author's included. An approval counts only from someone who could have
@@ -299,39 +381,57 @@ struct ApprovalTally {
 ///   so a collaborator removed since stops counting.
 async fn tally_approvals(
     db: &DatabaseConnection,
-    repo_id: i64,
+    repo_root: &std::path::Path,
+    repo: &repository::Model,
     pr: &pull_request::Model,
 ) -> Result<ApprovalTally> {
     let approvers = pr_review_ops::current_approvers(db, pr.id, pr.head_sha.as_deref()).await?;
+    let mut tally = ApprovalTally::default();
     if approvers.is_empty() {
-        return Ok(ApprovalTally {
-            counted: 0,
-            set_aside: 0,
-        });
+        return Ok(tally);
     }
-    let repo = rg_db::entities::repository::Entity::find_by_id(repo_id)
-        .one(db)
-        .await
-        .context("db: load repository for approval count")?
-        .ok_or_else(|| crate::error::not_found("repository"))?;
-    let author_bot_owner = rg_db::ops::user_ops::find_by_id(db, pr.author_id)
-        .await?
-        .and_then(|author| author.bot_owner_id);
-
-    let mut counted = 0;
-    let mut set_aside = 0;
+    let authors = match ChangeAuthors::of(db, repo_root, repo, pr).await? {
+        Ok(authors) => authors,
+        Err(untold) => {
+            tally.untold = Some(untold);
+            return Ok(tally);
+        }
+    };
     for approver in approvers {
-        let authors_side = approver.id == pr.author_id || Some(approver.id) == author_bot_owner;
-        if approver.is_bot()
-            || authors_side
-            || !crate::repo::service::can_write_repo(db, &repo, Some(approver.id)).await?
-        {
-            set_aside += 1;
+        let why_not = if approver.is_bot() {
+            Some("is a bot")
+        } else if let Some(part) = authors.part_of(db, &approver).await? {
+            Some(part)
+        } else if !crate::repo::service::can_write_repo(db, repo, Some(approver.id)).await? {
+            Some("has no write access")
         } else {
-            counted += 1;
+            None
+        };
+        match why_not {
+            Some(why) => tally.set_aside.push(format!("{} {why}", approver.username)),
+            None => tally.counted += 1,
         }
     }
-    Ok(ApprovalTally { counted, set_aside })
+    Ok(tally)
+}
+
+/// The people whose request for changes stands and who could have approved
+/// instead: a bot's or a reader's approval would not have counted, so neither
+/// holds the merge up.
+async fn standing_change_requests(
+    db: &DatabaseConnection,
+    repo: &repository::Model,
+    pr: &pull_request::Model,
+) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for reviewer in pr_review_ops::current_change_requesters(db, pr.id).await? {
+        if !reviewer.is_bot()
+            && crate::repo::service::can_write_repo(db, repo, Some(reviewer.id)).await?
+        {
+            names.push(reviewer.username);
+        }
+    }
+    Ok(names)
 }
 
 /// Check if a PR merge is allowed under branch protection rules.
@@ -343,8 +443,12 @@ async fn tally_approvals(
 /// is allowed" is only ever true *of that commit*. Merging anything else —
 /// including the branch tip, which is where `refs/heads/<head>` has moved on to
 /// while the row lagged — would be a merge nothing here approved.
+///
+/// `repo_root` is where the repositories are: whose approvals count depends on
+/// the commits the pull request brings.
 pub async fn check_merge_allowed(
     db: &DatabaseConnection,
+    repo_root: &std::path::Path,
     repo_id: i64,
     target_branch: &str,
     pr_id: i64,
@@ -353,7 +457,19 @@ pub async fn check_merge_allowed(
     // — and a merge into a pull mirror lasts only until its next pass
     // (card_97a2c0209056). A `409`, and the queue shows it as what it waits on.
     crate::mirror::write_guard::refuse_mirrored_write(db, repo_id).await?;
-    let mut verdict = MergeVerdict::default();
+    let mut check = MergeCheck {
+        db,
+        repo_root,
+        repo_id,
+        target_branch,
+        pr_id,
+        pr: pull_request::Entity::find_by_id(pr_id)
+            .one(db)
+            .await
+            .context("db: load the pull request to check its merge")?,
+        approvals: None,
+        verdict: MergeVerdict::default(),
+    };
     let target_ref = format!("refs/heads/{target_branch}");
     // Push checks every matching rule, including glob rules. Merge must do the
     // same: choosing just the exact row (or one of several matching globs)
@@ -363,21 +479,44 @@ pub async fn check_merge_allowed(
         if !rg_git::protocol::receive_pack::ref_matches_rejection_pattern(&target_ref, &rule_ref) {
             continue;
         }
-        check_matching_merge_rule(db, repo_id, target_branch, pr_id, &protection, &mut verdict)
-            .await?;
+        check_matching_merge_rule(&mut check, &protection).await?;
     }
 
-    Ok(verdict)
+    Ok(check.verdict)
+}
+
+/// One merge under check, for every rule that matches its branch.
+///
+/// The pull request is read once. A rule that read it again could find another
+/// head, and the verdict would name a commit nobody's approval or CI was asked
+/// about.
+struct MergeCheck<'a> {
+    db: &'a DatabaseConnection,
+    repo_root: &'a std::path::Path,
+    repo_id: i64,
+    target_branch: &'a str,
+    pr_id: i64,
+    pr: Option<pull_request::Model>,
+    /// The approvals of its head, once a rule has asked for them. They are the
+    /// same for every rule, and telling whose change it is reads its history.
+    approvals: Option<ApprovalTally>,
+    verdict: MergeVerdict,
 }
 
 async fn check_matching_merge_rule(
-    db: &DatabaseConnection,
-    repo_id: i64,
-    target_branch: &str,
-    pr_id: i64,
+    check: &mut MergeCheck<'_>,
     protection: &ProtectedBranch,
-    verdict: &mut MergeVerdict,
 ) -> Result<()> {
+    let &mut MergeCheck {
+        db,
+        repo_root,
+        repo_id,
+        target_branch,
+        pr_id,
+        ref pr,
+        ref mut approvals,
+        ref mut verdict,
+    } = check;
     if protection.require_signed_commits {
         return Err(crate::error::forbidden(format!(
             "branch '{}' requires cryptographically signed commits; server-side PR merge commits are not signed, so create and push a signed commit with an allowed identity",
@@ -387,16 +526,27 @@ async fn check_matching_merge_rule(
 
     // Check required approvals
     if protection.require_approval {
-        let required = protection.required_approvals.unwrap_or(1);
-        let pr = pull_request::Entity::find_by_id(pr_id)
-            .one(db)
-            .await?
+        // A rule stored before `validate_rule` may ask for zero, which let the
+        // author merge alone while the settings page said "1 approval(s)".
+        let required = protection.required_approvals.unwrap_or(1).max(1);
+        let pr = pr
+            .as_ref()
             .ok_or_else(|| crate::error::not_found("pull request"))?;
-        let tally = tally_approvals(db, repo_id, &pr).await?;
+        let repo = repository::Entity::find_by_id(repo_id)
+            .one(db)
+            .await
+            .context("db: load repository for approval count")?
+            .ok_or_else(|| crate::error::not_found("repository"))?;
+        let tally = match approvals.take() {
+            Some(tally) => tally,
+            None => tally_approvals(db, repo_root, &repo, pr).await?,
+        };
+        let tally = approvals.insert(tally);
+        let change_requests = standing_change_requests(db, &repo, pr).await?;
         // The approvals just counted are the ones recorded against this head;
         // an approval given for another commit is not one of them. That makes
         // the head part of the verdict, not a detail of how it was reached.
-        verdict.judged_head_sha = pr.head_sha.filter(|sha| !sha.is_empty());
+        verdict.judged_head_sha = pr.head_sha.clone().filter(|sha| !sha.is_empty());
         if tally.counted < required {
             let mut message = format!(
                 "merging into protected branch '{}' requires at least {} approval(s), got {}",
@@ -404,15 +554,31 @@ async fn check_matching_merge_rule(
             );
             // The reviewer sees an approval on the pull request and a merge
             // refused for want of one; say why the two disagree.
-            if tally.set_aside > 0 {
+            if let Some(untold) = &tally.untold {
                 message.push_str(&format!(
-                    " ({} more approval(s) do not count: an approval counts only from a \
-                     person with write access who is neither the author nor, for a bot's pull \
-                     request, the bot's owner)",
-                    tally.set_aside
+                    ": no approval counts while it cannot be told who made the change, because \
+                     {untold}; release it in smaller parts, or have an administrator of the \
+                     repository turn require_approval off for this merge"
+                ));
+            }
+            if !tally.set_aside.is_empty() {
+                message.push_str(&format!(
+                    " ({} more approval(s) do not count: {}; an approval counts only from a \
+                     person with write access who took no part in the change)",
+                    tally.set_aside.len(),
+                    tally.set_aside.join(", ")
                 ));
             }
             return Err(crate::error::forbidden(message));
+        }
+        // Enough approvals do not outvote somebody who asked for changes.
+        if !change_requests.is_empty() {
+            return Err(crate::error::forbidden(format!(
+                "merging into protected branch '{target_branch}' is held: {} requested changes; \
+                 it stays so until each of them approves the pull request, or somebody with \
+                 write access dismisses their review",
+                change_requests.join(", ")
+            )));
         }
     }
 
@@ -450,24 +616,12 @@ async fn check_matching_merge_rule(
         // and now have the same effect — the flag alone requires a pipeline on
         // the head commit that finished `success`, and the names, when given,
         // additionally pin which jobs must be among the ones that passed.
-        let required_checks: Vec<String> = match &protection.required_status_checks {
-            Some(checks_json) => serde_json::from_str(checks_json).with_context(|| {
-                format!(
-                    "stored required_status_checks of protected branch '{target_branch}' \
-                     is not a JSON array of check names"
-                )
-            })?,
-            None => Vec::new(),
-        };
+        //
+        // A named check may also be reported from outside, as a commit status:
+        // a CI that is not this server's has no pipeline here.
+        let required_checks = required_check_names(protection)?;
 
-        // Find the PR to get its head commit SHA
-        let pr = pull_request::Entity::find()
-            .filter(pull_request::Column::Id.eq(pr_id))
-            .one(db)
-            .await
-            .context("db: find PR for status check")?;
-
-        let (pr, head_sha) = match pr {
+        let (pr, head_sha) = match pr.as_ref() {
             Some(pr) => match pr.head_sha.clone() {
                 Some(sha) if !sha.is_empty() => (pr, sha),
                 _ => {
@@ -489,28 +643,45 @@ async fn check_matching_merge_rule(
         // commit*, so the verdict is about it and about nothing else.
         verdict.judged_head_sha = Some(head_sha.clone());
 
-        let candidates = status_check_pipelines(db, repo_id, &pr, &head_sha).await?;
-        let Some(p) = candidates.verdict() else {
+        // The reports on the names the rule asks for, made to this repository
+        // about this commit. A report made to a fork is the fork's word. Of two
+        // names that read the same (`check_name::canonical`) both must be green.
+        let mut reported = std::collections::HashMap::<String, bool>::new();
+        if !required_checks.is_empty() {
+            let asked: std::collections::HashSet<String> =
+                required_checks.iter().map(|name| canonical(name)).collect();
+            for status in commit_status_ops::list_by_sha(db, repo_id, &head_sha).await? {
+                let name = canonical(&status.context);
+                if asked.contains(&name) {
+                    *reported.entry(name).or_insert(true) &= status.state == "success";
+                }
+            }
+        }
+
+        let candidates = status_check_pipelines(db, repo_id, pr, &head_sha).await?;
+        let run = candidates.verdict();
+        if run.is_none() && reported.is_empty() {
             return Err(crate::error::forbidden(format!(
                 "branch '{}' requires status checks to pass, but no CI pipeline has run for commit {}",
                 target_branch,
                 &head_sha[..8.min(head_sha.len())]
             )));
-        };
-        if p.status != "success" {
+        }
+        if let Some(p) = run.filter(|p| p.status != "success") {
             return Err(crate::error::forbidden(format!(
                 "branch '{}' requires all status checks to pass, but pipeline #{} is {}",
                 target_branch, p.id, p.status
             )));
         }
 
-        // All pipeline jobs must have passed — check job names match required list
-        let jobs = pipeline_ops::list_jobs_by_pipeline(db, p.id).await?;
-        let mut passed_jobs: std::collections::HashSet<_> = jobs
-            .iter()
-            .filter(|j| j.status == "success")
-            .map(|j| j.name.clone())
-            .collect();
+        // Whether each job of the run passed. Of two jobs of one name, one that
+        // passed is enough.
+        let mut jobs: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        if let Some(p) = run {
+            for job in pipeline_ops::list_jobs_by_pipeline(db, p.id).await? {
+                *jobs.entry(canonical(&job.name)).or_default() |= job.status == "success";
+            }
+        }
         // A required check the pull request's run does not *have* at all — not
         // one it ran and failed — may be the job of an `on: push` workflow
         // the pull request's workflows never declare. That job's verdict is the
@@ -518,23 +689,33 @@ async fn check_matching_merge_rule(
         // precedence; a job the pull request's run did have is judged there and
         // nowhere else.
         if let Some(branch_run) = candidates.branch_run_beside_pull_request() {
-            let present: std::collections::HashSet<_> =
-                jobs.iter().map(|j| j.name.as_str()).collect();
             if required_checks
                 .iter()
-                .any(|name| !present.contains(name.as_str()))
+                .any(|name| !jobs.contains_key(&canonical(name)))
             {
+                let mut branch_jobs = std::collections::HashMap::<String, bool>::new();
                 for job in pipeline_ops::list_jobs_by_pipeline(db, branch_run.id).await? {
-                    if job.status == "success" && !present.contains(job.name.as_str()) {
-                        passed_jobs.insert(job.name);
-                    }
+                    *branch_jobs.entry(canonical(&job.name)).or_default() |=
+                        job.status == "success";
+                }
+                for (name, passed) in branch_jobs {
+                    jobs.entry(name).or_insert(passed);
                 }
             }
         }
 
+        // A job and a report of one name must both have passed: a report does
+        // not stand in for a job this server ran, nor the other way round. So
+        // GitHub reads a check and a commit status of one name.
         let missing: Vec<_> = required_checks
             .iter()
-            .filter(|name| !passed_jobs.contains(*name))
+            .filter(|name| {
+                let name = canonical(name);
+                match (jobs.get(&name), reported.get(&name)) {
+                    (None, None) => true,
+                    (job, report) => job == Some(&false) || report == Some(&false),
+                }
+            })
             .collect();
 
         if !missing.is_empty() {
@@ -546,7 +727,7 @@ async fn check_matching_merge_rule(
 
         tracing::info!(
             branch = %target_branch,
-            pipeline_id = %p.id,
+            pipeline_id = ?run.map(|p| p.id),
             checks = ?required_checks,
             "Branch protection: all status checks passed"
         );
@@ -555,6 +736,21 @@ async fn check_matching_merge_rule(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────
+
+/// The checks `rule` names. A list that does not decode is an error, never "no
+/// names".
+pub(crate) fn required_check_names(rule: &ProtectedBranch) -> Result<Vec<String>> {
+    let Some(names) = &rule.required_status_checks else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(names).with_context(|| {
+        format!(
+            "stored required_status_checks of protected branch '{}' \
+             is not a JSON array of check names",
+            rule.branch_name
+        )
+    })
+}
 
 /// The pipelines a pull request's status checks are judged by.
 struct StatusCheckPipelines {

@@ -103,7 +103,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
         },
         {
             "name": "get_pr_diff",
-            "description": "Get the unified diff of a pull request.",
+            "description": "Get the unified diff of a pull request. If `truncated` is true, files (`files_complete` is false) or patches (`patch_omitted` says why) were left out: read those from a clone.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -143,7 +143,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
         // ── Write: content ─────────────────────────────────
         {
             "name": "write_file",
-            "description": "Create or update a file and commit it to a branch. A branch that does not exist yet is created from the repository's default branch, so this is also how a change starts its own branch. Updating an existing file needs its current blob `sha` (from read_file).",
+            "description": "Create or update a file and commit it to a branch. To start a new branch with this commit, name it in `branch` and say in `from` what it starts from; a branch that does not exist is refused without `from`. Updating an existing file needs its current blob `sha` (from read_file).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -153,6 +153,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "content": { "type": "string", "description": "The whole new file content (UTF-8 text)" },
                     "message": { "type": "string", "description": "Commit message" },
                     "branch":  { "type": "string", "description": "Branch to commit to. Defaults to the default branch." },
+                    "from":    { "type": "string", "description": "Creates `branch` and starts it here: a branch, tag or commit id, e.g. the default branch. Leave out for a branch that exists." },
                     "sha":     { "type": "string", "description": "Blob SHA of the file being replaced; omit to create a new file" }
                 },
                 "required": ["owner", "repo", "path", "content", "message"]
@@ -242,16 +243,17 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
         },
         {
             "name": "merge_pr",
-            "description": "Merge a pull request.",
+            "description": "Merge a pull request at the head commit you have seen. Refused if it has new commits since.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "owner":   { "type": "string", "description": "Repository owner" },
                     "repo":    { "type": "string", "description": "Repository name" },
                     "number":  { "type": "number", "description": "Pull request number" },
-                    "strategy":{ "type": "string", "enum": ["merge", "squash", "rebase"], "description": "How the head is merged into the base" }
+                    "strategy":{ "type": "string", "enum": ["merge", "squash", "rebase"], "description": "How the head is merged into the base" },
+                    "head_sha":{ "type": "string", "description": "Full SHA of the head commit you have seen: `head_sha` of `get_pr` or `get_pr_diff`" }
                 },
-                "required": ["owner", "repo", "number", "strategy"]
+                "required": ["owner", "repo", "number", "strategy", "head_sha"]
             }
         },
         {
@@ -280,7 +282,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "number":    { "type": "number", "description": "Pull request number" },
                     "action":    { "type": "string", "enum": ["comment", "approve", "request_changes"], "description": "What the review says" },
                     "body":      { "type": "string", "description": "Review body (Markdown)" },
-                    "commit_id": { "type": "string", "description": "Commit SHA the review pins to (optional)" }
+                    "commit_id": { "type": "string", "description": "Full SHA of the commit the review pins to; must be one of this pull request. Required to approve, and then its head: `head_sha` of `get_pr_diff`. Otherwise optional, defaults to the head" }
                 },
                 "required": ["owner", "repo", "number", "action"]
             }
@@ -301,9 +303,9 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "side":       { "type": "string", "enum": ["LEFT", "RIGHT"], "description": "Side of the diff the line is on" },
                     "start_side": { "type": "string", "enum": ["LEFT", "RIGHT"], "description": "Side of the start line" },
                     "review_id":  { "type": "number", "description": "Attach to an existing review (optional)" },
-                    "suggestion": { "type": "string", "description": "Suggested replacement text (optional)" },
+                    "suggestion": { "type": "string", "description": "Suggested replacement text (optional; needs `commit_id`)" },
                     "reply_to_id":{ "type": "number", "description": "Id of the comment this one replies to (optional); `path` repeats that comment's path" },
-                    "commit_id":  { "type": "string", "description": "Commit SHA the comment pins to (optional, defaults to the review's)" }
+                    "commit_id":  { "type": "string", "description": "Full SHA of the commit the comment pins to; must be one of this pull request (`head_sha` of `get_pr_diff`). Required with `suggestion`, otherwise optional and defaults to the review's" }
                 },
                 "required": ["owner", "repo", "number", "path", "body"]
             }
@@ -482,7 +484,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "owner": { "type": "string", "description": "Repository owner" },
                     "repo":  { "type": "string", "description": "Repository name" },
                     "q":     { "type": "string", "description": "Code search query" },
-                    "ref":   { "type": "string", "description": "Git ref (optional)" },
+                    "ref":   { "type": "string", "description": "The default branch (optional): the only ref the index holds, any other is refused" },
                     "limit": { "type": "number", "description": "Max results (default 20, max 100)" }
                 },
                 "required": ["owner", "repo", "q"]
@@ -1209,7 +1211,7 @@ fn tool_write_file(state: &AppState, args: &Value) -> String {
         Ok(path) => path,
         Err(e) => return e,
     };
-    let body = body_from(args, &["branch", "content", "message", "sha"]);
+    let body = body_from(args, &["branch", "from", "content", "message", "sha"]);
     let client = crate::client::ApiClient::new(state);
     run(async move { client.post_raw(&api_path, &body).await })
 }
@@ -1306,8 +1308,12 @@ fn tool_merge_pr(state: &AppState, args: &Value) -> String {
     if arg_str(args, "strategy").is_empty() {
         return "Error: strategy is required (merge / squash / rebase)".into();
     }
+    if arg_str(args, "head_sha").is_empty() {
+        return "Error: head_sha is required: the head commit you have seen (head_sha of get_pr)"
+            .into();
+    }
     let api_path = repo.api(&format!("/pulls/{number}/merge"));
-    let body = body_from(args, &["strategy"]);
+    let body = body_from(args, &["strategy", "head_sha"]);
     let client = crate::client::ApiClient::new(state);
     run(async move { client.post_raw(&api_path, &body).await })
 }
@@ -1336,6 +1342,11 @@ fn tool_create_review(state: &AppState, args: &Value) -> String {
     if arg_str(args, "action").is_empty() {
         return "Error: action is required (comment / approve / request_changes)".into();
     }
+    if arg_str(args, "action") == "approve" && arg_str(args, "commit_id").is_empty() {
+        return "Error: commit_id is required to approve: the head commit you have seen (head_sha \
+                of get_pr_diff)"
+            .into();
+    }
     let api_path = repo.api(&format!("/pulls/{number}/reviews"));
     let body = body_from(args, &["action", "body", "commit_id"]);
     let client = crate::client::ApiClient::new(state);
@@ -1349,6 +1360,13 @@ fn tool_create_review_comment(state: &AppState, args: &Value) -> String {
     };
     if arg_str(args, "path").is_empty() || arg_str(args, "body").is_empty() {
         return "Error: path and body are required".into();
+    }
+    if args.get("suggestion").is_some_and(|it| !it.is_null())
+        && arg_str(args, "commit_id").is_empty()
+    {
+        return "Error: commit_id is required with a suggestion: the commit whose lines it \
+                replaces (head_sha of get_pr_diff)"
+            .into();
     }
     let api_path = repo.api(&format!("/pulls/{number}/comments"));
     let body = body_from(
@@ -1964,7 +1982,9 @@ mod tests {
             "comment_issue" => serde_json::json!({ "number": 1, "body": "b" }),
             "set_issue_labels" => serde_json::json!({ "number": 1, "labels": ["l"] }),
             "create_pr" => serde_json::json!({ "title": "t", "head": "h", "base": "main" }),
-            "merge_pr" => serde_json::json!({ "number": 1, "strategy": "merge" }),
+            "merge_pr" => {
+                serde_json::json!({ "number": 1, "strategy": "merge", "head_sha": "1".repeat(40) })
+            }
             "request_reviewers" => serde_json::json!({ "number": 1, "username": "u" }),
             "create_review" => serde_json::json!({ "number": 1, "action": "comment" }),
             "create_review_comment" => {

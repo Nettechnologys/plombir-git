@@ -29,10 +29,9 @@
 //! PEP 503 *normalized* one — see [`normalize_project_name`] — which is rarely
 //! the spelling the project was published under.
 
-use flate2::read::GzDecoder;
-
 use crate::package_registry::adapter::{ExtractedMetadata, PackageAdapter};
-use crate::package_registry::artifact::{read_manifest_to_string, PackageArtifact};
+use crate::package_registry::artifact::PackageArtifact;
+use crate::package_registry::own_manifest::{read_own_manifest_text, Container, Place};
 
 pub struct PyPIAdapter;
 
@@ -231,28 +230,7 @@ fn pypi_protocol_metadata(requires_python: Option<&str>) -> Option<String> {
 
 /// Extract metadata from a .whl (ZIP) file.
 fn extract_from_whl(artifact: &PackageArtifact) -> Result<ExtractedMetadata, anyhow::Error> {
-    let mut archive = zip::ZipArchive::new(artifact.reader()?)
-        .map_err(|e| anyhow::anyhow!("invalid .whl file (not a valid ZIP): {e}"))?;
-
-    let mut metadata_content = None;
-
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| anyhow::anyhow!("failed to read .whl entry {}: {e}", i))?;
-        // A name the archive cannot decode is not the `METADATA` file.
-        let Ok(path) = entry.name().map(|name| name.to_lowercase()) else {
-            continue;
-        };
-
-        // Look for *.dist-info/METADATA
-        if path.ends_with(".dist-info/metadata") || path.ends_with(".dist-info\\metadata") {
-            metadata_content = Some(read_manifest_to_string(&mut entry, ".dist-info/METADATA")?);
-            break;
-        }
-    }
-
-    let content = metadata_content
+    let content = read_own_manifest_text(artifact, Container::Zip, Place::DistInfo)?
         .ok_or_else(|| anyhow::anyhow!("invalid .whl file: no .dist-info/METADATA found"))?;
 
     parse_rfc822_meta(&content)
@@ -260,24 +238,10 @@ fn extract_from_whl(artifact: &PackageArtifact) -> Result<ExtractedMetadata, any
 
 /// Extract metadata from a source distribution (.tar.gz).
 fn extract_from_sdist(artifact: &PackageArtifact) -> Result<ExtractedMetadata, anyhow::Error> {
-    let tar = GzDecoder::new(artifact.reader()?);
-    let mut archive = tar::Archive::new(tar);
-
-    let mut pkg_info = None;
-
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.to_path_buf();
-
-        // PKG-INFO is in the top-level directory: {name}-{version}/PKG-INFO
-        if path.file_name().map(|n| n == "PKG-INFO").unwrap_or(false) {
-            pkg_info = Some(read_manifest_to_string(&mut entry, "PKG-INFO")?);
-            break;
-        }
-    }
-
-    let content = pkg_info
-        .ok_or_else(|| anyhow::anyhow!("invalid source distribution: no PKG-INFO found"))?;
+    // PKG-INFO is in the top-level directory: {name}-{version}/PKG-INFO
+    let content =
+        read_own_manifest_text(artifact, Container::TarGz, Place::TopDirectory("PKG-INFO"))?
+            .ok_or_else(|| anyhow::anyhow!("invalid source distribution: no PKG-INFO found"))?;
 
     parse_rfc822_meta(&content)
 }
@@ -294,13 +258,6 @@ fn validate_whl(artifact: &PackageArtifact) -> Result<(), anyhow::Error> {
 
 /// Validate a source distribution (check tar.gz + PKG-INFO presence).
 fn validate_sdist(artifact: &PackageArtifact) -> Result<(), anyhow::Error> {
-    // Check gzip. Inflated into a sink rather than a buffer: the question is
-    // whether the stream decompresses to its end, and an sdist that answers it
-    // must not also cost its expanded size in heap.
-    let mut decoder = GzDecoder::new(artifact.reader()?);
-    std::io::copy(&mut decoder, &mut std::io::sink())
-        .map_err(|e| anyhow::anyhow!("invalid source distribution (not valid gzip): {e}"))?;
-
     // Read PKG-INFO, don't merely find it — same reasoning as `validate_whl`.
     extract_from_sdist(artifact)?;
     Ok(())
@@ -308,29 +265,7 @@ fn validate_sdist(artifact: &PackageArtifact) -> Result<(), anyhow::Error> {
 
 // ── Simple Repository API helpers ─────────────────────────
 
-/// Normalize a project name the way PEP 503 defines it: every run of `-`, `_`
-/// or `.` collapses to a single `-`, and the result is lower-cased.
-///
-/// This is the spelling a client puts in the URL. pip, poetry and uv all
-/// normalize before requesting, whatever case the project was published under,
-/// so `Matrix_PyPI` is fetched as `matrix-pypi` — and a registry that only
-/// answers to the stored spelling answers nothing at all.
-pub fn normalize_project_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut in_separator = false;
-    for ch in name.chars() {
-        if matches!(ch, '-' | '_' | '.') {
-            if !in_separator {
-                out.push('-');
-                in_separator = true;
-            }
-        } else {
-            out.extend(ch.to_lowercase());
-            in_separator = false;
-        }
-    }
-    out
-}
+pub use rg_db::package_name_key::normalize_project_name;
 
 /// Escape text for inclusion in HTML, in element text and in a quoted
 /// attribute alike.

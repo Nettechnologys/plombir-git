@@ -1,4 +1,6 @@
 import { request } from './_base.svelte';
+import { NO_TIMEOUT } from './timeouts';
+import type { RunsStopping } from './leftAccess';
 import type { TokenNarrowing, TokenNarrowingFields } from './tokens';
 
 /** A bot account — an AI agent's own identity — as its owner sees it. */
@@ -77,7 +79,8 @@ export const bots = {
       method: 'POST',
       body: JSON.stringify({ username, display_name }),
     }),
-  delete: (bot: string) => request<void>(`/users/bots/${encodeURIComponent(bot)}`, { method: 'DELETE' }),
+  delete: (bot: string) =>
+    request<void>(`/users/bots/${encodeURIComponent(bot)}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
   listTokens: (bot: string) => request<BotToken[]>(`/users/bots/${encodeURIComponent(bot)}/tokens`),
   createToken: (bot: string, name: string, expires_at?: string, narrowing: TokenNarrowing = {}) =>
     request<BotToken & { token: string }>(`/users/bots/${encodeURIComponent(bot)}/tokens`, {
@@ -89,10 +92,10 @@ export const bots = {
   getAgentProfile: (bot: string) =>
     request<AgentProfile>(`/users/bots/${encodeURIComponent(bot)}/agent`),
   saveAgentProfile: (bot: string, profile: AgentProfileInput) =>
-    request<AgentProfile>(`/users/bots/${encodeURIComponent(bot)}/agent`, {
+    request<AgentProfile & RunsStopping>(`/users/bots/${encodeURIComponent(bot)}/agent`, {
       method: 'PUT',
       body: JSON.stringify(profile),
     }),
   deleteAgentProfile: (bot: string) =>
-    request<void>(`/users/bots/${encodeURIComponent(bot)}/agent`, { method: 'DELETE' }),
+    request<RunsStopping | undefined>(`/users/bots/${encodeURIComponent(bot)}/agent`, { method: 'DELETE' }),
 };

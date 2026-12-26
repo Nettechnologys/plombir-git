@@ -502,6 +502,7 @@ pub fn build_test_app_state_with(
         job_timeout_secs: rg_core::ci::DEFAULT_JOB_TIMEOUT_SECS,
         git_stream_timeout_secs: 300,
         git_idle_timeout_secs: 30,
+        http_idle_timeout_secs: 60,
         ci_engine: overrides
             .ci_engine
             .unwrap_or_else(|| Arc::new(NoopCiEngine)),
@@ -522,6 +523,8 @@ pub fn build_test_app_state_with(
         agent_rate_limiter: overrides
             .agent_rate_limiter
             .unwrap_or_else(|| rg_http::rate_limit::RateLimiter::new(0, 60)),
+        history_reads: Default::default(),
+        checked_files: Default::default(),
         mcp_router: Default::default(),
         client_ip: overrides.client_ip.unwrap_or_default(),
         metrics_access: Default::default(),
@@ -912,6 +915,22 @@ pub async fn standby_administrator(db: &rg_db::DatabaseConnection) {
     .expect("make the standby account an administrator");
 }
 
+/// The newest commit on the default branch of `repo` (`<owner>/<name>`).
+pub async fn latest_commit(base: &str, token: &str, repo: &str) -> String {
+    let response = reqwest::Client::new()
+        .get(format!("{base}/api/v1/repos/{repo}/log?limit=1"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap();
+    body["commits"][0]["sha"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the history of {repo}: {status} {body}"))
+        .to_string()
+}
+
 /// Create a repo and return its id.
 #[allow(dead_code)]
 pub async fn create_repo(base: &str, token: &str, name: &str) -> i64 {
@@ -953,6 +972,26 @@ pub async fn create_initialised_repo(base: &str, token: &str, name: &str) -> i64
         "create_initialised_repo '{name}' failed: {body}"
     );
     body["id"].as_i64().unwrap()
+}
+
+/// The head commit the server names for the pull request at `pull`, its full
+/// address `…/api/v1/repos/<owner>/<name>/pulls/<number>`: what a client that
+/// has just read the pull request says it approves or merges.
+#[allow(dead_code)]
+pub async fn head_of(pull: &str, token: &str) -> String {
+    let response = reqwest::Client::new()
+        .get(pull)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(status, 200, "read {pull}: {body}");
+    body["head_sha"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{pull} names no head commit: {body}"))
+        .to_string()
 }
 
 /// Create an issue and return (id, number).

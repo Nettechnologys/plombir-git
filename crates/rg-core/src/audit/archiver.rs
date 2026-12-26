@@ -284,7 +284,9 @@ async fn write_archive_atomically(
     file.sync_all().await?;
     drop(file);
     tokio::fs::rename(temp_path, path).await?;
-    Ok(())
+    // The rows are deleted next, and the name of the only copy of them must not
+    // be lost with the power.
+    crate::platform::fs::sync_directory_of_async(path).await
 }
 
 #[cfg(test)]

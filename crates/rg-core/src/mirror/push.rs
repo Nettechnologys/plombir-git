@@ -41,7 +41,10 @@
 //! pass after one new commit reads one commit. That shortcut trusts the
 //! remote's refs to stand for objects it already has, which only a clean
 //! pass earns: the first pass, and every pass after a failed one, reads the
-//! whole history behind the pushed refs instead.
+//! whole history behind the pushed refs instead. So does the first pass of a
+//! server that takes more files for pointers than the one before it did
+//! (card_9cf91536748a); which reading the last clean pass was made with is
+//! written beside the repository's refs, a file for each mirror.
 //!
 //! An object that does not reach the remote — this server has no copy of it,
 //! the remote refused it — does not hold the refs back: the code is no less
@@ -69,6 +72,7 @@ use sea_orm::DatabaseConnection;
 use std::path::Path;
 
 use super::transport::MirrorTransportPolicy;
+use super::MAX_SYNC_INTERVAL_SECONDS;
 
 /// The shortest interval a push mirror may be given; `0` means "no interval"
 /// — the mirror is pushed on commit and on request only.
@@ -115,11 +119,19 @@ fn check_sync_interval(seconds: i64) -> Result<()> {
              least {MIN_SYNC_INTERVAL_SECONDS}"
         )));
     }
+    if seconds > MAX_SYNC_INTERVAL_SECONDS {
+        return Err(crate::error::invalid_request(format!(
+            "`sync_interval_seconds` must be at most {MAX_SYNC_INTERVAL_SECONDS}, a year; 0 \
+             pushes on commit and on request only"
+        )));
+    }
     Ok(())
 }
 
+/// A row stored before the interval had a maximum is scheduled at it.
 fn next_scheduled(interval_seconds: i64) -> Option<chrono::DateTime<Utc>> {
-    (interval_seconds > 0).then(|| Utc::now() + chrono::Duration::seconds(interval_seconds))
+    let interval = interval_seconds.min(MAX_SYNC_INTERVAL_SECONDS);
+    (interval > 0).then(|| Utc::now() + chrono::Duration::seconds(interval))
 }
 
 /// The remote as it will be stored: checked against the transport policy and
@@ -195,6 +207,7 @@ pub async fn create_push_mirror(
             last_sync_error: Set(None),
             lease_token: Set(None),
             lease_acquired_at: Set(None),
+            created_by_id: Set(rg_db::notification::current_actor_id()),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()
@@ -382,10 +395,17 @@ async fn push_one(
     transport_policy: MirrorTransportPolicy,
     encryption_key: &str,
 ) -> bool {
-    let token = uuid::Uuid::new_v4().simple().to_string();
+    let token = crate::lease::new_token();
+    let hold = crate::lease::LeaseHold::new("the lease of a push mirror", {
+        let (db, id, token) = (db.clone(), mirror.id, token.clone());
+        async move { rg_db::ops::push_mirror_ops::release_lease(&db, id, &token).await }
+    });
     match rg_db::ops::push_mirror_ops::acquire_lease(db, mirror.id, &token).await {
         Ok(true) => {}
-        Ok(false) => return false,
+        Ok(false) => {
+            hold.forget();
+            return false;
+        }
         Err(error) => {
             tracing::warn!(
                 mirror_id = mirror.id,
@@ -402,8 +422,15 @@ async fn push_one(
     );
     let (credentials, result) = match credentials {
         Ok(credentials) => {
-            let (credentials, result) =
-                push_pass(db, mirror, repo_root, transport_policy, credentials).await;
+            let (credentials, result) = hold
+                .scope(push_pass(
+                    db,
+                    mirror,
+                    repo_root,
+                    transport_policy,
+                    credentials,
+                ))
+                .await;
             (Some(credentials), result)
         }
         Err(_) => (
@@ -445,6 +472,10 @@ async fn push_one(
             .await
         }
     };
+    // Either record gives the lease back in the same write.
+    if recorded.is_ok() {
+        hold.forget();
+    }
     match recorded {
         Ok(true) => {}
         Ok(false) => tracing::warn!(
@@ -486,6 +517,7 @@ async fn push_pass(
         }
     };
     let storage = crate::blob_storage::instance_blob_storage(repo_root);
+    let reading = ReadingNote::of(&served, mirror.id);
     let lfs = LfsSide {
         storage: &storage,
         repo_root,
@@ -497,9 +529,11 @@ async fn push_pass(
         guard: &transport_policy,
         // The remote's refs stand for the objects it has only after a clean
         // pass; see the module documentation.
-        whole_history: mirror.last_success_at.is_none() || mirror.last_sync_error.is_some(),
+        whole_history: mirror.last_success_at.is_none()
+            || mirror.last_sync_error.is_some()
+            || !reading.is_current().await,
     };
-    send_to_remote(
+    let (credentials, result) = send_to_remote(
         lfs,
         served,
         remote,
@@ -507,7 +541,43 @@ async fn push_pass(
         mirror.force,
         transport_policy,
     )
-    .await
+    .await;
+    if result.is_ok() {
+        reading.record().await;
+    }
+    (credentials, result)
+}
+
+/// The note of which reading of LFS pointers the last clean pass to one mirror
+/// was made with. It is only ever a reason to read more: without it, or with
+/// that of another reading, the next pass reads the whole history.
+struct ReadingNote(std::path::PathBuf);
+
+impl ReadingNote {
+    fn of(served: &Path, mirror_id: i64) -> Self {
+        Self(served.join(format!("plombir-lfs-pushed-{mirror_id}")))
+    }
+
+    async fn is_current(&self) -> bool {
+        tokio::fs::read_to_string(&self.0)
+            .await
+            .is_ok_and(|note| note.trim_end() == super::lfs::reading_line())
+    }
+
+    async fn record(&self) {
+        if self.is_current().await {
+            return;
+        }
+        let note = format!("{}\n", super::lfs::reading_line());
+        if let Err(error) = tokio::fs::write(&self.0, note).await {
+            tracing::warn!(
+                path = %self.0.display(),
+                %error,
+                "could not note that a push mirror has its LFS objects; the next pass reads the \
+                 whole history again"
+            );
+        }
+    }
 }
 
 /// What a pass needs to send the LFS objects beside the refs.
@@ -575,7 +645,9 @@ async fn send_to_remote(
         )),
     };
 
+    let lease = crate::lease::current();
     let pass = crate::blocking::run_blocking_git("push mirror", move || {
+        let _lease = lease;
         let result = run_git_push(
             transport_policy,
             &served,
@@ -772,7 +844,11 @@ mod tests {
         assert!(check_sync_interval(MIN_SYNC_INTERVAL_SECONDS).is_ok());
         assert!(check_sync_interval(MIN_SYNC_INTERVAL_SECONDS - 1).is_err());
         assert!(check_sync_interval(-1).is_err());
+        assert!(check_sync_interval(MAX_SYNC_INTERVAL_SECONDS).is_ok());
+        assert!(check_sync_interval(MAX_SYNC_INTERVAL_SECONDS + 1).is_err());
+        assert!(check_sync_interval(i64::MAX).is_err());
         assert_eq!(next_scheduled(0), None);
+        assert!(next_scheduled(i64::MAX) < Some(Utc::now() + chrono::Duration::days(366)));
     }
 
     /// The git CLI through the gateway, with the identity a commit needs.
@@ -979,8 +1055,7 @@ mod tests {
             db,
             repo_id,
             &crate::blob_storage::instance_blob_storage(repo_root),
-            "push-mirror-owner",
-            "pushed",
+            repo_root,
             &oid,
             &spool,
             payload.len() as i64,
@@ -1118,6 +1193,23 @@ mod tests {
                 .all(|authorization| authorization == &expected),
             "an LFS request went out without the mirror's credential"
         );
+    }
+
+    /// card_9cf91536748a: that a mirror has everything holds for the pointers the
+    /// server knew then, and each mirror is asked about by itself.
+    #[tokio::test]
+    async fn a_clean_pass_counts_for_the_reading_it_was_made_with() {
+        let served = tempfile::tempdir().unwrap();
+        let note = ReadingNote::of(served.path(), 7);
+        assert!(!note.is_current().await, "an older server left no note");
+        note.record().await;
+        assert!(note.is_current().await);
+        assert!(!ReadingNote::of(served.path(), 8).is_current().await);
+
+        std::fs::write(&note.0, "reading 1\n").unwrap();
+        assert!(!note.is_current().await);
+        note.record().await;
+        assert!(note.is_current().await);
     }
 
     /// A credential is given for one remote: moving the mirror to another host

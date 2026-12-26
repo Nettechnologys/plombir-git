@@ -106,24 +106,35 @@ treat an agent as a participant of its own rather than as its owner:
   same thing (`file://` needs `read_file`, `issue://` needs `get_issue`,
   `repo://` needs `list_repos`).
 - **A person approves.** An agent can do the whole loop through MCP — start a
-  branch with `write_file`, `create_pr`, read inline review with
+  branch with `write_file` (`from` says what the new branch starts from; a
+  `branch` that does not exist is refused without it), `create_pr`, read inline review with
   `list_review_comments`, push a fix, answer in the thread
   (`create_review_comment` with `reply_to_id`), and read CI with
   `list_pipelines` / `get_commit_status` — but a bot's approval never counts
   toward a protected branch's required approvals, nor does its owner's on the
-  bot's own pull request, nor a read-only collaborator's. The approval that
+  bot's own pull request, nor that of whoever started the agent run, nor a
+  read-only collaborator's ([the whole
+  list](branch-protection.md#whose-approval-counts)). The approval that
   opens the merge comes from another person with write access (CODEOWNERS can
   request them), and the bot's token cannot merge into the protected branch
   itself. [`docs/demo/agent-review.cast`](demo/agent-review.cast) is a
   recording of the whole loop (`asciinema play docs/demo/agent-review.cast`);
   `STAND_USER=alice scripts/ephemeral-stand.sh -- scripts/agent-review-demo.sh`
   runs it against a throwaway instance.
+- **It merges what it has read.** `merge_pr` takes the `head_sha` of the pull
+  request, `create_review` with `approve` and `create_review_comment` with a
+  `suggestion` the same as `commit_id`; `get_pr` and `get_pr_diff` return it. If
+  somebody has pushed since, the merge or approval is refused, and the agent has
+  to read the new changes first.
 - **Limits and audit.** Every token of one bot shares a request budget,
   `[rate_limit].agent_max` per `agent_window_secs` (600 a minute by default).
   Every tool call is written to the audit log as `agent.mcp_tool_call`; a
   request outside a token's narrowing answers `403` and is written as
   `agent.scope_denied`; and every audit row made through a token carries
   `credential.token_id` and, through MCP, `credential.mcp_tool`.
+- **[Maintenance mode](install.md#maintenance-mode).** Reading tools keep
+  working; a tool that writes answers with an error that says the instance is in
+  maintenance mode.
 
 #### One person and their agent
 

@@ -67,6 +67,40 @@ pub(crate) async fn migrated_memory_database() -> sea_orm::DatabaseConnection {
     db
 }
 
+/// Put a migrated SQLite database at `path`, where there is nothing yet.
+///
+/// The migrations run once per process and the file they leave is copied from
+/// then on: a race that is tried a dozen times needs a dozen databases, not a
+/// dozen runs of the whole schema history.
+pub(crate) async fn write_migrated_database(path: &std::path::Path) {
+    static MIGRATED: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
+
+    let migrated = MIGRATED
+        .get_or_init(|| async {
+            let directory = tempfile::tempdir().expect("create a directory for the template");
+            let template = directory.path().join("template.db");
+            let url = format!("sqlite://{}?mode=rwc", template.display());
+            let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+                .await
+                .expect("connect to the template database");
+            rg_db::run_migrations(&db)
+                .await
+                .expect("migrate the template database");
+            // One whole file, whatever is still in the write-ahead log: closing the
+            // pool does not promise that the last connection has written it back.
+            let whole = directory.path().join("whole.db");
+            sea_orm::ConnectionTrait::execute_unprepared(
+                &db,
+                &format!("VACUUM INTO '{}'", whole.display()),
+            )
+            .await
+            .expect("write the template database out");
+            std::fs::read(&whole).expect("read the template database")
+        })
+        .await;
+    std::fs::write(path, migrated).expect("write the migrated database");
+}
+
 /// A remote that speaks HTTP Basic: 401 until an `Authorization` header shows
 /// up, then 403 so `git` stops instead of retrying. Returns the bound address,
 /// number of requests, and the credentials the remote actually received.
@@ -583,6 +617,25 @@ pub(crate) fn spawn_git_http_backend(root: &std::path::Path) -> GitHttpBackend {
         authorizations,
         lfs,
     }
+}
+
+/// The git processes `work` starts on this thread, by their command lines.
+pub(crate) fn git_commands_of<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+        .with_ansi(false)
+        .finish();
+    let answer = tracing::subscriber::with_default(subscriber, work);
+    let commands = logs
+        .rendered()
+        .lines()
+        .filter(|line| line.contains("git_cli{") && line.trim_end().ends_with(": new"))
+        .map(str::to_string)
+        .collect();
+    (answer, commands)
 }
 
 #[cfg(test)]

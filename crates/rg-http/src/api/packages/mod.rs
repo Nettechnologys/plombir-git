@@ -43,6 +43,7 @@ use tokio::io::AsyncWriteExt as _;
 use utoipa::ToSchema;
 
 use crate::api::repo_access::{CiRead, Packages, RepoWrite};
+use crate::stored_file::{self, Asked, Packing, StoredFile};
 use crate::AppState;
 use rg_core::package_registry::{encode_path_segment, PackageArtifact};
 mod cargo;
@@ -304,6 +305,25 @@ pub struct PublishPackageQuery {
     pub semver: Option<String>,
 }
 
+/// Which of several versions a path means.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct VersionQuery {
+    /// The id of the version. Needed where the version in the path names several
+    /// builds of a gem; such a version is listed with a `version_id`.
+    #[serde(default)]
+    pub version_id: Option<i64>,
+}
+
+impl VersionQuery {
+    fn address<'a>(&self, written: &'a str) -> rg_core::package_registry::VersionAddress<'a> {
+        rg_core::package_registry::VersionAddress {
+            written,
+            id: self.version_id,
+        }
+    }
+}
+
 fn attachment_range_reader<'a>(
     body: &'a PackageArtifact,
     range: NpmAttachmentDataRange,
@@ -492,12 +512,30 @@ fn resolve_publish_info(
     // If adapter extracted metadata, use it as base; query params override.
     if let Some(meta) = adapter_meta {
         if manifest_is_authoritative && meta.coordinates_from_manifest {
+            // A client may write a name otherwise than the artifact does and
+            // mean the same package: twine sends `my-project` for `my_project`.
+            let key = |name: &str| rg_db::package_name_key::package_name_key(package_type, name);
             let disagreement = [
-                ("name", query.name.as_deref(), meta.name.as_str()),
-                ("version", query.version.as_deref(), meta.version.as_str()),
+                (
+                    "name",
+                    query
+                        .name
+                        .as_deref()
+                        .filter(|claimed| key(claimed) != key(&meta.name)),
+                    meta.name.as_str(),
+                ),
+                (
+                    "version",
+                    query
+                        .version
+                        .as_deref()
+                        .filter(|claimed| *claimed != meta.version),
+                    meta.version.as_str(),
+                ),
             ]
             .into_iter()
-            .find(|(_, claimed, declared)| claimed.is_some_and(|claimed| claimed != *declared));
+            // What a manifest leaves out, it does not contradict.
+            .find(|(_, claimed, declared)| claimed.is_some() && !declared.is_empty());
             if let Some((field, claimed, declared)) = disagreement {
                 return Err(format!(
                     "the uploaded {package_type} artifact declares {field} `{declared}`, but the \
@@ -508,12 +546,20 @@ fn resolve_publish_info(
                 ));
             }
         }
-        let name = query.name.clone().unwrap_or(meta.name);
+        let own_name =
+            manifest_is_authoritative && meta.coordinates_from_manifest && !meta.name.is_empty();
+        let name = match query.name.clone() {
+            Some(claimed) if !own_name => claimed,
+            _ => meta.name,
+        };
         let version = query.version.clone().unwrap_or(meta.version);
-        if name.is_empty() || version.is_empty() {
-            return Err(
-                "package name and version are required (could not be auto-extracted)".into(),
-            );
+        for (field, value) in [("name", &name), ("version", &version)] {
+            if value.is_empty() {
+                return Err(format!(
+                    "the uploaded {package_type} artifact states no {field}; add `{field}` to the \
+                     query of the request"
+                ));
+            }
         }
         return Ok(ResolvedPublishInfo {
             name,
@@ -566,6 +612,7 @@ fn resolve_publish_info(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 413, description = "Package artifact exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn publish(
@@ -640,6 +687,7 @@ fn package_multipart_error(
         (status = 409, description = "Distribution already exists", body = serde_json::Value),
         (status = 413, description = "Package artifact exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn pypi_legacy_upload(
@@ -966,6 +1014,7 @@ async fn persist_package(
     match rg_core::package_registry::service::publish(
         &state.db,
         &storage,
+        &state.repo_root,
         info,
         &state.storage_limits,
     )
@@ -1085,6 +1134,7 @@ async fn record_added_package_files(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 413, description = "Package artifact exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn publish_npm(
@@ -1116,7 +1166,8 @@ pub async fn publish_npm(
     .await
 }
 
-/// PUT the packument envelope emitted by `npm publish` to the package URL.
+/// PUT the packument envelope emitted by `npm publish` to the package URL, or
+/// the one `npm deprecate` sends back with a message in it.
 #[utoipa::path(
     put,
     path = "/repos/{owner}/{name}/packages/npm/{pkg_name}",
@@ -1129,15 +1180,18 @@ pub async fn publish_npm(
     request_body(
         content = NpmPublishPackument,
         content_type = "application/json",
-        description = "npm publish packument with a streamed base64 tarball attachment; non-attachment metadata and provenance are limited to 4 MiB each",
+        description = "npm publish packument with a streamed base64 tarball attachment; non-attachment metadata and provenance are limited to 4 MiB each. Without an attachment, the packument as it was read, with `deprecated` messages set or emptied",
     ),
     responses(
+        (status = 200, description = "Deprecation messages stored", body = serde_json::Value),
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Malformed or unsupported packument", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
-        (status = 409, description = "Package version already exists", body = serde_json::Value),
+        (status = 404, description = "No such package to change", body = serde_json::Value),
+        (status = 409, description = "Package version already exists, or the package has changed since its packument was read", body = serde_json::Value),
         (status = 413, description = "Package artifact or packument metadata exceeds its configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn publish_npm_packument(
@@ -1150,26 +1204,21 @@ pub async fn publish_npm_packument(
     headers: axum::http::HeaderMap,
     body: Body,
 ) -> axum::response::Response {
-    let body = match stage_request_artifact(
-        &state,
-        body,
-        package_upload_envelope_limit(state.package_upload_max_bytes),
-    )
-    .await
-    {
-        Ok(body) => body,
+    let limit = package_upload_envelope_limit(state.package_upload_max_bytes);
+    let staged = match receive_npm_packument(&state, body, limit).await {
+        Ok(staged) => staged,
         Err(response) => return response,
     };
-    let staged = match tokio::task::spawn_blocking(move || parse_staged_npm_packument(body)).await {
-        Ok(Ok(staged)) => staged,
-        Ok(Err(error)) => return npm_packument_error_response(error),
-        Err(error) => {
-            return AppError::internal(format!(
-                "npm packument parser task did not complete: {error}"
-            ))
-            .into_response()
-        }
-    };
+    // `npm deprecate` sends the whole document back, and no tarball.
+    if staged.packument.attachments.is_empty() {
+        let package = (owner.as_str(), repo.as_str(), pkg_name.as_str());
+        let changed =
+            change_npm_package(&state, user_id, &headers, package, &staged.packument, false).await;
+        return match changed {
+            Ok(()) => npm_changed(),
+            Err(response) => response,
+        };
+    }
     // Before anything is decoded or stored: an access instruction this registry
     // cannot carry out has to be refused, not absorbed (card_b5db648768e4).
     if let Err(message) =
@@ -1510,12 +1559,15 @@ pub async fn list_versions(
     Path((owner, name, pkg_type, pkg_name)): Path<(String, String, String, String)>,
     CiRead::<Packages> { .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    match rg_core::package_registry::service::list_versions(
+    match rg_core::package_registry::service::get_package(
         &state.db, &owner, &name, &pkg_type, &pkg_name,
     )
     .await
     {
-        Ok(versions) => Json(VersionListResponse { versions }).into_response(),
+        Ok(package) => Json(VersionListResponse {
+            versions: package.versions,
+        })
+        .into_response(),
         Err(e) => package_error_response(e),
     }
 }
@@ -1530,11 +1582,16 @@ pub async fn list_versions(
         ("name" = String, Path, description = "repo name"),
         ("pkg_type" = String, Path, description = "package type"),
         ("pkg_name" = String, Path, description = "package name"),
-        ("version" = String, Path, description = "package version"),
+        ("version" = String, Path,
+         description = "package version; one platform build of a gem is `1.0.0-x86_64-linux`"),
+        VersionQuery,
     ),
     responses(
         (status = 200, description = "Success", body = serde_json::Value),
         (status = 404, description = "Package version not found", body = serde_json::Value),
+        (status = 409, description = "The version is a number shared by native builds of a gem; \
+                                     the message names them",
+         body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
     ),
 )]
@@ -1547,10 +1604,16 @@ pub async fn get_version(
         String,
         String,
     )>,
+    Query(query): Query<VersionQuery>,
     CiRead::<Packages> { .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     match rg_core::package_registry::service::get_version(
-        &state.db, &owner, &name, &pkg_type, &pkg_name, &version,
+        &state.db,
+        &owner,
+        &name,
+        &pkg_type,
+        &pkg_name,
+        query.address(&version),
     )
     .await
     {
@@ -1569,13 +1632,21 @@ pub async fn get_version(
         ("name" = String, Path, description = "repo name"),
         ("pkg_type" = String, Path, description = "package type"),
         ("pkg_name" = String, Path, description = "package name"),
-        ("version" = String, Path, description = "package version"),
+        ("version" = String, Path,
+         description = "package version; one platform build of a gem is `1.0.0-x86_64-linux`"),
+        VersionQuery,
     ),
     responses(
         (status = 204, description = "Deleted", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 404, description = "No such package version — including one a \
                                      concurrent request deleted first",
+         body = serde_json::Value),
+        (status = 409, description = "The version is a number shared by native builds of a gem, \
+                                     or its files changed meanwhile. The message names the \
+                                     builds, e.g. `1.0.0-x86_64-linux`. Also while an earlier \
+                                     deletion of it is not finished, or the repository is being \
+                                     moved, deleted or imported into",
          body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
     ),
@@ -1589,7 +1660,8 @@ pub async fn delete_version(
         String,
         String,
     )>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    Query(query): Query<VersionQuery>,
+    RepoWrite { repo, actor_id }: RepoWrite,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     let storage =
@@ -1605,7 +1677,13 @@ pub async fn delete_version(
     };
 
     match rg_core::package_registry::service::delete_version(
-        &state.db, &storage, &owner, &name, &pkg_type, &pkg_name, &version,
+        &state.db,
+        &storage,
+        &state.repo_root,
+        repo.id,
+        &pkg_type,
+        &pkg_name,
+        query.address(&version),
     )
     .await
     {
@@ -1626,6 +1704,7 @@ pub async fn delete_version(
                     "pkg_type": pkg_type,
                     "pkg_name": pkg_name,
                     "version": version,
+                    "version_id": query.version_id,
                 })),
             )
             .await;
@@ -1645,7 +1724,9 @@ pub async fn delete_version(
         ("name" = String, Path, description = "repo name"),
         ("pkg_type" = String, Path, description = "package type"),
         ("pkg_name" = String, Path, description = "package name"),
-        ("version" = String, Path, description = "package version"),
+        ("version" = String, Path,
+         description = "package version; one platform build of a gem is `1.0.0-x86_64-linux`"),
+        VersionQuery,
     ),
     request_body = YankRequest,
     responses(
@@ -1653,6 +1734,9 @@ pub async fn delete_version(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
         (status = 404, description = "Package version not found", body = serde_json::Value),
+        (status = 409, description = "The version is a number shared by native builds of a gem; \
+                                     the message names them",
+         body = serde_json::Value),
     ),
 )]
 pub async fn yank_version(
@@ -1664,6 +1748,7 @@ pub async fn yank_version(
         String,
         String,
     )>,
+    Query(query): Query<VersionQuery>,
     RepoWrite { actor_id, .. }: RepoWrite,
     headers: axum::http::HeaderMap,
     Json(body): Json<YankRequest>,
@@ -1679,7 +1764,13 @@ pub async fn yank_version(
     };
 
     match rg_core::package_registry::service::yank_version(
-        &state.db, &owner, &name, &pkg_type, &pkg_name, &version, body.yank,
+        &state.db,
+        &owner,
+        &name,
+        &pkg_type,
+        &pkg_name,
+        query.address(&version),
+        body.yank,
     )
     .await
     {
@@ -1704,6 +1795,7 @@ pub async fn yank_version(
                     "pkg_type": pkg_type,
                     "pkg_name": pkg_name,
                     "version": version,
+                    "version_id": query.version_id,
                     "yanked": body.yank,
                 })),
             )
@@ -1718,6 +1810,82 @@ pub async fn yank_version(
     }
 }
 
+/// Withdraw a version for a package client whose own request names it, and
+/// write the same journal row as [`yank_version`].
+#[allow(clippy::too_many_arguments)]
+async fn withdraw_version(
+    state: &AppState,
+    actor_id: i64,
+    headers: &axum::http::HeaderMap,
+    owner: &str,
+    name: &str,
+    pkg_type: &str,
+    pkg_name: &str,
+    version: &rg_core::package_registry::VersionDetail,
+) -> Result<(), axum::response::Response> {
+    let audit_actor = rg_core::audit::AuditActor::resolve(&state.db, actor_id)
+        .await
+        .map_err(package_error_response)?;
+    rg_core::package_registry::service::yank_version(
+        &state.db,
+        owner,
+        name,
+        pkg_type,
+        pkg_name,
+        version.address(),
+        true,
+    )
+    .await
+    .map_err(package_error_response)?;
+    record_withdrawal(
+        state,
+        &audit_actor,
+        headers,
+        owner,
+        name,
+        pkg_type,
+        pkg_name,
+        version,
+    )
+    .await;
+    Ok(())
+}
+
+/// The journal row of a version a package client has withdrawn.
+#[allow(clippy::too_many_arguments)]
+async fn record_withdrawal(
+    state: &AppState,
+    audit_actor: &rg_core::audit::AuditActor,
+    headers: &axum::http::HeaderMap,
+    owner: &str,
+    name: &str,
+    pkg_type: &str,
+    pkg_name: &str,
+    version: &rg_core::package_registry::VersionDetail,
+) {
+    rg_core::audit::record(
+        &state.db,
+        audit_actor,
+        "package.yank",
+        Some("package_version"),
+        None,
+        Some(&format!(
+            "{owner}/{name}/{pkg_name}@{}",
+            version.version_ref
+        )),
+        Some(headers),
+        Some(serde_json::json!({
+            "repo": format!("{owner}/{name}"),
+            "pkg_type": pkg_type,
+            "pkg_name": pkg_name,
+            "version": version.version_ref,
+            "version_id": version.version_id,
+            "yanked": true,
+        })),
+    )
+    .await;
+}
+
 /// GET /api/v1/repos/:owner/:name/packages/:type/:pkg/:ver/*file
 #[utoipa::path(
     get,
@@ -1729,9 +1897,13 @@ pub async fn yank_version(
         ("pkg_type" = String, Path, description = "package type"),
         ("pkg_name" = String, Path, description = "package name"),
         ("version" = String, Path, description = "package version"),
+        VersionQuery,
     ),
     responses(
         (status = 200, description = "Stored package file", content_type = "application/octet-stream"),
+        (status = 206, description = "The part of the file that `Range` asked for", content_type = "application/octet-stream"),
+        (status = 416, description = "`Range` begins after the end of the file"),
+        (status = 401, description = "Sign in: the repository is private or does not exist", body = serde_json::Value),
         (status = 404, description = "Package, version or file not found", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
     ),
@@ -1746,10 +1918,19 @@ pub async fn download_file(
         String,
         String,
     )>,
+    Query(query): Query<VersionQuery>,
     CiRead::<Packages> { .. }: CiRead<Packages>,
+    asked: Asked,
 ) -> axum::response::Response {
     serve_package_file(
-        &state, &owner, &name, &pkg_type, &pkg_name, &version, &filename,
+        &state,
+        &asked,
+        &owner,
+        &name,
+        &pkg_type,
+        &pkg_name,
+        query.address(&version),
+        &filename,
     )
     .await
 }
@@ -1762,17 +1943,18 @@ pub async fn download_file(
 #[allow(clippy::too_many_arguments)]
 async fn serve_package_file(
     state: &AppState,
+    asked: &Asked,
     owner: &str,
     name: &str,
     pkg_type: &str,
     pkg_name: &str,
-    version: &str,
+    version: rg_core::package_registry::VersionAddress<'_>,
     filename: &str,
 ) -> axum::response::Response {
     let storage =
         rg_core::package_registry::PackageStorage::from_backend(state.blob_storage.clone());
 
-    match rg_core::package_registry::service::download_file(
+    match rg_core::package_registry::service::find_file(
         &state.db, &storage, owner, name, pkg_type, pkg_name, version, filename,
     )
     .await
@@ -1784,46 +1966,31 @@ async fn serve_package_file(
                 sha256,
                 ..
             } = file;
-            let mut response = match source {
-                rg_core::package_registry::storage::PackageFileSource::LocalFile { path, size } => {
-                    let (file, actual_size) =
-                        match crate::http_stream::open_local_file_for_stream(&path).await {
-                            Ok(pair) => pair,
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                return AppError::not_found("package file not found")
-                                    .into_response()
-                            }
-                            Err(error) => {
-                                return AppError::internal(anyhow::anyhow!(
-                                    "failed to open package file {}: {error}",
-                                    path.display()
-                                ))
-                                .into_response()
-                            }
-                        };
-                    if actual_size != size {
-                        return AppError::internal(anyhow::anyhow!(
-                            "package file size changed while preparing the download: expected {size}, got {actual_size}"
-                        ))
-                        .into_response();
-                    }
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_LENGTH, size.to_string())],
-                        crate::http_stream::file_body_with_idle(file, state.git_idle_timeout_secs),
-                    )
-                        .into_response()
+            let idle_secs = state.http_idle_timeout_secs;
+            let what = format!("package file {owner}/{name} {pkg_name} {version} {filename}");
+            let sent = match source {
+                rg_core::package_registry::storage::PackageFileSource::LocalFile {
+                    path, ..
+                } => {
+                    let file = StoredFile {
+                        path,
+                        sha256,
+                        packing: Packing::None,
+                        what,
+                    };
+                    state.checked_files.send(file, asked, idle_secs).await
                 }
                 rg_core::package_registry::storage::PackageFileSource::Buffered(data) => {
-                    let len = data.len();
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_LENGTH, len.to_string())],
-                        crate::http_stream::buffered_body_with_idle(
-                            data,
-                            state.git_idle_timeout_secs,
-                        ),
-                    )
+                    stored_file::send_bytes(data, sha256.as_deref(), &what, asked, idle_secs)
+                }
+            };
+            let mut response = match sent {
+                Ok(response) => response,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return AppError::not_found("package file not found").into_response()
+                }
+                Err(error) => {
+                    return AppError::internal(format!("failed to send package file: {error}"))
                         .into_response()
                 }
             };
@@ -1839,21 +2006,6 @@ async fn serve_package_file(
                 crate::content_disposition::served_upload_type(&content_type),
                 Some(filename),
             );
-            // The digest the bytes were just verified against, advertised the way
-            // the release-asset, CI-artifact and CI-cache handlers advertise
-            // theirs, so a client can check the same thing end to end. Reaching
-            // here means the value equals `hex::encode(...)` output, so the
-            // conversion cannot actually fail; dropping an unrepresentable one
-            // would cost an advisory header, never the verification itself.
-            if let Some(value) = sha256
-                .as_deref()
-                .and_then(|sha256| axum::http::HeaderValue::from_str(sha256).ok())
-            {
-                response.headers_mut().insert(
-                    axum::http::HeaderName::from_static("x-checksum-sha256"),
-                    value,
-                );
-            }
             response
         }
         Err(e) => package_file_error_response(e),
@@ -1913,6 +2065,7 @@ fn matches_index_prefix(prefix: &[String], name: &str) -> bool {
     responses(
         (status = 200, description = "npm attestation collection", body = serde_json::Value),
         (status = 400, description = "Malformed package specification", body = serde_json::Value),
+        (status = 401, description = "Sign in: the repository is private or does not exist", body = serde_json::Value),
         (status = 404, description = "Package or provenance attachment not found", body = serde_json::Value),
         (status = 500, description = "Stored provenance is unreadable", body = serde_json::Value),
     ),
@@ -1945,7 +2098,7 @@ pub async fn npm_attestations(
         &repo,
         "npm",
         package_name,
-        version,
+        version.into(),
         &filename,
     )
     .await
@@ -2026,6 +2179,7 @@ pub async fn npm_attestations(
     ),
     responses(
         (status = 200, description = "Current npm dist-tags", body = serde_json::Value),
+        (status = 401, description = "Sign in: the repository is private or does not exist", body = serde_json::Value),
         (status = 404, description = "Package not found", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
     ),
@@ -2064,6 +2218,7 @@ pub async fn npm_dist_tags(
     responses(
         (status = 200, description = "Dist-tag set", body = serde_json::Value),
         (status = 400, description = "Invalid dist-tag", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 404, description = "Package or version not found", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
     ),
@@ -2119,6 +2274,7 @@ pub async fn set_npm_dist_tag(
     responses(
         (status = 200, description = "Dist-tag removed", body = serde_json::Value),
         (status = 400, description = "Invalid dist-tag", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 404, description = "Package or dist-tag not found", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
     ),
@@ -2203,7 +2359,14 @@ async fn hash_package_file(
     let storage =
         rg_core::package_registry::PackageStorage::from_backend(state.blob_storage.clone());
     match rg_core::package_registry::service::download_file(
-        &state.db, &storage, owner, repo, "maven", pkg_name, version, filename,
+        &state.db,
+        &storage,
+        owner,
+        repo,
+        "maven",
+        pkg_name,
+        version.into(),
+        filename,
     )
     .await
     {
