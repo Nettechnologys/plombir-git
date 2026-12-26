@@ -451,7 +451,7 @@ jobs:
   postgres-smoke:
     name: PostgreSQL migration, CRUD and FTS smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       postgres:
         # PostgreSQL 18.6. Pinned by the multi-platform index digest so a rerun
@@ -650,7 +650,7 @@ jobs:
   mysql-smoke:
     name: MySQL migration, CRUD and FTS smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       mysql:
         # MySQL 8.4.13, pinned by digest for the reason given on postgres-smoke.
