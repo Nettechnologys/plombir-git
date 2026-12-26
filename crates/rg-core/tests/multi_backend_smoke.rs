@@ -8,6 +8,9 @@ use sea_orm::{
     EntityTrait, NotSet, QueryFilter, Set, Statement, TransactionTrait,
 };
 
+#[path = "integration/common/commit_in_flight.rs"]
+mod commit_in_flight;
+
 /// Assert a spawned probe is still parked behind the boundary under test — and
 /// say what it actually did when it is not.
 ///
@@ -4484,7 +4487,11 @@ async fn assert_free_text_columns_are_wide(db: &DatabaseConnection) {
 /// build over `TEXT`. An imported object's `original_author` is a source login,
 /// refused past 255 characters before the write, and `original_service` is
 /// `github`, `gitlab` or `<platform>:<host>`, held to 255 bytes by
-/// `SourceOrigin` (card_04088376105b). A column joins this list only with
+/// `SourceOrigin` (card_04088376105b). The names a person gives a token, a
+/// board, a board column, a runner, a package or an account's address, and the
+/// branches of a pull request, are refused past 255 characters; a new ref past
+/// 255 bytes, its `refs/heads/` included, is refused by the push itself
+/// (card_eccda2fd5010). A column joins this list only with
 /// the same answer.
 const NARROW_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
     ("access_tokens", &["name", "scopes", "token_hash"]),
@@ -8185,4 +8192,22 @@ async fn agent_run_launch_writes_are_race_free() {
         .unwrap()
         .unwrap();
     assert_eq!((ended.status.as_str(), ended.active), ("cancelled", None));
+}
+
+/// A free file lock says that the server which held it is gone, not that the
+/// database is done with the last `COMMIT` it was sent. An ordinary read does
+/// not wait for that on either server.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn recovery_waits_for_a_commit_under_way() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+        .await
+        .unwrap();
+    rg_db::run_migrations(&db).await.unwrap();
+    commit_in_flight::a_rename_is_not_undone(&db).await;
+    commit_in_flight::a_deletion_is_not_undone(&db).await;
+    commit_in_flight::a_retirement_goes_on_from_the_outcome(&db).await;
+    commit_in_flight::package_rows_wait_for_the_address(&db).await;
+    commit_in_flight::images_wait_for_the_address(&db).await;
 }

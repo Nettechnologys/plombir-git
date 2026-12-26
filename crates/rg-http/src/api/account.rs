@@ -671,7 +671,7 @@ pub struct DeleteAccountRequest {
         (status = 400, description = "The confirmation is missing or does not match", body = serde_json::Value),
         (status = 403, description = "A login session and recent proof of the enrolled factor are required (`reason: sudo_required`)", body = serde_json::Value),
         (status = 401, description = "The password is wrong, or the account is locked", body = serde_json::Value),
-        (status = 409, description = "The account is the instance's only administrator, or still owns organizations", body = serde_json::Value),
+        (status = 409, description = "The account is the instance's only administrator, still owns organizations, or one of its repositories is being moved right now", body = serde_json::Value),
     ),
 )]
 pub async fn delete_account(
@@ -728,18 +728,22 @@ pub async fn delete_account(
         Ok(actor) => actor,
         Err(error) => return error.into_response(),
     };
-    match rg_core::user::service::delete_user(
-        &state.db,
-        &state.repo_root,
-        state.blob_storage.as_ref(),
-        state.oci_storage.as_ref(),
-        user_id,
-    )
-    .await
-    {
-        Ok(()) => {
+    let is_https = crate::public_url::request_is_https(&state, &headers);
+    // As long as its repositories take, which is longer than a browser waits:
+    // cut half way, the account would stay claimed for good (F41).
+    let operation = state.clone();
+    let deleted = state
+        .tracked_ref_operation(async move {
+            rg_core::user::service::delete_user(
+                &operation.db,
+                &operation.repo_root,
+                operation.blob_storage.as_ref(),
+                operation.oci_storage.as_ref(),
+                user_id,
+            )
+            .await?;
             rg_core::audit::record(
-                &state.db,
+                &operation.db,
                 &actor,
                 "user.delete_account",
                 Some("user"),
@@ -749,14 +753,16 @@ pub async fn delete_account(
                 None,
             )
             .await;
-            let is_https = crate::public_url::request_is_https(&state, &headers);
-            (
-                StatusCode::OK,
-                [(header::SET_COOKIE, build_clear_cookie(is_https))],
-                Json(serde_json::json!({ "deleted": true })),
-            )
-                .into_response()
-        }
+            Ok(())
+        })
+        .await;
+    match deleted {
+        Ok(()) => (
+            StatusCode::OK,
+            [(header::SET_COOKIE, build_clear_cookie(is_https))],
+            Json(serde_json::json!({ "deleted": true })),
+        )
+            .into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
 }

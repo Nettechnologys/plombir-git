@@ -5,6 +5,9 @@ use sea_orm::DatabaseConnection;
 
 use rg_db::ops::org_ops;
 
+use crate::deletion_recovery::{RecoveryPass, WhenBusy};
+use crate::operation_lock::{self, Subject};
+
 /// An organization's display name and description are one-line fields,
 /// `VARCHAR(255)` on MySQL.
 fn check_org_lengths(display_name: Option<&str>, description: Option<&str>) -> Result<()> {
@@ -147,6 +150,9 @@ pub enum OrgDeleteActor {
 /// repository deletion before removing the organization row. Each repository
 /// is individually atomic; if a later one fails, the organization and every
 /// repository not yet retired remain retryable and the request is an error.
+///
+/// A process that dies part-way leaves the claim, and with it the obligation:
+/// `finish_interrupted_org_deletions` takes it up.
 pub async fn delete_org(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -166,6 +172,10 @@ pub async fn delete_org(
         OrgDeleteActor::Owner(_) | OrgDeleteActor::InstanceAdmin => {}
     }
 
+    // Held until the organization is gone or open again, whatever happens to the
+    // request, so that recovery can tell a deletion under way from a dead one.
+    let lock = operation_lock::take(repo_root, Subject::Organization(id)).await?;
+
     // Close the namespace before inventorying it. Two concurrent deletes both
     // passed their gate; this claim is the one statement only one of them can win, and
     // the loser gets the same 404 as a request for an organization that was
@@ -179,10 +189,35 @@ pub async fn delete_org(
     if !org_ops::begin_org_retirement(db, id).await? {
         return Err(crate::error::not_found("organization"));
     }
+    lock.scope(finish_claimed_org_deletion(
+        db,
+        repo_root,
+        blob_storage,
+        oci_storage,
+        id,
+        &org.name,
+        WhenBusy::GiveUp,
+    ))
+    .await
+}
 
+/// Carry the deletion of a claimed organization to one of its two ends: it is
+/// gone with its storage, or it is open again and the error says why.
+async fn finish_claimed_org_deletion(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    id: i64,
+    org_name: &str,
+    when_busy: WhenBusy,
+) -> Result<()> {
     if let Err(error) =
-        retire_org_repositories(db, repo_root, blob_storage, oci_storage, id, &org.name).await
+        retire_org_repositories(db, repo_root, blob_storage, oci_storage, id, org_name).await
     {
+        if when_busy == WhenBusy::KeepTheClaim && operation_lock::is_busy(&error) {
+            return Err(error);
+        }
         // The failure is retryable — the organization and every repository not
         // yet retired are exactly where they were — so the namespace has to
         // reopen with them.
@@ -203,6 +238,88 @@ pub async fn delete_org(
             Err(error)
         }
     }
+}
+
+/// Finish the organization deletions a previous run did not survive: the
+/// organization's side of
+/// [`finish_interrupted_user_deletions`](crate::user::service::finish_interrupted_user_deletions),
+/// on the same terms.
+pub(crate) async fn finish_interrupted_org_deletions(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    pass: &mut RecoveryPass<'_>,
+) -> Result<crate::deletion_recovery::SettledRetirements> {
+    let mut settled = crate::deletion_recovery::SettledRetirements::default();
+    for org in org_ops::list_org_retirements(db).await? {
+        let subject = Subject::Organization(org.id);
+        let Some(lock) = pass.take_claim(subject, &mut settled).await else {
+            continue;
+        };
+        // Read again: whoever held the lock until now may have finished it, and
+        // the database may still be busy with their last commit.
+        match rg_db::read_decided::<rg_db::entities::organization::Entity>(db, org.id).await {
+            Ok(Some(org)) if org.deleted_at.is_some() => {}
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    org_id = org.id,
+                    error = %format!("{error:#}"),
+                    "could not find out whether an interrupted deletion is still wanted; it is \
+                     left claimed for a later pass"
+                );
+                pass.give_up_for_now(subject);
+                settled.failed += 1;
+                continue;
+            }
+        }
+        let finished = lock
+            .scope(finish_claimed_org_deletion(
+                db,
+                repo_root,
+                blob_storage,
+                oci_storage,
+                org.id,
+                &org.name,
+                WhenBusy::KeepTheClaim,
+            ))
+            .await;
+        let Err(error) = finished else {
+            settled.finished += 1;
+            crate::audit::record(
+                db,
+                &crate::audit::AuditActor::none(),
+                "org.delete",
+                Some("org"),
+                Some(org.id),
+                Some(&org.name),
+                None,
+                Some(serde_json::json!({ "finished_after_restart": true })),
+            )
+            .await;
+            continue;
+        };
+        if operation_lock::is_busy(&error) {
+            // One of its repositories is being moved or deleted by somebody
+            // else. The claim stays, for the pass after they are done.
+            settled.retained += 1;
+            continue;
+        }
+        tracing::warn!(
+            org_id = org.id,
+            error = %format!("{error:#}"),
+            "could not finish an organization deletion a previous run did not survive; the \
+             organization is open again and can be deleted anew"
+        );
+        if org_ops::org_is_active(db, org.id).await? {
+            settled.reopened += 1;
+        } else {
+            pass.give_up_for_now(subject);
+            settled.failed += 1;
+        }
+    }
+    Ok(settled)
 }
 
 /// How many times the retirement loop re-reads the organization's repositories
@@ -577,11 +694,11 @@ mod org_retirement_race_tests {
                 uuid::Uuid::new_v4().simple()
             )),
         };
-        let url = format!("sqlite://{}?mode=rwc", temp.path.display());
+        crate::test_support::write_migrated_database(&temp.path).await;
+        let url = format!("sqlite://{}", temp.path.display());
         let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
             .await
             .expect("connect to throwaway database");
-        rg_db::run_migrations(&db).await.expect("run migrations");
         (db, temp)
     }
 

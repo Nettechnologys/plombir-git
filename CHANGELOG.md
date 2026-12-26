@@ -20,6 +20,10 @@ This project records user-facing changes here. The format follows
   run from any branch. The `if:` of a called workflow's root job is read in its
   own file, so `needs.*` is refused there. A key on a calling job that cannot
   be carried over is refused by name; a matrix of calls is not supported.
+- A value with a quote, a `$` or another character that could be code is no
+  longer written into a Python, PowerShell or Node script, nor into a quoted
+  here-document: the job fails before it starts and names the expression to pass
+  through `env:`.
 
 ### Changed
 
@@ -30,9 +34,34 @@ This project records user-facing changes here. The format follows
   first.
 - Pipelines created before the upgrade keep the old reading of `if:` and
   inputs. Finish or cancel them before upgrading, and retry them afterwards.
+- `contains`, `startsWith` and `endsWith` in a workflow ignore case, as on
+  GitHub. An older runner still compares case in the `if:` of a step.
+- `if:` of `actions/cache` and `actions/upload-artifact` may read `matrix.*`,
+  directly or through `env:`, and each variant decides for itself. A condition
+  that cannot be read is an error, no longer a missing cache.
+- Stop every server of the previous version before `migrate`. On PostgreSQL and
+  MySQL the migration of registry tags locks their tables while it runs.
+- Repositories cannot be moved or deleted while another such operation is at
+  work on them, in any process that shares the storage. On a file system
+  without file locks run a single server; see `deploy/README.md`.
 
 ### Fixed
 
+- A repository transfer, rename or deletion, and the deletion of an account or
+  organization, that is cut short by a crash, a lost client or a lost database
+  is finished or undone by the next start, and never moves files on a guess.
+- A migration that was interrupted, on any database, runs again to its end, and
+  refuses a table, column or index of the same name that is something else.
+- A NUL character, or a name longer than its column, answers `400` instead of
+  `500` on PostgreSQL and MySQL.
+- LFS pointers are read as git-lfs reads them. A fork copies only the objects
+  its history names, is held to the storage budget by them, and is refused with
+  `409` when the source has lost one.
+- Removing unused LFS objects no longer races with a commit or a fork that
+  needs them: an edit that points at an object being removed answers `409`, and
+  a fork appears only once it has all of its objects.
+- A job with `always()` or `failure()` may take its matrix from the output of a
+  job it needs.
 - `always()`, `!cancelled()`, `failure()` and `cancelled()` are accepted in the
   `if:` of a workflow job without `needs`, and answered as on GitHub.
 - The startup recovery pass no longer deletes a live repository whose path is

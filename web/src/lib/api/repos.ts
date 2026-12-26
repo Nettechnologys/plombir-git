@@ -6,6 +6,7 @@ import {
   withApiBase,
   type PaginatedResponse,
 } from './_base.svelte';
+import { NO_TIMEOUT } from './timeouts';
 import { repoPath, repoOwnerPath } from './repoPath';
 import type { FileDiff, PrDiff } from './pulls';
 
@@ -204,6 +205,8 @@ export const repos = {
     request<RepositoryDetail>(`${repoPath(owner, name)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
+      // A new name moves the repository's storage.
+      ...(patch.name === undefined ? {} : { timeoutMs: NO_TIMEOUT }),
     }),
   create: (opts: {
     name: string;
@@ -341,7 +344,7 @@ export const repos = {
   unwatch: (owner: string, repo: string) =>
     request<{ watch_state: string }>(`${repoPath(owner, repo)}/watch`, { method: 'DELETE' }),
   delete: (owner: string, repo: string) =>
-    request<{ deleted: boolean }>(`${repoPath(owner, repo)}`, { method: 'DELETE' }),
+    request<{ deleted: boolean }>(`${repoPath(owner, repo)}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
   fork: (owner: string, repo: string, opts?: { org?: string }) =>
     request<any>(`${repoPath(owner, repo)}/fork`, {
       method: 'POST',
@@ -350,7 +353,11 @@ export const repos = {
   forks: (owner: string, repo: string, page?: number, perPage?: number) =>
     request<PaginatedResponse<RepositoryFork>>(`${repoPath(owner, repo)}/forks${qs({ page, per_page: perPage })}`),
   transfer: (owner: string, repo: string, newOwner: string) =>
-    request<any>(`${repoPath(owner, repo)}/transfer`, { method: 'POST', body: JSON.stringify({ new_owner: newOwner }) }),
+    request<any>(`${repoPath(owner, repo)}/transfer`, {
+      method: 'POST',
+      body: JSON.stringify({ new_owner: newOwner }),
+      timeoutMs: NO_TIMEOUT,
+    }),
   createCommitStatus: (owner: string, repo: string, sha: string, data: { state: string; context: string; description?: string; target_url?: string }) =>
     request<any>(`${repoPath(owner, repo)}/statuses/${sha}`, {
       method: 'POST',

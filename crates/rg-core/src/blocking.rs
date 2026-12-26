@@ -224,7 +224,7 @@ mod tests {
             (
                 review,
                 "apply_suggestions",
-                1,
+                2,
                 &["blob_size", "run", "update_files_in_commit"] as &[&str],
             ),
             (

@@ -12,6 +12,7 @@
 //! ```
 
 pub mod contention;
+mod decided;
 pub mod entities;
 #[cfg(test)]
 mod entity_schema_guard;
@@ -31,6 +32,7 @@ pub mod test_support;
 pub mod token_digest;
 pub mod user_grants;
 
+pub use decided::read_decided;
 pub use token_digest::token_digest;
 
 // The schema history lives in `rg-db-migration`, below this crate, so an edit

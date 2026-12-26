@@ -2368,7 +2368,7 @@ async fn commit_author(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
         (status = 404, description = "Not found", body = serde_json::Value),
-        (status = 409, description = "Conflict (SHA mismatch)", body = serde_json::Value),
+        (status = 409, description = "Conflict (SHA mismatch, or the file is a pointer to an LFS object that is being removed)", body = serde_json::Value),
         (status = 413, description = "File content exceeds the API limit", body = serde_json::Value),
     ),
 )]
@@ -2381,6 +2381,11 @@ pub async fn create_or_update_file(
     }: RepoWrite,
     Json(req): Json<CreateOrUpdateFileRequest>,
 ) -> impl IntoResponse {
+    // The body of this route may carry a NUL, in the file (see `crate::nul`);
+    // the message is text like any other.
+    if req.message.contains('\0') {
+        return AppError::bad_request(crate::nul::REFUSAL).into_response();
+    }
     // Validate owner/repo
     if let Err(e) = rg_core::platform::validate_repo_path(&owner) {
         return AppError::bad_request(e.to_string()).into_response();

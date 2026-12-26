@@ -337,3 +337,7 @@ mod remembered_session_tests;
 mod git_staged_authorization_tests;
 
 mod request_cancellation_tests;
+
+mod interrupted_operation_tests;
+
+mod repository_name_key_tests;

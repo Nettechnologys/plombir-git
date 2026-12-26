@@ -140,7 +140,7 @@ for (const clientPath of clientPaths) {
     failures.push(`${name} must expose repos.watchStatus with the backend watch-state union`);
   }
 
-  if (!/delete:\s*\([^)]*\)\s*=>\s*\n?\s*request<\{\s*deleted:\s*boolean\s*\}>\(`\$\{repoPath\(owner, repo\)\}`,\s*\{\s*method:\s*'DELETE'\s*\}/.test(source)) {
+  if (!/delete:\s*\([^)]*\)\s*=>\s*\n?\s*request<\{\s*deleted:\s*boolean\s*\}>\(`\$\{repoPath\(owner, repo\)\}`,\s*\{\s*method:\s*'DELETE'\s*(?:,\s*timeoutMs:\s*NO_TIMEOUT\s*)?\}/.test(source)) {
     failures.push(`${name} must model repo delete as the backend JSON deleted envelope`);
   }
 

@@ -129,6 +129,20 @@ impl BlobStorageError {
             source,
         }
     }
+
+    /// Whether a file or directory was not there when it was reached for.
+    fn is_gone(&self) -> bool {
+        matches!(self, Self::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+    }
+}
+
+/// `result`, or nothing when what it is about is not there any more.
+fn unless_gone<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// `map_err` adaptor for the sites that only have a raw io error to convert.
@@ -307,7 +321,7 @@ impl LocalBlobStorage {
             dst.flush().await.map_err(&staged)?;
             dst.sync_all().await.map_err(&staged)?;
             drop(dst);
-            tokio::fs::rename(&temporary, &destination)
+            crate::operation_lock::rename(&temporary, &destination)
                 .await
                 .map_err(io_at("blob file", &destination))?;
             self.metadata(key).await
@@ -362,7 +376,7 @@ impl LocalBlobStorage {
         // starting beside this one is enough — and losing the sibling costs
         // only the link, never the bytes, so a failed rename takes the copy
         // path instead of failing the write.
-        if let Err(error) = tokio::fs::rename(&temporary, &destination).await {
+        if let Err(error) = crate::operation_lock::rename(&temporary, &destination).await {
             tracing::debug!(
                 path = %temporary.display(),
                 error = %error,
@@ -402,7 +416,14 @@ impl LocalBlobStorage {
             }
             Err(error) => return Err(BlobStorageError::io("blob file", &path, error)),
         };
-        self.ensure_canonical_under_root(&path).await?;
+        if let Err(error) = self.ensure_canonical_under_root(&path).await {
+            // Deleted since it was looked at.
+            return Err(if error.is_gone() {
+                BlobStorageError::NotFound(key.clone())
+            } else {
+                error
+            });
+        }
         Ok(BlobMetadata {
             key: key.clone(),
             size: metadata.len(),
@@ -442,7 +463,10 @@ impl LocalBlobStorage {
         let source_path = self.lexical_path(source);
         let metadata = match tokio::fs::symlink_metadata(&source_path).await {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::deletion_recovery::remove_emptied_staging(&source_path).await;
+                return Ok(false);
+            }
             Err(error) => return Err(BlobStorageError::io("blob prefix", &source_path, error)),
         };
         if metadata.file_type().is_symlink() {
@@ -470,9 +494,15 @@ impl LocalBlobStorage {
             ));
         }
 
-        tokio::fs::rename(&source_path, &destination_path)
-            .await
-            .map_err(io_at("blob prefix", &source_path))?;
+        let moved = crate::operation_lock::rename(&source_path, &destination_path).await;
+        // The one it left, or the one that was made for it in vain.
+        let vacated = if moved.is_ok() {
+            &source_path
+        } else {
+            &destination_path
+        };
+        crate::deletion_recovery::remove_emptied_staging(vacated).await;
+        moved.map_err(io_at("blob prefix", &source_path))?;
         Ok(true)
     }
 
@@ -480,7 +510,10 @@ impl LocalBlobStorage {
         let path = self.lexical_path(prefix);
         let metadata = match tokio::fs::symlink_metadata(&path).await {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::deletion_recovery::remove_emptied_staging(&path).await;
+                return Ok(false);
+            }
             Err(error) => return Err(BlobStorageError::io("blob prefix", &path, error)),
         };
         if metadata.file_type().is_symlink() {
@@ -492,16 +525,17 @@ impl LocalBlobStorage {
         }
         self.ensure_canonical_under_root(&path).await?;
         if metadata.is_dir() {
-            tokio::fs::remove_dir_all(&path)
+            crate::operation_lock::remove_dir_all(&path)
                 .await
                 .map_err(io_at("blob prefix", &path))?;
         } else if metadata.is_file() {
-            tokio::fs::remove_file(&path)
+            crate::operation_lock::remove_file(&path)
                 .await
                 .map_err(io_at("blob prefix", &path))?;
         } else {
             return Err(BlobStorageError::NotFound(prefix.clone()));
         }
+        crate::deletion_recovery::remove_emptied_staging(&path).await;
         Ok(true)
     }
 }
@@ -529,7 +563,7 @@ impl BlobStorage for LocalBlobStorage {
                 file.flush().await.map_err(&staged)?;
                 file.sync_all().await.map_err(&staged)?;
                 drop(file);
-                tokio::fs::rename(&temporary, &destination)
+                crate::operation_lock::rename(&temporary, &destination)
                     .await
                     .map_err(io_at("blob file", &destination))?;
                 self.metadata_checked(key).await
@@ -582,11 +616,18 @@ impl BlobStorage for LocalBlobStorage {
             let path = self.lexical_path(key);
             match tokio::fs::metadata(&path).await {
                 Ok(metadata) if metadata.is_file() => {
-                    self.ensure_canonical_under_root(&path).await?;
-                    tokio::fs::remove_file(&path)
-                        .await
-                        .map_err(io_at("blob file", &path))?;
-                    Ok(true)
+                    let removed = match self.ensure_canonical_under_root(&path).await {
+                        Ok(()) => crate::operation_lock::remove_file(&path)
+                            .await
+                            .map_err(io_at("blob file", &path)),
+                        Err(error) => Err(error),
+                    };
+                    match removed {
+                        Ok(()) => Ok(true),
+                        // Somebody else deleted it since it was looked at.
+                        Err(error) if error.is_gone() => Ok(false),
+                        Err(error) => Err(error),
+                    }
                 }
                 Ok(_) => Err(BlobStorageError::NotFound(key.clone())),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -723,6 +764,8 @@ fn temporary_sibling(destination: &Path) -> PathBuf {
     destination.with_file_name(crate::staging::blob_write_spool_name(name, Uuid::new_v4()))
 }
 
+/// Every file under `start`. One that is deleted while this looks is not there,
+/// whichever of the two came first.
 fn collect_local_metadata(root: &Path, start: &Path) -> Result<Vec<BlobMetadata>> {
     let canonical_root = root
         .canonicalize()
@@ -732,12 +775,18 @@ fn collect_local_metadata(root: &Path, start: &Path) -> Result<Vec<BlobMetadata>
 
     while let Some(path) = pending.pop() {
         let entry_error = io_at("blob inventory entry", &path);
-        let metadata = std::fs::symlink_metadata(&path).map_err(&entry_error)?;
+        let Some(metadata) = unless_gone(std::fs::symlink_metadata(&path)).map_err(&entry_error)?
+        else {
+            continue;
+        };
         if metadata.file_type().is_symlink() {
             continue;
         }
         if metadata.is_dir() {
-            for entry in std::fs::read_dir(&path).map_err(&entry_error)? {
+            let Some(entries) = unless_gone(std::fs::read_dir(&path)).map_err(&entry_error)? else {
+                continue;
+            };
+            for entry in entries {
                 pending.push(entry.map_err(&entry_error)?.path());
             }
             continue;
@@ -746,7 +795,9 @@ fn collect_local_metadata(root: &Path, start: &Path) -> Result<Vec<BlobMetadata>
             continue;
         }
 
-        let canonical = path.canonicalize().map_err(&entry_error)?;
+        let Some(canonical) = unless_gone(path.canonicalize()).map_err(&entry_error)? else {
+            continue;
+        };
         if !canonical.starts_with(&canonical_root) {
             return Err(BlobStorageError::OutsideRoot(canonical));
         }
@@ -913,6 +964,98 @@ mod tests {
         assert!(storage.delete_prefix(&artifacts).await.unwrap());
         assert!(storage.list(None).await.unwrap().is_empty());
         assert!(!storage.delete_prefix(&artifacts).await.unwrap());
+    }
+
+    /// Two servers that start together clean up the same leftovers. Whoever comes
+    /// second finds nothing to delete, which is not a failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_deleted_by_several_at_once_is_deleted_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalBlobStorage::new(dir.path());
+        let key = BlobKey::new("_deleted/committed/one").unwrap();
+        for round in 0..100 {
+            storage.put(&key, b"marker").await.unwrap();
+            let racers: Vec<_> = (0..8)
+                .map(|_| {
+                    let (storage, key) = (LocalBlobStorage::new(dir.path()), key.clone());
+                    tokio::spawn(async move { storage.delete(&key).await })
+                })
+                .collect();
+            let mut deleted = 0;
+            for racer in racers {
+                let answer = racer.await.unwrap();
+                deleted += usize::from(answer.unwrap_or_else(|error| {
+                    panic!("round {round}: a file somebody else deleted is an error: {error}")
+                }));
+            }
+            assert_eq!(deleted, 1, "round {round}");
+        }
+    }
+
+    /// The same for reading the leftovers while somebody cleans them up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_listing_outlives_files_deleted_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalBlobStorage::new(dir.path());
+        let prefix = BlobKey::new("_deleted/committed").unwrap();
+        let committed = dir.path().join("_deleted/committed");
+        std::fs::create_dir_all(&committed).unwrap();
+        for round in 0..10 {
+            for file in 0..300 {
+                std::fs::write(committed.join(format!("m{file}")), b"").unwrap();
+            }
+            let doomed = committed.clone();
+            let cleaning = tokio::task::spawn_blocking(move || {
+                for file in 0..300 {
+                    std::fs::remove_file(doomed.join(format!("m{file}"))).unwrap();
+                }
+            });
+            loop {
+                let found = storage.list(Some(&prefix)).await.unwrap_or_else(|error| {
+                    panic!("round {round}: a file deleted meanwhile fails the listing: {error}")
+                });
+                if found.is_empty() {
+                    break;
+                }
+            }
+            cleaning.await.unwrap();
+        }
+    }
+
+    /// Where the bytes of a deleted repository were kept goes with the last of
+    /// them, whether they were destroyed or put back: an empty directory with
+    /// the name of a deletion is listed to the operator as bytes left behind.
+    #[tokio::test]
+    async fn the_staging_directory_of_a_deletion_goes_with_its_last_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalBlobStorage::new(dir.path());
+        let deletion = "_deleted/repositories/7/0123456789abcdef0123456789abcdef";
+        let staging = dir.path().join(deletion);
+        let kinds = ["packages/alice/demo", "artifacts/jobs/9"].map(|live| {
+            (
+                BlobKey::new(live).unwrap(),
+                BlobKey::new(format!("{deletion}/{live}")).unwrap(),
+            )
+        });
+        for destroys in [true, false] {
+            for (live, staged) in &kinds {
+                let file = BlobKey::new(format!("{live}/file")).unwrap();
+                storage.put(&file, b"bytes").await.unwrap();
+                assert!(storage.move_prefix(live, staged).await.unwrap());
+            }
+            for (left, (live, staged)) in kinds.iter().enumerate().rev() {
+                assert!(if destroys {
+                    storage.delete_prefix(staged).await.unwrap()
+                } else {
+                    storage.move_prefix(staged, live).await.unwrap()
+                });
+                assert_eq!(
+                    staging.exists(),
+                    left > 0,
+                    "destroys: {destroys}, {left} left: the staging directory"
+                );
+            }
+        }
     }
 
     /// A shared copy is the same inode under a second name — and stays the

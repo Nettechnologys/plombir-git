@@ -25,6 +25,18 @@ fn git_output(args: &[&str], cwd: &std::path::Path) -> String {
 /// replacing it with `replacement`, apply it, and return the file as the new
 /// commit has it.
 async fn apply_replacement(original: &str, replacement: &str) -> String {
+    try_replacement(original, replacement, None)
+        .await
+        .expect("apply the suggestion")
+}
+
+/// [`apply_replacement`] in a repository that is just removing the LFS object
+/// `being_removed`.
+async fn try_replacement(
+    original: &str,
+    replacement: &str,
+    being_removed: Option<&str>,
+) -> anyhow::Result<String> {
     let directory = tempfile::tempdir().expect("temp dir");
     let db = crate::common::migrated_sqlite(&directory.path().join("test.db"), 2).await;
     let repo_root = directory.path().join("repos");
@@ -41,6 +53,24 @@ async fn apply_replacement(original: &str, replacement: &str) -> String {
         rg_core::repo::service::create_repo(&db, user.id, "sample", None, false, &repo_root, None)
             .await
             .expect("create the repository");
+    if let Some(oid) = being_removed {
+        rg_db::ops::lfs_object_ops::create(
+            &db,
+            rg_db::entities::lfs_object::ActiveModel {
+                id: sea_orm::NotSet,
+                repo_id: Set(repo.id),
+                oid: Set(oid.to_string()),
+                size: Set(1),
+                uploaded: Set(true),
+                created_at: Set(chrono::Utc::now() - chrono::Duration::days(2)),
+                publisher_token: Set(Some("removal".to_string())),
+                publisher_since: Set(Some(chrono::Utc::now())),
+                last_claimed_at: Set(None),
+            },
+        )
+        .await
+        .expect("record an object under a removal's lease");
+    }
 
     let worktree = tempfile::tempdir().expect("create the author's worktree");
     let path = worktree.path();
@@ -118,8 +148,18 @@ async fn apply_replacement(original: &str, replacement: &str) -> String {
     let applied = rg_core::review::service::apply_suggestion(
         &db, &repo_root, &repo, "reviewer", &pr, comment.id, &user,
     )
-    .await
-    .expect("apply the suggestion");
+    .await;
+    let applied = match applied {
+        Ok(applied) => applied,
+        Err(error) => {
+            assert_eq!(
+                git_output(&["rev-parse", "main"], &bare).trim(),
+                pr.head_sha.as_deref().unwrap(),
+                "a refused suggestion moved the branch"
+            );
+            return Err(error);
+        }
+    };
     let stored = rg_db::entities::review_comment::Entity::find_by_id(comment.id)
         .one(&db)
         .await
@@ -127,10 +167,31 @@ async fn apply_replacement(original: &str, replacement: &str) -> String {
         .expect("the suggestion row still exists");
     assert!(stored.suggestion_applied_at.is_some());
 
-    git_output(
+    Ok(git_output(
         &["show", &format!("{}:notes.txt", applied.commit_sha)],
         &bare,
-    )
+    ))
+}
+
+/// card_a4d189b0974c: a suggestion can turn a file into a pointer, or point
+/// one elsewhere. An object that is just being removed must not get a name on
+/// a branch that way either.
+#[tokio::test]
+async fn a_suggestion_does_not_name_an_lfs_object_that_is_being_removed() {
+    let oid = "a".repeat(64);
+    let original = format!(
+        "oid sha256:{}\nsize 1\nhttps://git-lfs.github.com/spec/v1\n",
+        "b".repeat(64)
+    );
+    let replacement = format!("oid sha256:{oid}");
+
+    let error = try_replacement(&original, &replacement, Some(&oid))
+        .await
+        .expect_err("the object is being removed");
+    assert!(error.is::<rg_core::error::Conflict>(), "{error:#}");
+
+    let applied = apply_replacement(&original, &replacement).await;
+    assert!(applied.starts_with(&replacement), "{applied}");
 }
 
 #[tokio::test]

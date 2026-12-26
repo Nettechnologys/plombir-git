@@ -2316,6 +2316,7 @@
       "access": "RepoAdmin",
       "handler": "api::lfs_storage::list_objects",
       "testedIn": [
+        "rust",
         "web",
         "browser"
       ],
@@ -20983,6 +20984,7 @@
               "handler": "api::lfs_storage::list_objects",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }
@@ -21041,6 +21043,7 @@
               "handler": "api::lfs_storage::list_objects",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "browser"
               ],
@@ -21082,6 +21085,7 @@
               "handler": "api::lfs_storage::list_objects",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }
