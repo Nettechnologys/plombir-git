@@ -276,6 +276,19 @@ pub async fn delete_manifest_by_digest(
     digest: &str,
 ) -> Result<ManifestDeleteOutcome, DbErr> {
     let transaction = db.begin().await?;
+    if transaction.get_database_backend() == DatabaseBackend::Sqlite {
+        // Take the write lock before the first read. A transaction that has
+        // read is refused it at once while anyone else writes, whatever
+        // `busy_timeout` says (see `crate::contention`).
+        oci_repository::Entity::update_many()
+            .col_expr(
+                oci_repository::Column::UpdatedAt,
+                Expr::col(oci_repository::Column::UpdatedAt).into(),
+            )
+            .filter(oci_repository::Column::Id.eq(oci_repo_id))
+            .exec(&transaction)
+            .await?;
+    }
     let Some(manifest) = oci_manifest::Entity::find()
         .filter(oci_manifest::Column::OciRepositoryId.eq(oci_repo_id))
         .filter(oci_manifest::Column::Digest.eq(digest))

@@ -42,6 +42,8 @@ This project records user-facing changes here. The format follows
 - A merge, auto-merge, merge-queue request or HTTP push now runs to completion
   when the client disconnects, so CI, webhooks and notifications are no longer
   lost.
+- On SQLite, a webhook that was sent while something else wrote to the database
+  no longer goes missing from the list of deliveries.
 - `restore-db` checks the backup before it touches the database: a file that is
   damaged, belongs to another program or was written by a newer version is
   refused and nothing changes. The replaced database is kept beside the new one
