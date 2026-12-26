@@ -53,14 +53,31 @@ where
 {
     let table = table.into_iden();
     let index = index.name(name).table(table.clone()).to_owned();
-    let table = table.to_string();
-    let Some(found) = index_definition(manager, &table, name).await? else {
-        return manager.create_index(index).await;
+    if has_this_index(manager, &table.to_string(), name, &index).await? {
+        return Ok(());
+    }
+    manager.create_index(index).await
+}
+
+/// Whether `table` already has `index` under `name`, as defined here. An index
+/// of that name with another definition is an error.
+///
+/// A migration of several tables asks for all of them before it changes the
+/// first: MySQL would keep the changes made before a refusal.
+pub(super) async fn has_this_index(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    name: &str,
+    index: &IndexCreateStatement,
+) -> Result<bool, DbErr> {
+    let Some(found) = index_definition(manager, table, name).await? else {
+        return Ok(false);
     };
+    let index = index.clone().name(name).table(Alias::new(table)).to_owned();
     let wanted = index_shape(&manager.get_database_backend().build(&index).sql);
     let found = index_shape(&found);
     if found == wanted {
-        return Ok(());
+        return Ok(true);
     }
     Err(taken(
         &format!("index `{name}` on `{table}`"),

@@ -17,7 +17,7 @@
 use sea_orm::{ConnectionTrait, DatabaseBackend};
 use sea_orm_migration::prelude::*;
 
-use super::resumable::{create_index_if_absent, has_column_with};
+use super::resumable::{create_index_if_absent, has_column_with, has_this_index};
 
 /// The three tables, each with the name of its index.
 const TABLES: [(&str, &str); 3] = [
@@ -43,6 +43,13 @@ impl MigrationTrait for Migration {
             .big_integer()
             .null()
             .to_owned();
+        let on_column = Index::create().col(Alias::new(COLUMN)).to_owned();
+        // Every table is looked at before the first one is changed: a refusal
+        // leaves the database as it was.
+        for (table, index) in TABLES {
+            has_column_with(manager, table, &column, Some(AUTHOR)).await?;
+            has_this_index(manager, table, index, &on_column).await?;
+        }
         for (table, index) in TABLES {
             if !has_column_with(manager, table, &column, Some(AUTHOR)).await? {
                 let add = match manager.get_database_backend() {
@@ -58,13 +65,7 @@ impl MigrationTrait for Migration {
                 };
                 manager.get_connection().execute_unprepared(&add).await?;
             }
-            create_index_if_absent(
-                manager,
-                Alias::new(table),
-                index,
-                Index::create().col(Alias::new(COLUMN)).to_owned(),
-            )
-            .await?;
+            create_index_if_absent(manager, Alias::new(table), index, on_column.clone()).await?;
         }
         Ok(())
     }
