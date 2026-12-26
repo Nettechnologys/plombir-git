@@ -308,7 +308,11 @@ async fn gem_pushes_installs_and_yanks() {
             ),
         );
         gem_ok(&["build", &format!("{name}.gemspec")]);
-        gem_ok(&["push", &format!("{name}-1.0.0.gem"), "--host", &registry]);
+        let built = format!("{name}-1.0.0.gem");
+        gem_ok(&["push", &built, "--host", &registry]);
+        // `gem install` takes a gem lying in its directory before it asks any
+        // registry, a yanked one as well.
+        std::fs::remove_file(sandbox.path().join(built)).unwrap();
     }
     // `--source` is spelled the way the web interface shows it, without a slash
     // at the end; the public registry is left out.
