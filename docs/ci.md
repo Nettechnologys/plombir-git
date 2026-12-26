@@ -231,7 +231,8 @@ nothing is left out of the pipeline.
 
 Exported into the job's environment. Names must look like `[A-Za-z_][A-Za-z0-9_]*`;
 a name that does not is refused when the pipeline is created. A name the runner
-sets itself (`CI`, `CI_*`) is ignored, and the job log says which ones.
+sets itself (`CI`, `CI_*`, `PLOMBIR_GIT`, `PLOMBIR_GIT_DOLLAR`) is ignored, and
+the job log says which ones.
 
 A job that runs in a container gets its variables through the runner's own
 `docker` client, which runs on the host. Names that would reconfigure that

@@ -1492,9 +1492,8 @@ async fn first_pending_job(
     db: &DatabaseConnection,
     repo_id: i64,
     runner_labels: &[String],
-    accept: impl Fn(&pipeline_job::Model) -> bool,
+    accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
-    let mut declined = None;
     // Keep the capability boundary in the database query. Apart from being the
     // narrowest place to enforce it, this prevents another repository's backlog
     // from turning every poll into an instance-wide scan.
@@ -1502,6 +1501,45 @@ async fn first_pending_job(
         .all(db)
         .await
         .context("db: find pending jobs")?;
+    first_runnable(db, candidates, runner_labels, accept).await
+}
+
+/// How many pending jobs [`next_pending_job`] reads: a poll that passes a job
+/// over costs one bounded query more, however long the queue is.
+const PENDING_JOBS_LOOKED_PAST: u64 = 100;
+
+/// The first job after `after` — one the runner was just found unable to run —
+/// that `runner_labels` cover and `accept` takes, in the order of the queue.
+/// `accept` is asked only about jobs that could run now.
+///
+/// It looks at the next [`PENDING_JOBS_LOOKED_PAST`] pending jobs and no
+/// further. Like every pick this is a candidate: the claim decides who gets it.
+pub async fn next_pending_job(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    runner_labels: &[String],
+    after: i64,
+    accept: impl FnMut(&pipeline_job::Model) -> bool,
+) -> Result<Option<pipeline_job::Model>> {
+    let candidates = pending_jobs_after_query(repo_id, after)
+        .all(db)
+        .await
+        .context("db: find the pending jobs behind one")?;
+    Ok(first_runnable(db, candidates, runner_labels, accept)
+        .await?
+        .0)
+}
+
+/// The first of `candidates`, which are in the order of the queue, that may run
+/// now, that `runner_labels` cover and `accept` takes, and the first such one
+/// it turned down.
+async fn first_runnable(
+    db: &DatabaseConnection,
+    candidates: Vec<pipeline_job::Model>,
+    runner_labels: &[String],
+    mut accept: impl FnMut(&pipeline_job::Model) -> bool,
+) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
+    let mut declined = None;
     if candidates.is_empty() {
         return Ok((None, None));
     }
@@ -1589,6 +1627,14 @@ pub(crate) fn pending_jobs_query(repo_id: i64) -> Select<pipeline_job::Entity> {
     active_pending_jobs_query(repo_id)
         .filter(pipeline_job::Column::DeferredMatrix.is_null())
         .filter(pipeline_job::Column::DeferredCondition.is_null())
+}
+
+/// The [`PENDING_JOBS_LOOKED_PAST`] jobs of [`pending_jobs_query`] behind the
+/// job `after`.
+pub(crate) fn pending_jobs_after_query(repo_id: i64, after: i64) -> Select<pipeline_job::Entity> {
+    pending_jobs_query(repo_id)
+        .filter(pipeline_job::Column::Id.gt(after))
+        .limit(PENDING_JOBS_LOOKED_PAST)
 }
 
 /// [`pending_jobs_query`] with the matrix placeholders and held jobs still in
@@ -1795,6 +1841,68 @@ mod job_tag_matching_tests {
             None,
             "a job was handed out from a pipeline that is no longer running"
         );
+    }
+
+    /// card_201c1acaec2e: past a job a runner cannot run, the next one it can
+    /// is found in the order of the queue, by the same rules as the first, and
+    /// without reading the whole queue.
+    #[tokio::test]
+    async fn the_next_job_is_looked_for_in_order_and_not_without_end() {
+        let (db, first) = setup_with_job(None).await;
+        let stage_id = get_job(&db, first).await.unwrap().unwrap().stage_id;
+        let add = |name: String, tags: Option<&'static str>| {
+            let db = &db;
+            async move {
+                create_job(
+                    db, stage_id, &name, "echo", None, tags, None, None, None, None, false, None,
+                    None, None,
+                )
+                .await
+                .expect("create job")
+                .id
+            }
+        };
+        let tagged = add("tagged".into(), Some(r#"["gpu"]"#)).await;
+        let mut old = Vec::new();
+        for index in 0..PENDING_JOBS_LOOKED_PAST - 2 {
+            old.push(add(format!("new-only-{index}"), None).await);
+        }
+        let within = add("within".into(), None).await;
+        let beyond = add("beyond".into(), None).await;
+
+        let next = |after: i64, refused: Vec<i64>| {
+            let db = &db;
+            async move {
+                let mut asked = Vec::new();
+                let job = next_pending_job(db, 1, &[], after, |job| {
+                    asked.push(job.id);
+                    !refused.contains(&job.id)
+                })
+                .await
+                .expect("look past a job")
+                .map(|job| job.id);
+                (job, asked)
+            }
+        };
+
+        let (job, asked) = next(first, Vec::new()).await;
+        assert_eq!(job, Some(old[0]), "the oldest one behind it");
+        assert!(!asked.contains(&tagged), "its labels are not the runner's");
+
+        let (job, asked) = next(first, old.clone()).await;
+        assert_eq!(job, Some(within));
+        assert_eq!(asked.len(), old.len() + 1);
+
+        let mut refused = old.clone();
+        refused.push(within);
+        let (job, _) = next(first, refused).await;
+        assert_eq!(job, None, "`beyond` is past the bound");
+        assert_eq!(next(within, Vec::new()).await.0, Some(beyond));
+
+        let other_repository = next_pending_job(&db, 2, &[], first, |_| true)
+            .await
+            .expect("look in another repository");
+        assert!(other_repository.is_none());
     }
 
     #[tokio::test]

@@ -176,6 +176,11 @@ pub struct JobConfig {
     #[serde(skip)]
     pub(crate) needs_of_caller: bool,
 
+    /// The [`Self::variables`] that hold an input of the workflow: text, in
+    /// which no `${NAME}` is a reference.
+    #[serde(skip)]
+    pub(crate) input_variables: std::collections::BTreeSet<String>,
+
     /// An Actions job's `strategy.matrix`, `include` and `exclude` and all. A
     /// native job keeps its plain product in [`Self::matrix`]. One that reads
     /// a needed job's outputs is expanded only once the stage it is in is

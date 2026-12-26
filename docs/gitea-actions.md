@@ -526,6 +526,10 @@ jobs:
 are refused as a pair: both become the same `INPUT_*` variable, and one would
 quietly win.
 
+An input is text, not a piece of the workflow: `${DEPLOY_KEY}` typed into the
+form reaches the job as those characters, and never as the secret of that name.
+See [Values are text](#values-are-text).
+
 ## Jobs
 
 | Key | Type | Meaning |
@@ -786,6 +790,11 @@ built before the step model would run a job's steps as one script and drop
 every step policy, so the server never hands it a job of steps: its poll is
 answered `426` naming the job, and the job waits for an upgraded runner.
 Native `.plombir-git-ci.yml` jobs run on either.
+
+A runner too old for one job is handed the next one it can run, in the order of
+the queue; `426` is its answer only when there is none among the 100 pending
+jobs behind the first. An agent run's job is the exception: a runner that cannot
+start its egress proxy is answered `426` as soon as it is that job's turn.
 
 ## Outputs
 
@@ -1220,6 +1229,34 @@ environment variable of the same name are two different contexts.
 Any unsupported expression fails the workflow, naming the site and the
 expression — including a `${{` that is never closed.
 
+### Values are text
+
+What an expression reads — an input, a `vars.*` value, a `matrix.*` value, an
+output of a step or of a needed job, the name of a branch — is put into `env:`,
+`working-directory` and a service's fields once and as it is: a `${NAME}` inside
+it is not read as a variable of the job.
+
+A `run:` is a script. `${{ inputs.NAME }}` and `${{ matrix.NAME }}` are read there
+from the environment by the shell, but an output — `steps.*`, `needs.*` — and a
+`vars.*` value are written into the script itself, as on GitHub: one that
+somebody else may have shaped belongs in the step's `env:`.
+
+Every job has the variable `PLOMBIR_GIT_DOLLAR`, which is a `$`: it is how such
+a value travels to the runner. The name is the runner's own: a workflow that
+sets it — in an `env:` of any level or as a matrix key — or reads
+`env.PLOMBIR_GIT_DOLLAR` is refused. A new secret or repository variable cannot
+take it, and one stored before it was reserved does not replace it. In the `key`
+of `actions/cache` a `$` of an input, a `vars.*` value, a `matrix.*` value or a
+branch name is written `%24`, and a `%` is written `%25`, whether the key reads
+the value itself or through `env.*`.
+
+An output is put into its field by the runner, and `plombir-git-runner` keeps it
+text from runner protocol 8. An older runner is not handed a job whose `env:` or
+`working-directory` takes `steps.<id>.outputs.*` or `needs.<job>.outputs.*`
+and takes the next job it can run instead; with none behind it, its poll is
+answered `426`, naming the job. The job waits for a newer runner, and its log
+says which one to upgrade.
+
 ## Variables (`vars.*`)
 
 `${{ vars.NAME }}` is a configuration variable of the repository, or of the
@@ -1233,10 +1270,11 @@ They are set by a repository's administrators under **Settings → CI
 variables** (`PUT /api/v1/repos/{owner}/{name}/actions/variables/{NAME}`) and
 by an organization's administrators on the organization page
 (`PUT /api/v1/orgs/{name}/actions/variables/{NAME}`). A name is
-`[A-Z_][A-Z0-9_]*`, at most 100 characters, and does not start with `GITHUB_`;
-`vars.region` and `vars.REGION` are the same variable. A value holds 1 to
-49 152 bytes, is shown back to the administrators who set it, and is printed by
-a job like any other text — a credential belongs in a [secret](ci.md#secrets-and-workload-identity).
+`[A-Z_][A-Z0-9_]*`, at most 100 characters, does not start with `GITHUB_` and
+is not `PLOMBIR_GIT_DOLLAR`; `vars.region` and `vars.REGION` are the same
+variable. A value holds 1 to 49 152 bytes, is shown back to the administrators
+who set it, and is printed by a job like any other text — a credential belongs
+in a [secret](ci.md#secrets-and-workload-identity).
 
 The values are filled in when the workflow is read, as if its author had
 written them:
@@ -1254,7 +1292,9 @@ jobs:
 ```
 
 - in text — `run:`, `env:`, `with:`, `runs-on`, `container`, `services` — the
-  value as written; a name nobody set is empty;
+  value as written; a name nobody set is empty, and a `${NAME}` in the value is
+  no reference to a variable or a secret of the job
+  (see [Values are text](#values-are-text));
 - inside an expression or an `if:` — a string literal, so a value never becomes
   operators of the condition;
 - a value that holds `${{` is refused when a workflow reads it: here it would

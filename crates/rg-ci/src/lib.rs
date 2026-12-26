@@ -1576,17 +1576,36 @@ async fn create_variant_jobs(
                 name.escape_debug()
             )));
         }
+        // The workflow is refused for its `env:` when it is read; a key of a
+        // matrix is a variable too, and may be one a job left.
+        if job_config.steps.is_some()
+            && variant
+                .variables
+                .contains_key(rg_process::ci_steps::DOLLAR_PLACEHOLDER)
+        {
+            return Err(rg_core::error::invalid_request(format!(
+                "job '{}' sets the variable '{}': {RESERVED_DOLLAR}",
+                variant.name,
+                rg_process::ci_steps::DOLLAR_PLACEHOLDER
+            )));
+        }
         let tags_json = fields
             .tags
             .as_ref()
             .map(serde_json::to_string)
             .transpose()
             .context("serialize job tags")?;
-        let variables_json = if variant.variables.is_empty() {
+        let data = JobData::of(rows, job_config, &variant)?;
+        let variables = data.variables(&variant.variables);
+        let variables_json = if variables.is_empty() {
             None
         } else {
-            Some(serde_json::to_string(&variant.variables)?)
+            Some(serde_json::to_string(&variables)?)
         };
+        let cache_key = job_config
+            .cache
+            .as_ref()
+            .map(|cache| data.cache_key(&cache.key));
         // A path that was a template is this variant's (`out-linux`); both
         // runners check it stays inside the workspace before they touch it.
         let cache_paths_json = job_config
@@ -1637,7 +1656,7 @@ async fn create_variant_jobs(
             fields.image.as_deref(),
             tags_json.as_deref(),
             variables_json.as_deref(),
-            job_config.cache.as_ref().map(|cache| cache.key.as_str()),
+            cache_key.as_deref(),
             cache_paths_json.as_deref(),
             artifacts_json.as_deref(),
             fields
@@ -1672,7 +1691,7 @@ async fn create_variant_jobs(
             rg_db::ops::pipeline_step_ops::set_job_context(
                 tx,
                 job.id,
-                &serde_json::to_string(context).context("serialize job context")?,
+                &serde_json::to_string(&data.context(context)).context("serialize job context")?,
             )
             .await?;
         }
@@ -1690,7 +1709,7 @@ async fn create_variant_jobs(
                 .cloned()
                 .map(|mut step| {
                     step.name = step_label(&step.name, &context);
-                    step
+                    data.step(step)
                 })
                 .collect::<Vec<_>>();
             let names = steps
@@ -1721,8 +1740,7 @@ async fn create_variant_jobs(
         // The job's own `if:` and that of every call it came through, each
         // answered now or kept for when the jobs it asks about have finished.
         let needs = condition_needs(job_config);
-        let condition_context =
-            job_condition_context(rows, &variant.variables, &variant.coordinates);
+        let condition_context = job_condition_context(rows, &variant.texts(), &variant.coordinates);
         let own =
             condition_when_written(job_config.condition.as_deref(), &needs, &condition_context)?;
         let call_context = job_condition_context(rows, &Default::default(), &Default::default());
@@ -1789,6 +1807,346 @@ async fn create_variant_jobs(
     Ok(())
 }
 
+/// `value` as a cache key holds it. Both runners fill a key in one variable
+/// after another, `$NAME` as well as `${NAME}`, and would read the `$` of one
+/// value as the start of the next name. A key only has to tell one cache from
+/// another, so the `$` is spelt `%24` — and a `%` `%25`, for two values never
+/// to give one key.
+pub(crate) fn cache_key_text(value: &str) -> String {
+    value.replace('%', "%25").replace('$', "%24")
+}
+
+/// The marks of [`seal_text`] as [`cache_key_text`] spells what they stand for.
+fn marks_in_cache_key(sealed: &str) -> String {
+    sealed
+        .replace(SEALED_PERCENT, &cache_key_text("%"))
+        .replace(
+            &rg_process::ci_steps::seal_placeholders("$"),
+            &cache_key_text("$"),
+        )
+}
+
+/// Why a workflow cannot use the name of [`rg_process::ci_steps::DOLLAR_PLACEHOLDER`].
+pub(crate) const RESERVED_DOLLAR: &str =
+    "the name is the runner's own, for the `$` of a text it hands on";
+
+/// A `%` of a repository variable's text, from [`seal_text`] to the row of the
+/// job. A cache key spells the `%` of such a text and not one the workflow
+/// wrote ([`cache_key_text`]), and past an `env:` nothing else tells the two
+/// apart. No row holds it, and it is no reference: whatever a workflow calls
+/// its variables, none is read for it.
+const SEALED_PERCENT: &str = "${PLOMBIR_GIT_DOLLAR%}";
+
+/// The text of a repository variable, for a field whose references are filled
+/// in: sealed ([`rg_process::ci_steps::seal_placeholders`]), and its `%` marked.
+pub(crate) fn seal_text(text: &str) -> String {
+    text.split('%')
+        .map(rg_process::ci_steps::seal_placeholders)
+        .collect::<Vec<_>>()
+        .join(SEALED_PERCENT)
+}
+
+/// The text [`seal_text`] sealed, for a reader that fills nothing in.
+pub(crate) fn open_text(sealed: &str) -> String {
+    rg_process::ci_steps::open_placeholders(&sealed.replace(SEALED_PERCENT, "%"))
+}
+
+/// The most text the variables of one job may take from each other while its
+/// row is written. Thirty of them that each read the one before twice would
+/// otherwise be a gigabyte.
+const MAX_FILLED_TEXT: usize = 1024 * 1024;
+
+/// `texts` and every one of `variables` that takes a text `carries` is true
+/// of, with that text in place of the `${NAME}` that read it — however many
+/// variables stand between. Any other reference is left for the runner, and so
+/// is one of variables that read each other in a ring.
+fn with_texts_filled_in(
+    job: &str,
+    variables: &std::collections::BTreeMap<&str, &str>,
+    mut texts: std::collections::BTreeMap<String, String>,
+    carries: impl Fn(&str) -> bool,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // A variable comes after those it reads.
+    let mut unread = BTreeMap::new();
+    let mut readers = BTreeMap::<&str, Vec<&str>>::new();
+    for (&name, value) in variables {
+        let reads = RefCell::new(BTreeSet::new());
+        rg_process::ci_steps::replace_placeholders(value, |read| {
+            if let Some((&read, _)) = variables
+                .get_key_value(read)
+                .filter(|(read, _)| **read != name)
+            {
+                reads.borrow_mut().insert(read);
+            }
+            String::new()
+        });
+        let reads = reads.into_inner();
+        unread.insert(name, reads.len());
+        for read in reads {
+            readers.entry(read).or_default().push(name);
+        }
+    }
+    let mut order = unread
+        .iter()
+        .filter(|(_, reads)| **reads == 0)
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>();
+    let mut next = 0;
+    while let Some(&read) = order.get(next) {
+        next += 1;
+        for &reader in readers.get(read).into_iter().flatten() {
+            if let Some(reads) = unread.get_mut(reader) {
+                *reads -= 1;
+                if *reads == 0 {
+                    order.push(reader);
+                }
+            }
+        }
+    }
+    order.extend(
+        unread
+            .iter()
+            .filter(|(_, reads)| **reads > 0)
+            .map(|(name, _)| *name),
+    );
+
+    let left = Cell::new(MAX_FILLED_TEXT);
+    for name in order {
+        let value = rg_process::ci_steps::replace_placeholders(variables[name], |read| {
+            let Some(text) = texts.get(read) else {
+                return format!("${{{read}}}");
+            };
+            // Past the limit nothing is written any more: the job is refused.
+            match left.get().checked_sub(text.len()) {
+                Some(rest) => {
+                    left.set(rest);
+                    text.clone()
+                }
+                None => {
+                    left.set(0);
+                    String::new()
+                }
+            }
+        });
+        if left.get() == 0 {
+            return Err(rg_core::error::invalid_request(format!(
+                "job '{job}': its variables read each other, and '{name}' would make them longer \
+                 than {MAX_FILLED_TEXT} bytes"
+            )));
+        }
+        if carries(&value) {
+            texts.insert(name.to_owned(), value);
+        }
+    }
+    Ok(texts)
+}
+
+/// The values of one job's row that are data — an input somebody typed, a
+/// matrix coordinate, the name of a branch — against the text of the workflow
+/// they go into. A repository variable is data too, sealed already where the
+/// workflow named it (`GiteaWorkflow::resolve_vars`).
+///
+/// A runner fills in the `${NAME}` references the translation wrote into a
+/// job's variables, a step's `env:` and `working-directory:`, a service and a
+/// cache key. A `${NAME}` that came in with the data is none of those: read as
+/// one it would hand whoever wrote it a secret of the job
+/// (card_201c1acaec2e). So the row is written with each such value sealed
+/// ([`rg_process::ci_steps::seal_placeholders`]), which every runner, one built
+/// earlier included, reads back as the text it was. `run:` needs none of it: a
+/// shell does not read a variable's value again.
+struct JobData {
+    /// The variables whose value spells a reference, sealed, and those that
+    /// hold a sealed text beside the workflow's own. Mostly empty; `None` for
+    /// a native job, whose variables its script's shell alone reads.
+    sealed: Option<std::collections::BTreeMap<String, String>>,
+    /// What a cache key reads for a value that holds a `$` or a `%` of
+    /// somebody's text ([`cache_key_text`]). Empty without a cache.
+    in_cache_key: std::collections::BTreeMap<String, String>,
+}
+
+impl JobData {
+    fn of(
+        rows: &JobRowContext<'_>,
+        job_config: &config::JobConfig,
+        variant: &MatrixVariant,
+    ) -> Result<Self> {
+        let mut texts = std::collections::BTreeMap::new();
+        let mut variables = std::collections::BTreeMap::new();
+        if job_config.steps.is_some() {
+            for name in &job_config.input_variables {
+                if let Some(value) = variant.variables.get(name) {
+                    texts.insert(name.clone(), value.clone());
+                }
+            }
+            // An expression in a matrix the file spells out is the workflow's
+            // own text; one in a matrix a job left is not.
+            let left_by_a_job = job_config
+                .actions_matrix
+                .as_ref()
+                .is_some_and(|spec| !spec.needs_outputs().is_empty());
+            for (key, value) in &variant.coordinates {
+                if value.contains("${{") && !left_by_a_job {
+                    continue;
+                }
+                texts.insert(matrix_variable_name(key), value.clone());
+                if rg_process::job_environment::valid_environment_name(key) {
+                    texts.insert(key.clone(), value.clone());
+                }
+            }
+            // A `$` is a `$` whatever a workflow calls its variables: the job
+            // was refused for the name, and here it would change every text.
+            texts.remove(rg_process::ci_steps::DOLLAR_PLACEHOLDER);
+            variables.extend(
+                variant
+                    .variables
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .filter(|(name, _)| {
+                        *name != rg_process::ci_steps::DOLLAR_PLACEHOLDER
+                            && !texts.contains_key(*name)
+                    }),
+            );
+        }
+        let dollar = rg_process::ci_steps::seal_placeholders("$");
+        // A variable that took a sealed text — `${{ vars.NAME }}`, or another
+        // variable — is filled in once where a field reads it by `${NAME}`,
+        // and would leave the sealed spelling there: the field is given the
+        // text now.
+        let sealed = if job_config.steps.is_some() {
+            let spelling = texts
+                .iter()
+                .filter(|(_, value)| value.contains("${"))
+                .map(|(name, value)| (name.clone(), rg_process::ci_steps::seal_placeholders(value)))
+                .collect();
+            let mut sealed = with_texts_filled_in(&variant.name, &variables, spelling, |value| {
+                value.contains(&dollar)
+            })?;
+            for value in sealed.values_mut() {
+                *value = value.replace(SEALED_PERCENT, "%");
+            }
+            Some(sealed)
+        } else {
+            None
+        };
+        let mut in_cache_key = std::collections::BTreeMap::new();
+        if job_config.cache.is_some() {
+            for (name, value) in [
+                ("CI_REF", rows.ref_name),
+                ("CI_REF_NAME", rg_core::ci::ref_name_short(rows.ref_name)),
+                ("CI_HEAD_REF", rows.head_ref),
+                ("CI_BASE_REF", rows.base_ref),
+            ] {
+                variables.remove(name);
+                texts.insert(name.into(), value.to_owned());
+            }
+            let marked = texts
+                .into_iter()
+                .filter(|(_, value)| value.contains(['$', '%']))
+                .map(|(name, value)| (name, seal_text(&value)))
+                .collect();
+            in_cache_key = with_texts_filled_in(&variant.name, &variables, marked, |value| {
+                value.contains(&dollar) || value.contains(SEALED_PERCENT)
+            })?;
+            in_cache_key.insert(rg_process::ci_steps::DOLLAR_PLACEHOLDER.to_owned(), dollar);
+            for value in in_cache_key.values_mut() {
+                *value = marks_in_cache_key(value);
+            }
+        }
+        Ok(Self {
+            sealed,
+            in_cache_key,
+        })
+    }
+
+    /// `template` with the references to sealed values filled in, for a field
+    /// whose references are filled in once: what they read is then in place,
+    /// and not one step behind it.
+    fn fill(&self, template: &str) -> String {
+        match &self.sealed {
+            Some(sealed) => rg_process::ci_steps::fill_placeholders(template, sealed)
+                .replace(SEALED_PERCENT, "%"),
+            None => template.to_owned(),
+        }
+    }
+
+    fn variables(
+        &self,
+        declared: &std::collections::BTreeMap<String, String>,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut variables = declared.clone();
+        for (name, value) in &mut variables {
+            *value = match self.sealed.as_ref().and_then(|sealed| sealed.get(name)) {
+                Some(sealed) => sealed.clone(),
+                None => self.fill(value),
+            };
+        }
+        variables
+    }
+
+    fn step(&self, mut step: rg_process::ci_steps::StepSpec) -> rg_process::ci_steps::StepSpec {
+        for value in step.env.values_mut() {
+            *value = self.fill(value);
+        }
+        step.working_directory = step
+            .working_directory
+            .map(|directory| self.fill(&directory));
+        step
+    }
+
+    fn context(
+        &self,
+        context: &rg_process::ci_steps::JobContext,
+    ) -> rg_process::ci_steps::JobContext {
+        let mut context = context.clone();
+        for service in &mut context.services {
+            service.image = self.fill(&service.image);
+            for value in service.env.values_mut() {
+                *value = self.fill(value);
+            }
+            if let Some(credentials) = &mut service.credentials {
+                credentials.username = self.fill(&credentials.username);
+                credentials.password = self.fill(&credentials.password);
+            }
+        }
+        context
+    }
+
+    /// The cache key with every value that holds a `$` written in, as
+    /// [`cache_key_text`] spells it: neither runner finds a variable there.
+    fn cache_key(&self, key: &str) -> String {
+        // What the key read of an `env:` is in it already, still marked.
+        let key = marks_in_cache_key(key);
+        let mut out = String::with_capacity(key.len());
+        let mut rest = key.as_str();
+        while let Some(at) = rest.find('$') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let braced = rest.starts_with("${");
+            let start = if braced { 2 } else { 1 };
+            let end = rest[start..]
+                .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .map_or(rest.len(), |length| start + length);
+            let whole = !braced || rest[end..].starts_with('}');
+            let after = if braced { end + 1 } else { end };
+            match self.in_cache_key.get(&rest[start..end]).filter(|_| whole) {
+                Some(value) => {
+                    out.push_str(value);
+                    rest = &rest[after..];
+                }
+                None => {
+                    out.push_str(&rest[..start]);
+                    rest = &rest[start..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
 /// What a job whose matrix reads a needed job's outputs is built from once its
 /// stage is reached: the job as the workflow translated it, including the
 /// parts a committed file cannot set (and `JobConfig` therefore does not
@@ -1805,6 +2163,8 @@ struct DeferredMatrixJob {
     calls: Vec<config::CallGate>,
     #[serde(default)]
     needs_of_caller: bool,
+    #[serde(default)]
+    input_variables: std::collections::BTreeSet<String>,
     matrix: matrix::MatrixSpec,
     strategy: Option<matrix::MatrixStrategy>,
 }
@@ -1818,6 +2178,7 @@ impl DeferredMatrixJob {
             job_context: job_config.job_context.clone(),
             calls: job_config.calls.clone(),
             needs_of_caller: job_config.needs_of_caller,
+            input_variables: job_config.input_variables.clone(),
             matrix: spec.clone(),
             strategy: job_config.matrix_strategy,
         }
@@ -1830,6 +2191,7 @@ impl DeferredMatrixJob {
             job_context: self.job_context,
             calls: self.calls,
             needs_of_caller: self.needs_of_caller,
+            input_variables: self.input_variables,
             actions_matrix: Some(self.matrix),
             matrix_strategy: self.strategy,
             ..self.config
@@ -2974,6 +3336,9 @@ fn job_condition_context(
 struct MatrixVariant {
     name: String,
     variables: std::collections::BTreeMap<String, String>,
+    /// The variables that hold data as it is — an input, a coordinate. Any
+    /// other may have a repository variable sealed in it.
+    data: std::collections::BTreeSet<String>,
     /// `matrix.<key>` → value: what the variant's expressions read. Not
     /// `variables`, which holds a key only when it is a valid variable name —
     /// `matrix.node-version` has no variable of its own.
@@ -3007,6 +3372,25 @@ struct ActionTemplateContext<'value, 'repo> {
     repository: RepositoryName<'repo>,
 }
 
+impl MatrixVariant {
+    /// The variable `name` as text, for a field no runner fills in.
+    fn text(&self, name: &str) -> Option<String> {
+        let value = self.variables.get(name)?;
+        Some(if self.data.contains(name) {
+            value.clone()
+        } else {
+            open_text(value)
+        })
+    }
+
+    fn texts(&self) -> std::collections::BTreeMap<String, String> {
+        self.variables
+            .keys()
+            .filter_map(|name| Some((name.clone(), self.text(name)?)))
+            .collect()
+    }
+}
+
 fn action_expression_value(
     expression: &config::ActionExpression,
     context: &ActionTemplateContext<'_, '_>,
@@ -3026,19 +3410,13 @@ fn action_expression_value(
             Some(context.repository.owner.to_owned())
         }
         config::ActionExpression::Matrix(name) => context.variant.coordinates.get(name).cloned(),
-        config::ActionExpression::Input(name) => context
-            .variant
-            .variables
-            .get(&format!(
-                "INPUT_{}",
-                name.to_ascii_uppercase().replace('-', "_")
-            ))
-            .cloned(),
+        config::ActionExpression::Input(name) => context.variant.text(&format!(
+            "INPUT_{}",
+            name.to_ascii_uppercase().replace('-', "_")
+        )),
         config::ActionExpression::EventInput(name) => context
             .variant
-            .variables
-            .get(&gitea_actions::event_input_environment_name(name))
-            .cloned(),
+            .text(&gitea_actions::event_input_environment_name(name)),
         config::ActionExpression::Unsupported(_) => None,
     }
 }
@@ -3272,12 +3650,14 @@ fn matrix_variants(
         return Ok(vec![MatrixVariant {
             name: job_name.to_owned(),
             variables: base,
+            data: config.input_variables.clone(),
             coordinates: Default::default(),
         }]);
     };
     let mut variants = Vec::with_capacity(combinations.len());
     for combination in combinations {
         let mut variables = base.clone();
+        let mut data = config.input_variables.clone();
         for (key, value) in &combination {
             // A matrix key is what the variant is labelled with, and its
             // variable is the derived `MATRIX_<KEY>`: `node-version` is a
@@ -3294,8 +3674,10 @@ fn matrix_variants(
             }
             if rg_process::job_environment::valid_environment_name(key) {
                 variables.insert(key.clone(), value.clone());
+                data.insert(key.clone());
             }
-            variables.insert(derived, value.clone());
+            variables.insert(derived.clone(), value.clone());
+            data.insert(derived);
         }
         let name = format!(
             "{job_name} [{}]",
@@ -3311,6 +3693,7 @@ fn matrix_variants(
         variants.push(MatrixVariant {
             name,
             variables,
+            data,
             coordinates: combination.into_iter().collect(),
         });
     }
@@ -4824,6 +5207,7 @@ mod matrix_tests {
             job_context: None,
             calls: Vec::new(),
             needs_of_caller: false,
+            input_variables: Default::default(),
             actions_matrix: None,
             matrix_strategy: None,
         }
@@ -12564,6 +12948,8 @@ mod step_model_tests {
         base_branch: Option<&'a str>,
         head_branch: Option<&'a str>,
         inputs: Option<&'a [(&'a str, &'a str)]>,
+        /// The repository's `vars.*`, set before the event.
+        vars: &'a [(&'a str, &'a str)],
     }
 
     impl<'a> TestEvent<'a> {
@@ -12574,6 +12960,7 @@ mod step_model_tests {
                 base_branch: None,
                 head_branch: None,
                 inputs,
+                vars: &[],
             }
         }
 
@@ -12586,6 +12973,7 @@ mod step_model_tests {
                 base_branch: Some(base),
                 head_branch: Some(head),
                 inputs: None,
+                vars: &[],
             }
         }
     }
@@ -12689,6 +13077,17 @@ mod step_model_tests {
                     updated_at: Set(now),
                 },
                 Vec::new(),
+            )
+            .await
+            .unwrap();
+        }
+        for (name, value) in event.vars {
+            rg_db::ops::ci_variable_ops::upsert(
+                &db,
+                rg_db::ops::ci_variable_ops::Owner::Repository(repo.id),
+                name,
+                value,
+                user.id,
             )
             .await
             .unwrap();
@@ -13891,6 +14290,553 @@ jobs:
                 let log = jobs[job].log.clone().unwrap_or_default();
                 assert!(log.contains(expected), "{job} on {event}: {log}");
             }
+        }
+    }
+
+    /// [`run_workflows_for`] in a repository that holds the secret
+    /// `DEPLOY_KEY`, whose value is `s3cr3t-value`.
+    async fn run_workflows_with_a_secret(
+        workflows: &[(&str, &str)],
+        event: TestEvent<'_>,
+    ) -> std::collections::HashMap<String, rg_db::entities::pipeline_job::Model> {
+        let (db, pipeline_id, repo_id, temp) = publish_workflows_for(workflows, &[], event)
+            .await
+            .expect("the workflow publishes a pipeline");
+        let encryption_key = "runner-at-rest-encryption-key";
+        let sealed = rg_core::auth::encryption::encrypt(
+            "s3cr3t-value",
+            &rg_core::auth::encryption::derive_key(encryption_key),
+        )
+        .unwrap();
+        let owner = rg_db::ops::repo_ops::find_by_id(&db, repo_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_id;
+        rg_db::ops::ci_secret_ops::upsert(&db, repo_id, None, "DEPLOY_KEY", &sealed, owner)
+            .await
+            .unwrap();
+        let repo_path = temp.path().join("step-owner/steps");
+        let mut runner =
+            PipelineRunner::new_local_only(db.clone(), temp.path(), &repo_path, pipeline_id);
+        runner.set_repo_id(repo_id);
+        runner.set_allow_host_runner(true);
+        runner.set_encryption_key(encryption_key.into());
+        runner.run().await.unwrap();
+        rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|job| (job.name.clone(), job))
+            .collect()
+    }
+
+    /// A step script that says `WRONG <name>` for each variable of `names` that
+    /// does not hold the text `${DEPLOY_KEY}` to the letter, and `checked` at
+    /// its end. The comparison is the shell's: the log hides a secret's value.
+    fn reads_the_text(names: &[&str]) -> String {
+        let mut script = String::from(
+            "          want='${DEPLOY_KEY}'\n          [ \"$KEY\" = s3cr3t-value ] || echo \"WRONG KEY\"\n",
+        );
+        for name in names {
+            script.push_str(&format!(
+                "          [ \"${name}\" = \"$want\" ] || echo \"WRONG {name}\"\n"
+            ));
+        }
+        script.push_str("          echo checked\n");
+        script
+    }
+
+    fn assert_read_the_text(
+        jobs: &std::collections::HashMap<String, rg_db::entities::pipeline_job::Model>,
+        name: &str,
+    ) {
+        let job = jobs.get(name).unwrap_or_else(|| panic!("{name}: {jobs:?}"));
+        let log = job.log.clone().unwrap_or_default();
+        assert!(
+            job.status == "success" && log.contains("checked") && !log.contains("WRONG"),
+            "{name} is {}: {log}",
+            job.status
+        );
+    }
+
+    /// card_201c1acaec2e (F7): what is typed into the dispatch form is text.
+    /// `${DEPLOY_KEY}` there named the secret of a step that reads it, and the
+    /// runner filled it in; it reaches every reader as it was typed — the
+    /// input's own variable, the job's and the step's `env:`, `run:`,
+    /// `working-directory:` and a called workflow it is passed on to.
+    #[tokio::test]
+    async fn a_dispatch_input_that_spells_a_secret_stays_text() {
+        let mut caller = String::from("on:\n  workflow_dispatch:\n    inputs:\n      target:\n        type: string\njobs:\n  ship:\n    env:\n      JOB: ${{ inputs.target }}\n    steps:\n      - run: mkdir -p '${DEPLOY_KEY}'\n      - working-directory: ${{ inputs.target }}\n        run: echo \"in=[$(basename \"$PWD\")]\"\n      - env:\n          KEY: ${{ secrets.DEPLOY_KEY }}\n          STEP: ${{ inputs.target }}\n          EVENT: ${{ github.event.inputs.target }}\n          OWN: ${{ env.INPUT_TARGET }}\n          INSIDE: ${{ secrets.DEPLOY_KEY }}/${{ inputs.target }}\n        run: |\n");
+        caller.push_str(&reads_the_text(&[
+            "INPUT_TARGET",
+            "EVENT_INPUT_TARGET",
+            "JOB",
+            "STEP",
+            "EVENT",
+            "OWN",
+        ]));
+        caller.push_str("          [ \"${{ inputs.target }}\" = \"$want\" ] || echo \"WRONG run\"\n          [ \"$INSIDE\" = \"s3cr3t-value/$want\" ] || echo \"WRONG INSIDE\"\n  shared:\n    uses: ./.gitea/workflows/called.yml\n    with:\n      where: ${{ inputs.target }}\n");
+        let called = format!(
+            "on:\n  workflow_call:\n    inputs:\n      where:\n        type: string\njobs:\n  inner:\n    env:\n      JOB: ${{{{ inputs.where }}}}\n    steps:\n      - env:\n          KEY: ${{{{ secrets.DEPLOY_KEY }}}}\n        run: |\n{}",
+            reads_the_text(&["INPUT_WHERE", "JOB"])
+        );
+        let jobs = run_workflows_with_a_secret(
+            &[("build.yml", &caller), ("called.yml", &called)],
+            TestEvent::on(
+                rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                Some(&[("target", "${DEPLOY_KEY}")]),
+            ),
+        )
+        .await;
+        assert_read_the_text(&jobs, "build/ship");
+        assert_read_the_text(&jobs, "build/shared/inner");
+        let log = jobs["build/ship"].log.clone().unwrap_or_default();
+        assert!(log.contains("in=[${DEPLOY_KEY}]"), "{log}");
+    }
+
+    /// The same of what a job left for the next one — a title it read, a list
+    /// it made a matrix of: an output is text wherever it is read.
+    #[tokio::test]
+    async fn an_output_that_spells_a_secret_stays_text() {
+        let workflow = format!(
+            "on: push\njobs:\n  read:\n    outputs:\n      title: ${{{{ steps.t.outputs.title }}}}\n      list: ${{{{ steps.t.outputs.list }}}}\n    steps:\n      - id: t\n        run: |\n          echo 'title=${{DEPLOY_KEY}}' >> \"$GITHUB_OUTPUT\"\n          echo 'list=[\"${{DEPLOY_KEY}}\"]' >> \"$GITHUB_OUTPUT\"\n      - env:\n          KEY: ${{{{ secrets.DEPLOY_KEY }}}}\n          STEP: ${{{{ steps.t.outputs.title }}}}\n        run: |\n{}  use:\n    needs: read\n    env:\n      JOB: ${{{{ needs.read.outputs.title }}}}\n    steps:\n      - env:\n          KEY: ${{{{ secrets.DEPLOY_KEY }}}}\n          STEP: ${{{{ needs.read.outputs.title }}}}\n        run: |\n{}  each:\n    needs: read\n    strategy:\n      matrix:\n        os: ${{{{ fromJSON(needs.read.outputs.list) }}}}\n    env:\n      JOB: ${{{{ matrix.os }}}}\n    steps:\n      - env:\n          KEY: ${{{{ secrets.DEPLOY_KEY }}}}\n          STEP: ${{{{ matrix.os }}}}\n        run: |\n{}",
+            reads_the_text(&["STEP"]),
+            reads_the_text(&["JOB", "STEP"]),
+            reads_the_text(&["MATRIX_OS", "os", "JOB", "STEP"]),
+        );
+        let jobs =
+            run_workflows_with_a_secret(&[("build.yml", &workflow)], TestEvent::on("push", None))
+                .await;
+        for name in ["build/read", "build/use", "build/each [os=${DEPLOY_KEY}]"] {
+            assert_read_the_text(&jobs, name);
+        }
+    }
+
+    /// The same of a repository variable: whoever sets one configures a value,
+    /// not a reference to a secret of the workflows that read it. It is text in
+    /// the workflow's, the job's and a step's `env:`, in `working-directory:`
+    /// and in a called workflow it is passed on to, and stays what it is where
+    /// `env.*` of it is read back. What the workflow itself spells beside it is
+    /// a reference still.
+    #[tokio::test]
+    async fn a_repository_variable_that_spells_a_secret_stays_text() {
+        let mut caller = String::from("on: push\nenv:\n  TOP: ${{ vars.TITLE }}\njobs:\n  ship:\n    if: vars.TITLE == '${DEPLOY_KEY}' && env.JOB == '${DEPLOY_KEY}'\n    env:\n      JOB: ${{ vars.TITLE }}\n    steps:\n      - run: mkdir -p '${DEPLOY_KEY}'\n      - working-directory: ${{ vars.TITLE }}\n        run: echo \"in=[$(basename \"$PWD\")]\"\n      - if: env.JOB == '${DEPLOY_KEY}'\n        run: echo asked\n      - env:\n          KEY: ${{ secrets.DEPLOY_KEY }}\n          STEP: ${{ vars.TITLE }}\n          OWN: ${{ env.JOB }}\n          INSIDE: ${{ secrets.DEPLOY_KEY }}/${{ vars.TITLE }}\n        run: |\n");
+        caller.push_str(&reads_the_text(&["TOP", "JOB", "STEP", "OWN"]));
+        caller.push_str("          [ '${{ vars.TITLE }}' = \"$want\" ] || echo \"WRONG vars in run\"\n          [ '${{ env.JOB }}' = \"$want\" ] || echo \"WRONG env in run\"\n          [ \"$INSIDE\" = \"s3cr3t-value/$want\" ] || echo \"WRONG INSIDE\"\n  shared:\n    uses: ./.gitea/workflows/called.yml\n");
+        let called = format!(
+            "on: workflow_call\njobs:\n  inner:\n    env:\n      JOB: ${{{{ vars.TITLE }}}}\n    steps:\n      - env:\n          KEY: ${{{{ secrets.DEPLOY_KEY }}}}\n          STEP: ${{{{ vars.TITLE }}}}\n        run: |\n{}",
+            reads_the_text(&["JOB", "STEP"])
+        );
+        let jobs = run_workflows_with_a_secret(
+            &[("build.yml", &caller), ("called.yml", &called)],
+            TestEvent {
+                vars: &[("TITLE", "${DEPLOY_KEY}")],
+                ..TestEvent::on("push", None)
+            },
+        )
+        .await;
+        assert_read_the_text(&jobs, "build/ship");
+        assert_read_the_text(&jobs, "build/shared/inner");
+        let log = jobs["build/ship"].log.clone().unwrap_or_default();
+        assert!(
+            log.contains("in=[${DEPLOY_KEY}]") && log.contains("asked"),
+            "{log}"
+        );
+    }
+
+    /// Where a job's row holds such a variable: sealed in a service's fields,
+    /// which the runner fills in, spelt out in a cache key, and as it is in
+    /// what no runner fills in — a script, a name, a path.
+    #[tokio::test]
+    async fn a_repository_variable_is_sealed_only_where_a_runner_fills_in() {
+        let workflow = "on: push\njobs:\n  build:\n    name: of ${{ vars.TITLE }}\n    runs-on: ubuntu-latest\n    env:\n      LABEL: own\n      JOB: ${{ vars.TITLE }}\n    services:\n      db:\n        image: postgres:17\n        credentials:\n          username: ${{ vars.TITLE }}\n          password: ${{ secrets.LABEL }}\n        env:\n          NAME: ${{ vars.TITLE }}\n          READ: ${{ env.JOB }}\n    steps:\n      - uses: actions/cache@v4\n        with:\n          path: a/${{ vars.TITLE }}\n          key: k-${{ vars.TITLE }}-${{ env.JOB }}\n      - uses: actions/upload-artifact@v4\n        with:\n          path: |\n            a/${{ vars.TITLE }}\n            b/${{ env.JOB }}\n      - run: echo '${{ vars.TITLE }}'\n";
+        let (db, pipeline_id, _, _temp) = publish_pipeline_for(
+            workflow,
+            &[],
+            TestEvent {
+                vars: &[("TITLE", "${LABEL}")],
+                ..TestEvent::on("push", None)
+            },
+        )
+        .await
+        .unwrap();
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap();
+        let json = |text: &Option<String>| {
+            serde_json::from_str::<serde_json::Value>(text.as_deref().unwrap()).unwrap()
+        };
+        let sealed = "${PLOMBIR_GIT_DOLLAR}{LABEL}";
+        let service = &json(&jobs[0].job_context)["services"][0];
+        assert_eq!(service["env"]["NAME"], sealed);
+        assert_eq!(service["env"]["READ"], sealed);
+        assert_eq!(service["credentials"]["username"], sealed);
+        assert_eq!(service["credentials"]["password"], "${LABEL}");
+        assert_eq!(
+            jobs[0].cache_key.as_deref(),
+            Some("k-%24{LABEL}-%24{LABEL}")
+        );
+        assert_eq!(
+            json(&jobs[0].cache_paths),
+            serde_json::json!(["a/${LABEL}"])
+        );
+        assert_eq!(
+            json(&jobs[0].artifacts)["paths"],
+            serde_json::json!(["a/${LABEL}", "b/${LABEL}"])
+        );
+        assert_eq!(jobs[0].display_name.as_deref(), Some("of ${LABEL}"));
+        assert_eq!(json(&jobs[0].steps)[0]["run"], "echo '${LABEL}'");
+    }
+
+    /// card_201c1acaec2e (RB1): `PLOMBIR_GIT_DOLLAR` is the mark a `$` of
+    /// somebody's text is written with, and a workflow's own variable of that
+    /// name was written in its place while the workflow was read. A workflow
+    /// neither sets the name — whatever level the `env:` or the matrix is at —
+    /// nor reads it.
+    #[tokio::test]
+    async fn a_workflow_cannot_take_the_name_of_the_dollar() {
+        const TAKEN: &str = "PLOMBIR_GIT_DOLLAR: ${{ vars.PRICE }}";
+        const READ: &str = "${{ env.PLOMBIR_GIT_DOLLAR }}";
+        for (place, top, job, step) in [
+            ("env", format!("env:\n  {TAKEN}\n"), String::new(), String::new()),
+            ("job env", String::new(), format!("    env:\n      {TAKEN}\n"), String::new()),
+            (
+                "container env",
+                String::new(),
+                format!("    container:\n      image: alpine:3\n      env:\n        {TAKEN}\n"),
+                String::new(),
+            ),
+            (
+                "service env",
+                String::new(),
+                format!("    services:\n      db:\n        image: postgres:17\n        env:\n          {TAKEN}\n"),
+                String::new(),
+            ),
+            (
+                "matrix",
+                String::new(),
+                "    strategy:\n      matrix:\n        PLOMBIR_GIT_DOLLAR: [x]\n".into(),
+                String::new(),
+            ),
+            (
+                "step env",
+                String::new(),
+                String::new(),
+                format!("      - run: echo\n        env:\n          {TAKEN}\n"),
+            ),
+            (
+                "read in env",
+                String::new(),
+                format!("    env:\n      COPY: {READ}\n"),
+                String::new(),
+            ),
+            (
+                "read in run",
+                String::new(),
+                String::new(),
+                format!("      - run: echo {READ}\n"),
+            ),
+            (
+                "read in a step's if",
+                String::new(),
+                String::new(),
+                "      - if: env.PLOMBIR_GIT_DOLLAR != ''\n        run: echo\n".into(),
+            ),
+            (
+                "read in a job's if",
+                String::new(),
+                "    if: env.PLOMBIR_GIT_DOLLAR == ''\n".into(),
+                String::new(),
+            ),
+            (
+                "read in outputs",
+                String::new(),
+                format!("    outputs:\n      x: {READ}\n"),
+                String::new(),
+            ),
+            (
+                "read in a cache key",
+                String::new(),
+                String::new(),
+                format!("      - uses: actions/cache@v4\n        with:\n          path: a\n          key: k-{READ}\n"),
+            ),
+            (
+                "read in a cache path",
+                String::new(),
+                String::new(),
+                format!("      - uses: actions/cache@v4\n        with:\n          path: a/{READ}\n          key: k\n"),
+            ),
+            (
+                "read as a secret",
+                String::new(),
+                String::new(),
+                "      - run: echo ${{ secrets.PLOMBIR_GIT_DOLLAR }}\n".into(),
+            ),
+        ] {
+            let workflow = format!(
+                "on: push\n{top}jobs:\n  ship:\n    runs-on: ubuntu-latest\n{job}    steps:\n{step}      - run: echo ok\n"
+            );
+            let error = publish_pipeline_for(
+                &workflow,
+                &[],
+                TestEvent {
+                    vars: &[("PRICE", "price$")],
+                    ..TestEvent::on("push", None)
+                },
+            )
+            .await
+            .map(|_| ())
+            .expect_err(place);
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("PLOMBIR_GIT_DOLLAR") && message.contains("runner's own"),
+                "{place}: {message}"
+            );
+            assert!(
+                error
+                    .downcast_ref::<rg_core::error::InvalidRequest>()
+                    .is_some(),
+                "{place}: {message}"
+            );
+        }
+    }
+
+    /// The same of a matrix a job left, whose keys nobody has seen before the
+    /// job finished: its variants are not made, and the log says why.
+    #[tokio::test]
+    async fn an_output_cannot_take_the_name_of_the_dollar() {
+        let workflow = "on: push\njobs:\n  read:\n    outputs:\n      list: ${{ steps.t.outputs.list }}\n    steps:\n      - id: t\n        run: echo 'list={\"PLOMBIR_GIT_DOLLAR\":[\"x\"]}' >> \"$GITHUB_OUTPUT\"\n  each:\n    needs: read\n    strategy:\n      matrix: ${{ fromJSON(needs.read.outputs.list) }}\n    steps:\n      - run: echo ok\n";
+        let (jobs, _status, _db, _temp) = run_pipeline_on(workflow, "push", None).await;
+        let job = jobs
+            .get("build/each")
+            .unwrap_or_else(|| panic!("the matrix was expanded: {:?}", jobs.keys()));
+        let log = job.log.clone().unwrap_or_default();
+        assert!(
+            job.status == "failed" && log.contains("PLOMBIR_GIT_DOLLAR"),
+            "{}: {log}",
+            job.status
+        );
+    }
+
+    /// card_201c1acaec2e (RB2): somebody's text is spelt in a cache key the
+    /// same way whether the key reads it itself or through any number of
+    /// `env:` entries, and two texts never give one key: `$` and `%24` did,
+    /// once an `env:` stood between. Everywhere else the text stays as it is.
+    #[tokio::test]
+    async fn a_text_has_one_spelling_in_a_cache_key_however_it_is_read() {
+        let caller = "on:\n  workflow_dispatch:\n    inputs:\n      typed:\n        type: string\nenv:\n  TOP: ${{ vars.TITLE }}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    env:\n      JOB: ${{ vars.TITLE }}\n      TWICE: ${{ env.TOP }}\n      TYPED: ${{ inputs.typed }}\n    services:\n      db:\n        image: postgres:17\n        env:\n          NAME: a-${{ env.JOB }}\n    steps:\n      - uses: actions/cache@v4\n        env:\n          STEP: ${{ env.TWICE }}\n        with:\n          path: a/${{ env.JOB }}\n          key: 5%|${{ vars.TITLE }}|${{ env.TOP }}|${{ env.JOB }}|${{ env.TWICE }}|${{ env.STEP }}|${JOB}|${{ inputs.typed }}|${{ env.TYPED }}|${TYPED}\n      - run: echo '${{ env.JOB }}'\n        env:\n          OWN: b-${{ env.JOB }}\n  shared:\n    uses: ./.gitea/workflows/called.yml\n    with:\n      where: ${{ inputs.typed }}\n";
+        let called = "on:\n  workflow_call:\n    inputs:\n      where:\n        type: string\njobs:\n  inner:\n    env:\n      JOB: ${{ inputs.where }}\n    steps:\n      - uses: actions/cache@v4\n        with:\n          path: a\n          key: 5%|${{ inputs.where }}|${{ env.JOB }}|${{ env.INPUT_WHERE }}|${JOB}\n      - run: echo ok\n";
+        for (text, spelt) in [
+            ("$", "%24"),
+            ("%24", "%2524"),
+            ("%", "%25"),
+            ("%$24%", "%25%2424%25"),
+            ("${JOB}%", "%24{JOB}%25"),
+        ] {
+            let (db, pipeline_id, _, _temp) = publish_workflows_for(
+                &[("build.yml", caller), ("called.yml", called)],
+                &[],
+                TestEvent {
+                    vars: &[("TITLE", text)],
+                    ..TestEvent::on(
+                        rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                        Some(&[("typed", text)]),
+                    )
+                },
+            )
+            .await
+            .unwrap();
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|job| (job.name.clone(), job))
+                .collect::<std::collections::HashMap<_, _>>();
+            for (name, reads) in [("build/build", 9), ("build/shared/inner", 4)] {
+                assert_eq!(
+                    jobs[name].cache_key.as_deref(),
+                    Some(format!("5%{}", format!("|{spelt}").repeat(reads)).as_str()),
+                    "{name}: {text}"
+                );
+            }
+            let json = |text: &Option<String>| {
+                serde_json::from_str::<serde_json::Value>(text.as_deref().unwrap()).unwrap()
+            };
+            let job = &jobs["build/build"];
+            let sealed = text.replace('$', "${PLOMBIR_GIT_DOLLAR}");
+            let variables = json(&job.variables);
+            for name in ["TOP", "JOB", "TWICE"] {
+                assert_eq!(variables[name], sealed, "{name}");
+            }
+            let service = &json(&job.job_context)["services"][0];
+            assert_eq!(service["env"]["NAME"], format!("a-{sealed}"));
+            let step = &json(&job.steps)[0];
+            assert_eq!(step["env"]["OWN"], format!("b-{sealed}"));
+            assert_eq!(step["run"], format!("echo '{text}'"));
+            assert_eq!(
+                json(&job.cache_paths),
+                serde_json::json!([format!("a/{text}")])
+            );
+        }
+    }
+
+    /// The mark a `%` of somebody's text carries while a workflow is read is
+    /// text to both of them: a text that spells either mark comes back whole.
+    #[test]
+    fn a_sealed_text_opens_as_it_was() {
+        for text in [
+            "50%",
+            "%$%",
+            SEALED_PERCENT,
+            "${PLOMBIR_GIT_DOLLAR}",
+            "$%{PLOMBIR_GIT_DOLLAR%}",
+        ] {
+            let sealed = seal_text(text);
+            assert_eq!(open_text(&sealed), text, "{sealed}");
+            assert_eq!(marks_in_cache_key(&sealed), cache_key_text(text), "{text}");
+            // No variable has the name of a mark.
+            let variables = std::collections::BTreeMap::from([
+                ("PLOMBIR_GIT_DOLLAR%".to_string(), "mine".to_string()),
+                ("PLOMBIR_GIT".to_string(), "mine".to_string()),
+            ]);
+            assert_eq!(
+                rg_process::ci_steps::fill_placeholders(&sealed, &variables),
+                sealed
+            );
+        }
+    }
+
+    /// A text goes through every variable between it and its reader, in
+    /// whatever order they are written; variables that read each other in a
+    /// ring are left to the runner, and ones that would only grow are refused.
+    #[tokio::test]
+    async fn variables_that_read_each_other_take_the_text_once() {
+        let publish = |env: String| async move {
+            let workflow =
+                format!("on: push\njobs:\n  a:\n    env:\n{env}    steps:\n      - run: echo\n");
+            let (db, pipeline_id, _, _temp) = publish_pipeline_for(
+                &workflow,
+                &[],
+                TestEvent {
+                    vars: &[("TITLE", "$")],
+                    ..TestEvent::on("push", None)
+                },
+            )
+            .await?;
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id).await?;
+            Ok::<serde_json::Value, anyhow::Error>(serde_json::from_str(
+                jobs[0].variables.as_deref().unwrap(),
+            )?)
+        };
+        let dollar = "${PLOMBIR_GIT_DOLLAR}";
+        let title = "${{ vars.TITLE }}";
+
+        let variables = publish(format!(
+            "      A: a${{B}}\n      B: {title}${{C}}\n      C: c${{D}}\n      D: {title}\n      OTHER: ${{HOME}}\n"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(variables["D"], dollar);
+        assert_eq!(variables["C"], format!("c{dollar}"));
+        assert_eq!(variables["B"], format!("{dollar}c{dollar}"));
+        assert_eq!(variables["A"], format!("a{dollar}c{dollar}"));
+        assert_eq!(variables["OTHER"], "${HOME}");
+
+        publish(format!(
+            "      A: {title}${{B}}\n      B: b${{A}}\n      C: ${{C}}{title}\n"
+        ))
+        .await
+        .unwrap();
+
+        let mut doubling = format!("      A00: {title}\n");
+        for number in 1..40 {
+            let before = number - 1;
+            doubling.push_str(&format!(
+                "      A{number:02}: ${{A{before:02}}}${{A{before:02}}}\n"
+            ));
+        }
+        let error = publish(doubling).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("its variables read each other"),
+            "{error:#}"
+        );
+        assert!(error
+            .downcast_ref::<rg_core::error::InvalidRequest>()
+            .is_some());
+    }
+
+    /// The fields a runner fills in once from the job's variables hold the
+    /// input itself, sealed — a service's `env:` read `${INPUT_TARGET}`, and
+    /// would get the sealed spelling — and a job no such text reaches is
+    /// written as it always was.
+    #[tokio::test]
+    async fn a_sealed_input_is_written_where_it_is_read() {
+        let workflow = "on:\n  workflow_dispatch:\n    inputs:\n      target:\n        type: string\njobs:\n  build:\n    runs-on: ubuntu-latest\n    services:\n      db:\n        image: postgres:17\n        env:\n          NAME: ${{ inputs.target }}\n    steps:\n      - run: echo ${{ inputs.target }}\n        env:\n          STEP: a-${{ inputs.target }}\n";
+        for (typed, variable, read) in [
+            (
+                "${DEPLOY_KEY}",
+                "${PLOMBIR_GIT_DOLLAR}{DEPLOY_KEY}",
+                "${PLOMBIR_GIT_DOLLAR}{DEPLOY_KEY}",
+            ),
+            ("staging $5", "staging $5", "${INPUT_TARGET}"),
+        ] {
+            let (db, pipeline_id, _, _temp) = publish_pipeline_on(
+                workflow,
+                &[],
+                rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                Some(&[("target", typed)]),
+            )
+            .await
+            .unwrap();
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                .await
+                .unwrap();
+            let json = |text: &Option<String>| {
+                serde_json::from_str::<serde_json::Value>(text.as_deref().unwrap()).unwrap()
+            };
+            let variables = json(&jobs[0].variables);
+            assert_eq!(variables["INPUT_TARGET"], variable);
+            // The `$` it is rebuilt with is the runner's to set, last.
+            assert!(variables.get("PLOMBIR_GIT_DOLLAR").is_none());
+            let context = json(&jobs[0].job_context);
+            assert_eq!(context["services"][0]["env"]["NAME"], read);
+            let steps = json(&jobs[0].steps);
+            assert_eq!(steps[0]["env"]["STEP"], format!("a-{read}"));
+            assert_eq!(steps[0]["run"], "echo ${INPUT_TARGET}");
+        }
+    }
+
+    /// Whoever opens a pull request names its branch, and `$` is a legal
+    /// character of a branch name. Both runners fill the variables of a cache
+    /// key in one after another, so the name is written into the key with the
+    /// graph, its `$` spelt out, and neither finds a variable in it.
+    #[tokio::test]
+    async fn event_data_in_a_cache_key_names_no_variable() {
+        let workflow = "on:\n  pull_request:\n  workflow_dispatch:\n    inputs:\n      target:\n        type: string\njobs:\n  build:\n    steps:\n      - uses: actions/cache@v4\n        with:\n          path: target\n          key: k-${{ github.head_ref }}-${{ inputs.target }}\n      - run: echo ok\n";
+        for (event, expected) in [
+            (
+                TestEvent::pull_request("x-$DEPLOY_KEY", "main"),
+                "k-x-%24DEPLOY_KEY-${INPUT_TARGET}",
+            ),
+            (
+                TestEvent::pull_request("plain", "main"),
+                "k-${CI_HEAD_REF}-${INPUT_TARGET}",
+            ),
+            (
+                TestEvent::on(
+                    rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    Some(&[("target", "${DEPLOY_KEY}%")]),
+                ),
+                "k-${CI_HEAD_REF}-%24{DEPLOY_KEY}%25",
+            ),
+        ] {
+            let (db, pipeline_id, _, _temp) =
+                publish_pipeline_for(workflow, &[], event).await.unwrap();
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                .await
+                .unwrap();
+            assert_eq!(jobs[0].cache_key.as_deref(), Some(expected), "{event:?}");
         }
     }
 
