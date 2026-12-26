@@ -166,27 +166,48 @@ impl HttpOrigin {
 
     pub(crate) fn from_config(raw: &str, setting: &str) -> Result<Self> {
         let trimmed = raw.trim();
-        let url = reqwest::Url::parse(trimmed)
-            .with_context(|| format!("invalid {setting} '{trimmed}'"))?;
+        let url = reqwest::Url::parse(trimmed).with_context(|| format!("invalid {setting}"))?;
+        let named = name_address(setting, trimmed);
         if !matches!(url.scheme(), "http" | "https") {
-            anyhow::bail!("{setting} '{trimmed}' must use http or https");
+            anyhow::bail!("{named} must use http or https");
         }
         let host = url
             .host_str()
-            .ok_or_else(|| anyhow::anyhow!("{setting} '{trimmed}' has no host"))?;
+            .ok_or_else(|| anyhow::anyhow!("{named} has no host"))?;
         if host.contains('*') {
-            anyhow::bail!("{setting} '{trimmed}' must name one exact host, not a wildcard");
+            anyhow::bail!("{named} must name one exact host, not a wildcard");
         }
         if !url.username().is_empty() || url.password().is_some() {
-            anyhow::bail!("{setting} '{trimmed}' must not contain user information");
+            anyhow::bail!("{named} must not contain user information");
         }
         if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
-            anyhow::bail!(
-                "{setting} '{trimmed}' must contain only scheme, host, and optional port"
-            );
+            anyhow::bail!("{named} must contain only scheme, host, and optional port");
         }
-        Self::from_url(&url)
-            .ok_or_else(|| anyhow::anyhow!("{setting} '{trimmed}' has no effective port"))
+        Self::from_url(&url).ok_or_else(|| anyhow::anyhow!("{named} has no effective port"))
+    }
+}
+
+/// `setting`, and beside it the address `raw` it holds, for a refusal.
+///
+/// The address goes without the user information, the query and the fragment:
+/// a password or a token there may be the very reason it is refused. Where the
+/// parts cannot be told apart the setting is named alone.
+pub fn name_address(setting: &str, raw: &str) -> String {
+    let shown = reqwest::Url::parse(raw.trim()).ok().and_then(|mut url| {
+        // `https://user:12/3@host` is a host `user` and a path with the rest
+        // of the password.
+        if url.host_str().is_none_or(str::is_empty) || url.path().contains('@') {
+            return None;
+        }
+        url.set_username("").ok()?;
+        url.set_password(None).ok()?;
+        url.set_query(None);
+        url.set_fragment(None);
+        Some(url)
+    });
+    match shown {
+        Some(url) => format!("{setting} ({url})"),
+        None => setting.to_owned(),
     }
 }
 
@@ -979,6 +1000,24 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[test]
+    fn a_refused_address_is_shown_without_its_secrets() {
+        for (raw, shown) in [
+            (
+                "https://git.lan/a?t=s3cr3t#s3cr3t",
+                "url (https://git.lan/a)",
+            ),
+            (" https://u:s3cr3t@git.lan:81 ", "url (https://git.lan:81/)"),
+            ("ldap://s3cr3t@dir.lan:389", "url (ldap://dir.lan:389)"),
+            ("https://u:12/s3cr3t@git.lan", "url"),
+            ("u:s3cr3t@git.lan", "url"),
+            ("git.lan/?t=s3cr3t", "url"),
+            ("", "url"),
+        ] {
+            assert_eq!(name_address("url", raw), shown, "{raw}");
+        }
+    }
 
     struct SequencedResolver {
         answers: Mutex<VecDeque<Vec<SocketAddr>>>,

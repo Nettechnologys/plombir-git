@@ -485,6 +485,15 @@ impl Person {
         pr
     }
 
+    async fn edit(&self, number: i64, changes: serde_json::Value) -> (u16, serde_json::Value) {
+        self.api(
+            reqwest::Method::PATCH,
+            &format!("/repos/held_owner/proj/pulls/{number}"),
+            Some(changes),
+        )
+        .await
+    }
+
     async fn merge(&self, number: i64, strategy: &str) -> (u16, serde_json::Value) {
         let head = self.head_of(number).await;
         self.api(
@@ -494,6 +503,94 @@ impl Person {
         )
         .await
     }
+
+    async fn delete(&self, path: &str) -> (u16, serde_json::Value) {
+        self.api(
+            reqwest::Method::DELETE,
+            &format!("/repos/held_owner/proj/{path}"),
+            None,
+        )
+        .await
+    }
+
+    /// Attach a file to `thread`, such as `pulls/1`. Returns where it is read.
+    async fn attach(&self, thread: &str) -> String {
+        let assets = format!("{thread}/assets");
+        let file = reqwest::multipart::Part::bytes(b"evidence".to_vec())
+            .file_name("log.txt")
+            .mime_str("text/plain")
+            .unwrap();
+        let response = reqwest::Client::new()
+            .post(format!(
+                "{}/api/v1/repos/held_owner/proj/{assets}",
+                self.base
+            ))
+            .bearer_auth(&self.session)
+            .multipart(reqwest::multipart::Form::new().part("attachment", file))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201);
+        let attachment: serde_json::Value = response.json().await.unwrap();
+        format!("{assets}/{}", attachment["id"])
+    }
+
+    /// Attach a file to pull request `number` and one to a review comment on
+    /// `file` in it.
+    async fn attach_to_pull_request(&self, number: i64, file: &str) -> [String; 2] {
+        let (status, comment) = self
+            .api(
+                reqwest::Method::POST,
+                &format!("/repos/held_owner/proj/pulls/{number}/comments"),
+                Some(serde_json::json!({
+                    "path": file, "line": 1, "side": "RIGHT", "body": "see the log"
+                })),
+            )
+            .await;
+        assert_eq!(status, 201, "{comment}");
+        [
+            self.attach(&format!("pulls/{number}")).await,
+            self.attach(&format!("pulls/comments/{}", comment["id"]))
+                .await,
+        ]
+    }
+
+    /// Fails unless every one of `attachments` can still be read.
+    async fn still_reads(&self, attachments: &[String], when: &str) {
+        for attachment in attachments {
+            let response = reqwest::Client::new()
+                .get(format!(
+                    "{}/api/v1/repos/held_owner/proj/{attachment}",
+                    self.base
+                ))
+                .bearer_auth(&self.session)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{when}: {attachment}");
+            assert_eq!(response.text().await.unwrap(), "evidence", "{when}");
+        }
+    }
+}
+
+/// The files of attachments in storage.
+fn stored_attachments(repo_root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut directories = vec![repo_root.join("attachments")];
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
 }
 
 /// A merge that cannot be kept does not happen: afterwards it would be too
@@ -701,6 +798,42 @@ async fn a_merge_that_landed_is_finished_whatever_became_of_the_base_branch() {
     assert_eq!(pr["merge_commit_sha"], lost.merged.as_str());
 }
 
+/// The row had not caught up with the branch when the server died, and a push of
+/// that moment took the head that is kept further. Neither is what was merged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_finished_later_names_the_head_that_was_merged() {
+    use rg_db::entities::pull_request;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    for strategy in ["merge", "squash", "rebase"] {
+        let lost = LostRow::after(strategy).await;
+        let head = git(&lost.bare, &["rev-parse", "feature"]);
+        pull_request::Entity::update_many()
+            .col_expr(
+                pull_request::Column::HeadSha,
+                sea_orm::sea_query::Expr::value(Some(lost.tip.clone())),
+            )
+            .filter(pull_request::Column::Number.eq(lost.number))
+            .exec(&lost.db)
+            .await
+            .unwrap();
+        std::fs::write(
+            only_pull_request_refs(&lost.bare).join("head"),
+            format!("{}\n", lost.merged),
+        )
+        .unwrap();
+
+        lost.look_after().await;
+
+        assert_eq!(
+            lost.owner.pull_request(lost.number).await["state"],
+            "merged",
+            "{strategy}"
+        );
+        assert_eq!(lost.owner.head_of(lost.number).await, head, "{strategy}");
+    }
+}
+
 /// The server died as it moved the branch, and the branch says nothing any more.
 /// Whether the work was on it is for a person to decide.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -733,6 +866,77 @@ async fn a_merge_nobody_can_tell_about_waits_for_a_person() {
     let (status, body) = lost.owner.merge(lost.number, "merge").await;
     assert_eq!(status, 200, "{body}");
     assert_ne!(lost.main(), lost.tip);
+}
+
+/// The page asks a person only about a merge that nobody can tell about, and
+/// not any more once they have answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_says_that_its_merge_waits_for_a_person() {
+    let lost = LostRow::after("merge").await;
+    let asks = || async {
+        lost.owner
+            .pull_request(lost.number)
+            .await
+            .get("merge_undecided")
+            .cloned()
+    };
+    assert_eq!(asks().await, None, "the server settles this one by itself");
+    let pr_refs = only_pull_request_refs(&lost.bare);
+    std::fs::remove_file(pr_refs.join("landed")).ok();
+    std::fs::write(pr_refs.join("publishing"), format!("{}\n", lost.merged)).unwrap();
+    assert_eq!(asks().await, None, "the branch holds the merge");
+    lost.move_main_to(&lost.tip);
+
+    assert_eq!(asks().await, Some(serde_json::json!(true)));
+    lost.owner.close(lost.number).await;
+    assert_eq!(asks().await, None);
+}
+
+/// The acceptance of card_499ba4060d86: two people merge into one branch at the
+/// same moment. One of them may be told to try again; neither hears that the
+/// server failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_merges_at_once_are_both_answered() {
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let owner = Person::register(&base, "held_owner").await;
+    owner.create_repo().await;
+    let root = tempfile::tempdir().unwrap();
+    let work = owner.clone_repo(root.path(), "held_owner").await;
+    let bare = repo_root.join("held_owner/proj.git");
+    let strategies = ["merge", "squash", "rebase"];
+    let mut merged = 0;
+    for pair in 0..12 {
+        let mut numbers = Vec::new();
+        for side in ["a", "b"] {
+            let name = format!("{side}{pair}");
+            in_work(&work, &["reset", "-q", "--hard", "origin/main"]).await;
+            push(&work, &name, &format!("{name}.txt"), &[]).await;
+            numbers.push(owner.open(&name).await);
+        }
+        let (first, second) = (strategies[pair % 3], strategies[(pair + pair / 3) % 3]);
+
+        let (one, two) = tokio::join!(
+            owner.merge(numbers[0], first),
+            owner.merge(numbers[1], second)
+        );
+
+        for ((status, body), (number, strategy)) in [one, two]
+            .into_iter()
+            .zip(numbers.into_iter().zip([first, second]))
+        {
+            if status == 409 {
+                let (status, body) = owner.merge(number, strategy).await;
+                assert_eq!(status, 200, "pair {pair}, {strategy}, again: {body}");
+            } else {
+                assert_eq!(status, 200, "pair {pair}, {strategy}: {body}");
+            }
+            assert_eq!(owner.pull_request(number).await["state"], "merged");
+            merged += 1;
+        }
+    }
+    let files = git(&bare, &["ls-tree", "--name-only", "main"]);
+    let arrived = files.lines().filter(|file| file.ends_with(".txt")).count();
+    assert_eq!(arrived, merged, "{files}");
 }
 
 /// The control: the same with the branch still holding the merge is no question.
@@ -770,6 +974,297 @@ async fn a_pull_request_whose_merge_landed_is_not_opened_again() {
     let pr = lost.owner.pull_request(lost.number).await;
     assert_eq!(pr["state"], "merged");
     assert_eq!(pr["merge_commit_sha"], lost.merged.as_str());
+}
+
+/// card_4b11c1e21c94: `merged` is where a pull request ends. Opened again it could
+/// be merged a second time, and closed it could be opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merged_pull_request_is_neither_opened_nor_closed() {
+    let (base, _db, _repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let owner = Person::register(&base, "held_owner").await;
+    owner.create_repo().await;
+    let root = tempfile::tempdir().unwrap();
+    let work = owner.clone_repo(root.path(), "held_owner").await;
+    push(&work, "done", "done.txt", &[]).await;
+    let number = owner.open("done").await;
+    let (status, body) = owner.merge(number, "merge").await;
+    assert_eq!(status, 200, "{body}");
+    let merged = owner.pull_request(number).await;
+
+    for state in ["open", "closed"] {
+        let (status, body) = owner
+            .edit(
+                number,
+                serde_json::json!({ "state": state, "title": "Again" }),
+            )
+            .await;
+        assert_eq!(status, 409, "{state}: {body}");
+        let pr = owner.pull_request(number).await;
+        assert_eq!(pr["state"], "merged", "{state}");
+        assert_eq!(pr["title"], "done", "{state}: half of a refused request");
+        assert_eq!(pr["merge_commit_sha"], merged["merge_commit_sha"]);
+        assert_eq!(pr["merged_at"], merged["merged_at"]);
+    }
+
+    let (status, body) = owner
+        .edit(number, serde_json::json!({ "title": "What it did" }))
+        .await;
+    assert_eq!(status, 200, "the control: {body}");
+    assert_eq!(body["title"], "What it did");
+    assert_eq!(body["state"], "merged");
+}
+
+/// What `PATCH` of v0.4.6 and older did to a merged pull request.
+async fn write_state_over(db: &rg_db::DatabaseConnection, number: i64, state: &str) {
+    use rg_db::entities::pull_request;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    pull_request::Entity::update_many()
+        .col_expr(
+            pull_request::Column::State,
+            sea_orm::sea_query::Expr::value(state),
+        )
+        .filter(pull_request::Column::Number.eq(number))
+        .exec(db)
+        .await
+        .unwrap();
+}
+
+/// card_93ff15a6dea0: an earlier version could open or close a pull request that
+/// was merged. It is merged all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_opened_after_its_merge_by_an_earlier_version_is_still_merged() {
+    use reqwest::Method;
+    use sea_orm::{EntityTrait, PaginatorTrait};
+
+    let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let owner = Person::register(&base, "held_owner").await;
+    owner.create_repo().await;
+    let root = tempfile::tempdir().unwrap();
+    let work = owner.clone_repo(root.path(), "held_owner").await;
+    push(&work, "done", "done.txt", &[]).await;
+    let number = owner.open("done").await;
+    let attachments = owner.attach_to_pull_request(number, "done.txt").await;
+    let (status, body) = owner.merge(number, "merge").await;
+    assert_eq!(status, 200, "{body}");
+    let merged = owner.pull_request(number).await;
+    let head = owner.head_of(number).await;
+    let bare = repo_root.join("held_owner/proj.git");
+    let main = git(&bare, &["rev-parse", "main"]);
+    let events = || async {
+        rg_db::entities::pr_event::Entity::find()
+            .count(&db)
+            .await
+            .unwrap()
+    };
+
+    let merge = serde_json::json!({ "strategy": "merge", "head_sha": head });
+    let requests = [
+        (
+            Method::PATCH,
+            "",
+            Some(serde_json::json!({ "state": "open" })),
+        ),
+        (
+            Method::PATCH,
+            "",
+            Some(serde_json::json!({ "state": "closed" })),
+        ),
+        (
+            Method::PATCH,
+            "",
+            Some(serde_json::json!({ "draft": true })),
+        ),
+        (Method::POST, "/merge", Some(merge.clone())),
+        (Method::PUT, "/auto-merge", Some(merge.clone())),
+        (Method::PUT, "/merge-queue", Some(merge)),
+        (Method::DELETE, "", None),
+    ];
+    for state in ["open", "closed"] {
+        for (method, path, body) in &requests {
+            write_state_over(&db, number, state).await;
+            let what = format!("{state}: {method} {path} {body:?}");
+            let (status, answer) = owner
+                .api(
+                    method.clone(),
+                    &format!("/repos/held_owner/proj/pulls/{number}{path}"),
+                    body.clone(),
+                )
+                .await;
+            assert_eq!(status, 409, "{what}: {answer}");
+            owner.still_reads(&attachments, &what).await;
+            assert_eq!(git(&bare, &["rev-parse", "main"]), main, "{what}");
+        }
+
+        write_state_over(&db, number, state).await;
+        let events_before = events().await;
+        let moved = rg_core::pull_request::settle_stale_merges(&db, &repo_root, None)
+            .await
+            .unwrap();
+        assert!(moved.is_empty(), "{state}: the branch did not move again");
+        assert_eq!(owner.pull_request(number).await, merged, "{state}");
+        assert_eq!(events().await, events_before, "{state}: told once more");
+    }
+
+    // The control: closed and never merged, though its base is known.
+    in_work(&work, &["reset", "-q", "--hard", "origin/main"]).await;
+    push(&work, "dropped", "dropped.txt", &[]).await;
+    let dropped = owner.open("dropped").await;
+    owner.close(dropped).await;
+    rg_core::pull_request::settle_stale_merges(&db, &repo_root, None)
+        .await
+        .unwrap();
+    assert_eq!(owner.pull_request(dropped).await["state"], "closed");
+    let (status, body) = owner.delete(&format!("pulls/{dropped}")).await;
+    assert_eq!(status, 204, "{body}");
+}
+
+/// card_999fbe612788: while a pull request is being merged nobody deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_is_not_deleted_while_it_is_being_merged() {
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let owner = Person::register(&base, "held_owner").await;
+    owner.create_repo().await;
+    let root = tempfile::tempdir().unwrap();
+    let work = owner.clone_repo(root.path(), "held_owner").await;
+    push(&work, "feature", "feature.txt", &[]).await;
+    let number = owner.open("feature").await;
+    let attachments = owner.attach_to_pull_request(number, "feature.txt").await;
+    let id = owner.pull_request(number).await["id"].as_i64().unwrap();
+
+    let merging =
+        rg_core::operation_lock::take(&repo_root, rg_core::operation_lock::Subject::Merge(id))
+            .await
+            .unwrap();
+    let (status, body) = owner.delete(&format!("pulls/{number}")).await;
+    assert_eq!(status, 409, "{body}");
+    owner.still_reads(&attachments, "refused").await;
+    drop(merging);
+
+    let (status, body) = owner.delete(&format!("pulls/{number}")).await;
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(stored_attachments(&repo_root), Vec::<PathBuf>::new());
+}
+
+/// The last look at the state is the one that counts, and until then nothing of
+/// the pull request is gone. Here it is merged between the two looks, by a server
+/// that does not take the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletion_that_loses_to_a_merge_leaves_the_attachments() {
+    use sea_orm::ConnectionTrait;
+
+    let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let owner = Person::register(&base, "held_owner").await;
+    owner.create_repo().await;
+    let root = tempfile::tempdir().unwrap();
+    let work = owner.clone_repo(root.path(), "held_owner").await;
+    push(&work, "feature", "feature.txt", &[]).await;
+    let number = owner.open("feature").await;
+    let attachments = owner.attach_to_pull_request(number, "feature.txt").await;
+    for statement in [
+        "INSERT INTO merge_queue_entries (repo_id, pr_id, enqueued_by_id, strategy, \
+         attempt_number, status, created_at, updated_at) \
+         SELECT repo_id, id, author_id, 'merge', 1, 'queued', created_at, created_at \
+         FROM pull_requests",
+        "CREATE TRIGGER merged_meanwhile AFTER UPDATE OF status ON merge_queue_entries \
+         WHEN NEW.status = 'canceled' BEGIN \
+         UPDATE pull_requests SET state = 'merged', merged_at = updated_at \
+         WHERE id = NEW.pr_id; END",
+    ] {
+        db.execute_unprepared(statement).await.unwrap();
+    }
+
+    let (status, body) = owner.delete(&format!("pulls/{number}")).await;
+
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(owner.pull_request(number).await["state"], "merged");
+    owner.still_reads(&attachments, "merged meanwhile").await;
+    assert_eq!(stored_attachments(&repo_root).len(), 2);
+}
+
+/// Of a merge and a deletion of the same moment one takes place, and what is
+/// left of the pull request is all of it or nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_is_either_merged_or_deleted() {
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let owner = Person::register(&base, "held_owner").await;
+    owner.create_repo().await;
+    let root = tempfile::tempdir().unwrap();
+    let work = owner.clone_repo(root.path(), "held_owner").await;
+    for round in 0..6 {
+        let name = format!("round{round}");
+        let file = format!("{name}.txt");
+        in_work(&work, &["reset", "-q", "--hard", "origin/main"]).await;
+        push(&work, &name, &file, &[]).await;
+        let number = owner.open(&name).await;
+        let before = stored_attachments(&repo_root).len();
+        let attachments = owner.attach_to_pull_request(number, &file).await;
+
+        let path = format!("pulls/{number}");
+        let merge_path = format!("/repos/held_owner/proj/{path}/merge");
+        let request = serde_json::json!({
+            "strategy": "merge", "head_sha": owner.head_of(number).await
+        });
+        let ((merge, merge_answer), (delete, delete_answer)) = tokio::join!(
+            owner.api(reqwest::Method::POST, &merge_path, Some(request)),
+            owner.delete(&path)
+        );
+
+        let answers = format!("round {round}: {merge_answer}, {delete_answer}");
+        if merge == 200 {
+            assert_eq!(delete, 409, "{answers}");
+            assert_eq!(owner.pull_request(number).await["state"], "merged");
+            owner.still_reads(&attachments, &answers).await;
+        } else {
+            assert!([404, 409].contains(&merge), "{answers}");
+            assert_eq!(delete, 204, "{answers}");
+            assert_eq!(stored_attachments(&repo_root).len(), before, "{answers}");
+        }
+    }
+}
+
+/// An interrupted merge that reached the base branch is finished, not deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_pull_request_whose_merge_lost_its_row_finishes_the_merge() {
+    let lost = LostRow::after("merge").await;
+
+    let (status, body) = lost.owner.delete(&format!("pulls/{}", lost.number)).await;
+
+    assert_eq!(status, 409, "{body}");
+    let pr = lost.owner.pull_request(lost.number).await;
+    assert_eq!(pr["state"], "merged");
+    assert_eq!(pr["merge_commit_sha"], lost.merged.as_str());
+    assert_eq!(lost.main(), lost.merged);
+}
+
+/// Whichever of the two is served first, a pull request that was merged says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opening_a_pull_request_does_not_undo_a_merge_of_the_same_moment() {
+    let (base, _db, _repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let owner = Person::register(&base, "held_owner").await;
+    owner.create_repo().await;
+    let root = tempfile::tempdir().unwrap();
+    let work = owner.clone_repo(root.path(), "held_owner").await;
+    for round in 0..8 {
+        let name = format!("round{round}");
+        in_work(&work, &["reset", "-q", "--hard", "origin/main"]).await;
+        push(&work, &name, &format!("{name}.txt"), &[]).await;
+        let number = owner.open(&name).await;
+
+        let ((merge, merge_answer), (open, open_answer)) = tokio::join!(
+            owner.merge(number, "merge"),
+            owner.edit(number, serde_json::json!({ "state": "open" }))
+        );
+
+        assert!([200, 409].contains(&merge), "{round}: {merge_answer}");
+        assert!([200, 409].contains(&open), "{round}: {open_answer}");
+        let expected = if merge == 200 { "merged" } else { "open" };
+        assert_eq!(
+            owner.pull_request(number).await["state"],
+            expected,
+            "round {round}: merge {merge}, open {open}"
+        );
+    }
 }
 
 /// A merge under way is left alone for as long as it takes. The repository's own
@@ -816,7 +1311,7 @@ async fn a_merge_under_way_is_nobody_elses_however_old_its_claim() {
         rg_core::pull_request::settle_stale_merges(&db, &repo_root, None)
             .await
             .unwrap();
-        let state = owner.pull_request(number).await["state"].clone();
+        let state = owner.pull_request(number).await;
         let second =
             tokio::time::timeout(Duration::from_secs(20), owner.merge(number, "merge")).await;
         std::fs::write(&go_on, "").unwrap();
@@ -824,7 +1319,11 @@ async fn a_merge_under_way_is_nobody_elses_however_old_its_claim() {
     };
     let ((status, body), (state, second)) = tokio::join!(owner.merge(number, "rebase"), meddle);
 
-    assert_eq!(state, "merging", "taken for one its server left behind");
+    assert_eq!(
+        state["state"], "merging",
+        "taken for one its server left behind"
+    );
+    assert_eq!(state.get("merge_undecided"), None, "it is under way");
     let (second_status, second_body) = second.expect("a second merge is refused, not begun");
     assert_eq!(second_status, 409, "{second_body}");
     assert_eq!(status, 200, "{body}");

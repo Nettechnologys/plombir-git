@@ -195,6 +195,33 @@ pub(crate) async fn name_allow_list(
         .collect())
 }
 
+/// A protection rule, of a branch, a tag or a deployment, for a reader who may,
+/// or may not, see its allow-list.
+///
+/// The rules of a public repository are public — the branch list marks the
+/// protected ones — but whose account passes them is told only to those who
+/// write to the repository (audit finding F14). For the rest the list is left
+/// out rather than empty: an empty list is a rule without exceptions.
+pub(crate) fn shown_to<T: serde::Serialize>(
+    rule: T,
+    writer: bool,
+) -> Result<serde_json::Value, crate::error::AppError> {
+    let mut shown = serde_json::to_value(rule).map_err(crate::error::AppError::internal)?;
+    if let (false, Some(fields)) = (writer, shown.as_object_mut()) {
+        for list in [
+            "allowed_push_users",
+            "allowed_push_user_ids",
+            "allowed_users",
+            "allowed_user_ids",
+            "allowed_approvers",
+            "allowed_approver_ids",
+        ] {
+            fields.remove(list);
+        }
+    }
+    Ok(shown)
+}
+
 /// The accounts a set of rows names, keyed by id.
 ///
 /// The mirror of [`UserRef`] on the way out: a membership row carries a

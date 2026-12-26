@@ -304,3 +304,70 @@ async fn a_head_that_is_only_in_the_fork_is_brought_over() {
     assert!(holds(&fixture.bare, &head));
     assert_eq!(git(&fixture.bare, &["for-each-ref", "refs/forks/"]), "");
 }
+
+/// card_0840d1882993: a process that dies while it reads a fork's head leaves the
+/// ref it fetched the head to. One that somebody may still read stays.
+#[tokio::test]
+async fn a_scratch_ref_of_a_process_that_is_gone_is_removed() {
+    let fixture = fixture().await;
+    let head = commit(&fixture.bare, &fixture.main(), "brought from a fork");
+    let now = chrono::Utc::now().timestamp();
+    let id = "0123456789abcdef0123456789abcdef";
+    let in_use = format!("refs/forks/{now}-{id}");
+    let of_an_hour_ago = format!("refs/forks/{}-{id}", now - 3600);
+    let not_ours = "refs/forks/alice/feature".to_string();
+    let left = [
+        format!("refs/forks/{}-{id}", now - 2 * 24 * 3600),
+        // As they were called before the name told the time.
+        format!("refs/forks/{id}"),
+    ];
+    for name in [&in_use, &of_an_hour_ago, &not_ours]
+        .into_iter()
+        .chain(&left)
+    {
+        git(&fixture.bare, &["update-ref", name, &head]);
+    }
+
+    fixture.reconcile().await;
+
+    let mut stay = [in_use, of_an_hour_ago, not_ours];
+    stay.sort();
+    assert_eq!(
+        git(
+            &fixture.bare,
+            &["for-each-ref", "--format=%(refname)", "refs/forks/"]
+        ),
+        stay.join("\n")
+    );
+}
+
+/// A scratch ref may be all that holds the head of a pull request older than the
+/// refs that keep one: it stays until the head is on such a ref.
+#[tokio::test]
+async fn a_scratch_ref_stays_until_the_head_it_holds_is_kept() {
+    let fixture = fixture().await;
+    let head = commit(&fixture.bare, &fixture.main(), "brought from a fork");
+    let scratch = "refs/forks/0123456789abcdef0123456789abcdef";
+    git(&fixture.bare, &["update-ref", scratch, &head]);
+    let pr = fixture.pull_request(1, "open", Some(&head)).await;
+    let kept_by = format!("refs/plombir/pr/{}/head", pr.id);
+    let left = || {
+        git(
+            &fixture.bare,
+            &["for-each-ref", "--format=%(refname)", "refs/forks/"],
+        )
+    };
+
+    // Somebody else is writing the ref, as far as git can tell.
+    let lock = fixture.bare.join(format!("{kept_by}.lock"));
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    fixture.reconcile().await;
+    assert_eq!(kept(&fixture.bare), "", "the ref was to be refused");
+    assert_eq!(left(), scratch);
+
+    std::fs::remove_file(&lock).unwrap();
+    fixture.reconcile().await;
+    assert_eq!(kept(&fixture.bare), format!("{kept_by} {head}"));
+    assert_eq!(left(), "");
+}

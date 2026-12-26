@@ -11,6 +11,7 @@
   } from '#lib/asyncStateOwnership';
   import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
   import { safeHexColor } from '#lib/utils/color';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
 
   const t = createT();
 
@@ -34,6 +35,11 @@
   let newTitle = $state('');
   let newBody = $state('');
   let newLabels = $state<string[]>([]);
+  // The template the form was opened from, by its file name.
+  let newTemplate = $state('');
+  // Choosing labels takes write access. A template's labels do not: the server
+  // applies them itself (card_f31698df8e92).
+  const permission = viewerPermission(() => owner, () => repo);
   let creating = $state(false);
   const issueListRequests = new LatestRepositoryResourceRequestFence<string>();
   const labelListRequests = new LatestRepositoryRequestFence();
@@ -56,6 +62,7 @@
     newTitle = '';
     newBody = '';
     newLabels = [];
+    newTemplate = '';
     creating = false;
     error = '';
     void loadIssues(expectedOwner, expectedRepo, 'open', routeGeneration);
@@ -144,13 +151,29 @@
     try {
       creating = true;
       error = '';
-      const selectedLabels = newLabels.length > 0 ? [...newLabels] : undefined;
-      await issues.create(expectedOwner, expectedRepo, newTitle, newBody || undefined, selectedLabels);
+      // What the picker shows is what is sent. Where there is no picker, a
+      // template's labels are left to the server.
+      const labelsShown = permission.canWrite && !labelsLoading && !labelsError;
+      const picked = labelsShown ? newLabels.filter((name) => labelColors.has(name)) : [];
+      if (newTemplate) {
+        await issues.create(
+          expectedOwner,
+          expectedRepo,
+          newTitle,
+          newBody || undefined,
+          labelsShown ? picked : undefined,
+          newTemplate,
+        );
+      } else {
+        const selectedLabels = picked.length > 0 ? picked : undefined;
+        await issues.create(expectedOwner, expectedRepo, newTitle, newBody || undefined, selectedLabels);
+      }
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
       showCreate = false;
       newTitle = '';
       newBody = '';
       newLabels = [];
+      newTemplate = '';
       await loadIssues(expectedOwner, expectedRepo, filterState, expectedRoute);
     } catch (e: any) {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) error = e.message;
@@ -193,6 +216,7 @@
     newTitle = template?.title || '';
     newBody = template?.content || '';
     newLabels = Array.isArray(template?.labels) ? [...template.labels] : [];
+    newTemplate = template?.file_name || '';
     showChooser = false;
     showCreate = true;
   }
@@ -291,35 +315,37 @@
           {t('issues.create_form.body')} <span class="optional">{t('issues.create_form.body_hint')}</span>
           <textarea bind:value={newBody} rows="6" placeholder={t('issues.create_form.body_placeholder')} disabled={creating}></textarea>
         </label>
-        <fieldset class="label-picker" disabled={creating || labelsLoading}>
-          <legend>
-            {t('issues.create_form.labels')} <span class="optional">{t('issues.create_form.labels_hint')}</span>
-          </legend>
-          {#if labelsLoading}
-            <p class="label-picker-note">{t('issues.create_form.labels_loading')}</p>
-          {:else if labelsError}
-            <p class="label-picker-note label-picker-error" role="status">
-              {t('issues.create_form.labels_unavailable')}
-            </p>
-          {:else if labelOptions.length === 0}
-            <p class="label-picker-note">{t('issues.create_form.labels_empty')}</p>
-          {:else}
-            <div class="label-options">
-              {#each labelOptions as label (label.id)}
-                <label class="label-option">
-                  <input
-                    type="checkbox"
-                    value={label.name}
-                    checked={newLabels.includes(label.name)}
-                    onchange={(event) => toggleLabel(label.name, event.currentTarget.checked)}
-                  />
-                  <span class="label-swatch" style={`background-color: ${safeHexColor(label.color, '#888888')}`}></span>
-                  <span>{label.name}</span>
-                </label>
-              {/each}
-            </div>
-          {/if}
-        </fieldset>
+        {#if permission.canWrite}
+          <fieldset class="label-picker" disabled={creating || labelsLoading}>
+            <legend>
+              {t('issues.create_form.labels')} <span class="optional">{t('issues.create_form.labels_hint')}</span>
+            </legend>
+            {#if labelsLoading}
+              <p class="label-picker-note">{t('issues.create_form.labels_loading')}</p>
+            {:else if labelsError}
+              <p class="label-picker-note label-picker-error" role="status">
+                {t('issues.create_form.labels_unavailable')}
+              </p>
+            {:else if labelOptions.length === 0}
+              <p class="label-picker-note">{t('issues.create_form.labels_empty')}</p>
+            {:else}
+              <div class="label-options">
+                {#each labelOptions as label (label.id)}
+                  <label class="label-option">
+                    <input
+                      type="checkbox"
+                      value={label.name}
+                      checked={newLabels.includes(label.name)}
+                      onchange={(event) => toggleLabel(label.name, event.currentTarget.checked)}
+                    />
+                    <span class="label-swatch" style={`background-color: ${safeHexColor(label.color, '#888888')}`}></span>
+                    <span>{label.name}</span>
+                  </label>
+                {/each}
+              </div>
+            {/if}
+          </fieldset>
+        {/if}
         <div class="form-actions">
           <button type="submit" class="btn-primary" disabled={creating}>{t('issues.create_form.submit')}</button>
           <button type="button" class="btn-secondary" onclick={() => { showCreate = false; if (issueTemplates.length > 0 || templateConfig.contact_links.length > 0) showChooser = true; }}>{t('issues.create_form.cancel')}</button>

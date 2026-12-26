@@ -2,6 +2,7 @@ use crate::entities::{
     ci_environment, ci_environment_approval, pipeline_job,
     user::{self, Entity as UserEntity},
 };
+use crate::exact;
 use crate::user_grants::{self, Target};
 use anyhow::{Context, Result};
 use sea_orm::sea_query::{Expr, Query};
@@ -30,7 +31,11 @@ pub async fn find_by_name(
 ) -> Result<Option<ci_environment::Model>> {
     ci_environment::Entity::find()
         .filter(ci_environment::Column::RepoId.eq(repo_id))
-        .filter(ci_environment::Column::Name.eq(name))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            ci_environment::Column::Name,
+            name,
+        ))
         .one(db)
         .await
         .context("db: find CI environment by name")
@@ -73,6 +78,7 @@ async fn create_with_approvers_once(
         .await
         .context("db: begin CI environment grant write")?;
     let result: Result<ci_environment::Model> = async {
+        user_grants::lock_principals(&transaction, &allowed_approver_ids).await?;
         let created = model
             .insert(&transaction)
             .await
@@ -170,6 +176,7 @@ async fn update_with_approvers_once(
         .begin()
         .await
         .context("db: begin CI environment grant update")?;
+    user_grants::lock_principals(&transaction, &allowed_approver_ids).await?;
     ci_environment::Entity::update_many()
         .col_expr(
             ci_environment::Column::UpdatedAt,

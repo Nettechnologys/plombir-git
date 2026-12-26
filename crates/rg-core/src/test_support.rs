@@ -619,6 +619,25 @@ pub(crate) fn spawn_git_http_backend(root: &std::path::Path) -> GitHttpBackend {
     }
 }
 
+/// The git processes `work` starts on this thread, by their command lines.
+pub(crate) fn git_commands_of<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+        .with_ansi(false)
+        .finish();
+    let answer = tracing::subscriber::with_default(subscriber, work);
+    let commands = logs
+        .rendered()
+        .lines()
+        .filter(|line| line.contains("git_cli{") && line.trim_end().ends_with(": new"))
+        .map(str::to_string)
+        .collect();
+    (answer, commands)
+}
+
 #[cfg(test)]
 mod parked_task_tests {
     use super::*;

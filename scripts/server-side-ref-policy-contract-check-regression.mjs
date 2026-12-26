@@ -172,13 +172,14 @@ try {
 
   const mergeQueue = path.join(fixture, 'crates/rg-core/src/pull_request/merge_queue.rs');
   const cleanMergeQueue = readFileSync(mergeQueue, 'utf8');
-  writeFileSync(
-    mergeQueue,
-    cleanMergeQueue.replace(
-      '"fetch",\n                    &head_repo_path',
-      '"fetch",\n                    "--tags",\n                    &head_repo_path',
-    ),
+  const taggedMergeQueue = cleanMergeQueue.replace(
+    /"fetch",(\s+)&head_repo_path/,
+    '"fetch",$1"--tags",$1&head_repo_path',
   );
+  if (taggedMergeQueue === cleanMergeQueue) {
+    throw new Error('the merge queue no longer fetches a fork head the way this mutation expects');
+  }
+  writeFileSync(mergeQueue, taggedMergeQueue);
   expectRed('object transfer stores tags mutation', 'is classified object-transfer-only but stores refs');
   writeFileSync(mergeQueue, cleanMergeQueue);
 

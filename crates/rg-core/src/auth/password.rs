@@ -435,14 +435,22 @@ pub(crate) fn dummy_verification_burns() -> usize {
 /// Password validation error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasswordError {
-    TooShort { min: usize, got: usize },
-    TooLong { max: usize, got: usize },
+    TooShort {
+        min: usize,
+        got: usize,
+    },
+    TooLong {
+        max: usize,
+        got: usize,
+    },
     NoUppercase,
     NoLowercase,
     NoDigit,
     NoSpecialChar,
     ContainsWhitespace,
-    TooCommon(String),
+    /// Carries no text: whoever receives the error answers and logs it, and the
+    /// only text there is here is the password.
+    TooCommon,
     ContainsUsername,
 }
 
@@ -467,11 +475,7 @@ impl std::fmt::Display for PasswordError {
                 "password must contain at least one special character (!@#$%^&*...)"
             ),
             Self::ContainsWhitespace => write!(f, "password must not contain whitespace"),
-            Self::TooCommon(pwd) => write!(
-                f,
-                "password '{}' is too common — please choose a stronger one",
-                pwd
-            ),
+            Self::TooCommon => write!(f, "password is too common — please choose a stronger one"),
             Self::ContainsUsername => write!(f, "password must not contain the username"),
         }
     }
@@ -636,11 +640,11 @@ impl PasswordValidator {
                 .take_while(|c| c.is_ascii_alphabetic())
                 .collect();
             if !stripped.is_empty() && COMMON_PASSWORDS.iter().any(|p| stripped == *p) {
-                return Err(PasswordError::TooCommon(password.to_string()));
+                return Err(PasswordError::TooCommon);
             }
             // Also check exact match for short common passwords like "123456"
             if COMMON_PASSWORDS.iter().any(|p| lower == *p) {
-                return Err(PasswordError::TooCommon(password.to_string()));
+                return Err(PasswordError::TooCommon);
             }
         }
 
@@ -796,24 +800,51 @@ mod tests {
         // Common passwords with proper char classes should still be rejected
         assert!(matches!(
             v.validate("Password1!"),
-            Err(PasswordError::TooCommon(_))
+            Err(PasswordError::TooCommon)
         ));
         assert!(matches!(
             v.validate("Admin123!"),
-            Err(PasswordError::TooCommon(_))
+            Err(PasswordError::TooCommon)
         ));
         assert!(matches!(
             v.validate("Qwerty1!"),
-            Err(PasswordError::TooCommon(_))
+            Err(PasswordError::TooCommon)
         ));
         assert!(matches!(
             v.validate("Welcome1!"),
-            Err(PasswordError::TooCommon(_))
+            Err(PasswordError::TooCommon)
         ));
         assert!(matches!(
             v.validate("Test123!"),
-            Err(PasswordError::TooCommon(_))
+            Err(PasswordError::TooCommon)
         ));
+    }
+
+    /// The refusal is answered, shown and logged by whoever receives it, so it
+    /// must not carry the password it refuses (card_e574bdc1b5c0).
+    #[test]
+    fn no_refusal_repeats_the_password() {
+        let v = PasswordValidator::default();
+        for password in [
+            "Sh0rt!",
+            "Password1!",
+            "Qwerty2026!X",
+            "nouppercase1!",
+            "NOLOWERCASE1!",
+            "NoDigits!Here",
+            "NoSpecial1Here",
+            "Has Space1!",
+        ] {
+            let error = v.validate(password).expect_err(password);
+            assert!(
+                !format!("{error} {error:?}").contains(password),
+                "the refusal repeats {password}: {error}"
+            );
+        }
+        let error = v
+            .validate_with_username("Alice-Agent7!", "alice-agent")
+            .expect_err("a password with the username in it");
+        assert!(!format!("{error} {error:?}").contains("Alice-Agent7!"));
     }
 
     #[test]

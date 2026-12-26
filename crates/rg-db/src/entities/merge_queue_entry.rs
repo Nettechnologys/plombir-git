@@ -18,6 +18,8 @@ pub struct Model {
     pub attempt_number: i64,
     /// queued / running / merged / failed / canceled
     pub status: String,
+    /// Why the entry `failed`. In a `running` one, what withdrew the consent to
+    /// merge since it was claimed, as JSON: it does not go back to `queued`.
     pub failure_reason: Option<String>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
@@ -27,6 +29,9 @@ pub struct Model {
     pub merge_group_base_sha: Option<String>,
     pub merge_group_head_sha: Option<String>,
     pub merge_group_pipeline_id: Option<i64>,
+    /// When processing this entry first failed for a reason that may pass, if it
+    /// has done nothing else since. Forgotten with a new head and a new attempt.
+    pub failing_since: Option<DateTimeUtc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

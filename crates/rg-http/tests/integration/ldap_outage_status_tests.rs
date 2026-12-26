@@ -1250,3 +1250,104 @@ async fn a_wrong_directory_password_on_sudo_is_a_strike() {
     assert_eq!(response.status().as_u16(), 401);
     assert_eq!(harness.login_attempts().await, 1);
 }
+
+impl Harness {
+    /// Turn maintenance mode on, as an administrator of the instance would.
+    async fn start_maintenance(&self) {
+        let admin = rg_db::ops::user_ops::create_user(
+            &self.db,
+            "maint-admin",
+            "maint-admin@example.com",
+            "",
+            "Maintenance Admin",
+        )
+        .await
+        .unwrap();
+        rg_db::ops::user_ops::update_by_id(&self.db, admin.id, None, None, Some(true), None)
+            .await
+            .unwrap()
+            .expect("the created admin must exist");
+        let token =
+            rg_core::auth::jwt::generate_token(admin.id, "maint-admin", 0, "test-secret-key", 7)
+                .unwrap();
+        let response =
+            crate::maintenance_mode_tests::set_maintenance(&self.base, &token, true).await;
+        assert_eq!(response.status(), 200);
+    }
+
+    /// Give the account a name the directory no longer has, so a
+    /// synchronisation shows, and say who it is.
+    async fn set_account(&self, is_admin: bool, locked: bool) {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+        let mut account = self
+            .account_named(USERNAME)
+            .await
+            .expect("this fixture has an account")
+            .into_active_model();
+        account.display_name = Set(Some("Before The Change".to_string()));
+        account.is_admin = Set(is_admin);
+        account.locked_until = Set(locked.then(|| chrono::Utc::now() + chrono::Duration::hours(1)));
+        account.update(&self.db).await.unwrap();
+    }
+
+    /// Sign in and hand back the refusal, having checked that it left every row
+    /// as it was.
+    async fn refused_without_a_write(&self) -> (StatusCode, serde_json::Value) {
+        use crate::maintenance_mode_tests::{rows_besides_the_login_log, without_request_id};
+        let untouched = rows_besides_the_login_log(&self.db).await;
+        let (status, body) = self.sign_in().await;
+        assert_eq!(rows_besides_the_login_log(&self.db).await, untouched);
+        (
+            status,
+            without_request_id(serde_json::from_str(&body).unwrap()),
+        )
+    }
+}
+
+/// card_87f5f7b8ea29: the directory's word that the password is right was
+/// followed by the profile it sent, and only then by the brute-force lock.
+#[tokio::test]
+async fn a_locked_directory_account_is_not_synchronised() {
+    let harness = Harness::start(Behaviour::Healthy).await;
+    harness.set_account(true, true).await;
+    let (status, _) = harness.refused_without_a_write().await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    harness.start_maintenance().await;
+    let (status, body) = harness.refused_without_a_write().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    // The lock was the reason, and the change does arrive with a sign-in.
+    harness.set_account(true, false).await;
+    let (status, body) = harness.sign_in().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let account = harness.account_named(USERNAME).await.unwrap();
+    assert_eq!(account.display_name.as_deref(), Some("LDAP User"));
+}
+
+/// In maintenance mode a member of the directory gets one answer whatever the
+/// directory said about the password, and nothing of theirs is written.
+#[tokio::test]
+async fn maintenance_does_not_pass_on_what_the_directory_said() {
+    let right = Harness::start(Behaviour::Healthy).await;
+    right.set_account(false, false).await;
+    right.start_maintenance().await;
+    let accepted = right.refused_without_a_write().await;
+    assert_eq!(accepted.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(accepted.1["error"]["code"], "MAINTENANCE_MODE");
+
+    let wrong = Harness::start(Behaviour::WrongPassword).await;
+    wrong.start_maintenance().await;
+    let (status, body) = wrong.sign_in().await;
+    let body =
+        crate::maintenance_mode_tests::without_request_id(serde_json::from_str(&body).unwrap());
+    assert_eq!((status, body), accepted);
+    assert_eq!(wrong.login_attempts().await, 1);
+
+    // Somebody without an account cannot be an administrator, so the directory
+    // is not even asked.
+    let stranger = Harness::start_with(Behaviour::Healthy, Fixture::default()).await;
+    stranger.start_maintenance().await;
+    assert_eq!(stranger.refused_without_a_write().await, accepted);
+    assert!(stranger.observed_binds.lock().unwrap().is_empty());
+}

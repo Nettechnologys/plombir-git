@@ -70,9 +70,10 @@ const CLASSIFIED_MOVERS = new Map(
     ['crates/rg-core/src/repo/service.rs', 'set_bare_repo_head_to_branch', 'gix:edit_reference', 'head_metadata'],
     ['crates/rg-core/src/repo/service.rs', 'adopt_unborn_default_branch_with', 'git:symbolic-ref', 'locked_head_adoption'],
     ['crates/rg-core/src/repo/service.rs', 'fork_repo', 'git:clone', 'repository_creation'],
-    ['crates/rg-core/src/repo/service.rs', 'create_or_update_file', 'git:clone', 'scratch_clone'],
-    ['crates/rg-core/src/repo/service.rs', 'update_files_in_commit', 'git:clone', 'scratch_clone'],
-    ['crates/rg-core/src/repo/service.rs', 'delete_file', 'git:clone', 'scratch_clone'],
+    // Where a contents edit and an applied suggestion are committed: its own
+    // refs and index are moved, the repository's only by the leased push.
+    ['crates/rg-core/src/repo/service.rs', 'prepare_edit_worktree', 'git:clone', 'scratch_clone'],
+    ['crates/rg-core/src/repo/service.rs', 'prepare_edit_worktree', 'git:reset', 'scratch_clone'],
     ['crates/rg-core/src/pull_request/service.rs', 'git_rebase_merge', 'git:push', 'pull_request_merge_policy'],
     ['crates/rg-core/src/pull_request/service.rs', 'advance_base_branch', 'gix:edit_references_as', 'pull_request_merge_policy'],
     ['crates/rg-core/src/pull_request/service.rs', 'gix_delete_ref', 'gix:edit_reference', 'pull_request_merge_policy'],
@@ -92,7 +93,8 @@ const CLASSIFIED_MOVERS = new Map(
     ['crates/rg-core/src/mirror/service.rs', 'run_git_remote_update', 'git:remote', 'mirror_private_clone'],
     ['crates/rg-core/src/import/service.rs', 'clone_repo_with_pull_heads', 'git:clone', 'repository_creation'],
     // The source's pull request heads, fetched into the staging clone before
-    // it is installed. Only into the server-private `refs/imported-pulls/`:
+    // it is installed, or by a later import under a name of that source's own
+    // (card_e6384d980656). Only into the server-private `refs/imported-pulls/`:
     // `refs/pull/*` is the pipelines' name and holds no refs (card_03ed757463d4).
     ['crates/rg-core/src/import/service.rs', 'fetch_source_pull_heads', 'git:fetch', 'imported_pull_heads'],
     // A branch of its own, `pr-<n>/<branch>`, for an open pull request imported
@@ -290,7 +292,7 @@ for (const mover of movers) {
       .filter((literal) => /^\+?refs\//.test(literal) && literal.includes(':'));
     const outside = bodyRefspecs.filter(
       (refspec) =>
-        !/^\+refs\/(pull|merge-requests)\/\*\/head:refs\/imported-pulls\/\*\/head$/.test(refspec),
+        !/^\+refs\/(pull|merge-requests)\/\*\/head:refs\/imported-pulls\/(\{name\}\/)?\*\/head$/.test(refspec),
     );
     if (bodyRefspecs.length === 0 || outside.length > 0) {
       failures.push(

@@ -313,5 +313,8 @@ pub fn client_facing_message(error: &anyhow::Error) -> Option<String> {
     if let Some(invalid) = error.downcast_ref::<InvalidRequest>() {
         return Some(invalid.message.clone());
     }
+    if let Some(in_use) = error.downcast_ref::<crate::operation_lock::RepositoryInUse>() {
+        return Some(in_use.to_string());
+    }
     error.downcast_ref::<NotFound>().map(ToString::to_string)
 }

@@ -1,6 +1,6 @@
 // The one piece of i18n state Svelte can see.
 //
-// `t()` used to look its catalog up through `get(currentTranslations)`. `get()`
+// `t()` used to look its catalog up through `get()` of a derived store. `get()`
 // reads a store once and registers nothing, so a template expression
 // `{t('…')}` never learned that it depended on the locale: switching language
 // changed `localStorage` and the switcher's own label (which reads `$locale`)

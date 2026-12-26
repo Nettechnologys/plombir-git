@@ -10,12 +10,17 @@
 //!
 //! Reference: <https://git-scm.com/docs/protocol-v2>
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
+use gix::ObjectId;
 use tokio::io::{split, AsyncRead, AsyncWrite, BufReader};
 
+use super::receive_pack::InterruptOnDrop;
 use super::upload_pack::validated_oid;
 use super::{pack_stream, ClientRefusal};
 use crate::pkt_line::{read_pkt_line, write_flush, write_pkt_line, PktLine};
@@ -669,7 +674,11 @@ async fn handle_ls_refs<W: AsyncWrite + Unpin>(
     let repo_path = repo_path.to_path_buf();
     let ref_patterns = ref_patterns.to_vec();
     let ref_data = crate::ref_advertisement::run_blocking_ref_read(move || {
-        let advertisement = crate::ref_advertisement::collect_for_clients(&repo_path)
+        // Opened once for the whole answer: a repository may have thousands of
+        // tags to peel.
+        let repo = crate::ref_advertisement::open(&repo_path)
+            .context("failed to collect references for ls-refs")?;
+        let advertisement = crate::ref_advertisement::collect_for_clients_from(&repo, &repo_path)
             .context("failed to collect references for ls-refs")?;
 
         let mut ref_entries: Vec<(String, String, Option<String>)> = Vec::new();
@@ -720,7 +729,7 @@ async fn handle_ls_refs<W: AsyncWrite + Unpin>(
 
             // Append peeled SHA for annotated tags if client requested
             if peel && refname.starts_with("refs/tags/") {
-                let peeled = get_tag_peel(&repo_path, sha)
+                let peeled = get_tag_peel(&repo, sha)
                     .with_context(|| format!("failed to peel advertised tag `{refname}`"))?;
                 // Only append if the peeled SHA differs from the tag object SHA
                 // (i.e., it's actually an annotated tag pointing to a commit)
@@ -813,8 +822,10 @@ async fn fetch_response<W: AsyncWrite + Unpin>(
             haves.to_vec(),
             shallow.clone(),
         );
+        // Held until the answer is here: a request that goes away stops it.
+        let (mut walk, _cancel) = HistoryWalk::for_request();
         run_fetch_negotiation_with(move || {
-            let update = build_shallow_update(&path, &wants, &shallow)?;
+            let update = build_shallow_update(&path, &wants, &shallow, &mut walk)?;
             let common = if wants.is_empty() {
                 Vec::new()
             } else {
@@ -875,6 +886,7 @@ async fn fetch_response<W: AsyncWrite + Unpin>(
         writer,
         wants,
         &common,
+        shallow,
         shallow_update.as_ref(),
         filter.as_deref(),
         use_sideband,
@@ -1005,12 +1017,32 @@ fn validate_fetch_features(shallow: &ShallowRequest, filter: &Option<String>) ->
 pub(super) struct ShallowUpdate {
     pub(super) boundaries: Vec<String>,
     pub(super) response_lines: Vec<String>,
+    /// The old boundaries the client is told to `unshallow`, each with the
+    /// parents it does not have yet.
+    reopened: Vec<(String, Vec<String>)>,
 }
 
+/// The depth git asks for when it means the whole history (`--unshallow`).
+const INFINITE_DEPTH: u32 = i32::MAX as u32;
+
+/// Ceiling on the commit listing behind `--shallow-since` and
+/// `--shallow-exclude`: some 800 000 commits. Only the commits those options
+/// select are listed; a depth lists nothing (see [`History::within_depth`]).
+const MAX_COMMIT_LISTING_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Answer a request that changes the client's depth; `None` when it does not.
+///
+/// The rules are those of git's own `upload-pack`: a commit of the new
+/// selection with a parent outside it becomes a boundary, and so does one at the
+/// depth asked for, even if another branch brings its parent in; an old boundary
+/// inside the selection is reopened. An old boundary the selection does not
+/// reach is left alone — the client still has nothing behind it, and it may
+/// name a commit no advertised ref leads to.
 pub(super) fn build_shallow_update(
     repo_path: &Path,
     wants: &[String],
     request: &ShallowRequest,
+    walk: &mut HistoryWalk,
 ) -> Result<Option<ShallowUpdate>> {
     let changes_depth = request.deepen.is_some()
         || request.deepen_since.is_some()
@@ -1018,107 +1050,406 @@ pub(super) fn build_shallow_update(
     if !changes_depth {
         return Ok(None);
     }
+    if request.deepen_relative && request.shallows.is_empty() {
+        return Err(
+            ClientRefusal::new("deepen-relative requires at least one shallow boundary").into(),
+        );
+    }
 
-    let boundaries = if let Some(depth) = request.deepen {
-        if request.deepen_relative {
-            if request.shallows.is_empty() {
-                return Err(ClientRefusal::new(
-                    "deepen-relative requires at least one shallow boundary",
-                )
-                .into());
+    let old: BTreeSet<ObjectId> = object_ids(&request.shallows)?.into_iter().collect();
+    let (boundaries, reopened) = match request.deepen {
+        Some(depth) => {
+            let history = History::open(repo_path)?;
+            let wants = object_ids(wants)?;
+            if depth >= INFINITE_DEPTH && history.cut.is_empty() {
+                // Everything: no boundary is left to compute.
+                (Vec::new(), history.reachable(&wants, &old, walk)?)
+            } else if request.deepen_relative {
+                let starts: Vec<ObjectId> = history
+                    .reachable(&wants, &old, walk)?
+                    .into_iter()
+                    .map(|(oid, _)| oid)
+                    .collect();
+                // The depth counts from the boundary, which is itself in.
+                let (selected, deepest) =
+                    history.within_depth(&starts, depth.saturating_add(1), walk)?;
+                split_selection(&selected, deepest, &old)
+            } else {
+                let (selected, deepest) = history.within_depth(&wants, depth, walk)?;
+                split_selection(&selected, deepest, &old)
             }
-            compute_depth_boundaries(repo_path, &request.shallows, depth, true)?
-        } else {
-            compute_depth_boundaries(repo_path, wants, depth, false)?
         }
-    } else {
-        compute_filtered_boundaries(repo_path, wants, request.deepen_since, &request.deepen_not)?
+        None => {
+            let selected =
+                load_commit_graph(repo_path, wants, request.deepen_since, &request.deepen_not)?;
+            if selected.is_empty() {
+                // No boundary could be named, and without one the client would
+                // get the whole history it asked to leave out.
+                return Err(ClientRefusal::new("no commits selected for shallow requests").into());
+            }
+            split_selection(&selected, Vec::new(), &old)
+        }
     };
 
-    let old: HashSet<&str> = request.shallows.iter().map(String::as_str).collect();
-    let new: HashSet<&str> = boundaries.iter().map(String::as_str).collect();
-    let mut response_lines = Vec::new();
+    let response_lines = boundaries
+        .iter()
+        .filter(|boundary| !old.contains(*boundary))
+        .map(|boundary| format!("shallow {boundary}"))
+        .chain(
+            reopened
+                .iter()
+                .map(|(boundary, _)| format!("unshallow {boundary}")),
+        )
+        .collect();
 
-    for boundary in &boundaries {
-        if !old.contains(boundary.as_str()) {
-            response_lines.push(format!("shallow {boundary}"));
-        }
-    }
-    for boundary in &request.shallows {
-        if !new.contains(boundary.as_str()) {
-            response_lines.push(format!("unshallow {boundary}"));
-        }
-    }
-
+    let hex =
+        |oids: Vec<ObjectId>| -> Vec<String> { oids.iter().map(ToString::to_string).collect() };
     Ok(Some(ShallowUpdate {
-        boundaries,
+        boundaries: hex(boundaries),
         response_lines,
+        reopened: reopened
+            .into_iter()
+            .map(|(boundary, parents)| (boundary.to_string(), hex(parents)))
+            .collect(),
     }))
 }
 
-fn compute_depth_boundaries(
-    repo_path: &Path,
-    starts: &[String],
-    depth: u32,
-    relative: bool,
-) -> Result<Vec<String>> {
-    if starts.is_empty() {
-        bail!("cannot compute shallow boundaries without a starting commit");
+/// Ids the request parser has already checked, read for a walk.
+fn object_ids(hex: &[String]) -> Result<Vec<ObjectId>> {
+    hex.iter()
+        .map(|oid| {
+            ObjectId::from_hex(oid.as_bytes()).with_context(|| format!("{oid} is not an object id"))
+        })
+        .collect()
+}
+
+/// The commits a depth selects, each with its parents.
+type Selection = HashMap<ObjectId, Vec<ObjectId>>;
+
+/// The boundaries of a selection of commits, and which of the `old` boundaries
+/// it reopens, with their parents. The `deepest` commits end the history that
+/// was asked for, wherever their parents are.
+fn split_selection(
+    selected: &Selection,
+    deepest: Vec<ObjectId>,
+    old: &BTreeSet<ObjectId>,
+) -> (Vec<ObjectId>, Vec<(ObjectId, Vec<ObjectId>)>) {
+    let included: HashSet<ObjectId> = selected.keys().copied().collect();
+    let mut boundaries = find_boundaries(selected, &included);
+    boundaries.extend(deepest);
+    // The lookup below relies on the order.
+    boundaries.sort();
+    boundaries.dedup();
+    let reopened = old
+        .iter()
+        .filter(|oid| boundaries.binary_search(oid).is_err())
+        .filter_map(|oid| selected.get(oid).map(|parents| (*oid, parents.clone())))
+        .collect();
+    (boundaries, reopened)
+}
+
+/// How many commits one request may have read to compute its new depth; a merge
+/// counts once for each parent.
+///
+/// The width of a history and the age of a boundary are not the depth the client
+/// names, so the depth bounds nothing by itself. What is read is kept until the
+/// answer is known, some tens of megabytes at this many. It is not a setting: no
+/// ordinary request comes near it. `--depth 1` reads one commit for each branch,
+/// a fetch without a depth reads none, and the search for a client's boundary
+/// ends soon after the history gets older than the boundary.
+const MAX_COMMITS_READ: usize = 500_000;
+
+/// How long one request may spend on that. Reading [`MAX_COMMITS_READ`] commits
+/// takes less on a disk that keeps up; this is for one that does not.
+const MAX_WALK_TIME: Duration = Duration::from_secs(30);
+
+/// How far past the point where every commit left is older than the boundary
+/// sought the search for it goes on. A commit is as a rule no older than its
+/// parents, but a machine with a wrong clock makes one that is.
+const COMMITS_OUT_OF_ORDER: usize = 1000;
+
+/// What one request may still spend on reading the history to compute its depth.
+///
+/// Spent before anything is written, so a request past it is refused outright
+/// and never told half of its boundaries.
+pub(super) struct HistoryWalk {
+    commits_left: usize,
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl HistoryWalk {
+    /// The budget of one request, and the guard its handler keeps: the walk runs
+    /// on a blocking worker, which nobody can abort, and stops at its next
+    /// commit once the guard is dropped with the request.
+    pub(super) fn for_request() -> (Self, InterruptOnDrop) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let walk = Self {
+            commits_left: MAX_COMMITS_READ,
+            deadline: Instant::now() + MAX_WALK_TIME,
+            cancelled: cancelled.clone(),
+        };
+        (walk, InterruptOnDrop(cancelled))
     }
 
-    let graph = load_commit_graph(repo_path, starts, None, &[])?;
-    let initial_depth = if relative { 0 } else { 1 };
-    let mut queue: VecDeque<(String, u32)> = starts
-        .iter()
-        .cloned()
-        .map(|oid| (oid, initial_depth))
-        .collect();
-    let mut included: HashMap<String, u32> = HashMap::new();
-
-    while let Some((oid, current_depth)) = queue.pop_front() {
-        if current_depth > depth {
-            continue;
+    /// Pay for reading `commits` more.
+    fn spend(&mut self, commits: usize) -> Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            anyhow::bail!("the request ended while its depth was computed");
         }
-        if included
-            .get(&oid)
-            .is_some_and(|known_depth| *known_depth <= current_depth)
-        {
-            continue;
+        if commits > self.commits_left {
+            return Err(ClientRefusal::new(
+                "the history is too large to compute this depth; ask for a smaller one, \
+                 or fetch without a depth",
+            )
+            .into());
         }
-        included.insert(oid.clone(), current_depth);
+        self.commits_left -= commits;
+        if Instant::now() >= self.deadline {
+            return Err(ClientRefusal::new(
+                "computing this depth takes too long; ask for a smaller one, \
+                 or fetch without a depth",
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
 
-        if current_depth < depth {
-            if let Some(parents) = graph.get(&oid) {
-                queue.extend(
-                    parents
-                        .iter()
-                        .cloned()
-                        .map(|parent| (parent, current_depth + 1)),
-                );
+/// A commit as a walk through the history needs it.
+struct HistoryCommit {
+    oid: ObjectId,
+    parents: Vec<ObjectId>,
+    /// When it was committed, in seconds; the epoch when its date is unreadable.
+    time: i64,
+}
+
+/// The commits of a repository, read one at a time from its object store.
+///
+/// A depth is answered by reading the commits within it. Listing the history
+/// with `rev-list` first cost every `clone --depth 1` the whole of it, and past
+/// some 200 000 commits the listing outgrew the output ceiling and the clone
+/// was refused (card_80b5f1376c21).
+struct History {
+    repo: gix::Repository,
+    /// Where this repository's own history is cut, if it is a shallow clone:
+    /// the parents of these commits are not here.
+    cut: HashSet<ObjectId>,
+}
+
+impl History {
+    fn open(repo_path: &Path) -> Result<Self> {
+        let repo = crate::repository::open(repo_path)
+            .context("failed to open repository to compute a depth")?;
+        let shallow_file = repo
+            .shallow_file()
+            .context("failed to locate the repository's shallow file")?;
+        let cut = match std::fs::read_to_string(&shallow_file) {
+            Ok(lines) => {
+                let lines: Vec<String> = lines
+                    .lines()
+                    .map(|line| line.trim().to_string())
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                object_ids(&lines)
+                    .context("failed to read the repository's shallow file")?
+                    .into_iter()
+                    .collect()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+            Err(error) => {
+                return Err(error).context("failed to read the repository's shallow file")
+            }
+        };
+        Ok(Self { repo, cut })
+    }
+
+    /// The commit `oid` leads to — itself, or what a tag names. `None` for a
+    /// tree or a blob, which has no history.
+    fn commit(&self, oid: ObjectId, walk: &mut HistoryWalk) -> Result<Option<HistoryCommit>> {
+        walk.spend(1)?;
+        let read = |oid: ObjectId| {
+            self.repo
+                .find_object(oid)
+                .with_context(|| format!("failed to read {oid} while computing a depth"))
+        };
+        let mut object = read(oid)?;
+        while object.kind == gix::object::Kind::Tag {
+            let target = object
+                .try_into_tag()
+                .with_context(|| format!("failed to decode {oid} while computing a depth"))?
+                .target_id()
+                .with_context(|| format!("failed to follow {oid} while computing a depth"))?
+                .detach();
+            // A tag can name a tag, as many times over as somebody pushed.
+            walk.spend(1)?;
+            object = read(target)?;
+        }
+        if object.kind != gix::object::Kind::Commit {
+            return Ok(None);
+        }
+        let commit = object
+            .try_into_commit()
+            .with_context(|| format!("failed to decode {oid} while computing a depth"))?;
+        let parents: Vec<ObjectId> = commit.parent_ids().map(|id| id.detach()).collect();
+        walk.spend(parents.len().saturating_sub(1))?;
+        Ok(Some(HistoryCommit {
+            oid: commit.id,
+            parents,
+            time: commit.time().map_or(0, |time| time.seconds),
+        }))
+    }
+
+    /// The commits at most `depth` generations from `starts`, which are the
+    /// first, each with its parents; and those of the last generation that have
+    /// any.
+    fn within_depth(
+        &self,
+        starts: &[ObjectId],
+        depth: u32,
+        walk: &mut HistoryWalk,
+    ) -> Result<(Selection, Vec<ObjectId>)> {
+        let mut selected = HashMap::new();
+        let mut deepest = Vec::new();
+        let mut generation = starts.to_vec();
+        for reached in 1..=depth {
+            let mut next = Vec::new();
+            for oid in generation {
+                if selected.contains_key(&oid) {
+                    continue;
+                }
+                let Some(commit) = self.commit(oid, walk)? else {
+                    continue;
+                };
+                if !self.cut.contains(&commit.oid) {
+                    next.extend(&commit.parents);
+                }
+                if reached == depth && !commit.parents.is_empty() {
+                    deepest.push(commit.oid);
+                }
+                selected.insert(commit.oid, commit.parents);
+            }
+            if next.is_empty() {
+                break;
+            }
+            generation = next;
+        }
+        Ok((selected, deepest))
+    }
+
+    /// Those of `sought` that `starts` lead to, each with its parents.
+    ///
+    /// The history is read from the newest commit back, and the search ends with
+    /// the last one found or [`COMMITS_OUT_OF_ORDER`] past the date of the oldest
+    /// one missing. A clone of two branches that fetches one of them names both
+    /// boundaries: without the dates, the boundary nothing here leads to cost the
+    /// history down to its first commit.
+    fn reachable(
+        &self,
+        starts: &[ObjectId],
+        sought: &BTreeSet<ObjectId>,
+        walk: &mut HistoryWalk,
+    ) -> Result<Vec<(ObjectId, Vec<ObjectId>)>> {
+        let mut missing = BTreeSet::new();
+        for oid in sought {
+            // A client may name a commit this repository does not have.
+            if !self.repo.has_object(oid) {
+                continue;
+            }
+            if let Some(commit) = self.commit(*oid, walk)?.filter(|commit| commit.oid == *oid) {
+                missing.insert((commit.time, commit.oid));
             }
         }
+
+        let mut found = Vec::new();
+        let mut seen = HashSet::new();
+        let mut newest_first = BinaryHeap::new();
+        let mut next = starts.to_vec();
+        let mut older = 0;
+        while let Some((oldest_missing, _)) = missing.first().copied() {
+            for oid in std::mem::take(&mut next) {
+                if seen.contains(&oid) {
+                    continue;
+                }
+                let Some(commit) = self.commit(oid, walk)? else {
+                    continue;
+                };
+                if seen.insert(commit.oid) {
+                    newest_first.push((commit.time, commit.oid, commit.parents));
+                }
+            }
+            let Some((time, oid, parents)) = newest_first.pop() else {
+                break;
+            };
+            older = if time < oldest_missing { older + 1 } else { 0 };
+            if older > COMMITS_OUT_OF_ORDER {
+                break;
+            }
+            if !self.cut.contains(&oid) {
+                next.extend(&parents);
+            }
+            if missing.remove(&(time, oid)) {
+                found.push((oid, parents));
+            }
+        }
+        Ok(found)
     }
-
-    Ok(find_boundaries(&graph, &included.keys().cloned().collect()))
 }
 
-fn compute_filtered_boundaries(
-    repo_path: &Path,
+/// The revision list `pack-objects --revs` packs for a fetch, and whether it
+/// names a shallow boundary (then `--shallow` belongs on the command line).
+///
+/// Every boundary the client told us of is in it, whether or not the request
+/// changes the depth. `^<have>` then stands for the history the client really
+/// has; without the boundaries it stood for the full history of that commit,
+/// and the pack left out whatever the client was thought to hold from behind
+/// its boundary (card_80b5f1376c21).
+///
+/// A reopened boundary stays one here, so that `^<boundary>` leaves out that
+/// commit alone, and its parents are wanted in their own right.
+pub(super) fn pack_revisions(
     wants: &[String],
-    deepen_since: Option<i64>,
-    deepen_not: &[String],
-) -> Result<Vec<String>> {
-    let graph = load_commit_graph(repo_path, wants, deepen_since, deepen_not)?;
-    let included: HashSet<String> = graph.keys().cloned().collect();
-    Ok(find_boundaries(&graph, &included))
+    common: &[String],
+    request: &ShallowRequest,
+    update: Option<&ShallowUpdate>,
+) -> (String, bool) {
+    let (new, reopened) = match update {
+        Some(update) => (update.boundaries.as_slice(), update.reopened.as_slice()),
+        None => Default::default(),
+    };
+    let mut revisions = String::new();
+    let mut push = |prefix: &str, oid: &str| {
+        revisions.push_str(prefix);
+        revisions.push_str(oid);
+        revisions.push('\n');
+    };
+    for boundary in request.shallows.iter().chain(new) {
+        push("--shallow ", boundary);
+    }
+    for want in wants
+        .iter()
+        .chain(reopened.iter().flat_map(|(_, parents)| parents))
+    {
+        push("", want);
+    }
+    for have in common
+        .iter()
+        .chain(reopened.iter().map(|(boundary, _)| boundary))
+    {
+        push("^", have);
+    }
+    let shallow = !request.shallows.is_empty() || !new.is_empty();
+    (revisions, shallow)
 }
 
+/// The commits `starts` lead to within a date or outside other revisions, each
+/// with its parents.
 fn load_commit_graph(
     repo_path: &Path,
     starts: &[String],
     max_age: Option<i64>,
     excluded_revisions: &[String],
-) -> Result<HashMap<String, Vec<String>>> {
+) -> Result<HashMap<ObjectId, Vec<ObjectId>>> {
     use crate::cli_gateway::global_gateway;
 
     let mut args = vec!["rev-list".to_string(), "--parents".to_string()];
@@ -1139,24 +1470,30 @@ fn load_commit_graph(
     let output = global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?
-        .run(&arg_refs, Some(repo_path))?;
+        .run_bounded(&arg_refs, Some(repo_path), MAX_COMMIT_LISTING_BYTES)?;
     output.ensure_success()?;
 
     let mut graph = HashMap::new();
-    for line in output.stdout_str().lines() {
-        let mut fields = line.split_whitespace();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line
+            .split_whitespace()
+            .map(|oid| ObjectId::from_hex(oid.as_bytes()));
         if let Some(oid) = fields.next() {
-            graph.insert(oid.to_string(), fields.map(str::to_string).collect());
+            let oid = oid.context("rev-list printed something other than an id")?;
+            let parents = fields
+                .collect::<Result<Vec<ObjectId>, _>>()
+                .context("rev-list printed something other than an id")?;
+            graph.insert(oid, parents);
         }
     }
     Ok(graph)
 }
 
-fn find_boundaries(
-    graph: &HashMap<String, Vec<String>>,
-    included: &HashSet<String>,
-) -> Vec<String> {
-    let mut boundaries: Vec<String> = included
+fn find_boundaries<T: Clone + Ord + std::hash::Hash>(
+    graph: &HashMap<T, Vec<T>>,
+    included: &HashSet<T>,
+) -> Vec<T> {
+    let mut boundaries: Vec<T> = included
         .iter()
         .filter(|oid| {
             graph
@@ -1204,9 +1541,7 @@ where
 }
 
 /// Get the peel (dereferenced) SHA of a tag using gix API.
-fn get_tag_peel(repo_path: &Path, sha: &str) -> Result<String> {
-    let repo = crate::repository::open(repo_path)
-        .context("failed to open repository while peeling a tag")?;
+fn get_tag_peel(repo: &gix::Repository, sha: &str) -> Result<String> {
     let object_id = gix::ObjectId::from_hex(sha.as_bytes())
         .context("advertised tag has an invalid object id")?;
 
@@ -1255,8 +1590,8 @@ fn get_object_size(repo_path: &Path, oid: &str) -> Result<u64> {
 
 /// Generate a packfile for the given wants and stream it to `writer`.
 ///
-/// Uses `git pack-objects --revs --stdout` which reads revision specs from stdin.
-/// Each want is written as `<sha>`, each have as `^<sha>` (exclude).
+/// Uses `git pack-objects --revs --stdout`, which reads its revisions from
+/// stdin — see [`pack_revisions`].
 ///
 /// The pack is forwarded as git produces it rather than returned as a `Vec`:
 /// the V2 fetch response is the largest thing this server sends, and holding it
@@ -1272,6 +1607,7 @@ async fn stream_packfile<W: AsyncWrite + Unpin>(
     writer: &mut W,
     wants: &[String],
     haves: &[String],
+    shallow: &ShallowRequest,
     shallow_update: Option<&ShallowUpdate>,
     filter: Option<&str>,
     use_sideband: bool,
@@ -1280,30 +1616,7 @@ async fn stream_packfile<W: AsyncWrite + Unpin>(
     use crate::cli_gateway::global_gateway;
     use tokio::io::AsyncWriteExt as _;
 
-    // Build stdin input. For a depth-changing request, shallow boundaries are
-    // passed directly to pack-objects and known objects are intentionally
-    // resent: excluding a shallow client's `have` as a normal full-history
-    // commit would incorrectly exclude ancestors that the client does not own.
-    let mut revs_input = String::new();
-    if let Some(update) = shallow_update {
-        for boundary in &update.boundaries {
-            revs_input.push_str("--shallow ");
-            revs_input.push_str(boundary);
-            revs_input.push('\n');
-        }
-    }
-    for want in wants {
-        revs_input.push_str(want);
-        revs_input.push('\n');
-    }
-    if shallow_update.is_none() {
-        for have in haves {
-            // Prefix with '^' to exclude commits reachable from haves
-            revs_input.push('^');
-            revs_input.push_str(have);
-            revs_input.push('\n');
-        }
-    }
+    let (revs_input, is_shallow) = pack_revisions(wants, haves, shallow, shallow_update);
 
     let mut pack_args = vec![
         "pack-objects".to_string(),
@@ -1319,7 +1632,7 @@ async fn stream_packfile<W: AsyncWrite + Unpin>(
     if pack.ofs_delta {
         pack_args.push("--delta-base-offset".to_string());
     }
-    if shallow_update.is_some_and(|update| !update.boundaries.is_empty()) {
+    if is_shallow {
         pack_args.push("--shallow".to_string());
     }
     if let Some(filter) = filter {
@@ -1411,6 +1724,54 @@ mod tests {
         assert!(format!("{error:#}").contains("failed to read HEAD"));
     }
 
+    /// card_b66ea260e2d8: the repository was opened again for every tag, which
+    /// was most of the answer's time in one with thousands of them.
+    #[tokio::test]
+    async fn ls_refs_opens_the_repository_once_however_many_tags_it_peels() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = crate::test_support::repository_with_server_private_refs(dir.path());
+        let repo = crate::repository::open(&repo_path).unwrap();
+        let target = repo
+            .find_reference("refs/heads/main")
+            .unwrap()
+            .id()
+            .detach();
+        for number in 0..30 {
+            let tag = gix::objs::Tag {
+                target,
+                target_kind: gix::objs::Kind::Blob,
+                name: format!("annotated-{number}").into(),
+                tagger: None,
+                message: "annotated".into(),
+                signature: None,
+            };
+            let id = repo.write_object(&tag).unwrap().detach();
+            std::fs::write(
+                repo_path.join(format!("refs/tags/annotated-{number}")),
+                format!("{id}\n"),
+            )
+            .unwrap();
+        }
+        crate::test_support::usage::take_openings(&repo_path);
+
+        let mut output = Vec::new();
+        handle_ls_refs(&repo_path, &mut output, &[], true, true, true, &[])
+            .await
+            .unwrap();
+
+        assert_eq!(crate::test_support::usage::take_openings(&repo_path), 1);
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(
+            output.matches(&format!(" peeled:{target}")).count(),
+            30,
+            "{output}"
+        );
+        assert!(
+            crate::test_support::server_private_refs_in(&output).is_empty(),
+            "{output}"
+        );
+    }
+
     #[tokio::test]
     async fn ls_refs_peels_an_annotated_tag_before_writing_the_response() {
         let dir = tempfile::tempdir().unwrap();
@@ -1480,8 +1841,9 @@ mod tests {
         let repo_path = dir.path().join("unborn.git");
         gix::init_bare(&repo_path).unwrap();
 
-        let error =
-            get_tag_peel(&repo_path, "0000000000000000000000000000000000000000").unwrap_err();
+        let repo = crate::repository::open(&repo_path).unwrap();
+
+        let error = get_tag_peel(&repo, "0000000000000000000000000000000000000000").unwrap_err();
 
         assert!(format!("{error:#}").contains("failed to read advertised tag object"));
     }
@@ -1522,7 +1884,7 @@ mod tests {
 
     #[test]
     fn shallow_boundaries_are_commits_with_excluded_parents() {
-        let graph = HashMap::from([
+        let graph: HashMap<String, Vec<String>> = HashMap::from([
             ("a".into(), vec!["b".into()]),
             ("b".into(), vec!["c".into()]),
             ("c".into(), vec![]),
@@ -1728,7 +2090,12 @@ mod tests {
             let path = repo_path.clone();
             let want = tip.clone();
             let (actual, _) = run_fetch_negotiation_with(move || {
-                let update = build_shallow_update(&path, &[want], &request)?;
+                let update = build_shallow_update(
+                    &path,
+                    &[want],
+                    &request,
+                    &mut HistoryWalk::for_request().0,
+                )?;
                 Ok((update, Vec::new()))
             })
             .await
@@ -1744,12 +2111,282 @@ mod tests {
             ..Default::default()
         };
         let error = run_fetch_negotiation_with(move || {
-            let update = build_shallow_update(&repo_path, &[tip], &invalid)?;
+            let update = build_shallow_update(
+                &repo_path,
+                &[tip],
+                &invalid,
+                &mut HistoryWalk::for_request().0,
+            )?;
             Ok((update, Vec::new()))
         })
         .await
         .expect_err("missing relative boundary stays a client refusal");
         assert!(super::super::client_refusal(&error).is_some());
+    }
+
+    /// `count` empty commits on the current branch, oldest first.
+    fn commit_chain(repo_path: &Path, count: usize) -> Vec<String> {
+        let git = crate::cli_gateway::GitCommandGateway::new().unwrap();
+        (0..count)
+            .map(|n| {
+                let message = format!("commit {n}");
+                git.run_or_bail(
+                    &["commit", "--allow-empty", "-qm", &message],
+                    Some(repo_path),
+                )
+                .unwrap();
+                git.run(&["rev-parse", "HEAD"], Some(repo_path))
+                    .unwrap()
+                    .stdout_str()
+                    .trim()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// card_80b5f1376c21: a depth is answered from the commits within it. The
+    /// whole history used to be listed first, and past some 200 000 commits the
+    /// listing outgrew the output ceiling: `git clone --depth 1` got a 500. A
+    /// commit missing far below shows whether anything read that deep.
+    #[test]
+    fn a_depth_reads_no_history_past_its_limit() {
+        let (_dir, repo_path, oldest) = repository_with_commit();
+        let chain = commit_chain(&repo_path, 4);
+        std::fs::remove_file(
+            repo_path
+                .join(".git/objects")
+                .join(&oldest[..2])
+                .join(&oldest[2..]),
+        )
+        .unwrap();
+
+        let request = ShallowRequest {
+            deepen: Some(2),
+            ..Default::default()
+        };
+        let update = build_shallow_update(
+            &repo_path,
+            &chain[3..],
+            &request,
+            &mut HistoryWalk::for_request().0,
+        )
+        .unwrap()
+        .expect("the request changes the depth");
+        assert_eq!(update.boundaries, vec![chain[2].clone()]);
+    }
+
+    /// `git clone --depth 1 --no-single-branch` of a branch one commit ahead of
+    /// another: the second one's tip is the first one's parent, and the first
+    /// still ends at its own tip.
+    #[test]
+    fn a_branch_ends_at_its_depth_when_another_brings_its_parent() {
+        let (_dir, repo_path, _) = repository_with_commit();
+        let chain = commit_chain(&repo_path, 3);
+        let request = ShallowRequest {
+            deepen: Some(1),
+            ..Default::default()
+        };
+        let update = build_shallow_update(
+            &repo_path,
+            &chain[1..],
+            &request,
+            &mut HistoryWalk::for_request().0,
+        )
+        .unwrap()
+        .expect("the request changes the depth");
+        let mut tips = chain[1..].to_vec();
+        tips.sort();
+        assert_eq!(update.boundaries, tips);
+    }
+
+    /// `git clone --depth 1 --branch v1.0` wants the tag object, not the commit.
+    #[test]
+    fn a_depth_from_an_annotated_tag_starts_at_its_commit() {
+        let (_dir, repo_path, _) = repository_with_commit();
+        let tip = commit_chain(&repo_path, 2).pop().unwrap();
+        let git = crate::cli_gateway::GitCommandGateway::new().unwrap();
+        git.run_or_bail(&["tag", "-a", "-m", "release", "v1.0"], Some(&repo_path))
+            .unwrap();
+        let tag = git
+            .run(&["rev-parse", "v1.0"], Some(&repo_path))
+            .unwrap()
+            .stdout_str()
+            .trim()
+            .to_string();
+        assert_ne!(tag, tip);
+
+        let request = ShallowRequest {
+            deepen: Some(1),
+            ..Default::default()
+        };
+        let update = build_shallow_update(
+            &repo_path,
+            &[tag],
+            &request,
+            &mut HistoryWalk::for_request().0,
+        )
+        .unwrap()
+        .expect("the request changes the depth");
+        assert_eq!(update.response_lines, vec![format!("shallow {tip}")]);
+    }
+
+    /// A boundary is reopened only when the request reaches past it from what
+    /// it wants. Reopening any other told the client to look for parents it was
+    /// not being sent — and, now that those parents are sent, naming a commit
+    /// no ref shows would fetch the history behind it.
+    #[test]
+    fn a_boundary_the_request_does_not_reach_stays() {
+        let (_dir, repo_path, _) = repository_with_commit();
+        let chain = commit_chain(&repo_path, 3);
+        let git = crate::cli_gateway::GitCommandGateway::new().unwrap();
+        // A commit with a history of its own that `main` never reaches.
+        git.run_or_bail(
+            &["checkout", "-q", "-b", "side", &chain[0]],
+            Some(&repo_path),
+        )
+        .unwrap();
+        let hidden = commit_chain(&repo_path, 2).pop().unwrap();
+        let tip = chain[2].clone();
+
+        for request in [
+            ShallowRequest {
+                deepen: Some(1),
+                ..Default::default()
+            },
+            ShallowRequest {
+                deepen: Some(1),
+                deepen_relative: true,
+                ..Default::default()
+            },
+            ShallowRequest {
+                deepen: Some(i32::MAX as u32),
+                ..Default::default()
+            },
+            ShallowRequest {
+                deepen_not: vec![chain[1].clone()],
+                ..Default::default()
+            },
+        ] {
+            let request = ShallowRequest {
+                shallows: vec![hidden.clone(), "a".repeat(40)],
+                ..request
+            };
+            let update = build_shallow_update(
+                &repo_path,
+                std::slice::from_ref(&tip),
+                &request,
+                &mut HistoryWalk::for_request().0,
+            )
+            .unwrap()
+            .expect("the request changes the depth");
+            assert!(
+                update
+                    .response_lines
+                    .iter()
+                    .all(|line| !line.starts_with("unshallow ")),
+                "{request:?} answered {:?}",
+                update.response_lines
+            );
+        }
+    }
+
+    /// A line of `count` commits a second apart, oldest first, the first of
+    /// which names a parent that is not in the repository: reading the history
+    /// to its end fails.
+    fn broken_line(repo_path: &Path, count: i64) -> Vec<String> {
+        let repo = crate::repository::open(repo_path).unwrap();
+        let mut parent = "a".repeat(40);
+        (0..count)
+            .map(|n| {
+                let who = format!("Line <line@example.com> {} +0000", 1_700_000_000 + n);
+                let commit = format!(
+                    "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nparent {parent}\n\
+                     author {who}\ncommitter {who}\n\ncommit {n}\n"
+                );
+                let commit =
+                    gix::objs::CommitRef::from_bytes(commit.as_bytes(), gix::hash::Kind::Sha1)
+                        .unwrap();
+                parent = repo.write_object(commit).unwrap().to_string();
+                parent.clone()
+            })
+            .collect()
+    }
+
+    /// A clone of two branches deepens one of them. The boundary of the other is
+    /// behind nothing this request wants, and looking for it used to read the
+    /// whole history, however long, to find that out.
+    #[test]
+    fn a_boundary_of_another_branch_does_not_cost_the_whole_history() {
+        let (_dir, repo_path, other) = repository_with_commit();
+        // `other` was committed just now, long after the line.
+        let line = broken_line(&repo_path, 2500);
+        let request = ShallowRequest {
+            shallows: vec![line[2400].clone(), other],
+            deepen: Some(1),
+            deepen_relative: true,
+            ..Default::default()
+        };
+        let update = build_shallow_update(
+            &repo_path,
+            &line[2499..],
+            &request,
+            &mut HistoryWalk::for_request().0,
+        )
+        .unwrap()
+        .expect("the request changes the depth");
+        assert_eq!(
+            update.response_lines,
+            vec![
+                format!("shallow {}", line[2399]),
+                format!("unshallow {}", line[2400]),
+            ]
+        );
+    }
+
+    /// Past its budget a request is refused, with no answer in part: by the
+    /// number of commits, by the time, and by the request having gone away.
+    #[test]
+    fn a_walk_past_its_budget_gives_no_answer() {
+        let (_dir, repo_path, _) = repository_with_commit();
+        let line = broken_line(&repo_path, 100);
+        let asking = |shallows: Vec<String>, depth: u32| ShallowRequest {
+            shallows,
+            deepen: Some(depth),
+            ..Default::default()
+        };
+        let requests = [
+            asking(vec![], 60),
+            // Looking for a boundary, not counting a depth.
+            asking(vec![line[10].clone()], INFINITE_DEPTH),
+        ];
+        let tip = &line[99..];
+        for request in &requests {
+            let (mut walk, _guard) = HistoryWalk::for_request();
+            build_shallow_update(&repo_path, tip, request, &mut walk).unwrap();
+            assert!(MAX_COMMITS_READ - walk.commits_left < 100, "{request:?}");
+
+            let (mut walk, _guard) = HistoryWalk::for_request();
+            walk.commits_left = 50;
+            let error = build_shallow_update(&repo_path, tip, request, &mut walk).unwrap_err();
+            let refusal = super::super::client_refusal(&error).expect("the client is told");
+            assert!(refusal.reason().contains("too large"), "{refusal}");
+
+            let (mut walk, _guard) = HistoryWalk::for_request();
+            walk.deadline = Instant::now();
+            let error = build_shallow_update(&repo_path, tip, request, &mut walk).unwrap_err();
+            let refusal = super::super::client_refusal(&error).expect("the client is told");
+            assert!(refusal.reason().contains("too long"), "{refusal}");
+
+            let (mut walk, guard) = HistoryWalk::for_request();
+            drop(guard);
+            build_shallow_update(&repo_path, tip, request, &mut walk).unwrap_err();
+            assert_eq!(walk.commits_left, MAX_COMMITS_READ, "{request:?}");
+        }
+
+        // What a clone with a depth of one costs, however long the history is.
+        let (mut walk, _guard) = HistoryWalk::for_request();
+        walk.commits_left = 1;
+        build_shallow_update(&repo_path, tip, &asking(vec![], 1), &mut walk).unwrap();
     }
 
     /// `shallow` and `deepen-not` end up on a `rev-list` command line. A value
@@ -1823,9 +2460,14 @@ mod tests {
                 deepen_not: vec![excluded],
                 ..Default::default()
             };
-            let update = build_shallow_update(&repo_path, std::slice::from_ref(&tip), &request)
-                .unwrap()
-                .expect("deepen-not changes the depth");
+            let update = build_shallow_update(
+                &repo_path,
+                std::slice::from_ref(&tip),
+                &request,
+                &mut HistoryWalk::for_request().0,
+            )
+            .unwrap()
+            .expect("deepen-not changes the depth");
             assert_eq!(update.boundaries, vec![tip.clone()]);
             assert_eq!(update.response_lines, vec![format!("shallow {tip}")]);
         }
@@ -1846,7 +2488,7 @@ mod tests {
             );
         }
         let graph = load_commit_graph(&repo_path, std::slice::from_ref(&tip), None, &[]).unwrap();
-        assert!(graph.contains_key(&tip));
+        assert_eq!(graph.len(), 1);
     }
 
     /// `object-info` returns an error either way, but the operator reads the

@@ -120,6 +120,7 @@ impl Instance {
             &self.storage,
             &self.oci,
             self.owner_id,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
     }

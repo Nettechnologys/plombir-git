@@ -299,9 +299,10 @@ async fn ci_cache_round_trip_records_and_verifies_content_digest() {
     );
     assert_eq!(download.bytes().await.unwrap().as_ref(), archive.as_slice());
 
-    // Corrupt the recorded digest: the on-disk archive no longer matches, so the
-    // server-side integrity check must reject the download instead of serving a
-    // potentially poisoned cache.
+    // Corrupt the recorded digest: the on-disk archive no longer matches. It is
+    // checked as it goes out, so that a runner does not wait for the server to
+    // read a gigabyte first (card_f89ce2864929), and what must hold is that a
+    // potentially poisoned cache never arrives whole.
     let mut active: rg_db::entities::ci_cache_entry::ActiveModel = entry.into();
     active.sha256 = Set(Some(
         "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
@@ -320,9 +321,55 @@ async fn ci_cache_round_trip_records_and_verifies_content_digest() {
         .unwrap();
     assert_eq!(
         tampered.status(),
-        500,
-        "digest mismatch must fail the cache download"
+        200,
+        "the archive was read to its end before the first byte went out"
     );
+    let body = tampered.bytes().await;
+    assert!(
+        body.is_err(),
+        "digest mismatch must fail the cache download: {:?} bytes arrived as a complete archive",
+        body.map(|body| body.len())
+    );
+}
+
+/// An archive small enough to be checked before anything is said is refused
+/// outright, and one of which the runner has the beginning goes on from there.
+#[tokio::test]
+async fn a_cache_goes_on_where_it_stopped_and_a_small_damaged_one_is_refused() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let client = reqwest::Client::new();
+    let cache_key = "deps-v5";
+    let (repo_id, runner_id, job_id, runner_token) =
+        cache_upload_fixture(&base, &db, "cache_resume", "resume", cache_key).await;
+    let url = format!("{base}/api/v1/runners/{runner_id}/jobs/{job_id}/cache");
+    let about = |request: reqwest::RequestBuilder| {
+        request
+            .bearer_auth(&runner_token)
+            .header("x-cache-key", cache_key)
+    };
+    let archive: Vec<u8> = (0..4096_u32).map(|at| (at % 251) as u8).collect();
+    let upload = about(client.put(&url)).body(archive.clone()).send().await;
+    assert_eq!(upload.unwrap().status(), 204);
+
+    let rest = about(client.get(&url))
+        .header("range", "bytes=4000-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rest.status(), 206);
+    assert_eq!(rest.headers()["content-range"], "bytes 4000-4095/4096");
+    assert_eq!(rest.headers()["content-type"], "application/x-tar");
+    assert_eq!(rest.bytes().await.unwrap().as_ref(), &archive[4000..]);
+
+    let entry = rg_db::ops::ci_retention_ops::find_cache_entry(&db, repo_id, &key_hash(cache_key))
+        .await
+        .unwrap()
+        .expect("cache entry persisted");
+    let mut active: rg_db::entities::ci_cache_entry::ActiveModel = entry.into();
+    active.sha256 = Set(Some("0".repeat(64)));
+    active.update(&db).await.unwrap();
+    let damaged = about(client.get(&url)).send().await.unwrap();
+    assert_eq!(damaged.status(), 500);
 }
 
 /// Where an uploaded archive and its staging file live, so a test can assert

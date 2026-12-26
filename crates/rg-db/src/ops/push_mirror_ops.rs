@@ -238,6 +238,23 @@ pub async fn acquire_lease(db: &DatabaseConnection, id: i64, token: &str) -> Res
     Ok(taken.rows_affected > 0)
 }
 
+/// Give the lease back without a word on how the pass went: it did not come to
+/// an end. The mirror stays as due as it was. Returns whether `token` held it.
+pub async fn release_lease(db: &DatabaseConnection, id: i64, token: &str) -> Result<bool> {
+    let released = Entity::update_many()
+        .col_expr(Column::LeaseToken, Expr::value(Option::<String>::None))
+        .col_expr(
+            Column::LeaseAcquiredAt,
+            Expr::value(Option::<chrono::DateTime<Utc>>::None),
+        )
+        .filter(Column::Id.eq(id))
+        .filter(Column::LeaseToken.eq(token))
+        .exec(db)
+        .await
+        .context("db: release a push mirror lease")?;
+    Ok(released.rows_affected > 0)
+}
+
 /// A pass reached the remote. Clears `pending_since` only if no ref moved
 /// since the pass read `started_revision`; a move during the pass keeps the
 /// mirror behind and — when it syncs on commit — due again right away.

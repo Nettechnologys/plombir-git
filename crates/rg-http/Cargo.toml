@@ -33,7 +33,8 @@ flate2 = { workspace = true }
 # rewritten on the way out (`archive_lfs`).
 tar = { workspace = true }
 tokio-rustls = { workspace = true }
-axum-server = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 utoipa = { version = "5", features = ["chrono"] }
 uuid = { workspace = true }
 rand = { workspace = true }
@@ -66,6 +67,8 @@ rg-mcp = { path = "../rg-mcp" }
 # drives those very functions against the live router, which is the only place
 # both halves of that agreement exist.
 rg-runner = { path = "../rg-runner" }
+# The engine behind a real push, for the journeys in `server_dialect_tests`.
+rg-ci = { path = "../rg-ci" }
 reqwest = { workspace = true, features = ["multipart"] }
 serde_urlencoded = "0.7"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

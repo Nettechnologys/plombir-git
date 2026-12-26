@@ -258,3 +258,83 @@ async fn converting_to_utf8_and_editing_real_replacement_characters_still_work()
     assert_eq!(fixture.committed("unicode.txt"), edited.as_bytes());
     fixture.server.abort();
 }
+
+/// A suggestion would have to rewrite the file as text, and this one is not
+/// UTF-8. That is the file's doing and not the server's, so it is a refusal
+/// that says so (card_2215d3d9e134).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suggestion_on_a_non_utf8_file_is_refused_with_the_reason() {
+    let fixture = Fixture::start().await;
+    let worktree = tempfile::tempdir().unwrap();
+    let work = worktree.path();
+    let bare = fixture.bare.to_str().unwrap();
+    git(&["clone", bare, "."], work);
+    git(&["config", "user.name", "Legacy"], work);
+    git(&["config", "user.email", "legacy@example.com"], work);
+    git(&["checkout", "-b", "feature", "origin/main"], work);
+    let mut longer = CP1251.to_vec();
+    longer.extend_from_slice(b"\xe5\xf9\xb8 one line\n");
+    std::fs::write(work.join("readme.txt"), &longer).unwrap();
+    git(&["commit", "-am", "one more line"], work);
+    git(&["push", "origin", "feature"], work);
+    let head = git(&["rev-parse", "refs/heads/feature"], &fixture.bare);
+
+    let post = |path: &str, body: serde_json::Value| {
+        let request = fixture
+            .client
+            .post(format!("{}/api/v1/repos/legacy/demo/{path}", fixture.base))
+            .bearer_auth(&fixture.token)
+            .json(&body);
+        async move {
+            let response = request.send().await.unwrap();
+            (
+                response.status().as_u16(),
+                response
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap_or_default(),
+            )
+        }
+    };
+    let (status, opened) = post(
+        "pulls",
+        serde_json::json!({"title": "legacy", "head": "feature", "base": "main"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{opened}");
+    let (status, comment) = post(
+        "pulls/1/comments",
+        serde_json::json!({
+            "path": "readme.txt", "line": 3, "side": "RIGHT",
+            "body": "shorter", "suggestion": "one line",
+            "commit_id": String::from_utf8_lossy(&head).trim(),
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{comment}");
+
+    for (path, body) in [
+        (
+            format!("pulls/1/comments/{}/suggestion/apply", comment["id"]),
+            serde_json::json!({}),
+        ),
+        (
+            "pulls/1/suggestions/apply".to_string(),
+            serde_json::json!({"comment_ids": [comment["id"]]}),
+        ),
+    ] {
+        let (status, answer) = post(&path, body).await;
+        assert_eq!(status, 400, "{path}: {answer}");
+        let answer = answer.to_string();
+        assert!(
+            answer.contains("UTF-8") && answer.contains("readme.txt"),
+            "{path}: the refusal must name the file and what is wrong with it: {answer}"
+        );
+    }
+    assert_eq!(
+        git(&["rev-parse", "refs/heads/feature"], &fixture.bare),
+        head,
+        "the branch moved"
+    );
+    fixture.server.abort();
+}

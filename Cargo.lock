@@ -435,28 +435,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "axum-server"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1df331683d982a0b9492b38127151e6453639cd34926eb9c07d4cd8c6d22bfc"
-dependencies = [
- "arc-swap",
- "bytes",
- "either",
- "fs-err",
- "http",
- "http-body",
- "hyper",
- "hyper-util",
- "pin-project-lite",
- "rustls",
- "rustls-pki-types",
- "tokio",
- "tokio-rustls",
- "tower-service",
-]
-
-[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1727,16 +1705,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
-]
-
-[[package]]
-name = "fs-err"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73fde052dbfc920003cfd2c8e2c6e6d4cc7c1091538c3a24226cec0665ab08c0"
-dependencies = [
- "autocfg",
- "tokio",
 ]
 
 [[package]]
@@ -5324,6 +5292,7 @@ dependencies = [
  "totp-rs",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "urlencoding",
  "uuid",
  "webauthn-rs",
@@ -5348,6 +5317,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "urlencoding",
  "uuid",
 ]
 
@@ -5393,7 +5363,6 @@ version = "0.4.6"
 dependencies = [
  "anyhow",
  "axum",
- "axum-server",
  "base64 0.22.1",
  "chrono",
  "flate2",
@@ -5403,12 +5372,15 @@ dependencies = [
  "hmac 0.12.1",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "md-5",
  "p256 0.13.2",
  "prometheus",
  "rand 0.8.6",
  "reqwest 0.12.28",
+ "rg-ci",
  "rg-core",
  "rg-db",
  "rg-git",

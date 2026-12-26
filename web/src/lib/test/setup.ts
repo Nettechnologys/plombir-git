@@ -1,5 +1,11 @@
 import { beforeEach, vi } from 'vitest';
 
+import { loadCatalog } from '#lib/i18n';
+
+// With every catalog at hand a switch of the language is immediate, as it is for
+// someone who has made it before. `catalogOnDemand.test.ts` covers the first time.
+await Promise.all([loadCatalog('ru'), loadCatalog('zh-CN')]);
+
 vi.mock('$app/state', async () => {
 	const { pageState } = await import('#lib/test/app');
 	return {

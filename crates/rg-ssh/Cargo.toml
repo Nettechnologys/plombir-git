@@ -21,6 +21,8 @@ serde_json = { workspace = true }
 rand = "0.10"
 
 [dev-dependencies]
+# `test-util`: a paused clock for the waits of the accept loop.
+tokio = { workspace = true, features = ["test-util"] }
 chrono = { workspace = true }
 tempfile = { workspace = true }
 # The session-revocation tests drive the real `reset_password`, which takes the

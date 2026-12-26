@@ -725,6 +725,42 @@ async fn writing_over_a_submodule_is_a_client_error_on_all_three_branches() {
     );
 }
 
+/// card_a4705474e77b: a path *under* a submodule names nothing in this
+/// repository, and looking for it read the submodule's commit out of a store
+/// that never held it.
+#[tokio::test]
+async fn a_path_under_a_submodule_is_a_client_error() {
+    let (base, repo_root) = spawn_test_app_with_repo_root().await;
+    let (token, _) = register_full(&base, "glunder-owner", "glunder@example.com").await;
+    create_repo(&base, &token, "glunder-repo").await;
+    commit_a_submodule(&repo_root, "glunder-owner", "glunder-repo").await;
+    let client = reqwest::Client::new();
+    let url = contents_url(&base, "glunder-owner", "glunder-repo", "vendor/inner.txt");
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"content": "x", "message": "create under a submodule"}))
+        .send()
+        .await
+        .expect("request");
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.expect("json body");
+    assert_eq!(status, 400, "{body}");
+    assert_no_internal_detail(&body, &repo_root);
+
+    let resp = client
+        .delete(format!("{url}?message=drop&sha={ABSENT_SHA}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("request");
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.expect("json body");
+    assert_eq!(status, 404, "{body}");
+    assert_no_internal_detail(&body, &repo_root);
+}
+
 /// Found while classifying the gitlink: a directory hit the same unconditional
 /// object lookup, but *its* object is present — so the tree's SHA was handed
 /// back as if it were a blob's. A create then answered "file already exists

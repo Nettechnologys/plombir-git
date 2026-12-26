@@ -299,7 +299,7 @@ git -C <repo_path> index-pack --fix-thin --stdin
 ```
 
 **Experimental native path (opt-in, default off).** Setting
-`PLOMBIR_GIT_NATIVE_INDEX_PACK=1` (`true`/`yes`/`on`) makes receive-pack index the
+`PLOMBIR_GIT_NATIVE_INDEX_PACK=true` makes receive-pack index the
 incoming pack in-process via `gix_pack::Bundle::write_to_directory` instead of
 the `git index-pack` subprocess. The repository is passed as the thin-pack
 base-object lookup — the native equivalent of `--fix-thin` — and the unpack is
@@ -307,6 +307,35 @@ interrupt-driven (a tripped wall-clock/idle watchdog aborts it). It is a PoC:
 parity-tested against `git index-pack --fix-thin` on real thin packs, but it does
 **not** remove the git dependency (pack generation, verify-commit, archive, etc.
 still shell out), so it stays off by default.
+
+### Limits on a pushed pack
+
+| Limit | Value | Past it |
+|---|---|---|
+| Packed size | 1 GiB | the push is refused |
+| Unpacked size of all objects, deltas counted as sent | 16 GiB | refused at the header of the object that does not fit |
+| Memory the indexer may ask for at once (the result of a delta) | 1 GiB | refused |
+| Pack of a push that was refused already, packed or unpacked | 256 MiB | the rest is not read; the report is the same |
+
+A refusal is a report, not a dropped connection: `unpack <reason>` and
+`ng <ref> <reason>`. The memory limit is `GIT_ALLOC_LIMIT` of `git index-pack`
+and `alloc_limit_bytes` of the native indexer. A file above
+`core.bigFileThreshold` (512 MiB) is not affected by it: git sends such a file
+whole and `index-pack` streams it. Only the native indexer holds it in memory.
+
+### Checks on many refs at once
+
+What a push is held to before any ref moves — complete objects, fast-forward rules,
+required signatures, LFS locks — is asked about all of its refs together
+(`protocol/push_checks.rs`), so the number of git processes does not grow with the number
+of refs (card_b66ea260e2d8). Two things still cost more: every new commit under a
+required-signature rule is verified by itself, and a push that fails the completeness or
+the lock check is searched for the refs that are to blame.
+
+That search asks at most 64 times. Up to 33 bad refs are always told apart, and so is one
+among thousands; past that, the refs not settled are refused with *"too many refs of this
+push are incomplete to tell which"* (or *"… change locked paths …"*). Some of them may be
+good: push fewer at once.
 
 ### Report-status response format (critical!)
 

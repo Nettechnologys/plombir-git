@@ -59,6 +59,11 @@ impl CloneBudget {
         self.max_bytes
     }
 
+    /// The configuration key that raises the ceiling.
+    pub const fn config_key(self) -> &'static str {
+        self.config_key
+    }
+
     /// The budget for a clone into `destination`, which it creates or fills
     /// from empty. `destination` must be the directory the clone owns, never
     /// one that holds other repositories.

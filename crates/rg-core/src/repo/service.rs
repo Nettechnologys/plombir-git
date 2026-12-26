@@ -13,11 +13,13 @@ use rg_db::{
 };
 
 use super::templates;
+use crate::audit::AuditEvent;
 use crate::blob_storage::{BlobKey, BlobStorage};
 use crate::branch_protection::server_side::ServerSideCommitPolicy;
 use crate::deletion_recovery::{self, RowDeletion};
-use crate::operation_lock::{self, Subject};
+use crate::operation_lock::{self, OperationLock, Subject};
 use crate::platform::fs::discard_dir;
+use crate::storage_work::StorageWork;
 
 /// Largest file body the JSON contents API may write or inline.
 pub const MAX_BLOB_API_BYTES: u64 = 5 * 1024 * 1024;
@@ -460,6 +462,66 @@ pub async fn repository_identity(
         .context("repository no longer exists")?;
     let owner = repository_namespace_name(db, repository.owner_id, repository.org_id).await?;
     Ok((owner, repository.name))
+}
+
+/// Where a repository keeps what it stores, for as long as this is held.
+pub struct StorageInPlace {
+    /// Shared with others who work on what the repository stores. Whoever wants
+    /// to move or delete the repository is refused.
+    pub lock: OperationLock,
+    pub owner: String,
+    pub name: String,
+}
+
+/// Keep repository `repo_id` where it is, and answer where that is. Refused as a
+/// conflict while it is being moved, deleted or imported into.
+///
+/// For whoever moves or deletes bytes that are stored under `<owner>/<name>`. The
+/// name a request came with can be another repository's by now.
+pub async fn keep_storage_in_place(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+) -> Result<StorageInPlace> {
+    let lock = operation_lock::share(repo_root, Subject::Repository(repo_id)).await?;
+    storage_under(db, repo_id, lock).await
+}
+
+/// [`keep_storage_in_place`] for bytes that have arrived and are about to be
+/// stored. A rename under way is waited for, and what takes longer refuses them
+/// as [`RepositoryInUse`](operation_lock::RepositoryInUse).
+///
+/// Whoever works under the repository's lock already, as an import does, stores
+/// under that one: asking for another would refuse it because of itself.
+pub async fn keep_storage_for_upload(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+) -> Result<StorageInPlace> {
+    let lock = match operation_lock::held_on(Subject::Repository(repo_id)) {
+        Some(lock) => lock,
+        None => operation_lock::share_for_upload(repo_root, repo_id).await?,
+    };
+    storage_under(db, repo_id, lock).await
+}
+
+async fn storage_under(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    lock: OperationLock,
+) -> Result<StorageInPlace> {
+    // The process that held the lock before may have died with the commit of a
+    // rename under way: wait for the address it leaves.
+    let repository = rg_db::read_decided::<rg_db::entities::repository::Entity>(db, repo_id)
+        .await?
+        .filter(|repository| repository.deleted_at.is_none())
+        .ok_or_else(|| crate::error::not_found("repository"))?;
+    let owner = repository_namespace_name(db, repository.owner_id, repository.org_id).await?;
+    Ok(StorageInPlace {
+        lock,
+        owner,
+        name: repository.name,
+    })
 }
 
 /// Find a repository by owner name (user or org) and repo name.
@@ -992,7 +1054,10 @@ pub async fn create_repo_with_opts(
     opts: CreateRepoOptions,
     repo_root: &std::path::Path,
 ) -> Result<rg_db::entities::repository::Model> {
-    create_repo_with_post_commit(db, opts, repo_root, || std::future::ready(())).await
+    crate::storage_work::recorded(create_repo_with_post_commit(db, opts, repo_root, || {
+        std::future::ready(())
+    }))
+    .await
 }
 
 /// Own a repository directory until the async caller has received the finished
@@ -1003,14 +1068,17 @@ struct UncommittedRepositoryStorage {
     path: std::path::PathBuf,
     consequence: String,
     armed: bool,
+    /// Nobody may take the path before the directory is gone from it.
+    _work: Option<StorageWork>,
 }
 
 impl UncommittedRepositoryStorage {
-    fn new(path: std::path::PathBuf, consequence: String) -> Self {
+    fn new(path: std::path::PathBuf, consequence: String, work: Option<StorageWork>) -> Self {
         Self {
             path,
             consequence,
             armed: true,
+            _work: work,
         }
     }
 
@@ -1118,6 +1186,7 @@ mod uncommitted_repository_storage_tests {
                 let pending = UncommittedRepositoryStorage::new(
                     target_for_clone,
                     "the cancelled fork would reserve its repository name forever".to_string(),
+                    None,
                 );
                 entered_tx
                     .send(())
@@ -1209,7 +1278,7 @@ where
     // Create the parent first, then claim the final path with one non-recursive
     // create. `create_dir_all(git_path)` accepted an occupied directory and
     // left gix to turn the ordinary state conflict into an anonymous 500.
-    crate::blocking::run_blocking_git("creating a repository namespace", move || {
+    crate::blocking::change_repository("creating a repository namespace", move || {
         std::fs::create_dir_all(&namespace_dir).map_err(|error| {
             crate::platform::fs::path_error(
                 "repository namespace directory",
@@ -1236,7 +1305,8 @@ where
     let opts_for_init = opts.clone();
     let default_branch_for_init = default_branch.to_string();
     let path_prefix_for_init = path_prefix.clone();
-    let initialized = crate::blocking::run_blocking_git(
+    let work = crate::storage_work::current();
+    let initialized = crate::blocking::change_repository(
         "initializing repository storage",
         move || {
             match std::fs::create_dir(&git_path_for_init) {
@@ -1266,6 +1336,7 @@ where
             let pending = UncommittedRepositoryStorage::new(
                 git_path_for_init.clone(),
                 recreate_blocked_by(&opts_for_init.name),
+                work,
             );
             let init_result = (|| -> Result<()> {
                 gix::create::into(
@@ -1415,7 +1486,7 @@ where
     // a read that starts later", which every supported backend gives.
     if let Err(error) = namespace_still_accepts_repository(
         db,
-        owner_id,
+        repo.owner_id,
         opts.org_id,
         &path_prefix,
         name,
@@ -1530,11 +1601,38 @@ fn discard_unreferenced_repo_dir(path: &std::path::Path, consequence: &str) -> b
     }
 }
 
+/// Take away the directories a retired namespace kept its repositories in: its
+/// own, and `<name>.lfs` of the older LFS layout.
+///
+/// Only when empty. What else lies there was put there by somebody, and is not
+/// the server's to delete. Nothing depends on either, so a failure is logged.
+///
+/// Called while the namespace is still claimed: a moment later the name may be
+/// somebody else's, with a repository being created in it.
+pub(crate) async fn remove_empty_namespace(repo_root: &std::path::Path, name: &str) {
+    for directory in [name.to_string(), format!("{name}.lfs")] {
+        let path = repo_root.join(directory);
+        match tokio::fs::remove_dir(&path).await {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) => {}
+            Err(error) => tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "could not remove the empty directory of a deleted namespace"
+            ),
+        }
+    }
+}
+
 async fn discard_unreferenced_repo_dir_blocking(path: &std::path::Path, consequence: &str) -> bool {
     let path = path.to_path_buf();
     let consequence = consequence.to_string();
     let path_for_log = path.clone();
-    match crate::blocking::run_blocking_git("rolling back repository storage", move || {
+    match crate::blocking::change_repository("rolling back repository storage", move || {
         Ok(discard_unreferenced_repo_dir(&path, &consequence))
     })
     .await
@@ -2752,6 +2850,10 @@ fn mirror_sync_in_flight() -> anyhow::Error {
 ///
 /// All of it runs under the repository's [`operation_lock`], and a repository
 /// that somebody else is moving or deleting is refused as a conflict.
+///
+/// The audit log hears nothing of it: this is for the deletion of an account or
+/// an organization, whose own line says what went. What a person asked for goes
+/// through [`delete_repo_with_audit`].
 pub async fn delete_repo(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -2766,6 +2868,33 @@ pub async fn delete_repo(
         blob_storage,
         oci_storage,
         repo,
+        None,
+    ))
+    .await
+}
+
+/// [`delete_repo`], with `audit` as the line about it in the audit log.
+///
+/// The line is written in the transaction that retires the row. So it is there
+/// exactly when the repository is gone, whatever becomes of this process or of
+/// the cleanup afterwards: an error can also mean that only the cleanup failed
+/// (card_cb354009d3a6).
+pub async fn delete_repo_with_audit(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    repo: &rg_db::entities::repository::Model,
+    audit: &AuditEvent,
+) -> Result<()> {
+    let lock = operation_lock::take(repo_root, Subject::Repository(repo.id)).await?;
+    lock.scope(delete_locked_repository(
+        db,
+        repo_root,
+        blob_storage,
+        oci_storage,
+        repo,
+        Some(audit),
     ))
     .await
 }
@@ -2776,6 +2905,7 @@ async fn delete_locked_repository(
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     asked_for: &rg_db::entities::repository::Model,
+    audit: Option<&AuditEvent>,
 ) -> Result<()> {
     // What an earlier operation left aside is brought home first, so that it is
     // deleted along.
@@ -2835,7 +2965,7 @@ async fn delete_locked_repository(
             .await);
     }
 
-    match retire_repository_row(db, repo.id).await {
+    match retire_repository_row(db, repo.id, audit).await {
         RowDeletion::Deleted(_) => {}
         RowDeletion::Refused(error) => {
             return Err(staged
@@ -3171,14 +3301,19 @@ fn remove_staged_repository_directory(staged_path: &std::path::Path, repo_id: i6
 /// inside this transaction rather than in front of it. See
 /// `soft_delete_unless_mirror_syncing` for why the update comes before the read
 /// there and what each interleaving resolves to.
-async fn retire_repository_row(db: &DatabaseConnection, repo_id: i64) -> RowDeletion {
-    let error = match rg_db::ops::repo_ops::soft_delete_unless_mirror_syncing(
-        db,
-        repo_id,
-        Utc::now() - rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER,
-    )
-    .await
-    {
+async fn retire_repository_row(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    audit: Option<&AuditEvent>,
+) -> RowDeletion {
+    let stale_before = Utc::now() - rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER;
+    let retired = match audit {
+        Some(audit) => {
+            repo_ops::soft_delete_with_audit(db, repo_id, stale_before, &audit.entry()).await
+        }
+        None => repo_ops::soft_delete_unless_mirror_syncing(db, repo_id, stale_before).await,
+    };
+    let error = match retired {
         Ok(rg_db::ops::repo_ops::RepositoryRetirement::Deleted) => {
             return RowDeletion::Deleted(true)
         }
@@ -3383,274 +3518,295 @@ pub async fn fork_repo(
 
     let source_path = repo_root.join(format!("{source_owner}/{repo_name}.git"));
     let target_path = repo_root.join(format!("{destination_namespace}/{repo_name}.git"));
-    let creation_id = uuid::Uuid::new_v4().simple().to_string();
-    let creation_journal = crate::deletion_recovery::journal_at(repo_root);
-    // Before the clone: what is in this list, named by the clone and gone from
-    // the source by the time it is copied, was removed in between.
-    let stored_before_clone = crate::lfs::hold::SeenObjects::stored_by(db, source_repo.id).await?;
-    crate::deletion_recovery::open_repository_creation(
-        &creation_journal,
-        &creation_id,
-        "repository fork",
-        &target_path,
-        user_id,
-        destination_org_id,
-        repo_name,
-    )
-    .await?;
+    crate::storage_work::recorded(async {
+        let creation_id = uuid::Uuid::new_v4().simple().to_string();
+        let creation_journal = crate::deletion_recovery::journal_at(repo_root);
+        // Before the clone: what is in this list, named by the clone and gone from
+        // the source by the time it is copied, was removed in between.
+        let stored_before_clone =
+            crate::lfs::hold::SeenObjects::stored_by(db, source_repo.id).await?;
+        crate::deletion_recovery::open_repository_creation(
+            &creation_journal,
+            &creation_id,
+            "repository fork",
+            &target_path,
+            user_id,
+            destination_org_id,
+            repo_name,
+        )
+        .await?;
 
-    let source_path_for_clone = source_path.clone();
-    let target_path_for_clone = target_path.clone();
-    let repo_name_for_clone = repo_name.to_string();
-    let namespace_for_clone = destination_namespace.clone();
-    let cloned = crate::blocking::run_blocking_git("cloning repository fork", move || {
-        // Claim the path before anything answers for it. The guard below
-        // removes the directory when the clone fails, and an occupied path is
-        // a failed clone: created first, it destroyed the bytes of whoever got
-        // there earlier — another fork or a creation whose row was still to
-        // come. `git clone` accepts the empty directory this leaves it.
-        let claimed = target_path_for_clone
-            .parent()
-            .context("target path has no parent directory")
-            .and_then(|namespace_dir| {
-                std::fs::create_dir_all(namespace_dir)
-                    .with_context(|| format!("failed to create directory: {namespace_dir:?}"))
-            })
-            .and_then(|()| match std::fs::create_dir(&target_path_for_clone) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Err(crate::error::conflict(format!(
+        let source_path_for_clone = source_path.clone();
+        let target_path_for_clone = target_path.clone();
+        let repo_name_for_clone = repo_name.to_string();
+        let namespace_for_clone = destination_namespace.clone();
+        let work = crate::storage_work::current();
+        let cloned = crate::blocking::change_repository("cloning repository fork", move || {
+            // Claim the path before anything answers for it. The guard below
+            // removes the directory when the clone fails, and an occupied path is
+            // a failed clone: created first, it destroyed the bytes of whoever got
+            // there earlier — another fork or a creation whose row was still to
+            // come. `git clone` accepts the empty directory this leaves it.
+            let claimed = target_path_for_clone
+                .parent()
+                .context("target path has no parent directory")
+                .and_then(|namespace_dir| {
+                    std::fs::create_dir_all(namespace_dir)
+                        .with_context(|| format!("failed to create directory: {namespace_dir:?}"))
+                })
+                .and_then(|()| match std::fs::create_dir(&target_path_for_clone) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Err(crate::error::conflict(format!(
                         "repository storage for '{namespace_for_clone}/{repo_name_for_clone}' is \
                          already occupied"
                     )))
+                    }
+                    Err(error) => Err(crate::platform::fs::path_error(
+                        "repository directory",
+                        &target_path_for_clone,
+                        &error,
+                        crate::platform::fs::REPO_ROOT_HINT,
+                    )),
+                });
+            if let Err(error) = claimed {
+                // Nothing was claimed, so the journal entry has nothing to name.
+                return Ok(Err((error, true)));
+            }
+            let pending = UncommittedRepositoryStorage::new(
+                target_path_for_clone.clone(),
+                recreate_blocked_by(&repo_name_for_clone),
+                work,
+            );
+            let clone_result = (|| -> Result<()> {
+                // TODO(gix): Local bare clone - gix doesn't support local bare clone via
+                // prepare_clone_bare. For now, use git CLI for local fork operations.
+                let git = rg_git::cli_gateway::global_gateway()
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+                // The source is a clone *source*, so it goes through the URL form to
+                // avoid Windows path issues. The target is a clone *destination*, which
+                // git reads as a plain filesystem path and never as a URL: handed
+                // `file:///…` it creates a literal `file:` directory under its own
+                // working directory instead of the repository root. Canonicalizing it
+                // is impossible in any case — the clone is what brings it into
+                // existence — so resolve the parent `create_dir_all` just made and
+                // re-append the name.
+                let source_url = path_to_git_url(&source_path_for_clone)
+                    .context("failed to convert source path to git URL")?;
+                let target_dir = path_for_new_entry(&target_path_for_clone)
+                    .context("failed to resolve fork target directory")?;
+                let target_arg = target_dir.to_string_lossy();
+
+                git.run(&["clone", "--bare", &source_url, &target_arg], None)
+                    .context("git clone --bare failed")?
+                    .ensure_success()?;
+                Ok(())
+            })();
+
+            match clone_result {
+                Ok(()) => Ok(Ok(pending)),
+                Err(error) => {
+                    let discarded = pending.discard();
+                    Ok(Err((error, discarded)))
                 }
-                Err(error) => Err(crate::platform::fs::path_error(
-                    "repository directory",
-                    &target_path_for_clone,
-                    &error,
-                    crate::platform::fs::REPO_ROOT_HINT,
-                )),
-            });
-        if let Err(error) = claimed {
-            // Nothing was claimed, so the journal entry has nothing to name.
-            return Ok(Err((error, true)));
-        }
-        let pending = UncommittedRepositoryStorage::new(
-            target_path_for_clone.clone(),
-            recreate_blocked_by(&repo_name_for_clone),
-        );
-        let clone_result = (|| -> Result<()> {
-            // TODO(gix): Local bare clone - gix doesn't support local bare clone via
-            // prepare_clone_bare. For now, use git CLI for local fork operations.
-            let git = rg_git::cli_gateway::global_gateway()
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-
-            // The source is a clone *source*, so it goes through the URL form to
-            // avoid Windows path issues. The target is a clone *destination*, which
-            // git reads as a plain filesystem path and never as a URL: handed
-            // `file:///…` it creates a literal `file:` directory under its own
-            // working directory instead of the repository root. Canonicalizing it
-            // is impossible in any case — the clone is what brings it into
-            // existence — so resolve the parent `create_dir_all` just made and
-            // re-append the name.
-            let source_url = path_to_git_url(&source_path_for_clone)
-                .context("failed to convert source path to git URL")?;
-            let target_dir = path_for_new_entry(&target_path_for_clone)
-                .context("failed to resolve fork target directory")?;
-            let target_arg = target_dir.to_string_lossy();
-
-            git.run(&["clone", "--bare", &source_url, &target_arg], None)
-                .context("git clone --bare failed")?
-                .ensure_success()?;
-            Ok(())
-        })();
-
-        match clone_result {
-            Ok(()) => Ok(Ok(pending)),
-            Err(error) => {
-                let discarded = pending.discard();
-                Ok(Err((error, discarded)))
             }
-        }
-    })
-    .await?;
-    let mut cloned = match cloned {
-        Ok(cloned) => cloned,
-        Err((error, storage_released)) => {
-            if storage_released {
-                crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+        })
+        .await?;
+        let mut cloned = match cloned {
+            Ok(cloned) => cloned,
+            Err((error, storage_released)) => {
+                if storage_released {
+                    crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
-    // The journal and the existing DB rollback own the clone from here. Disarm
-    // before the first DB await so cancellation keeps the same recovery
-    // semantics as repository creation.
-    cloned.disarm();
+        };
+        // The journal and the existing DB rollback own the clone from here. Disarm
+        // before the first DB await so cancellation keeps the same recovery
+        // semantics as repository creation.
+        cloned.disarm();
 
-    // LFS content lives outside Git: the clone above carried the pointer files
-    // and nothing they point at (card_44bf421f18f2). Copied before there is a
-    // row, so that nobody finds the fork, or forks it in turn, while its
-    // objects are still on their way (card_a4d189b0974c). The directory this
-    // request has just made is what keeps the name, and with it the
-    // destination keys, from anybody else. A fork that cannot serve its
-    // source's LFS files is not the fork that was asked for, so a failure ends
-    // it.
-    let copied = match crate::lfs::service::copy_repository_objects(
-        db,
-        blob_storage,
-        repo_root,
-        crate::lfs::service::LfsRepository {
-            id: source_repo.id,
-            owner: source_owner,
-            name: repo_name,
-        },
-        crate::lfs::service::CopyDestination {
-            owner: &destination_namespace,
-            journal: &creation_journal,
-            creation_id: &creation_id,
-        },
-        stored_before_clone,
-        limits,
-    )
-    .await
-    {
-        Ok(copied) => copied,
-        Err(error) => {
-            if discard_unreferenced_repo_dir_blocking(&target_path, &recreate_blocked_by(repo_name))
-                .await
-            {
-                crate::deletion_recovery::close(&creation_journal, &creation_id).await;
-            }
-            return Err(error);
-        }
-    };
-
-    let now = Utc::now();
-    let model = RepoActiveModel {
-        owner_id: Set(user_id),
-        name: Set(repo_name.to_string()),
-        description: Set(source_repo.description.clone()),
-        is_private: Set(source_repo.is_private),
-        default_branch: Set(source_repo.default_branch.clone()),
-        fork_id: Set(None),
-        stars_count: Set(0),
-        forks_count: Set(0),
-        org_id: Set(destination_org_id),
-        origin_repo_id: Set(Some(source_repo.id)),
-        created_at: Set(now),
-        updated_at: Set(now),
-        deleted_at: Set(None),
-        ..Default::default()
-    };
-
-    // The clone is already at the forker's canonical path and this row is what
-    // was supposed to point at it. Without the rollback the retry passes the
-    // database check (still no row) and dies in `git clone` on "destination
-    // path already exists" — for good, since nothing ever removes that
-    // directory.
-    //
-    // And losing the namespace-unique race is the same outcome the free-name
-    // check above reports, reached a moment later — answered in its words, not
-    // as a server fault. Every other write failure stays an error; the clone is
-    // discarded either way.
-    //
-    // Except for a COMMIT nobody confirmed: the row may be there and name all of
-    // this. The journal entry is still open, and the recovery pass that reads it
-    // looks for the row. A request cancelled during the COMMIT ends the same
-    // way, since nothing here is undone by being dropped.
-    let forked = match repo_ops::create_with_lfs_objects(db, model, copied.rows()).await {
-        Ok(forked) => forked,
-        Err(error)
-            if deletion_recovery::left_for_recovery(&error, "repository fork", &creation_id) =>
-        {
-            return Err(error);
-        }
-        Err(error) => {
-            let name_taken = rg_db::is_unique_violation_anyhow(&error);
-            if name_taken {
-                // Whoever has the name has these keys, too, and may be relying
-                // on what is under them: the content is named by its hash, so
-                // it is right for them, and goes when their repository does.
-                tracing::warn!(
-                    path = %target_path.display(),
-                    "a fork lost its name to another repository; the LFS objects it had copied \
-                     were left in place"
-                );
-            } else {
-                copied.discard(blob_storage).await;
-            }
-            if discard_unreferenced_repo_dir_blocking(&target_path, &recreate_blocked_by(repo_name))
-                .await
-            {
-                crate::deletion_recovery::close(&creation_journal, &creation_id).await;
-            }
-            return Err(if name_taken {
-                crate::error::conflict(conflict_message)
-            } else {
-                error
-            });
-        }
-    };
-
-    if let Err(error) =
-        crate::deletion_recovery::mark_committed(&creation_journal, &creation_id).await
-    {
-        tracing::warn!(
-            repo_id = forked.id,
-            path = %target_path.display(),
-            error = %format!("{error:#}"),
-            "repository fork committed, but its recovery entry could not be marked committed"
-        );
-    }
-
-    // The third entrance into a namespace, and the same re-read the other two
-    // make. The account behind `owner_id` and the destination organization can
-    // each be claimed after the gate admitted this request but before its row
-    // commits. Both markers must undo the fork or its bare clone can outlive the
-    // row that names it (card_da1abc6074ac, card_9323f8041cef).
-    if let Err(error) = namespace_still_accepts_repository(
-        db,
-        user_id,
-        destination_org_id,
-        &destination_namespace,
-        repo_name,
-        "not forked",
-    )
-    .await
-    {
-        return Err(undo_committed_fork(
+        // LFS content lives outside Git: the clone above carried the pointer files
+        // and nothing they point at (card_44bf421f18f2). Copied before there is a
+        // row, so that nobody finds the fork, or forks it in turn, while its
+        // objects are still on their way (card_a4d189b0974c). The directory this
+        // request has just made is what keeps the name, and with it the
+        // destination keys, from anybody else. A fork that cannot serve its
+        // source's LFS files is not the fork that was asked for, so a failure ends
+        // it.
+        let copied = match crate::lfs::service::copy_repository_objects(
             db,
-            &forked,
-            copied,
             blob_storage,
-            &target_path,
-            &creation_journal,
-            &creation_id,
-            error,
+            repo_root,
+            crate::lfs::service::LfsRepository {
+                id: source_repo.id,
+                owner: source_owner,
+                name: repo_name,
+            },
+            crate::lfs::service::CopyDestination {
+                owner: &destination_namespace,
+                journal: &creation_journal,
+                creation_id: &creation_id,
+            },
+            stored_before_clone,
+            limits,
         )
-        .await);
-    }
+        .await
+        {
+            Ok(copied) => copied,
+            // The directory keeps the name of what is left, for recovery.
+            Err(error) if deletion_recovery::left_bytes_behind(&error) => return Err(error),
+            Err(error) => {
+                if discard_unreferenced_repo_dir_blocking(
+                    &target_path,
+                    &recreate_blocked_by(repo_name),
+                )
+                .await
+                {
+                    crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+                }
+                return Err(error);
+            }
+        };
 
-    crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+        let now = Utc::now();
+        let model = RepoActiveModel {
+            owner_id: Set(user_id),
+            name: Set(repo_name.to_string()),
+            description: Set(source_repo.description.clone()),
+            is_private: Set(source_repo.is_private),
+            default_branch: Set(source_repo.default_branch.clone()),
+            fork_id: Set(None),
+            stars_count: Set(0),
+            forks_count: Set(0),
+            org_id: Set(destination_org_id),
+            origin_repo_id: Set(Some(source_repo.id)),
+            created_at: Set(now),
+            updated_at: Set(now),
+            deleted_at: Set(None),
+            ..Default::default()
+        };
 
-    // A counter, not the fork: the row and the clone are both in place by now,
-    // so failing the request here would report a fork that actually happened as
-    // a server error — and the retry would be refused as a duplicate.
-    if let Err(error) = repo_ops::update_forks_count(db, source_repo.id).await {
-        tracing::warn!(
-            source_repo_id = source_repo.id,
-            fork_repo_id = forked.id,
-            error = %format!("{error:#}"),
-            "fork count not updated — the source repository now under-reports its forks"
-        );
-    }
+        // The clone is already at the forker's canonical path and this row is what
+        // was supposed to point at it. Without the rollback the retry passes the
+        // database check (still no row) and dies in `git clone` on "destination
+        // path already exists" — for good, since nothing ever removes that
+        // directory.
+        //
+        // And losing the namespace-unique race is the same outcome the free-name
+        // check above reports, reached a moment later — answered in its words, not
+        // as a server fault. Every other write failure stays an error; the clone is
+        // discarded either way.
+        //
+        // Except for a COMMIT nobody confirmed: the row may be there and name all of
+        // this. The journal entry is still open, and the recovery pass that reads it
+        // looks for the row. A request cancelled during the COMMIT ends the same
+        // way, since nothing here is undone by being dropped.
+        let forked = match repo_ops::create_with_lfs_objects(db, model, copied.rows()).await {
+            Ok(forked) => forked,
+            Err(error)
+                if deletion_recovery::left_for_recovery(
+                    &error,
+                    "repository fork",
+                    &creation_id,
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(error) => {
+                let name_taken = rg_db::is_unique_violation_anyhow(&error);
+                let copies_settled = if name_taken {
+                    // Whoever has the name has these keys, too, and may be relying
+                    // on what is under them: the content is named by its hash, so
+                    // it is right for them, and goes when their repository does.
+                    tracing::warn!(
+                        path = %target_path.display(),
+                        "a fork lost its name to another repository; the LFS objects it had copied \
+                         were left in place"
+                    );
+                    true
+                } else {
+                    copied.discard(blob_storage).await
+                };
+                // Until the copies are gone the directory keeps their name.
+                if copies_settled
+                    && discard_unreferenced_repo_dir_blocking(
+                        &target_path,
+                        &recreate_blocked_by(repo_name),
+                    )
+                    .await
+                {
+                    crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+                }
+                return Err(if name_taken {
+                    crate::error::conflict(conflict_message)
+                } else {
+                    error
+                });
+            }
+        };
 
-    Ok(ForkedRepo {
-        repo: forked,
-        owner_name: destination_namespace,
+        if let Err(error) =
+            crate::deletion_recovery::mark_committed(&creation_journal, &creation_id).await
+        {
+            tracing::warn!(
+                repo_id = forked.id,
+                path = %target_path.display(),
+                error = %format!("{error:#}"),
+                "repository fork committed, but its recovery entry could not be marked committed"
+            );
+        }
+
+        // The third entrance into a namespace, and the same re-read the other two
+        // make. The account behind `owner_id` and the destination organization can
+        // each be claimed after the gate admitted this request but before its row
+        // commits. Both markers must undo the fork or its bare clone can outlive the
+        // row that names it (card_da1abc6074ac, card_9323f8041cef).
+        if let Err(error) = namespace_still_accepts_repository(
+            db,
+            forked.owner_id,
+            destination_org_id,
+            &destination_namespace,
+            repo_name,
+            "not forked",
+        )
+        .await
+        {
+            return Err(undo_committed_fork(
+                db,
+                &forked,
+                copied,
+                blob_storage,
+                &target_path,
+                &creation_journal,
+                &creation_id,
+                error,
+            )
+            .await);
+        }
+
+        crate::deletion_recovery::close(&creation_journal, &creation_id).await;
+
+        // A counter, not the fork: the row and the clone are both in place by now,
+        // so failing the request here would report a fork that actually happened as
+        // a server error — and the retry would be refused as a duplicate.
+        if let Err(error) = repo_ops::update_forks_count(db, source_repo.id).await {
+            tracing::warn!(
+                source_repo_id = source_repo.id,
+                fork_repo_id = forked.id,
+                error = %format!("{error:#}"),
+                "fork count not updated — the source repository now under-reports its forks"
+            );
+        }
+
+        Ok(ForkedRepo {
+            repo: forked,
+            owner_name: destination_namespace,
+        })
     })
+    .await
 }
 
 /// Take back a fork whose row has already committed, and return the error that
@@ -3683,8 +3839,10 @@ async fn undo_committed_fork(
         );
         return rollback_error;
     }
-    copied.discard(blob_storage).await;
-    if discard_unreferenced_repo_dir_blocking(target_path, &recreate_blocked_by(&forked.name)).await
+    // Until the copies are gone the directory keeps their name.
+    if copied.discard(blob_storage).await
+        && discard_unreferenced_repo_dir_blocking(target_path, &recreate_blocked_by(&forked.name))
+            .await
     {
         crate::deletion_recovery::close(creation_journal, creation_id).await;
     }
@@ -5053,6 +5211,11 @@ impl MovedRepositoryStorage<'_> {
 // ── Commit Status ──────────────────────────────────────────────────────
 
 /// Create a commit status. Validates that state is one of: pending, success, failure, error.
+///
+/// A status can be the one a merge into a protected branch waits for
+/// (`branch_protection::service::check_merge_allowed`): the caller has checked
+/// that whoever reports it may write to the repository, and tells the merges
+/// waiting on `sha` about a green one.
 // Wide by design: mirrors the commit_status column set.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_commit_status(
@@ -5076,16 +5239,20 @@ pub async fn create_commit_status(
     // bound holds on PostgreSQL and MySQL alike. Unchecked, a longer value was
     // the database refusing the insert, so a CI integration posting a long
     // description was told the server had failed (card_51b860efc19c).
-    if !sha.is_empty() && !(sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+    if !(sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())) {
         return Err(crate::error::invalid_request(
             "sha must be a full 40-character commit id",
         ));
     }
+    // A pull request names its head in lower case.
+    let sha = &sha.to_ascii_lowercase();
     use crate::text_limits::{check, check_optional, MAX_LINE_CHARS, MAX_STATUS_TEXT_CHARS};
     check("context", context, MAX_LINE_CHARS)?;
+    crate::check_name::validate("context", context)?;
     check_optional("description", description, MAX_STATUS_TEXT_CHARS)?;
     check_optional("target_url", target_url, MAX_STATUS_TEXT_CHARS)?;
     let target_url = commit_status_target_url(target_url)?;
+    crate::auth::credential_context::refuse_required_status(db, repo_id, context).await?;
 
     let now = Utc::now();
     let model = rg_db::entities::commit_status::ActiveModel {
@@ -5102,7 +5269,13 @@ pub async fn create_commit_status(
     };
 
     rg_db::ops::commit_status_ops::create_or_update(db, repo_id, sha, context, model)
-        .await?
+        .await
+        .map_err(|error| {
+            match error.downcast_ref::<rg_db::ops::commit_status_ops::SameNameToTheDatabase>() {
+                Some(taken) => crate::error::conflict(taken.to_string()),
+                None => error,
+            }
+        })?
         .ok_or_else(|| crate::error::not_found("repository"))
 }
 
@@ -5137,7 +5310,7 @@ pub async fn list_commit_statuses(
     let repo = find_repo_by_owner_name(db, owner, repo_name)
         .await?
         .ok_or_else(|| anyhow::anyhow!("repository not found"))?;
-    rg_db::ops::commit_status_ops::list_by_sha(db, repo.id, sha).await
+    rg_db::ops::commit_status_ops::list_by_sha(db, repo.id, &sha.to_ascii_lowercase()).await
 }
 
 /// Get the combined status for a commit SHA.
@@ -5152,6 +5325,7 @@ pub async fn get_combined_status(
         .await?
         .ok_or_else(|| anyhow::anyhow!("repository not found"))?;
 
+    let sha = &sha.to_ascii_lowercase();
     let counts = rg_db::ops::commit_status_ops::get_combined_status(db, repo.id, sha).await?;
     let total: i64 = counts.iter().map(|(_, c)| c).sum();
 
@@ -5244,7 +5418,9 @@ pub struct FileEditOutcome {
 /// - `file_path`: Path within the repo (e.g., "README.md" or "docs/api.md")
 /// - `content`: File content (UTF-8 string)
 /// - `message`: Commit message
-/// - `branch`: Target branch (default: repo's default branch)
+/// - `branch`: Target branch
+/// - `new_branch_from`: The full id of the commit a new `branch` starts from.
+///   Without it the branch has to exist, except in a repository with none.
 /// - `sha`: Blob SHA of the file being updated (required for updates to prevent overwrites)
 // Wide by design: threads the full write-a-commit context (repo identity, path, content, author).
 #[allow(clippy::too_many_arguments)]
@@ -5258,6 +5434,7 @@ pub async fn create_or_update_file(
     content: &str,
     message: &str,
     branch: &str,
+    new_branch_from: Option<&str>,
     sha: Option<&str>,
     author_name: &str,
     author_email: &str,
@@ -5265,6 +5442,7 @@ pub async fn create_or_update_file(
 ) -> Result<FileEditOutcome> {
     validate_repo_file_path(file_path)?;
     validate_edit_branch(branch)?;
+    validate_commit_message(message)?;
     if content.len() as u64 > MAX_BLOB_API_BYTES {
         return Err(crate::error::payload_too_large(format!(
             "file content exceeds the {MAX_BLOB_API_BYTES}-byte limit"
@@ -5280,6 +5458,7 @@ pub async fn create_or_update_file(
     let content = content.to_string();
     let message = message.to_string();
     let branch = branch.to_string();
+    let new_branch_from = new_branch_from.map(str::to_string);
     let expected_sha = sha.map(str::to_string);
     let author_name = author_name.to_string();
     let author_email = author_email.to_string();
@@ -5292,36 +5471,60 @@ pub async fn create_or_update_file(
             bail!("repository path not found: {:?}", repo_path);
         }
         let previous_head_sha = try_get_branch_sha(&repo_path, &branch)?;
-        // A branch this edit creates starts as a copy of the default branch,
-        // so that is the tree the file is checked against, too: creating a
-        // file the new branch would already carry is an overwrite, and the
-        // `sha` of a file being updated is the one it has there.
-        let base = match previous_head_sha {
-            Some(_) => None,
-            None => Some(new_branch_base(&repo_path, &branch)?),
+        // The commit the edit is made on top of. For a branch the edit creates
+        // it is the one the author was looking at, and so the tree the file is
+        // checked against, too: creating a file the new branch would already
+        // carry is an overwrite, and the `sha` of a file being updated is the
+        // one it has there.
+        let start = match (&previous_head_sha, new_branch_from) {
+            (Some(_), Some(_)) => {
+                return Err(crate::error::conflict(format!(
+                    "branch '{branch}' already exists: leave out what it starts from to commit \
+                     to it, or choose another name"
+                )));
+            }
+            (Some(head), None) => Some(head.clone()),
+            (None, from) => {
+                refuse_ambiguous_new_branch(&repo_path, &branch)?;
+                if from.is_none() && repository_has_branches(&repo_path)? {
+                    return Err(crate::error::conflict(format!(
+                        "branch '{branch}' does not exist; to create it, say in `from` what \
+                         branch, tag or commit it starts from"
+                    )));
+                }
+                from
+            }
         };
-        let start_point = match &base {
-            Some(NewBranchBase::Branch(base_branch)) => base_branch.as_str(),
-            None | Some(NewBranchBase::EmptyRepository) => branch.as_str(),
+        let entry = match &start {
+            Some(commit) => read_path_entry(&repo_path, commit, &file_path)?,
+            None => None,
         };
 
         // Verify the file SHA if this is an update (not a create).
         if let Some(expected_sha) = expected_sha.as_deref() {
-            match read_path_entry(&repo_path, start_point, &file_path)? {
-                None => return Err(crate::error::not_found("file")),
+            match entry {
+                None | Some(PathEntry::Beneath(_)) => return Err(crate::error::not_found("file")),
                 Some(PathEntry::NotAFile(what)) => return Err(not_a_file(what)),
-                Some(PathEntry::File(current)) if current != expected_sha => {
+                Some(PathEntry::File(current) | PathEntry::Link(current))
+                    if current != expected_sha =>
+                {
                     return Err(crate::error::conflict(format!(
                         "file SHA mismatch: expected {expected_sha}, got {current}"
                     )));
                 }
+                Some(PathEntry::Link(_)) => return Err(not_a_file("a symbolic link")),
                 Some(PathEntry::File(_)) => {}
             }
         } else {
-            match read_path_entry(&repo_path, start_point, &file_path)? {
+            match entry {
                 None => {}
                 Some(PathEntry::NotAFile(what)) => return Err(not_a_file(what)),
-                Some(PathEntry::File(_)) => {
+                Some(PathEntry::Beneath(what)) => {
+                    return Err(crate::error::invalid_request(format!(
+                        "a parent folder of the path is {what}, so no file can be created there"
+                    )));
+                }
+                Some(PathEntry::File(_) | PathEntry::Link(_)) => {
                     return Err(crate::error::conflict(format!(
                         "file already exists: {file_path} (use update with sha)"
                     )));
@@ -5336,96 +5539,12 @@ pub async fn create_or_update_file(
         )?;
         let tmp_path = tmp.path();
 
-        // Clone the repo
-        let clone_url =
-            path_to_git_url(&repo_path).context("failed to convert repo path to git URL")?;
-        let tmp_str = tmp_path.to_string_lossy();
         let gateway = rg_git::cli_gateway::global_gateway()
             .as_ref()
             .map_err(|e| anyhow::anyhow!("git CLI not available: {e}"))?;
-
-        // Check out the tree the commit is made on top of. The commit records
-        // the index, so whatever the index lacks the commit deletes.
-        //
-        // A branch that does not exist yet used to be reached through
-        // `clone --no-checkout` + `checkout -b`, whatever the repository held.
-        // That clone writes no index; the new branch started from the default
-        // branch's commit with an empty index, so the edit's commit carried the
-        // one file it wrote and deleted every other file of the repository —
-        // a pull request from such a branch removes the whole tree
-        // (card_25220b69c295). Only a repository with no commits at all has
-        // nothing to check out.
-        let clone_branch = |name: &str| -> Result<()> {
-            let out = gateway
-                .run(&["clone", "-b", name, &clone_url, &tmp_str], None)
-                .context("git clone failed")?;
-            if !out.success() {
-                bail!("git clone failed: {}", out.stderr_str());
-            }
-            Ok(())
-        };
-        let create_branch = || -> Result<()> {
-            let out = gateway
-                .run(&["checkout", "-b", &branch], Some(tmp_path))
-                .context("git checkout failed")?;
-            if !out.success() {
-                bail!("git checkout failed: {}", out.stderr_str());
-            }
-            Ok(())
-        };
-        match &base {
-            None => clone_branch(&branch)?,
-            Some(NewBranchBase::Branch(base_branch)) => {
-                clone_branch(base_branch)?;
-                create_branch()?;
-            }
-            Some(NewBranchBase::EmptyRepository) => {
-                let out = gateway
-                    .run(&["clone", "--no-checkout", &clone_url, &tmp_str], None)
-                    .context("git clone (no-checkout) failed")?;
-                if !out.success() {
-                    bail!("git clone failed: {}", out.stderr_str());
-                }
-                create_branch()?;
-            }
-        }
-
-        // Resolve the caller's path through the checked worktree boundary.
-        // A committed symlink is materialized by `git clone`; joining beneath
-        // it and calling `write` would otherwise follow it outside this clone.
-        let full_path = checked_worktree_file_path(tmp_path, &file_path)?;
-        if let Some(parent) = full_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| temp_tree_error("file-edit working tree", parent, &error))?;
-        }
-        std::fs::write(&full_path, &content)
-            .map_err(|error| temp_tree_error("edited file", &full_path, &error))?;
-
-        // Git add
-        // `--` before the client path: `file_path` is the caller's own string
-        // and `validate_repo_file_path` lets a leading `-` through, so without
-        // the separator git parses `-rf`/`--renormalize`/… as an option instead
-        // of a pathspec — the same argument-injection class as the sibling on
-        // the next commit (`add`/`push` both take the separator) and the one
-        // closed in `download_archive`.
-        let output = gateway
-            .run(&["add", "--", &file_path], Some(tmp_path))
-            .context("git add failed")?;
-        if !output.success() {
-            bail!("git add failed: {}", output.stderr_str());
-        }
-
-        // Git commit
-        let identity = git_identity_env(&author_name, &author_email);
-        let output = gateway
-            .run_with_env(&["commit", "-m", &message], Some(tmp_path), &identity)
-            .context("git commit failed")?;
-        if !output.success() {
-            bail!("git commit failed: {}", output.stderr_str());
-        }
-        let commit_sha = gateway.run(&["rev-parse", "HEAD"], Some(tmp_path))?;
-        commit_sha.ensure_success()?;
-        let commit_sha = commit_sha.stdout_str().trim().to_string();
+        prepare_edit_worktree(gateway, &repo_path, tmp_path, start.as_deref())?;
+        write_and_stage(gateway, tmp_path, &file_path, &content)?;
+        let commit_sha = commit_staged(gateway, tmp_path, &message, &author_name, &author_email)?;
         push_policy.verify_created_commit(tmp_path, previous_head_sha.as_deref(), &commit_sha)?;
         push_policy.record_publication(&commit_sha)?;
 
@@ -5460,37 +5579,9 @@ pub struct FileUpdate {
     pub expected_blob_sha: String,
 }
 
-/// What a branch a file edit creates starts from.
-#[derive(Debug, PartialEq, Eq)]
-enum NewBranchBase {
-    /// The default branch — the one the bare repository's `HEAD` names.
-    Branch(String),
-    /// A repository with no branch at all: the edit makes its first commit.
-    EmptyRepository,
-}
-
-/// Where a branch the contents API creates starts: from the default branch,
-/// or — in a repository with no commits — from nothing.
-///
-/// A repository that has branches but whose `HEAD` names none of them is
-/// refused rather than given a branch with no history, which would carry the
-/// one edited file and nothing else.
-fn new_branch_base(repo_path: &std::path::Path, branch: &str) -> Result<NewBranchBase> {
+fn repository_has_branches(repo_path: &std::path::Path) -> Result<bool> {
     let repo = rg_git::repository::open(repo_path)
         .with_context(|| format!("failed to open repository: {:?}", repo_path))?;
-    let head = repo
-        .head_name()
-        .with_context(|| format!("failed to read HEAD in repository: {:?}", repo_path))?;
-    if let Some(default_branch) = head
-        .as_ref()
-        .and_then(|name| name.as_bstr().strip_prefix(b"refs/heads/"))
-        .and_then(|name| std::str::from_utf8(name).ok())
-    {
-        if try_get_branch_sha(repo_path, default_branch)?.is_some() {
-            return Ok(NewBranchBase::Branch(default_branch.to_string()));
-        }
-    }
-
     let has_branches = repo
         .references()
         .with_context(|| format!("failed to open references in repository: {:?}", repo_path))?
@@ -5498,13 +5589,35 @@ fn new_branch_base(repo_path: &std::path::Path, branch: &str) -> Result<NewBranc
         .with_context(|| format!("failed to list branches in repository: {:?}", repo_path))?
         .next()
         .is_some();
-    if has_branches {
+    Ok(has_branches)
+}
+
+/// Refuse a new branch whose name already means something else: a tag, which the
+/// branch would hide wherever a short name is read, or a full commit id, which
+/// permanent links are made of (card_843fb75f436b). A branch that exists may
+/// have such a name and is still read and written; `git push` can make one.
+pub fn refuse_ambiguous_new_branch(repo_path: &std::path::Path, branch: &str) -> Result<()> {
+    validate_edit_branch(branch)?;
+    rg_git::refname::check_new_refname_length(&format!("refs/heads/{branch}"))
+        .map_err(|error| crate::error::invalid_request(error.to_string()))?;
+    if matches!(branch.len(), 40 | 64) && branch.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(crate::error::invalid_request(
+            "a branch cannot be named like a full commit id",
+        ));
+    }
+    let repo = rg_git::repository::open(repo_path)
+        .with_context(|| format!("failed to open repository: {:?}", repo_path))?;
+    let tag = format!("refs/tags/{branch}");
+    if repo
+        .try_find_reference(tag.as_str())
+        .with_context(|| format!("failed to look up {tag} in repository: {:?}", repo_path))?
+        .is_some()
+    {
         return Err(crate::error::conflict(format!(
-            "branch '{branch}' does not exist, and the default branch it would start from does \
-             not exist either"
+            "'{branch}' is a tag; choose another name for the branch"
         )));
     }
-    Ok(NewBranchBase::EmptyRepository)
+    Ok(())
 }
 
 /// Look up a branch SHA without collapsing an absent ref into a repository
@@ -5540,7 +5653,7 @@ pub fn try_get_branch_sha(repo_path: &std::path::Path, branch: &str) -> Result<O
 }
 
 /// Publish the worktree's HEAD only while the target branch still has the
-/// value observed before cloning.
+/// value observed before the edit.
 ///
 /// A normal non-forced push also rejects a stale non-fast-forward commit, but
 /// the explicit lease states the real invariant: the ref itself is the CAS
@@ -5637,87 +5750,52 @@ pub fn update_files_in_commit(
         if !unique_paths.insert(update.path.as_str()) {
             bail!("duplicate file update: {}", update.path);
         }
+        let expected = &update.expected_blob_sha;
+        match read_path_entry(&repo_path, expected_head_sha, &update.path)? {
+            Some(PathEntry::File(current) | PathEntry::Link(current)) if current != *expected => {
+                return Err(crate::error::conflict(format!(
+                    "file SHA mismatch for {}: expected {expected}, got {current}",
+                    update.path
+                )));
+            }
+            Some(PathEntry::Link(_)) => return Err(not_a_file("a symbolic link")),
+            Some(PathEntry::File(_)) => {}
+            Some(PathEntry::NotAFile(what)) => return Err(not_a_file(what)),
+            None | Some(PathEntry::Beneath(_)) => {
+                return Err(crate::error::conflict(format!(
+                    "{} is not in commit {expected_head_sha}",
+                    update.path
+                )));
+            }
+        }
     }
 
-    let tmp = stage_worktree_beside(
+    let tmp = StagedWorktree::new(
         "commit working tree",
         &repo_path,
         crate::staging::WorktreePurpose::FileBatch,
     )?;
-    let result = (|| -> Result<String> {
-        let clone_url = path_to_git_url(&repo_path)?;
-        let tmp_str = tmp.to_string_lossy();
-        let gateway = rg_git::cli_gateway::global_gateway()
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("git CLI not available: {error}"))?;
-        let clone = gateway.run(
-            &[
-                "clone",
-                "--branch",
-                branch,
-                "--single-branch",
-                "--",
-                &clone_url,
-                &tmp_str,
-            ],
-            None,
-        )?;
-        if !clone.success() {
-            // A ref can disappear between the preflight check and clone. Check
-            // it once more so that normal stale-PR state still reaches callers
-            // as 409; a live ref means the clone failure is genuinely ours.
-            ensure_expected_branch_head(&repo_path, branch, expected_head_sha)?;
-            bail!("git clone failed: {}", clone.stderr_str());
-        }
+    let tmp_path = tmp.path();
+    let gateway = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("git CLI not available: {error}"))?;
+    prepare_edit_worktree(gateway, &repo_path, tmp_path, Some(expected_head_sha))?;
+    for update in updates {
+        write_and_stage(gateway, tmp_path, &update.path, &update.content)?;
+    }
 
-        let head = gateway.run(&["rev-parse", "HEAD"], Some(&tmp))?;
-        head.ensure_success()?;
-        let actual_head = head.stdout_str().trim().to_string();
-        if actual_head != expected_head_sha {
-            // Optimistic-concurrency loss, not a malformed request: someone
-            // else pushed first. A 409 tells the caller to re-read and retry.
-            return Err(crate::error::conflict(format!(
-                "branch head changed: expected {expected_head_sha}, got {actual_head}"
-            )));
-        }
+    let commit_sha = commit_staged(gateway, tmp_path, message, author_name, author_email)?;
+    push_policy.verify_created_commit(tmp_path, Some(expected_head_sha), &commit_sha)?;
+    push_policy.record_publication(&commit_sha)?;
 
-        for update in updates {
-            let object = format!("HEAD:{}", update.path);
-            let blob = gateway.run(&["rev-parse", &object], Some(&tmp))?;
-            blob.ensure_success()?;
-            let actual_blob = blob.stdout_str().trim().to_string();
-            if actual_blob != update.expected_blob_sha {
-                return Err(crate::error::conflict(format!(
-                    "file SHA mismatch for {}: expected {}, got {}",
-                    update.path, update.expected_blob_sha, actual_blob
-                )));
-            }
-
-            let full_path = checked_worktree_file_path(&tmp, &update.path)?;
-            if let Some(parent) = full_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|error| temp_tree_error("commit working tree", parent, &error))?;
-            }
-            std::fs::write(&full_path, &update.content)
-                .map_err(|error| temp_tree_error("committed file", &full_path, &error))?;
-            let add = gateway.run(&["add", "--", &update.path], Some(&tmp))?;
-            add.ensure_success()?;
-        }
-
-        let identity = git_identity_env(author_name, author_email);
-        let commit = gateway.run_with_env(&["commit", "-m", message], Some(&tmp), &identity)?;
-        commit.ensure_success()?;
-        let commit_sha = gateway.run(&["rev-parse", "HEAD"], Some(&tmp))?;
-        commit_sha.ensure_success()?;
-        let commit_sha = commit_sha.stdout_str().trim().to_string();
-        push_policy.verify_created_commit(&tmp, Some(expected_head_sha), &commit_sha)?;
-        push_policy.record_publication(&commit_sha)?;
-
-        push_branch_with_lease(gateway, &tmp, &repo_path, branch, Some(expected_head_sha))?;
-        Ok(commit_sha)
-    })();
-    discard_dir("commit working tree", &tmp);
-    result
+    push_branch_with_lease(
+        gateway,
+        tmp_path,
+        &repo_path,
+        branch,
+        Some(expected_head_sha),
+    )?;
+    Ok(commit_sha)
 }
 
 /// Delete a file from a repository.
@@ -5741,6 +5819,7 @@ pub async fn delete_file(
 ) -> Result<FileEditOutcome> {
     validate_repo_file_path(file_path)?;
     validate_edit_branch(branch)?;
+    validate_commit_message(message)?;
     let push_policy = ServerSideCommitPolicy::load(db, repo_id, branch, actor_id).await?;
     let repo_path = repo_root.join(format!("{}/{}.git", owner, repo_name));
     let repo_name = repo_name.to_string();
@@ -5759,18 +5838,23 @@ pub async fn delete_file(
         let previous_head_sha = try_get_branch_sha(&repo_path, &branch)?;
 
         // Verify the file SHA to prevent accidental deletes.
-        match read_path_entry(&repo_path, &branch, &file_path)? {
-            None => return Err(crate::error::not_found("file")),
+        let Some(head) = &previous_head_sha else {
+            return Err(crate::error::not_found("branch"));
+        };
+        match read_path_entry(&repo_path, head, &file_path)? {
+            None | Some(PathEntry::Beneath(_)) => return Err(crate::error::not_found("file")),
             // Removing a submodule also rewrites `.gitmodules`, and removing a
             // directory is a recursive delete the caller never asked for: both are
             // outside what a single-file endpoint may do, so neither is attempted.
             Some(PathEntry::NotAFile(what)) => return Err(not_a_file(what)),
-            Some(PathEntry::File(current)) if current != expected_sha => {
+            Some(PathEntry::File(current) | PathEntry::Link(current))
+                if current != expected_sha =>
+            {
                 return Err(crate::error::conflict(format!(
                     "file SHA mismatch: expected {expected_sha}, got {current}"
                 )));
             }
-            Some(PathEntry::File(_)) => {}
+            Some(PathEntry::File(_) | PathEntry::Link(_)) => {}
         }
 
         let tmp = StagedWorktree::new(
@@ -5780,43 +5864,30 @@ pub async fn delete_file(
         )?;
         let tmp_path = tmp.path();
 
-        // Clone the repo
-        let clone_url =
-            path_to_git_url(&repo_path).context("failed to convert repo path to git URL")?;
-        let tmp_str = tmp_path.to_string_lossy();
         let gateway = rg_git::cli_gateway::global_gateway()
             .as_ref()
             .map_err(|e| anyhow::anyhow!("git CLI not available: {e}"))?;
+        prepare_edit_worktree(gateway, &repo_path, tmp_path, Some(head.as_str()))?;
 
-        let output = gateway
-            .run(&["clone", "-b", &branch, &clone_url, &tmp_str], None)
-            .context("git clone failed")?;
-        if !output.success() {
-            bail!("git clone failed: {}", output.stderr_str());
-        }
+        // `--` and the literal pathspec for the same reasons as in
+        // `stage_file`: read as a pattern, the name `a*.txt` deletes every file
+        // it matches. `--cached`, because no file is checked out.
+        gateway
+            .run(
+                &[
+                    "--literal-pathspecs",
+                    "rm",
+                    "--quiet",
+                    "--cached",
+                    "--",
+                    &file_path,
+                ],
+                Some(tmp_path),
+            )
+            .context("git rm failed")?
+            .ensure_success()?;
 
-        // Delete the file. `--` before the client path for the same reason as
-        // the `add` in `create_or_update_file`: `validate_repo_file_path` lets
-        // a leading `-` through, and without the separator git reads
-        // `--cached`/`-r`/… as an option instead of a pathspec.
-        let output = gateway
-            .run(&["rm", "--", &file_path], Some(tmp_path))
-            .context("git rm failed")?;
-        if !output.success() {
-            bail!("git rm failed: {}", output.stderr_str());
-        }
-
-        // Git commit
-        let identity = git_identity_env(&author_name, &author_email);
-        let output = gateway
-            .run_with_env(&["commit", "-m", &message], Some(tmp_path), &identity)
-            .context("git commit failed")?;
-        if !output.success() {
-            bail!("git commit failed: {}", output.stderr_str());
-        }
-        let commit_sha = gateway.run(&["rev-parse", "HEAD"], Some(tmp_path))?;
-        commit_sha.ensure_success()?;
-        let commit_sha = commit_sha.stdout_str().trim().to_string();
+        let commit_sha = commit_staged(gateway, tmp_path, &message, &author_name, &author_email)?;
         push_policy.verify_created_commit(tmp_path, previous_head_sha.as_deref(), &commit_sha)?;
         push_policy.record_publication(&commit_sha)?;
 
@@ -5877,47 +5948,212 @@ fn validate_repo_file_path(file_path: &str) -> Result<()> {
             "invalid repository file path",
         ));
     }
+    // `Path` drops an empty and a `.` part, so what was checked above is not
+    // yet the path the client named.
+    if file_path.len() > MAX_FILE_PATH_BYTES {
+        return Err(crate::error::invalid_request(format!(
+            "the file path is longer than {MAX_FILE_PATH_BYTES} bytes"
+        )));
+    }
+    if file_path.ends_with('/') {
+        return Err(crate::error::invalid_request(
+            "the file path ends with a slash: name a file, not a folder",
+        ));
+    }
+    for part in file_path.split('/') {
+        if part.is_empty() || part == "." {
+            return Err(crate::error::invalid_request(
+                "the file path has an empty or a '.' part",
+            ));
+        }
+        if part.len() > MAX_FILE_NAME_BYTES {
+            return Err(crate::error::invalid_request(format!(
+                "a name in the file path is longer than {MAX_FILE_NAME_BYTES} bytes"
+            )));
+        }
+        // The other names of `.git` on file systems that have them (`git~1`, and
+        // anything after a backslash): git adds none to an index, on any system.
+        if part.split('\\').any(|name| {
+            !name.is_empty()
+                && gix::validate::path::component(name.into(), None, GIT_NAME_CHECKS).is_err()
+        }) {
+            return Err(crate::error::invalid_request(
+                "git reserves a name in the file path for itself",
+            ));
+        }
+    }
     Ok(())
 }
 
-/// Resolve one repository-relative path without following a symlink already
-/// materialized in the cloned worktree.
+/// The longest name of one file that the disks this server checks files out on
+/// can hold.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// The longest path of a file in a repository. A system call takes 4096 bytes,
+/// and the working tree the file is written into has a path of its own.
+const MAX_FILE_PATH_BYTES: usize = 3072;
+
+/// The checks git makes of a name before it puts it into an index, without
+/// those it makes on Windows alone.
+const GIT_NAME_CHECKS: gix::validate::path::component::Options =
+    gix::validate::path::component::Options {
+        protect_windows: false,
+        protect_hfs: true,
+        protect_ntfs: true,
+    };
+
+/// Refuse a commit message with nothing in it, which `git commit` does not take.
+fn validate_commit_message(message: &str) -> Result<()> {
+    if message.trim().is_empty() {
+        return Err(crate::error::invalid_request("the commit message is empty"));
+    }
+    Ok(())
+}
+
+/// Commit what is staged in `worktree` and return the new commit's id. A staged
+/// tree that is the parent's is refused as a [`crate::error::Conflict`]: only
+/// git can tell, because what it stores of a file may differ from what was
+/// written (`.gitattributes`).
+fn commit_staged(
+    gateway: &rg_git::cli_gateway::GitCommandGateway,
+    worktree: &std::path::Path,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+) -> Result<String> {
+    let staged = gateway.run(&["diff", "--cached", "--quiet"], Some(worktree))?;
+    match staged.status.code() {
+        Some(0) => {
+            return Err(crate::error::conflict(
+                "the edit does not change the file, so there is nothing to commit",
+            ));
+        }
+        Some(1) => {}
+        _ => staged.ensure_success()?,
+    }
+
+    // The caller's message has been checked. Git's own idea of an empty one
+    // takes in a message of sign-offs alone.
+    let identity = git_identity_env(author_name, author_email);
+    gateway
+        .run_with_env(
+            &["commit", "--allow-empty-message", "-m", message],
+            Some(worktree),
+            &identity,
+        )
+        .context("git commit failed")?
+        .ensure_success()?;
+    let commit_sha = gateway.run(&["rev-parse", "HEAD"], Some(worktree))?;
+    commit_sha.ensure_success()?;
+    Ok(commit_sha.stdout_str().trim().to_string())
+}
+
+/// Make `worktree` a repository in which one edit of `start` can be committed:
+/// its `HEAD` and index are at that commit, and no file is checked out. Without
+/// `start` it is as empty as `repo_path` is.
 ///
-/// String validation alone cannot provide containment: `dir/file` is a normal
-/// relative path, but a committed `dir -> /outside` makes an ordinary
-/// `std::fs::write(worktree.join("dir/file"), ..)` leave the clone. Walk every
-/// existing component with `symlink_metadata`, which inspects the link itself,
-/// and return a typed client error before a directory or file is created.
-fn checked_worktree_file_path(
+/// The objects are borrowed from `repo_path`, not copied, so this costs the same
+/// whatever the history weighs. A clone here cost every saved file as much time
+/// and disk as the whole repository (card_cfb5003addb3). What the edit creates
+/// stays in `worktree` until [`push_branch_with_lease`] publishes it, so an edit
+/// that is refused leaves nothing behind.
+fn prepare_edit_worktree(
+    gateway: &rg_git::cli_gateway::GitCommandGateway,
+    repo_path: &std::path::Path,
+    worktree: &std::path::Path,
+    start: Option<&str>,
+) -> Result<()> {
+    // `--shared` is for a path: git copies from a `file://` address.
+    let source = std::fs::canonicalize(repo_path)
+        .with_context(|| format!("failed to canonicalize path: {:?}", repo_path))?;
+    let (source, target) = (source.to_string_lossy(), worktree.to_string_lossy());
+    gateway
+        .run(
+            &[
+                "clone",
+                "--quiet",
+                "--shared",
+                "--no-checkout",
+                "--no-tags",
+                "--single-branch",
+                "--",
+                &source,
+                &target,
+            ],
+            None,
+        )
+        .context("git clone failed")?
+        .ensure_success()?;
+
+    // The commit records the index, so whatever the index lacks the commit
+    // deletes: it has to hold the whole tree (card_25220b69c295).
+    if let Some(start) = start {
+        gateway
+            .run(&["reset", "--quiet", "--mixed", start], Some(worktree))
+            .context("git reset failed")?
+            .ensure_success()?;
+    }
+
+    // `git add` takes a file for what a checkout made of it and undoes that. The
+    // text of an edit is what git stores, though, and that is UTF-8 whatever
+    // encoding a checkout gives the file. This file outranks `.gitattributes`.
+    let info = worktree.join(".git/info");
+    let attributes = info.join("attributes");
+    std::fs::create_dir_all(&info)
+        .and_then(|()| std::fs::write(&attributes, "* !working-tree-encoding\n"))
+        .map_err(|error| temp_tree_error("edit working tree", &attributes, &error))
+}
+
+/// Put `content` at `file_path` of a worktree of [`prepare_edit_worktree`] and
+/// stage it. Nothing committed is checked out there, so no link of the
+/// repository can lead the write elsewhere; the caller has refused a path that
+/// is one or goes through one.
+fn write_and_stage(
+    gateway: &rg_git::cli_gateway::GitCommandGateway,
     worktree: &std::path::Path,
     file_path: &str,
-) -> Result<std::path::PathBuf> {
+    content: &str,
+) -> Result<()> {
     validate_repo_file_path(file_path)?;
-
-    let mut full_path = worktree.to_path_buf();
-    for component in std::path::Path::new(file_path).components() {
-        let std::path::Component::Normal(component) = component else {
-            unreachable!("path was validated above")
-        };
-        full_path.push(component);
-        match std::fs::symlink_metadata(&full_path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(crate::error::invalid_request(
-                    "repository file path traverses a symbolic link",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(temp_tree_error(
-                    "repository path containment check",
-                    &full_path,
-                    &error,
-                ));
-            }
-        }
+    let full_path = worktree.join(file_path);
+    if let Some(parent) = full_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| temp_tree_error("edit working tree", parent, &error))?;
     }
-    Ok(full_path)
+    std::fs::write(&full_path, content)
+        .map_err(|error| temp_tree_error("edited file", &full_path, &error))?;
+    stage_file(gateway, worktree, file_path)
+}
+
+/// Stage one file by its name. `--literal-pathspecs`, because the name is no
+/// pattern: `a*.txt` and `:notes` are names a file may have. `--force`, because
+/// `.gitignore` is there for what nobody named, and this file was. Without
+/// `core.fileMode` a file keeps the mode the index has for it: the one just
+/// written says nothing of whether it is to be run.
+fn stage_file(
+    gateway: &rg_git::cli_gateway::GitCommandGateway,
+    worktree: &std::path::Path,
+    file_path: &str,
+) -> Result<()> {
+    // `--` before the client path: `validate_repo_file_path` lets a leading `-`
+    // through, so without the separator git parses `-rf`/`--renormalize`/… as an
+    // option instead of a pathspec — the argument-injection class closed in
+    // `download_archive`.
+    gateway
+        .run(
+            &[
+                "-c",
+                "core.fileMode=false",
+                "--literal-pathspecs",
+                "add",
+                "--force",
+                "--",
+                file_path,
+            ],
+            Some(worktree),
+        )
+        .context("git add failed")?
+        .ensure_success()
 }
 
 fn validate_edit_branch(branch: &str) -> Result<()> {
@@ -5971,6 +6207,44 @@ mod file_path_validation_tests {
             assert!(refused(path), "{path:?}");
         }
     }
+
+    /// card_a4705474e77b: `Path` drops an empty and a `.` part, so `notes/`
+    /// passed as `notes` and then failed as a directory that is not there.
+    #[test]
+    fn a_path_with_an_empty_part_is_refused() {
+        for path in ["notes/", "docs//guide.md", "docs/./guide.md", "docs/."] {
+            assert!(refused(path), "{path:?}");
+        }
+    }
+
+    /// What git will not add to an index, or no disk can hold, is a path to
+    /// refuse and not a failure to report.
+    #[test]
+    fn a_name_git_or_the_disk_refuses_is_refused() {
+        let long = "x".repeat(256);
+        let deep = "folder/".repeat(500) + "file";
+        for path in [
+            "git~1/config",
+            ".git./config",
+            ".git /config",
+            ".git:x",
+            "a\\.git",
+            &long,
+            &deep,
+        ] {
+            assert!(refused(path), "{path:?}");
+        }
+        for path in [
+            "git~2.txt",
+            "con.txt",
+            "a:b.txt",
+            "a\\b",
+            "what?.md",
+            &long[1..],
+        ] {
+            validate_repo_file_path(path).expect(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6012,6 +6286,7 @@ mod file_edit_ref_tests {
             "message",
             "main^",
             None,
+            None,
             "author",
             "author@example.invalid",
             root.path(),
@@ -6035,6 +6310,7 @@ mod file_edit_ref_tests {
             &oversized,
             "message",
             "main",
+            None,
             None,
             "author",
             "author@example.invalid",
@@ -6221,17 +6497,23 @@ mod file_edit_ref_tests {
 /// the submodule's *own* repository, so it is normally absent here, and asking
 /// for the object turns a healthy tree into a storage failure.
 enum PathEntry {
-    /// A blob — regular, executable or a symlink, which is blob-backed and is
-    /// the same `kind` the read endpoints advertise. Carries the SHA a client's
-    /// precondition is compared against.
+    /// A blob, regular or executable. Carries the SHA a client's precondition is
+    /// compared against.
     File(String),
+    /// A symbolic link, with the SHA of its blob: the read endpoints show it as
+    /// they do a file. It can be deleted. Text cannot be saved over it, for what
+    /// that was meant to change is the link or the file it leads to.
+    Link(String),
     /// The path resolves, but not to a file. Carries the noun the client is
     /// told, so the answer names what the repository really holds instead of a
     /// mode number.
     NotAFile(&'static str),
+    /// The path goes on beneath something that is no folder, so nothing is or
+    /// can be there. Carries the noun, as [`Self::NotAFile`] does.
+    Beneath(&'static str),
 }
 
-/// Read what a ref holds at `file_path`, or `None` when the path is not in
+/// Read what a commit holds at `file_path`, or `None` when the path is not in
 /// that commit.
 ///
 /// The outcomes have to stay apart at the type level: callers used to end this
@@ -6242,46 +6524,60 @@ enum PathEntry {
 /// not a file.
 fn read_path_entry(
     repo_path: &std::path::Path,
-    git_ref: &str,
+    commit: &str,
     file_path: &str,
 ) -> Result<Option<PathEntry>> {
     let repo = rg_git::repository::open(repo_path)
         .with_context(|| format!("failed to open repository: {:?}", repo_path))?;
-
-    let ref_name = if git_ref.starts_with("refs/") {
-        git_ref.to_string()
-    } else {
-        format!("refs/heads/{git_ref}")
-    };
-    let Some(mut reference) = repo
-        .try_find_reference(ref_name.as_str())
-        .with_context(|| format!("failed to look up ref {ref_name}"))?
-    else {
-        // Creating the first file on an unborn branch is a normal absence, not
-        // an object-store fault. This is the same explicit `Option` boundary as
-        // a missing path below.
-        return Ok(None);
-    };
-
-    let tree = reference
-        .peel_to_id()
-        .with_context(|| format!("failed to peel ref {ref_name}"))?
-        .object()
-        .with_context(|| format!("failed to read commit at ref {ref_name}"))?
+    let id = gix::ObjectId::from_hex(commit.as_bytes())
+        .with_context(|| format!("'{commit}' is not a commit id"))?;
+    let tree = repo
+        .find_object(id)
+        .with_context(|| format!("failed to read commit {commit}"))?
         .peel_to_tree()
-        .with_context(|| format!("failed to read tree at ref {ref_name}"))?;
+        .with_context(|| format!("failed to read the tree of commit {commit}"))?;
 
-    let Some(entry) = tree
-        .lookup_entry_by_path(file_path)
-        .with_context(|| format!("failed to look up {file_path} at ref {ref_name}"))?
-    else {
-        return Ok(None);
+    // One part at a time: `Tree::lookup_entry_by_path` reads whatever a part
+    // names as a tree, so a path under a file, or under a submodule whose commit
+    // lives elsewhere, came back as a broken object store.
+    let mut parts = file_path.split('/').peekable();
+    let mut folder = tree;
+    let entry = loop {
+        let Some(part) = parts.next() else {
+            return Ok(None);
+        };
+        let Some(entry) = folder
+            .lookup_entry([part])
+            .with_context(|| format!("failed to look up {file_path} in commit {commit}"))?
+        else {
+            return Ok(None);
+        };
+        if parts.peek().is_none() {
+            break entry;
+        }
+        let beneath = match entry.mode().kind() {
+            gix::object::tree::EntryKind::Tree => {
+                folder = entry
+                    .object()
+                    .with_context(|| format!("failed to read {file_path} in commit {commit}"))?
+                    .try_into_tree()
+                    .with_context(|| format!("failed to read {file_path} in commit {commit}"))?;
+                continue;
+            }
+            gix::object::tree::EntryKind::Blob | gix::object::tree::EntryKind::BlobExecutable => {
+                "a file"
+            }
+            gix::object::tree::EntryKind::Link => "a symbolic link",
+            gix::object::tree::EntryKind::Commit => "a submodule",
+        };
+        return Ok(Some(PathEntry::Beneath(beneath)));
     };
 
     // Classify from the mode the tree committed, BEFORE any object lookup. An
     // exhaustive match rather than `is_blob()`: a new `EntryKind` has to be
     // decided on here, not silently absorbed into one of the two answers.
-    let what = match entry.mode().kind() {
+    let kind = entry.mode().kind();
+    let what = match kind {
         gix::object::tree::EntryKind::Blob
         | gix::object::tree::EntryKind::BlobExecutable
         | gix::object::tree::EntryKind::Link => {
@@ -6291,8 +6587,12 @@ fn read_path_entry(
             // supposed to live in this repository.
             entry
                 .object()
-                .with_context(|| format!("failed to read {file_path} at ref {ref_name}"))?;
-            return Ok(Some(PathEntry::File(entry.object_id().to_string())));
+                .with_context(|| format!("failed to read {file_path} in commit {commit}"))?;
+            let sha = entry.object_id().to_string();
+            return Ok(Some(match kind {
+                gix::object::tree::EntryKind::Link => PathEntry::Link(sha),
+                _ => PathEntry::File(sha),
+            }));
         }
         gix::object::tree::EntryKind::Tree => "a directory",
         gix::object::tree::EntryKind::Commit => "a submodule",
@@ -7929,6 +8229,7 @@ mod repository_deletion_tests {
         crate::package_registry::service::publish(
             &db,
             &package_storage,
+            &repo_root,
             crate::package_registry::PublishInfo {
                 owner: "transfer-source".to_string(),
                 repo: "portable".to_string(),
@@ -8779,6 +9080,7 @@ mod repository_deletion_tests {
             &blob_storage,
             &oci_storage,
             source.id,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect_err("an account deletion consumed a repository being transferred");
@@ -8869,6 +9171,7 @@ mod repository_deletion_tests {
             &oci_storage,
             org.id,
             crate::org::OrgDeleteActor::Owner(owner.id),
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect_err("an organization deletion consumed a repository being transferred");
@@ -9231,9 +9534,16 @@ mod repository_deletion_tests {
             .await
             .expect("age the transfer lease");
 
-        crate::user::service::delete_user(&db, &repo_root, &blob_storage, &oci_storage, source.id)
-            .await
-            .expect("a stale transfer lease must not block the deletion for ever");
+        crate::user::service::delete_user(
+            &db,
+            &repo_root,
+            &blob_storage,
+            &oci_storage,
+            source.id,
+            &crate::audit::AuditEvent::of_a_test(),
+        )
+        .await
+        .expect("a stale transfer lease must not block the deletion for ever");
         assert!(
             user_ops::find_by_id(&db, source.id)
                 .await
@@ -9315,6 +9625,7 @@ mod repository_deletion_tests {
                     &oci_storage_for(&delete_root),
                     destination_id,
                     crate::org::OrgDeleteActor::Owner(destination_owner_id),
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
                 .expect_err("the transfer still holds the repository");
@@ -9354,6 +9665,7 @@ mod repository_deletion_tests {
             &oci_storage,
             destination.id,
             crate::org::OrgDeleteActor::Owner(destination_owner.id),
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect("delete the destination once the transfer is over");

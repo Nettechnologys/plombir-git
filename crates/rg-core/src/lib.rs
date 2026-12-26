@@ -39,6 +39,7 @@ pub mod wiki;
 
 // ── Delivery & CI ───────────────────────────────────
 pub mod artifact;
+pub mod check_name; // What a commit status and a protection rule may call a check
 pub mod ci;
 pub mod ci_cache;
 pub mod import;
@@ -53,8 +54,10 @@ pub mod blob_storage;
 pub mod db;
 pub mod deletion_inventory; // Tombstones older than the journal, reported for an operator to settle
 pub mod deletion_recovery; // Deletions killed mid-flight, and the startup pass that finishes them
+pub mod deletion_request; // Who asked for an account or organization deletion that outlives its process
 pub mod email;
 pub mod instance;
+pub mod lease; // Leases in the database that end with the work they were taken for
 pub mod lfs;
 pub mod list_state; // The `?state=` filter every issue / PR / milestone listing parses
 pub mod namespace; // Which first path segments the application already answers for
@@ -63,8 +66,10 @@ pub mod operation_lock; // Who may move the bytes of a repository, account or or
 pub mod platform;
 pub mod retention; // Bounded windows for the tables every event appends to
 pub mod search; // Cross-platform abstractions
+pub mod ssh_state; // Whether Git over SSH is served, for /health and /metrics
 pub mod staging; // The `.tmp/` spools of in-flight uploads, and the startup sweep that retires them
 pub mod storage_quota; // Opt-in per-repository storage budget across every upload store
+pub mod storage_work; // Which entries of the recovery journal this process is still at work on
 pub mod task_tracker; // Drain-aware tracker for detached fire-and-forget delivery tasks
 pub mod text_limits; // How long a title or a body a person writes may be
 pub mod yaml; // The one parser entry point for untrusted YAML (budgets, alias limits)

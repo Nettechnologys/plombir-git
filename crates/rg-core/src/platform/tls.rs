@@ -1,7 +1,7 @@
 //! The process-wide rustls crypto provider (card_64adc63cdd02).
 //!
-//! Two providers are compiled in: `aws-lc-rs` arrives through `tokio-rustls`,
-//! `reqwest` and `axum-server`, `ring` through `ldap3`, `lettre` and `reqwest`.
+//! Two providers are compiled in: `aws-lc-rs` arrives through `tokio-rustls`
+//! and `reqwest`, `ring` through `ldap3`, `lettre` and `reqwest`.
 //! With both present rustls refuses to guess, and every `ServerConfig::builder()`
 //! / `ClientConfig::builder()` that relies on the process default panics —
 //! the built-in HTTPS listener at startup, and `ldap3` on the first `ldaps://`

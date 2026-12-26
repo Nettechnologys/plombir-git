@@ -607,7 +607,8 @@ async fn a_merge_the_hooks_trigger_cascades_once_and_terminates() {
 /// a later entry threw away the merges already made. The branch moved for real,
 /// the merge commit got no pipeline, no `push` webhook and no watch
 /// notification, and the request answered `5xx` about a *different* pull
-/// request, so nothing anywhere recorded that the automation was owed.
+/// request, so nothing anywhere recorded that the automation was owed. Now the
+/// request answers for its own pull request.
 ///
 /// The second entry is failed with a strategy string no `MergeStrategy` parses:
 /// it is one of the `?`s inside the loop, and it fires only on the entry that
@@ -752,12 +753,32 @@ async fn a_queue_pass_that_fails_later_still_runs_the_hooks_for_what_it_merged()
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        response.status(),
-        500,
-        "the pass could not finish, and that is still the caller's failure: {}",
-        response.text().await.unwrap()
-    );
+    // The request is about the first pull request, and that one is merged. What
+    // broke belongs to the second.
+    assert_eq!(response.status(), 200);
+    let answer: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(answer["entry"]["status"], "merged", "{answer}");
+    assert_eq!(answer["process"]["merged"], serde_json::json!([1]));
+    let broken = rg_db::ops::merge_queue_ops::find_by_pr(&db, second.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(broken.status, "queued");
+    assert!(broken.failing_since.is_some());
+
+    // Its own request says that it is queued and not getting on.
+    let pull = format!("{base}/api/v1/repos/queuepart/queue-repo/pulls/2");
+    let response = client
+        .put(format!("{pull}/merge-queue"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({"strategy": "merge", "head_sha": second.head_sha}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let answer: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(answer["entry"]["status"], "queued", "{answer}");
+    assert!(answer["process"]["waiting_reason"].is_string(), "{answer}");
 
     drain_delivery_tracker(&delivery_tracker).await;
 

@@ -173,6 +173,112 @@ async fn a_commit_lists_the_files_it_changed_against_its_first_parent() {
     assert_eq!(get(diff_url(&tree_sha), Some(&alice)).await.0, 404);
 }
 
+/// The acceptance of card_9eb4da06959c: a commit with a text file of 20 MB opens.
+/// Its patch is not in the answer, which says so, and the other files are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_with_a_very_large_file_opens() {
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (alice, _) = register_full(&base, "diff_alice", "diff_alice@example.com").await;
+    create_initialised_repo(&base, &alice, "large", false).await;
+    let bare = repo_root.join("diff_alice/large.git");
+    let sha = tokio::task::spawn_blocking(move || {
+        let root = tempfile::tempdir().unwrap();
+        let bare = bare.to_str().unwrap();
+        git_ok(root.path(), &["clone", "-q", bare, "work"]);
+        let work = root.path().join("work");
+        std::fs::write(work.join("a.txt"), "before\n").unwrap();
+        std::fs::write(work.join("large.txt"), "a line of text\n".repeat(1_400_000)).unwrap();
+        std::fs::write(work.join("medium.txt"), "a line of text\n".repeat(30_000)).unwrap();
+        std::fs::write(work.join("z.txt"), "after\n").unwrap();
+        git_ok(&work, &["add", "."]);
+        git_ok(&work, &["commit", "-q", "-m", "a large file"]);
+        git_ok(&work, &["push", "-q", "origin", "HEAD"]);
+        git_ok(&work, &["rev-parse", "HEAD"])
+    })
+    .await
+    .unwrap();
+
+    let url = format!("{base}/api/v1/repos/diff_alice/large/commits/{sha}/diff");
+    let (status, diff) = get(url, None).await;
+
+    assert_eq!(status, 200, "{diff}");
+    assert_eq!(diff["truncated"], true);
+    assert_eq!(diff["truncation_reason"], "file_too_large");
+    assert_eq!(diff["files_complete"], true);
+    assert_eq!(diff["stats"]["files_changed"], 4);
+    for (path, additions) in [("large.txt", 0), ("medium.txt", 30_000)] {
+        let left_out = file(&diff, path);
+        assert_eq!(left_out["patch"], serde_json::Value::Null, "{path}");
+        assert_eq!(left_out["patch_omitted"], "file_too_large", "{path}");
+        assert_eq!(left_out["lines"], serde_json::json!([]), "{path}");
+        assert_eq!(left_out["additions"], additions, "{path}");
+    }
+    for (path, line) in [("a.txt", "+before\n"), ("z.txt", "+after\n")] {
+        let shown = file(&diff, path);
+        assert!(shown["patch"].as_str().unwrap().ends_with(line), "{shown}");
+        assert_eq!(shown["patch_omitted"], serde_json::Value::Null);
+    }
+}
+
+/// The owner of a file is asked whether or not the file is among the thousand a
+/// diff lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_of_a_file_that_is_not_listed_is_asked() {
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (alice, _) = register_full(&base, "diff_alice", "diff_alice@example.com").await;
+    register_full(&base, "diff_owner", "diff_owner@example.com").await;
+    create_initialised_repo(&base, &alice, "many", false).await;
+    let bare = repo_root.join("diff_alice/many.git");
+    let into = tokio::task::spawn_blocking(move || {
+        let root = tempfile::tempdir().unwrap();
+        let bare = bare.to_str().unwrap();
+        git_ok(root.path(), &["clone", "-q", bare, "work"]);
+        let work = root.path().join("work");
+        std::fs::create_dir_all(work.join(".github")).unwrap();
+        std::fs::write(work.join(".github/CODEOWNERS"), "z/** @diff_owner\n").unwrap();
+        git_ok(&work, &["add", "."]);
+        git_ok(&work, &["commit", "-q", "-m", "owners"]);
+        git_ok(&work, &["push", "-q", "origin", "HEAD"]);
+        let into = git_ok(&work, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        git_ok(&work, &["checkout", "-q", "-b", "feature"]);
+        for (dir, count) in [("a", 1000), ("z", 1)] {
+            std::fs::create_dir_all(work.join(dir)).unwrap();
+            for n in 0..count {
+                std::fs::write(work.join(format!("{dir}/{n}.txt")), "text\n").unwrap();
+            }
+        }
+        git_ok(&work, &["add", "."]);
+        git_ok(&work, &["commit", "-q", "-m", "many files"]);
+        git_ok(&work, &["push", "-q", "origin", "feature"]);
+        into
+    })
+    .await
+    .unwrap();
+    let pulls = format!("{base}/api/v1/repos/diff_alice/many/pulls");
+    let created = reqwest::Client::new()
+        .post(&pulls)
+        .bearer_auth(&alice)
+        .json(&serde_json::json!({ "title": "Many", "head": "feature", "base": into }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201, "{}", created.text().await.unwrap());
+
+    let (status, reviewers) = get(format!("{pulls}/1/reviewers"), Some(&alice)).await;
+    assert_eq!(status, 200, "{reviewers}");
+    assert_eq!(reviewers[0]["username"], "diff_owner", "{reviewers}");
+
+    let (status, diff) = get(format!("{pulls}/1/diff"), Some(&alice)).await;
+    assert_eq!(status, 200);
+    let listed = diff["files_changed"].as_array().unwrap();
+    assert_eq!(listed.len(), 1000);
+    assert!(listed.iter().all(|file| file["patch"].is_string()));
+    assert_eq!(diff["stats"]["files_changed"], 1001);
+    assert_eq!(diff["files_complete"], false);
+    assert_eq!(diff["truncation_reason"], "too_many_files");
+    assert!(diff["base_sha"].is_string() && diff["head_sha"].is_string());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_private_commit_diff_is_not_served_to_an_outsider() {
     let (base, _db, _repo_root) = spawn_test_app_with_db_and_repo_root().await;

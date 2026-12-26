@@ -283,7 +283,7 @@ const ORG_GATE_OWNERS: &[&str] = &["api/repo_access.rs", "api/orgs.rs"];
 /// The file that *defines* the membership predicates.
 ///
 /// It is not exempt as a file: the data layer holds no policy, so every op that
-/// asks one of its siblings has to say whether that is a lookup or a rule. Three
+/// asks one of its siblings has to say whether that is a lookup or a rule. Four
 /// do, in [`ORG_MEMBERSHIP_FUNCTION_SIGNED_OFF`], and the next one is not covered
 /// by them.
 const MEMBERSHIP_OPS: &str = "rg-db/src/ops/org_ops.rs";
@@ -334,6 +334,13 @@ const ORG_MEMBERSHIP_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
         "change_role_locked",
         "a lookup: reads the row it is about to change, under the organization's lock. Who may \
          ask is `role_lacking`'s answer",
+    ),
+    (
+        MEMBERSHIP_OPS,
+        "assign_owner_locked",
+        "card_2c68bc8dbffa: a lookup: reads the row it is about to change or finds that there is \
+         none, under the organization's lock. Only `plombir-git set-org-owner` calls it, which \
+         the operator runs on the server and no request reaches",
     ),
 ];
 

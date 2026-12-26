@@ -173,6 +173,17 @@ const FOREIGN: &[Occupied] = &[
         ],
         named: "uq_packages_registry_protocol_name_key",
     },
+    // Every account instead of the ones being deleted.
+    Occupied {
+        migration: "m20261226_000014_lookup_indexes",
+        by: &["CREATE INDEX idx_users_retired ON users (id)"],
+        named: "idx_users_retired",
+    },
+    Occupied {
+        migration: "m20261226_000015_queue_of_a_repository",
+        by: &["ALTER TABLE pipeline_jobs ADD COLUMN repo_id INTEGER NOT NULL DEFAULT 0"],
+        named: "repo_id",
+    },
 ];
 
 /// The key in a collation that takes `JSONStream` and `jsonstream` for one name,
@@ -352,6 +363,11 @@ async fn add_everything_twice(db: &DatabaseConnection) {
                 .default(0)
                 .to_owned(),
             column("repo").big_integer().null().to_owned(),
+            column("kept")
+                .big_integer()
+                .not_null()
+                .default(0)
+                .to_owned(),
             column("seen_at")
                 .timestamp_with_time_zone()
                 .null()
@@ -372,6 +388,14 @@ async fn add_everything_twice(db: &DatabaseConnection) {
                     .col(Alias::new("role"))
                     .col(Alias::new("position"))
                     .col(Alias::new("repo"))
+                    .to_owned(),
+            ),
+            // MySQL has no partial index and makes a plain one.
+            (
+                "probe_partial",
+                Index::create()
+                    .col(Alias::new("id"))
+                    .and_where(Expr::col(Alias::new("seen_at")).is_not_null())
                     .to_owned(),
             ),
         ]

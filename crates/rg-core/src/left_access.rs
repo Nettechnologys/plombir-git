@@ -362,12 +362,23 @@ pub fn who_lost_access(user_id: i64, revoked: Option<&[Left]>) -> Vec<i64> {
     people
 }
 
+/// Whether the agent runs that something was withdrawn from have ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "the answer to the request has to say when a run is still going"]
+pub enum RunsEnded {
+    Now,
+    /// One could not be stopped. [`crate::agent::run::recover`] stops it within
+    /// a minute; until then its agent works and its token opens the repository.
+    WithinAMinute,
+}
+
 /// Stop the agent runs that rest on access `people` no longer have. For whoever
 /// took it away, `by`, after the commit.
 ///
-/// The access is gone by then, so a failure is not an answer to the request: it
-/// is logged, and recovery asks the same question within a minute.
-pub async fn end_runs(db: &impl crate::db::DbPools, people: &[i64], by: i64) {
+/// The access is gone by then, so a failure does not refuse the request: it is
+/// logged and told, and recovery asks the same question within a minute.
+pub async fn end_runs(db: &impl crate::db::DbPools, people: &[i64], by: i64) -> RunsEnded {
+    let mut ended = RunsEnded::Now;
     for &user_id in people {
         if let Err(error) = crate::agent::run::end_runs_without_access(db, user_id, Some(by)).await
         {
@@ -377,8 +388,10 @@ pub async fn end_runs(db: &impl crate::db::DbPools, people: &[i64], by: i64) {
                 "the agent runs of somebody who lost access could not be stopped; recovery will \
                  retry"
             );
+            ended = RunsEnded::WithinAMinute;
         }
     }
+    ended
 }
 
 #[cfg(test)]

@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 
 use crate::deletion_recovery::{self, COMMITTED, DELETED, JOURNAL};
+use crate::deletion_request::REQUESTS;
 
 /// The suffix every move-aside deletion appends to the live file name.
 const DELETED_SUFFIX: &str = ".deleted-";
@@ -273,9 +274,9 @@ pub async fn inventory(repo_root: &Path) -> anyhow::Result<Inventory> {
 /// Walk `_deleted/`, whose children are deletion staging families rather than
 /// live data.
 ///
-/// The journal and the commit markers live here too, and they are the one thing
-/// under this root that is bookkeeping rather than bytes — skipped by name, at
-/// the only level they can appear at.
+/// The journal, the commit markers and the requests live here too, and they are
+/// the one thing under this root that is bookkeeping rather than bytes — skipped
+/// by name, at the only level they can appear at.
 async fn collect_staging_tree(
     staging_root: &Path,
     journalled: &BTreeSet<String>,
@@ -308,7 +309,7 @@ async fn collect_staging_tree(
             let path = entry.path();
             let file_name = entry.file_name().to_string_lossy().into_owned();
 
-            if trail.is_empty() && (file_name == JOURNAL || file_name == COMMITTED) {
+            if trail.is_empty() && [JOURNAL, COMMITTED, REQUESTS].contains(&file_name.as_str()) {
                 continue;
             }
 

@@ -6,6 +6,8 @@
 use crate::blob_storage::{BlobKey, BlobStorage, LocalBlobStorage};
 use crate::deletion_recovery;
 use crate::package_registry::artifact::PackageArtifact;
+use crate::storage_work::StorageWork;
+use rg_db::DatabaseConnection;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use std::io::Read;
@@ -140,17 +142,28 @@ impl PackageStorage {
         let digests = digests?;
 
         let publication_id = uuid::Uuid::new_v4().simple().to_string();
-        deletion_recovery::open_package_file_creation(self.backend.as_ref(), &publication_id, &key)
-            .await?;
+        let work = StorageWork::begin();
+        work.scope(deletion_recovery::open_package_file_creation(
+            self.backend.as_ref(),
+            &publication_id,
+            &key,
+        ))
+        .await?;
 
-        let stored = match &artifact {
-            PackageArtifact::Bytes(data) => self.backend.put(&key, data).await,
-            PackageArtifact::Spooled { path, .. } => self.backend.put_file(&key, path).await,
-        };
+        let stored = work
+            .scope(async {
+                match &artifact {
+                    PackageArtifact::Bytes(data) => self.backend.put(&key, data).await,
+                    PackageArtifact::Spooled { path, .. } => {
+                        self.backend.put_file(&key, path).await
+                    }
+                }
+            })
+            .await;
         let metadata = match stored {
             Ok(metadata) => metadata,
             Err(error) => {
-                self.cleanup_uncommitted_blob(&key, &publication_id, "blob write")
+                work.scope(self.cleanup_uncommitted_blob(&key, &publication_id, "blob write"))
                     .await;
                 return Err(error.into());
             }
@@ -162,6 +175,7 @@ impl PackageStorage {
             digests,
             storage_path: key.to_string(),
             publication_id,
+            work,
         })
     }
 
@@ -184,9 +198,11 @@ impl PackageStorage {
     }
 
     /// Remove one uncommitted request-private blob and close its intent only
-    /// when the delete proves there is nothing left for startup to recover.
+    /// when the delete proves there is nothing left to recover.
     pub(crate) async fn discard_uncommitted_file(&self, file: &StoredFile) -> Result<()> {
-        self.delete_file(&file.storage_path).await?;
+        file.work
+            .scope(self.delete_file(&file.storage_path))
+            .await?;
         deletion_recovery::close(self.backend.as_ref(), &file.publication_id).await;
         Ok(())
     }
@@ -204,7 +220,7 @@ impl PackageStorage {
                 failed_step,
                 error = %cleanup_error,
                 "package file publication failed and cleanup could not prove the blob absent; \
-                 the recovery entry remains for startup"
+                 the recovery entry remains"
             ),
         }
     }
@@ -291,6 +307,9 @@ impl PackageStorage {
         version: &str,
         storage_paths: &[String],
         deletion_id: &str,
+        db: &DatabaseConnection,
+        repo_id: i64,
+        version_id: i64,
     ) -> Result<StagedPackageVersion> {
         let staged = BlobKey::from_segments([
             "_deleted",
@@ -338,10 +357,13 @@ impl PackageStorage {
                 &file.staged,
             )?);
         }
-        deletion_recovery::open(
+        deletion_recovery::open_row_deletion(
             self.backend.as_ref(),
+            db,
             deletion_id,
             "package version",
+            Some(repo_id),
+            deletion_recovery::DeletedRow::PackageVersion(version_id),
             journal,
         )
         .await?;
@@ -371,7 +393,7 @@ impl PackageStorage {
         }
 
         for file in legacy {
-            match tokio::fs::rename(&file.live, &file.staged).await {
+            match crate::operation_lock::rename(&file.live, &file.staged).await {
                 Ok(()) => staging.legacy.push(file),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -399,7 +421,7 @@ impl PackageStorage {
             Err(_) => {
                 let path = Path::new(storage_path);
                 if path.exists() {
-                    tokio::fs::remove_file(path)
+                    crate::operation_lock::remove_file(path)
                         .await
                         .map_err(|error| legacy_path_error("package file", storage_path, &error))?;
                 }
@@ -466,7 +488,7 @@ struct StagedPackageObject {
 /// [`PackageStorage::file_key`]), and the directory goes with the file. An
 /// object stored before that layout existed sits directly in the directory its
 /// version shares, so there the file alone is the unit.
-fn object_root(key: &BlobKey) -> BlobKey {
+pub(super) fn object_root(key: &BlobKey) -> BlobKey {
     let mut parents = key.as_str().rsplitn(4, '/');
     let _filename = parents.next();
     let object_id = parents.next().unwrap_or_default();
@@ -513,7 +535,7 @@ impl StagedPackageVersion {
     /// failure, so a failed restore can only be reported — and it has to be,
     /// because the outcome it leaves is a published version pointing at bytes
     /// parked under a name nothing else records. The journal records it, so the
-    /// entry of a restore that did not finish stays for the startup pass.
+    /// entry of a restore that did not finish stays for the recovery pass.
     pub async fn restore(&self, storage: &PackageStorage) {
         if self.restore_representations(storage).await {
             self.close_journal(storage).await;
@@ -524,12 +546,12 @@ impl StagedPackageVersion {
     async fn restore_representations(&self, storage: &PackageStorage) -> bool {
         let mut complete = true;
         for file in self.legacy.iter().rev() {
-            if let Err(error) = tokio::fs::rename(&file.staged, &file.live).await {
+            if let Err(error) = crate::operation_lock::rename(&file.staged, &file.live).await {
                 tracing::warn!(
                     staged_at = %file.staged.display(),
                     belongs_at = %file.live.display(),
                     %error,
-                    "failed to restore a legacy package file after deletion aborted — the surviving version now points at missing bytes until the file is moved back"
+                    "failed to restore a legacy package file after deletion aborted — the surviving version points at missing bytes until recovery puts the file back"
                 );
                 complete &= matches!(tokio::fs::try_exists(&file.staged).await, Ok(false));
             }
@@ -551,7 +573,7 @@ impl StagedPackageVersion {
                         staged_prefix = %object.staged,
                         live_prefix = %object.live,
                         %error,
-                        "failed to restore a package object after deletion aborted — the surviving version cannot reach it until the object is moved back"
+                        "failed to restore a package object after deletion aborted — the surviving version cannot reach it until recovery puts the object back"
                     );
                     complete = false;
                 }
@@ -600,14 +622,14 @@ impl StagedPackageVersion {
         }
 
         for file in self.legacy {
-            match tokio::fs::remove_file(&file.staged).await {
+            match crate::operation_lock::remove_file(&file.staged).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     tracing::warn!(
                         staged_at = %file.staged.display(),
                         %error,
-                        "package version metadata is deleted, but a staged legacy file remains and must be removed by hand"
+                        "package version metadata is deleted, but a staged legacy file remains until recovery removes it"
                     );
                     if cleanup_error.is_none() {
                         cleanup_error = Some(
@@ -628,7 +650,7 @@ impl StagedPackageVersion {
                 tracing::warn!(
                     staged_prefix = %self.staged,
                     %error,
-                    "package version metadata is deleted and its live names are free, but the staged objects remain and must be removed by hand"
+                    "package version metadata is deleted and its live names are free, but the staged objects remain until recovery removes them"
                 );
                 if cleanup_error.is_none() {
                     cleanup_error = Some(Error::new(error).context(format!(
@@ -680,6 +702,8 @@ pub struct StoredFile {
     pub digests: FileDigests,
     pub storage_path: String,
     pub(crate) publication_id: String,
+    /// Keeps recovery from the file until whoever publishes it is done with this.
+    work: StorageWork,
 }
 
 /// Every digest of a stored file a package protocol may ask us to publish.
@@ -967,6 +991,7 @@ mod tests {
         let created = crate::package_registry::service::publish(
             &db,
             &storage,
+            root.path(),
             publish_info(author_id, two_files()),
             &crate::storage_quota::StorageLimits::default(),
         )
@@ -978,6 +1003,7 @@ mod tests {
         let added = crate::package_registry::service::publish(
             &db,
             &storage,
+            root.path(),
             publish_info(
                 author_id,
                 vec![
@@ -1113,6 +1139,9 @@ mod tests {
                 "1.0.0",
                 std::slice::from_ref(&stored.storage_path),
                 "abc123",
+                &no_rows().await,
+                1,
+                1,
             )
             .await
             .unwrap();
@@ -1137,6 +1166,9 @@ mod tests {
                 "1.0.0",
                 std::slice::from_ref(&stored.storage_path),
                 "def456",
+                &no_rows().await,
+                1,
+                1,
             )
             .await
             .unwrap();
@@ -1177,6 +1209,11 @@ mod tests {
             .storage_path
     }
 
+    /// A database to ask about earlier deletions, of which there are none here.
+    async fn no_rows() -> rg_db::DatabaseConnection {
+        sea_orm::Database::connect("sqlite::memory:").await.unwrap()
+    }
+
     async fn stage_builds(
         storage: &PackageStorage,
         storage_paths: &[String],
@@ -1191,6 +1228,9 @@ mod tests {
                 "1.0.0",
                 storage_paths,
                 deletion_id,
+                &no_rows().await,
+                1,
+                1,
             )
             .await
     }
@@ -1397,6 +1437,9 @@ mod tests {
                 "1.0.0",
                 std::slice::from_ref(&stored.storage_path),
                 "abc123",
+                &no_rows().await,
+                1,
+                1,
             )
             .await
             .expect_err("a backend with no atomic prefix move must refuse");

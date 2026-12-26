@@ -56,21 +56,22 @@ pub async fn has_pull_request_from(
             .filter(column.is_not_null())
             .into_query()
     };
-    let named = super::pull_request_ops::with_head_branch(repository_id, head_branch)
-        .filter(
-            Condition::any()
-                .add(
-                    pull_request::Column::Id
-                        .in_subquery(named_by(agent_run::Column::ResultPullRequestId)),
-                )
-                .add(
-                    pull_request::Column::Id
-                        .in_subquery(named_by(agent_run::Column::PullRequestId)),
-                ),
-        )
-        .count(db)
-        .await
-        .context("db: look up the agent runs' pull requests of a branch")?;
+    let named = super::pull_request_ops::with_head_branch(
+        db.get_database_backend(),
+        repository_id,
+        head_branch,
+    )
+    .filter(
+        Condition::any()
+            .add(
+                pull_request::Column::Id
+                    .in_subquery(named_by(agent_run::Column::ResultPullRequestId)),
+            )
+            .add(pull_request::Column::Id.in_subquery(named_by(agent_run::Column::PullRequestId))),
+    )
+    .count(db)
+    .await
+    .context("db: look up the agent runs' pull requests of a branch")?;
     Ok(named > 0)
 }
 
@@ -232,6 +233,45 @@ pub async fn finish_run(
         .await
         .context("db: end an agent run")?;
     Ok(finished.rows_affected == 1)
+}
+
+/// The run whose attempt job `job_id` executes, if it is an agent run's.
+pub async fn run_id_of_job(db: &impl ConnectionTrait, job_id: i64) -> Result<Option<i64>> {
+    use crate::entities::agent_run_attempt::Column;
+    AttemptEntity::find()
+        .select_only()
+        .column(Column::RunId)
+        .filter(Column::PipelineId.in_subquery(super::pipeline_ops::pipeline_id_of_job(job_id)))
+        .into_tuple()
+        .one(db)
+        .await
+        .context("db: find the agent run of a job")
+}
+
+/// Lock run `run_id` until the end of the transaction `tx`, and read it as it
+/// is then. Whatever else of the run the transaction locks comes after this:
+/// the order is told at `lock_pipeline_for_transition` in `pipeline_ops`.
+///
+/// To be the transaction's first statement. SQLite ignores `FOR UPDATE`, and
+/// there this writes, so that the transaction has the writer's slot before it
+/// has read anything.
+pub async fn lock_run(tx: &impl ConnectionTrait, run_id: i64) -> Result<Option<AgentRun>> {
+    if tx.get_database_backend() == DbBackend::Sqlite {
+        RunEntity::update_many()
+            .filter(agent_run::Column::Id.eq(run_id))
+            .col_expr(
+                agent_run::Column::Status,
+                sea_query::Expr::col(agent_run::Column::Status).into(),
+            )
+            .exec(tx)
+            .await
+            .context("db: take the writer's slot for an agent run")?;
+    }
+    RunEntity::find_by_id(run_id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .context("db: lock an agent run")
 }
 
 /// The attempts of run `run_id`, oldest first.

@@ -285,6 +285,30 @@ pub async fn resolve_label_ids(
     Ok(ids)
 }
 
+/// Those of `names` that are labels of this repository, each once.
+///
+/// For names nobody typed into the request — an issue template's. The template
+/// is a file that outlives a label being renamed or deleted, and whoever files
+/// the issue can correct neither, so an unknown name is passed over where
+/// [`resolve_label_ids`] refuses it.
+pub async fn known_label_names(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    names: Vec<String>,
+) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let labels = label_ops::list_by_repo(db, repo_id).await?;
+    let mut known: Vec<String> = Vec::new();
+    for name in names {
+        if labels.iter().any(|label| label.name == name) && !known.contains(&name) {
+            known.push(name);
+        }
+    }
+    Ok(known)
+}
+
 /// Resolve owner/repo_name to a repository model.
 ///
 /// The two "no such row" outcomes are typed rather than `.context(…)`-tagged:

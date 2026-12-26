@@ -5,6 +5,7 @@ use sea_orm::prelude::DateTimeUtc;
 use sea_orm::*;
 
 use crate::entities::lfs_lock::{self, ActiveModel, Entity as LfsLockEntity, Model as LfsLock};
+use crate::exact;
 
 /// What an attempt to lock a path found.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,7 +51,8 @@ pub async fn create(
     anyhow::bail!("db: the lock on an LFS path kept changing hands while it was being taken")
 }
 
-/// The lock on `path` in `repo_id`, if there is one.
+/// The lock that keeps `path` in `repo_id` from being locked, if there is one. On
+/// MySQL it can be the lock on a path that only looks like it; its row says which.
 pub async fn find_by_path(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -58,7 +60,7 @@ pub async fn find_by_path(
 ) -> Result<Option<LfsLock>> {
     LfsLockEntity::find()
         .filter(lfs_lock::Column::RepoId.eq(repo_id))
-        .filter(lfs_lock::Column::Path.eq(path))
+        .filter(exact::taken_for(lfs_lock::Column::Path, path))
         .one(db)
         .await
         .context("db: find LFS lock by path")
@@ -92,7 +94,11 @@ pub async fn list(
 ) -> Result<(Vec<LfsLock>, bool)> {
     let mut select = LfsLockEntity::find().filter(lfs_lock::Column::RepoId.eq(repo_id));
     if let Some(path) = query.path {
-        select = select.filter(lfs_lock::Column::Path.eq(path));
+        select = select.filter(exact::eq(
+            db.get_database_backend(),
+            lfs_lock::Column::Path,
+            path,
+        ));
     }
     if let Some(id) = query.id {
         select = select.filter(lfs_lock::Column::Id.eq(id));

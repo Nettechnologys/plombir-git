@@ -190,7 +190,10 @@ where
 
 /// Replace the marker in the same transaction that re-encrypts every stored
 /// value, so a committed database never has two answers for its current key.
-pub async fn replace_encryption_key_check<C>(db: &C, encryption_secret: &str) -> Result<()>
+///
+/// Returns the marker as it is stored. No two sealings are alike, so finding
+/// this one again proves that this very transaction was committed.
+pub async fn replace_encryption_key_check<C>(db: &C, encryption_secret: &str) -> Result<String>
 where
     C: ConnectionTrait,
 {
@@ -200,21 +203,21 @@ where
     rg_db::ops::encryption_key_check_ops::replace(db, &sealed)
         .await
         .context("could not replace the encryption-key check marker")?;
-    Ok(())
+    Ok(sealed)
 }
 
 fn verify_marker(value_encrypted: &str, key: &[u8; 32]) -> Result<()> {
     let value = encryption::decrypt(value_encrypted, key).map_err(|_| {
         anyhow::anyhow!(
-            "the configured encryption key does not open this database's encryption-key check marker. \\
-             Nothing has been changed. Restore the key from [auth].key_file, \\
-             PLOMBIR_GIT_ENCRYPTION_KEY or --encryption-key that this instance used before; \\
+            "the configured encryption key does not open this database's encryption-key check marker. \
+             Nothing has been changed. Restore the key from [auth].key_file, \
+             PLOMBIR_GIT_ENCRYPTION_KEY or --encryption-key that this instance used before; \
              a substituted key file cannot open the existing database."
         )
     })?;
     if value != MARKER_PLAINTEXT {
         bail!(
-            "the encryption-key check marker decrypted to an unexpected value; \\
+            "the encryption-key check marker decrypted to an unexpected value; \
              the database marker is corrupt and the server refuses to guess"
         );
     }

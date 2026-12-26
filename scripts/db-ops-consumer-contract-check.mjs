@@ -224,6 +224,18 @@ const ALLOWED_WITHOUT_CONSUMER = new Map([
       'archiver fixtures and five integration files that need a row with a chosen `created_at`',
   ],
   [
+    'crates/rg-db/src/ops/user_ops.rs::delete_by_id',
+    'the spelling without a line in the audit log. Production deletes an account through ' +
+      '`delete_by_id_with_audit`, which writes the line in the same transaction ' +
+      '(card_e5e18fb75e4b). What is left calling this one is some 25 fixtures that want an ' +
+      'account gone and are not about who asked for it',
+  ],
+  [
+    'crates/rg-db/src/ops/org_ops.rs::delete_org',
+    'the spelling without a line in the audit log, the twin of `user_ops::delete_by_id`: ' +
+      'production goes through `delete_org_with_audit`, and fixtures call this one',
+  ],
+  [
     'crates/rg-db/src/ops/board_ops.rs::create_card',
     'the position-less spelling. Production always appends, through `create_card_at_end`, which ' +
       'resolves the next position inside the same statement; this one takes the caller\'s ' +

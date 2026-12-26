@@ -1234,7 +1234,7 @@ fn link_completed_redirect(slug: &str) -> axum::response::Response {
             `/settings/security` for a link) with `sso_error=<code>&provider=<slug>`, where `code` is one of \
             `state_invalid`, `provider_unavailable`, `code_rejected`, `profile_no_id`, `profile_no_email`, \
             `profile_bad_email`, `profile_unverified_email`, `profile_no_username`, `link_required`, \
-            `auto_provision_disabled`, `email_domain_not_allowed`, `email_not_verified`, `account_disabled`, `account_locked`, `linked_elsewhere`, \
+            `auto_provision_disabled`, `email_domain_not_allowed`, `email_not_verified`, `account_disabled`, `account_locked`, `maintenance`, `linked_elsewhere`, \
             `provider_already_linked`, `session_ended`, `retry`, `server_error`, `failed`."),
     ),
 )]
@@ -1259,6 +1259,36 @@ pub async fn callback(
     }
 }
 
+/// Whether the identity the provider vouched for is linked to an administrator
+/// who can sign in: a closed or locked account is refused with everybody else,
+/// before its link is marked as used.
+async fn identity_is_an_administrators(
+    state: &AppState,
+    provider: &rg_db::entities::sso_provider::Model,
+    user_info: &rg_core::auth::sso::SsoIdentity,
+) -> Result<bool, AppError> {
+    let Some(link) = rg_db::ops::oauth_account_ops::find_by_provider_and_uid(
+        &state.db,
+        &provider.slug,
+        &user_info.provider_user_id,
+    )
+    .await
+    .map_err(AppError::from)?
+    else {
+        return Ok(false);
+    };
+    Ok(rg_db::ops::user_ops::find_by_id(&state.db, link.user_id)
+        .await
+        .map_err(AppError::from)?
+        .is_some_and(|account| {
+            account.is_admin
+                && account.is_usable()
+                && account
+                    .locked_until
+                    .is_none_or(|locked_until| locked_until <= chrono::Utc::now())
+        }))
+}
+
 /// Why a browser's SSO round trip was refused: the `sso_error` code the
 /// login page (or, for a link, the security settings page) explains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1280,6 +1310,9 @@ enum SsoFailure {
     ProvisioningRefused(rg_core::user::provisioning::ProvisioningRefusal),
     AccountDisabled,
     AccountLocked,
+    /// The instance is in maintenance mode, and this is not an administrator
+    /// signing in through an identity they already have.
+    Maintenance,
     /// Linking: the identity belongs to another account.
     LinkedElsewhere,
     /// Linking: this account already has an identity from this provider.
@@ -1313,6 +1346,7 @@ impl SsoFailure {
             Self::ProvisioningRefused(refusal) => refusal.reason(),
             Self::AccountDisabled => "account_disabled",
             Self::AccountLocked => "account_locked",
+            Self::Maintenance => "maintenance",
             Self::LinkedElsewhere => "linked_elsewhere",
             Self::ProviderAlreadyLinked => "provider_already_linked",
             Self::SessionEnded => "session_ended",
@@ -1522,6 +1556,25 @@ async fn callback_inner(
                     None => SsoRefusal::from(refusal),
                 }
             })?;
+
+    // ── Maintenance: only an administrator's own identity goes on ─
+    // The provider's answer arrives as a GET, which the maintenance layer lets
+    // through as a read — and everything below writes: a link, an account, a
+    // sign-in. Decided once the provider has said who this is, like the other
+    // sign-in doors (card_87f5f7b8ea29).
+    if state
+        .instance_settings
+        .get(&state.db)
+        .await
+        .maintenance_mode
+        && (link_intent != LinkIntent::Absent
+            || !identity_is_an_administrators(&state, &provider, &user_info).await?)
+    {
+        return Err(SsoRefusal::new(
+            SsoFailure::Maintenance,
+            AppError::forbidden(crate::middleware::MAINTENANCE_SIGN_IN_REFUSAL),
+        ));
+    }
 
     // ── A link completes here, without signing anybody in ────────
     if let LinkIntent::Valid {
@@ -1813,7 +1866,7 @@ fn sso_provisioning_refused(
     crate::metrics::recorder::provisioning_refused(refusal.reason());
     tracing::warn!(
         provider = %provider.slug,
-        provider_username = %user_info.provider_username,
+        provider_username = user_info.provider_username.as_str(),
         reason = refusal.reason(),
         "SSO first login refused: this provider may not create accounts here"
     );
@@ -1840,7 +1893,7 @@ fn sso_account_link_required(
 ) -> SsoRefusal {
     tracing::info!(
         provider = %provider.slug,
-        provider_username = %user_info.provider_username,
+        provider_username = user_info.provider_username.as_str(),
         "SSO first login refused: an existing account holds this address; it has to link the provider itself"
     );
     SsoRefusal::new(
@@ -1909,10 +1962,9 @@ async fn find_or_create_sso_user(
         return Ok(sign_in_through_link(db, oauth).await?);
     }
 
-    if rg_db::ops::user_ops::find_by_email(db, &user_info.email)
+    if rg_db::ops::user_ops::mailbox_is_taken(db, &user_info.email, None)
         .await
         .map_err(AppError::from)?
-        .is_some()
     {
         // A concurrent first sign-in of this same identity commits its account
         // and its link together, so if that is whose address this is, the link
@@ -2092,10 +2144,9 @@ async fn provision_sso_user(
 
         // No link: the address is somebody else's now, or the collision was
         // on the generated username alone. Only the second is retried.
-        if rg_db::ops::user_ops::find_by_email(db, &user_info.email)
+        if rg_db::ops::user_ops::mailbox_is_taken(db, &user_info.email, None)
             .await
             .map_err(AppError::from)?
-            .is_some()
         {
             return Ok(None);
         }

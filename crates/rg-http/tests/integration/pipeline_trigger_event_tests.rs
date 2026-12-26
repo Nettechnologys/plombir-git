@@ -455,8 +455,8 @@ async fn a_manual_run_builds_the_ref_the_caller_named() {
     assert_eq!(written.status(), 200, "the fixture commit must land");
 
     // A second branch, so "the ref the caller named" is distinguishable from
-    // "whatever the repository would have picked". A write to a branch that
-    // does not exist yet creates it.
+    // "whatever the repository would have picked". A write that says what its
+    // branch starts from creates it.
     let branched = client
         .post(format!(
             "{}/api/v1/repos/trgref/trg-repo/contents/FEATURE.md",
@@ -467,6 +467,7 @@ async fn a_manual_run_builds_the_ref_the_caller_named() {
             "content": "feature\n",
             "message": "branch off",
             "branch": "feature",
+            "from": "HEAD",
         }))
         .send()
         .await

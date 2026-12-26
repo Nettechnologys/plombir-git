@@ -31,6 +31,32 @@ use crate::AppState;
 use rg_db::entities::agent_run;
 use sea_orm::EntityTrait;
 
+/// The answer to a request that has taken access or a profile away: `body` with
+/// `200`, or `204` for a null one.
+///
+/// If an agent run that rested on it could not be stopped along with it, that is
+/// a `202` with `agent_runs_stopping` beside whatever else the body says
+/// (card_d00332c52b79): the change is made, and not all of it has happened.
+pub(crate) fn withdrawn_answer(
+    runs: rg_core::left_access::RunsEnded,
+    body: serde_json::Value,
+) -> Response {
+    use rg_core::left_access::RunsEnded;
+    use serde_json::Value;
+    match (runs, body) {
+        (RunsEnded::Now, Value::Null) => StatusCode::NO_CONTENT.into_response(),
+        (RunsEnded::Now, body) => Json(body).into_response(),
+        (RunsEnded::WithinAMinute, body) => {
+            let mut fields = match body {
+                Value::Object(fields) => fields,
+                _ => serde_json::Map::new(),
+            };
+            fields.insert("agent_runs_stopping".to_string(), Value::Bool(true));
+            (StatusCode::ACCEPTED, Json(fields)).into_response()
+        }
+    }
+}
+
 /// One agent run, as an issue page or the bot's owner reads it.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AgentRunResponse {
@@ -74,7 +100,7 @@ async fn describe(
 ) -> Result<Vec<AgentRunResponse>, AppError> {
     let db = &state.db;
     let repository_ids: Vec<i64> = runs.iter().map(|run| run.repository_id).collect();
-    let repositories = repository_full_names(state, &repository_ids)
+    let repositories = repository_full_names(state, viewer, &repository_ids)
         .await
         .map_err(AppError::from)?;
     let mut account_ids: Vec<i64> = runs
@@ -222,14 +248,67 @@ pub async fn cancel_agent_run(
         Ok(run) => run,
         Err(error) => return error.into_response(),
     };
-    cancel_response(&state, &repo, run.id, actor_id, || {
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({ "cancelled": true })),
-        )
-            .into_response()
-    })
-    .await
+    cancel_response(&state, &repo, run.id, actor_id, cancelled).await
+}
+
+/// The answer to the request that cancelled a run.
+fn cancelled() -> Response {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "cancelled": true })),
+    )
+        .into_response()
+}
+
+/// POST /api/v1/users/bots/{bot}/agent-runs/{id}/cancel
+///
+/// The bot owner's own door to a cancel. The repository's route asks for read
+/// access first, and a run goes on spending its bot owner's model key in a
+/// repository the owner can no longer read (card_e574bdc1b5c0).
+#[utoipa::path(
+    post,
+    path = "/users/bots/{bot}/agent-runs/{id}/cancel",
+    tag = "Users",
+    params(
+        ("bot" = String, Path, description = "The bot's username"),
+        ("id" = i64, Path, description = "The agent run's id"),
+    ),
+    responses(
+        (status = 200, description = "This request cancelled the run", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 404, description = "No such bot of the caller's, or no such run of the bot", body = serde_json::Value),
+        (status = 409, description = "The run has already ended", body = serde_json::Value),
+    ),
+)]
+pub async fn cancel_bot_agent_run(
+    State(state): State<AppState>,
+    AuthUser(user_id): AuthUser,
+    Path((bot, id)): Path<(String, i64)>,
+) -> Response {
+    let bot = match owned_bot(&state, user_id, &bot).await {
+        Ok(bot) => bot,
+        Err(error) => return error.into_response(),
+    };
+    let run = match run_of_bot(&state, &bot, id).await {
+        Ok(run) => run,
+        Err(error) => return error.into_response(),
+    };
+    cancel_as(&state, run.id, user_id, false, cancelled).await
+}
+
+/// Agent run `id`, if it is a run of `bot`. A run of another bot is the same
+/// `404` as no run.
+async fn run_of_bot(
+    state: &AppState,
+    bot: &rg_db::entities::user::Model,
+    id: i64,
+) -> Result<agent_run::Model, AppError> {
+    agent_run::Entity::find_by_id(id)
+        .one(&state.db)
+        .await
+        .map_err(|error| AppError::from(anyhow::Error::from(error)))?
+        .filter(|run| run.bot_id == bot.id)
+        .ok_or_else(|| AppError::not_found("agent run not found"))
 }
 
 /// Agent run `id`, if it is a run of `repo`. A run of another repository is
@@ -300,6 +379,16 @@ pub(crate) async fn cancel_response(
         Ok(admin) => admin,
         Err(error) => return error.into_response(),
     };
+    cancel_as(state, run_id, actor_id, repo_admin, ok).await
+}
+
+async fn cancel_as(
+    state: &AppState,
+    run_id: i64,
+    actor_id: i64,
+    repo_admin: bool,
+    ok: impl FnOnce() -> axum::response::Response,
+) -> axum::response::Response {
     match rg_core::agent::run::cancel(&state.db_pools(), run_id, actor_id, repo_admin).await {
         Ok(rg_core::agent::run::CancelOutcome::Cancelled) => ok(),
         Ok(rg_core::agent::run::CancelOutcome::AlreadyEnded) => {

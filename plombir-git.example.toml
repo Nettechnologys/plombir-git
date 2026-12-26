@@ -38,16 +38,23 @@ package_upload_max_mb = 512
 # `[tls]` is configured or a proxy sends `X-Forwarded-Proto: https`, and
 # `git lfs` over SSH needs a manual `lfs.url`. Set, its scheme also decides
 # whether the session cookie is `Secure` and whether HSTS is sent, whatever the
-# proxy in front forwards.
+# proxy in front forwards. A full http:// or https:// address, with a path if
+# the proxy serves one; anything else fails the start.
 # external_url = "https://git.example.com"
 # Send HSTS with `preload`. Only for a domain whose every subdomain is https:
 # browsers hard-code the refusal to connect over plain http, and leaving the
 # preload list takes months.
 hsts_preload = false
-# Seconds allowed for draining in-flight requests and the CI-log queue after
-# SIGTERM / ctrl-c before the process is forced down. Raise it if a slow clone
-# or a long CI-log flush is being cut off during a rolling restart.
+# Seconds the requests in flight have to finish after SIGTERM / ctrl-c. The
+# server is gone at most 5 seconds later: they are for the CI log, the webhook
+# deliveries and the CI jobs handed back. Raise it if a slow clone is being cut
+# off by restarts, and with it the time your supervisor waits before it kills:
+# `stop_grace_period` in the compose files, 45s there, and only 10s without it.
 # shutdown_grace_secs = 30
+# HTTP connections kept open at once, WebSockets included; one over it waits
+# until another closes. Each takes a file descriptor: if `ulimit -n` is lower,
+# raise that too. 0 is no ceiling.
+# max_http_connections = 4096
 # Repository holding this instance's source code. Every page links
 # `<source_url>/tree/<commit>` for the commit the binary was built from (the
 # Docker build takes it as PLOMBIR_GIT_SOURCE_COMMIT) — the source offer AGPL §13
@@ -134,7 +141,8 @@ allow_insecure_ldap_endpoints = []
 # external webhooks (POST /api/v1/repos/{owner}/{name}/webhooks/external/*).
 # When set, the request must carry an `X-Hub-Signature-256: sha256=<hex>` header
 # whose HMAC over the raw body matches (constant-time check) — defense-in-depth
-# on top of the JWT/PAT the endpoint already requires. Leave unset to keep the
+# on top of the JWT/PAT the endpoint already requires, which is what decides who
+# may report: the secret is one for the whole instance. Leave unset to keep the
 # endpoint auth-only. The PLOMBIR_GIT_EXTERNAL_WEBHOOK_SECRET env var overrides this.
 # external_secret = "change-me-shared-with-your-ci"
 # Outbound webhook payloads and their X-Hub-Signature-256 value require HTTPS
@@ -199,8 +207,8 @@ allow_host_runner = false
 # POST .../releases/assets/{id}/attestation, and the envelope is published next
 # to the asset. Nothing is signed on upload by itself. Opt-in: the key is
 # created on first start regardless (see [auth] above), this only decides
-# whether the endpoints answer. Also settable as PLOMBIR_GIT_ATTESTATION_ENABLED=1,
-# which wins.
+# whether the endpoints answer. Also settable as PLOMBIR_GIT_ATTESTATION_ENABLED
+# (true or false), which wins; a value that is neither fails the start.
 attestation_enabled = false
 
 [agents]
@@ -270,6 +278,12 @@ agent_window_secs = 60
 # instance's anonymous search budget. 0 disables it.
 search_max = 60
 search_window_secs = 60
+# Per-client limit on tokens of the container registry (/v2/auth/token), which
+# docker asks for at every pull and push. Requests without a credential or with
+# an access token count here; an account password checked there spends the
+# `auth_max` budget above, the one of the web login. 0 disables it.
+registry_token_max = 300
+registry_token_window_secs = 60
 
 [smtp]
 # Mail is on when host, user, pass and from are all set, off when none are;
@@ -295,6 +309,10 @@ search_window_secs = 60
 [logging]
 # file = "/var/log/plombir-git/plombir-git.log"
 # "text" for people, "json" for a log shipper (one JSON object per line).
+# Either way an event is one line. The id of a refused or failed request (the
+# X-Request-Id header, error.request_id in the body) is on its lines as
+# request_id; an X-Request-Id sent to the server is kept if it is a UUID or
+# 8 to 64 hex digits and replaced otherwise.
 format = "text"
 # max_files is how many rotated files are kept.
 max_files = 5
@@ -397,7 +415,9 @@ allow_insecure_http_origins = []
 # disk, in MiB. The clone deadline bounds time, not bytes, and a source that
 # never stops sending would otherwise fill the volume every repository lives
 # on. When the ceiling is crossed the clone is stopped, its partial copy is
-# removed, and the import fails naming this key. 0 removes the ceiling.
+# removed, and the import fails naming this key. The issues, pull requests and
+# other records an import reads from the source's API are held to the same
+# number, counted by themselves. 0 removes both ceilings.
 max_clone_size_mb = 10240
 
 [mirror]
@@ -453,14 +473,28 @@ batch_size = 10
 # An SSH push gets this budget twice: once for the wait between the ref
 # advertisement and the client's first command — the client runs its pre-push
 # hook there, and Git LFS uploads every new object from it — and once more for
-# the exchange that follows. Raise it if LFS pushes upload for longer. With 0
-# the wait for the first command is still bounded, at 300 s.
+# the exchange that follows. The first wait is counted from the last LFS byte
+# that reached the repository through this server, so an upload may take longer.
+# A hook that is silent for longer for another reason needs a higher value.
+# With 0 the wait for the first command is still bounded, at 300 s.
 # git_stream_secs = 300
 # Idle watchdog layered on top of git_stream_secs: the stream is killed when it
 # makes no read/write progress for this long, which is what catches a slow-drip
 # push that would otherwise stay under the wall-clock budget. The SSH push wait
-# for the client's first command is not watched by it. 0 disables it.
+# for the client's first command is not watched by it, nor is a git-lfs-transfer
+# session waiting for its next request (up to 12 hours). It covers SSH, and
+# clone, fetch and push over HTTP, whatever http_idle_secs says. 0 disables it.
 # git_idle_secs = 30
+# How long the HTTP server waits for a client that has gone quiet; neither
+# bounds a request that is moving, however slowly, and 0 disables either.
+# http_header_secs: for the head of a request, which is also how long an unused
+# keep-alive connection is kept. Keep it above the time your proxy keeps its own
+# connections to the server (60 s in nginx).
+# http_header_secs = 75
+# http_idle_secs: for the next part of a request's body, and for the client to
+# take the next part of an answer. Every request but clone, fetch and push, which
+# have git_idle_secs; Git LFS, packages, images and downloads are among them.
+# http_idle_secs = 60
 # Database pool: how long to wait for a connection, and how long an idle one is
 # kept before it is closed.
 # db_connect_secs = 10

@@ -21,9 +21,46 @@
 //! writes were failing would produce, and that one is still executing. This
 //! registry answers from the process itself instead: a lease exists for exactly
 //! as long as the task holding it.
+//!
+//! It answers for this process alone. Whether *anybody* is executing a pipeline
+//! — another server on the same database, a shell that a killed server left
+//! running — is what the pipeline's file lock says ([`take_to_execute`],
+//! [`take_left_over`]): the runner holds it from before it touches the workspace
+//! until the workspace is gone.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+
+use crate::operation_lock::{self, OperationLock, Subject};
+
+/// Take `pipeline_id` for a runner that is going to execute it; nothing while
+/// somebody else does.
+///
+/// Where the file system has no locks the runner goes on, and only one server
+/// may run there; see [`operation_lock`].
+pub async fn take_to_execute(
+    repo_root: &Path,
+    pipeline_id: i64,
+) -> anyhow::Result<Option<OperationLock>> {
+    match operation_lock::take(repo_root, Subject::Pipeline(pipeline_id)).await {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error) if operation_lock::is_busy(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Take `pipeline_id` to recover what is left of an execution that ended
+/// without a word; nothing while somebody is executing it.
+///
+/// An error where the file system has no locks: nothing there says whether the
+/// execution ended, so it is not recovered.
+pub async fn take_left_over(
+    repo_root: &Path,
+    pipeline_id: i64,
+) -> anyhow::Result<Option<OperationLock>> {
+    operation_lock::attempt(repo_root, Subject::Pipeline(pipeline_id)).await
+}
 
 /// Live embedded runners by pipeline id, counted rather than flagged: a
 /// pipeline handed to a runner twice must stay claimed until *both* leases are

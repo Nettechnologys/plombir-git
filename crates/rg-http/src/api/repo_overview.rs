@@ -10,15 +10,12 @@ use std::collections::HashMap;
 
 use anyhow::Context;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use crate::api::history_reads::{Ask, Question, Reading};
 use crate::api::repo_access::{CiRead, RepoContents};
-use crate::api::repo_content::{
-    commit_entry, lookup_tree_path, resolve_content_ref, CommitEntry, TreeEntryKind,
-};
+use crate::api::repo_content::{commit_entry, lookup_tree_path, CommitEntry, TreeEntryKind};
 use crate::error::AppError;
 use crate::AppState;
 
@@ -97,12 +94,13 @@ fn repository_path(
     Ok(repo_path)
 }
 
-async fn answer<T: Serialize + Send + 'static>(
-    label: &'static str,
-    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+async fn answer<T: Serialize>(
+    state: &AppState,
+    ask: Ask,
+    read: impl FnOnce(&Reading<'_>) -> anyhow::Result<T> + Send + 'static,
 ) -> axum::response::Response {
-    match rg_core::blocking::run_blocking_git(label, work).await {
-        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+    match state.history_reads.answer(ask, read).await {
+        Ok(answer) => answer.into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
 }
@@ -127,7 +125,9 @@ async fn answer<T: Serialize + Send + 'static>(
 )]
 pub async fn tree_commits(
     State(state): State<AppState>,
-    CiRead::<RepoContents> { .. }: CiRead<RepoContents>,
+    CiRead::<RepoContents> {
+        repo: repository, ..
+    }: CiRead<RepoContents>,
     Path((owner, repo)): Path<(String, String)>,
     Query(params): Query<OverviewQuery>,
 ) -> impl IntoResponse {
@@ -135,10 +135,20 @@ pub async fn tree_commits(
         Ok(path) => path,
         Err(response) => return response,
     };
-    let git_ref = params.r#ref.unwrap_or_else(|| "HEAD".to_string());
-    let path = params.path.unwrap_or_default();
-    answer("list last commits of a directory", move || {
-        last_commits(&repo_path, &git_ref, &path, LAST_COMMIT_WALK_LIMIT)
+    let dir = params
+        .path
+        .unwrap_or_default()
+        .trim_matches('/')
+        .to_string();
+    let ask = Ask {
+        what: "list last commits of a directory",
+        repository: repository.id,
+        repo_path,
+        git_ref: params.r#ref.unwrap_or_else(|| "HEAD".to_string()),
+        question: Question::LastCommits { dir: dir.clone() },
+    };
+    answer(&state, ask, move |reading| {
+        last_commits(reading, &dir, LAST_COMMIT_WALK_LIMIT)
     })
     .await
 }
@@ -163,7 +173,9 @@ pub async fn tree_commits(
 )]
 pub async fn commit_count(
     State(state): State<AppState>,
-    CiRead::<RepoContents> { .. }: CiRead<RepoContents>,
+    CiRead::<RepoContents> {
+        repo: repository, ..
+    }: CiRead<RepoContents>,
     Path((owner, repo)): Path<(String, String)>,
     Query(params): Query<OverviewQuery>,
 ) -> impl IntoResponse {
@@ -171,9 +183,15 @@ pub async fn commit_count(
         Ok(path) => path,
         Err(response) => return response,
     };
-    let git_ref = params.r#ref.unwrap_or_else(|| "HEAD".to_string());
-    answer("count commits", move || {
-        count_commits(&repo_path, &git_ref, COMMIT_COUNT_LIMIT)
+    let ask = Ask {
+        what: "count commits",
+        repository: repository.id,
+        repo_path,
+        git_ref: params.r#ref.unwrap_or_else(|| "HEAD".to_string()),
+        question: Question::CommitCount,
+    };
+    answer(&state, ask, move |reading| {
+        count_commits(reading, COMMIT_COUNT_LIMIT)
     })
     .await
 }
@@ -198,7 +216,9 @@ pub async fn commit_count(
 )]
 pub async fn languages(
     State(state): State<AppState>,
-    CiRead::<RepoContents> { .. }: CiRead<RepoContents>,
+    CiRead::<RepoContents> {
+        repo: repository, ..
+    }: CiRead<RepoContents>,
     Path((owner, repo)): Path<(String, String)>,
     Query(params): Query<OverviewQuery>,
 ) -> impl IntoResponse {
@@ -206,9 +226,15 @@ pub async fn languages(
         Ok(path) => path,
         Err(response) => return response,
     };
-    let git_ref = params.r#ref.unwrap_or_else(|| "HEAD".to_string());
-    answer("measure repository languages", move || {
-        measure_languages(&repo_path, &git_ref, LANGUAGE_ENTRY_LIMIT)
+    let ask = Ask {
+        what: "measure repository languages",
+        repository: repository.id,
+        repo_path,
+        git_ref: params.r#ref.unwrap_or_else(|| "HEAD".to_string()),
+        question: Question::Languages,
+    };
+    answer(&state, ask, move |reading| {
+        measure_languages(reading, LANGUAGE_ENTRY_LIMIT)
     })
     .await
 }
@@ -233,7 +259,9 @@ pub async fn languages(
 )]
 pub async fn list_files(
     State(state): State<AppState>,
-    CiRead::<RepoContents> { .. }: CiRead<RepoContents>,
+    CiRead::<RepoContents> {
+        repo: repository, ..
+    }: CiRead<RepoContents>,
     Path((owner, repo)): Path<(String, String)>,
     Query(params): Query<OverviewQuery>,
 ) -> impl IntoResponse {
@@ -241,28 +269,27 @@ pub async fn list_files(
         Ok(path) => path,
         Err(response) => return response,
     };
-    let git_ref = params.r#ref.unwrap_or_else(|| "HEAD".to_string());
-    answer("list repository files", move || {
-        file_paths(&repo_path, &git_ref, FILE_LIST_LIMIT)
+    let ask = Ask {
+        what: "list repository files",
+        repository: repository.id,
+        repo_path,
+        git_ref: params.r#ref.unwrap_or_else(|| "HEAD".to_string()),
+        question: Question::Files,
+    };
+    answer(&state, ask, move |reading| {
+        file_paths(reading, FILE_LIST_LIMIT)
     })
     .await
 }
 
 // ── Git readers ───────────────────────────────────────────────────────
 
-fn open(repo_path: &std::path::Path) -> anyhow::Result<gix::Repository> {
-    rg_git::repository::open(repo_path)
-        .map_err(|e| crate::error::repository_storage_open_error(repo_path, e))
-}
-
-/// The tree of `git_ref`.
-fn ref_tree<'repo>(
-    repo: &'repo gix::Repository,
-    git_ref: &str,
-    repo_path: &std::path::Path,
-) -> anyhow::Result<gix::Tree<'repo>> {
-    resolve_content_ref(repo, git_ref, repo_path)?
-        .object()
+/// The tree of the commit read.
+fn tip_tree<'repo>(reading: &Reading<'repo>) -> anyhow::Result<gix::Tree<'repo>> {
+    let (git_ref, repo_path) = (reading.git_ref, reading.repo_path);
+    reading
+        .repo
+        .find_object(reading.tip)
         .with_context(|| format!("reading ref '{git_ref}' in {}", repo_path.display()))?
         .peel_to_tree()
         .with_context(|| {
@@ -316,30 +343,33 @@ fn directory_entries(
 /// directory equals a parent's changed nothing there and is skipped without
 /// reading the directory.
 pub(crate) fn last_commits(
-    repo_path: &std::path::Path,
-    git_ref: &str,
+    reading: &Reading<'_>,
     dir: &str,
     walk_limit: usize,
 ) -> anyhow::Result<TreeCommits> {
     let dir = dir.trim_matches('/');
-    let repo = open(repo_path)?;
-    let head = resolve_content_ref(&repo, git_ref, repo_path)?;
-    let head_tree = ref_tree(&repo, git_ref, repo_path)?;
+    let Reading {
+        repo,
+        repo_path,
+        git_ref,
+        ..
+    } = *reading;
+    let head_tree = tip_tree(reading)?;
     // `directory_id` answers `Some` for the root, so only a named directory
     // can be missing: absent, or present as something other than a directory.
-    let Some(head_dir) = directory_id(&repo, head_tree.clone(), dir, repo_path, git_ref)? else {
+    let Some(head_dir) = directory_id(repo, head_tree.clone(), dir, repo_path, git_ref)? else {
         return Err(
-            match lookup_tree_path(&repo, head_tree, dir, repo_path, git_ref)? {
+            match lookup_tree_path(repo, head_tree, dir, repo_path, git_ref)? {
                 Some(_) => rg_core::error::invalid_request("path is not a directory"),
                 None => anyhow::Error::new(rg_core::error::NotFound::new("path")),
             },
         );
     };
-    let mut pending = directory_entries(&repo, head_dir)?;
+    let mut pending = directory_entries(repo, head_dir)?;
     let mut placed = HashMap::new();
 
     let walk = repo
-        .rev_walk([head.detach()])
+        .rev_walk([reading.tip])
         .sorting(gix::revision::walk::Sorting::ByCommitTime(
             gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
         ))
@@ -355,6 +385,7 @@ pub(crate) fn last_commits(
         if pending.is_empty() {
             break;
         }
+        reading.go_on()?;
         let info =
             info.with_context(|| format!("walking '{git_ref}' in {}", repo_path.display()))?;
         let commit = repo
@@ -365,7 +396,7 @@ pub(crate) fn last_commits(
         let commit_tree = commit
             .tree()
             .with_context(|| format!("reading the tree of commit {}", info.id))?;
-        let Some(own) = directory_id(&repo, commit_tree, dir, repo_path, git_ref)? else {
+        let Some(own) = directory_id(repo, commit_tree, dir, repo_path, git_ref)? else {
             continue;
         };
 
@@ -378,17 +409,17 @@ pub(crate) fn last_commits(
                 .with_context(|| format!("decoding parent {parent} of {}", info.id))?
                 .tree()
                 .with_context(|| format!("reading the tree of parent {parent}"))?;
-            parent_dirs.push(directory_id(&repo, parent_tree, dir, repo_path, git_ref)?);
+            parent_dirs.push(directory_id(repo, parent_tree, dir, repo_path, git_ref)?);
         }
         if parent_dirs.contains(&Some(own)) {
             continue;
         }
 
-        let own_entries = directory_entries(&repo, own)?;
+        let own_entries = directory_entries(repo, own)?;
         let parent_entries = parent_dirs
             .into_iter()
             .flatten()
-            .map(|id| directory_entries(&repo, id))
+            .map(|id| directory_entries(repo, id))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let introduced: Vec<Vec<u8>> = pending
             .iter()
@@ -416,15 +447,15 @@ pub(crate) fn last_commits(
     })
 }
 
-/// Commits reachable from `git_ref`, counted up to `limit`.
-pub(crate) fn count_commits(
-    repo_path: &std::path::Path,
-    git_ref: &str,
-    limit: usize,
-) -> anyhow::Result<CommitCount> {
-    let repo = open(repo_path)?;
-    let head = resolve_content_ref(&repo, git_ref, repo_path)?;
-    let walk = repo.rev_walk([head.detach()]).all().with_context(|| {
+/// Commits reachable from the commit read, counted up to `limit`.
+pub(crate) fn count_commits(reading: &Reading<'_>, limit: usize) -> anyhow::Result<CommitCount> {
+    let Reading {
+        repo,
+        repo_path,
+        git_ref,
+        ..
+    } = *reading;
+    let walk = repo.rev_walk([reading.tip]).all().with_context(|| {
         format!(
             "starting the walk of '{git_ref}' in {}",
             repo_path.display()
@@ -432,6 +463,7 @@ pub(crate) fn count_commits(
     })?;
     let mut count = 0;
     for info in walk {
+        reading.go_on()?;
         info.with_context(|| format!("walking '{git_ref}' in {}", repo_path.display()))?;
         if count == limit {
             return Ok(CommitCount {
@@ -447,22 +479,23 @@ pub(crate) fn count_commits(
     })
 }
 
-/// Visit the tree of `git_ref` breadth first, handing every blob's path and
+/// Visit the tree of the commit read breadth first, handing every blob's path and
 /// object id to `visit`, until `visit` returns `false` or `limit` entries were
 /// seen. Returns whether the whole tree was visited.
 fn walk_files(
-    repo: &gix::Repository,
-    tree: gix::Tree<'_>,
+    reading: &Reading<'_>,
     limit: usize,
     mut visit: impl FnMut(&str, gix::ObjectId) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
-    let mut queue = std::collections::VecDeque::from([(String::new(), tree.id)]);
+    let mut queue = std::collections::VecDeque::from([(String::new(), tip_tree(reading)?.id)]);
     let mut seen = 0_usize;
     while let Some((prefix, id)) = queue.pop_front() {
-        let tree = repo
+        let tree = reading
+            .repo
             .find_tree(id)
             .with_context(|| format!("reading directory '{prefix}'"))?;
         for entry in tree.iter() {
+            reading.go_on()?;
             let entry = entry.with_context(|| format!("decoding an entry of '{prefix}'"))?;
             seen += 1;
             if seen > limit {
@@ -488,15 +521,9 @@ fn walk_files(
     Ok(true)
 }
 
-pub(crate) fn file_paths(
-    repo_path: &std::path::Path,
-    git_ref: &str,
-    limit: usize,
-) -> anyhow::Result<FileList> {
-    let repo = open(repo_path)?;
-    let tree = ref_tree(&repo, git_ref, repo_path)?;
+pub(crate) fn file_paths(reading: &Reading<'_>, limit: usize) -> anyhow::Result<FileList> {
     let mut paths = Vec::new();
-    let complete = walk_files(&repo, tree, usize::MAX, |path, _| {
+    let complete = walk_files(reading, usize::MAX, |path, _| {
         if paths.len() == limit {
             return Ok(false);
         }
@@ -506,20 +533,15 @@ pub(crate) fn file_paths(
     Ok(FileList { paths, complete })
 }
 
-pub(crate) fn measure_languages(
-    repo_path: &std::path::Path,
-    git_ref: &str,
-    limit: usize,
-) -> anyhow::Result<Languages> {
-    let repo = open(repo_path)?;
-    let tree = ref_tree(&repo, git_ref, repo_path)?;
+pub(crate) fn measure_languages(reading: &Reading<'_>, limit: usize) -> anyhow::Result<Languages> {
     let mut bytes: HashMap<&'static str, u64> = HashMap::new();
-    let complete = walk_files(&repo, tree, limit, |path, id| {
+    let complete = walk_files(reading, limit, |path, id| {
         if is_excluded(path) {
             return Ok(true);
         }
         if let Some(language) = language_of(path) {
-            let header = repo
+            let header = reading
+                .repo
                 .find_header(id)
                 .with_context(|| format!("reading the size of '{path}'"))?;
             *bytes.entry(language).or_default() += header.size();
@@ -639,6 +661,50 @@ pub(crate) fn language_of(path: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::history_reads::read_ref;
+
+    // The readers, asked by a ref as a request asks them.
+
+    fn last_commits(
+        repo_path: &std::path::Path,
+        git_ref: &str,
+        dir: &str,
+        walk_limit: usize,
+    ) -> anyhow::Result<TreeCommits> {
+        read_ref(repo_path, git_ref, |reading| {
+            super::last_commits(reading, dir, walk_limit)
+        })
+    }
+
+    fn count_commits(
+        repo_path: &std::path::Path,
+        git_ref: &str,
+        limit: usize,
+    ) -> anyhow::Result<CommitCount> {
+        read_ref(repo_path, git_ref, |reading| {
+            super::count_commits(reading, limit)
+        })
+    }
+
+    fn file_paths(
+        repo_path: &std::path::Path,
+        git_ref: &str,
+        limit: usize,
+    ) -> anyhow::Result<FileList> {
+        read_ref(repo_path, git_ref, |reading| {
+            super::file_paths(reading, limit)
+        })
+    }
+
+    fn measure_languages(
+        repo_path: &std::path::Path,
+        git_ref: &str,
+        limit: usize,
+    ) -> anyhow::Result<Languages> {
+        read_ref(repo_path, git_ref, |reading| {
+            super::measure_languages(reading, limit)
+        })
+    }
 
     /// A working repository driven through the sanctioned git gateway, with
     /// every commit one minute after the previous so commit-time order is

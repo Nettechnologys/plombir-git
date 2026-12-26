@@ -98,12 +98,13 @@ const DIRECTORY_CREATORS = [
 const REPO_ROOT_DECIDERS = [
   {
     file: 'crates/rg-cli/src/commands.rs',
-    resolves: 5,
-    checks: 2,
+    resolves: 6,
+    checks: 3,
     commands: {
       'plombir-git migrate': 'never creates the root; reads it only to refuse a new database beside one that already holds repositories (`MissingDatabase::CreateForANewInstance`), since that is an instance whose database was not found',
       'plombir-git import': 'CreateOnACleanInstance — it writes the database row that the clone has to match',
       'plombir-git index-repo': 'Refuse — it only reads out of the root, so creating one would produce an empty directory and the same failure a step later',
+      'plombir-git package check': 'Refuse — it reads the published archives out of the root, and an empty new one would report every package as unreadable',
       'plombir-git create-repo': 'no database of its own to ask; announces the absolute root instead',
       'plombir-git list-tombstones': 'no database of its own to ask; `rg_core::deletion_inventory::inventory` refuses a root that is not there instead, because the pass exists to report what a deployment actually holds and creating the root would answer that by making the answer empty',
     },

@@ -51,11 +51,10 @@
 //!   `GET /api/v1/repos/{owner}/{repo}/packages/npm/{pkg_name}`
 
 use anyhow::Result;
-use flate2::read::GzDecoder;
-use tar::Archive;
 
 use crate::package_registry::adapter::{ExtractedMetadata, PackageAdapter};
-use crate::package_registry::artifact::{read_manifest_to_string, PackageArtifact};
+use crate::package_registry::artifact::PackageArtifact;
+use crate::package_registry::own_manifest::{read_own_manifest_text, Container, Place};
 use crate::package_registry::url_path::encode_path_segment;
 
 pub struct NpmAdapter;
@@ -70,39 +69,17 @@ impl PackageAdapter for NpmAdapter {
         _filename: &str,
         artifact: &PackageArtifact,
     ) -> Result<ExtractedMetadata, anyhow::Error> {
-        let tar = GzDecoder::new(artifact.reader()?);
-        let mut archive = Archive::new(tar);
-
-        let mut package_json = None;
-
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let path = entry.path()?.to_path_buf();
-
-            // npm packs as `package/package.json`
-            let is_package_json = path.components().any(|c| c.as_os_str() == "package")
-                && path
-                    .file_name()
-                    .map(|n| n == "package.json")
-                    .unwrap_or(false);
-
-            // Also support top-level package.json (less common)
-            let is_top_level = path
-                .file_name()
-                .map(|n| n == "package.json")
-                .unwrap_or(false);
-
-            if is_package_json || is_top_level {
-                package_json = Some(read_manifest_to_string(&mut entry, "package.json")?);
-                // Prefer the nested one; if we found it, stop.
-                if is_package_json {
-                    break;
-                }
-            }
-        }
-
-        let json_str = package_json.ok_or_else(|| {
-            anyhow::anyhow!("invalid npm package: no package.json found in archive")
+        // `npm pack` calls the directory `package`; npm takes any name and
+        // drops it when it unpacks.
+        let json_str = read_own_manifest_text(
+            artifact,
+            Container::TarGz,
+            Place::TopDirectory("package.json"),
+        )?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid npm package: no package.json in the top directory of the archive"
+            )
         })?;
 
         let doc: serde_json::Value = serde_json::from_str(&json_str)
@@ -173,13 +150,6 @@ impl PackageAdapter for NpmAdapter {
     }
 
     fn validate(&self, artifact: &PackageArtifact) -> Result<(), anyhow::Error> {
-        // Check gzip. Inflated into a sink, not a buffer: the verdict wanted is
-        // "this stream decompresses to its end", and keeping the expansion
-        // would cost a multiple of the artifact ceiling in heap.
-        let mut decoder = GzDecoder::new(artifact.reader()?);
-        std::io::copy(&mut decoder, &mut std::io::sink())
-            .map_err(|e| anyhow::anyhow!("invalid npm package (not valid gzip): {e}"))?;
-
         // Parse the manifest, don't merely find it — see `CargoAdapter::validate`
         // for why presence is not enough: this is the only gate publish always
         // runs, and a `package.json` that is present but unreadable would be
@@ -235,6 +205,35 @@ const ABBREVIATED_FIELDS: [&str; 13] = [
 /// only the whitelist above, then adds this marker after validating the
 /// Sigstore bundle against the tarball.
 const PROVENANCE_METADATA_KEY: &str = "_plombirGitNpmProvenance";
+
+/// The metadata of a version that changes after it was published, and so may
+/// differ from the manifest in its archive.
+pub(crate) const REGISTRY_OWNED_FIELDS: [&str; 2] = [PROVENANCE_METADATA_KEY, "deprecated"];
+
+/// `metadata` with the message `npm deprecate` attaches to a version, or
+/// without one for an empty `message`. `None` when that is what it says already.
+pub fn with_npm_deprecation(metadata: Option<&str>, message: &str) -> Result<Option<String>> {
+    let mut stored = match metadata.filter(|raw| !raw.trim().is_empty()) {
+        Some(raw) => serde_json::from_str::<serde_json::Value>(raw)?,
+        None => serde_json::json!({}),
+    };
+    let object = stored
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("npm protocol metadata must be a JSON object"))?;
+    let current = object
+        .get("deprecated")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if current == message {
+        return Ok(None);
+    }
+    if message.is_empty() {
+        object.remove("deprecated");
+    } else {
+        object.insert("deprecated".into(), message.into());
+    }
+    Ok(Some(stored.to_string()))
+}
 
 /// Record that a validated npm provenance bundle belongs to this version.
 ///

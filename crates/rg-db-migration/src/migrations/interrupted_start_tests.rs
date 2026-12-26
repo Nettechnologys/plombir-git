@@ -142,6 +142,17 @@ const SEEDS: &[Seed] = &[
                     (2, 1, 'other', '2026-01-01 00:00:00')",
         ],
     },
+    // A job that waits and one that has finished, in those pipelines.
+    Seed {
+        before: "m20261226_000015_queue_of_a_repository",
+        planted: "SELECT id FROM pipeline_jobs WHERE id = 2",
+        rows: &[
+            "INSERT INTO pipeline_stages (id, pipeline_id, name, stage_order, status) \
+             VALUES (1, 2, 'test', 0, 'pending'), (2, 3, 'test', 0, 'success')",
+            "INSERT INTO pipeline_jobs (id, stage_id, name, script, status) \
+             VALUES (1, 1, 'test', 'true', 'pending'), (2, 2, 'test', 'true', 'success')",
+        ],
+    },
 ];
 
 /// Put the rows for `next` in place, unless they already are. One transaction,
@@ -240,6 +251,7 @@ fn words(row: &QueryResult) -> String {
 /// run makes up itself: they differ between two runs that did the same. A table
 /// is read from the migration on that gave it the last of its columns here.
 const ROWS: &[(&str, &[&str])] = &[
+    ("pipeline_jobs", &["id", "status", "repo_id"]),
     (
         "sso_providers",
         &["name", "slug", "provider_type", "scopes", "enabled"],

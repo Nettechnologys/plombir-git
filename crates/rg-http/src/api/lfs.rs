@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::api::repo_access;
 use crate::error::AppError;
+use crate::stored_file::{self, Asked, Packing, StoredFile};
 use crate::AppState;
 
 /// Where LFS objects live and what has to be true about that directory. Shared
@@ -631,6 +632,7 @@ pub async fn batch(
         (status = 200, description = "Updated", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 413, description = "Object above the 10 GiB LFS request-body ceiling", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into; send the object again later", body = serde_json::Value),
     ),
 )]
 pub async fn upload_object(
@@ -693,6 +695,7 @@ pub async fn upload_object(
         body,
         &temp_path,
         rg_core::lfs::service::LFS_OBJECT_MAX_BYTES,
+        repo_id,
     )
     .await
     {
@@ -710,9 +713,8 @@ pub async fn upload_object(
         state.blob_storage.as_ref(),
         &state.storage_limits,
         rg_core::lfs::receive::UploadTarget {
+            repo_root: &state.repo_root,
             repo_id,
-            owner: &owner,
-            repo: &repo,
             oid: &oid,
         },
         spooled,
@@ -725,9 +727,9 @@ pub async fn upload_object(
 }
 
 /// Download an LFS object: GET /repos/:owner/:name/lfs/objects/:oid
-/// Streams the object, decompressing on the fly if compressed.
-/// For compressed objects, uses spawn_blocking + channel for streaming
-/// zstd decompression without blocking the async runtime.
+/// Streams the object, decompressing on the fly if compressed, and checks it
+/// against its oid on the way. A part of it can be asked for; see
+/// [`crate::stored_file`].
 #[utoipa::path(
     get,
     path = "/repos/{owner}/{name}/lfs/objects/{oid}",
@@ -740,6 +742,8 @@ pub async fn upload_object(
     ),
     responses(
         (status = 200, description = "Success", content_type = "application/octet-stream"),
+        (status = 206, description = "The part of the object that `Range` asked for", content_type = "application/octet-stream"),
+        (status = 416, description = "`Range` begins after the end of the object"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
@@ -748,6 +752,7 @@ pub async fn download_object(
     Path((owner, repo, oid)): Path<(String, String, String)>,
     Query(query): Query<LfsActionQuery>,
     headers: HeaderMap,
+    asked: Asked,
 ) -> impl IntoResponse {
     if !rg_core::lfs::service::is_valid_oid(&oid) {
         return AppError::bad_request("invalid LFS object identifier").into_response();
@@ -771,7 +776,7 @@ pub async fn download_object(
         return response;
     }
 
-    lfs_object_response(&state, &owner, &repo, &oid).await
+    lfs_object_response(&state, &asked, &owner, &repo, &oid).await
 }
 
 /// The stored bytes of one LFS object as a `200`, or the honest refusal.
@@ -782,6 +787,7 @@ pub async fn download_object(
 /// Authorization is the caller's: both decide it before they get here.
 pub(crate) async fn lfs_object_response(
     state: &AppState,
+    asked: &Asked,
     owner: &str,
     repo: &str,
     oid: &str,
@@ -799,16 +805,17 @@ pub(crate) async fn lfs_object_response(
     {
         Ok(rg_core::lfs::service::LfsObjectSource::Local {
             path: file_path,
-            compressed: is_compressed,
+            compressed,
         }) => {
-            if is_compressed {
-                stream_compressed_lfs_object(file_path).await
-            } else {
-                stream_uncompressed_lfs_object(&file_path).await
-            }
+            let file = lfs_file(file_path.clone(), oid, compressed);
+            let sent = state
+                .checked_files
+                .send(file, asked, state.http_idle_timeout_secs)
+                .await;
+            lfs_download(&file_path, sent)
         }
         Ok(rg_core::lfs::service::LfsObjectSource::Bytes { data, compressed }) => {
-            respond_with_lfs_bytes(data, compressed, state.git_idle_timeout_secs)
+            respond_with_lfs_bytes(data, compressed, oid, asked, state.http_idle_timeout_secs)
         }
         Err(error) => lfs_object_read_error(error).into_response(),
     }
@@ -871,148 +878,42 @@ async fn authorize_lfs_download(
     Ok(())
 }
 
-/// Stream a zstd-compressed LFS object, decompressing on a blocking thread and
-/// piping decoded chunks through a channel into the response body.
-///
-/// The file is opened *before* the response head is built. Opening it inside
-/// the blocking task meant the `200` was already on the wire, so the only way
-/// left to report the failure was an aborted body: `git lfs pull` saw a
-/// truncated transfer and the operator saw nothing at all — no path, no errno.
-/// A failure that is still reportable is now a 500 naming the file; the errors
-/// that genuinely can only happen mid-stream are logged with the path before
-/// they go into the body channel.
-async fn stream_compressed_lfs_object(file_path: std::path::PathBuf) -> axum::response::Response {
-    let file = match tokio::fs::File::open(&file_path).await {
-        Ok(file) => file.into_std().await,
-        Err(error) => {
-            return lfs_path_error("LFS object file", &file_path, &error).into_response();
-        }
-    };
-
-    // Stream-decompress via channel: spawn_blocking reads zstd chunks → channel → response body
-    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(8);
-
-    tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        // A body-stream error is logged by nobody: the client sees a truncated
-        // transfer and hyper drops the cause, so this is the only place the
-        // file can still be named.
-        let aborted = |error: &std::io::Error| {
-            let message = rg_core::platform::fs::describe_path_error(
-                "LFS object file",
-                &file_path,
-                error,
-                LFS_STORAGE_HINT,
-            );
-            tracing::error!(error = %message, "LFS object stream aborted");
-            std::io::Error::other(message)
-        };
-
-        let decoder = match zstd::stream::Decoder::new(file) {
-            Ok(d) => d,
-            Err(error) => {
-                if tx.blocking_send(Err(aborted(&error))).is_err() {
-                    // Client disconnected before the stream error could be delivered.
-                }
-                return;
-            }
-        };
-        let mut reader = std::io::BufReader::with_capacity(64 * 1024, decoder);
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if tx
-                        .blocking_send(Ok(axum::body::Bytes::from(buf[..n].to_vec())))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    if tx.blocking_send(Err(aborted(&error))).is_err() {
-                        // Client disconnected before the stream error could be delivered.
-                    }
-                    break;
-                }
-            }
-        }
-    });
-
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let frame_stream = futures::StreamExt::map(stream, |item| item.map(http_body::Frame::data));
-    let stream_body = http_body_util::StreamBody::new(frame_stream);
-    (
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
-        Body::new(stream_body),
-    )
-        .into_response()
+/// The stored object as [`crate::stored_file`] takes it: its oid is the digest of
+/// the content, whichever way it is packed.
+fn lfs_file(path: std::path::PathBuf, oid: &str, compressed: bool) -> StoredFile {
+    StoredFile {
+        path,
+        sha256: Some(oid.to_owned()),
+        packing: if compressed {
+            Packing::Zstd
+        } else {
+            Packing::None
+        },
+        what: format!("LFS object {oid}"),
+    }
 }
 
-/// Stream an uncompressed LFS object file directly from disk.
+/// The download of an object from `file_path`, or why there is none.
 ///
 /// `read_object_source` already confirmed the object exists, so a failure here
 /// is the storage under the server misbehaving — a stale handle, an unreadable
 /// bind-mount, a file yanked between the check and the open. It stays a 500,
-/// but it now names the file instead of handing `git lfs pull` a bare
-/// "failed to open LFS object file" with the path and the errno both dropped.
-async fn stream_uncompressed_lfs_object(file_path: &std::path::Path) -> axum::response::Response {
-    let file = match tokio::fs::File::open(file_path).await {
-        Ok(file) => file,
-        Err(error) => return lfs_path_error("LFS object file", file_path, &error).into_response(),
-    };
-    // Size off the open handle: the second, *blocking* `std::fs::metadata`
-    // this used to do sat on the async runtime and re-resolved a path that
-    // could already have changed under it.
-    let measured = file.metadata().await.map(|metadata| metadata.len());
-    match uncompressed_lfs_response(file_path, file, measured) {
-        Ok(response) => response,
-        Err(error) => error.into_response(),
-    }
-}
-
-/// Turn an opened LFS object and the measurement of it into the download.
-///
-/// Split from the open so that measuring can fail on its own terms. The size
-/// used to be `file.metadata().await.map(|m| m.len()).unwrap_or(0)`: an `fstat`
-/// that failed on a live handle — a yanked bind-mount, a stale NFS descriptor —
-/// collapsed into a plausible `0`, and the handler answered `200` with
-/// `Content-Length: 0` while `ReaderStream` fed the socket the object's real
-/// bytes. Neither half of that reaches the client as a failure: one honouring
-/// the header truncates the object to nothing and caches it as complete, one
-/// ignoring it gets framing that contradicts the head, and the operator sees a
-/// `200` either way.
-///
-/// Measuring is therefore part of what has to succeed *before* any byte is
-/// promised — the same ordering `stream_compressed_lfs_object` needed for its
-/// open (`sol_108bb6f1e901`): once the response head is out, a failure has no
-/// channel left. A failed measurement stays a `500` naming the path and
-/// carrying the original `io::Error`, and the body is never started.
-fn uncompressed_lfs_response(
+/// and it names the file: a bare "failed to open LFS object file" left the
+/// operator with neither the path nor the errno.
+fn lfs_download(
     file_path: &std::path::Path,
-    file: tokio::fs::File,
-    measured: std::io::Result<u64>,
-) -> Result<axum::response::Response, AppError> {
-    // On this arm `file` is dropped unread: the stream over it is built below,
-    // only once the length it will be served under is known.
-    let size = measured.map_err(|error| lfs_path_error("LFS object file", file_path, &error))?;
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let frame_stream = futures::StreamExt::map(stream, |item| item.map(http_body::Frame::data));
-    let stream_body = http_body_util::StreamBody::new(frame_stream);
-    Ok((
-        StatusCode::OK,
-        [
-            (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
-            (
-                axum::http::header::CONTENT_LENGTH,
-                size.to_string().as_str(),
-            ),
-        ],
-        Body::new(stream_body),
-    )
-        .into_response())
+    sent: std::io::Result<axum::response::Response>,
+) -> axum::response::Response {
+    match sent {
+        Ok(mut response) => {
+            response.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/octet-stream"),
+            );
+            response
+        }
+        Err(error) => lfs_path_error("LFS object file", file_path, &error).into_response(),
+    }
 }
 
 /// Build the response for an in-memory LFS object, decompressing if needed.
@@ -1027,9 +928,11 @@ fn uncompressed_lfs_response(
 fn respond_with_lfs_bytes(
     data: Vec<u8>,
     compressed: bool,
+    oid: &str,
+    asked: &Asked,
     idle_secs: u64,
 ) -> axum::response::Response {
-    let body = if compressed {
+    let content = if compressed {
         match zstd::stream::decode_all(std::io::Cursor::new(data)) {
             Ok(decoded) => decoded,
             Err(error) => return AppError::internal(error).into_response(),
@@ -1037,16 +940,17 @@ fn respond_with_lfs_bytes(
     } else {
         data
     };
-    let len = body.len();
-    (
-        StatusCode::OK,
-        [
-            (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
-            (axum::http::header::CONTENT_LENGTH, len.to_string().as_str()),
-        ],
-        crate::http_stream::buffered_body_with_idle(body, idle_secs),
-    )
-        .into_response()
+    let what = format!("LFS object {oid}");
+    match stored_file::send_bytes(content, Some(oid), &what, asked, idle_secs) {
+        Ok(mut response) => {
+            response.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/octet-stream"),
+            );
+            response
+        }
+        Err(error) => AppError::internal(error).into_response(),
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -1072,11 +976,12 @@ async fn write_body_to_file(
     body: Body,
     path: &std::path::Path,
     max_bytes: usize,
+    repo_id: i64,
 ) -> anyhow::Result<rg_core::lfs::receive::SpooledObject> {
     use futures::StreamExt;
 
     let mut spool =
-        rg_core::lfs::receive::ObjectSpool::create(path.to_path_buf(), max_bytes).await?;
+        rg_core::lfs::receive::ObjectSpool::create(path.to_path_buf(), max_bytes, repo_id).await?;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
         // Preserve the typed `axum::Error` as the source. Formatting it here
@@ -1118,6 +1023,7 @@ mod staging_path_tests {
             Body::from("payload"),
             &staged,
             rg_core::lfs::service::LFS_OBJECT_MAX_BYTES,
+            1,
         )
         .await
         .expect_err("staging must fail when the LFS root is not a directory");
@@ -1139,7 +1045,7 @@ mod staging_path_tests {
             Ok::<_, std::io::Error>(Bytes::from_static(b"123")),
             Ok::<_, std::io::Error>(Bytes::from_static(b"45")),
         ]));
-        let error = write_body_to_file(body, &path, 4).await.unwrap_err();
+        let error = write_body_to_file(body, &path, 4, 1).await.unwrap_err();
         let response = lfs_body_error(error).into_response();
 
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -1155,7 +1061,7 @@ mod staging_path_tests {
             Err(std::io::Error::other("connection reset")),
         ]));
 
-        let error = write_body_to_file(body, &path, rg_core::lfs::service::LFS_OBJECT_MAX_BYTES)
+        let error = write_body_to_file(body, &path, rg_core::lfs::service::LFS_OBJECT_MAX_BYTES, 1)
             .await
             .unwrap_err();
         let response = lfs_body_error(error).into_response();
@@ -1198,7 +1104,7 @@ mod staging_path_tests {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("owner.lfs").join("repo").join("abc.zst");
 
-        let response = stream_compressed_lfs_object(missing).await;
+        let response = download(&missing, true).await;
 
         // Opening inside the blocking task committed the `200` first, leaving
         // an aborted body as the only channel for the failure.
@@ -1210,7 +1116,7 @@ mod staging_path_tests {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("owner.lfs").join("repo").join("abc");
 
-        let response = stream_uncompressed_lfs_object(&missing).await;
+        let response = download(&missing, false).await;
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -1227,6 +1133,36 @@ mod staging_path_tests {
 
     const LFS_OBJECT_PAYLOAD: &[u8] = b"lfs-object-payload";
 
+    fn payload_oid() -> String {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(LFS_OBJECT_PAYLOAD))
+    }
+
+    /// The object at `path`, sent the way the handler sends it.
+    async fn download(path: &std::path::Path, compressed: bool) -> axum::response::Response {
+        let file = lfs_file(path.to_path_buf(), &payload_oid(), compressed);
+        let sent = stored_file::CheckedFiles::default()
+            .send(file, &Asked::default(), 5)
+            .await;
+        lfs_download(path, sent)
+    }
+
+    /// The same object, opened, and then impossible to measure.
+    async fn unmeasured(
+        path: &std::path::Path,
+        file: tokio::fs::File,
+    ) -> std::io::Result<axum::response::Response> {
+        stored_file::CheckedFiles::default()
+            .send_opened(
+                file,
+                Err(std::io::Error::other("stale NFS file handle")),
+                lfs_file(path.to_path_buf(), &payload_oid(), false),
+                &Asked::default(),
+                5,
+            )
+            .await
+    }
+
     /// Opening the object and measuring it are two failures, not one. The size
     /// was read as `…map(|m| m.len()).unwrap_or(0)`, so an `fstat` that failed
     /// on the live handle was answered with a plausible zero and the operator
@@ -1236,13 +1172,11 @@ mod staging_path_tests {
         let temp = tempfile::tempdir().unwrap();
         let (path, file) = opened_lfs_object(&temp).await;
 
-        let refusal = uncompressed_lfs_response(
-            &path,
-            file,
-            Err(std::io::Error::other("stale NFS file handle")),
-        )
-        .expect_err("a measurement that failed must not produce a download response");
-        let AppError::InternalError(rendered) = refusal else {
+        let error = unmeasured(&path, file)
+            .await
+            .expect_err("a measurement that failed must not produce a download response");
+        let AppError::InternalError(rendered) = lfs_path_error("LFS object file", &path, &error)
+        else {
             panic!(
                 "failing to measure an open LFS object is the storage's fault, not the client's"
             );
@@ -1262,12 +1196,7 @@ mod staging_path_tests {
         let temp = tempfile::tempdir().unwrap();
         let (path, file) = opened_lfs_object(&temp).await;
 
-        let response = uncompressed_lfs_response(
-            &path,
-            file,
-            Err(std::io::Error::other("stale NFS file handle")),
-        )
-        .unwrap_or_else(|error| error.into_response());
+        let response = lfs_download(&path, unmeasured(&path, file).await);
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_ne!(
@@ -1296,7 +1225,7 @@ mod staging_path_tests {
         let (path, file) = opened_lfs_object(&temp).await;
         drop(file);
 
-        let response = stream_uncompressed_lfs_object(&path).await;
+        let response = download(&path, false).await;
 
         assert_eq!(response.status(), StatusCode::OK);
         let expected = LFS_OBJECT_PAYLOAD.len().to_string();

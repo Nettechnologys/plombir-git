@@ -16,11 +16,10 @@
 //!   out as a directory prefix, see [`cargo_index_prefix`].
 
 use anyhow::{Context, Result};
-use flate2::read::GzDecoder;
-use tar::Archive;
 
 use crate::package_registry::adapter::{ExtractedMetadata, PackageAdapter};
-use crate::package_registry::artifact::{read_manifest_to_string, PackageArtifact};
+use crate::package_registry::artifact::PackageArtifact;
+use crate::package_registry::own_manifest::{read_own_manifest_text, Container, Place};
 
 pub struct CargoAdapter;
 
@@ -34,25 +33,13 @@ impl PackageAdapter for CargoAdapter {
         _filename: &str,
         artifact: &PackageArtifact,
     ) -> Result<ExtractedMetadata, anyhow::Error> {
-        let tar = GzDecoder::new(artifact.reader()?);
-        let mut archive = Archive::new(tar);
-
-        let mut cargo_toml = None;
-
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let path = entry.path()?.to_path_buf();
-
-            // The .crate file contains `{name}-{version}/Cargo.toml`
-            if path.file_name().map(|n| n == "Cargo.toml").unwrap_or(false) {
-                cargo_toml = Some(read_manifest_to_string(&mut entry, "Cargo.toml")?);
-                break;
-            }
-        }
-
-        let toml_str = cargo_toml.ok_or_else(|| {
-            anyhow::anyhow!("invalid .crate file: no Cargo.toml found in archive")
-        })?;
+        // The .crate file contains `{name}-{version}/Cargo.toml`
+        let toml_str = read_own_manifest_text(
+            artifact,
+            Container::TarGz,
+            Place::TopDirectory("Cargo.toml"),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("invalid .crate file: no Cargo.toml found in archive"))?;
 
         // `[package]` fills the package row; the dependency and feature tables
         // go into the sparse index, so the whole document is parsed.
@@ -117,14 +104,6 @@ impl PackageAdapter for CargoAdapter {
     }
 
     fn validate(&self, artifact: &PackageArtifact) -> Result<(), anyhow::Error> {
-        // Check that it's a valid gzip stream. Decompressed into a sink rather
-        // than a buffer: the point is that the stream inflates cleanly to its
-        // end, and keeping the expansion would put a multiple of the artifact
-        // ceiling in heap to learn it.
-        let mut decoder = GzDecoder::new(artifact.reader()?);
-        std::io::copy(&mut decoder, &mut std::io::sink())
-            .map_err(|e| anyhow::anyhow!("invalid .crate file (not valid gzip): {e}"))?;
-
         // Parse the manifest, don't merely find it. `validate` is the only
         // unconditional gate publish runs — `extract_metadata` failing is not
         // fatal when the coordinates arrived as query parameters — so a crate
@@ -731,14 +710,18 @@ pub fn cargo_index_prefix(name: &str) -> Vec<String> {
 /// redirect endpoint of its own; the filename is the one `cargo package`
 /// produces, `{crate}-{version}.crate`.
 ///
-/// `api` is deliberately absent. It is the base for `cargo publish` / `yank` /
-/// `owner`, and Plombir Git serves none of those (publishing goes through
-/// `POST .../packages/cargo/publish`). Advertising an `api` we do not implement
-/// would turn `cargo publish` into an unexplained failure; without the key
-/// Cargo says outright that the registry does not support the command.
-pub fn build_cargo_index_config(base_url: &str, owner: &str, repo: &str) -> serde_json::Value {
+/// `api` is the base for `cargo publish` and `cargo yank`.
+///
+/// `auth_required` is for a private repository: cargo then sends its token with
+/// every request instead of this file alone.
+pub fn build_cargo_index_config(
+    base_url: &str,
+    owner: &str,
+    repo: &str,
+    auth_required: bool,
+) -> serde_json::Value {
     let base = base_url.trim_end_matches('/');
-    serde_json::json!({
+    let mut config = serde_json::json!({
         "dl": format!(
             "{base}/api/v1/repos/{owner}/{repo}/packages/cargo/{{crate}}/{{version}}/{{crate}}-{{version}}.crate",
         ),
@@ -748,7 +731,13 @@ pub fn build_cargo_index_config(base_url: &str, owner: &str, repo: &str) -> serd
         // turns cargo's honest "registry does not support API commands" into a
         // silent 404 (card_5a790cc6ac35).
         "api": format!("{base}/api/v1/repos/{owner}/{repo}/packages/cargo"),
-    })
+    });
+    // Without it cargo signs in for this one file and then asks for the index
+    // entries and the `.crate` files anonymously.
+    if auth_required {
+        config["auth-required"] = serde_json::Value::Bool(true);
+    }
+    config
 }
 
 #[cfg(test)]
@@ -1497,7 +1486,7 @@ version = "1.0.0"
 
     #[test]
     fn index_config_carries_a_substitutable_download_url() {
-        let config = build_cargo_index_config("https://forge.example/", "acme", "tools");
+        let config = build_cargo_index_config("https://forge.example/", "acme", "tools", false);
         let dl = config["dl"].as_str().unwrap();
         assert_eq!(
             dl,
@@ -1512,5 +1501,10 @@ version = "1.0.0"
             config["api"].as_str().unwrap(),
             "https://forge.example/api/v1/repos/acme/tools/packages/cargo"
         );
+        // Said of a public registry, it would refuse everyone without a token.
+        assert_eq!(config.get("auth-required"), None);
+        let private = build_cargo_index_config("https://forge.example/", "acme", "tools", true);
+        assert_eq!(private["auth-required"], true);
+        assert_eq!(private["dl"], config["dl"]);
     }
 }

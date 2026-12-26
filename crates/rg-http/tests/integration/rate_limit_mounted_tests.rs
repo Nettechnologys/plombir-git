@@ -31,14 +31,28 @@ const PASSWORD: &str = "Qz7$wRtm";
 /// test isolates the half it is about: whatever answers 429 can only have come
 /// from the other one.
 async fn spawn_prod_app_with_rate_limits(global_max: u32, auth_max: u32) -> String {
+    spawn_prod_app_with_all_rate_limits(global_max, auth_max, 0, 0).await
+}
+
+/// [`spawn_prod_app_with_rate_limits`] with a budget for anonymous search and
+/// one for registry tokens.
+async fn spawn_prod_app_with_all_rate_limits(
+    global_max: u32,
+    auth_max: u32,
+    search_max: u32,
+    registry_token_max: u32,
+) -> String {
     let (db, dir) = setup_test_db().await;
     let repo_root = dir.path().join("repos");
     std::fs::create_dir_all(&repo_root).expect("create test repo root");
     let state = build_test_app_state(db, repo_root);
-    let app = rg_http::create_router_for_test_with_rate_limits(
+    let limiter = |max| rg_http::rate_limit::RateLimiter::new(max, 60);
+    let app = rg_http::create_router_for_test_with_all_rate_limits(
         state,
-        rg_http::rate_limit::RateLimiter::new(global_max, 60),
-        rg_http::rate_limit::RateLimiter::new(auth_max, 60),
+        limiter(global_max),
+        limiter(auth_max),
+        limiter(search_max),
+        limiter(registry_token_max),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -264,6 +278,88 @@ async fn the_registry_token_endpoint_carries_the_auth_rate_limiter() {
     );
 }
 
+/// Every image of a `docker pull` asks this endpoint for a token, with no
+/// credential or with an access token. Neither is a guess at a password, so
+/// neither spends the budget that stops one: ten pulls a minute used to lock
+/// the address out of the registry and of the web login too
+/// (card_f6487c4558ac).
+#[tokio::test]
+async fn registry_tokens_do_not_spend_the_password_budget() {
+    use base64::Engine as _;
+
+    let base = spawn_prod_app_with_rate_limits(0, 10).await;
+    let client = reqwest::Client::new();
+    let (session, _) = crate::common::register_full(&base, "puller", "puller@example.com").await;
+    let created = client
+        .post(format!("{base}/api/v1/users/tokens"))
+        .bearer_auth(&session)
+        .json(&serde_json::json!({ "name": "docker-cli", "scopes": "repo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let created: serde_json::Value = created.json().await.unwrap();
+    let access_token = created["token"].as_str().unwrap();
+
+    let ask = |credentials: Option<String>| {
+        let mut request = client.get(format!("{base}/v2/auth/token?service=plombir-git"));
+        if let Some(credentials) = credentials {
+            let basic = base64::engine::general_purpose::STANDARD.encode(credentials);
+            request = request.header("authorization", format!("Basic {basic}"));
+        }
+        async move { request.send().await.unwrap() }
+    };
+    for attempt in 1..=50 {
+        let status = ask(None).await.status();
+        assert_eq!(status, 200, "anonymous token {attempt} of 50");
+        let status = ask(Some(format!("puller:{access_token}"))).await.status();
+        assert_eq!(status, 200, "token {attempt} of 50 for an access token");
+    }
+    assert_eq!(
+        failed_login(&client, &base).await,
+        401,
+        "the pulls locked this address out of the web login"
+    );
+
+    // A password is still a guess, whatever it is made to look like: one that
+    // is no live access token spends the budget it shares with the web login.
+    let mut refused = None;
+    for attempt in 1..=10 {
+        let answer = ask(Some(format!("{access_token}x:guess-{attempt}"))).await;
+        if answer.status() == 429 {
+            refused = Some(answer);
+            break;
+        }
+        assert_eq!(answer.status(), 401, "guess {attempt}");
+    }
+    let refused = refused.expect("ten guesses, a login and a registration fit into a budget of 10");
+    let body: serde_json::Value = refused.json().await.expect("the registry's envelope");
+    assert_eq!(body["errors"][0]["code"], "TOOMANYREQUESTS");
+    assert_eq!(failed_login(&client, &base).await, 429);
+
+    // And who is not guessing goes on pulling.
+    assert_eq!(ask(None).await.status(), 200);
+    let status = ask(Some(format!("puller:{access_token}"))).await.status();
+    assert_eq!(status, 200);
+}
+
+/// The endpoint needs no account and every scope is a permission check, so
+/// asking for tokens is bounded as well, apart from the web login.
+#[tokio::test]
+async fn registry_tokens_have_a_budget_of_their_own() {
+    let base = spawn_prod_app_with_all_rate_limits(0, 10, 0, 2).await;
+    let client = reqwest::Client::new();
+    let token = || {
+        client
+            .get(format!("{base}/v2/auth/token?service=plombir-git"))
+            .send()
+    };
+    assert_eq!(token().await.unwrap().status(), 200);
+    assert_eq!(token().await.unwrap().status(), 200);
+    assert_eq!(token().await.unwrap().status(), 429);
+    assert_eq!(failed_login(&client, &base).await, 401);
+}
+
 /// The acceptance of card_0beff149adbd in the shipped numbers: ten reset
 /// requests a minute from one client are answered, the eleventh is not.
 #[tokio::test]
@@ -295,29 +391,7 @@ async fn the_eleventh_reset_request_in_a_window_is_refused() {
 /// credential limiters are off here, so a 429 can only come from this one.
 #[tokio::test]
 async fn anonymous_search_carries_its_own_rate_limiter() {
-    let (db, dir) = setup_test_db().await;
-    let repo_root = dir.path().join("repos");
-    std::fs::create_dir_all(&repo_root).expect("create test repo root");
-    let state = build_test_app_state(db, repo_root);
-    let app = rg_http::create_router_for_test_with_all_rate_limits(
-        state,
-        rg_http::rate_limit::RateLimiter::new(0, 60),
-        rg_http::rate_limit::RateLimiter::new(0, 60),
-        rg_http::rate_limit::RateLimiter::new(2, 60),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _dir = dir;
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
-    wait_for_listener(&addr.to_string()).await;
-    let base = format!("http://{addr}");
+    let base = spawn_prod_app_with_all_rate_limits(0, 0, 2, 0).await;
     let client = reqwest::Client::new();
     let search = format!("{base}/api/v1/search?q=anything");
 
@@ -347,6 +421,51 @@ async fn anonymous_search_carries_its_own_rate_limiter() {
         assert_eq!(
             status, 200,
             "signed-in search {attempt} spends no anonymous budget"
+        );
+    }
+}
+
+/// The seconds a refusal tells its caller to wait.
+fn retry_after(headers: &header::HeaderMap) -> u64 {
+    headers
+        .get(header::RETRY_AFTER)
+        .expect("a rate-limit refusal says when to come back")
+        .to_str()
+        .expect("Retry-After is text")
+        .parse()
+        .expect("Retry-After is a number of seconds")
+}
+
+/// A refused sign-in arrives in the envelope the sign-in page reads, with the
+/// time left in the window; so does every other refusal of a limiter.
+#[tokio::test]
+async fn a_rate_limit_refusal_says_when_to_come_back() {
+    let base = spawn_prod_app_with_rate_limits(0, 1).await;
+    let client = reqwest::Client::new();
+    failed_login(&client, &base).await;
+    let refused = client
+        .post(format!("{base}/api/v1/users/login"))
+        .json(&serde_json::json!({ "login": "nobody", "password": "wrong" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 429);
+    assert!((1..=60).contains(&retry_after(refused.headers())));
+    let body: serde_json::Value = refused.json().await.expect("a JSON envelope");
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
+    assert!(body["error"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("Too many requests")));
+
+    let base = spawn_prod_app_with_rate_limits(1, 0).await;
+    client.get(format!("{base}/health")).send().await.unwrap();
+    for path in ["health", "api/v1/repos", "v2/", "a/b/info/refs"] {
+        let refused = client.get(format!("{base}/{path}")).send().await.unwrap();
+        assert_eq!(refused.status(), 429, "{path}");
+        assert!(
+            (1..=60).contains(&retry_after(refused.headers())),
+            "{path}: {:?}",
+            refused.headers()
         );
     }
 }

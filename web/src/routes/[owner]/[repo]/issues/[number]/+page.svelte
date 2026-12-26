@@ -245,12 +245,18 @@
     try {
       loading = true;
       error = '';
-      const [issueData, commentsData, milestoneData, collaboratorData, repoData] = await Promise.all([
+      const [issueData, commentsData, milestoneData, { repoData, collaboratorData }] = await Promise.all([
         issues.get(expectedOwner, expectedRepo, expectedNumber),
         issues.comments(expectedOwner, expectedRepo, expectedNumber),
         milestones.list(expectedOwner, expectedRepo),
-        collaborators.list(expectedOwner, expectedRepo),
-        repos.get(expectedOwner, expectedRepo),
+        // Who has access is told to those who can write, and only they have an
+        // assignee to pick; anyone else reads the assignee's name off the issue.
+        repos.get(expectedOwner, expectedRepo).then(async (repoData) => ({
+          repoData,
+          collaboratorData: canWriteRepo(repoData?.viewer_permission)
+            ? await collaborators.list(expectedOwner, expectedRepo)
+            : [],
+        })),
       ]);
       if (!issueRequests.owns(claim, owner, repo, number) || !isCurrentRoute(route)) return;
       issue = issueData;

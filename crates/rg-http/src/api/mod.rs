@@ -24,6 +24,7 @@ pub mod clearable;
 pub mod collaborators;
 pub mod commit_signing_keys;
 pub mod deploy_keys;
+pub(crate) mod history_reads;
 pub mod imported_authorship;
 pub mod imports;
 pub mod instance;

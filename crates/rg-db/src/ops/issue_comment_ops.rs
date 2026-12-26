@@ -99,11 +99,33 @@ pub async fn update_body(db: &DatabaseConnection, id: i64, body: &str) -> Result
     find_by_id(db, id).await
 }
 
-/// Delete a comment. `false` when it was already gone.
-pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let deleted = CommentEntity::delete_by_id(id)
-        .exec(db)
-        .await
-        .context("db: delete issue comment")?;
-    Ok(deleted.rows_affected == 1)
+/// Delete a comment. Returns the keys of the files its attachments leave in the
+/// blob storage, or `None` when the comment was already gone.
+pub async fn delete_with_attachments(
+    db: &DatabaseConnection,
+    id: i64,
+) -> Result<Option<Vec<String>>> {
+    crate::contention::retry_transaction("delete issue comment", || async move {
+        let txn = db.begin().await.context("db: begin comment delete")?;
+        let comment = CommentEntity::find_by_id(id)
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .context("db: lock issue comment")?;
+        if comment.is_none() {
+            return Ok(None);
+        }
+        let blob_keys = crate::ops::attachment_ops::delete_all(
+            &txn,
+            crate::ops::attachment_ops::in_issue_comment(id),
+        )
+        .await?;
+        CommentEntity::delete_by_id(id)
+            .exec(&txn)
+            .await
+            .context("db: delete issue comment")?;
+        txn.commit().await.context("db: commit comment delete")?;
+        Ok(Some(blob_keys))
+    })
+    .await
 }

@@ -483,6 +483,95 @@ async fn a_second_run_recognises_the_already_rotated_values() {
     assert_eq!(second.unreadable(), 0, "{second:?}");
 }
 
+/// card_b2924cff888d, on PostgreSQL and MySQL: refused beside a running server,
+/// and once the server is gone every secret moves to the new key.
+#[tokio::test]
+#[ignore = "needs PLOMBIR_GIT_TEST_ROTATION_DATABASE_URL pointing at an empty server database"]
+async fn a_server_database_rotates_once_its_server_is_gone() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_ROTATION_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_ROTATION_DATABASE_URL must be set");
+    assert!(!url.starts_with("sqlite"), "SQLite is covered above");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+        .await
+        .expect("connect to the empty server database");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+    live_instance(&db, OLD_SECRET).await;
+
+    let server = rg_db::server_presence::announce(&db)
+        .await
+        .expect("start a server")
+        .expect("a server database has places");
+    let refused = rekey(&db, OLD_SECRET, NEW_SECRET, false)
+        .await
+        .expect_err("a server runs");
+    assert!(
+        refused.is::<rg_db::server_presence::ShutOut>(),
+        "{refused:#}"
+    );
+    assert!(
+        opens(&stored_totp(&db).await, OLD_SECRET),
+        "a refused rotation must not change anything"
+    );
+
+    // The database notices that the session is gone, but not on the instant.
+    drop(server);
+    let mut attempt = 0;
+    let report = loop {
+        match rekey(&db, OLD_SECRET, NEW_SECRET, false).await {
+            Ok(report) => break report,
+            Err(error) if error.is::<rg_db::server_presence::ShutOut>() && attempt < 50 => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Err(error) => panic!("the rotation after the server is gone: {error:#}"),
+        }
+    };
+    assert_eq!(report.unreadable(), 0, "{report:?}");
+    assert_eq!(column(&report, "ci_secrets.encrypted_value").rewritten, 1);
+    for sealed in [stored_totp(&db).await, stored_webhook_secret(&db).await] {
+        assert!(opens(&sealed, NEW_SECRET));
+        assert!(!opens(&sealed, OLD_SECRET));
+    }
+    verify_encryption_key(&db, NEW_SECRET)
+        .await
+        .expect("the server starts under the new key");
+    rg_db::server_presence::announce(&db)
+        .await
+        .expect("the rotation lets servers in again");
+}
+
+/// An operator whose rotation ends with an error has to know which key opens
+/// the database now. A deferred constraint makes the `COMMIT` itself fail.
+#[tokio::test]
+async fn a_commit_that_failed_leaves_the_old_key_and_says_so() {
+    use sea_orm::ConnectionTrait;
+    let dir = tempfile::tempdir().unwrap();
+    let db = fresh_db(dir.path()).await;
+    live_instance(&db, OLD_SECRET).await;
+    rg_core::auth::key_check::ensure_encryption_key_check(&db, OLD_SECRET)
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "CREATE TABLE commit_outage_parent (id INTEGER PRIMARY KEY); \
+         CREATE TABLE commit_outage (parent_id INTEGER \
+             REFERENCES commit_outage_parent (id) DEFERRABLE INITIALLY DEFERRED); \
+         CREATE TRIGGER commit_outage_of_the_rotation AFTER UPDATE ON encryption_key_check \
+         BEGIN INSERT INTO commit_outage VALUES (1); END;",
+    )
+    .await
+    .expect("install the fault");
+
+    let error = rekey(&db, OLD_SECRET, NEW_SECRET, false)
+        .await
+        .expect_err("the transaction cannot commit");
+    let message = format!("{error:#}");
+    assert!(message.contains("nothing has been changed"), "{message}");
+    assert!(opens(&stored_totp(&db).await, OLD_SECRET));
+    verify_encryption_key(&db, OLD_SECRET)
+        .await
+        .expect("the database is still on the old key");
+}
+
 /// A fresh install has nothing encrypted yet, so there is nothing to rotate and
 /// nothing to complain about.
 #[tokio::test]

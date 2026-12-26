@@ -17,6 +17,7 @@ mod ci_embedded_runner_atomicity;
 mod ci_initial_graph_atomicity;
 mod ci_variables;
 mod decided_reads;
+mod first_write_waits;
 mod identity_keys_not_blank;
 mod issue_label_duplicates;
 mod job_assignment_race;

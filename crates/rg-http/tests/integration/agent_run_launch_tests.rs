@@ -341,7 +341,6 @@ impl Fixture {
             None,
             Some(Some(self.bot.id)),
             None,
-            Some(&self.state.delivery_tracker),
             Some(actor),
             Some(launcher),
         )
@@ -1128,7 +1127,6 @@ impl Fixture {
             None,
             Some(assignee),
             None,
-            Some(&self.state.delivery_tracker),
             Some(self.alice_id),
             Some(&self.state.agent_run_launcher()),
         )
@@ -1339,7 +1337,6 @@ async fn a_fault_between_the_assignment_and_the_queue_loses_no_run() {
                 None,
                 Some(Some(bot_id)),
                 None,
-                Some(&state.delivery_tracker),
                 Some(alice_id),
                 Some(&state.agent_run_launcher()),
             )
@@ -1799,6 +1796,16 @@ impl Fixture {
         path: &str,
         body: serde_json::Value,
     ) -> serde_json::Value {
+        self.answer(token, method, path, body).await.1
+    }
+
+    async fn answer(
+        &self,
+        token: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: serde_json::Value,
+    ) -> (reqwest::StatusCode, serde_json::Value) {
         let response = self
             .http
             .request(method.clone(), format!("{}/api/v1/{path}", self.base))
@@ -1810,19 +1817,29 @@ impl Fixture {
         let status = response.status();
         let text = response.text().await.unwrap();
         assert!(status.is_success(), "{method} {path}: {status} {text}");
-        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+        )
     }
 }
 
-/// Recovery comes by once a minute, and in a minute an agent pushes. So every
-/// route that takes access away asks at once about the runs that rest on it
-/// (card_1a06eda8bb7e).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_route_that_takes_access_away_ends_the_runs_at_once() {
+/// A route that takes access away.
+struct Taking {
+    /// What is given back before it.
+    given_back: Option<(String, serde_json::Value)>,
+    token: String,
+    method: reqwest::Method,
+    path: String,
+    body: serde_json::Value,
+}
+
+/// Carol, who may write to `alice/app` in every way there is, and the routes
+/// that take it from her, in an order in which each still finds something.
+async fn routes_that_take_access_away(f: &Fixture) -> (i64, Vec<Taking>) {
     use reqwest::Method;
     use serde_json::{json, Value};
 
-    let f = fixture().await;
     rg_db::entities::user::Entity::update_many()
         .col_expr(
             rg_db::entities::user::Column::IsAdmin,
@@ -1860,77 +1877,241 @@ async fn every_route_that_takes_access_away_ends_the_runs_at_once() {
     )
     .await;
 
-    // What is given back before the next route, and the route.
     let routes = vec![
         (
             None,
-            f.alice.as_str(),
+            f.alice.clone(),
             Method::PATCH,
             format!("repos/alice/app/collaborators/{grant}"),
             json!({ "permission": "read" }),
         ),
         (
             None,
-            f.alice.as_str(),
+            f.alice.clone(),
             Method::DELETE,
             format!("repos/alice/app/collaborators/{carol_id}"),
             Value::Null,
         ),
         (
             None,
-            f.alice.as_str(),
+            f.alice.clone(),
             Method::DELETE,
             format!("{on_team}/{carol_id}"),
             Value::Null,
         ),
         (
             Some((on_team.clone(), json!({ "username": "carol" }))),
-            f.alice.as_str(),
+            f.alice.clone(),
             Method::DELETE,
             format!("orgs/guild/teams/{team}"),
             Value::Null,
         ),
         (
             None,
-            f.alice.as_str(),
+            f.alice.clone(),
             Method::PATCH,
             format!("orgs/guild/members/{carol_id}"),
             json!({ "role": "member" }),
         ),
         (
             None,
-            f.alice.as_str(),
+            f.alice.clone(),
             Method::DELETE,
             format!("orgs/guild/members/{carol_id}"),
             Value::Null,
         ),
         (
             Some(("orgs/guild/members".to_string(), join)),
-            carol.as_str(),
+            carol.clone(),
             Method::DELETE,
             "orgs/guild/membership".to_string(),
             Value::Null,
         ),
         (
             None,
-            f.alice.as_str(),
+            f.alice.clone(),
             Method::PATCH,
             format!("admin/users/{carol_id}"),
             json!({ "is_active": false }),
         ),
     ];
-    for (given_back, token, method, path, body) in routes {
-        if let Some((path, body)) = given_back {
-            f.send(&f.alice, Method::POST, &path, body).await;
+    let routes = routes
+        .into_iter()
+        .map(|(given_back, token, method, path, body)| Taking {
+            given_back,
+            token,
+            method,
+            path,
+            body,
+        })
+        .collect();
+    (carol_id, routes)
+}
+
+/// Recovery comes by once a minute, and in a minute an agent pushes. So every
+/// route that takes access away asks at once about the runs that rest on it
+/// (card_1a06eda8bb7e).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_route_that_takes_access_away_ends_the_runs_at_once() {
+    let f = fixture().await;
+    let (carol_id, routes) = routes_that_take_access_away(&f).await;
+    for route in routes {
+        if let Some((path, body)) = route.given_back {
+            f.send(&f.alice, reqwest::Method::POST, &path, body).await;
         }
         let run = f.active_run(f.bot.id, carol_id).await;
-        f.send(token, method.clone(), &path, body).await;
+        let (method, path) = (route.method, route.path);
+        let (status, answer) = f
+            .answer(&route.token, method.clone(), &path, route.body)
+            .await;
+        assert_ne!(status, 202, "{method} {path}: {answer}");
+        assert!(
+            answer.get("agent_runs_stopping").is_none(),
+            "{method} {path}: {answer}"
+        );
         let ended = f.run_row(run).await;
         assert_eq!(
             (ended.status.as_str(), ended.active),
             ("cancelled", None),
             "{method} {path} left a run going that rests on what it took away"
         );
+    }
+}
+
+/// card_d00332c52b79: the access is gone and the run could not be stopped. The
+/// route used to answer as if all were done while an agent went on at the word
+/// of somebody who had been removed. It says so now, and the next pass ends the
+/// run, its job and its token with nobody asking again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_that_takes_access_away_says_that_a_run_is_still_going() {
+    use sea_orm::ConnectionTrait as _;
+
+    let f = fixture().await;
+    let (carol_id, routes) = routes_that_take_access_away(&f).await;
+    let recover = || async {
+        rg_core::agent::run::recover(
+            &f.state.db_pools(),
+            &f.state.agent_run_launcher(),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap()
+    };
+    for route in routes {
+        if let Some((path, body)) = route.given_back {
+            f.send(&f.alice, reqwest::Method::POST, &path, body).await;
+        }
+        let run = f.active_run(f.bot.id, carol_id).await;
+        // The end of a run and nothing else: the removal itself goes through.
+        f.db.execute_unprepared(
+            "CREATE TRIGGER refuse_the_end BEFORE UPDATE ON agent_runs \
+             WHEN NEW.status = 'cancelled' \
+             BEGIN SELECT RAISE(ABORT, 'injected: the run could not be ended'); END",
+        )
+        .await
+        .unwrap();
+        let (method, path) = (route.method, route.path);
+        let (status, answer) = f
+            .answer(&route.token, method.clone(), &path, route.body)
+            .await;
+        assert_eq!(status, 202, "{method} {path}: {answer}");
+        assert_eq!(
+            answer["agent_runs_stopping"], true,
+            "{method} {path}: {answer}"
+        );
+        assert_eq!(f.run_row(run).await.active, Some(true), "{method} {path}");
+
+        f.db.execute_unprepared("DROP TRIGGER refuse_the_end")
+            .await
+            .unwrap();
+        assert_eq!(recover().await.ended, 1, "{method} {path}");
+        assert_eq!(f.run_row(run).await.status, "cancelled", "{method} {path}");
+    }
+}
+
+/// The same with a live job and a token, and with a second run of hers: one that
+/// cannot be stopped does not keep the other going.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_cannot_be_stopped_keeps_no_other_going() {
+    use sea_orm::ConnectionTrait as _;
+
+    let f = fixture().await;
+    let (_, carol_id) = f.collaborator("carol", "write").await;
+    let (stuck, attempt, token) = f.launched_with_token(carol_id).await;
+    // Of another bot: one has one run at a time in a repository.
+    let other = f.active_run(f.alice_id, carol_id).await;
+    f.db.execute_unprepared(&format!(
+        "CREATE TRIGGER refuse_the_end BEFORE UPDATE ON agent_runs \
+         WHEN NEW.status = 'cancelled' AND NEW.id = {} \
+         BEGIN SELECT RAISE(ABORT, 'injected: the run could not be ended'); END",
+        stuck.id
+    ))
+    .await
+    .unwrap();
+    let path = format!("repos/alice/app/collaborators/{carol_id}");
+    let (status, answer) = f
+        .answer(
+            &f.alice,
+            reqwest::Method::DELETE,
+            &path,
+            serde_json::Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status.as_u16(), &answer["agent_runs_stopping"]),
+        (202, &serde_json::Value::Bool(true))
+    );
+    assert_eq!(f.run_row(stuck.id).await.active, Some(true));
+    assert_eq!(f.run_row(other).await.status, "cancelled");
+
+    f.db.execute_unprepared("DROP TRIGGER refuse_the_end")
+        .await
+        .unwrap();
+    rg_core::agent::run::recover(
+        &f.state.db_pools(),
+        &f.state.agent_run_launcher(),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.run_row(stuck.id).await.status, "cancelled");
+    assert_eq!(
+        f.pipeline(attempt.pipeline_id.unwrap()).await.status,
+        "canceled"
+    );
+    f.assert_token_dead(&token).await;
+}
+
+/// The owner of a bot who switches its profile off is told the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawing_a_profile_says_that_a_run_is_still_going() {
+    use sea_orm::ConnectionTrait as _;
+
+    for change in ["switched off", "deleted"] {
+        let f = fixture().await;
+        f.assign_in_core(f.alice_id).await;
+        f.db.execute_unprepared(
+            "CREATE TRIGGER refuse_the_end BEFORE UPDATE ON agent_runs \
+             WHEN NEW.status = 'cancelled' \
+             BEGIN SELECT RAISE(ABORT, 'injected: the run could not be ended'); END",
+        )
+        .await
+        .unwrap();
+        let (method, body) = match change {
+            "switched off" => (
+                reqwest::Method::PUT,
+                serde_json::json!({
+                    "enabled": false, "preset": "custom", "image": IMAGE, "command": COMMAND,
+                    "repositories": ["alice/app"],
+                }),
+            ),
+            _ => (reqwest::Method::DELETE, serde_json::Value::Null),
+        };
+        let (status, answer) = f
+            .answer(&f.alice, method, &format!("users/bots/{BOT}/agent"), body)
+            .await;
+        assert_eq!(status, 202, "{change}: {answer}");
+        assert_eq!(answer["agent_runs_stopping"], true, "{change}: {answer}");
     }
 }
 
@@ -2084,7 +2265,6 @@ async fn an_assignment_never_commits_without_its_run() {
         None,
         Some(Some(f.bot.id)),
         None,
-        Some(&f.state.delivery_tracker),
         Some(f.alice_id),
         Some(&f.state.agent_run_launcher()),
     )
@@ -4208,11 +4388,13 @@ async fn a_lost_runner_fails_the_agent_run_instead_of_restarting_it() {
     )
     .await
     .unwrap();
-    for job in [agent_job.id, other_job.id] {
+    // The ordinary job was handed out and never started: one that was would end
+    // too (card_874068a11b6d).
+    for (job, status) in [(agent_job.id, "running"), (other_job.id, "assigned")] {
         rg_db::entities::pipeline_job::Entity::update_many()
             .col_expr(
                 rg_db::entities::pipeline_job::Column::Status,
-                sea_orm::sea_query::Expr::value("running"),
+                sea_orm::sea_query::Expr::value(status),
             )
             .col_expr(
                 rg_db::entities::pipeline_job::Column::RunnerId,
@@ -5177,6 +5359,79 @@ async fn the_bots_owner_reads_every_run_of_it() {
         .await
         .unwrap();
     assert_eq!(stranger.status(), 404);
+}
+
+/// A bot's owner cancels a run of it wherever it works, and `can_cancel` in
+/// their list is that promise: the run spends the owner's model key, so losing
+/// access to the repository must not take the stop button away
+/// (card_e574bdc1b5c0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bots_owner_cancels_a_run_in_a_repository_closed_to_them() {
+    let f = fixture().await;
+    f.assign_in_core(f.alice_id).await;
+    let run = f.runs_by_id().await.remove(0);
+    assert_eq!(run.active, Some(true), "{run:?}");
+
+    // The bot is dave's from here on, and dave cannot read alice/app.
+    let (dave, dave_id) = register_full(&f.base, "dave", "dave@example.test").await;
+    let (erin, _) = register_full(&f.base, "erin", "erin@example.test").await;
+    rg_db::entities::user::ActiveModel {
+        id: sea_orm::ActiveValue::Unchanged(f.bot.id),
+        bot_owner_id: sea_orm::ActiveValue::Set(Some(dave_id)),
+        ..Default::default()
+    }
+    .update(&f.db)
+    .await
+    .unwrap();
+    assert_eq!(f.cancel_through_route(&dave, run.id).await.status(), 404);
+
+    let listed: serde_json::Value = f
+        .http
+        .get(format!("{}/api/v1/users/bots/{BOT}/agent-runs", f.base))
+        .bearer_auth(&dave)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed[0]["id"], run.id);
+    assert_eq!(listed[0]["can_cancel"], true, "{listed}");
+    assert!(listed[0]["repository"].is_null(), "{listed}");
+
+    let cancel = |token: &str, bot: &str, id: i64| {
+        f.http
+            .post(format!(
+                "{}/api/v1/users/bots/{bot}/agent-runs/{id}/cancel",
+                f.base
+            ))
+            .bearer_auth(token)
+            .send()
+    };
+    // Somebody else's bot is no bot, and a run of another bot is no run.
+    let foreign = cancel(&erin, BOT, run.id).await.unwrap();
+    let absent = cancel(&erin, "no-such-bot", run.id).await.unwrap();
+    assert_eq!(foreign.status(), 404);
+    assert_eq!(absent.status(), 404);
+    let created = f
+        .http
+        .post(format!("{}/api/v1/users/bots", f.base))
+        .bearer_auth(&erin)
+        .json(&serde_json::json!({ "username": "erin-agent" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let not_its_run = cancel(&erin, "erin-agent", run.id).await.unwrap();
+    assert_eq!(not_its_run.status(), 404);
+    assert_eq!(f.run_row(run.id).await.active, Some(true));
+
+    let cancelled = cancel(&dave, BOT, run.id).await.unwrap();
+    assert_eq!(cancelled.status(), 200, "{:?}", cancelled.text().await);
+    let row = f.run_row(run.id).await;
+    assert_eq!(row.status, "cancelled");
+    assert_ne!(row.active, Some(true));
+    assert_eq!(cancel(&dave, BOT, run.id).await.unwrap().status(), 409);
 }
 
 // ── The whole cycle (card_bb4fd250261b) ────────────────────────────────────

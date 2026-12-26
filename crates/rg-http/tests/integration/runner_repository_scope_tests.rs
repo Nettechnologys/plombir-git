@@ -506,3 +506,211 @@ async fn rotated_secret_is_masked_from_stored_and_streamed_runner_logs() {
     );
     socket.close(None).await.unwrap();
 }
+
+/// card_87f5f7b8ea29: a poll is a GET that claims a job. In maintenance mode it
+/// went through as a read, while the `start` and `finish` that follow it are
+/// refused as writes — so a runner took a job, ran it, could not report it, and
+/// the job was handed out and run again. No job is handed out now.
+#[tokio::test]
+async fn maintenance_mode_hands_no_job_to_a_runner() {
+    use crate::maintenance_mode_tests::set_maintenance;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let (owner_token, owner_id) =
+        register_full(&base, "scope-owner", "scope-owner@example.com").await;
+    rg_db::ops::user_ops::update_by_id(&db, owner_id, None, None, Some(true), None)
+        .await
+        .expect("promote runner registrar")
+        .expect("runner registrar exists");
+    let repo_id = create_repo(&base, &owner_token, "maintenance-runner").await;
+    let (runner_id, token) = register_runner(
+        &base,
+        &owner_token,
+        "scope-owner/maintenance-runner",
+        "maintenance-runner",
+    )
+    .await;
+    let job_id = pending_job(&db, repo_id, "a").await;
+    let status_of_job = || async {
+        rg_db::ops::pipeline_ops::get_job(&db, job_id)
+            .await
+            .expect("read the job")
+            .expect("the job exists")
+            .status
+    };
+
+    assert_eq!(
+        set_maintenance(&base, &owner_token, true).await.status(),
+        StatusCode::OK
+    );
+    let refused = poll(&base, runner_id, &token, 1).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status_of_job().await, "pending", "the poll claimed the job");
+
+    assert_eq!(
+        set_maintenance(&base, &owner_token, false).await.status(),
+        StatusCode::OK
+    );
+    let served = poll(&base, runner_id, &token, 1).await;
+    assert_eq!(served.status(), StatusCode::OK);
+    let served: serde_json::Value = served.json().await.expect("the job is JSON");
+    assert_eq!(served["job_id"], job_id);
+}
+
+/// card_b0a248453533: a job taken before maintenance mode is finished in it. Its
+/// reports were refused as writes, so the result was lost, the watchdog put the
+/// job back in the queue and it ran a second time. The reports and the artifact
+/// of the job a runner holds pass now, and nothing else a runner sends does.
+#[tokio::test]
+async fn maintenance_mode_takes_the_reports_of_a_job_already_handed_out() {
+    use crate::maintenance_mode_tests::set_maintenance;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let (owner_token, owner_id) =
+        register_full(&base, "scope-owner", "scope-owner@example.com").await;
+    rg_db::ops::user_ops::update_by_id(&db, owner_id, None, None, Some(true), None)
+        .await
+        .expect("promote runner registrar")
+        .expect("runner registrar exists");
+    let repo_id = create_repo(&base, &owner_token, "maintenance-held").await;
+    let repository = "scope-owner/maintenance-held";
+    let (runner_id, token) = register_runner(&base, &owner_token, repository, "holder").await;
+    let (other_id, other_token) = register_runner(&base, &owner_token, repository, "other").await;
+    let job_id = pending_job(&db, repo_id, "a").await;
+    let taken = poll(&base, runner_id, &token, 1).await;
+    assert_eq!(taken.status(), StatusCode::OK);
+    let waiting_id = pending_job(&db, repo_id, "b").await;
+    assert_eq!(
+        set_maintenance(&base, &owner_token, true).await.status(),
+        StatusCode::OK
+    );
+
+    let client = reqwest::Client::new();
+    let send = |method: reqwest::Method, runner: i64, bearer: &str, path: &str, body: &str| {
+        let request = client
+            .request(method, format!("{base}/api/v1/runners/{runner}{path}"))
+            .bearer_auth(bearer)
+            .header("content-type", "application/json")
+            .header("x-job-log-mode", "replace")
+            .body(body.to_string());
+        async move { request.send().await.expect("runner request").status() }
+    };
+    let post = reqwest::Method::POST;
+    let put = reqwest::Method::PUT;
+    let job = format!("/jobs/{job_id}");
+    let finished = r#"{"status":"success","exit_code":0}"#;
+
+    // Another runner's report about this job is refused by its handler, and so
+    // is its artifact.
+    assert_eq!(
+        send(
+            put.clone(),
+            other_id,
+            &other_token,
+            &format!("{job}/artifacts/staging"),
+            "not its job"
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+    for path in ["start", "finish"] {
+        assert_eq!(
+            send(
+                post.clone(),
+                other_id,
+                &other_token,
+                &format!("{job}/{path}"),
+                finished
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            "{path} of a job this runner does not hold"
+        );
+    }
+
+    assert_eq!(
+        send(post.clone(), runner_id, &token, "/heartbeat", "").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(post.clone(), runner_id, &token, &format!("{job}/start"), "").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            post.clone(),
+            runner_id,
+            &token,
+            &format!("{job}/log"),
+            "ran during maintenance"
+        )
+        .await,
+        StatusCode::OK
+    );
+    // The job has no steps, so the handler answers; maintenance does not.
+    assert_eq!(
+        send(
+            post.clone(),
+            runner_id,
+            &token,
+            &format!("{job}/steps/1"),
+            r#"{"status":"running"}"#
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+
+    // A job that succeeded keeps what it built.
+    let staged = client
+        .put(format!(
+            "{base}/api/v1/runners/{runner_id}{job}/artifacts/staging"
+        ))
+        .bearer_auth(&token)
+        .header("content-type", "application/x-tar")
+        .body("built during maintenance")
+        .send()
+        .await
+        .expect("stage the artifact");
+    assert_eq!(staged.status(), StatusCode::CREATED);
+    let staged: serde_json::Value = staged.json().await.expect("staging answer");
+    assert_eq!(
+        send(
+            post.clone(),
+            runner_id,
+            &token,
+            &format!("{job}/artifacts"),
+            &serde_json::json!({ "name": "build", "file_path": staged["file_path"] }).to_string()
+        )
+        .await,
+        StatusCode::CREATED
+    );
+
+    for (method, path) in [
+        (put, format!("{job}/cache?key=k")),
+        (post.clone(), "/deregister".to_string()),
+        (reqwest::Method::GET, "/jobs/poll?timeout=1".to_string()),
+    ] {
+        assert_eq!(
+            send(method, runner_id, &token, &path, "{}").await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path} must stay closed"
+        );
+    }
+
+    assert_eq!(
+        send(post, runner_id, &token, &format!("{job}/finish"), finished).await,
+        StatusCode::OK
+    );
+    let status_of = |id: i64| {
+        let db = db.clone();
+        async move {
+            rg_db::ops::pipeline_ops::get_job(&db, id)
+                .await
+                .expect("read the job")
+                .expect("the job exists")
+                .status
+        }
+    };
+    assert_eq!(status_of(job_id).await, "success");
+    assert_eq!(status_of(waiting_id).await, "pending");
+}

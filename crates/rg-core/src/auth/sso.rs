@@ -65,8 +65,8 @@ impl OidcTransportPolicy {
                 crate::net::HttpOrigin::from_config(value, "plaintext OIDC opt-in origin")?;
             if origin.scheme != "http" {
                 anyhow::bail!(
-                    "plaintext OIDC opt-in origin '{}' must use http",
-                    value.trim()
+                    "{} must use http",
+                    crate::net::name_address("plaintext OIDC opt-in origin", value)
                 );
             }
             origins.insert(origin);
@@ -82,7 +82,7 @@ impl OidcTransportPolicy {
     /// Require HTTPS unless the exact HTTP origin has an operator exception.
     pub fn require_confidential_endpoint(&self, raw: &str, endpoint: &str) -> Result<()> {
         let url = reqwest::Url::parse(raw)
-            .with_context(|| format!("invalid OIDC {endpoint} endpoint '{raw}'"))?;
+            .with_context(|| format!("invalid OIDC {endpoint} endpoint"))?;
         match url.scheme() {
             "https" => Ok(()),
             "http"
@@ -399,8 +399,7 @@ async fn authorize_url(
     // after a literal `?`: Azure AD B2C names its policy in the authorization
     // endpoint itself (`…/authorize?p=b2c_1_signin`), and a second `?` would
     // fold our parameters into the value of `p`.
-    let mut url = reqwest::Url::parse(&base_url)
-        .with_context(|| format!("invalid authorization endpoint '{base_url}'"))?;
+    let mut url = reqwest::Url::parse(&base_url).context("invalid authorization endpoint")?;
     let query = match url.query().filter(|query| !query.is_empty()) {
         Some(existing) => format!("{existing}&{ours}"),
         None => ours,

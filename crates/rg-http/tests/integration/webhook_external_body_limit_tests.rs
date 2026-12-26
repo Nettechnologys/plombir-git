@@ -9,7 +9,9 @@
 //! to serde, for a request whose legitimate size is measured in hundreds of
 //! bytes. The ceiling is declared now, and this is both ends of it.
 
-use crate::common::{create_repo, register_user, spawn_test_app_with_db};
+use crate::common::{
+    create_initialised_repo, latest_commit, register_user, spawn_test_app_with_db,
+};
 
 /// The ceiling `api::webhooks_external::EXTERNAL_CI_WEBHOOK_MAX_BYTES`
 /// declares. Spelled out rather than imported, for the reason
@@ -22,7 +24,7 @@ const EXTERNAL_CI_WEBHOOK_MAX_BYTES: usize = 64 * 1024;
 /// webhook is posted to.
 async fn seed(base: &str, who: &str) -> (String, String) {
     let token = register_user(base, who, &format!("{who}@example.com"), "Qz7$wRtm").await;
-    create_repo(base, &token, &format!("{who}-repo")).await;
+    create_initialised_repo(base, &token, &format!("{who}-repo")).await;
     (
         token,
         format!("{base}/api/v1/repos/{who}/{who}-repo/webhooks/external/ci"),
@@ -33,12 +35,15 @@ async fn seed(base: &str, who: &str) -> (String, String) {
 async fn an_ordinary_commit_status_webhook_still_passes() {
     let (base, _db) = spawn_test_app_with_db().await;
     let (token, url) = seed(&base, "hooklimitok").await;
+    let sha = latest_commit(&base, &token, "hooklimitok/hooklimitok-repo").await;
 
     let response = reqwest::Client::new()
         .post(&url)
         .bearer_auth(&token)
         .header("content-type", "application/json")
-        .body(r#"{"context":"jenkins/pipe","state":"success"}"#)
+        .body(format!(
+            r#"{{"context":"jenkins/pipe","state":"success","sha":"{sha}"}}"#
+        ))
         .send()
         .await
         .unwrap();

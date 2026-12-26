@@ -336,3 +336,159 @@ async fn ssh_push_runs_the_post_push_hooks() {
 
     server.abort();
 }
+
+/// A branch of a repository on the server whose update cannot finish: the lock
+/// file git itself would leave there is held, and the server is configured to
+/// wait for it. A push is then stuck in the publication of its refs, past the
+/// point of no return.
+struct HeldBranch {
+    lock: std::path::PathBuf,
+    packs: std::path::PathBuf,
+}
+
+impl HeldBranch {
+    fn hold(repo: &Path, branch: &str) -> Self {
+        git(
+            &["config", "core.filesRefLockTimeout", "120000"],
+            Some(repo),
+        );
+        let lock = repo.join(format!("refs/heads/{branch}.lock"));
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "").unwrap();
+        Self {
+            lock,
+            packs: repo.join("objects/pack"),
+        }
+    }
+
+    /// Wait until a push is publishing: its pack has left the quarantine, which
+    /// is the step right before the refs.
+    async fn reached(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !std::fs::read_dir(&self.packs)
+            .unwrap()
+            .any(|entry| entry.unwrap().path().extension() == Some("idx".as_ref()))
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the push never reached its refs"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn release(self) {
+        std::fs::remove_file(self.lock).unwrap();
+    }
+}
+
+/// Wait until `branch` of the server's `repo` is at `sha`.
+async fn branch_reaches(repo: &Path, branch: &str, sha: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let refname = format!("refs/heads/{branch}");
+    while git(
+        &["for-each-ref", "--format=%(objectname)", &refname],
+        Some(repo),
+    ) != sha
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the branch never moved"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The SSH twin of
+/// `a_push_that_times_out_while_its_refs_are_written_still_runs_the_hooks` in
+/// `rg-http::push_hook_drain_tests` (card_bad1d1a2ca97).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ssh_push_that_times_out_while_its_refs_are_written_still_runs_the_hooks() {
+    const BUDGET_SECS: u64 = 5;
+
+    let triggered = Arc::new(Mutex::new(Vec::new()));
+    let ci_engine = Arc::new(RecordingCi {
+        triggered: triggered.clone(),
+    });
+    let tracker = rg_core::task_tracker::TaskTracker::new();
+    let delivery_tracker = tracker.clone();
+    let fixture = crate::ssh_failure_semantics_tests::fixture_with(move |config| {
+        config.git_stream_timeout_secs = BUDGET_SECS;
+        config.post_push = Some(Arc::new(rg_core::push_hooks::PostPushContext {
+            repo_root: config.repo_root.clone(),
+            docker_enabled: false,
+            external_runners: false,
+            allow_host_runner: false,
+            jwt_secret: Some("test-secret".to_string()),
+            encryption_key: Some("test-encryption-key".to_string()),
+            smtp_config: None,
+            ci_engine,
+            external_url: None,
+            notifier: None,
+            delivery_tracker,
+            write_pool: None,
+            storage_limits: Default::default(),
+        }));
+    })
+    .await;
+
+    let client = tempfile::tempdir().unwrap();
+    let client_key = client.path().join("client_ed25519");
+    fixture
+        .owner_key
+        .write_openssh_file(&client_key, russh::keys::ssh_key::LineEnding::LF)
+        .unwrap();
+    let worktree = client.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    let identity = ["-c", "user.name=Slow", "-c", "user.email=slow@example.com"];
+    git(&["init", "--initial-branch=main"], Some(&worktree));
+    git(
+        &[&identity[..], &["commit", "--allow-empty", "-m", "slow"]].concat(),
+        Some(&worktree),
+    );
+    let pushed_sha = git(&["rev-parse", "HEAD"], Some(&worktree));
+
+    let bare = fixture.repo_root.join("ssh-failure-owner/private-repo.git");
+    let held = HeldBranch::hold(&bare, "main");
+    let remote = format!(
+        "ssh://git@{}/ssh-failure-owner/private-repo.git",
+        fixture.server.addr()
+    );
+    let ssh_command = format!(
+        "ssh -F /dev/null -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes",
+        client_key.display()
+    );
+    let push = tokio::task::spawn_blocking(move || {
+        rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .unwrap()
+            .run_with_env(
+                &["push", &remote, "main"],
+                Some(&worktree),
+                &[("GIT_SSH_COMMAND", ssh_command.as_str())],
+            )
+            .unwrap()
+            .success()
+    });
+    held.reached().await;
+    tokio::time::sleep(Duration::from_secs(BUDGET_SECS + 1)).await;
+    held.release();
+    branch_reaches(&bare, "main", &pushed_sha).await;
+    let told_ok = push.await.unwrap();
+    assert!(!told_ok, "the budget did not run out: nothing was tested");
+
+    tracker.close();
+    tokio::time::timeout(Duration::from_secs(120), tracker.wait())
+        .await
+        .expect("delivery tracker drained within timeout");
+    assert_eq!(
+        *triggered.lock().unwrap(),
+        vec![TriggeredPipeline {
+            commit_sha: pushed_sha,
+            ref_name: "refs/heads/main".to_string(),
+            trigger_type: "push".to_string(),
+        }],
+        "the branch moved after the timeout and its hooks never ran"
+    );
+    fixture.server.abort();
+}

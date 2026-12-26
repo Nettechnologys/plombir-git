@@ -6,6 +6,38 @@ use sea_orm::*;
 
 use crate::entities::audit_log::{ActiveModel, Column, Entity, Model};
 
+/// The line about a change, for the transaction that makes the change to write.
+///
+/// `rg_core::audit` is the one place that builds the row inside; here it is only
+/// carried to where the transaction is.
+#[derive(Clone, Debug)]
+pub struct AuditEntry(ActiveModel);
+
+impl AuditEntry {
+    pub fn new(row: ActiveModel) -> Self {
+        Self(row)
+    }
+}
+
+/// Write `entry`, if there is one, on the connection of the change it is about.
+///
+/// An error is the caller's to roll back for: the two are one change, and
+/// neither is to be there without the other.
+pub(crate) async fn insert_with(
+    connection: &impl ConnectionTrait,
+    entry: Option<&AuditEntry>,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    if let Some(AuditEntry(row)) = entry {
+        Entity::insert(row.clone())
+            .exec(connection)
+            .await
+            .context("db: write the audit log entry of a change")?;
+    }
+    Ok(())
+}
+
 /// Insert a new audit log entry.
 pub async fn insert(db: &DatabaseConnection, entry: ActiveModel) -> Result<Model, DbErr> {
     Entity::insert(entry).exec_with_returning(db).await

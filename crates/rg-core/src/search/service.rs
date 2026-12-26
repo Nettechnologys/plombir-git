@@ -9,6 +9,9 @@
 //!   - `is:open|closed|merged` — filter issue state (alias)
 //!   - `language:rust` — filter by primary language (future)
 //!
+//! What is left is text: every word has to be found, in any order, and words in
+//! double quotes stand together ([`crate::search::dialect::search_terms`]).
+//!
 //! Example: `q=bug fix repo:owner/repo state:open`
 //!
 //! The actual FTS predicate / ordering is produced per-backend by
@@ -21,7 +24,8 @@ use sea_orm::{
 use serde::Serialize;
 
 use crate::search::dialect::{
-    code_fts_snippet_expr, fts_match, CODE_FTS_COLS, ISSUES_FTS_COLS, REPOS_FTS_COLS, WIKI_FTS_COLS,
+    check_query, code_fts_snippet_expr, contains_text, fts_match, search_terms, FtsMatch,
+    CODE_FTS_COLS, CODE_FTS_TABLE, ISSUES_FTS_COLS, REPOS_FTS_COLS, WIKI_FTS_COLS,
 };
 
 /// A unified search result.
@@ -199,7 +203,13 @@ pub async fn search(
         .min(i64::MAX as u64);
 
     let filters = SearchFilters::parse(raw_query);
-    let raw_text = filters.query.as_str();
+    check_query(&filters.query)?;
+    // A pair of quotes with nothing in it asks for nothing.
+    let raw_text = if search_terms(&filters.query).is_empty() {
+        ""
+    } else {
+        filters.query.as_str()
+    };
 
     match search_type {
         "repos" => Ok((
@@ -488,21 +498,21 @@ fn combine_where(match_pred: &str, filter_clauses: &[String]) -> (String, Vec<Va
 /// Bind values in the order their placeholders appear in the generated SQL:
 /// FTS predicate, ordinary filters, then the repeated FTS ranking expression.
 fn search_params(
-    query_values: &[String],
+    text: &FtsMatch,
     filter_params: &[Value],
-    include_order_value: bool,
+    include_order_values: bool,
 ) -> Vec<Value> {
-    query_values
-        .first()
+    let order_values = if include_order_values {
+        text.order_values.as_slice()
+    } else {
+        &[]
+    };
+    text.values
+        .iter()
         .cloned()
         .map(Value::from)
-        .into_iter()
         .chain(filter_params.iter().cloned())
-        .chain(
-            include_order_value
-                .then(|| query_values.get(1).cloned().map(Value::from))
-                .flatten(),
-        )
+        .chain(order_values.iter().cloned().map(Value::from))
         .collect()
 }
 
@@ -593,13 +603,9 @@ fn repos_parts(
     filter_clauses.push(visibility);
     filter_params.extend(visibility_params);
 
-    let (match_pred, order_clause, query_values) = if raw_query.is_empty() {
-        (String::new(), String::new(), Vec::new())
-    } else {
-        fts_match(backend, "repos_fts", REPOS_FTS_COLS, raw_query)
-    };
+    let text = fts_match(backend, "repos_fts", REPOS_FTS_COLS, raw_query);
 
-    let (where_clause, _) = combine_where(&match_pred, &filter_clauses);
+    let (where_clause, _) = combine_where(&text.predicate, &filter_clauses);
     let joins_sql = if extra_joins.is_empty() {
         String::new()
     } else {
@@ -607,9 +613,9 @@ fn repos_parts(
     };
 
     QueryParts {
-        params: search_params(&query_values, &filter_params, true),
-        count_params: search_params(&query_values, &filter_params, false),
-        order_clause: ordered_by(&order_clause, "r.id"),
+        params: search_params(&text, &filter_params, true),
+        count_params: search_params(&text, &filter_params, false),
+        order_clause: ordered_by(&text.order, "r.id"),
         joins_sql,
         where_clause,
     }
@@ -725,18 +731,14 @@ fn issues_parts(
 
     let all_joins = format!("{}\n{}", common_joins.join("\n"), issue_joins.join("\n"));
 
-    let (match_pred, order_clause, query_values) = if raw_query.is_empty() {
-        (String::new(), String::new(), Vec::new())
-    } else {
-        fts_match(backend, "issues_fts", ISSUES_FTS_COLS, raw_query)
-    };
+    let text = fts_match(backend, "issues_fts", ISSUES_FTS_COLS, raw_query);
 
-    let (where_clause, _) = combine_where(&match_pred, &common_clauses);
+    let (where_clause, _) = combine_where(&text.predicate, &common_clauses);
 
     QueryParts {
-        params: search_params(&query_values, &common_params, true),
-        count_params: search_params(&query_values, &common_params, false),
-        order_clause: ordered_by(&order_clause, "i.id"),
+        params: search_params(&text, &common_params, true),
+        count_params: search_params(&text, &common_params, false),
+        order_clause: ordered_by(&text.order, "i.id"),
         joins_sql: all_joins,
         where_clause,
     }
@@ -855,13 +857,9 @@ fn wiki_parts(
     filter_clauses.push(visibility);
     filter_params.extend(visibility_params);
 
-    let (match_pred, order_clause, query_values) = if raw_query.is_empty() {
-        (String::new(), String::new(), Vec::new())
-    } else {
-        fts_match(backend, "wiki_pages_fts", WIKI_FTS_COLS, raw_query)
-    };
+    let text = fts_match(backend, "wiki_pages_fts", WIKI_FTS_COLS, raw_query);
 
-    let (where_clause, _) = combine_where(&match_pred, &filter_clauses);
+    let (where_clause, _) = combine_where(&text.predicate, &filter_clauses);
     let joins_sql = if extra_joins.is_empty() {
         String::new()
     } else {
@@ -869,9 +867,9 @@ fn wiki_parts(
     };
 
     QueryParts {
-        params: search_params(&query_values, &filter_params, true),
-        count_params: search_params(&query_values, &filter_params, false),
-        order_clause: ordered_by(&order_clause, "w.id"),
+        params: search_params(&text, &filter_params, true),
+        count_params: search_params(&text, &filter_params, false),
+        order_clause: ordered_by(&text.order, "w.id"),
         joins_sql,
         where_clause,
     }
@@ -974,14 +972,31 @@ async fn count_wiki(
     decode_total(&count_rows, "count wiki")
 }
 
-/// A literal substring predicate. SQL parameters carry the query, so `%` and
-/// `_` remain ordinary search characters instead of turning into LIKE globs.
-fn contains_text(backend: DatabaseBackend, column: &str) -> String {
-    match backend {
-        DatabaseBackend::Sqlite => format!("INSTR(LOWER({column}), LOWER(?)) > 0"),
-        DatabaseBackend::Postgres => format!("POSITION(LOWER(?) IN LOWER({column})) > 0"),
-        DatabaseBackend::MySql => format!("LOCATE(LOWER(?), LOWER({column})) > 0"),
-    }
+/// The condition that every term of `text` stands in one of `columns`.
+///
+/// Pull requests and users have no full-text index, so a word is found inside
+/// a longer one here: `log` finds `login`.
+pub(crate) fn contains_every_term(
+    backend: DatabaseBackend,
+    columns: &[&str],
+    text: &str,
+) -> (Vec<String>, Vec<Value>) {
+    let mut params = Vec::new();
+    let clauses = search_terms(text)
+        .iter()
+        .map(|term| {
+            let either: Vec<String> = columns
+                .iter()
+                .map(|column| {
+                    let (condition, value) = contains_text(backend, column, term);
+                    params.push(Value::from(value));
+                    condition
+                })
+                .collect();
+            format!("({})", either.join(" OR "))
+        })
+        .collect();
+    (clauses, params)
 }
 
 fn pull_query(
@@ -1003,14 +1018,9 @@ fn pull_query(
     if filters.label.is_some() {
         clauses.push("1 = 0".to_string());
     }
-    if !text.is_empty() {
-        clauses.push(format!(
-            "({} OR {})",
-            contains_text(backend, "p.title"),
-            contains_text(backend, "p.body")
-        ));
-        params.extend([Value::from(text.to_string()), Value::from(text.to_string())]);
-    }
+    let (terms, term_params) = contains_every_term(backend, &["p.title", "p.body"], text);
+    clauses.extend(terms);
+    params.extend(term_params);
     (clauses.join(" AND "), joins.join("\n"), params)
 }
 
@@ -1093,14 +1103,10 @@ fn users_query(
         clauses.push("u.username = ?".to_string());
         params.push(Value::from(author.clone()));
     }
-    if !text.is_empty() {
-        clauses.push(format!(
-            "({} OR {})",
-            contains_text(backend, "u.username"),
-            contains_text(backend, "u.display_name")
-        ));
-        params.extend([Value::from(text.to_string()), Value::from(text.to_string())]);
-    }
+    let (terms, term_params) =
+        contains_every_term(backend, &["u.username", "u.display_name"], text);
+    clauses.extend(terms);
+    params.extend(term_params);
     (clauses.join(" AND "), params)
 }
 
@@ -1151,24 +1157,25 @@ async fn count_users(db: &DatabaseConnection, text: &str, filters: &SearchFilter
     decode_total(&rows, "count users")
 }
 
-/// A result's line is published only when the literal text occurs in the
-/// indexed file content. A match on path, language or name links to the file.
+/// The line a code result links to: the first with the most of what was asked
+/// for on it. A match on path, language or name links to the file.
 fn content_match_line(content: &str, text: &str) -> Option<u64> {
-    let needle = text.trim_matches('"');
-    if needle.is_empty() {
-        return None;
+    let terms: Vec<String> = search_terms(text)
+        .iter()
+        .map(|term| term.to_lowercase())
+        .collect();
+    let mut best: Option<(usize, u64)> = None;
+    for (number, line) in (1u64..).zip(content.split('\n')) {
+        let line = line.to_lowercase();
+        let found = terms.iter().filter(|term| line.contains(*term)).count();
+        if found > best.map_or(0, |(most, _)| most) {
+            best = Some((found, number));
+            if found == terms.len() {
+                break;
+            }
+        }
     }
-    let byte = content.find(needle).or_else(|| {
-        content
-            .to_ascii_lowercase()
-            .find(&needle.to_ascii_lowercase())
-    })?;
-    Some(
-        1 + content[..byte]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count() as u64,
-    )
+    best.map(|(_, number)| number)
 }
 
 fn code_query(
@@ -1177,11 +1184,7 @@ fn code_query(
     filters: &SearchFilters,
     viewer_id: Option<i64>,
 ) -> (String, String, Vec<Value>, Vec<Value>) {
-    let (match_pred, order, fts_values) = if text.is_empty() {
-        (String::new(), String::new(), Vec::new())
-    } else {
-        fts_match(backend, "code_fts", CODE_FTS_COLS, text)
-    };
+    let found = fts_match(backend, CODE_FTS_TABLE, CODE_FTS_COLS, text);
     let (visibility, visibility_values) = build_visibility_clause("r", viewer_id);
     let mut clauses = vec![
         visibility,
@@ -1189,15 +1192,10 @@ fn code_query(
           (SELECT 1 FROM code_index_snapshots newer WHERE newer.repo_id = r.id)))"
             .to_string(),
     ];
-    if !match_pred.is_empty() {
-        clauses.insert(0, match_pred);
+    if !found.predicate.is_empty() {
+        clauses.insert(0, found.predicate);
     }
-    let mut values = fts_values
-        .first()
-        .cloned()
-        .map(Value::from)
-        .into_iter()
-        .collect::<Vec<_>>();
+    let mut values: Vec<Value> = found.values.into_iter().map(Value::from).collect();
     values.extend(visibility_values);
     if let Some(repo) = &filters.repo {
         if let Some((owner, name)) = repo.split_once('/') {
@@ -1215,10 +1213,8 @@ fn code_query(
         clauses.push("1 = 0".to_string());
     }
     let mut page_values = values.clone();
-    if let Some(rank_value) = fts_values.get(1) {
-        page_values.push(Value::from(rank_value.clone()));
-    }
-    (clauses.join(" AND "), order, values, page_values)
+    page_values.extend(found.order_values.into_iter().map(Value::from));
+    (clauses.join(" AND "), found.order, values, page_values)
 }
 
 fn code_from() -> &'static str {
@@ -1513,6 +1509,12 @@ mod tests {
     fn code_line_tracks_case_insensitive_content_matches() {
         assert_eq!(content_match_line("first\nNeedle here", "needle"), Some(2));
         assert_eq!(content_match_line("first\nNeedle here", "absent"), None);
+        // The words need not stand together, but the line that has them all is
+        // the one to open.
+        let content = "a page\nЗдесь вход\nlogin to the page";
+        assert_eq!(content_match_line(content, "page login"), Some(3));
+        assert_eq!(content_match_line(content, "\"login page\""), None);
+        assert_eq!(content_match_line(content, "ВХОД"), Some(2));
     }
 
     #[tokio::test]
@@ -1593,6 +1595,49 @@ mod tests {
             .expect("wiki search and count");
         assert_eq!(count, 1);
         assert_eq!(wiki[0].repo_owner.as_deref(), Some("acme"));
+    }
+
+    /// card_52a7ff1102ac: every hit of a code search looks its repository up by
+    /// the key it was indexed under. Without an index that is a walk over all
+    /// snapshots per hit, and `/search` answers anybody.
+    #[tokio::test]
+    async fn a_code_search_finds_the_repository_of_a_hit_by_an_index() {
+        let mut options = sea_orm::ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1);
+        let mut db = Database::connect(options)
+            .await
+            .expect("open an in-memory database");
+        rg_db::run_migrations(&db).await.expect("run migrations");
+        let sent: std::sync::Arc<std::sync::Mutex<Vec<Statement>>> = Default::default();
+        let sink = std::sync::Arc::clone(&sent);
+        db.set_metric_callback(move |info| sink.lock().unwrap().push(info.statement.clone()));
+
+        search(&db, "needle", "code", None, 1, 20)
+            .await
+            .expect("anonymous code search");
+        let mut sent = std::mem::take(&mut *sent.lock().unwrap());
+        sent.retain(|statement| statement.sql.contains("code_index_snapshots"));
+        assert_eq!(sent.len(), 2, "the page and its total: {sent:?}");
+
+        for statement in sent {
+            let plan: Vec<String> = db
+                .query_all(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    format!("EXPLAIN QUERY PLAN {}", statement.sql),
+                    statement.values.map(|values| values.0).unwrap_or_default(),
+                ))
+                .await
+                .expect("explain a code search")
+                .iter()
+                .map(|row| row.try_get_by_index::<String>(3).expect("plan detail"))
+                .collect();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("idx_code_index_snapshots_published_key")),
+                "{} walks every snapshot: {plan:#?}",
+                statement.sql
+            );
+        }
     }
 
     /// The decoders are the whole fix, and no caller can reach the branch they

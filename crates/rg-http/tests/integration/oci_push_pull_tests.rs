@@ -1353,6 +1353,126 @@ async fn a_reference_that_is_neither_a_servable_tag_nor_a_verifiable_digest_is_r
     assert_eq!(tags["tags"], serde_json::json!(["v1.0.0"]));
 }
 
+/// card_e5ccf9ab3c21: a layer that cannot be mounted is uploaded instead. The
+/// answer is the one an upload begins with, and the same whether the source has
+/// no such layer, is not there, was renamed, or is somebody else's private
+/// repository that does have it.
+#[tokio::test]
+async fn a_mount_that_cannot_be_made_opens_an_ordinary_upload() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let client = reqwest::Client::new();
+    let (token, _) = register_full(&base, "oci_nomount", "oci_nomount@example.com").await;
+    create_repo(&base, &token, "target-image").await;
+    create_repo(&base, &token, "empty-image").await;
+    create_repo(&base, &token, "old-image").await;
+    let renamed = client
+        .patch(format!("{base}/api/v1/repos/oci_nomount/old-image"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "name": "new-image" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed.status(), 200);
+    let (other, _) = register_full(&base, "oci_private", "oci_private@example.com").await;
+    let created = client
+        .post(format!("{base}/api/v1/repos"))
+        .bearer_auth(&other)
+        .json(&serde_json::json!({ "name": "secret-image", "is_private": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let payload = b"plombir-git-layer-nobody-shares";
+    let digest = push_blob(&base, &other, "oci_private", "secret-image", payload).await;
+
+    for source in [
+        "oci_nomount/empty-image",
+        "oci_nomount/nowhere",
+        "oci_nomount/old-image",
+        "oci_private/secret-image",
+    ] {
+        let opened = mount_blob(
+            &base,
+            &token,
+            "oci_nomount",
+            "target-image",
+            &digest,
+            source,
+        )
+        .await;
+        let (status, headers) = (opened.status(), opened.headers().clone());
+        let body = opened.text().await.unwrap();
+        assert_eq!(status, 202, "{source}: {body}");
+        assert_eq!(body, "", "{source}");
+        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        assert_eq!(header("range"), Some("0-0"), "{source}");
+        let location = header("location").expect("an upload has a Location");
+        assert!(
+            location.starts_with("/v2/oci_nomount/target-image/blobs/uploads/"),
+            "{source}: {location}"
+        );
+        assert_eq!(
+            header("docker-content-digest"),
+            None,
+            "{source}: nothing was mounted"
+        );
+
+        let finish = client
+            .put(format!("{base}{location}"))
+            .query(&[("digest", digest.as_str())])
+            .bearer_auth(&token)
+            .body(payload.to_vec())
+            .send()
+            .await
+            .unwrap();
+        crate::common::assert_blob_push_created(finish, payload.len()).await;
+    }
+}
+
+/// A client that signs in by the challenge asks for what the challenge names. It
+/// names the source of a mount too, which is not asked about again: without a
+/// token for it the layer is uploaded.
+#[tokio::test]
+async fn the_challenge_to_a_mount_names_its_source_as_well() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "oci_asked", "oci_asked@example.com").await;
+    create_repo(&base, &token, "source-image").await;
+    create_repo(&base, &token, "target-image").await;
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let challenge = |from: &'static str| {
+        let url = format!("{base}/v2/oci_asked/target-image/blobs/uploads/");
+        let query = [("mount", digest.clone()), ("from", from.to_string())];
+        async move {
+            let refused = reqwest::Client::new()
+                .post(url)
+                .query(&query)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), 401, "{from}");
+            refused.headers()["www-authenticate"]
+                .to_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    let both = challenge("oci_asked/source-image").await;
+    assert!(
+        both.contains(
+            "scope=\"repository:oci_asked/target-image:push \
+             repository:oci_asked/source-image:pull\""
+        ),
+        "{both}"
+    );
+    // What is no name of a repository does not get into the header.
+    let one = challenge("oci_asked/\",evil=\"x").await;
+    assert!(
+        one.contains("scope=\"repository:oci_asked/target-image:push\"") && !one.contains("evil"),
+        "{one}"
+    );
+}
+
 /// A blob address that is not a digest is the client's mistake on every blob
 /// endpoint — and a blob store that cannot answer is still the registry's.
 ///

@@ -522,3 +522,63 @@ async fn a_protocol_v0_fetch_over_ssh_gets_what_it_lacks_and_never_a_hidden_ref(
     );
     fixture.server.abort();
 }
+
+/// card_5364c569f431, over SSH: a branch an open pull request goes into is not
+/// deleted by a push, and goes once the pull request is closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_an_open_pull_request_goes_into_is_not_deleted_over_ssh() {
+    let fixture = fixture().await;
+    let next = fixture
+        .push(&fixture.owner, &["main:refs/heads/next"])
+        .await;
+    assert!(next.success, "{}", next.output);
+    commit(&fixture.work, "topic.txt", "topic\n");
+    let topic = fixture
+        .push(&fixture.owner, &["main:refs/heads/topic"])
+        .await;
+    assert!(topic.success, "{}", topic.output);
+    let repo_root = fixture.bare.parent().and_then(Path::parent).unwrap();
+    let pr = rg_core::pull_request::create_pr(
+        &fixture.db,
+        repo_root,
+        fixture.repo_id,
+        fixture.owner.id,
+        "Topic".to_string(),
+        None,
+        "topic".to_string(),
+        "next".to_string(),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let refused = fixture.push(&fixture.owner, &[":next"]).await;
+    assert!(!refused.success, "{}", refused.output);
+    assert!(
+        refused
+            .output
+            .contains("branch 'next' is the base of 1 open pull request(s)"),
+        "{}",
+        refused.output
+    );
+    assert!(fixture.served("refs/heads/next").is_some());
+
+    let closed = rg_db::ops::pull_request_ops::change(
+        &fixture.db,
+        pr.id,
+        None,
+        rg_db::entities::pull_request::ActiveModel {
+            state: Set("closed".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(closed);
+    let deleted = fixture.push(&fixture.owner, &[":next"]).await;
+    assert!(deleted.success, "{}", deleted.output);
+    assert_eq!(fixture.served("refs/heads/next"), None);
+    fixture.server.abort();
+}

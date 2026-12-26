@@ -4,6 +4,7 @@ pub mod cron;
 pub mod embedded_runners;
 pub mod log_write_queue;
 pub mod schedule;
+pub mod workspaces;
 
 use anyhow::{Context, Result};
 use sea_orm::{DatabaseConnection, TransactionTrait};
@@ -344,9 +345,15 @@ pub const BUILTIN_CI_VARIABLES: [&str; 16] = rg_process::job_environment::RUNNER
 /// The runner protocol of the step model, for the HTTP layer that hands jobs
 /// out — see [`rg_process::ci_steps::STEPS_PROTOCOL`].
 pub use rg_process::ci_steps::{
-    takes_an_output, COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER, EGRESS_PROTOCOL,
-    JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER, SCOPED_SECRETS_PROTOCOL,
-    SERVICES_PROTOCOL, STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
+    takes_an_output, BUILT_IN_CONDITIONS_PROTOCOL, COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER,
+    EGRESS_PROTOCOL, JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER,
+    SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL, STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
+};
+
+/// How an external runner names its jobs and their attempts, for the HTTP layer
+/// — see [`rg_process::ci_steps::HELD_JOBS_PROTOCOL`].
+pub use rg_process::claimed_job::{
+    parse_held_jobs, ClaimedJob, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER,
 };
 
 /// [`rg_process::ci_steps::ActionStep::using`] of a composite action's step
@@ -378,7 +385,7 @@ pub fn is_builtin_ci_variable(name: &str) -> bool {
 
 /// `github.ref_name` of a ref — `CI_REF_NAME` in its jobs. See
 /// [`rg_process::ci_condition::ref_name_short`].
-pub use rg_process::ci_condition::ref_name_short;
+pub use rg_process::ci_condition::{answered_otherwise_before, ref_name_short};
 
 /// `github.head_ref` and `github.base_ref` of a run — `CI_HEAD_REF` and
 /// `CI_BASE_REF` in its jobs: the branch a pull request comes from and the one
@@ -418,11 +425,10 @@ pub fn pull_request_refs<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobStatus {
     Success,
-    /// Two spellings, both already in the column: the bundled runner reports
-    /// `failure` while the embedded one writes `failed`. Accepting only one of
-    /// them would reject a runner that copied the other, so both parse — and
-    /// each is stored as it arrived, since the readers already treat them alike.
-    Failure,
+    /// Reported as `failed` or as `failure`, which the bundled runner sent for
+    /// as long as it was the only external one. Stored as `failed` either way,
+    /// what the embedded runner writes: a job reads the same whichever runner
+    /// executed it.
     Failed,
     /// The job could not be executed at all (no image, timeout, runner fault),
     /// as opposed to a job that ran and came back non-zero.
@@ -433,7 +439,6 @@ impl JobStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Success => "success",
-            Self::Failure => "failure",
             Self::Failed => "failed",
             Self::Error => "error",
         }
@@ -447,8 +452,7 @@ impl JobStatus {
     pub fn parse_runner_report(status: &str) -> Result<Self> {
         match status {
             "success" => Ok(Self::Success),
-            "failure" => Ok(Self::Failure),
-            "failed" => Ok(Self::Failed),
+            "failed" | "failure" => Ok(Self::Failed),
             "error" => Ok(Self::Error),
             _ => Err(crate::error::invalid_request(
                 "invalid job status: a runner reports one of success, failure, failed, error \
@@ -1139,7 +1143,9 @@ pub trait CiTrigger: Send + Sync {
         Box::pin(async { anyhow::bail!("this CI engine cannot start a withheld push") })
     }
 
-    /// Resume an existing pipeline whose manual job has been released.
+    /// Resume an existing pipeline whose manual job has been released, or whose
+    /// runner is gone. Of a pipeline that has finished, the embedded runner only
+    /// removes what is left: its containers and its workspace.
     fn resume_pipeline<'a>(
         &'a self,
         params: ResumePipelineParams<'a>,

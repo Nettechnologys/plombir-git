@@ -20,6 +20,7 @@ use crate::common::{
 };
 
 struct Fixture {
+    db: rg_db::DatabaseConnection,
     base: String,
     http: reqwest::Client,
     jwt_secret: String,
@@ -28,6 +29,8 @@ struct Fixture {
     live: String,
     /// A PAT of Alice's that she revoked.
     revoked: String,
+    /// A live PAT of Alice's that may not touch repositories.
+    user_only: String,
     _dir: tempfile::TempDir,
 }
 
@@ -57,7 +60,7 @@ async fn fixture() -> Fixture {
     }
 
     let http = reqwest::Client::new();
-    let mint = |name: &'static str| {
+    let mint = |name: &'static str, scopes: &'static str| {
         let http = http.clone();
         let url = format!("{base}/api/v1/users/tokens");
         let session = alice.clone();
@@ -65,7 +68,7 @@ async fn fixture() -> Fixture {
             let minted = http
                 .post(url)
                 .bearer_auth(session)
-                .json(&serde_json::json!({ "name": name, "scopes": "repo" }))
+                .json(&serde_json::json!({ "name": name, "scopes": scopes }))
                 .send()
                 .await
                 .unwrap();
@@ -78,8 +81,9 @@ async fn fixture() -> Fixture {
             )
         }
     };
-    let (_, live) = mint("live").await;
-    let (revoked_id, revoked) = mint("revoked").await;
+    let (_, live) = mint("live", "repo").await;
+    let (revoked_id, revoked) = mint("revoked", "repo").await;
+    let (_, user_only) = mint("user-only", "user").await;
     let deleted = http
         .delete(format!("{base}/api/v1/users/tokens/{revoked_id}"))
         .bearer_auth(&alice)
@@ -89,12 +93,14 @@ async fn fixture() -> Fixture {
     assert!(deleted.status().is_success(), "revoke the token");
 
     Fixture {
+        db,
         base,
         http,
         jwt_secret,
         alice_id,
         live,
         revoked,
+        user_only,
         _dir: dir,
     }
 }
@@ -230,4 +236,54 @@ async fn git_over_http_refuses_a_dead_token_instead_of_serving_it_anonymously() 
         assert_eq!(body, "bad credentials");
         assert_eq!(challenge.as_deref(), Some("Basic realm=\"Plombir Git\""));
     }
+}
+
+/// card_af72b8f5b26b: a live token without the `repo` scope was served as the
+/// anonymous reader: a public repository was read as nobody, and a private one
+/// asked for a password as if the token had never been sent. It is refused, and
+/// told why, before any repository is looked at.
+///
+/// `403`, not `401`: on a `401` git tells its credential helper to forget the
+/// token, and this one is good, only not for this.
+#[tokio::test]
+async fn git_over_http_tells_a_token_without_the_repo_scope_what_it_lacks() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let f = fixture().await;
+    let refs =
+        |repo: &str, service: &str| format!("/alice/{repo}.git/info/refs?service=git-{service}");
+    let mut refusals = Vec::new();
+    for repo in ["open", "secret", "missing"] {
+        for service in ["upload-pack", "receive-pack"] {
+            for credential in [
+                Presented::Basic(&f.user_only),
+                Presented::Bearer(&f.user_only),
+            ] {
+                let (status, body) = f.get(&refs(repo, service), credential).await;
+                assert_eq!(status, 403, "{repo} {service} {credential:?}: {body}");
+                refusals.push(body);
+            }
+        }
+    }
+    assert!(refusals[0].contains("repo"), "no reason: {}", refusals[0]);
+    assert!(
+        refusals.iter().all(|body| *body == refusals[0]),
+        "the refusal says something about the repository: {refusals:?}"
+    );
+
+    // The journal has it, as it has the same refusal on the REST API.
+    let denials = rg_db::entities::audit_log::Entity::find()
+        .filter(rg_db::entities::audit_log::Column::Action.eq("agent.scope_denied"))
+        .all(&f.db)
+        .await
+        .unwrap();
+    assert_eq!(denials.len(), refusals.len());
+
+    // Nobody, and a token that has the scope, are answered as before.
+    let upload = |repo| refs(repo, "upload-pack");
+    assert_eq!(f.get(&upload("open"), Presented::None).await.0, 200);
+    assert_eq!(f.get(&upload("secret"), Presented::None).await.0, 401);
+    let live = Presented::Basic(&f.live);
+    assert_eq!(f.get(&upload("open"), live).await.0, 200);
+    assert_eq!(f.get(&upload("secret"), live).await.0, 200);
 }

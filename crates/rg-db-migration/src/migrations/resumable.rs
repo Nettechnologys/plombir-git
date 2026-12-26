@@ -476,6 +476,13 @@ fn index_shape(statement: &str) -> String {
         .replace(" asc,", ",")
         .replace(" asc)", ")")
         .replace(',', ", ");
+    // PostgreSQL puts the predicate of a partial index in parentheses.
+    let made = match made.split_once(" where(") {
+        Some((columns, predicate)) if predicate.ends_with(')') => {
+            format!("{columns} where {}", &predicate[..predicate.len() - 1])
+        }
+        _ => made,
+    };
     format!("{}{made}", if unique { "UNIQUE " } else { "" })
 }
 
@@ -588,6 +595,10 @@ mod tests {
         assert_eq!(
             index_shape("CREATE UNIQUE INDEX `k` ON `t` (`blob_key` (768))"),
             index_shape("CREATE UNIQUE INDEX k ON t (blob_key(768))"),
+        );
+        assert_eq!(
+            index_shape(r#"CREATE INDEX "p" ON "t" ("a") WHERE "gone" IS NOT NULL"#),
+            index_shape("CREATE INDEX p ON public.t USING btree (a) WHERE (gone IS NOT NULL)"),
         );
         for other in [
             "CREATE INDEX u ON t (a, position)",

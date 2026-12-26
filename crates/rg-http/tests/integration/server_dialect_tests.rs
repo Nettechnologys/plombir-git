@@ -3,8 +3,9 @@
 //! The statements behind these answers were refused by one server backend and
 //! accepted by the others, so the feature was dead on that backend alone while
 //! every test, on SQLite, was green. Each scenario runs on SQLite with the
-//! ordinary suite and on `PLOMBIR_GIT_TEST_DATABASE_URL` in the PostgreSQL and
-//! MySQL smoke jobs.
+//! ordinary suite, and on SQLite, PostgreSQL and MySQL in the
+//! `forge-journeys` job, which passes the server databases in
+//! `PLOMBIR_GIT_TEST_DATABASE_URL`.
 
 use rg_db::ops::pipeline_ops;
 
@@ -717,6 +718,142 @@ async fn branches_in_two_cases(base: &str, owner: &str) {
     .await;
 }
 
+/// Names no reader can tell apart, and MySQL does not either: the same letter in
+/// one code point and in two, and a character that takes no room.
+const LOOK_ALIKES: [(&str, &str); 2] = [
+    ("\u{e9}tude", "e\u{301}tude"),
+    ("release", "rel\u{200b}ease"),
+];
+
+#[tokio::test]
+async fn a_push_to_a_branch_that_looks_the_same_leaves_the_pull_request_alone() {
+    let (db, dir) = crate::common::setup_test_db().await;
+    look_alike_branches(&db, &dir, "lookalike").await;
+}
+
+/// Whoever could push a branch `e` + U+0301 changed what the pull request of
+/// `é` would merge, and stopped its pipelines (card_68c0134891d0).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_push_to_a_branch_that_looks_the_same_leaves_the_pull_request_alone_on_a_server_database()
+{
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (_base, db, dir) = server_app().await;
+    look_alike_branches(&db, &dir, &unique("lookalike")).await;
+}
+
+async fn look_alike_branches(db: &rg_db::DatabaseConnection, dir: &tempfile::TempDir, owner: &str) {
+    use reqwest::Method;
+    use rg_db::entities::pipeline;
+    use rg_db::sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+    use serde_json::json;
+
+    let base = &ci_app(db, dir.path().join("ci-repos")).await;
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let mut wrong: Vec<String> = Vec::new();
+    for (index, (name, double)) in LOOK_ALIKES.into_iter().enumerate() {
+        let project = format!("looks{index}");
+        let repo_id = create_private_repo(base, &token, &project).await;
+        let repo = format!("{base}/api/v1/repos/{owner}/{project}");
+        // No runner takes the jobs, so every pipeline stays as it was started.
+        commit(
+            &repo,
+            &token,
+            "main",
+            ".github/workflows/ci.yml",
+            "name: CI\non: [push, pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    \
+             steps:\n      - run: echo hello\n",
+        )
+        .await;
+        for branch in [name, double] {
+            send(
+                &format!("{repo}/branches"),
+                &token,
+                json!({ "name": branch, "from": "main" }),
+                201,
+            )
+            .await;
+        }
+        // (id, ref, commit, status), compared here rather than by the database.
+        let pipelines = || async {
+            pipeline::Entity::find()
+                .filter(pipeline::Column::RepoId.eq(repo_id))
+                .order_by_asc(pipeline::Column::Id)
+                .all(db)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|run| (run.id, run.ref_name, run.commit_sha, run.status))
+                .collect::<Vec<_>>()
+        };
+        let started = |ref_name: String, sha: String| async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let runs = pipelines().await;
+                if runs.iter().any(|run| run.1 == ref_name && run.2 == sha) {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "no pipeline of {ref_name:?} at {sha}: {runs:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+
+        let reviewed = commit(&repo, &token, name, "good.txt", "reviewed").await;
+        let pull = send(
+            &format!("{repo}/pulls"),
+            &token,
+            json!({ "title": "reviewed", "head": name, "base": "main" }),
+            201,
+        )
+        .await;
+        let number = pull["number"].as_i64().unwrap();
+        let pull = format!("{repo}/pulls/{number}");
+        let (branch_ref, pull_ref) = (
+            format!("refs/heads/{name}"),
+            format!("refs/pull/{number}/head"),
+        );
+        started(branch_ref.clone(), reviewed.clone()).await;
+        started(pull_ref.clone(), reviewed.clone()).await;
+        let of_the_pull = || async {
+            let mut runs = pipelines().await;
+            runs.retain(|run| run.1 == branch_ref || run.1 == pull_ref);
+            runs
+        };
+        let before = of_the_pull().await;
+
+        // The other branch is pushed to, and then deleted.
+        let evil = commit(&repo, &token, double, "evil.txt", "unreviewed").await;
+        started(format!("refs/heads/{double}"), evil).await;
+        let mut url = reqwest::Url::parse(&format!("{repo}/branches")).unwrap();
+        url.path_segments_mut().unwrap().push(double);
+        let (status, body) = api(Method::DELETE, url.to_string(), &token, None).await;
+        assert!((200..300).contains(&status), "{status} {body}");
+        // What a push sets off outlives its answer.
+        for _ in 0..30 {
+            let head = read(&pull, &token).await["head_sha"].clone();
+            if head != reviewed.as_str() {
+                wrong.push(format!(
+                    "a push to {double:?} moved the pull request of {name:?} to {head}"
+                ));
+                break;
+            }
+            let after = of_the_pull().await;
+            if after != before {
+                wrong.push(format!(
+                    "a push to {double:?} changed the pipelines of {name:?} from {before:?} \
+                     to {after:?}"
+                ));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[tokio::test]
 async fn the_code_index_keeps_files_that_differ_in_case() {
     let (base, _db) = spawn_test_app_with_db().await;
@@ -771,6 +908,201 @@ async fn files_in_two_cases_are_indexed(base: &str, owner: &str) {
     );
 }
 
+#[tokio::test]
+async fn a_far_date_is_kept_and_an_impossible_one_is_refused() {
+    let (base, db) = spawn_test_app_with_db().await;
+    far_dates(&base, &db, "fardates").await;
+}
+
+/// MySQL's `TIMESTAMP` ends in January 2038 and begins in 1970: a token that
+/// expires in 2040 and a milestone due then were a 500 (card_92825dac99b1).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_far_date_is_kept_and_an_impossible_one_is_refused_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, db, _dir) = server_app().await;
+    far_dates(&base, &db, &unique("fardates")).await;
+}
+
+/// The moment an answer names.
+fn moment(value: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
+    value
+        .as_str()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("not a moment: {value}"))
+}
+
+async fn far_dates(base: &str, db: &rg_db::DatabaseConnection, owner: &str) {
+    use reqwest::Method;
+    use serde_json::json;
+
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let repo_id = create_private_repo(base, &token, "dates").await;
+    let api_root = format!("{base}/api/v1");
+    let repo = format!("{api_root}/repos/{owner}/dates");
+    let bot = format!("{owner}-bot");
+    let (status, body) = api(
+        Method::POST,
+        format!("{api_root}/users/bots"),
+        &token,
+        Some(json!({ "username": bot, "display_name": "A bot" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    // Every place that keeps a date the client names, and the date's field.
+    let kept = [
+        (format!("{api_root}/users/tokens"), "name", "expires_at"),
+        (
+            format!("{api_root}/users/bots/{bot}/tokens"),
+            "name",
+            "expires_at",
+        ),
+        (format!("{repo}/milestones"), "title", "due_date"),
+    ];
+
+    for date in [
+        "1960-01-01T00:00:00Z",
+        "2040-01-01T00:00:00Z",
+        "9999-12-31T23:59:59.999999Z",
+    ] {
+        for (url, name, field) in &kept {
+            let sent = json!({ *name: format!("until {date}"), *field: date });
+            let (status, body) = api(Method::POST, url.clone(), &token, Some(sent)).await;
+            if *field == "expires_at" && date.starts_with("1960") {
+                // A token is not made to be dead from the start.
+                assert_eq!(status, 400, "{url} {date}: {body}");
+                continue;
+            }
+            assert_eq!(status, 201, "{url} {date}: {body}");
+            let (status, listed) = api(Method::GET, url.clone(), &token, None).await;
+            assert_eq!(status, 200, "{listed}");
+            let listed = listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == body["id"])
+                .unwrap_or_else(|| panic!("{url} {date}: not listed"));
+            assert_eq!(moment(&listed[*field]), moment(&json!(date)), "{url}");
+        }
+    }
+
+    // A milestone's date is changed as well as given.
+    let (_, milestones) = api(Method::GET, format!("{repo}/milestones"), &token, None).await;
+    let milestone = format!("{repo}/milestones/{}", milestones[0]["id"]);
+    let (status, body) = api(
+        Method::PATCH,
+        milestone.clone(),
+        &token,
+        Some(json!({ "due_date": "2041-02-03T04:05:06Z" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        moment(&body["due_date"]),
+        moment(&json!("2041-02-03T04:05:06Z"))
+    );
+
+    // Outside the years a database keeps: past 9999 in UTC, and before 1000.
+    let mut wrong = Vec::new();
+    for date in ["9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00Z"] {
+        let mut asked = Vec::new();
+        for (url, name, field) in &kept {
+            asked.push((
+                Method::POST,
+                url.clone(),
+                json!({ *name: "impossible", *field: date }),
+            ));
+        }
+        asked.push((
+            Method::PATCH,
+            milestone.clone(),
+            json!({ "due_date": date }),
+        ));
+        for (method, url, sent) in asked {
+            let (status, body) = api(method.clone(), url.clone(), &token, Some(sent)).await;
+            if status != 400 {
+                wrong.push(format!("{method} {url} {date} -> {status} {body}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // What the server counts from now by days a repository sets: in 2028 the
+    // ten years an artifact may be kept end after January 2038.
+    let twenty_years = 20 * 365;
+    let far = moment(&json!("2040-01-01T00:00:00Z"));
+    let entry = rg_db::ops::ci_retention_ops::upsert_cache_entry(
+        db,
+        repo_id,
+        "far",
+        "cache/far",
+        1,
+        None,
+        twenty_years,
+    )
+    .await
+    .unwrap();
+    assert!(entry.expires_at > far, "{}", entry.expires_at);
+    let pipeline = pipeline_ops::create_pipeline(
+        db,
+        repo_id,
+        "1234567890123456789012345678901234567890",
+        "refs/heads/main",
+        "manual",
+        None,
+    )
+    .await
+    .unwrap();
+    let stage = pipeline_ops::create_stage(db, pipeline.id, "build", 0)
+        .await
+        .unwrap();
+    let job = pipeline_ops::create_job(
+        db, stage.id, "build", "true", None, None, None, None, None, None, false, None, None, None,
+    )
+    .await
+    .unwrap();
+    let artifact = rg_db::ops::artifact_ops::create_artifact(
+        db,
+        job.id,
+        "far",
+        "artifacts/far",
+        1,
+        Some("a".repeat(64)),
+        Some(rg_db::ops::ci_retention_ops::expires_after(twenty_years)),
+    )
+    .await
+    .unwrap();
+    assert!(artifact.expires_at.unwrap() > far);
+}
+
+/// The next turn of a mirror is now and its interval, and an interval without
+/// end is not a date: the request was cut off by a panic (card_92825dac99b1).
+#[tokio::test]
+async fn a_mirror_interval_past_a_year_is_refused() {
+    use reqwest::Method;
+    use serde_json::json;
+
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "intervals", "intervals@example.com").await;
+    create_private_repo(&base, &token, "mirrored").await;
+    let repo = format!("{base}/api/v1/repos/intervals/mirrored");
+    for seconds in [13 * 365 * 24 * 60 * 60, i64::MAX] {
+        for kind in ["mirror", "push_mirrors"] {
+            let (status, body) = api(
+                Method::POST,
+                format!("{repo}/{kind}"),
+                &token,
+                Some(json!({
+                    "url": "https://example.com/octocat/hello.git",
+                    "sync_interval_seconds": seconds,
+                })),
+            )
+            .await;
+            assert_eq!(status, 400, "{kind} {seconds}: {body}");
+        }
+    }
+}
+
 /// A package is published to the repository of the very name, on MySQL too, and
 /// its files lie under that name: moving or deleting the repository goes by it
 /// (card_41c9b9bc7f38).
@@ -807,4 +1139,693 @@ async fn a_package_is_stored_under_the_repositorys_own_name() {
         stored.len() == 1 && stored[0].starts_with(&own),
         "{stored:?} is not under {own}"
     );
+}
+
+/// Files published under another spelling before the server went by the
+/// repository's own name are brought home at the start, so that a rename takes
+/// them along and a deletion leaves nothing (card_41c9b9bc7f38).
+#[tokio::test]
+async fn a_file_stored_under_another_spelling_is_brought_home() {
+    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    a_file_is_brought_home(&base, &db, &repo_root, "homeowner").await;
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_file_stored_under_another_spelling_is_brought_home_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, db, dir) = server_app().await;
+    a_file_is_brought_home(&base, &db, &dir.path().join("repos"), &unique("home")).await;
+}
+
+async fn a_file_is_brought_home(
+    base: &str,
+    db: &rg_db::DatabaseConnection,
+    repo_root: &std::path::Path,
+    owner: &str,
+) {
+    use sea_orm::ConnectionTrait as _;
+
+    const BYTES: &str = "the bytes of the tool";
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let repo_id = create_private_repo(base, &token, "MyRepo").await;
+    let client = reqwest::Client::new();
+    let repo = |name: &str| format!("{base}/api/v1/repos/{owner}/{name}");
+    let published = client
+        .post(format!(
+            "{}/packages/generic/publish?name=tool&version=1.0.0",
+            repo("MyRepo")
+        ))
+        .bearer_auth(&token)
+        .header(
+            reqwest::header::CONTENT_DISPOSITION,
+            "attachment; filename=\"tool.bin\"",
+        )
+        .body(BYTES)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(published.status(), 201);
+
+    // As the server wrote it when the request said `myrepo`.
+    let recorded = || async {
+        let paths = rg_db::ops::package_file_ops::list_storage_paths_by_repo(db, repo_id).await;
+        let mut paths = paths.unwrap();
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        paths.remove(0)
+    };
+    let own = recorded().await;
+    let variant = own.replace("/MyRepo/", "/myrepo/");
+    assert_ne!(own, variant);
+    let packages = repo_root.join("packages").join(owner);
+    std::fs::rename(packages.join("MyRepo"), packages.join("myrepo")).unwrap();
+    db.execute(sea_orm::Statement::from_string(
+        db.get_database_backend(),
+        format!("UPDATE package_files SET storage_path = '{variant}' WHERE storage_path = '{own}'"),
+    ))
+    .await
+    .unwrap();
+
+    let storage = rg_core::blob_storage::LocalBlobStorage::new(repo_root);
+    let report =
+        rg_core::package_registry::namespace::repoint_moved_files(db, &storage, repo_root).await;
+    assert_eq!(recorded().await, own, "{report:?}");
+
+    let (status, body) = api(
+        reqwest::Method::PATCH,
+        repo("MyRepo"),
+        &token,
+        Some(serde_json::json!({ "name": "Renamed" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let downloaded = client
+        .get(format!(
+            "{}/packages/generic/tool/1.0.0/tool.bin",
+            repo("Renamed")
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.status(), 200, "the package was lost on the way");
+    assert_eq!(downloaded.text().await.unwrap(), BYTES);
+
+    let (status, body) = api(reqwest::Method::DELETE, repo("Renamed"), &token, None).await;
+    assert!((200..300).contains(&status), "{status} {body}");
+    let mut left = Vec::new();
+    let mut folders = vec![repo_root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if std::fs::read(&path).unwrap() == BYTES.as_bytes() {
+                left.push(path);
+            }
+        }
+    }
+    assert!(left.is_empty(), "deleted, and still there: {left:?}");
+}
+
+// ── Whole journeys ──────────────────────────────────────────────────────────
+//
+// What a person does on a forge, start to end, on every database: a feature
+// that one backend refuses outright fails here, whichever statement it is
+// (card_e3f080a1e030). `a_comment_reaches_the_people_in_the_thread` above is
+// the first of them.
+
+/// Ask `url` with `token` and answer the body of the `200` it must give.
+async fn read(url: &str, token: &str) -> serde_json::Value {
+    let (status, body) = api(reqwest::Method::GET, url.to_string(), token, None).await;
+    assert_eq!(status, 200, "GET {url}: {body}");
+    body
+}
+
+/// Send `body` to `url` and answer the body of the reply, whose status must be
+/// `expected`.
+async fn send(url: &str, token: &str, body: serde_json::Value, expected: u16) -> serde_json::Value {
+    let (status, answer) = api(reqwest::Method::POST, url.to_string(), token, Some(body)).await;
+    assert_eq!(status, expected, "POST {url}: {answer}");
+    answer
+}
+
+/// Give `name` the rights of `permission` on `repo`.
+async fn invite(repo: &str, token: &str, name: &str, permission: &str) {
+    let (status, body) = api(
+        reqwest::Method::POST,
+        format!("{repo}/collaborators"),
+        token,
+        Some(serde_json::json!({ "username": name, "permission": permission })),
+    )
+    .await;
+    assert!(status == 200 || status == 201, "{status} {body}");
+}
+
+#[tokio::test]
+async fn a_pull_request_is_opened_reviewed_and_merged() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    pull_request_to_merge(&base, "mergeowner", "mergeauthor").await;
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_pull_request_is_opened_reviewed_and_merged_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, _db, _dir) = server_app().await;
+    pull_request_to_merge(&base, &unique("mowner"), &unique("mauthor")).await;
+}
+
+async fn pull_request_to_merge(base: &str, owner: &str, author: &str) {
+    use serde_json::json;
+
+    let (owner_token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let (author_token, _) = register_full(base, author, &format!("{author}@example.com")).await;
+    create_private_repo(base, &owner_token, "code").await;
+    let repo = format!("{base}/api/v1/repos/{owner}/code");
+    commit(&repo, &owner_token, "main", "base.txt", "base").await;
+    invite(&repo, &owner_token, author, "write").await;
+    send(
+        &format!("{repo}/branches"),
+        &author_token,
+        json!({ "name": "feature", "from": "main" }),
+        201,
+    )
+    .await;
+    let head = commit(
+        &repo,
+        &author_token,
+        "feature",
+        "feature.txt",
+        "merged text",
+    )
+    .await;
+    let pull = send(
+        &format!("{repo}/pulls"),
+        &author_token,
+        json!({ "title": "A feature", "body": "What it does", "head": "feature", "base": "main" }),
+        201,
+    )
+    .await;
+    assert_eq!(pull["head_sha"], head.as_str(), "{pull}");
+    let pull = format!("{repo}/pulls/{}", pull["number"].as_i64().unwrap());
+
+    // The owner approves it, and the author hears of it.
+    send(
+        &format!("{pull}/reviews"),
+        &owner_token,
+        json!({ "action": "approve", "body": "Looks right" }),
+        201,
+    )
+    .await;
+    eventually(
+        &format!("{base}/api/v1/notifications?per_page=100"),
+        &author_token,
+        "the notification about the review",
+        |body| {
+            body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note["subject_type"] == "pull_request")
+        },
+    )
+    .await;
+
+    let (status, merged) = api(
+        reqwest::Method::POST,
+        format!("{pull}/merge"),
+        &owner_token,
+        Some(json!({ "strategy": "merge" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{merged}");
+    let settled = read(&pull, &author_token).await;
+    assert_eq!(settled["state"], "merged", "{settled}");
+    let file = read(&format!("{repo}/blob/feature.txt?ref=main"), &author_token).await;
+    assert!(
+        file.to_string().contains("merged text"),
+        "the merge put the branch into `main`: {file}"
+    );
+    let listed = read(&format!("{repo}/pulls?state=merged"), &author_token).await;
+    assert!(
+        listed.to_string().contains("A feature"),
+        "the list of merged pull requests: {listed}"
+    );
+}
+
+#[tokio::test]
+async fn a_push_runs_a_pipeline_whose_log_is_read_back() {
+    let (db, dir) = crate::common::setup_test_db().await;
+    push_to_log(&db, &dir, "pipelineowner").await;
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_push_runs_a_pipeline_whose_log_is_read_back_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (_base, db, dir) = server_app().await;
+    push_to_log(&db, &dir, &unique("ciowner")).await;
+}
+
+/// The app with the engine production runs, for work a separate runner takes.
+async fn ci_app(db: &rg_db::DatabaseConnection, repo_root: std::path::PathBuf) -> String {
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let mut state = crate::common::build_test_app_state_with(
+        db.clone(),
+        repo_root,
+        StateOverrides {
+            ci_engine: Some(std::sync::Arc::new(rg_ci::CiEngine::new())),
+            ..StateOverrides::default()
+        },
+    );
+    state.external_runners = true;
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    crate::common::wait_for_listener(&addr.to_string()).await;
+    format!("http://{addr}")
+}
+
+async fn push_to_log(db: &rg_db::DatabaseConnection, dir: &tempfile::TempDir, owner: &str) {
+    use serde_json::json;
+
+    let base = &ci_app(db, dir.path().join("ci-repos")).await;
+    let (token, owner_id) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    // Runners are registered by an administrator of the instance.
+    rg_db::ops::user_ops::update_by_id(db, owner_id, None, None, Some(true), None)
+        .await
+        .unwrap()
+        .unwrap();
+    create_private_repo(base, &token, "ci").await;
+    let repo = format!("{base}/api/v1/repos/{owner}/ci");
+    let runner = send(
+        &format!("{base}/api/v1/runners/register"),
+        &token,
+        json!({
+            "repository": format!("{owner}/ci"),
+            "name": "journey",
+            "labels": ["ubuntu-latest"],
+        }),
+        201,
+    )
+    .await;
+    let runner_token = runner["token"].as_str().unwrap().to_owned();
+    let jobs = format!(
+        "{base}/api/v1/runners/{}/jobs",
+        runner["id"].as_i64().unwrap()
+    );
+
+    let sha = commit(
+        &repo,
+        &token,
+        "main",
+        ".github/workflows/ci.yml",
+        "name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      \
+         - name: Say hello\n        run: echo hello\n",
+    )
+    .await;
+
+    // The runner's half: take the job, report its step, send its log, finish.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let job = loop {
+        let answer = reqwest::Client::new()
+            .get(format!("{jobs}/poll?timeout=1"))
+            .bearer_auth(&runner_token)
+            .header(
+                rg_core::ci::RUNNER_PROTOCOL_HEADER,
+                rg_core::ci::SCOPED_SECRETS_PROTOCOL,
+            )
+            .send()
+            .await
+            .unwrap();
+        let status = answer.status().as_u16();
+        let body = answer.text().await.unwrap();
+        assert!(status == 200 || status == 204, "poll: {status} {body}");
+        if let Ok(job) = serde_json::from_str::<serde_json::Value>(&body) {
+            if job["job_id"].is_i64() {
+                break job;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the push started no job a runner could take: {}",
+            read(&format!("{repo}/pipelines"), &token).await
+        );
+    };
+    let pipeline = format!("{repo}/pipelines/{}", job["pipeline_id"]);
+    let job_id = job["job_id"].as_i64().unwrap();
+    let job = format!("{jobs}/{job_id}");
+    let written = "hello wörld\n終 done\n";
+    send(&format!("{job}/start"), &runner_token, json!({}), 200).await;
+    for report in [
+        json!({ "status": "running" }),
+        json!({
+            "status": "success", "conclusion": "success", "exit_code": 0, "log": written,
+        }),
+    ] {
+        send(&format!("{job}/steps/1"), &runner_token, report, 200).await;
+    }
+    let sent = reqwest::Client::new()
+        .post(format!("{job}/log"))
+        .bearer_auth(&runner_token)
+        .header("x-job-log-mode", "replace")
+        .body(written)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), 200, "{}", sent.text().await.unwrap());
+    send(
+        &format!("{job}/finish"),
+        &runner_token,
+        json!({ "status": "success", "exit_code": 0 }),
+        200,
+    )
+    .await;
+
+    // The person's half: the list, the run, its log and the step's own.
+    let listed = read(&format!("{repo}/pipelines"), &token).await;
+    assert_eq!(listed["data"][0]["commit_sha"], sha.as_str(), "{listed}");
+    assert_eq!(listed["data"][0]["trigger_type"], "push", "{listed}");
+    let run = read(&pipeline, &token).await;
+    assert_eq!(run["pipeline"]["status"], "success", "{run}");
+    let shown = &run["stages"][0]["jobs"][0];
+    assert_eq!(shown["status"], "success", "{run}");
+    assert_eq!(shown["steps"][0]["status"], "success", "{run}");
+    let log = format!("{pipeline}/jobs/{job_id}/log");
+    let whole = read(&log, &token).await;
+    assert!(
+        whole["content"].as_str().unwrap().contains("hello wörld"),
+        "{whole}"
+    );
+    // Cut by characters, wherever the letters of several bytes fall.
+    let page = read(&format!("{log}?offset=6&limit=5"), &token).await;
+    assert_eq!(page["content"], "wörld", "{page}");
+    let step = read(&format!("{pipeline}/jobs/{job_id}/steps/1/log"), &token).await;
+    assert!(
+        step["content"].as_str().unwrap().contains("終 done"),
+        "{step}"
+    );
+}
+
+#[tokio::test]
+async fn search_finds_what_was_just_written() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    search_finds_everything(&base, "searchowner", "searchguest").await;
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn search_finds_what_was_just_written_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, _db, _dir) = server_app().await;
+    search_finds_everything(&base, &unique("sowner"), &unique("sguest")).await;
+}
+
+async fn search_finds_everything(base: &str, owner: &str, guest: &str) {
+    use serde_json::json;
+
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let (guest_token, _) = register_full(base, guest, &format!("{guest}@example.com")).await;
+    // A word of this run alone: the server database keeps the earlier ones.
+    let word = unique("needle");
+    send(
+        &format!("{base}/api/v1/repos"),
+        &token,
+        json!({ "name": "haystack", "description": format!("holds {word}"), "is_private": true }),
+        201,
+    )
+    .await;
+    let repo = format!("{base}/api/v1/repos/{owner}/haystack");
+    commit(&repo, &token, "main", "base.txt", "base").await;
+    send(
+        &format!("{repo}/issues"),
+        &token,
+        json!({ "title": format!("Lost the {word}"), "body": "in the hay" }),
+        201,
+    )
+    .await;
+    send(
+        &format!("{repo}/wiki"),
+        &token,
+        json!({ "title": "Finding it", "content": format!("Look for {word} first") }),
+        201,
+    )
+    .await;
+    send(
+        &format!("{repo}/branches"),
+        &token,
+        json!({ "name": "feature", "from": "main" }),
+        201,
+    )
+    .await;
+    commit(&repo, &token, "feature", "more.txt", "more").await;
+    send(
+        &format!("{repo}/pulls"),
+        &token,
+        json!({ "title": format!("Find {word}"), "head": "feature", "base": "main" }),
+        201,
+    )
+    .await;
+
+    let mut missed = Vec::new();
+    for (kind, result_type) in [
+        ("repos", "repo"),
+        ("issues", "issue"),
+        ("wiki", "wiki"),
+        ("pulls", "pull"),
+        ("all", "issue"),
+    ] {
+        let url = format!("{base}/api/v1/search?q={word}&type={kind}");
+        let (status, found) = api(reqwest::Method::GET, url.clone(), &token, None).await;
+        let hit = found["results"].as_array().is_some_and(|results| {
+            results
+                .iter()
+                .any(|hit| hit["result_type"] == result_type && hit["repo_name"] == "haystack")
+        });
+        if status != 200 || !hit {
+            missed.push(format!("{kind} -> {status} {found}"));
+        }
+        // The repository is private: another account finds nothing in it.
+        let (status, found) = api(reqwest::Method::GET, url, &guest_token, None).await;
+        if status != 200 || found["total"] != 0 {
+            missed.push(format!("{kind} as a stranger -> {status} {found}"));
+        }
+    }
+    let url = format!("{base}/api/v1/search?q={guest}&type=users");
+    let (status, found) = api(reqwest::Method::GET, url, &token, None).await;
+    if status != 200 || found["results"][0]["title"] != guest {
+        missed.push(format!("users -> {status} {found}"));
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+/// Publish `tool` 1.0.0 in `repo`.
+async fn publish_tool(repo: &str, token: &str) {
+    let published = reqwest::Client::new()
+        .post(format!(
+            "{repo}/packages/generic/publish?name=tool&version=1.0.0"
+        ))
+        .bearer_auth(token)
+        .header(
+            reqwest::header::CONTENT_DISPOSITION,
+            "attachment; filename=\"tool.bin\"",
+        )
+        .body("the tool's bytes")
+        .send()
+        .await
+        .unwrap();
+    let status = published.status();
+    assert_eq!(status, 201, "{}", published.text().await.unwrap());
+}
+
+/// Download what [`publish_tool`] published.
+async fn download_tool(repo: &str, token: &str) -> (u16, String) {
+    let answer = reqwest::Client::new()
+        .get(format!("{repo}/packages/generic/tool/1.0.0/tool.bin"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    (answer.status().as_u16(), answer.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn a_package_is_published_downloaded_and_deleted() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    package_from_publish_to_deletion(&base, "packageowner").await;
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_package_is_published_downloaded_and_deleted_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, _db, _dir) = server_app().await;
+    package_from_publish_to_deletion(&base, &unique("powner")).await;
+}
+
+async fn package_from_publish_to_deletion(base: &str, owner: &str) {
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    create_private_repo(base, &token, "shelf").await;
+    let repo = format!("{base}/api/v1/repos/{owner}/shelf");
+    publish_tool(&repo, &token).await;
+    let bytes = (200, "the tool's bytes".to_owned());
+    assert_eq!(download_tool(&repo, &token).await, bytes);
+    assert_eq!(download_tool(&repo, &token).await, bytes);
+
+    let listed = read(&format!("{repo}/packages/generic/list"), &token).await;
+    let tool = &listed["packages"][0];
+    assert_eq!(tool["name"], "tool", "{listed}");
+    assert_eq!(tool["version_count"], 1, "{listed}");
+    assert_eq!(tool["latest_version"], "1.0.0", "{listed}");
+    // Both downloads are counted, in one sum over the versions.
+    assert_eq!(tool["download_count"], 2, "{listed}");
+
+    let (status, body) = api(
+        reqwest::Method::DELETE,
+        format!("{repo}/packages/generic/tool/1.0.0"),
+        &token,
+        None,
+    )
+    .await;
+    assert!(status == 200 || status == 204, "{status} {body}");
+    assert_eq!(download_tool(&repo, &token).await.0, 404);
+}
+
+#[tokio::test]
+async fn a_transferred_repository_brings_everything_along() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    transfer_brings_everything(&base, "transferowner", "transferorg").await;
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_transferred_repository_brings_everything_along_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, _db, _dir) = server_app().await;
+    transfer_brings_everything(&base, &unique("towner"), &unique("torg")).await;
+}
+
+async fn transfer_brings_everything(base: &str, owner: &str, org: &str) {
+    use serde_json::json;
+
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    send(
+        &format!("{base}/api/v1/orgs"),
+        &token,
+        json!({ "name": org }),
+        201,
+    )
+    .await;
+    let repo_id = create_private_repo(base, &token, "moving").await;
+    let old = format!("{base}/api/v1/repos/{owner}/moving");
+    commit(&old, &token, "main", "kept.txt", "kept text").await;
+    let issue = send(
+        &format!("{old}/issues"),
+        &token,
+        json!({ "title": "Kept issue" }),
+        201,
+    )
+    .await;
+    publish_tool(&old, &token).await;
+
+    let (status, moved) = api(
+        reqwest::Method::POST,
+        format!("{old}/transfer"),
+        &token,
+        Some(json!({ "new_owner": org })),
+    )
+    .await;
+    assert!(status == 200 || status == 201, "{status} {moved}");
+
+    let new = format!("{base}/api/v1/repos/{org}/moving");
+    let row = read(&new, &token).await;
+    assert_eq!(row["id"], repo_id, "{row}");
+    let file = read(&format!("{new}/blob/kept.txt?ref=main"), &token).await;
+    assert!(file.to_string().contains("kept text"), "{file}");
+    let kept = read(&format!("{new}/issues/{}", issue["number"]), &token).await;
+    assert_eq!(kept["title"], "Kept issue", "{kept}");
+    assert_eq!(
+        download_tool(&new, &token).await,
+        (200, "the tool's bytes".to_owned())
+    );
+    // It is worked in at its new address as it was at the old one.
+    commit(&new, &token, "main", "added.txt", "added").await;
+}
+
+/// Two spellings of one NuGet id may both be there from before names had keys.
+/// Their versions are one list to a client, so two publications of a new one at
+/// once, a spelling each, have to end in one version (card_0a21857a8c8e).
+#[tokio::test]
+async fn one_version_is_published_once_through_two_old_spellings() {
+    let (base, db) = spawn_test_app_with_db().await;
+    one_version_through_two_spellings(&base, &db, "speller").await;
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn one_version_is_published_once_through_two_old_spellings_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, db, _dir) = server_app().await;
+    one_version_through_two_spellings(&base, &db, &unique("speller")).await;
+}
+
+async fn one_version_through_two_spellings(
+    base: &str,
+    db: &rg_db::DatabaseConnection,
+    owner: &str,
+) {
+    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let repo_id = create_private_repo(base, &token, "MyRepo").await;
+    let client = reqwest::Client::new();
+    let publish = |id: &'static str, version: &'static str| {
+        let nuspec = format!(
+            "<package><metadata><id>{id}</id><version>{version}</version></metadata></package>"
+        );
+        let request = client
+            .post(format!(
+                "{base}/api/v1/repos/{owner}/MyRepo/packages/nuget/publish"
+            ))
+            .bearer_auth(&token)
+            .header(
+                reqwest::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{id}.{version}.nupkg\""),
+            )
+            .body(crate::package_format_e2e_tests::zip_archive(&[(
+                "package.nuspec",
+                nuspec.as_bytes(),
+            )]));
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(publish("Demo.Lib", "1.0.0").await, 201);
+    assert_eq!(publish("Second", "1.0.0").await, 201);
+    db.execute_unprepared(&format!(
+        "UPDATE packages SET name = 'demo.lib', protocol_name_key = NULL \
+         WHERE name = 'Second' AND package_registry_id IN \
+         (SELECT id FROM package_registry WHERE repo_id = {repo_id})"
+    ))
+    .await
+    .unwrap();
+
+    // Both have looked for the version, and found none, by the time either may
+    // write.
+    let held = db.begin().await.unwrap();
+    held.execute_unprepared("UPDATE packages SET updated_at = updated_at")
+        .await
+        .unwrap();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        held.commit().await.unwrap();
+    };
+    let (one, other, ()) = tokio::join!(
+        publish("Demo.Lib", "2.0.0"),
+        publish("demo.lib", "2.0.0"),
+        release
+    );
+    let mut answers = [one, other];
+    answers.sort_unstable();
+    assert_eq!(answers, [201, 409]);
 }

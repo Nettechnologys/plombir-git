@@ -4,10 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use rg_core::platform::fs::sync_directory_of;
 
-use crate::restore_swap::{
-    beside, is_taken, name_for_the_copy, sync_directory_of, unique_beside, Recovered,
-};
+use crate::restore_swap::{beside, is_taken, name_for_the_copy, unique_beside, Recovered};
 
 pub(crate) async fn backup_sqlite_db(
     db_url: &str,
@@ -152,10 +151,7 @@ async fn write_backup_snapshot(
     ))
     .await
     .context("SQLite VACUUM INTO backup failed")?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(partial)
-        .and_then(|file| file.sync_all())
+    rg_core::platform::fs::sync_file(partial)
         .with_context(|| format!("failed to sync the backup to disk: {}", partial.display()))
 }
 

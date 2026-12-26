@@ -5,10 +5,11 @@ import { setTestPage } from '../test/app';
 import {
 	attachments as routeAttachments,
 	pulls as routePulls,
+	repos as routeRepos,
 	reviews as routeReviews,
 	resetTestClient,
 } from '../test/client';
-import { button, click, renderComponent, type RenderedComponent } from '../test/render';
+import { button, click, renderComponent, settle, type RenderedComponent } from '../test/render';
 
 let rendered: RenderedComponent | undefined;
 let warn: ReturnType<typeof vi.spyOn>;
@@ -131,5 +132,21 @@ describe('a pull request section that did not load', () => {
 		expect(rendered.container.textContent).not.toContain(
 			'Some parts of this page could not be loaded:',
 		);
+	});
+});
+
+// F34 (card_b0b511d5de99): a report of an external CI is stored against the head
+// commit, in the repository the pull request is in.
+describe('the statuses of the head commit', () => {
+	it('are asked for and shown', async () => {
+		routeRepos.listCommitStatuses.mockResolvedValue([
+			{ id: 1, context: 'jenkins/pipe', state: 'success', description: null, target_url: null },
+		]);
+
+		rendered = await renderComponent(PullRequestPage);
+		await settle();
+
+		expect(routeRepos.listCommitStatuses).toHaveBeenCalledWith('alice', 'demo', 'head-sha');
+		expect(rendered.container.querySelector('.commit-statuses')?.textContent).toContain('jenkins/pipe');
 	});
 });

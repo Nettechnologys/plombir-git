@@ -353,4 +353,45 @@ describe('instance settings async state ownership', () => {
 		expect(rendered.container.textContent).toContain('second-ldap reachable');
 		expect(rendered.container.textContent).not.toContain('first-ldap unreachable');
 	});
+
+	it('offers no form over settings it could not read', async () => {
+		admin.getSettings.mockRejectedValueOnce(new Error('database is busy'));
+		admin.listSsoProviders.mockResolvedValue([]);
+		admin.listLoginAttempts.mockResolvedValue(attempts(1, 'someone', 1));
+		rendered = await renderComponent(AdminSettingsPage);
+		expect(rendered.container.textContent).toContain('database is busy');
+		expect(rendered.container.querySelector('#admin-maintenance-mode')).toBeNull();
+		expect(rendered.container.textContent).not.toContain('Save Settings');
+
+		admin.getSettings.mockResolvedValue(settings('scheduled maintenance'));
+		await click(element(rendered.container, '.settings-retry'));
+		expect(rendered.container.textContent).not.toContain('database is busy');
+		expect(element<HTMLInputElement>(rendered.container, '#admin-banner-message').value).toBe(
+			'scheduled maintenance',
+		);
+	});
+
+	it('suggests a provider the server would take', async () => {
+		admin.getSettings.mockResolvedValue(settings());
+		admin.listLoginAttempts.mockResolvedValue(attempts(1, 'someone', 1));
+		// What every new instance starts with.
+		const seeded = [provider(1, 'github'), provider(2, 'google'), provider(3, 'gitlab')];
+		admin.listSsoProviders.mockResolvedValue(seeded);
+		rendered = await renderComponent(AdminSettingsPage);
+
+		const type = element<HTMLSelectElement>(rendered.container, '#sso-type');
+		const slug = () => element<HTMLInputElement>(rendered!.container, '#sso-slug').placeholder;
+		expect(type.value).toBe('oidc');
+		expect(slug()).toBe('keycloak');
+		await change(type, 'oauth2');
+		expect(slug()).toBe('');
+		expect(rendered.container.textContent).toContain('already in the list above');
+
+		await rendered.destroy();
+		admin.listSsoProviders.mockResolvedValue(seeded.slice(0, 2));
+		rendered = await renderComponent(AdminSettingsPage);
+		await change(element<HTMLSelectElement>(rendered.container, '#sso-type'), 'oauth2');
+		expect(slug()).toBe('gitlab');
+		expect(rendered.container.textContent).not.toContain('already in the list above');
+	});
 });

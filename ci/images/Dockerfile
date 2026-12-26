@@ -20,7 +20,8 @@
 # docker update for this file ever arrived.
 #
 # Who reads which line:
-#   postgres, mysql  `services:` of the postgres-smoke and mysql-smoke jobs in
+#   postgres, mysql  `services:` of the postgres-smoke, mysql-smoke and
+#                    forge-journeys jobs in
 #                    `.github/workflows/regression.yml`. A service image cannot
 #                    be read from a file, so the workflow repeats the reference
 #                    and `scripts/ci-image-pins-contract-check.mjs` fails while

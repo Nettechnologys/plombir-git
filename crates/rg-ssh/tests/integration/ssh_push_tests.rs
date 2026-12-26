@@ -957,3 +957,263 @@ async fn a_pre_push_hook_longer_than_the_idle_window_does_not_kill_the_push() {
 
     server.abort();
 }
+
+/// One private repository served over SSH to the holder of `key`, and the
+/// working tree its history comes from.
+struct ServedRepository {
+    server: common::TestSshServer,
+    remote_path: String,
+    bare: std::path::PathBuf,
+    key: std::path::PathBuf,
+    seed: tempfile::TempDir,
+    _app_dir: tempfile::TempDir,
+}
+
+impl ServedRepository {
+    async fn start(owner: &str, git_idle_timeout_secs: u64) -> Self {
+        let app_dir = tempfile::tempdir().unwrap();
+        let db = rg_db::connect_with_pool(
+            &format!(
+                "sqlite://{}?mode=rwc",
+                app_dir.path().join("test.db").display()
+            ),
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            60,
+            2,
+        )
+        .await
+        .unwrap();
+        rg_db::run_migrations(&db).await.unwrap();
+        let email = format!("{owner}@example.com");
+        let user = rg_db::ops::user_ops::create_user(&db, owner, &email, "", "SSH")
+            .await
+            .unwrap();
+        let repo_root = app_dir.path().join("repos");
+        rg_core::repo::service::create_repo(&db, user.id, "deep", None, true, &repo_root, None)
+            .await
+            .unwrap();
+        let bare = repo_root.join(owner).join("deep.git");
+        git(&["symbolic-ref", "HEAD", "refs/heads/main"], Some(&bare));
+
+        let key = app_dir.path().join("client_ed25519");
+        let keygen = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .expect("ssh-keygen must be installed for SSH integration tests");
+        assert!(keygen.success());
+        let public_key = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+        let public_key = public_key.trim();
+        rg_db::ops::ssh_key_ops::create(
+            &db,
+            rg_db::entities::ssh_key::ActiveModel {
+                id: sea_orm::NotSet,
+                user_id: Set(user.id),
+                title: Set("client".to_string()),
+                public_key: Set(public_key.to_string()),
+                fingerprint: Set(
+                    rg_core::auth::ssh_key::fingerprint_from_openssh(public_key).unwrap()
+                ),
+                created_at: Set(chrono::Utc::now()),
+                last_used_at: Set(None),
+            },
+        )
+        .await
+        .unwrap();
+
+        let server = common::spawn_ssh_server(rg_ssh::SshServerConfig {
+            host_key_path: app_dir.path().join("host_ed25519"),
+            listen_addr: "127.0.0.1:0".to_string(),
+            repo_root,
+            db: db.clone(),
+            db_write: db,
+            instance_settings: Default::default(),
+            git_stream_timeout_secs: 300,
+            git_idle_timeout_secs,
+            post_push: None,
+            lfs: None,
+            storage_limits: Default::default(),
+            shutdown: None,
+            shutdown_grace_secs: 5,
+        })
+        .await;
+
+        let seed = tempfile::tempdir().unwrap();
+        git(&["init", "-q", "--initial-branch=main"], Some(seed.path()));
+        git(&["config", "user.name", "SSH"], Some(seed.path()));
+        git(&["config", "user.email", &email], Some(seed.path()));
+        Self {
+            server,
+            remote_path: format!("/{owner}/deep.git"),
+            bare,
+            key,
+            seed,
+            _app_dir: app_dir,
+        }
+    }
+
+    fn commit_all(&self, message: &str) -> String {
+        git(&["add", "-A"], Some(self.seed.path()));
+        git(&["commit", "-q", "-m", message], Some(self.seed.path()));
+        git(&["rev-parse", "HEAD"], Some(self.seed.path()))
+    }
+
+    /// Straight into the bare repository: the server is not what is under test.
+    fn seed_server(&self) {
+        let bare = self.bare.to_string_lossy();
+        git(&["push", "-q", &bare, "main"], Some(self.seed.path()));
+    }
+
+    fn ssh_options(&self) -> Vec<String> {
+        let key = self.key.to_string_lossy();
+        [
+            "-i",
+            key.as_ref(),
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "BatchMode=yes",
+        ]
+        .map(str::to_string)
+        .to_vec()
+    }
+
+    /// Stock git over SSH, pinned to one protocol version.
+    fn client(&self, version: &str, args: &[&str], cwd: Option<&Path>) {
+        let protocol = format!("protocol.version={version}");
+        let mut full = vec!["-c", protocol.as_str()];
+        full.extend_from_slice(args);
+        let command = format!("ssh {}", self.ssh_options().join(" "));
+        let output = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .unwrap()
+            .run_with_env(&full, cwd, &[("GIT_SSH_COMMAND", command.as_str())])
+            .unwrap();
+        assert!(
+            output.success(),
+            "git {full:?} over SSH: {}",
+            output.stderr_str()
+        );
+    }
+}
+
+/// card_80b5f1376c21, the SSH half: a shallow clone goes on pulling after the
+/// server packed its repository with a bitmap — see
+/// `a_shallow_clone_pulls_after_the_server_repacks` over HTTP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shallow_clone_pulls_over_ssh_after_the_server_repacks() {
+    let served = ServedRepository::start("ssh-shallow-gc", 30).await;
+    let old = (0..2000).map(|n| format!("{n}\n")).collect::<String>();
+    let old_file = served.seed.path().join("old.txt");
+    std::fs::write(&old_file, &old).unwrap();
+    served.commit_all("add the file");
+    std::fs::remove_file(&old_file).unwrap();
+    std::fs::write(served.seed.path().join("kept.txt"), "one\n").unwrap();
+    served.commit_all("remove the file");
+    std::fs::write(served.seed.path().join("kept.txt"), "two\n").unwrap();
+    served.commit_all("go on");
+    served.seed_server();
+
+    let parent = tempfile::tempdir().unwrap();
+    let remote = format!("ssh://git@{}{}", served.server.addr(), served.remote_path);
+    let clones = ["0", "2"].map(|version| {
+        let clone = parent.path().join(format!("clone-v{version}"));
+        let target = clone.to_string_lossy();
+        served.client(
+            version,
+            &["clone", "-q", "--depth", "1", &remote, &target],
+            None,
+        );
+        assert!(clone.join(".git/shallow").is_file(), "not a shallow clone");
+        (version, clone)
+    });
+
+    std::fs::write(&old_file, &old).unwrap();
+    let tip = served.commit_all("bring the file back");
+    served.seed_server();
+    git(&["gc", "-q"], Some(&served.bare));
+
+    for (version, clone) in &clones {
+        served.client(version, &["pull", "-q", "--ff-only"], Some(clone));
+        assert_eq!(git(&["rev-parse", "HEAD"], Some(clone)), tip, "v{version}");
+        assert_eq!(
+            std::fs::read_to_string(clone.join("old.txt")).unwrap(),
+            old,
+            "v{version}"
+        );
+        git(&["fsck"], Some(clone));
+    }
+
+    served.server.abort();
+}
+
+/// card_dde22bd0ba2f: a client that sends its pack and waits for the report
+/// with its side of the channel still open — JGit does — used to get nothing:
+/// the server waited for the end of the stream until the idle watchdog killed
+/// the push. The `ssh` here keeps its input open until the answer is in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_is_answered_while_the_client_keeps_the_channel_open() {
+    use std::io::{Read, Write};
+
+    let served = ServedRepository::start("ssh-held-open", 30).await;
+    std::fs::write(served.seed.path().join("file.txt"), "content\n").unwrap();
+    let tip = served.commit_all("first");
+    let pack = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .unwrap()
+        .run(
+            &["pack-objects", "--all", "--stdout"],
+            Some(served.seed.path()),
+        )
+        .unwrap();
+    pack.ensure_success().unwrap();
+
+    let command = format!("{} {tip} refs/heads/main\0report-status\n", "0".repeat(40));
+    let mut request = format!("{:04x}{command}0000", command.len() + 4).into_bytes();
+    request.extend_from_slice(&pack.stdout);
+
+    let (host, port) = served.server.addr().rsplit_once(':').unwrap();
+    let mut ssh = Command::new("ssh")
+        .args(served.ssh_options())
+        .args(["-p", port, &format!("git@{host}")])
+        .arg(format!("git-receive-pack '{}'", served.remote_path))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("ssh must be installed for SSH integration tests");
+    let mut input = ssh.stdin.take().unwrap();
+    let mut output = ssh.stdout.take().unwrap();
+    input.write_all(&request).unwrap();
+    input.flush().unwrap();
+
+    let (answered, answer) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes).unwrap();
+        // The test may have given up already.
+        answered.send(bytes).ok();
+    });
+    // Well under the 30 s idle window that used to end such a push.
+    let answer = answer.recv_timeout(std::time::Duration::from_secs(15));
+    drop(input);
+    if answer.is_err() {
+        ssh.kill().unwrap();
+    }
+    ssh.wait().unwrap();
+    reader.join().unwrap();
+
+    let answer = answer.expect("the push must be answered while the channel is open");
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.contains("unpack ok"), "{answer}");
+    assert!(answer.contains("ok refs/heads/main"), "{answer}");
+    assert_eq!(
+        git(&["rev-parse", "refs/heads/main"], Some(&served.bare)),
+        tip
+    );
+
+    served.server.abort();
+}

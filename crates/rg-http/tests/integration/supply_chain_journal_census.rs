@@ -76,7 +76,8 @@ const CENSUS: &[(&str, Journal)] = &[
     ("rg_http::api::packages::publish_npm", Journal::Publishes),
     (
         "rg_http::api::packages::publish_npm_packument",
-        Journal::Publishes,
+        // Publishes, or changes a version's deprecation message.
+        Journal::Writes(&[FILE_ADD, "package.deprecate", "package.undeprecate"]),
     ),
     (
         "rg_http::api::packages::pypi_legacy_upload",
@@ -114,6 +115,26 @@ const CENSUS: &[(&str, Journal)] = &[
     (
         "rg_http::api::packages::cargo::cargo_unyank",
         Journal::Writes(&["package.unyank"]),
+    ),
+    (
+        "rg_http::api::packages::npm::npm_unpublish_version",
+        Journal::Writes(&["package.yank", "package.dist_tag.set"]),
+    ),
+    (
+        "rg_http::api::packages::npm::npm_unpublish_package",
+        Journal::Writes(&["package.yank"]),
+    ),
+    (
+        "rg_http::api::packages::npm::npm_unpublish_tarball",
+        Journal::Writes(&["package.yank"]),
+    ),
+    (
+        "rg_http::api::packages::nuget::nuget_unlist",
+        Journal::Writes(&["package.yank"]),
+    ),
+    (
+        "rg_http::api::packages::rubygems::rubygems_yank",
+        Journal::Writes(&["package.yank"]),
     ),
     // ── Moving a selector without a version changing ───────────────────────
     (

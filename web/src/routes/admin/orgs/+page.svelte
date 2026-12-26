@@ -141,6 +141,11 @@
                 {:else}
                   <span class="user-id">#{org.owner_id}</span>
                 {/if}
+                {#if !org.has_person_owner}
+                  <span class="badge unmanaged" title={t('admin.orgs.no_person_owner_hint', { name: org.name })}>
+                    {t('admin.orgs.no_person_owner')}
+                  </span>
+                {/if}
               </td>
               <td class="date">{formatDate(org.created_at)}</td>
               <td class="actions">
@@ -208,6 +213,7 @@
   .actions { text-align: right; }
 
   .badge { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 8px; font-size: 0.8rem; background: rgba(63, 185, 80, 0.15); color: #3fb950; border: 1px solid #3fb950; }
+  .badge.unmanaged { background: rgba(210, 153, 34, 0.15); color: #d29922; border-color: #d29922; }
   .badge.private { background: rgba(248, 81, 73, 0.15); color: #f85149; border-color: #f85149; }
 
   .pagination { display: flex; align-items: center; gap: 1rem; margin-top: 1rem; }

@@ -880,8 +880,11 @@ pub async fn apply_suggestions(
                 }
                 let content_output = git.run(&["show", &object], Some(&repo_path))?;
                 content_output.ensure_success()?;
-                let content = String::from_utf8(content_output.stdout)
-                    .context("suggestions cannot be applied to a non-UTF-8 file")?;
+                let content = String::from_utf8(content_output.stdout).map_err(|_| {
+                    crate::error::invalid_request(format!(
+                        "suggestions cannot be applied to {path}: the file is not UTF-8 text"
+                    ))
+                })?;
                 let sha_output = git.run(&["rev-parse", &object], Some(&repo_path))?;
                 sha_output.ensure_success()?;
                 let blob_sha = sha_output.stdout_str().trim().to_string();
@@ -960,13 +963,28 @@ pub async fn apply_suggestions(
     // card_e324a9281789 was written to deliver; a locked database must not be
     // able to withdraw it while answering the author `5xx: not applied`.
     let new_head = commit_sha.as_str();
+    // Asked inside the request that applies the suggestion, as its hooks do.
+    let origin = crate::push_hooks::PushOrigin::of_current_credential();
     if let Err(error) = crate::pull_request::fork_source::advance_open_heads(
         db,
         source_repo.id,
         &pr.head_branch,
         head_sha,
         &commit_sha,
-        |pr| async move { held_commits::follow_with(db, repo_root, &pr, new_head).await },
+        |pr| async move {
+            held_commits::follow_with(db, repo_root, &pr, new_head).await?;
+            Ok(crate::pull_request::HeadConsent::of(
+                crate::pull_request::unconsented_head_move(
+                    db,
+                    &pr,
+                    source_repo.id,
+                    Some(actor.id),
+                    origin.agent_run_attempt_id,
+                )
+                .await,
+                repo_root,
+            ))
+        },
     )
     .await
     {

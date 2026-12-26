@@ -35,8 +35,7 @@ impl LdapEndpoint {
         } else {
             format!("ldaps://{raw_host}")
         };
-        let url = reqwest::Url::parse(&target)
-            .with_context(|| format!("LDAP host '{raw_host}' is invalid"))?;
+        let url = reqwest::Url::parse(&target).context("LDAP host is invalid")?;
         let use_tls = match url.scheme() {
             "ldaps" => true,
             "ldap" => false,
@@ -100,10 +99,13 @@ impl LdapTransportPolicy {
         let mut endpoints = HashSet::with_capacity(values.len());
         for value in values {
             let trimmed = value.trim();
-            let url = reqwest::Url::parse(trimmed)
-                .with_context(|| format!("invalid plaintext LDAP opt-in endpoint '{trimmed}'"))?;
+            let url =
+                reqwest::Url::parse(trimmed).context("invalid plaintext LDAP opt-in endpoint")?;
             if url.scheme() != "ldap" {
-                anyhow::bail!("plaintext LDAP opt-in endpoint '{trimmed}' must use ldap://");
+                anyhow::bail!(
+                    "{} must use ldap://",
+                    crate::net::name_address("plaintext LDAP opt-in endpoint", trimmed)
+                );
             }
             let endpoint = LdapEndpoint::parse(trimmed, None)?;
             endpoints.insert(endpoint.key());

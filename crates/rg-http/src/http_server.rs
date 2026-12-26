@@ -1,0 +1,548 @@
+//! The HTTP listener: accepts connections, over TLS if it is given a
+//! certificate, and decides how long each of them may be kept.
+//!
+//! A server that waits for ever is held by whoever opens a connection and goes
+//! quiet, on purpose or because a laptop was closed. There are four ways to go
+//! quiet, and each has its bound here:
+//!
+//! - before a request, or in the middle of its head, TLS handshake included:
+//!   [`HttpConnectionLimits::header_timeout`];
+//! - in the middle of its body: [`IdleBody`];
+//! - while an answer is being sent, by not reading it: [`Connection`].
+//!
+//! How long the last two wait is for the request to say: [`IdleLimits`].
+//!
+//! None of them bounds a request as a whole. The last two are started over by
+//! every byte that moves, and none runs while the server itself is what the
+//! client waits for, so a clone over a slow link, a long `pack-objects` and a
+//! WebSocket with nothing to say go on for as long as they take.
+
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::ConnectInfo;
+use axum::{BoxError, Router};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, Sleep};
+use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt as _;
+
+/// How many HTTP connections the server keeps and how long it waits for a
+/// quiet one. Zero is no bound.
+#[derive(Clone, Copy, Debug)]
+pub struct HttpConnectionLimits {
+    /// Connections open at once. One over it waits to be accepted until another
+    /// closes.
+    pub max_connections: u32,
+    /// Seconds a client has for its TLS handshake, and then for the head of
+    /// each request. It runs from the end of the previous answer, so it is also
+    /// how long an unused keep-alive connection is kept.
+    pub header_timeout_secs: u64,
+    /// Seconds without a byte of a request's body arriving, or without the
+    /// client taking a byte of its answer. A request of git's own protocol has
+    /// [`crate::HttpServerConfig::git_idle_timeout_secs`] instead.
+    pub idle_timeout_secs: u64,
+}
+
+impl HttpConnectionLimits {
+    fn header_timeout(&self) -> Option<Duration> {
+        (self.header_timeout_secs > 0).then(|| Duration::from_secs(self.header_timeout_secs))
+    }
+}
+
+/// Seconds a client may keep still, which depends on what it asked for. Zero is
+/// no bound.
+#[derive(Clone, Copy)]
+struct IdleLimits {
+    git: u64,
+    other: u64,
+}
+
+impl IdleLimits {
+    fn of(self, path: &str) -> u64 {
+        match crate::middleware::transport_of(path) {
+            Some("git") => self.git,
+            _ => self.other,
+        }
+    }
+}
+
+/// Serve `app` on `listener` until `shutdown` fires, then give the requests
+/// under way `grace` to finish.
+///
+/// Answers with the moment the stop was asked for, from which the time the
+/// whole process has left is counted.
+pub(crate) async fn serve(
+    listener: TcpListener,
+    tls: Option<TlsAcceptor>,
+    app: Router,
+    limits: HttpConnectionLimits,
+    git_idle_timeout_secs: u64,
+    shutdown: watch::Receiver<bool>,
+    grace: Duration,
+) -> Instant {
+    let idle = IdleLimits {
+        git: git_idle_timeout_secs,
+        other: limits.idle_timeout_secs,
+    };
+    let places = Arc::new(Semaphore::new(match limits.max_connections {
+        0 => Semaphore::MAX_PERMITS,
+        max => max as usize,
+    }));
+    // Every connection holds a sender and nothing is ever sent, so the receiver
+    // ends with the last of them. An upgraded connection has left by then: a
+    // WebSocket is not a request to be waited for.
+    let (open, mut all_closed) = mpsc::channel::<()>(1);
+    let mut warned_at = None;
+    let stop = crate::shutdown_signal(shutdown.clone());
+    tokio::pin!(stop);
+
+    loop {
+        let place = tokio::select! {
+            biased;
+            () = &mut stop => break,
+            place = free_place(&places, limits.max_connections, &mut warned_at) => place,
+        };
+        let (socket, peer) = tokio::select! {
+            biased;
+            () = &mut stop => break,
+            accepted = accept(&listener) => accepted,
+        };
+        let idle_secs = Arc::new(AtomicU64::new(idle.other));
+        let connection = Connection {
+            socket,
+            patience: Patience::new(idle_secs.clone()),
+            _place: place,
+        };
+        let app = Watched {
+            app: app.clone(),
+            idle,
+            idle_secs,
+        };
+        let (tls, shutdown) = (tls.clone(), shutdown.clone());
+        let open = open.clone();
+        tokio::spawn(async move {
+            match tls {
+                None => serve_connection(connection, peer, app, limits, shutdown, grace).await,
+                Some(tls) => {
+                    let handshake = within(limits.header_timeout(), tls.accept(connection));
+                    let secured = tokio::select! {
+                        () = crate::shutdown_signal(shutdown.clone()) => return,
+                        secured = handshake => secured,
+                    };
+                    match secured {
+                        Ok(secured) => {
+                            serve_connection(secured, peer, app, limits, shutdown, grace).await;
+                        }
+                        Err(error) => tracing::debug!(%peer, %error, "TLS handshake failed"),
+                    }
+                }
+            }
+            drop(open);
+        });
+    }
+
+    let asked_at = Instant::now();
+    // A client that connects now is refused rather than left waiting.
+    drop(listener);
+    drop(open);
+    tracing::info!(
+        grace_secs = grace.as_secs(),
+        "shutdown signal received — finishing the HTTP requests under way"
+    );
+    // Ends when the channel closes: each connection keeps to `grace` itself.
+    if all_closed.recv().await.is_none() {
+        tracing::info!("HTTP connections closed on shutdown");
+    }
+    asked_at
+}
+
+/// A place for one more connection, waited for if all are taken.
+async fn free_place(
+    places: &Arc<Semaphore>,
+    max: u32,
+    warned_at: &mut Option<Instant>,
+) -> OwnedSemaphorePermit {
+    if places.available_permits() == 0
+        && warned_at.is_none_or(|at| at.elapsed() > Duration::from_secs(60))
+    {
+        *warned_at = Some(Instant::now());
+        tracing::warn!(
+            max_http_connections = max,
+            "as many HTTP connections are open as the server keeps; new ones wait"
+        );
+    }
+    match places.clone().acquire_owned().await {
+        Ok(place) => place,
+        // Only a closed semaphore refuses, and nothing closes this one.
+        Err(_closed) => std::future::pending().await,
+    }
+}
+
+async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            // The client left before it was accepted.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionRefused
+                ) => {}
+            // Out of file descriptors, most likely: closing connections free some.
+            Err(error) => {
+                tracing::error!(%error, "cannot accept an HTTP connection");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+async fn within<T>(
+    limit: Option<Duration>,
+    work: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    match limit {
+        None => work.await,
+        Some(limit) => match tokio::time::timeout(limit, work).await {
+            Ok(result) => result,
+            Err(_elapsed) => Err(io::ErrorKind::TimedOut.into()),
+        },
+    }
+}
+
+/// The application, as one connection reaches it.
+struct Watched {
+    app: Router,
+    idle: IdleLimits,
+    /// The limit of the request the connection is at, which its [`Patience`]s
+    /// go by. HTTP/1 answers one before it starts on the next.
+    idle_secs: Arc<AtomicU64>,
+}
+
+/// Answer the requests of one connection until it closes, is upgraded, or
+/// outlasts the shutdown.
+async fn serve_connection<S>(
+    stream: S,
+    peer: SocketAddr,
+    watched: Watched,
+    limits: HttpConnectionLimits,
+    shutdown: watch::Receiver<bool>,
+    grace: Duration,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let service = hyper::service::service_fn(
+        move |mut request: axum::http::Request<hyper::body::Incoming>| {
+            request.extensions_mut().insert(ConnectInfo(peer));
+            let idle_secs = &watched.idle_secs;
+            idle_secs.store(watched.idle.of(request.uri().path()), Ordering::Relaxed);
+            let request = request.map(|body| {
+                Body::new(IdleBody {
+                    body,
+                    patience: Patience::new(idle_secs.clone()),
+                })
+            });
+            watched.app.clone().oneshot(request)
+        },
+    );
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(limits.header_timeout());
+    let connection = http
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
+    tokio::pin!(connection);
+
+    let ended = tokio::select! {
+        ended = connection.as_mut() => ended,
+        () = crate::shutdown_signal(shutdown) => {
+            connection.as_mut().graceful_shutdown();
+            match tokio::time::timeout(grace, connection.as_mut()).await {
+                Ok(ended) => ended,
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        %peer,
+                        grace_secs = grace.as_secs(),
+                        "closing an HTTP connection whose request outlasted the shutdown"
+                    );
+                    return;
+                }
+            }
+        }
+    };
+    if let Err(error) = ended {
+        tracing::debug!(%peer, %error, "HTTP connection ended early");
+    }
+}
+
+/// How long to wait for the client to move, counted from when it was first
+/// found not to.
+struct Patience {
+    limit_secs: Arc<AtomicU64>,
+    waiting: Option<Pin<Box<Sleep>>>,
+}
+
+impl Patience {
+    fn new(limit_secs: Arc<AtomicU64>) -> Self {
+        Self {
+            limit_secs,
+            waiting: None,
+        }
+    }
+
+    /// Pass on what the client did, or the end of the wait for it.
+    fn wait_for<T>(&mut self, moved: Poll<T>, cx: &mut Context<'_>) -> Poll<Result<T, io::Error>> {
+        if let Poll::Ready(moved) = moved {
+            self.waiting = None;
+            return Poll::Ready(Ok(moved));
+        }
+        let limit = match self.limit_secs.load(Ordering::Relaxed) {
+            0 => return Poll::Pending,
+            secs => Duration::from_secs(secs),
+        };
+        self.waiting
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)))
+            .as_mut()
+            .poll(cx)
+            .map(|()| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the client has been idle for too long",
+                ))
+            })
+    }
+}
+
+/// A request's body that fails when nothing of it arrives for too long.
+///
+/// Only a handler that is asking for more waits, so one that is slow to ask
+/// does not count against the client.
+struct IdleBody<B> {
+    body: B,
+    patience: Patience,
+}
+
+impl<B> http_body::Body for IdleBody<B>
+where
+    B: http_body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        let this = &mut *self;
+        let frame = Pin::new(&mut this.body).poll_frame(cx);
+        match this.patience.wait_for(frame, cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(frame)) => Poll::Ready(frame.map(|frame| frame.map_err(Into::into))),
+            Poll::Ready(Err(idle)) => Poll::Ready(Some(Err(idle.into()))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// A client's socket, which fails when the client takes none of what is written
+/// to it for too long, and keeps its place among the open connections until it
+/// is closed, a WebSocket's included.
+struct Connection<S> {
+    socket: S,
+    patience: Patience,
+    _place: OwnedSemaphorePermit,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Connection<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Connection<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        let written = Pin::new(&mut this.socket).poll_write(cx, buf);
+        this.patience
+            .wait_for(written, cx)
+            .map(|written| written.and_then(|written| written))
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        let written = Pin::new(&mut this.socket).poll_write_vectored(cx, bufs);
+        this.patience
+            .wait_for(written, cx)
+            .map(|written| written.and_then(|written| written))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const IDLE: Duration = Duration::from_secs(60);
+
+    fn patience() -> Patience {
+        Patience::new(Arc::new(AtomicU64::new(IDLE.as_secs())))
+    }
+
+    fn body(
+        parts: mpsc::Receiver<Result<http_body::Frame<Bytes>, io::Error>>,
+    ) -> IdleBody<impl http_body::Body<Data = Bytes, Error = io::Error> + Unpin> {
+        IdleBody {
+            body: http_body_util::StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(
+                parts,
+            )),
+            patience: patience(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_fails_only_after_a_silence_longer_than_the_limit() {
+        let (client, parts) = mpsc::channel(1);
+        let mut body = body(parts);
+        let upload = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(IDLE - Duration::from_secs(1)).await;
+                let part = http_body::Frame::data(Bytes::from_static(b"part"));
+                client.send(Ok(part)).await.unwrap();
+            }
+            client
+        });
+        for _ in 0..5 {
+            assert!(body.frame().await.unwrap().is_ok());
+        }
+
+        let _client = upload.await.unwrap();
+        // A handler that does not ask waits for nobody.
+        tokio::time::sleep(IDLE * 3).await;
+        let asked = Instant::now();
+        assert!(body.frame().await.unwrap().is_err());
+        assert_eq!(asked.elapsed().as_secs(), IDLE.as_secs());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_fails_only_after_the_client_took_nothing_for_the_limit() {
+        let (server, mut client) = tokio::io::duplex(4);
+        let places = Arc::new(Semaphore::new(1));
+        let mut connection = Connection {
+            socket: server,
+            patience: patience(),
+            _place: places.clone().acquire_owned().await.unwrap(),
+        };
+        let slow = tokio::spawn(async move {
+            let mut part = [0; 4];
+            for _ in 0..5 {
+                tokio::time::sleep(IDLE - Duration::from_secs(1)).await;
+                client.read_exact(&mut part).await.unwrap();
+            }
+            client
+        });
+        connection.write_all(&[0; 24]).await.unwrap();
+
+        let _client = slow.await.unwrap();
+        let asked = Instant::now();
+        let error = connection.write_all(&[0; 4]).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(asked.elapsed().as_secs(), IDLE.as_secs());
+
+        assert_eq!(places.available_permits(), 0);
+        drop(connection);
+        assert_eq!(places.available_permits(), 1);
+    }
+
+    /// The client of a git request may take its answer as slowly as git allows,
+    /// on a connection that carried another request before it.
+    #[tokio::test]
+    async fn an_answer_waits_for_its_client_as_long_as_its_request_says() {
+        const SIZE: usize = 32 * 1024 * 1024;
+        let app = Router::new()
+            .route("/small", axum::routing::get(|| async { "small" }))
+            .fallback(|| async { vec![0_u8; SIZE] });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = HttpConnectionLimits {
+            max_connections: 0,
+            header_timeout_secs: 0,
+            idle_timeout_secs: 1,
+        };
+        let (_stop, stopped) = watch::channel(false);
+        tokio::spawn(serve(
+            listener,
+            None,
+            app,
+            limits,
+            600,
+            stopped,
+            Duration::ZERO,
+        ));
+
+        let received = |path: &'static str| async move {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let requests = format!(
+                "GET /small HTTP/1.1\r\nHost: a\r\n\r\n\
+                 GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+            );
+            client.write_all(requests.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let mut answer = Vec::new();
+            // The one cut off may end in a reset.
+            let _end = client.read_to_end(&mut answer).await;
+            answer.len()
+        };
+        let (git, other) = tokio::join!(
+            received("/git/alice/repo/git-upload-pack"),
+            received("/api/v1/repos/alice/repo/raw")
+        );
+        assert!(git > SIZE, "git's answer broke off after {git} bytes");
+        assert!(other < SIZE, "a client that kept still was waited for");
+    }
+}

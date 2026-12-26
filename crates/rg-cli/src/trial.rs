@@ -119,7 +119,7 @@ fn trial_config(data_dir: &Path, jwt_secret: &str) -> anyhow::Result<String> {
          registration = \"closed\"\n",
         repo_root = quoted(path("repos")?),
         host_key = quoted(path("ssh_host_key")?),
-        db_url = quoted(format!("sqlite://{}?mode=rwc", path("plombir-git.db")?)),
+        db_url = quoted(rg_db::sqlite_database_url(&path("plombir-git.db")?)),
         jwt_secret = quoted(jwt_secret.to_owned()),
     ))
 }
@@ -141,15 +141,12 @@ fn write_config(path: &Path, contents: &str) -> anyhow::Result<()> {
 /// The public URL as given, without a trailing slash; refused when it is not
 /// an `http(s)://` address, since the link built from it would not open.
 pub(crate) fn normalize_public_url(raw: &str) -> anyhow::Result<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let host = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"));
-    anyhow::ensure!(
-        host.is_some_and(|host| !host.is_empty() && !host.contains(char::is_whitespace)),
-        "--public-url {raw:?} must be an http:// or https:// address with a host"
-    );
-    Ok(trimmed.to_owned())
+    crate::config::parse_public_url(raw).with_context(|| {
+        format!(
+            "{} must be an http:// or https:// address",
+            rg_core::net::name_address("--public-url", raw)
+        )
+    })
 }
 
 #[cfg(test)]
@@ -204,6 +201,20 @@ mod tests {
     }
 
     #[test]
+    fn a_data_directory_with_a_question_mark_or_a_percent_keeps_its_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("what? 100%25");
+        let config = prepare_data_dir(&data).unwrap();
+        let parsed = crate::config::load_config_file(&config).unwrap();
+        let url = parsed.database.url.unwrap();
+        let opened: rg_db::sea_orm::sqlx::sqlite::SqliteConnectOptions = url.parse().unwrap();
+        assert_eq!(
+            opened.get_filename(),
+            data.canonicalize().unwrap().join("plombir-git.db")
+        );
+    }
+
+    #[test]
     fn the_setup_link_opens_the_register_page_with_the_token() {
         let trial = TrialMode {
             public_url: normalize_public_url("http://localhost:8080/").unwrap(),
@@ -214,5 +225,17 @@ mod tests {
         );
         assert!(normalize_public_url("localhost:8080").is_err());
         assert!(normalize_public_url("ftp://localhost").is_err());
+
+        // What makes an address unfit for a link may be a password, so the
+        // refusal shows the address without it (W7C-R1).
+        for secret in [
+            "https://admin:s3cr3t@git.example.com/git",
+            "https://git.example.com/git?token=s3cr3t",
+        ] {
+            let error = format!("{:#}", normalize_public_url(secret).unwrap_err());
+            assert!(error.contains("--public-url"), "{error}");
+            assert!(error.contains("https://git.example.com/git"), "{error}");
+            assert!(!error.contains("s3cr3t"), "{error}");
+        }
     }
 }

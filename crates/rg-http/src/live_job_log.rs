@@ -20,6 +20,9 @@
 //! The final log the runner uploads whole when the job ends **closes** the
 //! job's entry first, under the same lock, so no live piece can land after it.
 //!
+//! A job that was handed back runs again, and its new attempt sends its pieces
+//! from 0: the entry is about one attempt ([`LiveEntry::turn_to`]).
+//!
 //! The state is per process and bounded: at most [`MAX_JOBS`] jobs, each
 //! holding what its stream holds (bounded by its longest secret form, see
 //! `rg_process::log_mask`). A server restart forgets it; the runner's next
@@ -52,6 +55,8 @@ pub enum LiveState {
 
 pub struct LiveEntry {
     pub state: LiveState,
+    /// The attempt of the job the state is about.
+    attempt: i64,
     touched: Instant,
 }
 
@@ -87,6 +92,7 @@ impl LiveJobLogs {
         }
         let entry = Arc::new(tokio::sync::Mutex::new(LiveEntry {
             state: LiveState::New,
+            attempt: 0,
             touched: Instant::now(),
         }));
         jobs.insert(job_id, entry.clone());
@@ -125,6 +131,18 @@ fn evict(jobs: &mut HashMap<i64, Arc<tokio::sync::Mutex<LiveEntry>>>) {
 }
 
 impl LiveEntry {
+    /// Turn to `attempt` of the job, which the request being served is about.
+    /// A job that runs again numbers its pieces from 0 again, and the log that
+    /// was closed was the earlier attempt's. `false` when a later attempt has
+    /// begun already: what the request brings is not that one's.
+    pub fn turn_to(&mut self, attempt: i64) -> bool {
+        if attempt > self.attempt {
+            self.attempt = attempt;
+            self.state = LiveState::New;
+        }
+        attempt == self.attempt
+    }
+
     /// Read piece `seq` with `text`: what to write, without taking it yet.
     /// `start` makes the stream of a job seen for the first time.
     /// [`Self::commit`] takes it once the write succeeded.
@@ -184,6 +202,7 @@ mod tests {
     fn fresh() -> LiveEntry {
         LiveEntry {
             state: LiveState::New,
+            attempt: 0,
             touched: Instant::now(),
         }
     }
@@ -242,6 +261,18 @@ mod tests {
         entry.close();
         assert_eq!(send(&mut entry, 1, "late\n"), Piece::Closed);
         assert_eq!(send(&mut entry, 0, "first\n"), Piece::Closed);
+    }
+
+    #[test]
+    fn an_attempt_that_runs_again_is_followed_from_its_first_piece() {
+        let mut entry = fresh();
+        assert!(entry.turn_to(1));
+        send(&mut entry, 0, "first\n");
+        entry.close();
+        assert!(entry.turn_to(2));
+        assert!(matches!(send(&mut entry, 0, "again\n"), Piece::Take(_)));
+        assert!(!entry.turn_to(1), "a late piece of the first attempt");
+        assert_eq!(send(&mut entry, 0, "again\n"), Piece::Duplicate);
     }
 
     #[test]

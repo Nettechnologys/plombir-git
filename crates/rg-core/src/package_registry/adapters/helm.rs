@@ -15,11 +15,11 @@
 //! - Index: `GET /api/v1/repos/{owner}/{repo}/packages/helm/index.yaml`
 //! - Download: standard package download endpoint
 
-use flate2::read::GzDecoder;
 use rg_db::package_version_key::helm_version_key;
 
 use crate::package_registry::adapter::{ExtractedMetadata, PackageAdapter};
-use crate::package_registry::artifact::{read_manifest_to_string, PackageArtifact};
+use crate::package_registry::artifact::PackageArtifact;
+use crate::package_registry::own_manifest::{read_own_manifest_text, Container, Place};
 
 pub struct HelmAdapter;
 
@@ -81,24 +81,13 @@ impl PackageAdapter for HelmAdapter {
 
 /// Extract metadata from a Helm chart (.tgz containing Chart.yaml).
 fn extract_from_chart(artifact: &PackageArtifact) -> Result<ExtractedMetadata, anyhow::Error> {
-    let decoder = GzDecoder::new(artifact.reader()?);
-    let mut archive = tar::Archive::new(decoder);
-
-    let mut chart_yaml = None;
-
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.to_path_buf();
-
-        // Chart.yaml is in the chart root directory: {chartname}/Chart.yaml
-        if path.file_name().map(|n| n == "Chart.yaml").unwrap_or(false) {
-            chart_yaml = Some(read_manifest_to_string(&mut entry, "Chart.yaml")?);
-            break;
-        }
-    }
-
-    let yaml_str =
-        chart_yaml.ok_or_else(|| anyhow::anyhow!("invalid Helm chart: no Chart.yaml found"))?;
+    // Chart.yaml is in the chart root directory: {chartname}/Chart.yaml
+    let yaml_str = read_own_manifest_text(
+        artifact,
+        Container::TarGz,
+        Place::TopDirectory("Chart.yaml"),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("invalid Helm chart: no Chart.yaml found"))?;
 
     parse_chart_yaml(&yaml_str)
 }

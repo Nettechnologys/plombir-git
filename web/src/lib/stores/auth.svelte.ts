@@ -4,6 +4,7 @@ import { setToken, getToken, auth, passkeys, setIdentityConflictHandler } from '
 import type { PasskeyDevice } from '#lib/api/passkeys';
 import { ApiError } from '#lib/api/error';
 import { t } from '#lib/i18n';
+import { setMaintenanceMode } from '#lib/stores/instance.svelte';
 import { tick } from 'svelte';
 
 interface User {
@@ -130,6 +131,18 @@ export function getSessionCheckError() {
   return sessionCheckError;
 }
 
+/**
+ * What a refused sign-in says. In maintenance mode the server answers a wrong
+ * password and an account that may not come in alike, so the text covers both.
+ */
+function refusalText(cause: any, fallback: string): string {
+  if (cause instanceof ApiError && cause.code === 'MAINTENANCE_MODE') {
+    setMaintenanceMode(true);
+    return t('auth.login.maintenance_refused');
+  }
+  return cause?.message || fallback;
+}
+
 export async function login(username: string, password: string, rememberMe = false) {
   sessionGeneration++;
   isLoading = true;
@@ -157,7 +170,7 @@ export async function login(username: string, password: string, rememberMe = fal
     await adoptSession(res.token);
     return true;
   } catch (e: any) {
-    error = e.message || 'Login failed';
+    error = refusalText(e, 'Login failed');
     return false;
   } finally {
     isLoading = false;
@@ -186,7 +199,7 @@ export async function completeInitialPassword(password: string, newPassword: str
     await adoptSession(res.token);
     return true;
   } catch (e: any) {
-    error = e.message || 'Could not set the new password';
+    error = refusalText(e, 'Could not set the new password');
     return false;
   } finally {
     isLoading = false;
@@ -207,7 +220,7 @@ export async function verifyMfa(code: string, backup = false) {
     await adoptSession(res.token);
     return true;
   } catch (e: any) {
-    error = e.message || 'MFA verification failed';
+    error = refusalText(e, 'MFA verification failed');
     return false;
   } finally {
     isLoading = false;
@@ -228,7 +241,7 @@ export async function loginWithPasskey(username: string, device: PasskeyDevice =
     await adoptSession(res.token);
     return true;
   } catch (e: any) {
-    error = e.message || 'Passkey login failed';
+    error = refusalText(e, 'Passkey login failed');
     return false;
   } finally {
     isLoading = false;

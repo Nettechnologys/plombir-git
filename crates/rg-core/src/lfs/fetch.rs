@@ -381,8 +381,7 @@ impl<'a> LfsFetcher<'a> {
             self.db,
             self.destination.id,
             self.storage,
-            self.destination.owner,
-            self.destination.name,
+            self.repo_root,
             &entry.pointer.oid,
             &path,
             entry.pointer.size as i64,
@@ -884,7 +883,7 @@ mod tests {
     use super::*;
     use crate::import::trust::TrustedImportOrigins;
     use crate::lfs::pointer::LfsPointer;
-    use sea_orm::{ConnectOptions, Database};
+    use sea_orm::{ConnectOptions, Database, Set};
     use std::sync::{Arc, Mutex};
     use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpStream};
@@ -1027,6 +1026,25 @@ mod tests {
         options.max_connections(1);
         let db = Database::connect(options).await.expect("connect");
         rg_db::run_migrations(&db).await.expect("migrate");
+        let owner = rg_db::ops::user_ops::create_user(&db, OWNER, "importer@x.invalid", "", OWNER)
+            .await
+            .expect("create the owner");
+        let now = chrono::Utc::now();
+        let repository = rg_db::entities::repository::ActiveModel {
+            owner_id: Set(owner.id),
+            name: Set(REPO.to_string()),
+            is_private: Set(false),
+            default_branch: Set("main".to_string()),
+            stars_count: Set(0),
+            forks_count: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        let repository = rg_db::ops::repo_ops::create(&db, repository)
+            .await
+            .expect("create the repository");
+        assert_eq!(repository.id, 1, "what the fetches below name");
         db
     }
 
@@ -1203,6 +1221,57 @@ mod tests {
                 .iter()
                 .any(|request| request.path() == format!("/media/{second_oid}")),
             "an object the budget refuses must not be downloaded"
+        );
+    }
+
+    /// card_ba653ce89a35: a mirror pass goes on for as long as its objects take,
+    /// and the repository can have another name by the time one is there.
+    #[tokio::test]
+    async fn an_object_goes_where_its_repository_is_once_it_has_arrived() {
+        use sea_orm::ConnectionTrait as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = setup_db().await;
+        let payload = b"an object of a mirror".to_vec();
+        let oid = oid_of(&payload);
+        let address = Arc::new(Mutex::new(None::<std::net::SocketAddr>));
+        let handler: Handler = {
+            let (address, payload, oid) = (Arc::clone(&address), payload.clone(), oid.clone());
+            Arc::new(move |request: &Request| {
+                let origin = format!("http://{}", address.lock().unwrap().expect("address"));
+                if request.path() == format!("/media/{oid}") {
+                    return respond("200 OK", "application/octet-stream", &payload);
+                }
+                let answer = serde_json::json!({
+                    "transfer": "basic",
+                    "objects": [{"oid": oid, "size": payload.len(), "actions": {"download": {
+                        "href": format!("{origin}/media/{oid}"),
+                    }}}],
+                });
+                respond("200 OK", LFS_MEDIA_TYPE, answer.to_string().as_bytes())
+            })
+        };
+        let (source, _) = serve(handler).await;
+        *address.lock().unwrap() = Some(source);
+        db.execute_unprepared("UPDATE repositories SET name = 'renamed' WHERE id = 1")
+            .await
+            .expect("rename the repository");
+
+        let outcome = fetch_with(
+            &db,
+            dir.path(),
+            &format!("http://{source}/team/assets.git"),
+            &trusting(source),
+            &[pointer(&oid, payload.len(), "first.bin")],
+        )
+        .await;
+        assert_eq!(outcome.fetched, 1, "failed: {:?}", outcome.failed);
+        let here = crate::lfs::service::lfs_object_key(OWNER, "renamed", &oid, true).unwrap();
+        assert!(
+            crate::blob_storage::instance_blob_storage(dir.path())
+                .exists(&here)
+                .await
+                .unwrap(),
+            "the object is listed, and its bytes are under a name the repository no longer has"
         );
     }
 

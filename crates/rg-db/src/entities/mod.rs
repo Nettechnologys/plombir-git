@@ -93,6 +93,7 @@ pub mod repository_redirect;
 pub mod repository_transfer_lease;
 pub mod review_comment;
 pub mod runner;
+pub mod runner_job_stop;
 pub mod ssh_key;
 pub mod sso_provider;
 pub mod team;

@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use sea_orm::*;
 
 use crate::entities::branch_push::{self, Entity as PushEntity, Model as BranchPush};
+use crate::exact;
 
 /// Commits asked about in one statement. SQLite binds at most 32766 values,
 /// and a pull request may carry more commits than that.
@@ -57,4 +58,25 @@ pub async fn list_of_commits(
         );
     }
     Ok(pushes)
+}
+
+/// The last recorded push that left `ref_name` of the repository at `new_sha`.
+pub async fn latest_of_branch_at(
+    db: &impl ConnectionTrait,
+    repository_id: i64,
+    ref_name: &str,
+    new_sha: &str,
+) -> Result<Option<BranchPush>> {
+    PushEntity::find()
+        .filter(branch_push::Column::RepositoryId.eq(repository_id))
+        .filter(branch_push::Column::NewSha.eq(new_sha))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            branch_push::Column::RefName,
+            ref_name,
+        ))
+        .order_by_desc(branch_push::Column::Id)
+        .one(db)
+        .await
+        .context("db: find who left a branch at a commit")
 }

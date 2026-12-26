@@ -272,27 +272,68 @@ pub(crate) struct ActionJobTemplates {
     /// `false`. The job's `allow_failure` is `false` until it does.
     #[serde(default)]
     pub(crate) allow_failure: Option<ActionTemplate>,
-    /// The built-in actions only some of the variants may take, in the order of
-    /// their steps. One whose condition holds replaces what the job has.
+    /// The built-in actions only some of the variants, or of the runs, may take,
+    /// in the order of their steps. One whose condition holds replaces what the
+    /// job has.
     #[serde(default)]
     pub(crate) variant_actions: Vec<VariantAction>,
+    /// The built-in actions decided for every variant alike.
+    #[serde(default)]
+    pub(crate) decided_actions: Vec<DecidedAction>,
 }
 
 /// An `actions/cache` or `actions/upload-artifact` whose `if:` reads a
 /// `matrix.*` value, or a variable that takes one, so that each variant answers
-/// for itself.
+/// for itself — or what only the runner has, which then answers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct VariantAction {
     pub(crate) condition: String,
     /// What each `env.*` of the condition holds, as an `env:` is stored: with
     /// `${NAME}` where it takes a variable of the job.
     pub(crate) env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) place: ActionPlace,
+    /// `Some` when the runner answers, not the variant.
+    #[serde(default)]
+    pub(crate) at_run_time: Option<AtRunTime>,
     pub(crate) cache: Option<CacheConfig>,
     /// [`ActionJobTemplates::cache_paths`] of this action, and so on.
     pub(crate) cache_paths: Option<Vec<ActionTemplate>>,
     pub(crate) artifacts: Option<ArtifactsConfig>,
     pub(crate) artifact_name: Option<ActionTemplate>,
     pub(crate) artifact_paths: Option<Vec<ActionTemplate>>,
+}
+
+/// A [`VariantAction`] as the runner reads it, after the steps before it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct AtRunTime {
+    /// The action's own `env:`, as far as its condition and its fields read it.
+    pub(crate) env: BTreeMap<String, String>,
+    /// The key of the cache or the name of the artifact, as
+    /// [`rg_process::ci_steps::BuiltIn`] has them, and its paths.
+    pub(crate) name: String,
+    pub(crate) paths: Vec<String>,
+    /// The variant has an answer as well, right unless a step writes one of the
+    /// variables: what an older runner goes by.
+    pub(crate) answered_before: bool,
+}
+
+/// Where the runner meets a built-in action: the first fields of a
+/// [`rg_process::ci_steps::BuiltInAction`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ActionPlace {
+    pub(crate) after: usize,
+    pub(crate) id: Option<String>,
+    pub(crate) uses: String,
+}
+
+/// A built-in action nothing is left to ask about.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct DecidedAction {
+    pub(crate) place: ActionPlace,
+    pub(crate) taken: bool,
+    /// It is a cache, and so the job's when none is taken after it.
+    pub(crate) cache: bool,
 }
 
 impl ActionJobTemplates {
@@ -306,6 +347,7 @@ impl ActionJobTemplates {
             && self.display_name.is_none()
             && self.allow_failure.is_none()
             && self.variant_actions.is_empty()
+            && self.decided_actions.is_empty()
     }
 }
 

@@ -9,7 +9,7 @@ rule whose pattern matches applies; the strictest answer wins.
 | *any rule at all* | The branch cannot be deleted, nor force-pushed unless the rule allows it |
 | `require_pr` | Changes arrive through a pull request. Users in `allowed_push_users` may still push |
 | `require_approval`, `required_approvals` | A merge needs that many approvals that [count](#whose-approval-counts), 1 to 100, and no [standing request for changes](#requested-changes) |
-| `require_status_check`, `required_status_checks` | A merge needs a green pipeline on the head commit; the names, when given, must be among its passed jobs. An agent run is never one of them |
+| `require_status_check`, `required_status_checks` | A merge needs a green pipeline on the head commit, and every check named here [passed](#which-status-checks-count). An agent run is never one of them |
 | `require_signed_commits` | Pushed commits carry a trusted signature. The server cannot sign, so its *Merge* button is refused too |
 
 Approvals and status checks belong to a pull request, so a rule that asks for
@@ -20,6 +20,35 @@ differences: a stored count below 1 is read as 1, and the settings page marks a
 rule direct pushes go around. Its next edit has to mend it.
 
 A pull request is opened only into a branch that exists.
+
+## Which status checks count
+
+A name in `required_status_checks` is compared to the letter, case included; only
+invisible characters, spaces at either end and the way an accent is composed make
+no difference. It is the name of
+
+- a **job** of the pull request's pipeline, or of the branch's own when the pull
+  request's has no such job; or
+- a **commit status** reported on the head commit by somebody with write access
+  to the repository the pull request is in, through
+  `POST /api/v1/repos/{owner}/{name}/statuses/{sha}` or the
+  [external CI webhook](api.md#reports-from-an-external-ci). What is reported to
+  a fork stays in the fork.
+
+When there is both a job and a status of one name, both must have passed. A
+pipeline that ran on the commit must be green whatever the names say. A commit
+that has no pipeline is judged by the statuses alone, if the rule names checks
+and at least one of them was reported; a rule that names none always needs a
+pipeline of this server.
+
+A token created with `deny_protected_merge` cannot report a check that a rule
+of the repository names: the answer is `403`, and the audit log records it.
+
+A reported name and a new name in a rule may not hold an invisible character,
+begin or end with a space, or be in another form than Unicode's NFC: the answer is
+`400`. An emoji keeps what it is written with. A rule saved earlier with such a
+name keeps working: it waits for the check that reads the same, and only a name
+added to it is checked.
 
 ## Whose approval counts
 

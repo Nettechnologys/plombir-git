@@ -26,6 +26,7 @@ export const SSO_ERROR_CODES = [
   'email_not_verified',
   'account_disabled',
   'account_locked',
+  'maintenance',
   'linked_elsewhere',
   'provider_already_linked',
   'session_ended',
@@ -87,6 +88,8 @@ export function ssoErrorMessage(t: Translate, code: SsoErrorCode, provider: stri
       return t('auth.sso_error.account_disabled', p);
     case 'account_locked':
       return t('auth.sso_error.account_locked', p);
+    case 'maintenance':
+      return t('auth.sso_error.maintenance', p);
     case 'linked_elsewhere':
       return t('auth.sso_error.linked_elsewhere', p);
     case 'provider_already_linked':

@@ -15,6 +15,7 @@
   import { createT } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import { stillStopping } from '#lib/leftAccess';
 
   let { username }: { username: string } = $props();
 
@@ -32,6 +33,9 @@
         : t('agents.profile.preset_custom');
 
   let loading = $state(true);
+  // Whether the server has answered for this bot, "no profile" included. A form
+  // over anything else would save defaults on top of the stored profile.
+  let loaded = $state(false);
   let saving = $state(false);
   let deleting = $state(false);
   let error = $state('');
@@ -70,6 +74,9 @@
   }
 
   $effect(() => {
+    // The profile of another bot is not this one's while this one's is loading.
+    loaded = false;
+    fill(null);
     load(username);
   });
 
@@ -89,6 +96,7 @@
       if (!requests.owns(claim, username)) return;
       if (info) agentsEnabled = info.agents_enabled;
       fill(answer);
+      loaded = true;
     } catch (cause: any) {
       if (requests.owns(claim, username)) {
         error = cause.message || t('agents.profile.load_failed');
@@ -124,7 +132,7 @@
       });
       if (!requests.owns(claim, username)) return;
       fill(saved);
-      success = t('agents.profile.saved');
+      success = [t('agents.profile.saved'), stillStopping(t, saved)].filter(Boolean).join(' ');
     } catch (cause: any) {
       if (requests.owns(claim, username)) {
         error = cause.message || t('agents.profile.save_failed');
@@ -147,10 +155,10 @@
     error = '';
     success = '';
     try {
-      await bots.deleteAgentProfile(bot);
+      const answer = await bots.deleteAgentProfile(bot);
       if (!requests.owns(claim, username)) return;
       fill(null);
-      success = t('agents.profile.deleted');
+      success = [t('agents.profile.deleted'), stillStopping(t, answer)].filter(Boolean).join(' ');
     } catch (cause: any) {
       if (requests.owns(claim, username)) {
         error = cause.message || t('agents.profile.delete_failed');
@@ -184,6 +192,8 @@
 
     {#if loading}
       <p class="muted">{t('common.loading')}</p>
+    {:else if !loaded}
+      <button type="button" class="btn retry" onclick={() => load(username)}>{t('common.retry')}</button>
     {:else}
       <form class="profile-form" onsubmit={save}>
         <label class="checkbox wide">

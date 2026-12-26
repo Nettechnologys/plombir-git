@@ -17,8 +17,8 @@ use crate::blob_storage::{BlobKey, BlobStorage};
 ///
 /// The generated blob key is request-private, so recovery can safely use an
 /// exact row lookup as the ownership proof. A failed cleanup deliberately
-/// keeps the journal entry: startup can retry it after the age bound instead
-/// of losing the only name of the orphan. Ownership of `source` transfers once
+/// keeps the journal entry: recovery can try it again instead of
+/// losing the only name of the orphan. Ownership of `source` transfers once
 /// its final blob write succeeds; before that point the caller keeps the staged
 /// file and can retry or let its own spool sweep reclaim it.
 ///
@@ -48,49 +48,55 @@ pub async fn publish_from_file(
     let key = BlobKey::from_segments(["artifacts", "jobs", &job_segment, &object])?;
     let publication_id = Uuid::new_v4().simple().to_string();
 
-    crate::deletion_recovery::open_artifact_creation(storage, &publication_id, &key).await?;
-    if let Err(error) = storage.put_file(&key, source).await {
-        cleanup_uncommitted_artifact(storage, &key, &publication_id, "blob write").await;
-        return Err(error).context("failed to store CI artifact blob");
-    }
-    crate::platform::fs::discard_file_async("staged CI artifact archive", source).await;
+    crate::storage_work::recorded(async {
+        crate::deletion_recovery::open_artifact_creation(storage, &publication_id, &key).await?;
+        if let Err(error) = storage.put_file(&key, source).await {
+            cleanup_uncommitted_artifact(storage, &key, &publication_id, "blob write").await;
+            return Err(error).context("failed to store CI artifact blob");
+        }
+        crate::platform::fs::discard_file_async("staged CI artifact archive", source).await;
 
-    match rg_db::ops::artifact_ops::create_artifact(
-        db,
-        job_id,
-        name,
-        key.as_str(),
-        size,
-        sha256,
-        expires_at,
-    )
+        match rg_db::ops::artifact_ops::create_artifact(
+            db,
+            job_id,
+            name,
+            key.as_str(),
+            size,
+            sha256,
+            expires_at,
+        )
+        .await
+        {
+            Ok(artifact) => {
+                if let Err(error) =
+                    crate::deletion_recovery::mark_committed(storage, &publication_id).await
+                {
+                    tracing::warn!(
+                        artifact_id = artifact.id,
+                        job_id,
+                        blob_key = %key,
+                        error = %format!("{error:#}"),
+                        "CI artifact publication committed, but its recovery entry could not be \
+                         marked committed"
+                    );
+                }
+                crate::deletion_recovery::close(storage, &publication_id).await;
+                Ok(artifact)
+            }
+            Err(error) => {
+                if !crate::deletion_recovery::left_for_recovery(
+                    &error,
+                    "CI artifact",
+                    &publication_id,
+                ) {
+                    cleanup_uncommitted_artifact(storage, &key, &publication_id, "metadata insert")
+                        .await;
+                }
+                Err(error).context("failed to persist CI artifact metadata")
+            }
+        }
+    })
     .await
-    {
-        Ok(artifact) => {
-            if let Err(error) =
-                crate::deletion_recovery::mark_committed(storage, &publication_id).await
-            {
-                tracing::warn!(
-                    artifact_id = artifact.id,
-                    job_id,
-                    blob_key = %key,
-                    error = %format!("{error:#}"),
-                    "CI artifact publication committed, but its recovery entry could not be \
-                     marked committed"
-                );
-            }
-            crate::deletion_recovery::close(storage, &publication_id).await;
-            Ok(artifact)
-        }
-        Err(error) => {
-            if !crate::deletion_recovery::left_for_recovery(&error, "CI artifact", &publication_id)
-            {
-                cleanup_uncommitted_artifact(storage, &key, &publication_id, "metadata insert")
-                    .await;
-            }
-            Err(error).context("failed to persist CI artifact metadata")
-        }
-    }
 }
 
 /// Finish the graceful failure path without weakening the crash path.
@@ -107,7 +113,7 @@ async fn cleanup_uncommitted_artifact(
             failed_step,
             error = %cleanup_error,
             "CI artifact publication failed and cleanup could not prove the blob absent; the \
-             recovery entry remains for startup"
+             recovery entry remains"
         ),
     }
 }

@@ -102,6 +102,10 @@ pub struct TransferContext<'a> {
     pub operation: LfsActionKind,
     pub actor: TransferActor,
     pub gate: &'a dyn TransferGate,
+    /// Told whenever the session has answered everything and waits for the
+    /// client's next request, for a transport that watches for stalled peers,
+    /// and whether the request before did anything.
+    pub rest: rg_git::io_timeout::PeerRest,
 }
 
 /// One packet off the wire.
@@ -154,6 +158,7 @@ where
     let mut reader = BufReader::new(reader);
     let mut out = Out {
         w: BufWriter::new(writer),
+        did_work: false,
     };
 
     out.text("version=1").await?;
@@ -162,6 +167,16 @@ where
 
     let mut owner_name: Option<String> = None;
     loop {
+        // git-lfs holds several sessions and asks for its objects a hundred at
+        // a time: while one session carries a large object, the others wait
+        // here for the next hundred (card_a257909bb053). A request that has
+        // begun to arrive is no such wait.
+        if std::mem::take(&mut out.did_work) {
+            ctx.rest.earned();
+        }
+        if reader.buffer().is_empty() {
+            ctx.rest.begin();
+        }
         let Some(request) = read_request(&mut reader).await? else {
             // The client went away between requests: git-lfs quits politely,
             // but a closed pipe here loses nothing.
@@ -204,7 +219,10 @@ where
             "verify-object" => {
                 drain_if_delimited(&mut reader, &request).await?;
                 match verify_object(ctx, &request, operand).await? {
-                    Ok(()) => out.status(200, &[]).await?,
+                    Ok(()) => {
+                        out.did_work = true;
+                        out.status(200, &[]).await?;
+                    }
                     Err(refusal) => out.refuse(&refusal).await?,
                 }
             }
@@ -347,6 +365,7 @@ where
         answers.push(format!("{oid} {size} {action}"));
     }
 
+    out.did_work = !answers.is_empty();
     out.text("status 200").await?;
     out.text("hash-algo=sha256").await?;
     out.delim().await?;
@@ -407,7 +426,7 @@ where
     let ceiling = usize::try_from(size)
         .unwrap_or(usize::MAX)
         .min(LFS_OBJECT_MAX_BYTES);
-    let mut spool = ObjectSpool::create(path, ceiling).await?;
+    let mut spool = ObjectSpool::create(path, ceiling, ctx.repo.id).await?;
     let mut refusal = None;
     loop {
         let packet = match read_packet(reader).await {
@@ -466,16 +485,18 @@ where
         ctx.storage,
         ctx.limits,
         UploadTarget {
+            repo_root: ctx.repo_root,
             repo_id: ctx.repo.id,
-            owner: ctx.owner,
-            repo: ctx.repo_name,
             oid,
         },
         spooled,
     )
     .await
     {
-        Ok(()) => out.status(200, &[]).await,
+        Ok(()) => {
+            out.did_work = true;
+            out.status(200, &[]).await
+        }
         Err(error) => out.refuse(&refusal_for(&error)).await,
     }
 }
@@ -588,6 +609,7 @@ where
                 .await;
         }
     };
+    out.did_work = true;
     out.text("status 200").await?;
     out.text(&format!("size={}", object.size)).await?;
     out.delim().await?;
@@ -610,7 +632,10 @@ where
     };
     let ref_name = argument(&request.args, "refname");
     match locks::create_lock(ctx.db, ctx.repo.id, user_id, path, ref_name).await {
-        Ok(CreateOutcome::Created(lock)) => out.status(201, &lock_args(&lock)).await,
+        Ok(CreateOutcome::Created(lock)) => {
+            out.did_work = true;
+            out.status(201, &lock_args(&lock)).await
+        }
         Ok(CreateOutcome::AlreadyLocked(lock)) => {
             let message = format!("`{}` is already locked by {}", lock.path, lock.owner.name);
             out.refuse_with(409, &lock_args(&lock), &message).await
@@ -651,7 +676,10 @@ where
         return out.refuse(&Refusal::new(404, "lock not found")).await;
     };
     match locks::unlock(ctx.db, ctx.repo.id, user_id, id, force).await? {
-        UnlockOutcome::Unlocked(lock) => out.status(200, &lock_args(&lock)).await,
+        UnlockOutcome::Unlocked(lock) => {
+            out.did_work = true;
+            out.status(200, &lock_args(&lock)).await
+        }
         UnlockOutcome::NotFound => out.refuse(&Refusal::new(404, "lock not found")).await,
         UnlockOutcome::OwnedByAnother(lock) => {
             let message = format!(
@@ -769,6 +797,9 @@ fn refusal_for(error: &anyhow::Error) -> Refusal {
     }
     if let Some(conflict) = error.downcast_ref::<Conflict>() {
         return Refusal::new(409, conflict.message.clone());
+    }
+    if let Some(in_use) = error.downcast_ref::<crate::operation_lock::RepositoryInUse>() {
+        return Refusal::new(503, in_use.to_string());
     }
     if error.downcast_ref::<NotFound>().is_some()
         || matches!(
@@ -893,6 +924,10 @@ impl ObjectBody {
 
 struct Out<W> {
     w: BufWriter<W>,
+    /// Whether the request being answered moved, checked or locked an object. A
+    /// greeting, a question and a refusal do not make the session worth keeping
+    /// any longer.
+    did_work: bool,
 }
 
 impl<W: AsyncWrite + Unpin> Out<W> {
@@ -1150,6 +1185,7 @@ mod tests {
                 operation,
                 actor,
                 gate: &self.gate,
+                rest: Default::default(),
             }
         }
 
@@ -1301,6 +1337,13 @@ mod tests {
         };
         let (served, ()) = tokio::join!(serve(server, &ctx), script(client));
         served
+    }
+
+    /// Nothing is wrong with the server, which is what a `500` would say.
+    #[test]
+    fn an_object_for_a_repository_in_use_is_to_be_sent_again() {
+        let in_use = anyhow::Error::from(crate::operation_lock::RepositoryInUse).context("store");
+        assert_eq!(refusal_for(&in_use).code, 503);
     }
 
     #[tokio::test]
@@ -1704,5 +1747,62 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// W9E-R1: a session may wait long for its next request, and every command
+    /// used to start that wait anew, so one that did nothing kept it for ever.
+    #[tokio::test]
+    async fn only_work_starts_the_wait_for_the_next_request_anew() {
+        use rg_git::io_timeout::{is_idle_timeout, IdleTimeout};
+        use std::time::Duration;
+
+        /// A minute on the clock of the session and none on the database's.
+        async fn a_minute_passes() {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60)).await;
+            tokio::time::resume();
+        }
+
+        let f = fixture().await;
+        let ctx = f.context(LfsActionKind::Upload, f.user());
+        let (client, server) = tokio::io::duplex(256 * 1024);
+        let server = IdleTimeout::new(server, Some(Duration::from_secs(10)))
+            .rest_between_requests(ctx.rest.clone(), Duration::from_secs(100));
+        let (r, w) = tokio::io::split(client);
+        let mut c = Client {
+            r: BufReader::new(r),
+            w,
+        };
+        let oid = oid_of(b"hello");
+        let script = async move {
+            c.handshake().await;
+            for _ in 0..3 {
+                a_minute_passes().await;
+                let put = c
+                    .send_with(&format!("put-object {oid}"), &["size=5"], &[b"hello"])
+                    .await;
+                assert_eq!(put.status(), "status 200", "{put:?}");
+            }
+
+            a_minute_passes().await;
+            assert_eq!(c.send("version 1", &[]).await.status(), "status 200");
+            assert_eq!(c.send("list-lock", &[]).await.status(), "status 200");
+            let nothing = c.send_with("batch", &["hash-algo=sha256"], &[]).await;
+            assert_eq!(nothing.status(), "status 200");
+            let unknown = c.send("frobnicate", &[]).await;
+            assert_eq!(unknown.status(), "status 400");
+            let missing = c
+                .send(&format!("verify-object {}", oid_of(b"?")), &["size=1"])
+                .await;
+            assert_eq!(missing.status(), "status 404");
+            a_minute_passes().await;
+            match tokio::time::timeout(Duration::from_secs(5), read_packet(&mut c.r)).await {
+                Ok(Ok(None)) => {}
+                Ok(other) => panic!("the session was to end, and said {other:?}"),
+                Err(_) => panic!("commands that did nothing kept the session"),
+            }
+        };
+        let (served, ()) = tokio::join!(serve(server, &ctx), script);
+        assert!(is_idle_timeout(&served.unwrap_err()));
     }
 }

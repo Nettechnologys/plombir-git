@@ -111,6 +111,29 @@ impl std::fmt::Display for DeadCredential {
 
 impl std::error::Error for DeadCredential {}
 
+/// A live access token without the `repo` scope, presented to git
+/// (card_af72b8f5b26b).
+///
+/// Served as anonymous, such a request read a public repository as nobody and
+/// was asked for a password by a private one. It is refused on both, although
+/// anybody may read the first: the holder asked as this token, the REST API and
+/// the registry refuse it as well, and one answer for every repository says
+/// nothing about any of them. Reading without rights is what a request without
+/// a credential is for.
+#[derive(Debug)]
+pub(crate) struct RepoScopeMissing;
+
+impl std::fmt::Display for RepoScopeMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "personal access token scope denied: git needs a token with the 'repo' scope, \
+             or no token at all to read a public repository",
+        )
+    }
+}
+
+impl std::error::Error for RepoScopeMissing {}
+
 /// Whether `candidate`, which resolved to nothing live, is recognisably one of
 /// this server's own user credentials — see [`DeadCredential`].
 fn is_dead_own_credential(candidate: &str, jwt_secret: &str) -> bool {
@@ -241,19 +264,14 @@ pub(crate) async fn pat_auth_middleware(
     // One budget per bot account, however many tokens or addresses it uses.
     // The MCP endpoint's own request is what counts for a tool call; the
     // in-process calls it makes on the agent's behalf are not counted again.
-    if grant.owner().is_bot()
-        && mcp_call.is_none()
-        && !state
-            .agent_rate_limiter
-            .allow_key(&format!("agent:{}", grant.owner().id))
-    {
-        if let Some(c) = crate::metrics::rate_limit::BLOCKED.get() {
-            c.inc();
+    if grant.owner().is_bot() && mcp_call.is_none() {
+        let budget = format!("agent:{}", grant.owner().id);
+        if let Err(wait) = state.agent_rate_limiter.spend(&budget) {
+            let refusal = error::AppError::rate_limited(
+                "this agent account has exhausted its request budget; try again later",
+            );
+            return crate::rate_limit::blocked(refusal.into_response(), wait);
         }
-        return error::AppError::rate_limited(
-            "this agent account has exhausted its request budget; try again later",
-        )
-        .into_response();
     }
 
     let context = grant.credential_context(mcp_call.map(|call| call.tool));
@@ -409,6 +427,7 @@ pub(crate) async fn extract_git_credential(
         return git_credential_from(
             db,
             db_write,
+            headers,
             jwt_secret,
             [password, username]
                 .into_iter()
@@ -418,15 +437,18 @@ pub(crate) async fn extract_git_credential(
     } else {
         Vec::new()
     };
-    git_credential_from(db, db_write, jwt_secret, candidates.into_iter()).await
+    git_credential_from(db, db_write, headers, jwt_secret, candidates.into_iter()).await
 }
 
-/// The first candidate that resolves, `None` when none was presented, and
-/// [`DeadCredential`] when one of this server's own credentials was presented
-/// and resolved to nothing live.
+/// The first candidate that resolves, `None` when none was presented.
+///
+/// Fails with [`RepoScopeMissing`] when that first one is a token not meant for
+/// git, and with [`DeadCredential`] when one of this server's own credentials
+/// was presented and resolved to nothing live.
 async fn git_credential_from<'a>(
     db: &DatabaseConnection,
     db_write: &DatabaseConnection,
+    headers: &axum::http::HeaderMap,
     jwt_secret: &str,
     candidates: impl Iterator<Item = &'a str>,
 ) -> anyhow::Result<Option<GitCredential>> {
@@ -440,15 +462,27 @@ async fn git_credential_from<'a>(
             }));
         }
         if let Some((pat, owner)) = resolve_pat(db, db_write, candidate).await? {
-            if rg_core::auth::pat_scope::has_scope(&pat.scopes, "repo") {
-                let user_id = pat.user_id;
-                let grant = crate::agent_scope::TokenGrant::load(db, pat, owner).await?;
-                return Ok(Some(GitCredential {
-                    user_id,
-                    grant: Some(grant),
-                }));
+            if !rg_core::auth::pat_scope::has_scope(&pat.scopes, "repo") {
+                crate::agent_scope::record_scope_denial(
+                    db,
+                    &owner,
+                    pat.id,
+                    headers,
+                    serde_json::json!({
+                        "reason": "scope",
+                        "required_scope": "repo",
+                        "transport": "git",
+                    }),
+                )
+                .await;
+                return Err(anyhow::Error::new(RepoScopeMissing));
             }
-            continue;
+            let user_id = pat.user_id;
+            let grant = crate::agent_scope::TokenGrant::load(db, pat, owner).await?;
+            return Ok(Some(GitCredential {
+                user_id,
+                grant: Some(grant),
+            }));
         }
         dead |= is_dead_own_credential(candidate, jwt_secret);
     }

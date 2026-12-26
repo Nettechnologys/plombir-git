@@ -67,6 +67,7 @@ use sea_orm::DatabaseConnection;
 use serde::Serialize;
 
 use crate::blob_storage::BlobStorage;
+use crate::lease::LeaseHold;
 use crate::lfs::service::LfsRepository;
 use rg_db::entities::lfs_object::Model as LfsObject;
 
@@ -196,8 +197,8 @@ pub struct KeptObject {
     pub reason: &'static str,
 }
 
-/// Objects leased at a time by [`prune`]. A server that dies in between leaves
-/// at most this many waiting for their next upload.
+/// Objects leased at a time by [`prune`], and so how many uploads and pushes of
+/// them can meet a lease at once.
 const REMOVAL_BATCH: usize = 100;
 
 /// How often [`prune`] reads the history again because the refs moved.
@@ -345,9 +346,10 @@ impl Removal<'_> {
         refs: &[(String, String)],
     ) -> Result<BTreeSet<String>> {
         for (index, batch) in unused.chunks(REMOVAL_BATCH).enumerate() {
-            let token = uuid::Uuid::new_v4().to_string();
+            let token = crate::lease::new_token();
             let mut leased = Vec::with_capacity(batch.len());
             for row in batch {
+                let hold = lease_hold(self.db, row.id, &token);
                 match rg_db::ops::lfs_object_ops::lease_unused_for_removal(
                     self.db,
                     self.repo.id,
@@ -357,8 +359,11 @@ impl Removal<'_> {
                 )
                 .await
                 {
-                    Ok(true) => leased.push(row),
-                    Ok(false) => self.keep(&row.oid, "an upload or a push of it is in progress"),
+                    Ok(true) => leased.push((row, hold)),
+                    Ok(false) => {
+                        hold.forget();
+                        self.keep(&row.oid, "an upload or a push of it is in progress");
+                    }
                     Err(error) => {
                         self.release(&leased, &token).await;
                         return Err(error);
@@ -374,12 +379,13 @@ impl Removal<'_> {
                 unchanged?;
                 return Ok(leased
                     .into_iter()
+                    .map(|(row, _)| row)
                     .chain(unused.iter().skip((index + 1) * REMOVAL_BATCH))
                     .map(|row| row.oid.clone())
                     .collect());
             }
-            for (position, row) in leased.iter().enumerate() {
-                if let Err(error) = self.remove_leased(row, &token).await {
+            for (position, (row, hold)) in leased.iter().enumerate() {
+                if let Err(error) = self.remove_leased(row, hold, &token).await {
                     self.release(&leased[position + 1..], &token).await;
                     return Err(error);
                 }
@@ -393,15 +399,40 @@ impl Removal<'_> {
     /// for it instead of finding the old bytes still in place, reusing them and
     /// losing them a moment later (card_10864c45e31e), and no push is told the
     /// object is stored.
-    async fn remove_leased(&mut self, row: &LfsObject, token: &str) -> Result<()> {
+    ///
+    /// Cut short from here on, it leaves a row that no longer promises the
+    /// bytes: nobody can tell how many of them had gone.
+    async fn remove_leased(
+        &mut self,
+        row: &LfsObject,
+        lease: &LeaseHold,
+        token: &str,
+    ) -> Result<()> {
+        use rg_db::ops::lfs_object_ops;
+
+        let removing = lfs_object_ops::removing_token(token);
+        let removal = removal_hold(self.db, row.id, &removing);
         // The others of the batch went first, however long that took. The
-        // lease runs out for all of them at once unless it is renewed.
-        if !rg_db::ops::lfs_object_ops::renew_publication_lease(self.db, row.id, token).await? {
+        // lease runs out for all of them at once unless it is renewed here.
+        let begun = lfs_object_ops::begin_removal(self.db, row.id, token).await?;
+        lease.forget();
+        if !begun {
+            removal.forget();
             self.keep(&row.oid, "an upload or a push of it is in progress");
             return Ok(());
         }
-        remove_stored_bytes(self.storage, &self.legacy_root, self.repo, &row.oid).await;
-        if !rg_db::ops::lfs_object_ops::delete_leased(self.db, self.repo.id, row.id, token).await? {
+        removal
+            .scope(remove_stored_bytes(
+                self.storage,
+                &self.legacy_root,
+                self.repo,
+                &row.oid,
+            ))
+            .await;
+        let deleted =
+            lfs_object_ops::delete_leased(self.db, self.repo.id, row.id, &removing).await?;
+        removal.forget();
+        if !deleted {
             // Only a takeover of a lease held past its expiry gets here. The
             // bytes are gone and the row still promises them, so say so.
             tracing::error!(
@@ -419,20 +450,37 @@ impl Removal<'_> {
 
     /// Give back this removal's own leases. One that cannot be given back runs
     /// out by itself, and the object's next upload takes it over.
-    async fn release(&self, leased: &[&LfsObject], token: &str) {
-        for row in leased {
-            if let Err(error) =
-                rg_db::ops::lfs_object_ops::release_publication_lease(self.db, row.id, token).await
+    async fn release(&self, leased: &[(&LfsObject, LeaseHold)], token: &str) {
+        for (row, hold) in leased {
+            match rg_db::ops::lfs_object_ops::release_publication_lease(self.db, row.id, token)
+                .await
             {
-                tracing::warn!(
+                Ok(_) => hold.forget(),
+                Err(error) => tracing::warn!(
                     repo_id = self.repo.id,
                     oid = %row.oid,
                     error = %format!("{error:#}"),
                     "failed to release the lease of an LFS object that is not removed after all"
-                );
+                ),
             }
         }
     }
+}
+
+/// Gives back the lease of an object nothing has been deleted of yet.
+fn lease_hold(db: &DatabaseConnection, id: i64, token: &str) -> LeaseHold {
+    let (db, token) = (db.clone(), token.to_string());
+    LeaseHold::new("the lease of an unused LFS object", async move {
+        rg_db::ops::lfs_object_ops::release_publication_lease(&db, id, &token).await
+    })
+}
+
+/// Leaves an object whose bytes were being deleted as one that is not stored.
+fn removal_hold(db: &DatabaseConnection, id: i64, removing: &str) -> LeaseHold {
+    let (db, removing) = (db.clone(), removing.to_string());
+    LeaseHold::new("the lease of an LFS object being removed", async move {
+        rg_db::ops::lfs_object_ops::abandon_removal(&db, id, &removing).await
+    })
 }
 
 /// Remove every place the object's bytes may be stored for this repository:

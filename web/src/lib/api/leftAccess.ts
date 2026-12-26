@@ -15,3 +15,9 @@ export interface LeftAccess {
   /** What is there without a recorded author; a removal leaves it alone. */
   unattributed: LeftItem[];
 }
+
+/** What a change that takes access away answers when an agent run goes on. */
+export interface RunsStopping {
+  /** `202`: a run that rested on the access ends within a minute, not now. */
+  agent_runs_stopping?: boolean;
+}

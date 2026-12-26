@@ -140,17 +140,19 @@ async fn stage_git_body(
         RequestCoding::Gzip => Some(flate2::write::GzDecoder::new(Vec::new())),
     };
 
+    let stalled = || {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "git request body idle timeout: no data within the idle window".to_string(),
+        )
+    };
+
     loop {
         // Await the next frame, bounded by the idle window when enabled.
         let framed = match idle {
             Some(dur) => match tokio::time::timeout(dur, body.frame()).await {
                 Ok(framed) => framed,
-                Err(_elapsed) => {
-                    return Err((
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "git request body idle timeout: no data within the idle window".to_string(),
-                    ));
-                }
+                Err(_elapsed) => return Err(stalled()),
             },
             None => body.frame().await,
         };
@@ -179,7 +181,8 @@ async fn stage_git_body(
             }
             // Clean end of stream.
             None => break,
-            // Body error: distinguish an upstream size-limit trip (413) from any
+            // Body error: distinguish an upstream size-limit trip (413) and the
+            // listener's own idle bound, the same window as here (504), from any
             // other transport error (400). `axum::Error` *wraps* the underlying
             // cause (e.g. `LengthLimitError` from `RequestBodyLimitLayer`), so we
             // unwrap to its inner boxed error and walk the whole `source()` chain
@@ -191,6 +194,9 @@ async fn stage_git_body(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "git request body exceeds the maximum allowed size".to_string(),
                     ));
+                }
+                if crate::body_limit::is_idle_error(&*inner) {
+                    return Err(stalled());
                 }
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -1075,7 +1081,9 @@ async fn stream_upload_pack_response(
 /// A credential of this server that names nothing live — a revoked or expired
 /// token, an expired session — is the client's to fix, and is answered `401`
 /// with the challenge that makes `git` ask its credential helper again,
-/// rather than served as anonymous (card_a4af86811bd9). Anything else is a
+/// rather than served as anonymous (card_a4af86811bd9). A live token that may
+/// not touch repositories is answered `403` with the reason and no challenge:
+/// a `401` would have `git` forget a token that is good. Anything else is a
 /// failure to look the credential up, and keeps its 5xx.
 fn git_credential_failure(
     e: &anyhow::Error,
@@ -1087,6 +1095,13 @@ fn git_credential_failure(
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Basic realm=\"Plombir Git\"")],
             crate::pat_auth::DeadCredential.to_string(),
+        );
+    }
+    if let Some(refused) = e.downcast_ref::<crate::pat_auth::RepoScopeMissing>() {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/plain")],
+            refused.to_string(),
         );
     }
     (
@@ -1871,12 +1886,27 @@ pub(crate) async fn handle_git_receive_pack(
                         );
                     }
 
+                    // The refs may be on their way right now: that step is not
+                    // cancelled with the handler (card_bad1d1a2ca97).
+                    applied.settled().await;
                     let (landed, response) = split_failed_receive_pack(failure, &applied);
                     if let Some(ref_updates) = landed {
                         tracing::warn!(
                             %owner, %repo, refs = ref_updates.len(),
                             "git receive-pack came back empty-handed after its refs landed — running the post-push hooks anyway"
                         );
+                        // What the same push was refused is as settled as what
+                        // landed, and the client was told of neither
+                        // (card_ed95e4c333e3).
+                        record_token_push_denials(
+                            credential.as_ref(),
+                            &headers,
+                            &owner,
+                            &repo,
+                            repo_model.id,
+                            &ref_updates,
+                        )
+                        .await;
                         state.spawn_post_push_hooks(
                             repo_path.clone(),
                             owner.clone(),
@@ -2093,6 +2123,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT, "idle drip → 504");
+    }
+
+    /// The listener watches the same body, and may be the one to notice.
+    #[tokio::test]
+    async fn a_stall_the_listener_noticed_is_a_504_as_well() {
+        let stalled = Body::from_stream(futures::stream::iter([Err::<Bytes, _>(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "idle for too long"),
+        )]));
+        let body = Body::new(http_body_util::Limited::new(stalled, 1024));
+        let root = tempfile::tempdir().unwrap();
+        let err = stage_git_body(body, super::RequestCoding::Identity, root.path(), 1024, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT, "{}", err.1);
     }
 
     /// Continuous-but-slow chunks (each gap under the idle window) buffer fully:

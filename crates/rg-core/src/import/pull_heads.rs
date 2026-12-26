@@ -10,7 +10,9 @@
 //! So an open pull request whose branch did not come over with the clone gets a
 //! branch of its own, `pr-<number>/<branch>`, at the head the source keeps for
 //! it. The clone brought that commit under `refs/imported-pulls/`, which stays
-//! as it is.
+//! as it is. An import that finds the repository cloned already brings the heads
+//! that are new under a name of the source's own below it ([`KeptHeads`]), so
+//! that one source's number 7 never replaces another's (card_e6384d980656).
 //!
 //! **Whose branch it is** is written down before the branch is made, in the
 //! pull request's `imported_objects` row. A branch under such a name with no
@@ -28,6 +30,7 @@ use rg_db::ops::imported_object_ops::{self, ObjectKind, SourceRepository};
 use rg_db::ops::pull_request_ops;
 use rg_git::cli_gateway::global_gateway;
 use sea_orm::DatabaseConnection;
+use sha2::{Digest, Sha256};
 
 use super::github_client::GitHubPR;
 use super::gitlab_client::GitLabMR;
@@ -171,6 +174,41 @@ pub(super) struct PlacedHead {
     own: bool,
 }
 
+/// Where the heads of the source being imported are, and what this import did
+/// to bring them.
+///
+/// The clone keeps them by number alone. Those fetched later are kept under
+/// [`Heads::name_of_source`]. Either were put there by this import or left by an
+/// earlier one; the latter may have moved at the source since, so of them only
+/// the ones the source still names are taken.
+#[derive(Debug, Default)]
+pub(super) struct KeptHeads {
+    /// This import made the clone, so all that is kept by number is this
+    /// source's, and current.
+    pub(super) cloned: bool,
+    /// This import fetched the ones kept under the source's name.
+    pub(super) fetched: bool,
+    /// The source did not give its heads, or none of those that were missing,
+    /// and is not asked again.
+    pub(super) refused: bool,
+    /// The bytes the repository held before this import wrote to it, once known.
+    pub(super) held_before: Option<u64>,
+    /// The bytes of LFS objects that the fetched heads point at.
+    pub(super) lfs_bytes: u64,
+}
+
+impl KeptHeads {
+    /// What the clone step of an import with `stats` left.
+    pub(super) fn after_clone(stats: &ImportStats) -> Self {
+        Self {
+            cloned: stats.repo_cloned,
+            refused: stats.pull_request_heads_failed.is_some(),
+            held_before: stats.repo_cloned.then_some(0),
+            ..Self::default()
+        }
+    }
+}
+
 /// The repository the heads of one import are placed in.
 pub(super) struct Heads<'a> {
     pub(super) db: &'a DatabaseConnection,
@@ -179,12 +217,48 @@ pub(super) struct Heads<'a> {
     /// keeps when the import is cancelled.
     pub(super) turn: &'a OperationLock,
     pub(super) source: SourceRepository<'a>,
-    /// This import made the clone, so `refs/imported-pulls/` holds the heads of
-    /// this very source.
-    pub(super) cloned: bool,
+    pub(super) kept: KeptHeads,
 }
 
 impl Heads<'_> {
+    /// What the heads of the source are kept under when the clone did not bring
+    /// them: a name no number can be, and no other source has.
+    pub(super) fn name_of_source(&self) -> String {
+        let named = format!("{}\n{}", self.source.origin, self.source.source_repo_id);
+        format!("by-{}", &hex::encode(Sha256::digest(named))[..16])
+    }
+
+    /// Those of `new` the source should be asked for, because they are not here
+    /// as it names them. For a pull request that is over it is asked once: the
+    /// commits of an old one may be gone there too.
+    pub(super) async fn lacking<'h>(&self, new: &'h [SourceHead]) -> Result<Vec<&'h SourceHead>> {
+        let mut lacking = Vec::new();
+        if self.kept.refused {
+            return Ok(lacking);
+        }
+        let asked_before = self.kept.cloned || self.kept.fetched;
+        for head in new.iter().filter(|head| head.open || !asked_before) {
+            if head.sha.is_some() && self.kept_head(head).await? != head.sha {
+                lacking.push(head);
+            }
+        }
+        Ok(lacking)
+    }
+
+    /// Take note of a fetch that was made for `lacking`. Every fetch asks for
+    /// all the heads of the source, so one that brought none of these says that
+    /// it does not have them, and the next page of its list would ask again.
+    pub(super) async fn fetched_for(&mut self, lacking: &[&SourceHead]) -> Result<()> {
+        self.kept.fetched = true;
+        for head in lacking {
+            if self.kept_head(head).await? == head.sha {
+                return Ok(());
+            }
+        }
+        self.kept.refused = true;
+        Ok(())
+    }
+
     /// Decide where `head` is here, and create the branch it needs.
     pub(super) async fn place(&self, head: SourceHead) -> Result<PlacedHead> {
         let mut placed = PlacedHead {
@@ -203,7 +277,20 @@ impl Heads<'_> {
             // missing with nothing to restore it from is what it was at the
             // source.
             if let Some(branch) = &placed.source.branch {
-                if kept.is_none() || self.tip(branch).await?.is_some() {
+                let has_it = match &kept {
+                    None => true,
+                    Some(sha) => match self.tip(branch).await? {
+                        None => false,
+                        Some(_) if self.kept.cloned && !self.kept.fetched => true,
+                        // Cloned by an earlier import, it may be behind the
+                        // source since, or be somebody else's of the same name.
+                        Some(tip) => {
+                            tip == *sha
+                                || rg_git::kept_refs::is_ancestor(self.repo_path, sha, &tip).await?
+                        }
+                    },
+                };
+                if has_it {
                     return Ok(placed);
                 }
             }
@@ -355,15 +442,29 @@ impl Heads<'_> {
         self.turn.scope(change).await
     }
 
-    /// The head the clone keeps for this pull request.
+    /// The head that is kept here for this pull request.
     ///
-    /// It is taken as the source's even where the API names another commit: a
-    /// push between the clone and the listing. After an import that did not
-    /// clone, the refs may be another source's, so there the two have to agree.
+    /// One this import brought is taken as the source's even where the API names
+    /// another commit: a push between the two. Any other may be an older one or,
+    /// among those a clone left, another source's, so there the two have to
+    /// agree.
     async fn kept_head(&self, head: &SourceHead) -> Result<Option<String>> {
+        let named = |sha: &String| head.sha.as_ref() == Some(sha);
+        let by_number = format!("{}/head", head.number);
+        let by_source = format!("{}/{by_number}", self.name_of_source());
+        let kept = self.kept_ref(&by_source).await?;
+        if let Some(sha) = kept.filter(|sha| self.kept.fetched || named(sha)) {
+            return Ok(Some(sha));
+        }
+        let kept = self.kept_ref(&by_number).await?;
+        Ok(kept.filter(|sha| self.kept.cloned || named(sha)))
+    }
+
+    /// The commit the ref `name` below [`IMPORTED_PULL_HEADS_PREFIX`] is at.
+    async fn kept_ref(&self, name: &str) -> Result<Option<String>> {
         let repo_path = self.repo_path.to_path_buf();
-        let refname = format!("{IMPORTED_PULL_HEADS_PREFIX}{}/head", head.number);
-        let kept = crate::blocking::run_blocking_git("reading an imported head", move || {
+        let refname = format!("{IMPORTED_PULL_HEADS_PREFIX}{name}");
+        crate::blocking::run_blocking_git("reading an imported head", move || {
             if !repo_path.exists() {
                 return Ok(None);
             }
@@ -381,8 +482,7 @@ impl Heads<'_> {
                 .to_string();
             Ok(Some(sha))
         })
-        .await?;
-        Ok(kept.filter(|sha| self.cloned || head.sha.as_deref() == Some(sha.as_str())))
+        .await
     }
 }
 
@@ -467,7 +567,10 @@ mod tests {
                 origin: "github",
                 source_repo_id: 11,
             },
-            cloned,
+            kept: KeptHeads {
+                cloned,
+                ..KeptHeads::default()
+            },
         }
     }
 
@@ -632,6 +735,86 @@ mod tests {
         let placed = heads.place(own("gone")).await.unwrap();
         assert_eq!(placed.branch, "pr-7/gone");
         assert_eq!(placed.sha, Some(head.clone()));
+    }
+
+    /// The heads fetched since the clone are kept by their source. This import's
+    /// are taken as they are; an earlier import's only while the source still
+    /// names them. The branch of the pull request's name is its head only if it
+    /// has the commit.
+    #[tokio::test]
+    async fn heads_that_came_after_the_clone_are_taken_from_their_source() {
+        let (directory, main, head) = repository();
+        let repo = directory.path();
+        let db = database().await;
+        let turn = turn(directory.path()).await;
+        let mut heads = heads(&db, repo, &turn, false);
+        let name = heads.name_of_source();
+        heads.source.source_repo_id += 1;
+        assert_ne!(name, heads.name_of_source());
+        heads.source.source_repo_id -= 1;
+        let later = git(
+            repo,
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit-tree",
+                &format!("{main}^{{tree}}"),
+                "-p",
+                &main,
+                "-m",
+                "later",
+            ],
+        );
+        let kept_as = format!("refs/imported-pulls/{name}/7/head");
+        git(repo, &["update-ref", &kept_as, &later]);
+
+        let mut stats = ImportStats::default();
+        for (fetched, named, expected) in [
+            (true, ANOTHER_COMMIT, Some(&later)),
+            (false, ANOTHER_COMMIT, None),
+            (false, later.as_str(), Some(&later)),
+            // Not fetched since, and an earlier import's clone has it.
+            (false, head.as_str(), Some(&head)),
+        ] {
+            heads.kept.fetched = fetched;
+            let new = from_fork("feature", named);
+            assert_eq!(
+                !heads.lacking(&[new]).await.unwrap().is_empty(),
+                named == ANOTHER_COMMIT
+            );
+            let placed = heads.place(from_fork("feature", named)).await.unwrap();
+            assert_eq!(placed.lost, expected.is_none(), "{fetched} {named}");
+            if expected.is_some() {
+                assert_eq!(placed.sha.as_ref(), expected, "{fetched} {named}");
+            }
+            heads.settle(placed, false, &mut stats).await.unwrap();
+        }
+
+        let own = || SourceHead {
+            fork_of: None,
+            external: false,
+            ..from_fork("main", &later)
+        };
+        let placed = heads.place(own()).await.unwrap();
+        assert_eq!(placed.branch, "pr-7/main");
+        heads.settle(placed, false, &mut stats).await.unwrap();
+        git(repo, &["update-ref", "refs/heads/main", &later]);
+        assert_eq!(heads.place(own()).await.unwrap().branch, "main");
+
+        // What is over is asked for once, and a source that refused never.
+        let over = || SourceHead {
+            open: false,
+            ..from_fork("feature", ANOTHER_COMMIT)
+        };
+        heads.kept.fetched = false;
+        assert_eq!(heads.lacking(&[over()]).await.unwrap().len(), 1);
+        heads.kept.fetched = true;
+        assert!(heads.lacking(&[over()]).await.unwrap().is_empty());
+        heads.kept.refused = true;
+        let new = [from_fork("feature", ANOTHER_COMMIT)];
+        assert!(heads.lacking(&new).await.unwrap().is_empty());
     }
 
     /// Whose code a head is has to be said by the source. Silence is not "ours".

@@ -929,8 +929,10 @@ async fn a_log_with_an_unreadable_reachable_parent_is_a_server_error() {
         "fixture must fail only when gix reads the reachable parent"
     );
 
+    // Another question than before: the answer to that one is kept, as the
+    // history of a commit does not change.
     let resp = client
-        .get(&url)
+        .get(format!("{url}?limit=7"))
         .bearer_auth(&token)
         .send()
         .await

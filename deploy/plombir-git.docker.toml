@@ -77,9 +77,11 @@ allow_insecure_ldap_endpoints = []
 allow_insecure_http = false
 
 [ci]
-# Run CI jobs in Docker containers. Requires mounting the host Docker socket
-# into the runner, which is root-equivalent access to the host — see the
-# commented `runner` service in docker-compose.hostdir.yml.
+# Run CI jobs in Docker containers. The image has no `docker` client, and the
+# host's Docker socket mounted into this container would be root on the host:
+# leave this off here, and run `plombir-git-runner` on a machine with Docker
+# instead (docs/runner.md). The commented `runner` service in
+# docker-compose.hostdir.yml runs jobs that name no image.
 docker = false
 # Keep false on any shared or public instance: with it on, pushed CI config
 # executes arbitrary shell directly in the container.
@@ -108,6 +110,10 @@ agent_window_secs = 60
 # visitors share one budget. 0 disables it.
 search_max = 60
 search_window_secs = 60
+# Per-client limit on container registry tokens, one of which docker asks for at
+# every pull and push. A password checked there spends `auth_max` instead.
+registry_token_max = 300
+registry_token_window_secs = 60
 
 [logging]
 # Left unset on purpose: with no `file`, the server logs to stdout, which is

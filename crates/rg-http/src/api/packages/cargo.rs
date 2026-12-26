@@ -23,13 +23,18 @@ pub async fn cargo_index_config(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((owner, name)): Path<(String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let base_url = match package_base_url(&state, &headers) {
         Ok(url) => url,
         Err(e) => return e.into_response(),
     };
-    let json = rg_core::package_registry::build_cargo_index_config(&base_url, &owner, &name);
+    let json = rg_core::package_registry::build_cargo_index_config(
+        &base_url,
+        &owner,
+        &name,
+        repo.is_private,
+    );
 
     (
         StatusCode::OK,

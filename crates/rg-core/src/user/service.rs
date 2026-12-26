@@ -9,8 +9,10 @@ use rg_db::{
     email_address::canonical_email, entities::user::ActiveModel as UserActiveModel, ops::user_ops,
 };
 
+use crate::audit::{AuditActor, AuditEvent};
 use crate::auth::{jwt, password};
 use crate::deletion_recovery::{RecoveryPass, WhenBusy};
+use crate::deletion_request;
 use crate::operation_lock::{self, Subject};
 use crate::user::provisioning::ProvisioningRefusal;
 
@@ -26,6 +28,52 @@ pub struct LoginOutcome {
     /// mint from the fresh `session_version` returned there.
     pub user: rg_db::entities::user::Model,
     pub method: LoginMethod,
+}
+
+/// Whom a correct password may sign in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInAudience {
+    Everyone,
+    /// The instance is in maintenance mode: only an administrator gets in, and
+    /// nobody's row is written on the way to that answer.
+    Administrators,
+}
+
+impl SignInAudience {
+    pub(crate) fn admits(self, account: &rg_db::entities::user::Model) -> bool {
+        self == Self::Everyone || account.is_admin
+    }
+}
+
+/// A correct password of an account outside the [`SignInAudience`].
+#[derive(Debug, thiserror::Error)]
+#[error("only an administrator can sign in during maintenance")]
+pub struct AdministratorsOnly;
+
+/// Whether the holder of a proved password may go on: the brute-force lock, then
+/// the audience.
+///
+/// Asked between the proof and the first write. Read before the hash, the lock
+/// told anyone willing to spend five requests that the name was a real, locked
+/// account. `AccountLocked` reads as the uniform `invalid credentials`; the door
+/// tells the lock apart for its log only, and a correct password neither clears
+/// nor extends it. `None` is a person without an account here.
+fn admit_audience(
+    audience: SignInAudience,
+    account: Option<&rg_db::entities::user::Model>,
+) -> Result<()> {
+    if let Some(locked_until) = account
+        .and_then(|user| user.locked_until)
+        .filter(|locked_until| *locked_until > Utc::now())
+    {
+        return Err(crate::auth::lockout::AccountLocked { locked_until }.into());
+    }
+    if account.map_or(audience == SignInAudience::Everyone, |user| {
+        audience.admits(user)
+    }) {
+        return Ok(());
+    }
+    Err(AdministratorsOnly.into())
 }
 
 const LDAP_IDENTITY_CONFLICT: &str = "LDAP identity conflicts with an existing account";
@@ -213,7 +261,7 @@ pub async fn register(
         )));
     }
 
-    if user_ops::find_by_email(db, email).await?.is_some() {
+    if user_ops::mailbox_is_taken(db, email, None).await? {
         return Err(crate::error::conflict(format!(
             "email '{email}' is already registered"
         )));
@@ -364,6 +412,9 @@ async fn verify_local_login(
 /// `source` is the client address when the caller knows it for certain — see
 /// [`password::verify_password_or_dummy`]. It bounds the share of the password
 /// limiter one client can hold.
+///
+/// A correct password outside `audience` is refused as [`AdministratorsOnly`]
+/// before the account is created, synchronised or changed.
 pub async fn login_with_configured_auth(
     db: &DatabaseConnection,
     username_or_email: &str,
@@ -371,6 +422,7 @@ pub async fn login_with_configured_auth(
     encryption_key: &str,
     ldap_transport_policy: &crate::auth::ldap::LdapTransportPolicy,
     source: Option<std::net::IpAddr>,
+    audience: SignInAudience,
 ) -> Result<LoginOutcome> {
     let existing = find_login_user(db, username_or_email).await?;
     let outcome = match existing.as_ref().map(|user| user.auth_provider.as_str()) {
@@ -387,6 +439,7 @@ pub async fn login_with_configured_auth(
                 encryption_key,
                 ldap_transport_policy,
                 source,
+                audience,
             )
             .await?
         }
@@ -399,18 +452,9 @@ pub async fn login_with_configured_auth(
         }
     };
 
-    // The lock is read only now, after the provider has verified the password:
-    // read before the hash, it told anyone willing to spend five requests that
-    // the name was a real, locked account. `AccountLocked` reads as the
-    // uniform `invalid credentials`; the door tells the lock apart for its log
-    // only, and a correct password neither clears nor extends it.
-    if let Some(locked_until) = outcome
-        .user
-        .locked_until
-        .filter(|locked_until| *locked_until > Utc::now())
-    {
-        return Err(crate::auth::lockout::AccountLocked { locked_until }.into());
-    }
+    // For a directory account the second time, on the row its synchronisation
+    // returned: a lock may have been set in between.
+    admit_audience(audience, Some(&outcome.user))?;
     Ok(outcome)
 }
 
@@ -432,6 +476,7 @@ async fn find_login_user(
 /// LDAP provider configured this function would otherwise return instantly for
 /// an unknown account while a real one pays for its Argon2 hash, and the
 /// difference answers "does this account exist?".
+#[allow(clippy::too_many_arguments)]
 async fn login_via_ldap(
     db: &DatabaseConnection,
     existing: Option<rg_db::entities::user::Model>,
@@ -440,6 +485,7 @@ async fn login_via_ldap(
     encryption_key: &str,
     ldap_transport_policy: &crate::auth::ldap::LdapTransportPolicy,
     source: Option<std::net::IpAddr>,
+    audience: SignInAudience,
 ) -> Result<LoginOutcome> {
     let mut attempted_bind = false;
     let outcome = login_via_ldap_inner(
@@ -449,6 +495,7 @@ async fn login_via_ldap(
         plaintext_password,
         encryption_key,
         ldap_transport_policy,
+        audience,
         &mut attempted_bind,
     )
     .await;
@@ -463,6 +510,7 @@ async fn login_via_ldap(
 
 /// Sets `attempted_bind` as soon as a real LDAP round-trip is under way, so the
 /// caller knows whether the elapsed time already came from the network.
+#[allow(clippy::too_many_arguments)]
 async fn login_via_ldap_inner(
     db: &DatabaseConnection,
     existing: Option<rg_db::entities::user::Model>,
@@ -470,10 +518,17 @@ async fn login_via_ldap_inner(
     plaintext_password: &str,
     encryption_key: &str,
     ldap_transport_policy: &crate::auth::ldap::LdapTransportPolicy,
+    audience: SignInAudience,
     attempted_bind: &mut bool,
 ) -> Result<LoginOutcome> {
     if plaintext_password.is_empty() {
         bail!("invalid credentials");
+    }
+    // Somebody without an account here is no administrator, whatever a directory
+    // says about the password: nothing is gained by asking, and several
+    // directories would answer a right and a wrong one at different speeds.
+    if existing.is_none() && audience == SignInAudience::Administrators {
+        return Err(AdministratorsOnly.into());
     }
 
     let lookup = existing
@@ -559,6 +614,10 @@ async fn login_via_ldap_inner(
                 continue;
             }
         };
+
+        // The directory vouched for the password; what follows creates the
+        // account or writes the profile the directory sent into it.
+        admit_audience(audience, existing.as_ref())?;
 
         let user = match resolve_ldap_identity(db, existing.as_ref(), &provider, ldap_user).await {
             Ok(user) => user,
@@ -883,7 +942,7 @@ async fn resolve_ldap_identity(
         return Err(anyhow::Error::new(refusal));
     }
 
-    if user_ops::find_by_email(db, email).await?.is_some() {
+    if user_ops::mailbox_is_taken(db, email, None).await? {
         bail!(LDAP_IDENTITY_CONFLICT);
     }
 
@@ -1030,16 +1089,46 @@ impl From<rg_db::entities::user::Model> for UserInfo {
 /// this function is a pass-through and the caller fills it from
 /// `PaginationParams::offset()`. Called `page` while carrying an offset, it read
 /// as correct at both ends and was wrong in the middle (card_1e3c1cff05b4).
+///
+/// With a `query`, only those whose name, display name or address contain every
+/// word of it, as in the search for people.
 pub async fn list_users_admin(
     db: &DatabaseConnection,
+    query: Option<&str>,
     offset: u64,
     limit: u64,
 ) -> Result<PaginatedUsers> {
-    let (users, total) = user_ops::list_users(db, offset, limit).await?;
+    let found = match query {
+        Some(query) => {
+            crate::search::dialect::check_query(query)?;
+            users_containing(sea_orm::ConnectionTrait::get_database_backend(db), query)
+        }
+        None => None,
+    };
+    let (users, total) = user_ops::list_users(db, found, offset, limit).await?;
     Ok(PaginatedUsers {
         users: users.into_iter().map(Into::into).collect(),
         total,
     })
+}
+
+/// The condition for [`list_users_admin`]; `None` when `query` has no words.
+fn users_containing(backend: sea_orm::DatabaseBackend, query: &str) -> Option<sea_orm::Condition> {
+    let (terms, values) = crate::search::service::contains_every_term(
+        backend,
+        &["users.username", "users.display_name", "users.email"],
+        query,
+    );
+    if terms.is_empty() {
+        return None;
+    }
+    let condition = rg_db::prepare_sql(backend, &terms.join(" AND "));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`prepare_sql` has written the bind markers the way this backend reads them"
+    )]
+    let condition = sea_orm::sea_query::Expr::cust_with_values(condition, values);
+    Some(sea_orm::Condition::all().add(condition))
 }
 
 /// Update any user's profile fields (admin only).
@@ -1121,12 +1210,17 @@ fn last_administrator_is_a_conflict(error: anyhow::Error) -> anyhow::Error {
 ///
 /// A process that dies part-way leaves the claim, and with it the obligation:
 /// `finish_interrupted_user_deletions` takes it up.
+///
+/// `audit` is the line about it in the audit log, which goes in with the
+/// transaction that removes the row, whichever process comes to that
+/// ([`crate::deletion_request`]).
 pub async fn delete_user(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
     blob_storage: &dyn crate::blob_storage::BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     user_id: i64,
+    audit: &AuditEvent,
 ) -> Result<()> {
     // Refused before the claim rather than after it, so the common "you still
     // own an organization" answer never briefly locks an account that is not
@@ -1136,8 +1230,28 @@ pub async fn delete_user(
 
     // Held until the account is gone or open again, whatever happens to the
     // request, so that recovery can tell a deletion under way from a dead one.
-    let lock = operation_lock::take(repo_root, Subject::Account(user_id)).await?;
+    let subject = Subject::Account(user_id);
+    let lock = operation_lock::take(repo_root, subject).await?;
+    lock.scope(async {
+        // One that is claimed already is a deletion a dead process left. It will
+        // be finished in the name of whoever asked for that one.
+        if !user_ops::user_namespace_is_open(db, user_id).await? {
+            return Err(crate::error::not_found("user"));
+        }
+        deletion_request::keep(repo_root, subject, audit).await?;
+        claim_and_delete_user(db, repo_root, blob_storage, oci_storage, user_id, audit).await
+    })
+    .await
+}
 
+async fn claim_and_delete_user(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    user_id: i64,
+    audit: &AuditEvent,
+) -> Result<()> {
     // Close the namespace before inventorying it. Two concurrent deletes both
     // pass the checks above, and this claim is the one statement only one of
     // them can win; the loser gets the same 404 as a request for an account
@@ -1155,14 +1269,15 @@ pub async fn delete_user(
     {
         return Err(crate::error::not_found("user"));
     }
-    lock.scope(finish_claimed_user_deletion(
+    finish_claimed_user_deletion(
         db,
         repo_root,
         blob_storage,
         oci_storage,
         user_id,
+        audit,
         WhenBusy::GiveUp,
-    ))
+    )
     .await
 }
 
@@ -1174,6 +1289,7 @@ async fn finish_claimed_user_deletion(
     blob_storage: &dyn crate::blob_storage::BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     user_id: i64,
+    audit: &AuditEvent,
     when_busy: WhenBusy,
 ) -> Result<()> {
     if let Err(error) =
@@ -1185,7 +1301,7 @@ async fn finish_claimed_user_deletion(
         // The failure is retryable — the account and every repository not yet
         // retired are exactly where they were — so the namespace has to reopen
         // with them.
-        release_user_retirement_claim(db, user_id).await;
+        release_user_retirement_claim(db, repo_root, user_id).await;
         return Err(error);
     }
 
@@ -1196,12 +1312,32 @@ async fn finish_claimed_user_deletion(
     //
     // `rg-db` cannot depend on this crate's domain error types, so absence
     // crosses that boundary as a value and becomes a typed 404 here.
-    match user_ops::delete_by_id(db, user_id).await {
+    //
+    // The name goes with the row, and its empty directories go before it: a
+    // name is free for somebody else the moment the row is gone.
+    match user_ops::find_by_id(db, user_id).await {
+        Ok(Some(account)) => {
+            crate::repo::service::remove_empty_namespace(repo_root, &account.username).await;
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            user_id,
+            error = %format!("{error:#}"),
+            "could not read the name of an account to remove its empty directories"
+        ),
+    }
+    match user_ops::delete_by_id_with_audit(db, user_id, &audit.entry()).await {
         // Nothing left to release — the row the marker lived on is gone.
-        Ok(true) => Ok(()),
-        Ok(false) => Err(crate::error::not_found("user")),
+        Ok(deleted) => {
+            deletion_request::forget(repo_root, Subject::Account(user_id)).await;
+            if deleted {
+                Ok(())
+            } else {
+                Err(crate::error::not_found("user"))
+            }
+        }
         Err(error) => {
-            release_user_retirement_claim(db, user_id).await;
+            release_user_retirement_claim(db, repo_root, user_id).await;
             Err(what_arrived_late_is_a_conflict(error))
         }
     }
@@ -1266,6 +1402,29 @@ pub(crate) async fn finish_interrupted_user_deletions(
                 continue;
             }
         }
+        let nameless = AuditEvent::new(
+            &AuditActor::none(),
+            "user.delete_account",
+            Some("user"),
+            Some(user.id),
+            Some(&user.username),
+            None,
+            None,
+        );
+        let audit = match deletion_request::read_after_restart(repo_root, subject, nameless).await {
+            Ok(audit) => audit,
+            Err(error) => {
+                tracing::warn!(
+                    user_id = user.id,
+                    error = %format!("{error:#}"),
+                    "could not find out who asked for an interrupted deletion; it is left claimed \
+                     for a later pass"
+                );
+                pass.give_up_for_now(subject);
+                settled.failed += 1;
+                continue;
+            }
+        };
         let finished = lock
             .scope(finish_claimed_user_deletion(
                 db,
@@ -1273,22 +1432,12 @@ pub(crate) async fn finish_interrupted_user_deletions(
                 blob_storage,
                 oci_storage,
                 user.id,
+                &audit,
                 WhenBusy::KeepTheClaim,
             ))
             .await;
         let Err(error) = finished else {
             settled.finished += 1;
-            crate::audit::record(
-                db,
-                &crate::audit::AuditActor::none(),
-                "user.delete_account",
-                Some("user"),
-                Some(user.id),
-                Some(&user.username),
-                None,
-                Some(serde_json::json!({ "finished_after_restart": true })),
-            )
-            .await;
             continue;
         };
         if operation_lock::is_busy(&error) {
@@ -1488,14 +1637,19 @@ async fn refuse_ownerships_this_deletion_may_not_cascade(
 /// can only be reported: the account stays in the database, but nobody can log
 /// in as it and no repository can be created in its namespace until the marker
 /// is cleared by hand or by a retried deletion that succeeds.
-async fn release_user_retirement_claim(db: &DatabaseConnection, user_id: i64) {
-    if let Err(error) = user_ops::abort_user_retirement(db, user_id).await {
-        tracing::error!(
+async fn release_user_retirement_claim(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    user_id: i64,
+) {
+    match user_ops::abort_user_retirement(db, user_id).await {
+        Ok(()) => deletion_request::forget(repo_root, Subject::Account(user_id)).await,
+        Err(error) => tracing::error!(
             user_id,
             error = %format!("{error:#}"),
             "failed to reopen an account whose deletion was aborted — it can neither authenticate \
              nor receive repositories until its `deleted_at` marker is cleared"
-        );
+        ),
     }
 }
 
@@ -2260,6 +2414,50 @@ mod tests {
         .unwrap();
     }
 
+    /// card_87f5f7b8ea29: who a proved password lets in during maintenance. A
+    /// directory member without an account here is nobody's administrator, and a
+    /// locked account keeps the one answer every rejection has.
+    #[tokio::test]
+    async fn maintenance_admits_an_administrator_and_keeps_the_lock_uniform() {
+        let db = rg_db::connect_with_pool(
+            "sqlite::memory:",
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            rg_db::DEFAULT_IDLE_TIMEOUT_SECS,
+            rg_db::DEFAULT_MAX_CONNECTIONS,
+        )
+        .await
+        .unwrap();
+        rg_db::run_migrations(&db).await.unwrap();
+        let mut member =
+            rg_db::ops::user_ops::create_user(&db, "member", "m@example.com", "", "Member")
+                .await
+                .unwrap();
+        member.is_admin = false;
+        let mut admin = member.clone();
+        admin.is_admin = true;
+        let mut locked = member.clone();
+        locked.locked_until = Some(Utc::now() + chrono::Duration::minutes(5));
+
+        let mut locked_admin = locked.clone();
+        locked_admin.is_admin = true;
+
+        for account in [None, Some(&member), Some(&admin)] {
+            assert!(admit_audience(SignInAudience::Everyone, account).is_ok());
+        }
+        // The lock is judged here for everybody: what follows writes.
+        for audience in [SignInAudience::Everyone, SignInAudience::Administrators] {
+            for account in [&locked, &locked_admin] {
+                let refusal = admit_audience(audience, Some(account)).unwrap_err();
+                assert!(refusal.is::<crate::auth::lockout::AccountLocked>());
+            }
+        }
+        let refusal =
+            |account| admit_audience(SignInAudience::Administrators, account).unwrap_err();
+        assert!(admit_audience(SignInAudience::Administrators, Some(&admin)).is_ok());
+        assert!(refusal(None).is::<AdministratorsOnly>());
+        assert!(refusal(Some(&member)).is::<AdministratorsOnly>());
+    }
+
     #[tokio::test]
     async fn unknown_login_burns_dummy_verification_when_no_ldap_bind_runs() {
         let db = rg_db::connect_with_pool(
@@ -2280,6 +2478,7 @@ mod tests {
             "encryption-key",
             &crate::auth::ldap::LdapTransportPolicy::default(),
             None,
+            SignInAudience::Everyone,
         )
         .await
         {
@@ -2667,6 +2866,7 @@ mod account_retirement_race_tests {
             &blob_storage,
             &oci_storage_for(&repo_root),
             owner_id,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect_err("a second deletion retired an account already being retired");
@@ -2711,6 +2911,7 @@ mod account_retirement_race_tests {
                 Some(repo_root.clone()),
             ),
             owner_id,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await;
         assert!(
@@ -2783,6 +2984,7 @@ mod account_retirement_race_tests {
             &blob_storage,
             &oci_storage_for(&repo_root),
             leaving_id,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect_err("the account was deleted together with an organization's repository");
@@ -2837,6 +3039,7 @@ mod account_retirement_race_tests {
                     &blob_storage,
                     &oci_storage_for(&delete_root),
                     owner_id,
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
             };

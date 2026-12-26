@@ -269,7 +269,7 @@
           {#if commitDiff.files_changed.length === 0}
             <p class="empty-state">{t('commit_detail.no_file_changes')}</p>
           {:else}
-            <DiffFileList files={commitDiff.files_changed} stats={commitDiff.stats} />
+            <DiffFileList diff={commitDiff} />
           {/if}
         </div>
       {/if}

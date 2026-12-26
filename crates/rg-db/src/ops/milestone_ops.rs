@@ -38,11 +38,24 @@ pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<Miles
     model.insert(db).await.context("db: create milestone")
 }
 
-/// Update a milestone in one conditional statement.
+/// A milestone as an update left it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MilestoneUpdate {
+    pub milestone: Milestone,
+    /// This update moved it to a different state. Of two requests that close
+    /// one milestone together, one says so.
+    pub state_changed: bool,
+}
+
+/// Update a milestone.
 ///
 /// The HTTP layer reads the row first to anchor its global id to a repository.
 /// A delete between that read and this write is therefore a normal `None`, not
 /// a backend-shaped `RecordNotUpdated` error.
+///
+/// The state is written by a statement of its own that matches only a row in
+/// another state: its row count is the one answer to "who closed it" that does
+/// not depend on what the caller read earlier.
 pub async fn update(
     db: &DatabaseConnection,
     id: i64,
@@ -51,7 +64,7 @@ pub async fn update(
     state: Option<String>,
     due_date: Option<Option<chrono::DateTime<chrono::Utc>>>,
     updated_at: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<Milestone>> {
+) -> Result<Option<MilestoneUpdate>> {
     let mut update = MilestoneEntity::update_many()
         .col_expr(milestone::Column::UpdatedAt, Expr::value(updated_at));
     if let Some(title) = title {
@@ -60,19 +73,38 @@ pub async fn update(
     if let Some(description) = description {
         update = update.col_expr(milestone::Column::Description, Expr::value(description));
     }
-    if let Some(state) = state {
-        update = update.col_expr(milestone::Column::State, Expr::value(state));
-    }
     if let Some(due_date) = due_date {
         update = update.col_expr(milestone::Column::DueDate, Expr::value(due_date));
     }
 
+    let txn = db.begin().await.context("db: begin milestone update")?;
     update
         .filter(milestone::Column::Id.eq(id))
-        .exec(db)
+        .exec(&txn)
         .await
         .context("db: update milestone")?;
-    find_by_id(db, id).await
+    let state_changed = match state {
+        Some(state) => {
+            let written = MilestoneEntity::update_many()
+                .col_expr(milestone::Column::State, Expr::value(state.clone()))
+                .filter(milestone::Column::Id.eq(id))
+                .filter(milestone::Column::State.ne(state))
+                .exec(&txn)
+                .await
+                .context("db: update milestone state")?;
+            written.rows_affected > 0
+        }
+        None => false,
+    };
+    let milestone = MilestoneEntity::find_by_id(id)
+        .one(&txn)
+        .await
+        .context("db: read updated milestone")?;
+    txn.commit().await.context("db: commit milestone update")?;
+    Ok(milestone.map(|milestone| MilestoneUpdate {
+        milestone,
+        state_changed,
+    }))
 }
 
 /// Delete a milestone by id. `Ok(false)` means no such row.
@@ -86,28 +118,4 @@ pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
         .await
         .context("db: delete milestone")?;
     Ok(result.rows_affected > 0)
-}
-
-/// Count open (non-closed) issues filed under a milestone of `repo_id`.
-///
-/// A milestone belongs to exactly one repository, so the `repo_id` filter is
-/// redundant on clean data — and that is the point. Filtering on the milestone
-/// id alone let an issue in *another* repository keep this count above zero
-/// forever, which is what kept the owning repository's milestone from ever
-/// being reported closed. The handlers now refuse to create such a row; this
-/// keeps any row written before they did from poisoning the count.
-pub async fn count_open_by_milestone(
-    db: &DatabaseConnection,
-    repo_id: i64,
-    milestone_id: i64,
-) -> Result<i64> {
-    use crate::entities::issue;
-    let count = issue::Entity::find()
-        .filter(issue::Column::RepoId.eq(repo_id))
-        .filter(issue::Column::MilestoneId.eq(milestone_id))
-        .filter(issue::Column::State.ne("closed"))
-        .count(db)
-        .await
-        .context("db: count open issues by milestone")?;
-    Ok(count as i64)
 }

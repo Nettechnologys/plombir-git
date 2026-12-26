@@ -373,6 +373,86 @@ async fn comments_and_issues_are_edited_and_deleted_by_whom_they_belong_to() {
     );
 }
 
+/// card_999fbe612788: a deletion the database refuses takes no attachment with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_could_not_be_deleted_keeps_its_attachments() {
+    use reqwest::Method;
+    use sea_orm::ConnectionTrait;
+
+    let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (owner, _) = register_full(&base, "cm_owner", "cm_owner@example.com").await;
+    let created = |path: &'static str, body: serde_json::Value| {
+        let (url, owner) = (format!("{base}/api/v1/{path}"), owner.clone());
+        async move {
+            let (status, created) = api(Method::POST, url, &owner, Some(body)).await;
+            assert_eq!(status, 201, "{created}");
+            created
+        }
+    };
+    created("repos", serde_json::json!({ "name": "proj" })).await;
+    created(
+        "repos/cm_owner/proj/issues",
+        serde_json::json!({ "title": "evidence" }),
+    )
+    .await;
+    let comment = created(
+        "repos/cm_owner/proj/issues/1/comments",
+        serde_json::json!({ "body": "see the log" }),
+    )
+    .await;
+    let issues = format!("{base}/api/v1/repos/cm_owner/proj/issues");
+    let threads = [
+        format!("{issues}/comments/{}", comment["id"]),
+        format!("{issues}/1"),
+    ];
+    let mut attachments = Vec::new();
+    for thread in &threads {
+        let file = reqwest::multipart::Part::bytes(b"evidence".to_vec())
+            .file_name("log.txt")
+            .mime_str("text/plain")
+            .unwrap();
+        let response = reqwest::Client::new()
+            .post(format!("{thread}/assets"))
+            .bearer_auth(&owner)
+            .multipart(reqwest::multipart::Form::new().part("attachment", file))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201);
+        let attachment: serde_json::Value = response.json().await.unwrap();
+        attachments.push(format!("{thread}/assets/{}", attachment["id"]));
+    }
+    for table in ["issues", "issue_comments"] {
+        db.execute_unprepared(&format!(
+            "CREATE TRIGGER keep_{table} BEFORE DELETE ON {table} \
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END"
+        ))
+        .await
+        .unwrap();
+    }
+
+    for thread in &threads {
+        let (status, body) = api(Method::DELETE, thread.clone(), &owner, None).await;
+        assert_eq!(status, 500, "{thread}: {body}");
+        for attachment in &attachments {
+            let (status, body) = api(Method::GET, attachment.clone(), &owner, None).await;
+            assert_eq!((status, body.as_str()), (200, Some("evidence")), "{thread}");
+        }
+    }
+
+    for table in ["issues", "issue_comments"] {
+        db.execute_unprepared(&format!("DROP TRIGGER keep_{table}"))
+            .await
+            .unwrap();
+    }
+    let stored = repo_root.join("attachments");
+    for (thread, left) in threads.iter().zip([1, 0]) {
+        let (status, body) = api(Method::DELETE, thread.clone(), &owner, None).await;
+        assert_eq!(status, 204, "{thread}: {body}");
+        assert_eq!(count_files(&stored), left, "{thread}");
+    }
+}
+
 /// Every file under the server's storage root — what a leaked attachment blob
 /// would add to.
 fn count_files(root: &Path) -> usize {

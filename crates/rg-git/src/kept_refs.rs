@@ -20,9 +20,9 @@ use anyhow::{Context, Result};
 /// Refused when an object the commits reach is missing here, and for a name
 /// outside the server's own namespaces.
 ///
-/// Blocking, and so is [`release_blocking`]: the thread they run on goes on when
-/// its caller is gone, and has to keep the right to write to the repository for
-/// that long. Only the caller has that right to give.
+/// Blocking, and so is every `_blocking` function here: the thread they run on goes
+/// on when its caller is gone, and has to keep the right to write to the repository
+/// for that long. Only the caller has that right to give.
 pub fn keep_all_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<()> {
     if refs.is_empty() {
         return Ok(());
@@ -49,25 +49,29 @@ pub fn keep_all_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<
     )
 }
 
-/// Every ref under `prefix` with the object it names.
+/// [`under_blocking`] on a thread of its own.
 pub async fn under(repo_path: &Path, prefix: &str) -> Result<Vec<(String, String)>> {
-    let prefix = prefix.to_string();
-    in_repository(repo_path, move |repo| {
-        let references = repo.references().context("failed to list the refs")?;
-        let mut found = Vec::new();
-        for reference in references
-            .prefixed(prefix.as_str())
-            .with_context(|| format!("failed to list {prefix}"))?
-        {
-            let reference =
-                reference.map_err(|error| anyhow::anyhow!("failed to read a ref: {error}"))?;
-            if let Some(id) = reference.target().try_id() {
-                found.push((reference.name().as_bstr().to_string(), id.to_string()));
-            }
+    let (repo_path, prefix) = (repo_path.to_path_buf(), prefix.to_string());
+    crate::ref_advertisement::run_blocking_ref_read(move || under_blocking(&repo_path, &prefix))
+        .await
+}
+
+/// Every ref under `prefix` with the object it names.
+pub fn under_blocking(repo_path: &Path, prefix: &str) -> Result<Vec<(String, String)>> {
+    let repo = open(repo_path)?;
+    let references = repo.references().context("failed to list the refs")?;
+    let mut found = Vec::new();
+    for reference in references
+        .prefixed(prefix)
+        .with_context(|| format!("failed to list {prefix}"))?
+    {
+        let reference =
+            reference.map_err(|error| anyhow::anyhow!("failed to read a ref: {error}"))?;
+        if let Some(id) = reference.target().try_id() {
+            found.push((reference.name().as_bstr().to_string(), id.to_string()));
         }
-        Ok(found)
-    })
-    .await
+    }
+    Ok(found)
 }
 
 /// Delete refs written by [`keep_all_blocking`]. One that is already gone is no
@@ -83,26 +87,34 @@ pub fn release_blocking(repo_path: &Path, refnames: &[String]) -> Result<()> {
 }
 
 /// Which of `commits` this repository holds as commits.
+pub fn present_blocking(
+    repo_path: &Path,
+    commits: Vec<String>,
+) -> Result<std::collections::HashSet<String>> {
+    let repo = open(repo_path)?;
+    let mut present = std::collections::HashSet::new();
+    for commit in commits {
+        let Ok(id) = gix::ObjectId::from_hex(commit.as_bytes()) else {
+            continue;
+        };
+        let header = repo
+            .try_find_header(id)
+            .with_context(|| format!("failed to look up commit {commit}"))?;
+        if header.is_some_and(|header| header.kind() == gix::object::Kind::Commit) {
+            present.insert(commit);
+        }
+    }
+    Ok(present)
+}
+
+/// [`present_blocking`] on a thread of its own.
 pub async fn present(
     repo_path: &Path,
     commits: Vec<String>,
 ) -> Result<std::collections::HashSet<String>> {
-    in_repository(repo_path, move |repo| {
-        let mut present = std::collections::HashSet::new();
-        for commit in commits {
-            let Ok(id) = gix::ObjectId::from_hex(commit.as_bytes()) else {
-                continue;
-            };
-            let header = repo
-                .try_find_header(id)
-                .with_context(|| format!("failed to look up commit {commit}"))?;
-            if header.is_some_and(|header| header.kind() == gix::object::Kind::Commit) {
-                present.insert(commit);
-            }
-        }
-        Ok(present)
-    })
-    .await
+    let repo_path = repo_path.to_path_buf();
+    crate::ref_advertisement::run_blocking_ref_read(move || present_blocking(&repo_path, commits))
+        .await
 }
 
 /// Whether `ancestor` is reachable from `descendant`; both are full commit ids
@@ -114,9 +126,14 @@ pub async fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> 
         descendant.to_string(),
     );
     crate::ref_advertisement::run_blocking_ref_read(move || {
-        crate::protocol::receive_pack::is_ancestor(&repo_path, &ancestor, &descendant, &[])
+        is_ancestor_blocking(&repo_path, &ancestor, &descendant)
     })
     .await
+}
+
+/// [`is_ancestor`] on this thread.
+pub fn is_ancestor_blocking(repo_path: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    crate::protocol::receive_pack::is_ancestor(repo_path, ancestor, descendant, &[])
 }
 
 /// Whether one of the refs that `patterns` match, as `git for-each-ref` reads
@@ -141,15 +158,6 @@ pub async fn any_contains(repo_path: &Path, patterns: Vec<String>, commit: &str)
         Ok(!output.stdout_str().trim().is_empty())
     })
     .await
-}
-
-async fn in_repository<T, F>(repo_path: &Path, work: F) -> Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&gix::Repository) -> Result<T> + Send + 'static,
-{
-    let repo_path = repo_path.to_path_buf();
-    crate::ref_advertisement::run_blocking_ref_read(move || work(&open(&repo_path)?)).await
 }
 
 fn open(repo_path: &Path) -> Result<gix::Repository> {

@@ -124,6 +124,18 @@ impl HeldStorage {
         *self.refused_deletion.lock().unwrap() = key;
     }
 
+    fn refuse_if_told_to(&self, key: &BlobKey) -> Result<()> {
+        let refused = *self.refused_deletion.lock().unwrap();
+        if refused.is_some_and(|refused| key.as_str().starts_with(refused)) {
+            return Err(BlobStorageError::io(
+                "blob",
+                key.as_str(),
+                std::io::Error::other("injected deletion failure"),
+            ));
+        }
+        Ok(())
+    }
+
     fn disarm(&self) {
         *self.hold.lock().unwrap() = None;
     }
@@ -195,14 +207,7 @@ impl BlobStorage for HeldStorage {
     fn delete<'a>(&'a self, key: &'a BlobKey) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             self.before("delete", key).await;
-            let refused = *self.refused_deletion.lock().unwrap();
-            if refused.is_some_and(|refused| key.as_str().starts_with(refused)) {
-                return Err(BlobStorageError::io(
-                    "blob",
-                    key.as_str(),
-                    std::io::Error::other("injected deletion failure"),
-                ));
-            }
+            self.refuse_if_told_to(key)?;
             self.inner.delete(key).await
         })
     }
@@ -233,6 +238,7 @@ impl BlobStorage for HeldStorage {
     fn delete_prefix<'a>(&'a self, prefix: &'a BlobKey) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             self.before("delete prefix", prefix).await;
+            self.refuse_if_told_to(prefix)?;
             self.inner.delete_prefix(prefix).await
         })
     }
@@ -466,21 +472,59 @@ impl Fixture {
             .collect()
     }
 
+    /// The operation behind the route that deletes `repo`.
     fn deletion(
         &self,
         repo: rg_db::entities::repository::Model,
     ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
         let state = self.state.clone();
         async move {
-            rg_core::repo::service::delete_repo(
+            let audit = asked_for_by(&state, OWNER, "repo.delete", "repo", repo.id).await;
+            rg_core::repo::service::delete_repo_with_audit(
                 &state.db,
                 &state.repo_root,
                 state.blob_storage.as_ref(),
                 state.oci_storage.as_ref(),
                 &repo,
+                &audit,
             )
             .await
         }
+    }
+
+    /// Who the audit log says did `action` to `resource_id`, once for each time
+    /// it says so.
+    async fn audited(&self, action: &str, resource_id: i64) -> Vec<Option<String>> {
+        use rg_db::entities::audit_log;
+        use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
+        audit_log::Entity::find()
+            .filter(audit_log::Column::Action.eq(action))
+            .filter(audit_log::Column::ResourceId.eq(resource_id))
+            .all(&self.state.db)
+            .await
+            .expect("read the audit log")
+            .into_iter()
+            .map(|event| event.username)
+            .collect()
+    }
+
+    /// The accounts and organizations it is kept for who asked to delete them.
+    fn requests_kept(&self) -> Vec<String> {
+        let Ok(files) = std::fs::read_dir(self.state.repo_root.join("_deleted/requests")) else {
+            return Vec::new();
+        };
+        files
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    /// Send `request` and answer with its status.
+    async fn answer(&self, request: Request<Body>) -> axum::http::StatusCode {
+        rg_http::create_router_for_test(self.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status()
     }
 
     async fn row(&self, repo_id: i64) -> rg_db::entities::repository::Model {
@@ -522,6 +566,32 @@ impl Fixture {
             "{at}: the name of a deleted repository cannot be used again"
         );
     }
+}
+
+/// What a route passes on for the audit log when `login` asks it for a deletion.
+async fn asked_for_by(
+    state: &rg_http::AppState,
+    login: &str,
+    action: &str,
+    resource_type: &str,
+    resource_id: i64,
+) -> rg_core::audit::AuditEvent {
+    let account = rg_db::ops::user_ops::find_by_username(&state.db, login)
+        .await
+        .unwrap()
+        .expect("the account that asks");
+    let actor = rg_core::audit::AuditActor::resolve(&state.db, account.id)
+        .await
+        .expect("name the account that asks");
+    rg_core::audit::AuditEvent::new(
+        &actor,
+        action,
+        Some(resource_type),
+        Some(resource_id),
+        None,
+        None,
+        None,
+    )
 }
 
 fn package_key(owner: &str, name: &str) -> BlobKey {
@@ -576,10 +646,26 @@ async fn a_repository_deletion_killed_at_any_call_is_settled_by_the_next_start()
         let deletion = fixture.deletion(fixture.row(repo_id).await);
         let Some((call, report)) = fixture.kill(deletion, nth_call).await else {
             assert!(nth_call > FEWEST_CALLS, "only {nth_call} calls were seen");
+            assert_eq!(
+                fixture.audited("repo.delete", repo_id).await,
+                [Some(OWNER.to_string())],
+                "a process that died right after the deletion left no trace of it"
+            );
             break;
         };
         let at = format!("killed before call {nth_call} ({call}), recovered as {report:?}");
-        if fixture.is_live(repo_id).await {
+        let is_live = fixture.is_live(repo_id).await;
+        let expected = if is_live {
+            vec![]
+        } else {
+            vec![Some(OWNER.to_string())]
+        };
+        assert_eq!(
+            fixture.audited("repo.delete", repo_id).await,
+            expected,
+            "{at}: the audit log and the repository (listed: {is_live}) tell two stories"
+        );
+        if is_live {
             undone += 1;
             assert_eq!(fixture.branches(OWNER, &name).await, 200, "{at}");
             assert!(fixture.package_is_at(OWNER, &name).await, "{at}");
@@ -1133,6 +1219,16 @@ struct Doomed {
     repo_id: i64,
 }
 
+impl Doomed {
+    /// The account whose request deletes it.
+    fn asked_by(&self) -> &str {
+        match self.how {
+            Retirement::OwnAccount => &self.name,
+            _ => OWNER,
+        }
+    }
+}
+
 impl Retirement {
     fn is_organization(self) -> bool {
         matches!(self, Self::OwnOrganization | Self::OrganizationByAdmin)
@@ -1255,7 +1351,10 @@ impl Fixture {
     ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
         let state = self.state.clone();
         let (how, id) = (doomed.how, doomed.id);
+        let login = doomed.asked_by().to_string();
         async move {
+            let what = if how.is_organization() { "org" } else { "user" };
+            let audit = asked_for_by(&state, &login, how.audited_as(), what, id).await;
             if how.is_organization() {
                 rg_core::org::delete_org(
                     &state.db,
@@ -1264,6 +1363,7 @@ impl Fixture {
                     state.oci_storage.as_ref(),
                     id,
                     rg_core::org::OrgDeleteActor::InstanceAdmin,
+                    &audit,
                 )
                 .await
             } else {
@@ -1273,6 +1373,7 @@ impl Fixture {
                     state.blob_storage.as_ref(),
                     state.oci_storage.as_ref(),
                     id,
+                    &audit,
                 )
                 .await
             }
@@ -1325,16 +1426,14 @@ impl Fixture {
         }
     }
 
-    async fn is_audited(&self, doomed: &Doomed) -> bool {
-        use rg_db::entities::audit_log;
-        use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
-        audit_log::Entity::find()
-            .filter(audit_log::Column::Action.eq(doomed.how.audited_as()))
-            .filter(audit_log::Column::ResourceId.eq(doomed.id))
-            .one(&self.state.db)
-            .await
-            .expect("read the audit log")
-            .is_some()
+    /// The deletion is in the audit log once, in the name of who asked for it.
+    async fn assert_audited_once(&self, doomed: &Doomed, at: &str) {
+        assert_eq!(
+            self.audited(doomed.how.audited_as(), doomed.id).await,
+            [Some(doomed.asked_by().to_string())],
+            "{at}: what the audit log says about the deletion of {}",
+            doomed.name
+        );
     }
 
     async fn assert_outlives_its_client(&self, how: Retirement, nth_call: usize) -> bool {
@@ -1348,7 +1447,7 @@ impl Fixture {
             self.assert_deleted_or_open(&doomed, &at).await,
             "{at}: the deletion was given up with its client"
         );
-        assert!(self.is_audited(&doomed).await, "{at}: nobody wrote it down");
+        self.assert_audited_once(&doomed, &at).await;
         true
     }
 
@@ -1358,11 +1457,15 @@ impl Fixture {
             let doomed = self.doomed(how, &format!("gone{nth_call}")).await;
             let Some((call, report)) = self.kill(self.retirement(&doomed), nth_call).await else {
                 assert!(nth_call > FEWEST_CALLS, "only {nth_call} calls were seen");
+                self.assert_audited_once(&doomed, "killed right after it")
+                    .await;
                 break;
             };
             let at =
                 format!("{how:?} killed before call {nth_call} ({call}), recovered as {report:?}");
-            self.assert_deleted_or_open(&doomed, &at).await;
+            if self.assert_deleted_or_open(&doomed, &at).await {
+                self.assert_audited_once(&doomed, &at).await;
+            }
         }
     }
 }
@@ -1491,8 +1594,8 @@ async fn an_account_whose_deletion_is_refused_at_the_next_start_is_usable_again(
     assert_eq!(fixture.branches("keeper", "site").await, 200, "{report:?}");
 }
 
-/// The request that would have written the deletion down died with it, so the
-/// start that finishes it does, in nobody's name.
+/// The start that finishes a deletion writes it down in the name of whoever
+/// asked for it, although that request is long gone (card_e5e18fb75e4b).
 #[tokio::test]
 async fn a_retirement_finished_by_the_next_start_is_in_the_audit_log() {
     let fixture = Fixture::new().await;
@@ -1517,12 +1620,142 @@ async fn a_retirement_finished_by_the_next_start_is_in_the_audit_log() {
             },
             "{name}"
         );
-        assert!(fixture.is_audited(&doomed).await, "{name}");
+        fixture.assert_audited_once(&doomed, name).await;
+        assert_eq!(fixture.requests_kept(), Vec::<String>::new(), "{name}");
         assert_eq!(
             fixture.recover().await,
             RecoveryReport::default(),
             "{name}: the next start found it again"
         );
+    }
+}
+
+/// What is kept about who asked holds an address and a browser, so it goes with
+/// the deletion, and with one that never began too.
+#[tokio::test]
+async fn who_asked_for_a_deletion_is_kept_no_longer_than_it_takes() {
+    let fixture = Fixture::new().await;
+    let doomed = fixture.doomed(Retirement::OwnAccount, "brief").await;
+    let status = fixture.answer(fixture.retirement_request(&doomed)).await;
+    assert_eq!(status, 200);
+    assert_eq!(fixture.requests_kept(), Vec::<String>::new());
+
+    // The only administrator, whose account cannot be claimed.
+    let administrator = Doomed {
+        how: Retirement::OwnAccount,
+        id: fixture.owner_id().await,
+        name: OWNER.to_string(),
+        token: fixture.token.clone(),
+        repo_id: 0,
+    };
+    fixture
+        .retirement(&administrator)
+        .await
+        .expect_err("the last administrator was deleted");
+    assert_eq!(fixture.requests_kept().len(), 1);
+
+    let report = fixture.watch().await;
+
+    assert_eq!(report, RecoveryReport::default());
+    assert_eq!(fixture.requests_kept(), Vec::<String>::new());
+    assert_eq!(fixture.claimed(&administrator).await, Some(false));
+}
+
+/// card_cb354009d3a6: the repository is gone, and only the bytes it left are
+/// still to be removed. The request fails, and the audit log says who deleted it
+/// all the same.
+#[tokio::test]
+async fn a_repository_deletion_whose_cleanup_failed_is_in_the_audit_log() {
+    let fixture = Fixture::new().await;
+    let repo_id = fixture.repository("leftovers").await;
+    fixture
+        .storage
+        .refuse_deletions_of(Some("_deleted/repositories/"));
+    let request = fixture.request(
+        "DELETE",
+        &format!("repos/{OWNER}/leftovers"),
+        serde_json::json!({}),
+    );
+
+    let status = fixture.answer(request).await;
+
+    assert_eq!(status, 500, "the cleanup was not refused");
+    assert!(!fixture.is_live(repo_id).await);
+    assert_eq!(
+        fixture.audited("repo.delete", repo_id).await,
+        [Some(OWNER.to_string())],
+        "the repository is gone, and the audit log does not say who deleted it"
+    );
+
+    fixture.storage.refuse_deletions_of(None);
+    let report = fixture.recover().await;
+    assert_eq!(
+        fixture.audited("repo.delete", repo_id).await.len(),
+        1,
+        "removing the bytes was written down as another deletion: {report:?}"
+    );
+}
+
+/// card_e5e18fb75e4b: a deletion and the line about it are one change. A process
+/// that dies between the two would leave the one without the other, and so does
+/// a database that takes the first and refuses the second.
+#[tokio::test]
+async fn nothing_is_deleted_without_a_line_in_the_audit_log() {
+    let fixture = Fixture::new().await;
+    let repo_id = fixture.repository("unlogged").await;
+    let mut all_doomed = Vec::new();
+    for (name, how) in [
+        ("unlogged-account", Retirement::OwnAccount),
+        ("unlogged-by-admin", Retirement::AccountByAdmin),
+        ("unlogged-bot", Retirement::Bot),
+        ("unlogged-org", Retirement::OwnOrganization),
+        ("unlogged-org-by-admin", Retirement::OrganizationByAdmin),
+    ] {
+        all_doomed.push(fixture.doomed(how, name).await);
+    }
+    let delete_repository = || {
+        fixture.request(
+            "DELETE",
+            &format!("repos/{OWNER}/unlogged"),
+            serde_json::json!({}),
+        )
+    };
+    fixture
+        .sql(
+            "CREATE TRIGGER refuse_the_line BEFORE INSERT ON audit_log \
+             WHEN NEW.action LIKE '%delete%' \
+             BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
+        )
+        .await;
+
+    let status = fixture.answer(delete_repository()).await;
+    assert!(
+        fixture.is_live(repo_id).await,
+        "a repository was deleted without a line in the audit log (answered {status})"
+    );
+    assert_eq!(status, 500);
+    assert_eq!(fixture.branches(OWNER, "unlogged").await, 200);
+    for doomed in &all_doomed {
+        let status = fixture.answer(fixture.retirement_request(doomed)).await;
+        assert_eq!(
+            fixture.claimed(doomed).await,
+            Some(false),
+            "{:?}: deleted without a line in the audit log, or left claimed (answered {status})",
+            doomed.how
+        );
+        assert_eq!(status, 500, "{:?}", doomed.how);
+    }
+
+    fixture.sql("DROP TRIGGER refuse_the_line").await;
+    assert_eq!(fixture.answer(delete_repository()).await, 200);
+    assert_eq!(
+        fixture.audited("repo.delete", repo_id).await,
+        [Some(OWNER.to_string())]
+    );
+    for doomed in &all_doomed {
+        let status = fixture.answer(fixture.retirement_request(doomed)).await;
+        assert!(status.is_success(), "{:?} answered {status}", doomed.how);
+        fixture.assert_audited_once(doomed, "asked again").await;
     }
 }
 
@@ -2301,12 +2534,17 @@ impl Fixture {
     /// Run `operation` up to its first step after the journal entry, make its
     /// own change to the row there, and answer its transaction with an error:
     /// what a server sees whose connection was lost with the `COMMIT` on it.
+    ///
+    /// What the creation of a repository leaves running writes to the same
+    /// database and the same store. It is over first, so that no other writer
+    /// decides how long the operation waits, or takes the stop meant for it.
     async fn lose_the_answer<T: Send + 'static>(
         &self,
         operation: impl Future<Output = anyhow::Result<T>> + Send + 'static,
         row_change: &str,
         columns: &str,
     ) -> anyhow::Result<T> {
+        self.drain().await;
         let held = self.storage.arm(FIRST_CALL_AFTER_THE_JOURNAL);
         let task = tokio::spawn(operation);
         tokio::time::timeout(STEP, held.reached.notified())
@@ -2372,6 +2610,7 @@ async fn an_unanswered_operation_is_left_to_recovery(deletes: bool, outcome: Out
     let (fixture, owner_id) = Fixture::new_with_destination().await;
     let repo_id = fixture.repository("open").await;
     let row_change = fixture.row_change(deletes, repo_id).await;
+    fixture.drain().await;
     let held = fixture.storage.arm(FIRST_CALL_AFTER_THE_JOURNAL);
     let operation = if deletes {
         tokio::spawn(fixture.deletion(fixture.row(repo_id).await))

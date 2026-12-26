@@ -6,11 +6,12 @@
 //! reported as made has every object its history names.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use futures::future::BoxFuture;
 use rg_core::blob_storage::{
-    BlobKey, BlobMetadata, BlobStorage, LocalBlobStorage, Result as Stored,
+    BlobKey, BlobMetadata, BlobStorage, BlobStorageError, LocalBlobStorage, Result as Stored,
 };
 use rg_core::lfs::service::{lfs_object_key, LfsRepository};
 use rg_db::entities::{lfs_object, repository, user};
@@ -40,6 +41,7 @@ struct Interrupted {
     inner: LocalBlobStorage,
     before_delete: Mutex<Option<Hook>>,
     before_share: Mutex<Option<Hook>>,
+    refuses_to_delete: AtomicBool,
 }
 
 impl Interrupted {
@@ -48,6 +50,7 @@ impl Interrupted {
             inner: LocalBlobStorage::new(repo_root),
             before_delete: Mutex::new(None),
             before_share: Mutex::new(None),
+            refuses_to_delete: AtomicBool::new(false),
         }
     }
 
@@ -102,6 +105,13 @@ impl BlobStorage for Interrupted {
     fn delete<'a>(&'a self, key: &'a BlobKey) -> BoxFuture<'a, Stored<bool>> {
         Box::pin(async move {
             Self::run(&self.before_delete).await;
+            if self.refuses_to_delete.load(Ordering::SeqCst) {
+                return Err(BlobStorageError::io(
+                    "blob file",
+                    key.as_str(),
+                    std::io::Error::other("injected refusal to delete"),
+                ));
+            }
             self.inner.delete(key).await
         })
     }
@@ -164,6 +174,7 @@ impl Fixture {
             content,
             &format!("add {path}"),
             "main",
+            None,
             None,
             &self.owner.username,
             &self.owner.email,
@@ -337,6 +348,61 @@ async fn a_pointer_to_an_object_being_removed_is_refused() {
         .commit("never.bin", &pointer_to(b"never uploaded"))
         .await
         .expect("a pointer to an object that was never stored");
+}
+
+/// A clean-up whose server is told to stop, or whose task panics, right where the
+/// bytes go. Nobody can tell whether they did, so the row must stop promising
+/// them, and the object must be free for its next upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_cut_short_at_the_bytes_leaves_a_row_that_promises_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = fixture(directory.path()).await;
+    let payload = b"half removed";
+    let row = fixture.store(payload).await;
+    let storage = Interrupted::new(&fixture.repo_root);
+    let (reached, at_the_bytes) = tokio::sync::oneshot::channel();
+    *storage.before_delete.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            reached.send(()).ok();
+            std::future::pending().await
+        })
+    }));
+    let object = || async {
+        lfs_object_ops::find_by_repo_and_oid(&fixture.db, fixture.repo.id, &row.oid)
+            .await
+            .unwrap()
+            .expect("the object's row")
+    };
+
+    let repo_path = fixture.repo_root.join(format!("source/{REPO}.git"));
+    tokio::select! {
+        pruned = rg_core::lfs::gc::prune(
+            &fixture.db,
+            &storage,
+            &fixture.repo_root,
+            LfsRepository {
+                id: fixture.repo.id,
+                owner: "source",
+                name: REPO,
+            },
+            &repo_path,
+            std::slice::from_ref(&row.oid),
+            chrono::Utc::now(),
+        ) => panic!("the clean-up went past the bytes: {pruned:?}"),
+        reached = at_the_bytes => reached.unwrap(),
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while object().await.publisher_token.is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the lease of the removal is never given back");
+    assert!(
+        !object().await.uploaded,
+        "the row still promises bytes that may be gone"
+    );
 }
 
 /// What a force-push and a clean-up between the clone and the copy of its LFS
@@ -708,4 +774,72 @@ async fn a_fork_that_failed_before_its_commit_leaves_nothing() {
         .await
         .expect("nothing stands in the way of the next attempt");
     assert!(fixture.serves("forker", forked.id, payload).await);
+}
+
+/// card_fb2695fd780d: a copy that cannot be deleted at that moment is deleted
+/// later. No row will ever name it, so the entry of the fork has to stay, and
+/// with it the directory that keeps the name of the copy from everybody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_objects_of_a_fork_that_failed_go_even_if_not_at_once() {
+    for its_row_was_refused in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = fixture(directory.path()).await;
+        let mut payloads = [
+            b"copied before the fork failed".as_slice(),
+            b"another object of the same fork".as_slice(),
+        ];
+        // They are copied in the order of their ids.
+        payloads.sort_by_key(|payload| oid_of(payload));
+        for (number, payload) in payloads.into_iter().enumerate() {
+            fixture.store(payload).await;
+            fixture
+                .commit(&format!("large-{number}.bin"), &pointer_to(payload))
+                .await
+                .expect("commit a pointer");
+        }
+        let storage = Interrupted::new(&fixture.repo_root);
+        let lost = lfs_object_key("source", REPO, &oid_of(payloads[1]), false).unwrap();
+        if its_row_was_refused {
+            fixture
+                .db
+                .execute_unprepared(
+                    "CREATE TRIGGER fork_insert_outage BEFORE INSERT ON repositories \
+                     WHEN NEW.origin_repo_id IS NOT NULL \
+                     BEGIN SELECT RAISE(ABORT, 'storage is unavailable'); END;",
+                )
+                .await
+                .expect("install the fault");
+        } else {
+            storage.delete(&lost).await.expect("lose the second object");
+        }
+        storage.refuses_to_delete.store(true, Ordering::SeqCst);
+
+        let forker = person(&fixture.db, "forker").await;
+        fixture
+            .fork("source", &fixture.repo, &forker, &storage)
+            .await
+            .expect_err("the fork cannot be made");
+        let copy = lfs_object_key("forker", REPO, &oid_of(payloads[0]), false).unwrap();
+        assert!(
+            storage.exists(&copy).await.unwrap(),
+            "the test needs a copy that stayed"
+        );
+
+        let report = rg_core::deletion_recovery::recover_interrupted_storage_at(
+            &fixture.db,
+            &fixture.repo_root,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        assert!(
+            !storage.exists(&copy).await.unwrap(),
+            "its row was refused: {its_row_was_refused}; a copy made for a fork that failed stays \
+             for good: {report:?}"
+        );
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert!(!fixture
+            .repo_root
+            .join(format!("forker/{REPO}.git"))
+            .exists());
+    }
 }

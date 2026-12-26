@@ -204,7 +204,7 @@ async fn ensure_new_identity(
             "username '{username}' is already taken"
         )));
     }
-    if user_ops::find_by_email(db, email).await?.is_some() {
+    if user_ops::mailbox_is_taken(db, email, None).await? {
         return Err(crate::error::conflict(format!(
             "email '{email}' is already registered"
         )));
@@ -621,7 +621,7 @@ pub async fn register_pending(
     let password_hash = password::hash_password(plaintext_password)
         .await
         .context("failed to hash password")?;
-    let address_taken = user_ops::find_by_email(db, email).await?.is_some()
+    let address_taken = user_ops::mailbox_is_taken(db, email, None).await?
         || ldap_directory_holds(db, directories, username, Some(email)).await?;
 
     // Old rows are swept whenever one is written, so the table stays as large
@@ -713,7 +713,7 @@ pub async fn request_email_change(
     if in_cooldown(db, new_email).await? {
         return Ok(true);
     }
-    if user_ops::find_by_email(db, new_email).await?.is_some() {
+    if user_ops::mailbox_is_taken(db, new_email, Some(user.id)).await? {
         let (_, marker) = new_link_token();
         rg_db::ops::email_confirmation_ops::record_notice(db, new_email, &marker).await?;
         send_detached(
@@ -841,13 +841,20 @@ pub async fn confirm(
         return Err(invalid_link());
     };
     if row.purpose == PURPOSE_EMAIL_CHANGE {
+        let taken = || {
+            crate::error::conflict(
+                "this address belongs to another account now; nothing was changed",
+            )
+        };
+        // The unique index sees one spelling of an address only.
+        if user_ops::mailbox_is_taken(db, &row.email, row.user_id).await? {
+            return Err(taken());
+        }
         let (user, previous_email) = user_ops::complete_email_change(db, &row)
             .await
             .map_err(|error| {
                 if rg_db::is_unique_violation_anyhow(&error) {
-                    crate::error::conflict(
-                        "this address belongs to another account now; nothing was changed",
-                    )
+                    taken()
                 } else {
                     error
                 }
@@ -882,7 +889,7 @@ pub async fn confirm(
                      register again with another name"
                 )));
             }
-            if user_ops::find_by_email(db, &row.email).await?.is_some() {
+            if user_ops::mailbox_is_taken(db, &row.email, None).await? {
                 return Err(crate::error::conflict(
                     "this address belongs to an account now; sign in instead",
                 ));

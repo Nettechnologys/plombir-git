@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import IssueListPage from '../../routes/[owner]/[repo]/issues/+page.svelte';
 import { setTestPage } from '../test/app';
-import { issues, labels, resetTestClient } from '../test/client';
+import { issues, labels, repos, resetTestClient } from '../test/client';
 import {
 	button,
 	check,
@@ -44,6 +44,8 @@ const createdIssue = {
 beforeEach(() => {
 	resetTestClient();
 	setTestPage('/alice/demo/issues', { owner: 'alice', repo: 'demo' });
+	// Choosing labels is a writer's right.
+	repos.get.mockResolvedValue({ viewer_permission: 'write' });
 	issues.list.mockResolvedValue({ data: [], pagination });
 	issues.templates.mockResolvedValue([]);
 	issues.templateConfig.mockResolvedValue({ blank_issues_enabled: true, contact_links: [] });

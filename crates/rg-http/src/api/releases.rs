@@ -20,13 +20,13 @@ use axum::{
 };
 use futures::StreamExt;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use utoipa::ToSchema;
 
 use crate::api::repo_access::{RepoRead, RepoWrite};
 use crate::error::AppError;
 use crate::pagination::{PaginatedResponse, PaginationParams};
+use crate::stored_file::{self, Asked, Packing, StoredFile};
 use crate::AppState;
 
 /// Maximum size of one release asset (512 MiB), enforced both by the route's
@@ -407,7 +407,8 @@ pub async fn create_release(
     let repo_id = repo.id;
     match state
         .tracked_ref_operation(async move {
-            let (release, created_tag) = rg_core::release::service::publish_release(
+            let pushed_path = repo_path.clone();
+            rg_core::release::service::publish_release(
                 &rg_core::db::Db::new(owned_state.db.clone(), owned_state.db_write.clone()),
                 &repo_path,
                 repo_id,
@@ -418,19 +419,18 @@ pub async fn create_release(
                 &target,
                 body.is_draft.unwrap_or(false),
                 body.is_prerelease.unwrap_or(false),
+                move |tag| {
+                    owned_state.spawn_post_push_hooks(
+                        pushed_path,
+                        owner,
+                        name,
+                        Some(user_id),
+                        rg_core::push_hooks::PushOrigin::of_current_credential(),
+                        vec![tag],
+                    );
+                },
             )
-            .await?;
-            if let Some(tag) = created_tag {
-                owned_state.spawn_post_push_hooks(
-                    repo_path,
-                    owner,
-                    name,
-                    Some(user_id),
-                    rg_core::push_hooks::PushOrigin::of_current_credential(),
-                    vec![tag],
-                );
-            }
-            Ok(release)
+            .await
         })
         .await
     {
@@ -627,6 +627,10 @@ pub async fn update_release(
         (status = 200, description = "Deleted", body = serde_json::Value),
         (status = 204, description = "No content"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 409, description = "An earlier deletion of it is not finished, another one is \
+                                     under way, or the repository is being moved, deleted or \
+                                     imported into: try again in a minute",
+         body = serde_json::Value),
     ),
 )]
 pub async fn delete_release(
@@ -651,8 +655,6 @@ pub async fn delete_release(
         release.id,
         state.blob_storage.as_ref(),
         &state.repo_root,
-        &owner,
-        &name,
     )
     .await
     {
@@ -740,6 +742,7 @@ pub async fn list_assets(
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 409, description = "The repository is being moved, deleted or imported into", body = serde_json::Value),
         (status = 413, description = "Release asset exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
     ),
@@ -747,7 +750,7 @@ pub async fn list_assets(
 pub async fn upload_asset(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((owner, name, release_id)): Path<(String, String, i64)>,
+    Path((_, _, release_id)): Path<(String, String, i64)>,
     RepoWrite {
         repo,
         actor_id: user_id,
@@ -840,8 +843,7 @@ pub async fn upload_asset(
         &state.db,
         release.id,
         state.blob_storage.as_ref(),
-        &owner,
-        &name,
+        &state.repo_root,
         &filename,
         &content_type,
         user_id,
@@ -899,6 +901,9 @@ pub async fn get_asset(
 /// Answers with both `Content-Disposition` forms — `filename="…"` for a client
 /// that never learned RFC 5987, and `filename*=UTF-8''…` carrying the name the
 /// asset was actually uploaded under.
+///
+/// A part of the file can be asked for, so an interrupted download goes on where
+/// it stopped; see [`crate::stored_file`].
 #[utoipa::path(
     get,
     path = "/repos/{owner}/{name}/releases/assets/{asset_id}/download",
@@ -909,7 +914,9 @@ pub async fn get_asset(
         ("asset_id" = i64, Path, description = "asset_id"),
     ),
     responses(
-        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 200, description = "The file", content_type = "application/octet-stream"),
+        (status = 206, description = "The part of the file that `Range` asked for", content_type = "application/octet-stream"),
+        (status = 416, description = "`Range` begins after the end of the file"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
@@ -918,6 +925,7 @@ pub async fn download_asset(
     Path((owner, name, asset_id)): Path<(String, String, i64)>,
     RepoRead { repo }: RepoRead,
     headers: HeaderMap,
+    asked: Asked,
 ) -> impl IntoResponse {
     private_release_response(async {
         let viewer = super::auth::extract_user_id(&headers, &state.jwt_secret);
@@ -947,7 +955,32 @@ pub async fn download_asset(
             Err(error) => return AppError::from(error).into_response(),
         };
 
-        let mut resp_headers = HeaderMap::new();
+        let idle_secs = state.http_idle_timeout_secs;
+        let what = format!("release asset {asset_id}");
+        let sent = match source {
+            rg_core::release::service::AssetSource::LocalFile { path, .. } => {
+                let file = StoredFile {
+                    path,
+                    sha256: asset.sha256,
+                    packing: Packing::None,
+                    what,
+                };
+                state.checked_files.send(file, &asked, idle_secs).await
+            }
+            rg_core::release::service::AssetSource::Buffered(bytes) => {
+                stored_file::send_bytes(bytes, asset.sha256.as_deref(), &what, &asked, idle_secs)
+            }
+        };
+        let mut response = match sent {
+            Ok(response) => response,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return AppError::not_found("release asset not found").into_response();
+            }
+            Err(error) => {
+                return AppError::internal(format!("failed to send release asset: {error}"))
+                    .into_response();
+            }
+        };
         // Never the uploader's type verbatim: a `.js` asset uploaded as
         // `text/javascript` was a script of this origin (card_36b620ab3467). The
         // name is unconditional: the old `if let Ok(..)` around a plain
@@ -955,98 +988,11 @@ pub async fn download_asset(
         // not ASCII, and the browser then saved the file under whatever the URL
         // suggested — a `200` that quietly did not do what the endpoint documents.
         crate::content_disposition::apply_download_headers(
-            &mut resp_headers,
+            response.headers_mut(),
             crate::content_disposition::served_upload_type(&asset.content_type),
             Some(&asset.filename),
         );
-
-        match source {
-            rg_core::release::service::AssetSource::LocalFile { path, size } => {
-                // Integrity check on disk: a mismatch answers `500` BEFORE the
-                // first byte of body leaves. Reading the whole asset into a `Vec`
-                // just to hash it (card_7e762d2c19b0) made every download cost the
-                // server the asset's own size in heap on the local backend that
-                // ships as the default. Legacy assets carry no recorded digest and
-                // are served without the check, but they still stream off disk
-                // rather than into memory.
-                let sha256 = match crate::http_stream::hash_local_file(&path).await {
-                    Ok(sha) => sha,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return AppError::not_found("release asset not found").into_response();
-                    }
-                    Err(error) => {
-                        return AppError::internal(anyhow::anyhow!(
-                            "failed to hash release asset: {error}"
-                        ))
-                        .into_response();
-                    }
-                };
-                if let Some(expected) = asset.sha256.as_deref() {
-                    if sha256 != expected {
-                        return AppError::internal(anyhow::anyhow!(
-                        "asset integrity check failed: expected sha256 {expected}, got {sha256}"
-                    ))
-                        .into_response();
-                    }
-                }
-                let (file, _) = match crate::http_stream::open_local_file_for_stream(&path).await {
-                    Ok(pair) => pair,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return AppError::not_found("release asset not found").into_response();
-                    }
-                    Err(error) => {
-                        return AppError::internal(anyhow::anyhow!(
-                            "failed to open release asset: {error}"
-                        ))
-                        .into_response();
-                    }
-                };
-                if let Ok(v) = HeaderValue::from_str(&size.to_string()) {
-                    resp_headers.insert(header::CONTENT_LENGTH, v);
-                }
-                if let Ok(v) = HeaderValue::from_str(&sha256) {
-                    resp_headers.insert(header::HeaderName::from_static("x-checksum-sha256"), v);
-                }
-                // Stream the asset straight off disk: the memory bound is the
-                // hashing window rather than the asset size (card_7e762d2c19b0).
-                // The idle guard from card_9cd96bafd879 still bites — a slow client
-                // trips the idle window and the file handle is released.
-                (
-                    StatusCode::OK,
-                    resp_headers,
-                    crate::http_stream::file_body_with_idle(file, state.git_idle_timeout_secs),
-                )
-                    .into_response()
-            }
-            rg_core::release::service::AssetSource::Buffered(bytes) => {
-                // The remote-backend fallback: a blob store that exposes no local
-                // path has to travel through memory once. `LocalBlobStorage` never
-                // falls here — this covers a future S3-like backend, where the
-                // per-request buffer is unavoidable but still gets an idle guard
-                // and an up-front integrity check.
-                let actual = hex::encode(Sha256::digest(&bytes));
-                if let Some(expected) = asset.sha256.as_deref() {
-                    if actual != expected {
-                        return AppError::internal(anyhow::anyhow!(
-                        "asset integrity check failed: expected sha256 {expected}, got {actual}"
-                    ))
-                        .into_response();
-                    }
-                }
-                if let Ok(v) = HeaderValue::from_str(&bytes.len().to_string()) {
-                    resp_headers.insert(header::CONTENT_LENGTH, v);
-                }
-                if let Ok(v) = HeaderValue::from_str(&actual) {
-                    resp_headers.insert(header::HeaderName::from_static("x-checksum-sha256"), v);
-                }
-                (
-                    StatusCode::OK,
-                    resp_headers,
-                    crate::http_stream::buffered_body_with_idle(bytes, state.git_idle_timeout_secs),
-                )
-                    .into_response()
-            }
-        }
+        response
     })
     .await
 }
@@ -1261,6 +1207,10 @@ pub async fn verify_asset_attestation(
         (status = 200, description = "Deleted", body = serde_json::Value),
         (status = 204, description = "No content"),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 409, description = "An earlier deletion of it is not finished, another one is \
+                                     under way, or the repository is being moved, deleted or \
+                                     imported into: try again in a minute",
+         body = serde_json::Value),
     ),
 )]
 pub async fn delete_asset(
@@ -1282,8 +1232,6 @@ pub async fn delete_asset(
         asset.id,
         state.blob_storage.as_ref(),
         &state.repo_root,
-        &owner,
-        &name,
     )
     .await
     {

@@ -730,7 +730,7 @@ pub async fn deliver_ci_failed(db: &impl crate::db::DbPools, pipeline_id: i64) -
     }
     let short_sha: String = pipeline.commit_sha.chars().take(7).collect();
     let mut told = 0;
-    for pr in rg_db::ops::pull_request_ops::list_open_for_pipeline_commit(
+    for pr in rg_db::ops::pull_request_ops::list_open_for_head_commit(
         read,
         pipeline.repo_id,
         &pipeline.commit_sha,

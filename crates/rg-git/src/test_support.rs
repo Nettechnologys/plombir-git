@@ -98,3 +98,45 @@ pub(crate) fn server_private_refs_in(text: &str) -> Vec<&'static str> {
     .filter(|namespace| text.contains(namespace))
     .collect()
 }
+
+/// What the code under test cost, counted per repository, so that tests running
+/// side by side do not count each other: the git processes started in it and the
+/// times it was opened in-process.
+pub(crate) mod usage {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    static GIT: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn note_git(repo: Option<&Path>, args: &[&str]) {
+        if let Some(repo) = repo {
+            GIT.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((repo.to_path_buf(), args.join(" ")));
+        }
+    }
+
+    pub(crate) fn note_opened(repo: &Path) {
+        OPENED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(repo.to_path_buf());
+    }
+
+    /// The git commands started in `repo` since this was last asked.
+    pub(crate) fn take_git_commands(repo: &Path) -> Vec<String> {
+        let mut all = GIT.lock().unwrap_or_else(PoisonError::into_inner);
+        let (here, elsewhere): (Vec<_>, Vec<_>) = all.drain(..).partition(|(path, _)| path == repo);
+        *all = elsewhere;
+        here.into_iter().map(|(_, command)| command).collect()
+    }
+
+    /// How often `repo` was opened since this was last asked.
+    pub(crate) fn take_openings(repo: &Path) -> usize {
+        let mut all = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = all.len();
+        all.retain(|path| path != repo);
+        before - all.len()
+    }
+}

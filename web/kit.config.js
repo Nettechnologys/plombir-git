@@ -14,7 +14,8 @@ const config = {
 		pages: 'build',
 		assets: 'build',
 		fallback: 'index.html',
-		precompress: false,
+		// `.br` and `.gz` beside each file; the server picks what the browser takes.
+		precompress: true,
 		strict: true
 	})
 	// `src/lib` is reached as `#lib/…`, the subpath import declared in

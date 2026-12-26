@@ -5,7 +5,7 @@
   import { createT, formatDate } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
-  import { askingAboutLeftAccess } from '#lib/leftAccess';
+  import { askingAboutLeftAccess, stillStopping } from '#lib/leftAccess';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -150,14 +150,14 @@
     try {
       error = '';
       success = '';
-      await collaborators.updatePermission(
+      const answer = await collaborators.updatePermission(
         expectedOwner,
         expectedRepo,
         collaborator.id,
         expectedPermission,
       );
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
-      success = t('settings.collaborators.updated');
+      success = [t('settings.collaborators.updated'), stillStopping(t, answer)].filter(Boolean).join(' ');
       await loadCollaborators(expectedOwner, expectedRepo);
     } catch (err: any) {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
@@ -190,13 +190,11 @@
     try {
       error = '';
       success = '';
-      if (withLeftAccess) {
-        await collaborators.removeWithLeftAccess(expectedOwner, expectedRepo, collaborator.user_id);
-      } else {
-        await collaborators.remove(expectedOwner, expectedRepo, collaborator.user_id);
-      }
+      const answer = withLeftAccess
+        ? await collaborators.removeWithLeftAccess(expectedOwner, expectedRepo, collaborator.user_id)
+        : await collaborators.remove(expectedOwner, expectedRepo, collaborator.user_id);
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
-      success = t('settings.collaborators.removed');
+      success = [t('settings.collaborators.removed'), stillStopping(t, answer)].filter(Boolean).join(' ');
       await loadCollaborators(expectedOwner, expectedRepo);
     } catch (err: any) {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {

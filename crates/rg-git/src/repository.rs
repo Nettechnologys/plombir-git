@@ -26,6 +26,8 @@ use std::path::Path;
 /// writes a repository: what the operation does must be a property of
 /// Plombir Git, not of the machine it was deployed on.
 pub fn open(path: impl AsRef<Path>) -> Result<gix::Repository, gix::Error> {
+    #[cfg(test)]
+    crate::test_support::usage::note_opened(path.as_ref());
     let mut repo = gix::open_opts(path.as_ref(), gix::open::Options::isolated())?;
     // Objects are read as stored, never through `refs/replace/`: what the
     // server checks and merges has to be the object the branch will hold

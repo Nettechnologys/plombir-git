@@ -243,3 +243,172 @@ async fn a_refused_job_reset_leaves_the_runner_where_the_next_tick_finds_it() {
     assert_eq!(job_status(&db, job_id).await, "pending");
     assert_eq!(runner_status(&db, runner_id).await, "offline");
 }
+
+async fn start(db: &DatabaseConnection, job_id: i64) -> rg_db::entities::pipeline_job::Model {
+    let job = read_job(db, job_id).await;
+    assert!(
+        rg_db::ops::pipeline_ops::start_runner_job(db, &job, chrono::Utc::now().naive_utc())
+            .await
+            .expect("start the fixture job")
+    );
+    read_job(db, job_id).await
+}
+
+async fn read_job(db: &DatabaseConnection, job_id: i64) -> rg_db::entities::pipeline_job::Model {
+    rg_db::ops::pipeline_ops::get_job(db, job_id)
+        .await
+        .expect("read the job back")
+        .expect("the job is still there")
+}
+
+/// card_874068a11b6d: a runner nobody hears from may still be running what it
+/// started, so that is ended and not handed to somebody else.
+#[tokio::test]
+async fn a_started_job_of_a_silent_runner_is_ended_and_not_handed_back() {
+    use rg_db::ops::{pipeline_ops, runner_ops};
+
+    let (db, _temp) = setup().await;
+    let (job_id, runner_id) = unreachable_runner_holding_a_job(&db, "started").await;
+    let job = start(&db, job_id).await;
+
+    assert_eq!(
+        runner_ops::retire_unreachable_runner(&db, runner_id)
+            .await
+            .expect("retire the unreachable runner"),
+        0,
+        "a job that may still be running was handed back"
+    );
+    assert_eq!(job_status(&db, job_id).await, "running");
+
+    let ended = pipeline_ops::fail_lost_job(&db, &job, "nobody answers")
+        .await
+        .expect("end the lost job")
+        .expect("nothing was heard of the job");
+    assert!(ended.job_completed_now && ended.pipeline_completed_now);
+    assert_eq!(
+        ended.completed_pipeline.expect("the pipeline ended").status,
+        "failed"
+    );
+    let job = read_job(&db, job_id).await;
+    assert_eq!(job.status, "failed");
+    assert!(job.finished_at.is_some());
+}
+
+/// The sweep reads first and ends later. A runner that came back in between has
+/// said so on the job's row.
+#[tokio::test]
+async fn a_job_heard_of_since_it_was_read_is_not_ended() {
+    use rg_db::ops::{pipeline_ops, runner_ops};
+
+    let (db, _temp) = setup().await;
+    let (job_id, runner_id) = unreachable_runner_holding_a_job(&db, "came-back").await;
+    let as_read = start(&db, job_id).await;
+    // Another attempt's name does not keep this one alive.
+    runner_ops::update_heartbeat_of_held_jobs(&db, runner_id, &[(job_id, Some(7))])
+        .await
+        .expect("a heartbeat about another attempt");
+    assert_eq!(read_job(&db, job_id).await.updated_at, as_read.updated_at);
+
+    runner_ops::update_heartbeat_of_held_jobs(&db, runner_id, &[(job_id, Some(as_read.attempt))])
+        .await
+        .expect("the runner names its job");
+    assert!(pipeline_ops::fail_lost_job(&db, &as_read, "too late")
+        .await
+        .expect("the job is left alone")
+        .is_none());
+    assert_eq!(job_status(&db, job_id).await, "running");
+}
+
+/// A stop gives back what the stopping process has, and a report about an
+/// attempt that was given back settles nothing.
+#[tokio::test]
+async fn a_stop_hands_back_only_what_the_runner_names() {
+    use rg_db::ops::{pipeline_ops, pipeline_step_ops, runner_ops};
+
+    let (db, _temp) = setup().await;
+    let (job_id, runner_id) = unreachable_runner_holding_a_job(&db, "stops").await;
+    pipeline_step_ops::create_job_steps(&db, job_id, "[]", &["Deploy".to_string()])
+        .await
+        .expect("give the job a step");
+    let first = start(&db, job_id).await;
+
+    assert!(runner_ops::stop_runner_holding(&db, runner_id, &[])
+        .await
+        .expect("stop without a job"));
+    assert_eq!(
+        job_status(&db, job_id).await,
+        "running",
+        "a job of an earlier process was handed back"
+    );
+    assert!(
+        runner_ops::stop_runner_holding(&db, runner_id, &[(job_id, Some(first.attempt))])
+            .await
+            .expect("stop with the job")
+    );
+    assert_eq!(job_status(&db, job_id).await, "pending");
+
+    // The same runner takes it again; the report of the first attempt was read
+    // against the row before that.
+    assert!(pipeline_ops::assign_job(&db, job_id, runner_id)
+        .await
+        .expect("claim the job again"));
+    let second = start(&db, job_id).await;
+    assert_eq!(second.attempt, first.attempt + 1);
+    let late = pipeline_ops::finish_runner_job(
+        &db,
+        runner_id,
+        &first,
+        "success",
+        Some(0),
+        None,
+        Some(chrono::Utc::now().naive_utc()),
+    )
+    .await
+    .expect("a late report is not an error");
+    assert!(!late.job_settled);
+    assert_eq!(job_status(&db, job_id).await, "running");
+
+    // Nor does it say anything about the second one's step and outputs.
+    let step = pipeline_step_ops::StepReport {
+        number: 1,
+        status: "running",
+        conclusion: None,
+        exit_code: None,
+        log: None,
+    };
+    for (attempt, recorded) in [(&first, false), (&second, true)] {
+        assert_eq!(
+            pipeline_step_ops::report_runner_job_step(&db, attempt, &step)
+                .await
+                .expect("report a step"),
+            recorded,
+            "attempt {}",
+            attempt.attempt
+        );
+        assert_eq!(
+            pipeline_step_ops::record_runner_job_outputs(&db, attempt, "{}")
+                .await
+                .expect("record the outputs"),
+            recorded,
+            "attempt {}",
+            attempt.attempt
+        );
+    }
+}
+
+/// The sweep of stuck jobs lists one nobody started, and its runner starts it
+/// before the sweep gets there.
+#[tokio::test]
+async fn a_job_started_since_it_was_read_is_not_handed_back() {
+    use rg_db::ops::pipeline_ops;
+
+    let (db, _temp) = setup().await;
+    let (job_id, _) = unreachable_runner_holding_a_job(&db, "just-started").await;
+    let as_read = read_job(&db, job_id).await;
+    start(&db, job_id).await;
+
+    assert!(!pipeline_ops::hand_back_unstarted_job(&db, &as_read)
+        .await
+        .expect("the job is left alone"));
+    assert_eq!(job_status(&db, job_id).await, "running");
+}

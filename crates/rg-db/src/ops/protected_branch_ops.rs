@@ -7,6 +7,7 @@ use sea_orm::*;
 use crate::entities::protected_branch::{
     self, ActiveModel, Entity as PbEntity, Model as ProtectedBranch,
 };
+use crate::exact;
 use crate::user_grants::{self, Target};
 
 /// A branch rule paired with the normalized, mirror-verified push allow-list.
@@ -45,7 +46,11 @@ pub async fn find_by_repo_and_branch(
 ) -> Result<Option<ProtectedBranch>> {
     PbEntity::find()
         .filter(protected_branch::Column::RepoId.eq(repo_id))
-        .filter(protected_branch::Column::BranchName.eq(branch_name))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            protected_branch::Column::BranchName,
+            branch_name,
+        ))
         .one(db)
         .await
         .context("db: find protected branch by repo and branch")
@@ -99,6 +104,11 @@ async fn create_with_push_grants_once(
         .await
         .context("db: begin protected branch grant write")?;
     let result: Result<ProtectedBranch> = async {
+        user_grants::lock_principals(
+            &transaction,
+            allowed_push_user_ids.as_deref().unwrap_or_default(),
+        )
+        .await?;
         let created = model
             .insert(&transaction)
             .await
@@ -173,6 +183,11 @@ async fn update_with_push_grants_once(
         .begin()
         .await
         .context("db: begin protected branch grant update")?;
+    user_grants::lock_principals(
+        &transaction,
+        allowed_push_user_ids.as_deref().unwrap_or_default(),
+    )
+    .await?;
     PbEntity::update_many()
         .col_expr(
             protected_branch::Column::UpdatedAt,

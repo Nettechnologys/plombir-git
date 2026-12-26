@@ -8,7 +8,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use std::time::Instant;
 
-/// Per-request unique ID, generated from `X-Request-Id` header or a fresh UUID.
+/// The id a request is known by: in its answer, on every log line written for
+/// it, and in the requests an MCP call makes of it.
 #[derive(Clone, Debug)]
 pub struct RequestId(pub String);
 
@@ -228,26 +229,57 @@ pub async fn transport_access_log_middleware(request: Request, next: Next) -> Re
     response
 }
 
-/// Middleware that generates (or propagates) a per-request unique ID.
+/// One line for a request that was refused, so that the id a person quotes from
+/// a 4xx answer is found in the log.
 ///
-/// - If the client sends `X-Request-Id`, that value is reused.
-/// - Otherwise, a fresh v4 UUID is generated.
-/// - The ID is stored in request extensions and added to the response header.
-/// - For 4xx/5xx JSON error responses, the request_id is also injected into the body.
+/// It runs inside the request trace, whose span gives the line its id, method,
+/// path and redacted query. A 5xx is logged by that trace, and the refusal of a
+/// git or LFS request by [`transport_access_log_middleware`].
+pub async fn log_refused_request_middleware(request: Request, next: Next) -> Response {
+    let is_transport = transport_of(request.uri().path()).is_some();
+    let response = next.run(request).await;
+    let status = response.status();
+    if status.is_client_error() && !is_transport {
+        tracing::info!(status = status.as_u16(), "request refused");
+    }
+    response
+}
+
+/// Whether `id` may name a request as the client, or the proxy in front, sent it.
+///
+/// It is copied to the log, so it is a UUID or a run of hex digits, which is
+/// what proxies and tracing libraries generate, and nothing that could be read
+/// as a field of its own.
+fn is_plain_request_id(id: &str) -> bool {
+    let hex = |text: &str| text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    match id.len() {
+        36 if id.contains('-') => uuid::Uuid::try_parse(id).is_ok(),
+        8..=64 => hex(id),
+        _ => false,
+    }
+}
+
+/// Give the request its [`RequestId`].
+///
+/// - The client's `X-Request-Id` if it [is a plain one](is_plain_request_id),
+///   a fresh v4 UUID otherwise.
+/// - It replaces the header of the request, so nothing behind this layer sees
+///   what was sent instead of it.
+/// - The answer carries it in its header, and a 4xx/5xx JSON answer in its
+///   body as well.
+///
+/// It runs outside the request trace, whose span records the id.
 pub async fn request_id_middleware(mut request: Request, next: Next) -> Response {
     let request_id = request
         .headers()
         .get(&X_REQUEST_ID)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| is_plain_request_id(id))
+        .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
 
-    let request_id = if request_id.is_empty() {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        request_id.to_string()
-    };
-
-    // Store in extensions so handlers can access it if needed
+    if let Ok(value) = request_id.parse() {
+        request.headers_mut().insert(X_REQUEST_ID.clone(), value);
+    }
     request
         .extensions_mut()
         .insert(RequestId(request_id.clone()));
@@ -322,11 +354,27 @@ async fn inject_request_id(response: Response, request_id: &str) -> Response {
 /// batch handler performs the second half of the decision after Axum has parsed
 /// the body: this outer layer must let the shared batch endpoint through without
 /// buffering an untrusted body ahead of the ordinary limits and access gates.
+///
+/// An MCP message is a POST whatever it asks for. Its second half is this layer
+/// itself: a tool does its work through requests to this same router, and each
+/// of them is judged here by its own method, so a reading tool answers and a
+/// writing one is refused (card_87f5f7b8ea29).
 fn is_read_request(method: &Method, path: &str) -> bool {
-    method == Method::GET
-        || method == Method::HEAD
-        || method == Method::OPTIONS
+    method == Method::OPTIONS
+        || ((method == Method::GET || method == Method::HEAD) && !is_job_claim(path))
         || (method == Method::POST && is_protocol_read_post(path))
+}
+
+/// A runner's poll: a GET that claims the job it answers with.
+///
+/// Handing out a job starts new work, which is what maintenance mode holds back
+/// (card_87f5f7b8ea29). The reports of a job handed out before it pass: see
+/// [`is_runner_report`].
+fn is_job_claim(path: &str) -> bool {
+    matches!(
+        path.split('/').collect::<Vec<_>>().as_slice(),
+        ["", "api", "v1", "runners", _, "jobs", "poll"]
+    )
 }
 
 fn is_protocol_read_post(path: &str) -> bool {
@@ -339,7 +387,159 @@ fn is_protocol_read_post(path: &str) -> bool {
         [_, _, "git-upload-pack"]
             | ["git", _, _, "git-upload-pack"]
             | ["api", "v1", "repos", _, _, "lfs", "objects", "batch"]
+            | ["api", "v1", "mcp"]
     )
+}
+
+/// What a runner says about the job it already holds: that it is alive, that the
+/// job started, its log, its steps, its artifact, its result.
+///
+/// They end work begun before maintenance mode. Refused, the result was lost,
+/// the watchdog returned the job to the queue as stuck, and a deploy ran twice
+/// (card_b0a248453533). The handlers take a report only from the runner the job
+/// is assigned to. The artifact passes with them: a job that succeeded without
+/// what it built is worse than the write. A cache is only a speed-up and stays
+/// closed.
+fn is_runner_report(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/runners/") else {
+        return false;
+    };
+    let segments = rest.split('/').collect::<Vec<_>>();
+    if method == Method::PUT {
+        return matches!(segments.as_slice(), [_, "jobs", _, "artifacts", "staging"]);
+    }
+    method == Method::POST
+        && matches!(
+            segments.as_slice(),
+            [_, "heartbeat"]
+                | [_, "jobs", _, "start" | "log" | "finish" | "artifacts"]
+                | [_, "jobs", _, "steps", _]
+        )
+}
+
+/// The requests that end in a session: the password, the replacement of a first
+/// password, the second factor and the passkey.
+///
+/// Maintenance mode admits them because an administrator without a session is
+/// who has to turn it off (card_87f5f7b8ea29). Admitting the request is not
+/// admitting the person: who is signing in is known only once the credential is
+/// proved, so each handler asks [`admit_sign_in`] at that point. What a refusal
+/// may say is [`answers_a_guess`]'s business.
+fn is_sign_in(method: &Method, path: &str) -> bool {
+    method == Method::POST
+        && matches!(
+            path,
+            "/api/v1/users/login"
+                | "/api/v1/users/password/initial"
+                | "/api/v1/users/mfa/verify"
+                | "/api/v1/users/passkeys/login/start"
+                | "/api/v1/users/passkeys/login/finish"
+        )
+}
+
+/// The sign-in doors that take a name and a proof somebody can guess at or
+/// replay, so a refusal must not tell a right one from a wrong one.
+///
+/// The second factor is not among them. Its challenge says the password was
+/// proved already, and it asks [`admit_sign_in`] before it reads the code.
+fn answers_a_guess(method: &Method, path: &str) -> bool {
+    method == Method::POST
+        && matches!(
+            path,
+            "/api/v1/users/login"
+                | "/api/v1/users/password/initial"
+                | "/api/v1/users/passkeys/login/finish"
+        )
+}
+
+/// What everybody who is not let in during maintenance is told. It speaks to an
+/// administrator who mistyped too, because the answer does not say which of the
+/// two happened.
+pub(crate) const MAINTENANCE_SIGN_IN_REFUSAL: &str =
+    "Instance is in maintenance mode. Only an administrator can sign in. \
+     If you are an administrator, check your username and password.";
+
+/// A refused sign-in is answered at the next multiple of this after it arrived.
+///
+/// A wrong password writes a strike and a right one does not, so without it the
+/// time would say what the words no longer do. Far above one password
+/// verification, so the first multiple is the ordinary case; the next ones keep
+/// a server under load from answering at the moment the work ended.
+const SIGN_IN_REFUSAL_STEP: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The one answer to a refused sign-in during maintenance, whether the
+/// credential was wrong or its holder is not an administrator. Told apart, the
+/// two confirm a guess (card_87f5f7b8ea29).
+async fn uniform_sign_in_refusal(started: tokio::time::Instant, refused: Response) -> Response {
+    use crate::error::AppError;
+
+    let mut answer = AppError::Maintenance(MAINTENANCE_SIGN_IN_REFUSAL.to_string()).into_response();
+    // What the inner layers put on any response: the request id, CORS.
+    let own = [
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::RETRY_AFTER,
+    ];
+    for (name, value) in refused.headers() {
+        if !own.contains(name) {
+            answer.headers_mut().append(name, value.clone());
+        }
+    }
+    let request_id = answer
+        .headers()
+        .get(&X_REQUEST_ID)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    if let Some(request_id) = request_id {
+        answer = inject_request_id(answer, &request_id).await;
+    }
+    let step = SIGN_IN_REFUSAL_STEP.as_millis();
+    let steps = u32::try_from(started.elapsed().as_millis() / step + 1).unwrap_or(1);
+    tokio::time::sleep_until(started + SIGN_IN_REFUSAL_STEP * steps).await;
+    answer
+}
+
+/// Who may sign in right now: in maintenance mode only an administrator, who is
+/// the one to turn it off (card_87f5f7b8ea29). For a door that hands the answer
+/// on to the service that settles the password; the others ask
+/// [`admit_sign_in`].
+pub(crate) async fn sign_in_audience(
+    state: &crate::AppState,
+) -> rg_core::user::service::SignInAudience {
+    if state
+        .instance_settings
+        .get(&state.db)
+        .await
+        .maintenance_mode
+    {
+        rg_core::user::service::SignInAudience::Administrators
+    } else {
+        rg_core::user::service::SignInAudience::Everyone
+    }
+}
+
+/// Refuse `user` a session while maintenance mode is on, unless they are an
+/// administrator.
+///
+/// Call it after the credential is proved and before anything is written for the
+/// sign-in: earlier, the answer would tell a guesser which names are
+/// administrators; later, "read-only" would not be true.
+pub(crate) async fn admit_sign_in(
+    state: &crate::AppState,
+    user: &rg_db::entities::user::Model,
+) -> Result<(), crate::error::AppError> {
+    if user.is_admin
+        || !state
+            .instance_settings
+            .get(&state.db)
+            .await
+            .maintenance_mode
+    {
+        return Ok(());
+    }
+    Err(crate::error::AppError::Maintenance(
+        MAINTENANCE_SIGN_IN_REFUSAL.to_string(),
+    ))
 }
 
 /// Requests that withdraw a way into an account that needs no interactive
@@ -402,7 +602,7 @@ fn maintenance_response_for_path(path: &str) -> Response {
     with_maintenance_retry_after(response)
 }
 
-fn with_maintenance_retry_after(mut response: Response) -> Response {
+pub(crate) fn with_maintenance_retry_after(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("120"));
@@ -411,7 +611,9 @@ fn with_maintenance_retry_after(mut response: Response) -> Response {
 
 /// Maintenance mode middleware — rejects mutating requests when the instance
 /// is in read-only maintenance mode. Safe HTTP methods, protocol requests whose
-/// operation is read-only, and the admin panel are always allowed.
+/// operation is read-only, and the admin panel are always allowed; a sign-in
+/// reaches its handler, which lets only an administrator in, and a runner
+/// finishes the job it holds.
 ///
 /// A rejection is a `503 Service Unavailable`, not a 200 carrying an error body:
 /// the request did not happen, and a client — a browser, `git`, a CI runner —
@@ -430,8 +632,25 @@ pub async fn maintenance_middleware(
 
         let is_admin = path.starts_with("/api/v1/admin/");
 
-        if !is_read_request(method, path) && !is_admin && !is_credential_revocation(method, path) {
+        if !is_read_request(method, path)
+            && !is_admin
+            && !is_credential_revocation(method, path)
+            && !is_sign_in(method, path)
+            && !is_runner_report(method, path)
+        {
             return maintenance_response_for_path(path);
+        }
+        if answers_a_guess(method, path) {
+            let started = tokio::time::Instant::now();
+            let response = next.run(request).await;
+            if response
+                .extensions()
+                .get::<crate::error::CredentialRefused>()
+                .is_none()
+            {
+                return response;
+            }
+            return uniform_sign_in_refusal(started, response).await;
         }
     }
     next.run(request).await
@@ -466,6 +685,87 @@ mod tests {
             assert!(
                 !is_read_request(&Method::POST, path),
                 "{path} must remain blocked as a write"
+            );
+        }
+    }
+
+    /// card_87f5f7b8ea29: an MCP message and the doors that end in a session
+    /// pass; what sits next to them does not. A runner's poll is not a read.
+    #[test]
+    fn maintenance_admits_mcp_and_the_sign_in_doors_and_no_job_claim() {
+        use super::is_sign_in;
+
+        for method in [Method::GET, Method::HEAD] {
+            assert!(!is_read_request(&method, "/api/v1/runners/7/jobs/poll"));
+            assert!(is_read_request(&method, "/api/v1/runners/7/jobs/9/status"));
+            assert!(is_read_request(
+                &method,
+                "/api/v1/runners/7/jobs/9/workspace"
+            ));
+        }
+        assert!(is_read_request(&Method::POST, "/api/v1/mcp"));
+        assert!(!is_read_request(&Method::DELETE, "/api/v1/mcp"));
+        assert!(!is_read_request(&Method::POST, "/api/v1/mcp/extra"));
+
+        for path in [
+            "/api/v1/users/login",
+            "/api/v1/users/password/initial",
+            "/api/v1/users/mfa/verify",
+            "/api/v1/users/passkeys/login/start",
+            "/api/v1/users/passkeys/login/finish",
+        ] {
+            assert!(is_sign_in(&Method::POST, path), "{path} must pass");
+            assert!(!is_sign_in(&Method::DELETE, path), "DELETE {path}");
+            assert!(!is_sign_in(&Method::POST, &format!("{path}/extra")));
+        }
+        for path in [
+            "/api/v1/users/register",
+            "/api/v1/users/forgot-password",
+            "/api/v1/users/reset-password",
+            "/api/v1/users/mfa/setup",
+            "/api/v1/users/passkeys/register/start",
+            "/api/v1/users/me/session/refresh",
+            "/api/v1/auth/sso/idp/link",
+        ] {
+            assert!(!is_sign_in(&Method::POST, path), "{path} must stay blocked");
+        }
+    }
+
+    /// card_b0a248453533: the reports of a job a runner holds, and nothing else
+    /// it sends.
+    #[test]
+    fn maintenance_admits_only_the_reports_of_a_runners_job() {
+        use super::is_runner_report;
+
+        for path in [
+            "/api/v1/runners/7/heartbeat",
+            "/api/v1/runners/7/jobs/9/start",
+            "/api/v1/runners/7/jobs/9/log",
+            "/api/v1/runners/7/jobs/9/finish",
+            "/api/v1/runners/7/jobs/9/steps/2",
+            "/api/v1/runners/7/jobs/9/artifacts",
+        ] {
+            assert!(is_runner_report(&Method::POST, path), "{path} must pass");
+            assert!(!is_runner_report(&Method::PUT, path), "PUT {path}");
+            assert!(!is_runner_report(&Method::POST, &format!("{path}/extra")));
+        }
+        let staging = "/api/v1/runners/7/jobs/9/artifacts/staging";
+        assert!(is_runner_report(&Method::PUT, staging));
+        assert!(!is_runner_report(
+            &Method::PUT,
+            "/api/v1/runners/7/jobs/9/cache"
+        ));
+        for path in [
+            "/api/v1/runners/register",
+            "/api/v1/runners/7/deregister",
+            "/api/v1/runners/7/jobs/poll",
+            "/api/v1/runners/7/jobs/9/artifacts/staging",
+            "/api/v1/runners/7/jobs/9/cache",
+            "/api/v1/repos/runners/7/heartbeat",
+        ] {
+            assert!(
+                !is_runner_report(&Method::POST, path),
+                "{path} must stay blocked"
             );
         }
     }

@@ -5,6 +5,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
 use crate::entities::notification;
+use crate::exact;
 
 /// Create a notification.
 pub async fn create_notification(
@@ -382,6 +383,7 @@ pub async fn clear_email_pending(
     db: &impl ConnectionTrait,
     notes: &[notification::Model],
 ) -> Result<u64> {
+    let backend = db.get_database_backend();
     let mut cleared = 0;
     for note in notes {
         let version = match note.updated_at {
@@ -392,14 +394,14 @@ pub async fn clear_email_pending(
             .col_expr(notification::Column::EmailPending, Expr::value(false))
             .filter(notification::Column::Id.eq(note.id))
             .filter(version)
-            .filter(notification::Column::Title.eq(note.title.clone()));
+            .filter(exact::eq(backend, notification::Column::Title, &note.title));
         update = update.filter(match &note.reason {
             Some(reason) => notification::Column::Reason.eq(reason.clone()),
             None => notification::Column::Reason.is_null(),
         });
         update = update.filter(match &note.body {
-            Some(body) => notification::Column::Body.eq(body.clone()),
-            None => notification::Column::Body.is_null(),
+            Some(body) => exact::eq(backend, notification::Column::Body, body),
+            None => Condition::all().add(notification::Column::Body.is_null()),
         });
         cleared += update
             .exec(db)

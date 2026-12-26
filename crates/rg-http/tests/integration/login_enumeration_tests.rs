@@ -142,6 +142,78 @@ async fn a_locked_account_answers_like_a_missing_one() {
     );
 }
 
+/// card_5382fea33be8: a wrong password inside the lock moved its end another
+/// fifteen minutes away, so a stranger with one request in that time kept an
+/// account closed for as long as they liked.
+#[tokio::test]
+async fn a_wrong_password_does_not_extend_the_lock() {
+    use rg_db::sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+    let (base, db) = super::common::spawn_test_app_with_db().await;
+    let client = reqwest::Client::new();
+    let (_token, user_id) =
+        super::common::register_full(&base, "enum_kept", "enum_kept@example.com").await;
+    lock(&db, user_id).await;
+    let load = || async {
+        rg_db::ops::user_ops::find_by_id(&db, user_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    // Nearly over: a lock set now would differ from a kept one by minutes.
+    let mut nearly_over = load().await.into_active_model();
+    nearly_over.locked_until = Set(Some(chrono::Utc::now() + chrono::Duration::minutes(2)));
+    nearly_over.update(&db).await.unwrap();
+    let before = load().await;
+
+    for login in ["enum_kept", "enum_kept@example.com"] {
+        failed_login(&client, &base, login).await;
+    }
+    let after = load().await;
+    assert_eq!(after.locked_until, before.locked_until);
+    assert_eq!(after.login_attempts, before.login_attempts);
+
+    // The log still says why each of them was refused.
+    let (rows, _) =
+        rg_db::ops::login_log_ops::list_paginated(&db, 0, 20, None, None, None, None, None)
+            .await
+            .unwrap();
+    let reasons: Vec<_> = rows
+        .iter()
+        .filter(|row| !row.success && row.username.starts_with("enum_kept"))
+        .map(|row| row.failure_reason.as_deref())
+        .collect();
+    assert_eq!(reasons, [Some("account_locked"); 2]);
+}
+
+/// The same with a request after the lock: a count that went on from five set
+/// the next lock at once, and its owner had the moment in between.
+#[tokio::test]
+async fn one_wrong_password_after_a_lock_does_not_set_the_next() {
+    use rg_db::sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+    let (base, db) = super::common::spawn_test_app_with_db().await;
+    let client = reqwest::Client::new();
+    let (_token, user_id) =
+        super::common::register_full(&base, "enum_again", "enum_again@example.com").await;
+    lock(&db, user_id).await;
+    let load = || async {
+        rg_db::ops::user_ops::find_by_id(&db, user_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let mut over = load().await.into_active_model();
+    over.locked_until = Set(Some(chrono::Utc::now() - chrono::Duration::seconds(1)));
+    over.update(&db).await.unwrap();
+
+    for strike in 1..=5 {
+        assert_eq!(load().await.locked_until.is_some(), strike == 1, "{strike}");
+        failed_login(&client, &base, "enum_again").await;
+    }
+    assert!(load().await.locked_until > Some(chrono::Utc::now()));
+}
+
 /// `POST /users/password/initial` is anonymous as well, and it worded the
 /// lock apart from a wrong password whatever password was sent.
 #[tokio::test]

@@ -38,9 +38,13 @@ use sea_orm::{
 };
 
 use rg_db::entities::{
-    agent_profile, ci_secret, instance_signing_key, mirror, notification_delivery,
-    notification_profile, pipeline_job, push_mirror, sso_provider, user, webhook,
+    agent_profile, ci_secret, encryption_key_check, instance_signing_key, mirror,
+    notification_delivery, notification_profile, pipeline_job, push_mirror, sso_provider, user,
+    webhook,
 };
+
+use rg_db::server_presence::ServersKeptOut;
+use rg_db::{commit_transaction, read_decided};
 
 use crate::auth::encrypted_columns::with_encrypted_columns;
 use crate::auth::encryption;
@@ -150,8 +154,10 @@ fn classify(value: &str, old_key: &[u8; 32], new_key: &[u8; 32]) -> Result<Verdi
 
 /// Re-encrypt every at-rest secret from `old_secret` to `new_secret`.
 ///
-/// Offline by design: run it with the server stopped, or a handler that writes
-/// an encrypted column mid-pass leaves a value under the old key.
+/// Offline by design: a handler that writes an encrypted column mid-pass leaves
+/// a value under the old key. A server on PostgreSQL or MySQL is noticed here
+/// and makes the rotation refuse; on SQLite the caller holds the process lease
+/// ([`rg_db::sqlite_process_guard`]).
 ///
 /// With `dry_run` the traversal is identical and the transaction is rolled
 /// back, so the returned report describes exactly what the real run would do.
@@ -171,6 +177,33 @@ pub async fn rekey(
         );
     }
 
+    // Before the first look at the database, and until the last write to it: a
+    // server that runs meanwhile stores secrets under the old key, and nothing
+    // would open them afterwards.
+    let servers = rg_db::server_presence::keep_servers_out(db).await?;
+    let outcome = rekey_alone(db, &servers, old_secret, new_secret, dry_run).await;
+    servers.release().await;
+    let report = outcome?;
+
+    if !dry_run {
+        tracing::warn!(
+            rewritten = report.rewritten(),
+            already_new = report.already_new(),
+            unreadable = report.unreadable(),
+            "the at-rest encryption key was rotated; the server must now be started with the new key"
+        );
+    }
+
+    Ok(report)
+}
+
+async fn rekey_alone(
+    db: &DatabaseConnection,
+    servers: &ServersKeptOut,
+    old_secret: &str,
+    new_secret: &str,
+    dry_run: bool,
+) -> Result<RekeyReport> {
     // On databases booted since card_82df8d4bb730 the marker is the definitive
     // proof of the old key, including on a database with no user secrets yet.
     // A re-run after a completed rotation is intentionally different: the old
@@ -190,25 +223,15 @@ pub async fn rekey(
     let old_key = encryption::derive_key(old_secret);
     let new_key = encryption::derive_key(new_secret);
 
-    let report = rg_db::contention::retry_transaction("re-encrypt stored secrets", || {
-        rekey_transaction(db, &old_key, &new_key, new_secret, dry_run)
+    rg_db::contention::retry_transaction("re-encrypt stored secrets", || {
+        rekey_transaction(db, servers, &old_key, &new_key, new_secret, dry_run)
     })
-    .await?;
-
-    if !dry_run {
-        tracing::warn!(
-            rewritten = report.rewritten(),
-            already_new = report.already_new(),
-            unreadable = report.unreadable(),
-            "the at-rest encryption key was rotated; the server must now be started with the new key"
-        );
-    }
-
-    Ok(report)
+    .await
 }
 
 async fn rekey_transaction(
     db: &DatabaseConnection,
+    servers: &ServersKeptOut,
     old_key: &[u8; 32],
     new_key: &[u8; 32],
     new_secret: &str,
@@ -316,13 +339,48 @@ async fn rekey_transaction(
         bail!("{}", wrong_old_key_message(&report));
     }
 
-    crate::auth::key_check::replace_encryption_key_check(&txn, new_secret).await?;
+    let marker = crate::auth::key_check::replace_encryption_key_check(&txn, new_secret).await?;
 
-    txn.commit()
-        .await
-        .context("commit the re-encrypted values")?;
+    servers.still().await?;
+    match commit_transaction(txn, "commit the re-encrypted values").await {
+        Ok(()) => Ok(report),
+        Err(error) => settle_commit(db, &marker, error).await.map(|()| report),
+    }
+}
 
-    Ok(report)
+/// The `COMMIT` was answered with `error`, and the operator has to know which
+/// key to start the server with. The marker tells: it is written by the same
+/// transaction as the secrets.
+async fn settle_commit(db: &DatabaseConnection, marker: &str, error: anyhow::Error) -> Result<()> {
+    let stored =
+        read_decided::<encryption_key_check::Entity>(db, encryption_key_check::SINGLETON_ID).await;
+    match stored {
+        Ok(Some(stored)) if stored.value_encrypted == marker => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "the database reported an error for the commit of the re-encrypted values, but \
+                 they are all saved"
+            );
+            Ok(())
+        }
+        Ok(Some(_)) => Err(error).context(
+            "the re-encrypted values were not saved: nothing has been changed, and the server \
+             needs the same encryption key as before",
+        ),
+        unanswered => {
+            if let Err(unanswered) = unanswered {
+                tracing::warn!(
+                    error = %format!("{unanswered:#}"),
+                    "could not read back which encryption key the database is on"
+                );
+            }
+            Err(error).context(
+                "the database did not say whether the re-encrypted values were saved. Either all \
+                 of them are or none is. Keep both keys and run the same command again: it is \
+                 safe on either, and finishes the rotation",
+            )
+        }
+    }
 }
 
 /// The refusal for a rotation whose old key opens nothing. Same shape as the
@@ -343,4 +401,49 @@ fn wrong_old_key_message(report: &RekeyReport) -> String {
         unreadable = report.unreadable(),
         columns = report.unreadable_columns().join(", "),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::key_check::replace_encryption_key_check;
+
+    /// The database can have committed and lost the connection before it said
+    /// so. An operator who is told "failed" then starts the server with the old
+    /// key, which opens nothing any more.
+    #[tokio::test]
+    async fn a_commit_that_went_through_without_an_answer_is_a_rotation() {
+        let db = rg_db::connect_with_pool(
+            "sqlite::memory:",
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            rg_db::DEFAULT_IDLE_TIMEOUT_SECS,
+            1,
+        )
+        .await
+        .expect("connect to an in-memory SQLite database");
+        rg_db::run_migrations(&db).await.unwrap();
+        let lost = || anyhow::anyhow!("connection reset").context(rg_db::CommitOutcomeUnknown);
+
+        let answer = settle_commit(&db, "sealed", lost()).await;
+        assert!(
+            answer.is_err_and(|error| format!("{error:#}").contains("did not say")),
+            "a marker that is not there answers nothing"
+        );
+
+        let ours = replace_encryption_key_check(&db, "the-new-key")
+            .await
+            .unwrap();
+        settle_commit(&db, &ours, lost())
+            .await
+            .expect("the marker of this very transaction is stored");
+
+        // The same key sealed by another run is not this one's commit.
+        replace_encryption_key_check(&db, "the-new-key")
+            .await
+            .unwrap();
+        let answer = settle_commit(&db, &ours, lost()).await;
+        assert!(
+            answer.is_err_and(|error| format!("{error:#}").contains("nothing has been changed"))
+        );
+    }
 }

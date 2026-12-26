@@ -804,12 +804,9 @@ async fn private_pr_and_review_comment_attachments_enforce_access_and_target_sco
 /// A blob that no longer hashes to the digest recorded at upload must not be
 /// served as a valid file.
 ///
-/// The download path streams the attachment straight off the disk, so the check
-/// cannot happen before the first byte goes out — it runs as the bytes pass and
-/// fails the transfer at the end. The client therefore still sees `200` with the
-/// promised `Content-Length`, but the body ends in a broken read instead of a
-/// complete file, which is the whole difference between "this download failed"
-/// and "here is your silently corrupted attachment".
+/// What fits into the part of a file that is held back until its digest is known
+/// is checked before anything is said, so the answer is an error; of a larger
+/// file the transfer breaks (`resumable_download_tests`).
 #[tokio::test]
 async fn a_tampered_attachment_blob_fails_the_download_instead_of_serving_bad_bytes() {
     let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
@@ -865,30 +862,10 @@ async fn a_tampered_attachment_blob_fails_the_download_instead_of_serving_bad_by
         .fold(repo_root, |path, segment| path.join(segment));
     std::fs::write(&blob_path, b"tampered bytes").expect("overwrite the stored blob");
 
-    // What must hold is that the tampered bytes never arrive complete. *Where*
-    // the client learns that is not ours to pin: the server answers `200` and
-    // then aborts the body mid-stream, so on a busy machine the headers and the
-    // truncated connection can reach the client together and `send()` itself
-    // returns `IncompleteMessage` instead of `bytes()` doing so. Asserting the
-    // second shape only made this test fail under load — a red run that says
-    // nothing about the server (card_4b0ca8d89fec).
-    match client.get(&url).send().await {
-        Ok(tampered) => {
-            assert_eq!(
-                tampered.status(),
-                reqwest::StatusCode::OK,
-                "headers are already on the wire when the mismatch is discovered"
-            );
-            let body = tampered.bytes().await;
-            assert!(
-                body.is_err(),
-                "a digest mismatch must break the transfer, not deliver the tampered bytes: \
-                 {body:?}"
-            );
-        }
-        Err(error) => assert!(
-            error.is_request(),
-            "the transfer must break on the truncated body, not on anything else: {error:?}"
-        ),
-    }
+    let tampered = client.get(&url).send().await.unwrap();
+    assert_eq!(
+        tampered.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "a digest mismatch must not deliver the tampered bytes"
+    );
 }

@@ -562,6 +562,38 @@ async fn release_asset_upload_crosses_axum_default_and_gates_before_reading() {
     );
 }
 
+/// The same release sent by several clients at once is published once, and its
+/// tag and archive are there afterwards (card_ae9e3de4fe5b).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_of_several_simultaneous_publications_wins_and_keeps_its_tag() {
+    let (base, token, owner, repo) = setup("simultaneous").await;
+    let client = reqwest::Client::new();
+    let repository = format!("{base}/api/v1/repos/{owner}/{repo}");
+
+    let answers = futures::future::join_all((0..8).map(|_| {
+        client
+            .post(format!("{repository}/releases"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "tag_name": "v1.0.0", "title": "First" }))
+            .send()
+    }))
+    .await;
+    let mut statuses: Vec<u16> = answers
+        .into_iter()
+        .map(|answer| answer.unwrap().status().as_u16())
+        .collect();
+    statuses.sort_unstable();
+    assert_eq!(statuses, [201, 409, 409, 409, 409, 409, 409, 409]);
+
+    let archive = client
+        .get(format!("{repository}/archive/v1.0.0.zip"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(archive.status(), 200, "the published release has no tag");
+}
+
 /// card_4d406b01b722: a release names a tag that exists in git.
 ///
 /// * a new `tag_name` is created as a tag at `target_commitish` (a branch);

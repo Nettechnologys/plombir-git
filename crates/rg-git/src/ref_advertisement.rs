@@ -45,7 +45,8 @@ pub struct RefAdvertisement {
 ///
 /// * `refs/forks/` — the scratch copy of a fork pull request's head, fetched
 ///   into the base repository to diff or merge it. Removed when that operation
-///   ends; older versions left one per pull request behind.
+///   ends, or by the daily pass if its process died; older versions left one per
+///   pull request behind.
 /// * `refs/merge-queue/` — the merge-group commit of a queued pull request,
 ///   kept so the commit outlives the pass that built it. Runners receive the
 ///   workspace as an archive, not by fetching this ref.
@@ -94,7 +95,16 @@ pub fn is_server_owned(refname: &str) -> bool {
 /// The refs a protocol advertisement shows a client: [`collect`] without the
 /// server's private namespaces.
 pub fn collect_for_clients(repo_path: &Path) -> Result<RefAdvertisement> {
-    let mut advertisement = collect(repo_path)?;
+    collect_for_clients_from(&open(repo_path)?, repo_path)
+}
+
+/// [`collect_for_clients`] for a caller that has more to read from `repo`, which
+/// is the one at `repo_path`.
+pub(crate) fn collect_for_clients_from(
+    repo: &gix::Repository,
+    repo_path: &Path,
+) -> Result<RefAdvertisement> {
+    let mut advertisement = collect_from(repo, repo_path)?;
     advertisement
         .refs
         .retain(|(_, refname)| !is_server_private(refname));
@@ -258,13 +268,19 @@ fn reachable_from_advertised_refs(repo_path: &Path, commit: &str) -> Result<bool
 /// accepted here is the explicit `gix::head::Kind::Unborn` state represented by
 /// `Head::try_into_peeled_id()` as `Ok(None)`.
 pub fn collect(repo_path: &Path) -> Result<RefAdvertisement> {
-    let repo = crate::repository::open(repo_path).with_context(|| {
+    collect_from(&open(repo_path)?, repo_path)
+}
+
+pub(crate) fn open(repo_path: &Path) -> Result<gix::Repository> {
+    crate::repository::open(repo_path).with_context(|| {
         format!(
             "failed to open repository for ref advertisement: {}",
             repo_path.display()
         )
-    })?;
+    })
+}
 
+fn collect_from(repo: &gix::Repository, repo_path: &Path) -> Result<RefAdvertisement> {
     let head = repo
         .head()
         .with_context(|| format!("failed to read HEAD in {}", repo_path.display()))?;

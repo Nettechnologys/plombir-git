@@ -117,6 +117,20 @@ impl LocalGitInvocation<'_> {
         self.run_with_env(args, repo_path, &[])
     }
 
+    /// Run a git command under this policy and hand its stdout to `stdout_sink`
+    /// as it arrives. `None` when git was stopped because the sink broke off.
+    pub fn run_into(
+        &self,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        stdout_sink: rg_process::StdoutSink,
+    ) -> Result<Option<GitOutput>> {
+        let mut full_args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        full_args.extend_from_slice(args);
+
+        self.git.run_into(&full_args, repo_path, stdout_sink)
+    }
+
     /// Run a git command under this policy with extra environment variables.
     ///
     /// The gateway applies the extras *after* its own disarming, so a caller can

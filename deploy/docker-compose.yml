@@ -28,6 +28,9 @@ services:
         PLOMBIR_GIT_SOURCE_COMMIT: ${PLOMBIR_GIT_SOURCE_COMMIT:-}
     container_name: plombir-git
     restart: unless-stopped
+    # More than the server takes to stop: [server].shutdown_grace_secs, 30 by
+    # default, and 5 seconds. Docker would kill it after 10.
+    stop_grace_period: 45s
     # Hardening. The image runs as its non-root user, has no entrypoint that
     # chowns or drops privileges at start (the Dockerfile fixes /data's owner at
     # build time), and binds only unprivileged ports, so it needs no Linux
@@ -77,25 +80,51 @@ services:
       - plombir-git-net
 
   # ── Optional: CI Runner ─────────────────────────────────
+  # Runs the jobs of one repository that name no `image:`. They run inside this
+  # container as the runner's own user, so a pushed job can read whatever the
+  # container has. Keep it as it is: an id and a token, and nothing of the
+  # server — no `env_file`, no data volume, no Docker socket (root on the host).
+  # For jobs with an `image:` run `plombir-git-runner` on a separate machine
+  # with Docker, see docs/runner.md.
+  #
+  # 1. Give the server above a `command:` that repeats the one at the end of the
+  #    Dockerfile and adds `--external-runners`. Until then it runs the jobs
+  #    itself and hands out none.
+  # 2. Register the runner, as an administrator (docs/runner.md, "Register"):
+  #      docker compose -f deploy/docker-compose.yml exec \
+  #        -e PLOMBIR_GIT_AUTH_TOKEN="$ADMIN_JWT" plombir-git \
+  #        plombir-git-runner register --repository owner/project --name compose
+  #    and put the ID and token it prints into deploy/.env as PLOMBIR_GIT_RUNNER_ID
+  #    and PLOMBIR_GIT_RUNNER_TOKEN.
+  # 3. Uncomment the service and start it.
+  #
+  # --allow-insecure-http is for this one address: the runner refuses plain HTTP
+  # to another host, and here the other host is the container next door, over a
+  # network that does not leave the machine. Drop the flag together with the
+  # http:// address if the runner moves elsewhere.
+  #
   # runner:
   #   build:
   #     context: ..
   #     dockerfile: Dockerfile
   #   container_name: plombir-git-runner
   #   restart: unless-stopped
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   cap_drop:
+  #     - ALL
   #   command: >
   #     plombir-git-runner run
   #     --server http://plombir-git:8080
-  #     --runner-id ${PLOMBIR_GIT_RUNNER_ID}
-  #     --token ${PLOMBIR_GIT_RUNNER_TOKEN}
-  #   environment:
-  #     - PLOMBIR_GIT_RUNNER_ID=1
-  #     - PLOMBIR_GIT_RUNNER_TOKEN=your-runner-token
-  #   volumes:
-  #     - /var/run/docker.sock:/var/run/docker.sock  # for Docker CI jobs
-  #     - plombir-git-data:/data
+  #     --allow-insecure-http
+  #     --runner-id ${PLOMBIR_GIT_RUNNER_ID:?register the runner first}
+  #     --token ${PLOMBIR_GIT_RUNNER_TOKEN:?register the runner first}
+  #   healthcheck:
+  #     disable: true
   #   depends_on:
   #     - plombir-git
+  #   networks:
+  #     - plombir-git-net
 
 volumes:
   plombir-git-data:

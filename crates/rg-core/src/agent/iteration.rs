@@ -100,7 +100,7 @@ fn mentions(username: &str, text: &str) -> bool {
 /// from a branch of the repository itself under the bot's prefix, and open.
 fn iterable(bot: &user::Model, pr: &pull_request::Model) -> bool {
     pr.state == "open"
-        && pr.merged_at.is_none()
+        && !pr.was_merged()
         && pr.author_id == bot.id
         && pr.head_repo_id.is_none()
         && run::prefix_is_the_bots(&bot.username, &format!("refs/heads/{}", pr.head_branch))

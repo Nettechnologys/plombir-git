@@ -112,6 +112,55 @@ async fn indexing_over_http_makes_the_repository_searchable() {
     );
 }
 
+/// card_b1d7b9ef646b: the index holds the default branch and nothing else, so a
+/// search of another ref is refused and not answered out of the wrong code.
+#[tokio::test]
+async fn a_search_of_a_ref_the_index_does_not_hold_is_refused() {
+    let base = spawn_test_app().await;
+    let token = register_user(&base, OWNER, "ai-index-ref@example.test", PW).await;
+    create_repo(&base, &token, REPO).await;
+    let client = reqwest::Client::new();
+    commit_file(&client, &base, &token, "src/lib.rs", "fn needle() {}\n").await;
+    let created = client
+        .post(format!("{base}/api/v1/repos/{OWNER}/{REPO}/branches"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "name": "other", "from": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let indexed = client
+        .post(format!("{base}/api/v1/ai/repos/{OWNER}/{REPO}/index"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(indexed.status(), 200);
+
+    let search = |git_ref: &'static str| {
+        let request = client
+            .get(format!("{base}/api/v1/ai/repos/{OWNER}/{REPO}/search/code"))
+            .bearer_auth(&token)
+            .query(&[("q", "needle"), ("ref", git_ref)]);
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            (status, response.json::<serde_json::Value>().await.unwrap())
+        }
+    };
+    for held in ["main", "refs/heads/main", "HEAD", ""] {
+        let (status, body) = search(held).await;
+        assert_eq!(status, 200, "{held:?}: {body}");
+        assert_eq!(body[0]["file_path"], "src/lib.rs", "{held:?}: {body}");
+    }
+    for other in ["other", "refs/heads/other", "refs/tags/main", "no-such-ref"] {
+        let (status, body) = search(other).await;
+        assert_eq!(status, 400, "{other:?}: {body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("'main'"), "{other:?}: {message}");
+    }
+}
+
 /// A repository nobody has pushed to is a healthy state, not a server fault.
 ///
 /// The indexer resolves the default branch before it walks anything, so an

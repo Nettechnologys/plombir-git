@@ -14,8 +14,8 @@
   // The bot's owner reads every run of it here (ADR-0001 D10,
   // card_f07e83bd6bf4): status, where it worked, its pull request, how long it
   // took and why it failed — and may cancel one still under way, through the
-  // repository's cancel route, which asks the same question the issue page's
-  // button does.
+  // bot: the run is theirs to stop also where they cannot read the repository
+  // (card_e574bdc1b5c0).
   const t = createT();
 
   let bot = $derived(page.params.bot!);
@@ -51,13 +51,12 @@
   }
 
   async function cancelRun(run: AgentRun) {
-    if (cancellingRunId !== null || !run.repository) return;
-    const [owner, repo] = run.repository.split('/');
+    if (cancellingRunId !== null) return;
     const expectedBot = bot;
     cancellingRunId = run.id;
     error = '';
     try {
-      await agentRuns.cancel(owner, repo, run.id);
+      await agentRuns.cancelForBot(expectedBot, run.id);
       // `200` is this request ending the run: the row says so without asking
       // the whole list again.
       if (expectedBot === bot) {

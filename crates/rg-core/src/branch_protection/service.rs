@@ -6,9 +6,10 @@ use sea_orm::{DatabaseConnection, EntityTrait, Set};
 
 use rg_db::entities::protected_branch::{self, Model as ProtectedBranch};
 use rg_db::entities::{pull_request, repository};
-use rg_db::ops::{pipeline_ops, pr_review_ops, protected_branch_ops};
+use rg_db::ops::{commit_status_ops, pipeline_ops, pr_review_ops, protected_branch_ops};
 
 use super::authorship::{ChangeAuthors, Untold};
+use crate::check_name::canonical;
 
 fn classify_grant_write_error(error: anyhow::Error) -> anyhow::Error {
     match rg_db::user_grants::invalid_principal_message(&error) {
@@ -59,6 +60,9 @@ fn validate_rule(
     Ok(())
 }
 
+/// The field of a rule a refused check name was given in.
+const CHECK_FIELD: &str = "required_status_checks";
+
 /// Create a branch protection rule.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_protection(
@@ -83,6 +87,9 @@ pub async fn create_protection(
         require_approval,
         required_approvals,
     )?;
+    for name in required_status_checks.iter().flatten() {
+        crate::check_name::validate(CHECK_FIELD, name)?;
+    }
     let repo = resolve_repo(db, owner, repo_name).await?;
 
     // `Conflict`, not `InvalidRequest`: the branch name is well-formed and an
@@ -212,6 +219,15 @@ where
         protection.require_status_check = v;
     }
     if let Some(v) = required_status_checks {
+        // The settings page sends the whole rule. A name saved before names were
+        // checked stays, so that the rest of the rule can be changed.
+        let stored = protection.required_status_checks.as_deref();
+        let stored: Vec<String> = stored
+            .and_then(|names| serde_json::from_str(names).ok())
+            .unwrap_or_default();
+        for name in v.iter().filter(|name| !stored.contains(name)) {
+            crate::check_name::validate(CHECK_FIELD, name)?;
+        }
         // Same reasoning as the create path: `""` is not a list of no checks,
         // it is a value the merge gate cannot read.
         protection.required_status_checks =
@@ -600,15 +616,10 @@ async fn check_matching_merge_rule(
         // and now have the same effect — the flag alone requires a pipeline on
         // the head commit that finished `success`, and the names, when given,
         // additionally pin which jobs must be among the ones that passed.
-        let required_checks: Vec<String> = match &protection.required_status_checks {
-            Some(checks_json) => serde_json::from_str(checks_json).with_context(|| {
-                format!(
-                    "stored required_status_checks of protected branch '{target_branch}' \
-                     is not a JSON array of check names"
-                )
-            })?,
-            None => Vec::new(),
-        };
+        //
+        // A named check may also be reported from outside, as a commit status:
+        // a CI that is not this server's has no pipeline here.
+        let required_checks = required_check_names(protection)?;
 
         let (pr, head_sha) = match pr.as_ref() {
             Some(pr) => match pr.head_sha.clone() {
@@ -632,28 +643,45 @@ async fn check_matching_merge_rule(
         // commit*, so the verdict is about it and about nothing else.
         verdict.judged_head_sha = Some(head_sha.clone());
 
+        // The reports on the names the rule asks for, made to this repository
+        // about this commit. A report made to a fork is the fork's word. Of two
+        // names that read the same (`check_name::canonical`) both must be green.
+        let mut reported = std::collections::HashMap::<String, bool>::new();
+        if !required_checks.is_empty() {
+            let asked: std::collections::HashSet<String> =
+                required_checks.iter().map(|name| canonical(name)).collect();
+            for status in commit_status_ops::list_by_sha(db, repo_id, &head_sha).await? {
+                let name = canonical(&status.context);
+                if asked.contains(&name) {
+                    *reported.entry(name).or_insert(true) &= status.state == "success";
+                }
+            }
+        }
+
         let candidates = status_check_pipelines(db, repo_id, pr, &head_sha).await?;
-        let Some(p) = candidates.verdict() else {
+        let run = candidates.verdict();
+        if run.is_none() && reported.is_empty() {
             return Err(crate::error::forbidden(format!(
                 "branch '{}' requires status checks to pass, but no CI pipeline has run for commit {}",
                 target_branch,
                 &head_sha[..8.min(head_sha.len())]
             )));
-        };
-        if p.status != "success" {
+        }
+        if let Some(p) = run.filter(|p| p.status != "success") {
             return Err(crate::error::forbidden(format!(
                 "branch '{}' requires all status checks to pass, but pipeline #{} is {}",
                 target_branch, p.id, p.status
             )));
         }
 
-        // All pipeline jobs must have passed — check job names match required list
-        let jobs = pipeline_ops::list_jobs_by_pipeline(db, p.id).await?;
-        let mut passed_jobs: std::collections::HashSet<_> = jobs
-            .iter()
-            .filter(|j| j.status == "success")
-            .map(|j| j.name.clone())
-            .collect();
+        // Whether each job of the run passed. Of two jobs of one name, one that
+        // passed is enough.
+        let mut jobs: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        if let Some(p) = run {
+            for job in pipeline_ops::list_jobs_by_pipeline(db, p.id).await? {
+                *jobs.entry(canonical(&job.name)).or_default() |= job.status == "success";
+            }
+        }
         // A required check the pull request's run does not *have* at all — not
         // one it ran and failed — may be the job of an `on: push` workflow
         // the pull request's workflows never declare. That job's verdict is the
@@ -661,23 +689,33 @@ async fn check_matching_merge_rule(
         // precedence; a job the pull request's run did have is judged there and
         // nowhere else.
         if let Some(branch_run) = candidates.branch_run_beside_pull_request() {
-            let present: std::collections::HashSet<_> =
-                jobs.iter().map(|j| j.name.as_str()).collect();
             if required_checks
                 .iter()
-                .any(|name| !present.contains(name.as_str()))
+                .any(|name| !jobs.contains_key(&canonical(name)))
             {
+                let mut branch_jobs = std::collections::HashMap::<String, bool>::new();
                 for job in pipeline_ops::list_jobs_by_pipeline(db, branch_run.id).await? {
-                    if job.status == "success" && !present.contains(job.name.as_str()) {
-                        passed_jobs.insert(job.name);
-                    }
+                    *branch_jobs.entry(canonical(&job.name)).or_default() |=
+                        job.status == "success";
+                }
+                for (name, passed) in branch_jobs {
+                    jobs.entry(name).or_insert(passed);
                 }
             }
         }
 
+        // A job and a report of one name must both have passed: a report does
+        // not stand in for a job this server ran, nor the other way round. So
+        // GitHub reads a check and a commit status of one name.
         let missing: Vec<_> = required_checks
             .iter()
-            .filter(|name| !passed_jobs.contains(*name))
+            .filter(|name| {
+                let name = canonical(name);
+                match (jobs.get(&name), reported.get(&name)) {
+                    (None, None) => true,
+                    (job, report) => job == Some(&false) || report == Some(&false),
+                }
+            })
             .collect();
 
         if !missing.is_empty() {
@@ -689,7 +727,7 @@ async fn check_matching_merge_rule(
 
         tracing::info!(
             branch = %target_branch,
-            pipeline_id = %p.id,
+            pipeline_id = ?run.map(|p| p.id),
             checks = ?required_checks,
             "Branch protection: all status checks passed"
         );
@@ -698,6 +736,21 @@ async fn check_matching_merge_rule(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────
+
+/// The checks `rule` names. A list that does not decode is an error, never "no
+/// names".
+pub(crate) fn required_check_names(rule: &ProtectedBranch) -> Result<Vec<String>> {
+    let Some(names) = &rule.required_status_checks else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(names).with_context(|| {
+        format!(
+            "stored required_status_checks of protected branch '{}' \
+             is not a JSON array of check names",
+            rule.branch_name
+        )
+    })
+}
 
 /// The pipelines a pull request's status checks are judged by.
 struct StatusCheckPipelines {

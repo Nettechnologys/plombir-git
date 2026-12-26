@@ -10,7 +10,8 @@
 //! that side, including a correctly signed request from an outsider.
 
 use crate::common::{
-    create_repo, register_user, spawn_test_app_with_db, spawn_test_app_with_webhook_secret,
+    create_initialised_repo, latest_commit, register_user, spawn_test_app_with_db,
+    spawn_test_app_with_webhook_secret,
 };
 use sea_orm::{ConnectionTrait, Statement};
 
@@ -28,18 +29,19 @@ async fn external_ci_webhook_enforces_hmac_when_secret_configured() {
     let secret = "shared-webhook-secret-1234567890";
     let (base, _db) = spawn_test_app_with_webhook_secret(secret).await;
     let token = register_user(&base, "hookuser", "hook@example.com", "Qz7$wRtm").await;
-    create_repo(&base, &token, "hookrepo").await;
+    create_initialised_repo(&base, &token, "hookrepo").await;
+    let sha = latest_commit(&base, &token, "hookuser/hookrepo").await;
 
     let client = reqwest::Client::new();
     let url = format!("{base}/api/v1/repos/hookuser/hookrepo/webhooks/external/ci");
-    let body = r#"{"context":"jenkins/pipe","state":"success"}"#;
+    let body = format!(r#"{{"context":"jenkins/pipe","state":"success","sha":"{sha}"}}"#);
 
     // (a) authenticated, but NO signature header → 401.
     let resp = client
         .post(&url)
         .bearer_auth(&token)
         .header("content-type", "application/json")
-        .body(body.to_string())
+        .body(body.clone())
         .send()
         .await
         .unwrap();
@@ -54,7 +56,7 @@ async fn external_ci_webhook_enforces_hmac_when_secret_configured() {
             "X-Hub-Signature-256",
             sign("attacker-secret", body.as_bytes()),
         )
-        .body(body.to_string())
+        .body(body.clone())
         .send()
         .await
         .unwrap();
@@ -66,7 +68,7 @@ async fn external_ci_webhook_enforces_hmac_when_secret_configured() {
         .bearer_auth(&token)
         .header("content-type", "application/json")
         .header("X-Hub-Signature-256", sign(secret, body.as_bytes()))
-        .body(body.to_string())
+        .body(body.clone())
         .send()
         .await
         .unwrap();
@@ -78,7 +80,8 @@ async fn external_ci_webhook_skips_hmac_when_no_secret() {
     // Default test state has no inbound-webhook secret → signature check is off.
     let (base, _db) = spawn_test_app_with_db().await;
     let token = register_user(&base, "nohook", "nohook@example.com", "Qz7$wRtm").await;
-    create_repo(&base, &token, "nohookrepo").await;
+    create_initialised_repo(&base, &token, "nohookrepo").await;
+    let sha = latest_commit(&base, &token, "nohook/nohookrepo").await;
 
     let client = reqwest::Client::new();
     let url = format!("{base}/api/v1/repos/nohook/nohookrepo/webhooks/external/ci");
@@ -86,7 +89,9 @@ async fn external_ci_webhook_skips_hmac_when_no_secret() {
         .post(&url)
         .bearer_auth(&token)
         .header("content-type", "application/json")
-        .body(r#"{"context":"ci","state":"pending"}"#.to_string())
+        .body(format!(
+            r#"{{"context":"ci","state":"pending","sha":"{sha}"}}"#
+        ))
         .send()
         .await
         .unwrap();
@@ -107,13 +112,14 @@ async fn external_ci_repository_cascade_after_status_read_is_404() {
         "Qz7$wRtm",
     )
     .await;
-    create_repo(&base, &token, "status-race").await;
+    create_initialised_repo(&base, &token, "status-race").await;
+    let sha = latest_commit(&base, &token, "status-race-owner/status-race").await;
     let client = reqwest::Client::new();
     let url = format!("{base}/api/v1/repos/status-race-owner/status-race/webhooks/external/ci");
     let initial = client
         .post(&url)
         .bearer_auth(&token)
-        .json(&serde_json::json!({"context":"ci/build","state":"pending"}))
+        .json(&serde_json::json!({"context":"ci/build","state":"pending","sha":sha}))
         .send()
         .await
         .expect("publish the status the raced request observes");
@@ -124,7 +130,7 @@ async fn external_ci_repository_cascade_after_status_read_is_404() {
             .await
             .expect("read the repository")
             .expect("the repository exists before the race");
-    let status = rg_db::ops::commit_status_ops::list_by_sha(&db, repo.id, "")
+    let status = rg_db::ops::commit_status_ops::list_by_sha(&db, repo.id, &sha)
         .await
         .expect("read the initial status")
         .into_iter()
@@ -145,7 +151,7 @@ async fn external_ci_repository_cascade_after_status_read_is_404() {
     let raced = client
         .post(&url)
         .bearer_auth(&token)
-        .json(&serde_json::json!({"context":"ci/build","state":"success"}))
+        .json(&serde_json::json!({"context":"ci/build","state":"success","sha":sha}))
         .send()
         .await
         .expect("race the repeated status report against repository deletion");
@@ -162,7 +168,7 @@ async fn external_ci_repository_cascade_after_status_read_is_404() {
         .expect("look for the deleted repository")
         .is_none());
     assert!(
-        rg_db::ops::commit_status_ops::list_by_sha(&db, repo.id, "")
+        rg_db::ops::commit_status_ops::list_by_sha(&db, repo.id, &sha)
             .await
             .expect("look for a resurrected status")
             .is_empty(),

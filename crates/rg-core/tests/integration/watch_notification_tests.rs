@@ -285,6 +285,7 @@ async fn pull_request_transitions_notify_watchers_but_not_the_actor() {
     // be racing a task that is deliberately not awaited.
     rg_core::pull_request::update_pr(
         &db,
+        &repo_root,
         "prowner",
         "prrepo",
         pr.number,
@@ -373,7 +374,7 @@ async fn every_subscriber_is_notified_past_the_old_page_limit() {
             .expect("bulk insert users");
     }
 
-    let subscriber_ids: Vec<i64> = rg_db::ops::user_ops::list_users(&db, 0, 10_000)
+    let subscriber_ids: Vec<i64> = rg_db::ops::user_ops::list_users(&db, None, 0, 10_000)
         .await
         .expect("list users")
         .0

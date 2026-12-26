@@ -52,6 +52,13 @@ The web bundle is `web/build/`; the server serves it from `[server].web_root`
 (default: `web/build` relative to its working directory). Run the commands
 below from the repository root, or set `web_root` to the bundle's absolute
 path in your config file. The main binary is `target/release/plombir-git`.
+
+The build leaves a `.br` and a `.gz` beside each text file of the bundle, and
+the server sends the one the browser accepts; copy them along with the rest.
+Files under `/_app/immutable/` carry their content in their name and are kept by
+the browser for a year without asking. The page itself is never kept. A reverse
+proxy in front needs no caching or compression rules for the web app.
+
 The workspace also produces
 `plombir-git-runner` (standalone CI runner) and `plombir-git-mcp` (MCP server).
 
@@ -72,7 +79,7 @@ on first start; back it up with the database.
 
 ```bash
 umask 077
-printf '[server]\nweb_root = "./web/build"\n\n[auth]\njwt_secret = "%s"\n' \
+printf '[server]\nweb_root = "./web/build"\nhost_key = "./plombir_git_host_key"\n\n[auth]\njwt_secret = "%s"\n' \
   "$(./target/release/plombir-git gen-secret)" > plombir-git.toml
 ```
 
@@ -83,7 +90,6 @@ In a second terminal, from the repository root:
   --repo-root ./repos \
   --http-addr 127.0.0.1:8080 \
   --ssh-addr  127.0.0.1:2222 \
-  --host-key  ./plombir_git_host_key \
   --db-url    "sqlite://./plombir-git.db?mode=rwc" \
   --config    ./plombir-git.toml
 ```
@@ -94,6 +100,12 @@ placeholder. Keep `plombir-git.toml` out of version control. Database
 migrations run automatically on startup. Set the log level with `RUST_LOG`
 (e.g. `RUST_LOG=debug`). These loopback listeners are for a local trial; see
 [the deployment guide](../deploy/README.md) before exposing an instance.
+
+The host key is named in the config file rather than with `--host-key` because
+other commands need it too: the ones that open encrypted data look for the
+encryption key beside it. If your server is started with `--host-key`, give
+them the same flag, or write `[server].host_key` into the config file. A
+relative path is resolved against the directory a command is run in.
 
 `[server].web_root` is config-only; use it when the built UI is outside the
 server's working directory.
@@ -134,6 +146,9 @@ Set `[server].external_url` before anyone registers a passkey:
 [server]
 external_url = "https://git.example.com"
 ```
+
+It has to be a full `http://` or `https://` address; with anything else, such as
+`git.example.com`, the server refuses to start and says what to write.
 
 WebAuthn credentials are bound to a relying-party hostname. Without this
 setting Plombir Git has to use each request's `Host`, so the same person opening
@@ -212,32 +227,37 @@ it; after a revocation, ask relying parties to refetch the JWKS.
 
 **Rotating the encryption key** is a different operation — the stored
 ciphertext has to be re-encrypted — so it has its own command. It refuses to
-start while a Plombir Git server holds a file-backed SQLite database, for two
-reasons that both point the same way: a handler writing an encrypted column
-mid-pass would leave a value under the old key, and the pass holds the single
-write lock for its whole duration. Stop the server first, and look before you
-leap:
+start while a Plombir Git server runs on the database, be it SQLite, PostgreSQL
+or MySQL: a handler writing an encrypted column mid-pass would leave a value
+under the old key. (On SQLite the pass also holds the single write lock for its
+whole duration.) Stop every server first, and look before you leap:
 
 ```bash
 ./target/release/plombir-git rotate-encryption-key --config plombir-git.toml \
-    --old "<the current key>" --new "$(./target/release/plombir-git gen-secret)" --dry-run
+    --new "$(./target/release/plombir-git gen-secret)" --dry-run
 ```
 
 The dry run reports, per column, how many stored values the old key opens and
 how many it does not, and writes nothing. Re-run it with `--yes` instead of
-`--dry-run` to apply: every value is re-sealed in one transaction, and then
-the configured source has to carry the new secret before the server is started
-again: update `[auth].encryption_key` / `PLOMBIR_GIT_ENCRYPTION_KEY`, or replace
-`[auth].key_file` with mode `0600`.
+`--dry-run` and with a new key you have written down to apply: every value is
+re-sealed in one transaction, and then the configured source has to carry the
+new secret before the server is started again: update `[auth].encryption_key` /
+`PLOMBIR_GIT_ENCRYPTION_KEY`, or replace `[auth].key_file` with mode `0600`.
 
-`--old` defaults to the key this deployment already resolves, so you only need
-it when the current key is not what the config says — on an instance that
-rotated `jwt_secret` without ever setting `encryption_key`, the key that opens
-the data is the *previous* signing secret. If the old key opens nothing at all,
-the command refuses and changes nothing rather than sealing the database away.
-Values it cannot open — legacy plaintext, or rows damaged earlier — are counted
-and reported, never rewritten and never deleted. Keep the old secret until the
-server has started under the new one.
+`--old` defaults to the key this deployment already resolves: the value given
+in the environment or the config file, else the key file beside the host key.
+You only need it when the current key is not what the config says — on an
+instance that rotated `jwt_secret` without ever setting `encryption_key`, the
+key that opens the data is the *previous* signing secret. If the old key opens
+nothing at all, the command refuses and changes nothing rather than sealing the
+database away. Values it cannot open — legacy plaintext, or rows damaged
+earlier — are counted and reported, never rewritten and never deleted. Keep the
+old secret until the server has started under the new one.
+
+If the connection to the database breaks at the very end, the command asks the
+database whether the new values were saved and says which key it is on now. If
+the database does not answer that either, keep both keys and run the same
+command again: it recognises values that are already on the new key.
 
 If an earlier rotation skipped push-mirror passwords, keep all server processes
 stopped and repeat the rotation with the fixed binary: use the original key as
@@ -269,6 +289,55 @@ UPDATE instance_signing_keys
 Timestamps are stored in UTC. On PostgreSQL with a session time zone other
 than UTC, write `CURRENT_TIMESTAMP AT TIME ZONE 'UTC'` instead; otherwise only
 how long the retired key stays in the JWKS shifts by the zone offset.
+
+### Maintenance mode
+
+Maintenance mode makes the instance read-only for everybody but its
+administrators. Turn it on under **Admin → Settings**, or with
+`PATCH /api/v1/admin/settings` and `{"maintenance_mode": true}`. A write is
+refused with `503`, the code `MAINTENANCE_MODE` and a `Retry-After`. Several
+servers on one database agree within 10 seconds.
+
+| Door | Still works | Refused |
+|------|-------------|---------|
+| Web and REST API | Reading; everything under `/api/v1/admin/`; revoking a token, an SSH key or a deploy key; signing out everywhere | Every other write, registration and password reset included |
+| Signing in (password, first password, second factor, passkey, identity provider) | An administrator | Everybody else; a first sign-in creates no account, and no provider is linked |
+| Git over HTTP and SSH | Clone and fetch, LFS download | Push, LFS upload |
+| Package and container registries | Download | Publish, delete |
+| MCP (`POST /api/v1/mcp`) | Reading tools | Writing tools: the call answers with an error that names maintenance mode |
+| CI runner (`plombir-git-runner`) | Finishing a job taken before: reading its files and cache, reporting its log, steps, artifact and result | Taking a job; storing a cache |
+
+A job that is running when you turn it on ends with its real result and keeps its
+artifact. The cache it would store at the end is refused, so the next run builds
+without it.
+
+The sign-in page says that maintenance is under way before anything is typed,
+because a refusal does not say what was wrong. A wrong password or passkey and
+the right one of somebody who is not an administrator get the same answer,
+`503 MAINTENANCE_MODE`, after the same pause: told apart, they would confirm a
+guessed password. An administrator who gets this answer should check the username
+and the password.
+
+A refused sign-in changes nothing in the account, with two exceptions. The
+list of sign-in attempts under **Admin → Settings** gets its line, with the
+reason `maintenance` when it was the mode that refused and not the password, and
+a wrong password counts towards the lock of the account as it always does. A
+right password that was refused does not count.
+
+Maintenance mode closes the doors; it does not stop the server's own work.
+Scheduled pipelines, jobs run by the server itself, mirrors, imports under way,
+webhook deliveries, retention and scheduled backups go on. If nothing at all may
+change — to copy the data directory, for example — stop the server.
+
+An administrator turns the mode off the way they turned it on, and can sign in
+to do it. If no administrator can sign in, run on the host, with the server
+running:
+
+```bash
+./target/release/plombir-git disable-maintenance --config plombir-git.toml
+```
+
+The change is recorded in the audit log and every administrator is notified.
 
 ### Create a repository and clone it
 

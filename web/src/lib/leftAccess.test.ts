@@ -124,6 +124,11 @@ describe('what somebody leaves behind', () => {
 		orgs.listTeams.mockResolvedValue([]);
 		repos.list.mockResolvedValue({ data: [] });
 		orgs.memberLeftAccess.mockRejectedValue(new Error('no answer'));
+		orgs.removeMemberWithLeftAccess.mockResolvedValue({
+			removed: true,
+			revoked: [],
+			agent_runs_stopping: true,
+		});
 		setTestPage('/orgs/acme', { name: 'acme' });
 		rendered = await renderComponent(OrganizationPage);
 		const row = Array.from(
@@ -136,5 +141,23 @@ describe('what somebody leaves behind', () => {
 		expect(await answerConfirm()).toContain('could not be checked');
 		expect(orgs.removeMemberWithLeftAccess).toHaveBeenCalledWith('acme', 2);
 		expect(orgs.removeMember).not.toHaveBeenCalled();
+		// The removal went through, and one thing it ends has not ended yet.
+		expect(rendered.container.textContent).toContain('is still going');
+	});
+
+	it('is told apart from an agent run that could not be stopped yet', async () => {
+		for (const [answer, going] of [
+			[undefined, false],
+			[{ agent_runs_stopping: true }, true],
+		] as const) {
+			collaborators.leftAccess.mockResolvedValue({ left: [], unattributed: [] });
+			collaborators.remove.mockResolvedValue(answer);
+			await askToRemoveCollaborator();
+			await answerConfirm();
+			const said = element(rendered!.container, '.success-box').textContent ?? '';
+			expect(said.includes('is still going'), said).toBe(going);
+			await rendered!.destroy();
+			rendered = undefined;
+		}
 	});
 });

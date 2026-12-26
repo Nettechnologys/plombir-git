@@ -292,10 +292,13 @@ expect(
   'a classifier that stops walking the source chain is caught',
   ({ bodyLimit }) => {
     const source = readFileSync(bodyLimit, 'utf8');
-    const walk = source.indexOf('    let mut current = error.source();');
-    const tail = source.indexOf('    false');
-    if (walk < 0 || tail < 0) throw new Error('body_limit.rs: fixture anchors disappeared');
-    writeFileSync(bodyLimit, source.slice(0, walk) + source.slice(tail));
+    // Only the outer error is looked at, in the first of the two classifiers.
+    const outerOnly = source.replace(
+      /std::iter::successors\((Some\(error as [^\n]*?\)), \|error\| \{\s*error\.source\(\)\s*\}\)/,
+      '$1.into_iter()',
+    );
+    if (outerOnly === source) throw new Error('body_limit.rs: fixture anchors disappeared');
+    writeFileSync(bodyLimit, outerOnly);
   },
   {
     red: true,

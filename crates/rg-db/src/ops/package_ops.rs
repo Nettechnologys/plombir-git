@@ -1,4 +1,5 @@
 use crate::entities::{package, package::Entity as Package, package_registry};
+use crate::exact;
 use crate::package_name_key::package_name_key;
 use sea_orm::*;
 
@@ -114,7 +115,11 @@ pub async fn find_by_registry_and_name(
 ) -> Result<Option<package::Model>, DbErr> {
     Package::find()
         .filter(package::Column::PackageRegistryId.eq(registry_id))
-        .filter(package::Column::Name.eq(name))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            package::Column::Name,
+            name,
+        ))
         .one(db)
         .await
 }
@@ -134,9 +139,13 @@ pub async fn find_every_spelling(
     let mut found: Vec<package::Model> = Package::find()
         .filter(package::Column::PackageRegistryId.eq(registry.id))
         .filter(
-            package::Column::ProtocolNameKey
-                .eq(key.as_str())
-                .or(package::Column::ProtocolNameKey.is_null()),
+            Condition::any()
+                .add(exact::eq(
+                    db.get_database_backend(),
+                    package::Column::ProtocolNameKey,
+                    &key,
+                ))
+                .add(package::Column::ProtocolNameKey.is_null()),
         )
         .all(db)
         .await?;
@@ -152,6 +161,28 @@ pub async fn find_every_spelling(
         )
     });
     Ok(found)
+}
+
+/// Take a package's row for the rest of `transaction`.
+///
+/// What clients are told about a package is spread over its versions, their
+/// files and its tags. Whatever changes one of them takes this row first, so a
+/// transaction that has it reads the package as it will be when it commits.
+///
+/// It is an `UPDATE` rather than a `SELECT .. FOR UPDATE`, which SQLite does
+/// not have: as the first statement it takes SQLite's writer slot before
+/// anything is read, and on MySQL it comes before the snapshot of the reads.
+/// A package that is gone is left for those reads to find.
+pub async fn lock(transaction: &DatabaseTransaction, id: i64) -> Result<(), DbErr> {
+    Package::update_many()
+        .col_expr(
+            package::Column::UpdatedAt,
+            sea_query::Expr::col(package::Column::UpdatedAt).into(),
+        )
+        .filter(package::Column::Id.eq(id))
+        .exec(transaction)
+        .await?;
+    Ok(())
 }
 
 /// Refresh the package-level metadata carried by a newly published version.

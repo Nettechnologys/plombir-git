@@ -5,6 +5,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
 use crate::entities::{organization, organization_member, team, team_member};
+use crate::exact;
 
 // ── Organization ops ──────────────────────────────────────────
 
@@ -182,6 +183,35 @@ pub async fn list_all_orgs(
     Ok((orgs, total as i64))
 }
 
+/// Those of `org_ids` whose `owner` role is held by a person who can sign in.
+/// The others nobody can manage: a bot has no session, and neither has a
+/// blocked account.
+pub async fn with_person_owner(
+    db: &DatabaseConnection,
+    org_ids: &[i64],
+) -> Result<std::collections::HashSet<i64>> {
+    use crate::entities::user;
+
+    let people = sea_orm::sea_query::Query::select()
+        .column(user::Column::Id)
+        .from(user::Entity)
+        .and_where(Expr::col(user::Column::BotOwnerId).is_null())
+        .and_where(Expr::col(user::Column::DeletedAt).is_null())
+        .and_where(Expr::col(user::Column::IsActive).eq(true))
+        .to_owned();
+    let owned: Vec<i64> = organization_member::Entity::find()
+        .select_only()
+        .column(organization_member::Column::OrgId)
+        .filter(organization_member::Column::OrgId.is_in(org_ids.iter().copied()))
+        .filter(organization_member::Column::Role.eq("owner"))
+        .filter(organization_member::Column::UserId.in_subquery(people))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: find the orgs a person owns")?;
+    Ok(owned.into_iter().collect())
+}
+
 /// The organizations a user is a member of, each with the role they hold in it.
 pub async fn list_user_orgs_with_roles(
     db: &DatabaseConnection,
@@ -328,6 +358,35 @@ pub async fn update_org(
 /// means somebody else deleted it, and the caller decides what to tell the
 /// client.
 pub async fn delete_org(db: &DatabaseConnection, id: i64) -> Result<bool> {
+    delete_org_row(db, id, None).await
+}
+
+/// [`delete_org`] together with the line about it in the audit log: both, or
+/// neither. A call that finds no organization writes no line.
+pub async fn delete_org_with_audit(
+    db: &DatabaseConnection,
+    id: i64,
+    audit: &super::audit_log_ops::AuditEntry,
+) -> Result<bool> {
+    delete_org_row(db, id, Some(audit)).await
+}
+
+async fn delete_org_row(
+    db: &DatabaseConnection,
+    id: i64,
+    audit: Option<&super::audit_log_ops::AuditEntry>,
+) -> Result<bool> {
+    crate::contention::retry_transaction("delete an organization", || {
+        delete_org_row_once(db, id, audit)
+    })
+    .await
+}
+
+async fn delete_org_row_once(
+    db: &DatabaseConnection,
+    id: i64,
+    audit: Option<&super::audit_log_ops::AuditEntry>,
+) -> Result<bool> {
     let transaction = db.begin().await.context("db: begin org delete")?;
     organization::Entity::update_many()
         .col_expr(
@@ -363,6 +422,7 @@ pub async fn delete_org(db: &DatabaseConnection, id: i64) -> Result<bool> {
         crate::ops::webhook_ops::WebhookOwner::Organization(id),
     )
     .await?;
+    super::audit_log_ops::insert_with(&transaction, audit).await?;
     transaction
         .commit()
         .await
@@ -540,6 +600,19 @@ pub(crate) async fn lock_org(transaction: &DatabaseTransaction, org_id: i64) -> 
     Ok(rows.rows_affected > 0)
 }
 
+/// The account `organizations.owner_id` names, read inside a transaction that
+/// has the organization ([`lock_org`]). `None` when there is no such row.
+pub(crate) async fn recorded_owner(
+    transaction: &DatabaseTransaction,
+    org_id: i64,
+) -> Result<Option<i64>> {
+    Ok(organization::Entity::find_by_id(org_id)
+        .one(transaction)
+        .await
+        .context("db: read the org's recorded owner")?
+        .map(|org| org.owner_id))
+}
+
 /// What `by` lacks to remove or change a member, where `an_owners` says
 /// whether the owner role is among what is given or taken: that is an owner's
 /// to do, the rest an admin's as well.
@@ -615,11 +688,9 @@ async fn lock_remaining(
 ) -> Result<Remaining> {
     use crate::entities::user;
 
-    let recorded = organization::Entity::find_by_id(org_id)
-        .one(transaction)
-        .await
-        .context("db: read the org's recorded owner")?
-        .map_or(user_id, |org| org.owner_id);
+    let recorded = recorded_owner(transaction, org_id)
+        .await?
+        .unwrap_or(user_id);
     let owners = other_owners(transaction, org_id, user_id).await?;
     let staying: Vec<i64> = user::Entity::find()
         .select_only()
@@ -765,6 +836,131 @@ async fn hand_over_recorded_ownership<C: ConnectionTrait>(
         .await
         .context("db: move the org's repository rows off the former owner")?;
     Ok(())
+}
+
+/// What [`assign_org_owner`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignOrgOwnerOutcome {
+    /// The account holds the `owner` role now, and `was` before: `None` for one
+    /// that was no member.
+    Assigned {
+        was: Option<String>,
+    },
+    AlreadyOwner,
+    /// There is no such organization, or it is being deleted.
+    NoOrganization,
+    /// There is no such account, or it is being deleted.
+    NoAccount,
+    /// A bot has no session to manage an organization with.
+    Bot,
+    /// A blocked account cannot sign in.
+    Inactive,
+}
+
+/// Give `user_id` the `owner` role in `org_id` on the instance's word and
+/// nobody's in the organization (card_2c68bc8dbffa).
+///
+/// For an organization whose owners are bots or blocked accounts: every change
+/// of its membership asks for an owner who is signed in. Whoever held the role
+/// keeps it, for the new owner to take away; the owners are told, as of any
+/// other change of who has access.
+pub async fn assign_org_owner(
+    db: &DatabaseConnection,
+    org_id: i64,
+    user_id: i64,
+) -> Result<AssignOrgOwnerOutcome> {
+    crate::contention::retry_transaction("assign an org owner", || async move {
+        let transaction = db.begin().await.context("db: begin org owner assignment")?;
+        let outcome = assign_owner_locked(&transaction, org_id, user_id).await?;
+        if matches!(outcome, AssignOrgOwnerOutcome::Assigned { .. }) {
+            transaction
+                .commit()
+                .await
+                .context("db: commit org owner assignment")?;
+        } else {
+            transaction
+                .rollback()
+                .await
+                .context("db: roll back a refused org owner assignment")?;
+        }
+        Ok(outcome)
+    })
+    .await
+}
+
+async fn assign_owner_locked(
+    transaction: &DatabaseTransaction,
+    org_id: i64,
+    user_id: i64,
+) -> Result<AssignOrgOwnerOutcome> {
+    if !lock_org(transaction, org_id).await? {
+        return Ok(AssignOrgOwnerOutcome::NoOrganization);
+    }
+    let org = organization::Entity::find_by_id(org_id)
+        .one(transaction)
+        .await
+        .context("db: read the org")?;
+    if org.is_none_or(|org| org.deleted_at.is_some()) {
+        return Ok(AssignOrgOwnerOutcome::NoOrganization);
+    }
+    // Under a lock: the claim that starts an account deletion, and blocking the
+    // account, write the same row.
+    let account = crate::namespace_locks::lock_accounts(transaction, [user_id])
+        .await?
+        .remove(&user_id);
+    let Some(account) = account.filter(|account| account.deleted_at.is_none()) else {
+        return Ok(AssignOrgOwnerOutcome::NoAccount);
+    };
+    if account.is_bot() {
+        return Ok(AssignOrgOwnerOutcome::Bot);
+    }
+    if !account.is_active {
+        return Ok(AssignOrgOwnerOutcome::Inactive);
+    }
+
+    let was = match find_org_member(transaction, org_id, user_id).await? {
+        Some(member) if member.role == "owner" => {
+            return Ok(AssignOrgOwnerOutcome::AlreadyOwner);
+        }
+        Some(member) => {
+            let was = member.role.clone();
+            let mut change: organization_member::ActiveModel = member.into();
+            change.role = Set("owner".to_string());
+            change
+                .update(transaction)
+                .await
+                .context("db: make an org member its owner")?;
+            Some(was)
+        }
+        None => {
+            clear_team_memberships(transaction, org_id, user_id).await?;
+            organization_member::ActiveModel {
+                org_id: Set(org_id),
+                user_id: Set(user_id),
+                role: Set("owner".to_string()),
+                created_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            }
+            .insert(transaction)
+            .await
+            .context("db: add an owner to the org")?;
+            None
+        }
+    };
+    let action = if was.is_some() {
+        "org_member_role_changed"
+    } else {
+        "org_member_added"
+    };
+    super::security_notification_ops::org_event(
+        transaction,
+        org_id,
+        crate::notification::Event::OrganizationAccessChanged,
+        action,
+        &[user_id],
+    )
+    .await?;
+    Ok(AssignOrgOwnerOutcome::Assigned { was })
 }
 
 /// What [`change_org_member_role`] did.
@@ -1056,7 +1252,11 @@ pub async fn find_team_by_name(
 ) -> Result<Option<team::Model>> {
     team::Entity::find()
         .filter(team::Column::OrgId.eq(org_id))
-        .filter(team::Column::Name.eq(name))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            team::Column::Name,
+            name,
+        ))
         .one(db)
         .await
         .context("db: find team by name")

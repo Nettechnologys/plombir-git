@@ -45,7 +45,7 @@ pub const MAX_TASK_CHARS: usize = 32 * 1024;
 /// Unicode tag (which can spell a whole hidden ASCII message), a variation
 /// selector (which can carry bytes after a visible character), or a control
 /// character other than a line break or a tab.
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     matches!(
         c,
         // Bidirectional controls.

@@ -292,7 +292,13 @@ async fn a_locked_account_answers_a_genuine_assertion_as_it_answers_a_forged_one
     let (challenge, cookie) = start(&base, "pk-locked").await;
     let forged = finish(&base, &cookie, &assertion(&key, &challenge, 1, false)).await;
     let (challenge, cookie) = start(&base, "pk-locked").await;
+    let untouched = crate::maintenance_mode_tests::rows_besides_the_login_log(&db).await;
     let genuine = finish(&base, &cookie, &assertion(&key, &challenge, 1, true)).await;
+    assert_eq!(
+        crate::maintenance_mode_tests::rows_besides_the_login_log(&db).await,
+        untouched,
+        "a sign-in the lock refused was written"
+    );
 
     assert_eq!(forged.0, 401, "a forged assertion: {}", forged.1);
     assert_eq!(
@@ -550,4 +556,58 @@ async fn new_device_passkey_completion_and_bound_step_up_are_distinct() {
         before + 1,
         "sudo passkey does not create a new-device event"
     );
+}
+
+/// card_87f5f7b8ea29: the passkey door in maintenance mode. It opens for an
+/// administrator only, answers a genuine assertion of anybody else as it answers
+/// a forged one, and writes nothing for it: the challenge stays unspent.
+#[tokio::test]
+async fn maintenance_lets_only_an_administrator_in_with_a_passkey() {
+    use crate::maintenance_mode_tests::{admin_token, rows_besides_the_login_log, set_maintenance};
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let admin = admin_token(&base, &db, "pk-maint-admin").await;
+    let (_, user_id) = register_full(&base, "pk-maint", "pk-maint@example.test").await;
+    let key = authenticator();
+    rg_db::ops::passkey_credential_ops::create(
+        &db,
+        user_id,
+        &b64(CREDENTIAL_ID),
+        &stored_passkey(&key),
+        "software key",
+        RP_ID,
+    )
+    .await
+    .expect("register the passkey");
+    assert_eq!(set_maintenance(&base, &admin, true).await.status(), 200);
+
+    let (challenge, cookie) = start(&base, "pk-maint").await;
+    let forged = finish(&base, &cookie, &assertion(&key, &challenge, 1, false)).await;
+    let (challenge, cookie) = start(&base, "pk-maint").await;
+    let genuine = assertion(&key, &challenge, 1, true);
+    let untouched = rows_besides_the_login_log(&db).await;
+    let refused = finish(&base, &cookie, &genuine).await;
+    assert_eq!(rows_besides_the_login_log(&db).await, untouched);
+    assert_eq!(refused.0, 503, "{}", refused.1);
+    assert!(refused.1.contains("MAINTENANCE_MODE"), "{}", refused.1);
+    assert_eq!(
+        (forged.0, comparable(&forged.1)),
+        (refused.0, comparable(&refused.1)),
+        "the door told a genuine assertion from a forged one"
+    );
+
+    let mut user = rg_db::entities::user::Entity::find_by_id(user_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    user.is_admin = Set(true);
+    user.update(&db).await.unwrap();
+    // The refusal spent nothing, so the same challenge lets an administrator in
+    // — once.
+    let (status, body) = finish(&base, &cookie, &genuine).await;
+    assert_eq!(status, 200, "the administrator is locked out: {body}");
+    let (status, body) = finish(&base, &cookie, &genuine).await;
+    assert_eq!(status, 503, "a challenge was answered twice: {body}");
 }

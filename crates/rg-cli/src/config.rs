@@ -89,9 +89,11 @@ pub(crate) struct ServerConfig {
     pub(crate) package_upload_max_mb: Option<u64>,
     /// External-facing URL for SSO callbacks and links (e.g., "<https://git.example.com>")
     pub(crate) external_url: Option<String>,
-    /// Grace window (seconds) for draining in-flight requests and the CI-log
-    /// queue on SIGTERM/ctrl_c before the process is forced down (default: 30).
+    /// Grace window (seconds) for the requests in flight on SIGTERM/ctrl_c
+    /// before their connections are closed (default: 30).
     pub(crate) shutdown_grace_secs: Option<u64>,
+    /// HTTP connections kept open at once; `0` is no ceiling (default: 4096).
+    pub(crate) max_http_connections: Option<u32>,
     /// Repository holding this instance's source code. The UI links
     /// `<source_url>/tree/<commit the binary was built from>` — the AGPL §13
     /// offer. A fork that modifies the code points this at itself.
@@ -163,9 +165,8 @@ pub(crate) fn default_host_key_path() -> PathBuf {
         .join("id_ed25519")
 }
 
-/// Seconds `serve` allows for draining in-flight requests and the CI-log queue
-/// after SIGTERM before the process is forced down, without a configured
-/// `[server].shutdown_grace_secs`.
+/// Seconds `serve` allows the requests in flight after SIGTERM, without a
+/// configured `[server].shutdown_grace_secs`.
 ///
 /// A function beside the other defaults rather than an `unwrap_or(30)` at the
 /// resolution site: `plombir-git.example.toml` offers `# shutdown_grace_secs = 30`
@@ -177,18 +178,30 @@ pub(crate) fn default_shutdown_grace() -> u64 {
     30
 }
 
+/// HTTP connections `serve` keeps open at once without a configured
+/// `[server].max_http_connections`: more than an instance has open tabs and
+/// runners, and few enough that their sockets do not use up its memory.
+pub(crate) fn default_max_http_connections() -> u32 {
+    4096
+}
+
 /// Resolve the durable at-rest key file. The file location is a deployment
 /// setting, not a secret source: env/CLI/config values for the key itself still
 /// win over its contents.
+///
+/// The one answer for the server, which creates the file, and for the commands
+/// that open the database after it. `host_key` is `--host-key`; without it the
+/// config file is asked, here and not by the caller, so that no caller forgets.
 pub(crate) fn resolve_encryption_key_file(
     cfg: Option<&ConfigFile>,
-    resolved_host_key: Option<&str>,
+    host_key: Option<&str>,
 ) -> PathBuf {
     if let Some(path) = cfg.and_then(|config| config.auth.key_file.as_ref()) {
         return PathBuf::from(path);
     }
 
-    let host_key = resolved_host_key
+    let host_key = host_key
+        .or_else(|| cfg.and_then(|config| config.server.host_key.as_deref()))
         .map(PathBuf::from)
         .unwrap_or_else(default_host_key_path);
     if let Some(parent) = host_key
@@ -312,7 +325,7 @@ pub(crate) fn resolve_job_limits(
 #[allow(dead_code)]
 pub(crate) struct ReleasesConfig {
     /// Enable opt-in Ed25519 provenance attestation of release assets (default
-    /// false). Also settable via `PLOMBIR_GIT_ATTESTATION_ENABLED=1`, which wins.
+    /// false). Also settable via `PLOMBIR_GIT_ATTESTATION_ENABLED`, which wins.
     #[serde(default)]
     pub(crate) attestation_enabled: Option<bool>,
 }
@@ -393,6 +406,11 @@ pub(crate) struct RateLimitConfig {
     pub(crate) search_max: Option<u32>,
     /// Window (seconds) for the anonymous-search limiter.
     pub(crate) search_window_secs: Option<u64>,
+    /// Per-client cap on tokens the container registry is asked for. `0`
+    /// disables it.
+    pub(crate) registry_token_max: Option<u32>,
+    /// Window (seconds) for the registry-token limiter.
+    pub(crate) registry_token_window_secs: Option<u64>,
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
@@ -598,11 +616,21 @@ pub(crate) struct TimeoutConfig {
     /// Idle timeout in seconds for the streaming git transport, layered on top
     /// of `git_stream_secs`. The git stream is killed if it makes no read/write
     /// progress for this long — catching a slow-drip push/fetch that dribbles
-    /// bytes to stay under the wall-clock budget. Applies to SSH (stream
-    /// wrapper) and HTTP (request-body disk staging). 0 disables the idle watchdog
-    /// (default: 30).
+    /// bytes to stay under the wall-clock budget. Applies to all of SSH, and to
+    /// clone, fetch and push over HTTP, in place of `http_idle_secs`. 0 disables
+    /// the idle watchdog (default: 30).
     #[serde(default = "default_git_idle_timeout")]
     pub(crate) git_idle_secs: u64,
+    /// Seconds a client has to send the head of an HTTP request, and an unused
+    /// keep-alive connection is kept. 0 disables the bound (default: 75).
+    #[serde(default = "default_http_header_timeout")]
+    pub(crate) http_header_secs: u64,
+    /// Seconds an HTTP client may send nothing of a request's body, or take
+    /// nothing of its answer. Clone, fetch and push have `git_idle_secs`
+    /// instead; Git LFS over HTTP has this one. 0 disables the bound
+    /// (default: 60).
+    #[serde(default = "default_http_idle_timeout")]
+    pub(crate) http_idle_secs: u64,
     /// Database connect timeout in seconds (default: 10).
     #[serde(default = "default_db_connect_timeout")]
     pub(crate) db_connect_secs: u64,
@@ -624,6 +652,8 @@ impl Default for TimeoutConfig {
             git_cmd_secs: default_git_timeout(),
             git_stream_secs: default_git_stream_timeout(),
             git_idle_secs: default_git_idle_timeout(),
+            http_header_secs: default_http_header_timeout(),
+            http_idle_secs: default_http_idle_timeout(),
             db_connect_secs: default_db_connect_timeout(),
             db_idle_secs: default_db_idle_timeout(),
         }
@@ -660,6 +690,15 @@ pub(crate) fn default_git_stream_timeout() -> u64 {
 }
 pub(crate) fn default_git_idle_timeout() -> u64 {
     30
+}
+/// Longer than the 60 seconds nginx keeps an idle connection to its upstream:
+/// the side that sends the next request is the one to close first, or it may
+/// send it into a connection that is just being closed.
+pub(crate) fn default_http_header_timeout() -> u64 {
+    75
+}
+pub(crate) fn default_http_idle_timeout() -> u64 {
+    60
 }
 pub(crate) fn default_db_connect_timeout() -> u64 {
     10
@@ -739,7 +778,10 @@ pub(crate) fn load_config_file(path: &str) -> anyhow::Result<ConfigFile> {
                 format!("failed to parse config file `{path}` as TOML in section [{section}]")
             },
         );
-        anyhow::Error::new(error).context(context)
+        // Not the parser's own words: they quote the line, and half of the
+        // lines worth a mistake hold a secret.
+        let problem = rg_process::describe_config_error(&content, error.span(), error.message());
+        anyhow::anyhow!(problem).context(context)
     })?;
     tracing::info!(path = %path, "Loaded configuration file");
     Ok(config)
@@ -796,6 +838,61 @@ pub(crate) const DEFAULT_PACKAGE_UPLOAD_MAX_MB: u64 =
 /// a modified one owes its users its own URL, which is what the setting is for.
 pub(crate) const DEFAULT_SOURCE_URL: &str = "https://github.com/Nettechnologys/plombir-git";
 
+/// The public address of this instance: the top-level key first, then
+/// `[server]`.
+///
+/// Every link the server hands out starts with it, so one that cannot be opened
+/// stops the start: `git.example.com` without a scheme went into password-reset
+/// mails and LFS replies as it was.
+pub(crate) fn resolve_external_url(cfg: Option<&ConfigFile>) -> anyhow::Result<Option<String>> {
+    let Some(cfg) = cfg else { return Ok(None) };
+    let (key, raw) = match (&cfg.external_url, &cfg.server.external_url) {
+        (Some(raw), _) => ("external_url", raw),
+        (None, Some(raw)) => ("[server].external_url", raw),
+        (None, None) => return Ok(None),
+    };
+    parse_public_url(raw).map(Some).with_context(|| {
+        format!(
+            "config {} is not an address a client can open. Write the full public address, for \
+             example external_url = \"https://git.example.com\", or remove the line",
+            rg_core::net::name_address(&format!("`{key}`"), raw)
+        )
+    })
+}
+
+/// `raw` as the beginning of every link, without a trailing slash and otherwise
+/// as it was written.
+pub(crate) fn parse_public_url(raw: &str) -> anyhow::Result<String> {
+    let address = raw.trim().trim_end_matches('/');
+    parse_link_base(address).map_err(|why| anyhow::anyhow!("it {why}"))?;
+    // The URL parser forgives a missing `//` and drops tabs; a link made from
+    // the text would not work.
+    let (scheme, _) = address.split_once("://").unwrap_or_default();
+    anyhow::ensure!(
+        !scheme.is_empty() && !address.contains(char::is_whitespace),
+        "it is not written as http://host or https://host"
+    );
+    Ok(address.to_owned())
+}
+
+/// `raw` as an address that paths are appended to, or what is wrong with it.
+fn parse_link_base(raw: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw).map_err(|error| format!("is not a URL ({error})"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("is not an http(s) URL".into());
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("has no host".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("carries a query or fragment, which a path cannot be appended to".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("carries credentials, which every visitor would be shown".into());
+    }
+    Ok(parsed)
+}
+
 /// Resolve and validate `[server].source_url`.
 ///
 /// The value lands in an `href` on every page, so it is held to what a source
@@ -809,28 +906,12 @@ pub(crate) fn resolve_source_url(cfg: Option<&ConfigFile>) -> anyhow::Result<Str
         .unwrap_or(DEFAULT_SOURCE_URL);
     let refuse = |why: &str| {
         anyhow::anyhow!(
-            "[server].source_url = {raw:?} {why}; it must be the absolute http(s) URL of a \
-             repository, e.g. {DEFAULT_SOURCE_URL:?}"
+            "{} {why}; it must be the absolute http(s) URL of a repository, e.g. \
+             {DEFAULT_SOURCE_URL:?}",
+            rg_core::net::name_address("[server].source_url", raw)
         )
     };
-    let parsed = reqwest::Url::parse(raw.trim())
-        .map_err(|error| refuse(&format!("is not a URL ({error})")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(refuse("is not an http(s) URL"));
-    }
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(refuse("has no host"));
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(refuse(
-            "carries a query or fragment, which `/tree/<commit>` cannot be appended to",
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(refuse(
-            "carries credentials, which every visitor would be shown",
-        ));
-    }
+    let parsed = parse_link_base(raw.trim()).map_err(|why| refuse(&why))?;
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
@@ -891,6 +972,13 @@ pub(crate) const DEFAULT_AGENT_RATE_LIMIT_WINDOW: u64 = 60;
 /// default, spent only by requests without a session or token.
 pub(crate) const DEFAULT_SEARCH_RATE_LIMIT_MAX: u32 = 60;
 pub(crate) const DEFAULT_SEARCH_RATE_LIMIT_WINDOW: u64 = 60;
+
+/// The registry-token limiter: `docker pull` asks `/v2/auth/token` for a token
+/// for every image, and a build host pulls many at once. On by default,
+/// because the endpoint needs no account. Passwords checked there spend the
+/// credential budget instead.
+pub(crate) const DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_MAX: u32 = 300;
+pub(crate) const DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_WINDOW: u64 = 60;
 
 /// `[audit].enabled`: on by default, because an audit log that is never trimmed
 /// grows until the disk does.
@@ -2149,6 +2237,12 @@ mod tests {
                 super::default_shutdown_grace().to_string(),
             ),
             row(
+                "server",
+                "max_http_connections",
+                "default_max_http_connections",
+                super::default_max_http_connections().to_string(),
+            ),
+            row(
                 "database",
                 "url",
                 "DEFAULT_DB_URL",
@@ -2356,6 +2450,18 @@ mod tests {
                 super::DEFAULT_SEARCH_RATE_LIMIT_WINDOW.to_string(),
             ),
             row(
+                "rate_limit",
+                "registry_token_max",
+                "DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_MAX",
+                super::DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_MAX.to_string(),
+            ),
+            row(
+                "rate_limit",
+                "registry_token_window_secs",
+                "DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_WINDOW",
+                super::DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_WINDOW.to_string(),
+            ),
+            row(
                 "logging",
                 "max_size_mb",
                 "DEFAULT_LOG_MAX_SIZE_MB",
@@ -2546,6 +2652,18 @@ mod tests {
                 "git_idle_secs",
                 "default_git_idle_timeout",
                 super::default_git_idle_timeout().to_string(),
+            ),
+            row(
+                "timeouts",
+                "http_header_secs",
+                "default_http_header_timeout",
+                super::default_http_header_timeout().to_string(),
+            ),
+            row(
+                "timeouts",
+                "http_idle_secs",
+                "default_http_idle_timeout",
+                super::default_http_idle_timeout().to_string(),
             ),
             row(
                 "timeouts",
@@ -4215,6 +4333,37 @@ max_files = 7
                 error.contains("[server].source_url") && error.contains(reason),
                 "{value:?} must be refused with {reason:?}, got: {error}"
             );
+        }
+    }
+
+    /// Kept as written: a CI issuer or a passkey origin made from it is
+    /// compared character by character by somebody else.
+    #[test]
+    fn the_public_address_is_kept_as_written() {
+        let of = |toml: &str| {
+            super::resolve_external_url(Some(&toml::from_str::<ConfigFile>(toml).unwrap()))
+        };
+        assert_eq!(super::resolve_external_url(None).unwrap(), None);
+        assert_eq!(of("[server]\n").unwrap(), None);
+        for (written, read) in [
+            (" https://Git.Example.com/ ", "https://Git.Example.com"),
+            ("https://git.example.com:443", "https://git.example.com:443"),
+            ("http://example.com/git/", "http://example.com/git"),
+        ] {
+            assert_eq!(
+                of(&format!("[server]\nexternal_url = {written:?}\n")).unwrap(),
+                Some(read.to_owned())
+            );
+        }
+        for (key, toml) in [
+            ("`external_url`", "external_url = \"git.lan\"\n"),
+            (
+                "`[server].external_url`",
+                "[server]\nexternal_url = \"https:git.lan\"\n",
+            ),
+        ] {
+            let error = of(toml).unwrap_err().to_string();
+            assert!(error.contains(key), "{error}");
         }
     }
 

@@ -100,6 +100,27 @@ describe('commit history ref and paging', () => {
 		expect(rendered.container.querySelector('.error-banner')).toBeNull();
 	});
 
+	// card_3cd50483d20c: the server stops looking after a number of commits. What
+	// it has not found is then not known to be absent.
+	it('says that the search stopped before the end of the history', async () => {
+		repos.log.mockResolvedValue({ commits: history(1, 2), complete: false });
+		setTestPage('/alice/demo/commits?path=src', { owner: 'alice', repo: 'demo' });
+		rendered = await renderComponent(CommitsPage);
+		expect(rendered.container.querySelectorAll('.commit-item')).toHaveLength(2);
+		expect(element(rendered.container, '.history-incomplete').textContent).toContain('older ones were not searched');
+
+		await rendered.destroy();
+		repos.log.mockResolvedValue({ commits: [], complete: false });
+		rendered = await renderComponent(CommitsPage);
+		expect(element(rendered.container, '.history-incomplete').textContent).toContain('older ones were not searched');
+		expect(rendered.container.textContent).not.toContain('No commits yet.');
+
+		await rendered.destroy();
+		repos.log.mockResolvedValue({ commits: history(1, 2), complete: true });
+		rendered = await renderComponent(CommitsPage);
+		expect(rendered.container.querySelector('.history-incomplete')).toBeNull();
+	});
+
 	it('pages the same walk with skip and stops at the end', async () => {
 		const firstPage = history(1, 50);
 		repos.log

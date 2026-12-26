@@ -20,7 +20,9 @@ use sea_orm::{
 use std::path::{Path, PathBuf};
 
 use crate::db_retry::{classify, classify_anyhow};
-use crate::search::dialect::{code_fts_snippet_expr, fts_match, CODE_FTS_COLS};
+use crate::search::dialect::{
+    check_query, code_fts_snippet_expr, fts_match, search_terms, CODE_FTS_COLS, CODE_FTS_TABLE,
+};
 
 /// Largest single source file retained by the repository code index.
 ///
@@ -1494,14 +1496,10 @@ impl CodeIndexer {
         offset: u64,
     ) -> Result<(Vec<CodeSearchResult>, i64)> {
         let backend = self.db.get_database_backend();
-        let raw = query.trim();
-        let has_query = !raw.is_empty();
+        check_query(query)?;
+        let has_query = !search_terms(query).is_empty();
 
-        let (match_pred, order_clause, query_values) = if raw.is_empty() {
-            (String::new(), String::new(), Vec::new())
-        } else {
-            fts_match(backend, "code_fts", CODE_FTS_COLS, raw)
-        };
+        let text = fts_match(backend, CODE_FTS_TABLE, CODE_FTS_COLS, query);
 
         let snippet_expr = code_fts_snippet_expr(backend, "code_fts", has_query);
 
@@ -1516,10 +1514,10 @@ impl CodeIndexer {
                  (SELECT s.repo_id FROM {SNAPSHOTS} s)))"
             ),
         };
-        let where_body = if match_pred.is_empty() {
+        let where_body = if text.predicate.is_empty() {
             generation_filter
         } else {
-            format!("{} AND {}", match_pred, generation_filter)
+            format!("{} AND {}", text.predicate, generation_filter)
         };
         let repo_values: Vec<Value> = repo_id
             .map(|rid| key_values(&[Value::from(rid), Value::from(rid)], key_times))
@@ -1527,23 +1525,14 @@ impl CodeIndexer {
 
         // Parameter order follows SQL order: match predicate, repo filter,
         // then the repeated ranking expression.
-        let mut params: Vec<Value> = query_values
-            .first()
-            .cloned()
-            .map(Value::from)
+        let count_params: Vec<Value> = text
+            .values
             .into_iter()
-            .collect();
-        params.extend(repo_values.iter().cloned());
-        if let Some(order_value) = query_values.get(1) {
-            params.push(Value::from(order_value.clone()));
-        }
-        let count_params: Vec<Value> = query_values
-            .first()
-            .cloned()
             .map(Value::from)
-            .into_iter()
             .chain(repo_values)
             .collect();
+        let mut params = count_params.clone();
+        params.extend(text.order_values.into_iter().map(Value::from));
 
         let count_sql = rg_db::prepare_sql(
             backend,
@@ -1567,7 +1556,7 @@ impl CodeIndexer {
              FROM code_fts \
              WHERE {} {} \
              LIMIT {} OFFSET {}",
-                snippet_expr, where_body, order_clause, limit, offset
+                snippet_expr, where_body, text.order, limit, offset
             ),
         );
         let rows = self

@@ -8,16 +8,23 @@
 //! Expected JSON body:
 //! ```json
 //! {
+//!   "sha": "8c4f2a...",
 //!   "context": "jenkins/my-pipeline",
 //!   "state": "success" | "failure" | "pending" | "error",
 //!   "description": "Build #42 passed",
 //!   "target_url": "https://jenkins.example.com/job/42"
 //! }
 //! ```
+//!
+//! `sha` is the full id of a commit of this repository, or of the head of an
+//! open pull request into it — a fork's head may be in no branch here. A branch
+//! protection rule that names `context` counts the report, so it is a write to
+//! the repository: the caller's access decides, never the signature.
 
+use anyhow::Context as _;
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
@@ -30,8 +37,8 @@ use crate::AppState;
 
 /// The ceiling on one inbound external-CI webhook body.
 ///
-/// The payload is a commit status — `context`, `state`, and two optional short
-/// strings — so a legitimate request is measured in hundreds of bytes. The
+/// The payload is a commit status — `sha`, `context`, `state`, and two optional
+/// short strings — so a legitimate request is measured in hundreds of bytes. The
 /// route used to declare nothing, which is not "no limit": `raw_body: Bytes`
 /// buffers, so it silently ran on Axum's 2 MiB `DefaultBodyLimit`, and any
 /// account holding `RepoWrite` could make the server hold 2 MiB, run
@@ -80,6 +87,9 @@ fn verify_hub_signature(
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ExternalCiWebhook {
+    /// Full id of the commit the report is about.
+    pub sha: String,
+    /// Name of the check, as `required_status_checks` spells it.
     pub context: String,
     pub state: String, // "success", "failure", "pending", "error"
     pub description: Option<String>,
@@ -104,15 +114,17 @@ pub struct ExternalCiResponse {
     request_body = ExternalCiWebhook,
     responses(
         (status = 200, description = "Commit status created", body = ExternalCiResponse),
-        (status = 400, description = "Invalid state or input"),
+        (status = 400, description = "Invalid state or input, or no full commit id in `sha`"),
         (status = 401, description = "Authentication required"),
-        (status = 403, description = "Write access to the repository required"),
-        (status = 404, description = "Repository not found"),
+        (status = 403, description = "Write access to the repository required, or the token may not report a check a branch protection rule waits for"),
+        (status = 404, description = "Repository not found, or no such commit in it"),
+        (status = 409, description = "The database cannot tell `context` from another check of the commit"),
         (status = 413, description = "Payload above the 64 KiB request-body ceiling"),
     ),
 )]
 pub async fn external_ci_webhook(
     State(state): State<AppState>,
+    Path((owner, name)): Path<(String, String)>,
     headers: HeaderMap,
     // The gate. Writing a commit status is a write on the repository named in
     // the path, so this endpoint owes exactly what `POST /repos/{owner}/{name}/
@@ -160,13 +172,16 @@ pub async fn external_ci_webhook(
         .into_response();
     }
 
-    // Create commit status (without sha — will be associated later via push).
+    if let Err(e) = commit_is_known(&state, &owner, &name, repo.id, &body.sha).await {
+        return crate::error::AppError::from(e).into_response();
+    }
+
     // Keep this path behind the core service so a repository cascade that wins
     // after `RepoWrite` is still the same typed 404 as the ordinary status API.
     let status = match rg_core::repo::service::create_commit_status(
         &state.db,
         repo.id,
-        "", // empty sha — callers should set via a follow-up webhook or API
+        &body.sha,
         &body.state,
         &body.context,
         body.description.as_deref(),
@@ -178,6 +193,7 @@ pub async fn external_ci_webhook(
         Ok(s) => s,
         Err(e) => return crate::error::AppError::from(e).into_response(),
     };
+    state.spawn_merges_a_status_releases(&status);
 
     (
         StatusCode::OK,
@@ -187,6 +203,49 @@ pub async fn external_ci_webhook(
         }),
     )
         .into_response()
+}
+
+/// Refuse a report about a commit this repository does not have: it would be
+/// answered `200` and change nothing.
+async fn commit_is_known(
+    state: &AppState,
+    owner: &str,
+    name: &str,
+    repo_id: i64,
+    sha: &str,
+) -> anyhow::Result<()> {
+    let id = gix::ObjectId::from_hex(sha.as_bytes()).map_err(|_| {
+        rg_core::error::invalid_request("sha must be a full 40-character commit id")
+    })?;
+    let sha = id.to_string();
+    let repo_path = state.repo_root.join(format!("{owner}/{name}.git"));
+    let here = rg_core::blocking::run_blocking_git("look up a reported commit", {
+        let sha = sha.clone();
+        move || {
+            crate::error::ensure_repository_storage(&repo_path)?;
+            let repository = rg_git::repository::open(&repo_path)
+                .with_context(|| format!("open {}", repo_path.display()))?;
+            let object = repository
+                .try_find_header(id)
+                .with_context(|| format!("look up {id} in {}", repo_path.display()))?;
+            if object.is_none_or(|object| object.kind() != gix::object::Kind::Commit) {
+                return Ok(false);
+            }
+            rg_git::ref_advertisement::commit_visible_to_clients(&repo_path, &sha)
+        }
+    })
+    .await?;
+    let proposed = || async {
+        let pulls =
+            rg_db::ops::pull_request_ops::list_open_for_head_commit(&state.db, repo_id, &sha)
+                .await?;
+        anyhow::Ok(pulls.iter().any(|pull| pull.repo_id == repo_id))
+    };
+    if here || proposed().await? {
+        Ok(())
+    } else {
+        Err(rg_core::error::not_found("commit"))
+    }
 }
 
 #[cfg(test)]

@@ -411,3 +411,49 @@ async fn repository_storage_failure_does_not_delete_the_organization() {
             .is_some()
     );
 }
+
+/// A deleted organization or account leaves no directory of its name behind,
+/// and nothing that is not its own goes with it.
+#[tokio::test]
+async fn a_deleted_namespace_leaves_no_empty_directory() {
+    let (base, db, state) = spawn_test_app_with_state().await;
+    let (admin, _) = register_full(&base, "ns-admin", "ns-admin@example.com").await;
+    let (member, member_id) = register_full(&base, "ns-member", "ns-member@example.com").await;
+    let delete = |path: String| {
+        reqwest::Client::new()
+            .delete(format!("{base}/api/v1{path}"))
+            .bearer_auth(&admin)
+            .send()
+    };
+    let root = &state.repo_root;
+
+    create_org(&base, &admin, "ns-org").await;
+    create_org_repo(&base, &admin, "ns-org", "code").await;
+    std::fs::create_dir_all(root.join("ns-org.lfs")).expect("the older LFS layout");
+    assert!(root.join("ns-org/code.git").exists());
+    assert_eq!(delete("/orgs/ns-org".into()).await.unwrap().status(), 200);
+    assert!(!root.join("ns-org").exists());
+    assert!(!root.join("ns-org.lfs").exists());
+
+    crate::common::create_repo(&base, &member, "code").await;
+    assert!(root.join("ns-member/code.git").exists());
+    let deleted = delete(format!("/admin/users/{member_id}")).await.unwrap();
+    assert_eq!(deleted.status(), 200);
+    assert!(!root.join("ns-member").exists());
+
+    // What somebody else put there is not the server's to remove.
+    create_org(&base, &admin, "ns-kept").await;
+    create_org_repo(&base, &admin, "ns-kept", "code").await;
+    std::fs::write(root.join("ns-kept/notes.txt"), "by hand").expect("a stranger's file");
+    assert_eq!(delete("/orgs/ns-kept".into()).await.unwrap().status(), 200);
+    assert!(root.join("ns-kept/notes.txt").exists());
+    assert!(!root.join("ns-kept/code.git").exists());
+
+    // An organization that never had a repository has no directory to remove.
+    let empty = create_org(&base, &admin, "ns-empty").await;
+    assert_eq!(delete("/orgs/ns-empty".into()).await.unwrap().status(), 200);
+    assert!(rg_db::ops::org_ops::get_org(&db, empty)
+        .await
+        .expect("read deleted organization")
+        .is_none());
+}

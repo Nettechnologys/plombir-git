@@ -48,43 +48,111 @@ impl MavenRequest {
 
 /// GET /api/v1/repos/{owner}/{name}/packages/maven/{group…}/{artifact}/maven-metadata.xml
 ///
-/// Maven metadata XML endpoint — returns version list in Maven's standard format.
+/// The version list of an artifact, or the newest build of a snapshot when the
+/// address names one: `…/{artifact}/{version}-SNAPSHOT/maven-metadata.xml`.
 pub async fn maven_metadata(
     State(state): State<AppState>,
     params: axum::extract::RawPathParams,
     CiRead::<Packages> { .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let request = MavenRequest::from_params(&params);
-    let Some((group_id, artifact_id)) = MavenRequest::coordinates(&request.segments) else {
-        return err(
+    match metadata_document(&state, &request.owner, &request.repo, &request.segments).await {
+        Ok(xml) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+            xml,
+        )
+            .into_response(),
+        Err(response) => response,
+    }
+}
+
+/// GET /api/v1/repos/{owner}/{name}/packages/maven/{group}/{artifact}/maven-metadata.xml.{sha1,…}
+///
+/// Only a group of one word needs an address of its own: with a longer one
+/// this has as many segments as a file, and [`maven_download`] answers it.
+pub async fn maven_metadata_checksum(
+    State(state): State<AppState>,
+    params: axum::extract::RawPathParams,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    CiRead::<Packages> { .. }: CiRead<Packages>,
+) -> axum::response::Response {
+    let request = MavenRequest::from_params(&params);
+    let Some((_, algorithm)) = rg_core::package_registry::MavenChecksum::split_sidecar(uri.path())
+    else {
+        return err(StatusCode::NOT_FOUND, "Maven path names no checksum");
+    };
+    metadata_checksum(
+        &state,
+        &request.owner,
+        &request.repo,
+        &request.segments,
+        algorithm,
+    )
+    .await
+}
+
+async fn metadata_checksum(
+    state: &AppState,
+    owner: &str,
+    repo: &str,
+    directory: &[String],
+    algorithm: rg_core::package_registry::MavenChecksum,
+) -> axum::response::Response {
+    match metadata_document(state, owner, repo, directory).await {
+        Ok(xml) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            algorithm.hex(xml.as_bytes()),
+        )
+            .into_response(),
+        Err(response) => response,
+    }
+}
+
+/// The `maven-metadata.xml` of a directory of the layout.
+///
+/// An artifact and a snapshot of it both have one. The name of the directory
+/// tells them apart: a snapshot is the only version a client asks it for.
+async fn metadata_document(
+    state: &AppState,
+    owner: &str,
+    name: &str,
+    directory: &[String],
+) -> Result<String, axum::response::Response> {
+    if let Some((version, head)) = directory.split_last() {
+        if version.ends_with("-SNAPSHOT") {
+            if let Some((group_id, artifact_id)) = MavenRequest::coordinates(head) {
+                return snapshot_document(state, owner, name, &group_id, &artifact_id, version)
+                    .await;
+            }
+        }
+    }
+    let Some((group_id, artifact_id)) = MavenRequest::coordinates(directory) else {
+        return Err(err(
             StatusCode::NOT_FOUND,
             "Maven metadata path carries no groupId/artifactId",
-        );
+        ));
     };
-    let (owner, name) = (request.owner, request.repo);
 
     // Maven package names are stored as "{groupId}:{artifactId}"
     let pkg_name = format!("{}:{}", group_id, artifact_id);
 
     let versions = match rg_core::package_registry::service::list_versions(
-        &state.db, &owner, &name, "maven", &pkg_name,
+        &state.db, owner, name, "maven", &pkg_name,
     )
     .await
     {
         Ok(v) => v,
         Err(error) if package_is_absent(&error) => {
             // Return empty metadata rather than 404 — Maven/Gradle handle gracefully
-            return (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
-                format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <groupId>{}</groupId>\n  <artifactId>{}</artifactId>\n  <versioning>\n    <versions/>\n  </versioning>\n</metadata>\n",
-                    escape_xml(&group_id),
-                    escape_xml(&artifact_id),
-                ),
-            ).into_response();
+            return Ok(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <groupId>{}</groupId>\n  <artifactId>{}</artifactId>\n  <versioning>\n    <versions/>\n  </versioning>\n</metadata>\n",
+                escape_xml(&group_id),
+                escape_xml(&artifact_id),
+            ));
         }
-        Err(error) => return package_error_response(error),
+        Err(error) => return Err(package_error_response(error)),
     };
 
     let entries: Result<Vec<rg_core::package_registry::MavenVersionEntry>, anyhow::Error> =
@@ -113,18 +181,46 @@ pub async fn maven_metadata(
             .collect();
     let entries = match entries {
         Ok(entries) => entries,
-        Err(error) => return package_error_response(error),
+        Err(error) => return Err(package_error_response(error)),
     };
 
-    let xml =
-        rg_core::package_registry::build_maven_metadata_xml(&group_id, &artifact_id, &entries);
+    Ok(rg_core::package_registry::build_maven_metadata_xml(
+        &group_id,
+        &artifact_id,
+        &entries,
+    ))
+}
 
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
-        xml,
+async fn snapshot_document(
+    state: &AppState,
+    owner: &str,
+    name: &str,
+    group_id: &str,
+    artifact_id: &str,
+    version: &str,
+) -> Result<String, axum::response::Response> {
+    let snapshot = rg_core::package_registry::service::get_version(
+        &state.db,
+        owner,
+        name,
+        "maven",
+        &format!("{group_id}:{artifact_id}"),
+        version.into(),
     )
-        .into_response()
+    .await
+    .map_err(package_error_response)?;
+    rg_core::package_registry::build_maven_snapshot_metadata_xml(
+        group_id,
+        artifact_id,
+        version,
+        snapshot.files.iter().map(|file| file.filename.as_str()),
+    )
+    .ok_or_else(|| {
+        err(
+            StatusCode::NOT_FOUND,
+            "this snapshot is stored without build times",
+        )
+    })
 }
 
 /// GET /api/v1/repos/{owner}/{name}/packages/maven/{group…}/{artifact}/{version}/{file}
@@ -136,6 +232,7 @@ pub async fn maven_download(
     State(state): State<AppState>,
     params: axum::extract::RawPathParams,
     CiRead::<Packages> { .. }: CiRead<Packages>,
+    asked: Asked,
 ) -> axum::response::Response {
     let request = MavenRequest::from_params(&params);
 
@@ -144,6 +241,10 @@ pub async fn maven_download(
     let Some((filename, head)) = request.segments.split_last() else {
         return err(StatusCode::NOT_FOUND, "empty Maven path");
     };
+    let sidecar = rg_core::package_registry::MavenChecksum::split_sidecar(filename);
+    if let Some(("maven-metadata.xml", algorithm)) = sidecar {
+        return metadata_checksum(&state, &request.owner, &request.repo, head, algorithm).await;
+    }
     let Some((version, head)) = head.split_last() else {
         return err(StatusCode::NOT_FOUND, "Maven path carries no version");
     };
@@ -162,9 +263,7 @@ pub async fn maven_download(
     // already determine — so they are computed here from the file itself. A
     // registry that 404s them makes every `mvn` build print a checksum warning
     // for artifacts that are in fact intact.
-    if let Some((target, algorithm)) =
-        rg_core::package_registry::MavenChecksum::split_sidecar(filename)
-    {
+    if let Some((target, algorithm)) = sidecar {
         return match hash_package_file(
             &state,
             &request.owner,
@@ -188,6 +287,7 @@ pub async fn maven_download(
 
     serve_package_file(
         &state,
+        &asked,
         &request.owner,
         &request.repo,
         "maven",
@@ -208,7 +308,8 @@ pub async fn maven_download(
 ///
 /// Separate from [`maven_upload`] because on this route the filename is part of
 /// the pattern rather than a capture: the shared handler would read `{m3}` as
-/// the file and mistake the coordinate for one segment short.
+/// the file and mistake the coordinate for one segment short. The checksums of
+/// this document arrive here too when the group is one word.
 pub async fn maven_upload_metadata(
     State(state): State<AppState>,
     _write: RepoWrite,
@@ -238,13 +339,17 @@ pub async fn maven_upload_metadata(
 ///     storing the client's copy would create a second, immediately stale
 ///     source of the same answer. Refusing it instead would fail the deploy over
 ///     a document we do not need.
-///   * `*.sha1` / `*.md5` are **verified, not stored**. A checksum is a claim
-///     about bytes we already hold, so the useful thing to do with it is check
-///     it — a mismatch fails the deploy loudly, which is the entire point of
-///     sending one. `maven_download` computes them back on the way out.
+///   * `*.sha1`, `*.md5`, `*.sha256` and `*.sha512` are **verified, not
+///     stored**. A checksum is a claim about bytes we already hold, so the
+///     useful thing to do with it is check it — a mismatch fails the deploy
+///     loudly, which is the entire point of sending one. `maven_download`
+///     computes them back on the way out.
 ///   * everything else is the artifact, published under the coordinate the URL
 ///     spells out. The URL wins over anything the POM says, because the URL is
-///     where the resolver will come looking.
+///     where the resolver will come looking. A POM and an archive are read
+///     first and refused when they are not one. Of a file the registry cannot
+///     read — Gradle's `.module`, a signature, an SBOM — it checks the name,
+///     which has to be one of this version.
 pub async fn maven_upload(
     State(state): State<AppState>,
     RepoWrite {
@@ -338,8 +443,33 @@ pub async fn maven_upload(
         description: None,
         homepage: None,
         repository_url: None,
-        semver: None,
+        semver: Some(version.clone()),
     };
+
+    let known_by_its_name_only =
+        rg_core::package_registry::MavenFileName::parse(&artifact_id, version, filename)
+            .is_some_and(|name| !name.has_a_known_format());
+    if known_by_its_name_only {
+        if body.is_empty() {
+            return err(
+                StatusCode::BAD_REQUEST,
+                &format!("the uploaded `{filename}` is empty"),
+            );
+        }
+        return persist_package(
+            state,
+            user_id,
+            &headers,
+            request.owner,
+            request.repo,
+            "maven".to_string(),
+            query,
+            vec![(filename.clone(), body)],
+            None,
+            None,
+        )
+        .await;
+    }
 
     publish_package(
         state,

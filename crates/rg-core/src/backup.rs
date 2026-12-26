@@ -193,7 +193,11 @@ pub fn spawn_db_backup_with_shutdown(
     // overdue: the process is still opening listeners and installing the metrics
     // observers this task reports through, and a `VACUUM INTO` of the whole
     // database is not what a server should be doing while it comes up.
-    let first_delay = initial_delay(&config.dir, period).max(STARTUP_GRACE);
+    let last_snapshot = newest_snapshot(&config.dir);
+    let first_delay = initial_delay(last_snapshot, period).max(STARTUP_GRACE);
+    // A restart does not make the last backup any older: whoever watches its age
+    // is told the one on disk, not "none since this start".
+    crate::metrics_hook::set_db_backup_schedule(last_snapshot);
     tracing::info!(
         next_snapshot_in_secs = first_delay.as_secs(),
         "Scheduled database backup armed"
@@ -253,25 +257,26 @@ pub fn spawn_db_backup_with_shutdown(
 /// restarted more often than that never backs up at all. So the delay is derived
 /// from the newest snapshot already on disk: due now if there is none or it has
 /// aged past the interval, otherwise the remainder of the interval.
-fn initial_delay(dir: &Path, period: Duration) -> Duration {
-    match newest_snapshot_age(dir) {
+fn initial_delay(last_snapshot: Option<SystemTime>, period: Duration) -> Duration {
+    match last_snapshot.and_then(|written| SystemTime::now().duration_since(written).ok()) {
         Some(age) if age < period => period - age,
         _ => Duration::ZERO,
     }
 }
 
-/// Age of the most recent snapshot in `dir`, or `None` when there is none (or
-/// the filesystem will not say — an unreadable mtime is treated as "no usable
-/// snapshot", which errs towards taking a backup rather than skipping one).
-fn newest_snapshot_age(dir: &Path) -> Option<Duration> {
+/// When the most recent snapshot in `dir` was written, or `None` when there is
+/// none (or the filesystem will not say — an unreadable mtime, or one in the
+/// future, is treated as "no usable snapshot", which errs towards taking a
+/// backup rather than skipping one).
+fn newest_snapshot(dir: &Path) -> Option<SystemTime> {
     let now = SystemTime::now();
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
         .filter(|entry| is_scheduled_snapshot(&entry.file_name().to_string_lossy()))
         .filter_map(|entry| entry.metadata().ok()?.modified().ok())
-        .filter_map(|modified| now.duration_since(modified).ok())
-        .min()
+        .filter(|written| *written <= now)
+        .max()
 }
 
 /// Take one snapshot and rotate old ones.
@@ -287,7 +292,25 @@ async fn run_backup_once_with_pruner(
     config: &DbBackupConfig,
     prune: impl FnOnce(&Path, usize, Duration) -> (usize, usize),
 ) -> anyhow::Result<BackupResult> {
-    run_backup_once_with_ops(db, config, snapshot_size, prune).await
+    run_backup_once_with_ops(db, config, sync_to_disk, snapshot_size, prune).await
+}
+
+/// The two things that must reach the disk before an older snapshot goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sync {
+    /// The snapshot at its temporary name: SQLite does not sync the file
+    /// `VACUUM INTO` writes.
+    Contents,
+    /// The final name, which the directory holds.
+    Name,
+}
+
+async fn sync_to_disk(what: Sync, path: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || match what {
+        Sync::Contents => crate::platform::fs::sync_file(&path),
+        Sync::Name => crate::platform::fs::sync_directory_of(&path),
+    })
+    .await?
 }
 
 async fn snapshot_size(path: PathBuf) -> std::io::Result<u64> {
@@ -296,13 +319,16 @@ async fn snapshot_size(path: PathBuf) -> std::io::Result<u64> {
         .map(|metadata| metadata.len())
 }
 
-async fn run_backup_once_with_ops<M, MFut, P>(
+async fn run_backup_once_with_ops<S, SFut, M, MFut, P>(
     db: &DatabaseConnection,
     config: &DbBackupConfig,
+    sync: S,
     measure_snapshot: M,
     prune: P,
 ) -> anyhow::Result<BackupResult>
 where
+    S: Fn(Sync, PathBuf) -> SFut,
+    SFut: Future<Output = std::io::Result<()>>,
     M: FnOnce(PathBuf) -> MFut,
     MFut: Future<Output = std::io::Result<u64>>,
     P: FnOnce(&Path, usize, Duration) -> (usize, usize),
@@ -374,10 +400,24 @@ where
         }
     };
 
+    // Older snapshots are deleted below. While this one is in memory only, a
+    // power loss would leave neither (card_6bfc2c373eca).
+    if let Err(error) = sync(Sync::Contents, temp_path.clone()).await {
+        discard_file_async("partial database backup", &temp_path).await;
+        return Err(backup_path_error(
+            "completed database backup",
+            &temp_path,
+            error,
+        ));
+    }
+
     if let Err(error) = tokio::fs::rename(&temp_path, &path).await {
         discard_file_async("partial database backup", &temp_path).await;
         return Err(backup_path_error("backup file", &path, error));
     }
+    sync(Sync::Name, path.clone())
+        .await
+        .map_err(|error| backup_path_error("backup file", &path, error))?;
 
     let (pruned, prune_failures) = prune(&config.dir, config.keep_last, config.period());
     Ok(BackupResult {
@@ -519,9 +559,9 @@ fn temporary_path(dir: &Path, snapshot_id: uuid::Uuid) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_backup_dir, initial_delay, is_scheduled_snapshot, prune_snapshot_entries,
-        prune_snapshots, run_backup_once, run_backup_once_with_ops, run_backup_once_with_pruner,
-        DbBackupConfig,
+        ensure_backup_dir, initial_delay, is_scheduled_snapshot, newest_snapshot,
+        prune_snapshot_entries, prune_snapshots, run_backup_once, run_backup_once_with_ops,
+        run_backup_once_with_pruner, snapshot_size, sync_to_disk, DbBackupConfig, Sync,
     };
     use sea_orm::ConnectionTrait;
     use std::sync::{Arc, Mutex};
@@ -860,6 +900,60 @@ mod tests {
         assert_eq!((result.pruned, result.prune_failures), (0, 1));
     }
 
+    /// What is synced, when, and what a failure of it leaves: an older snapshot
+    /// goes only after the new one is on the disk (card_6bfc2c373eca).
+    #[tokio::test]
+    async fn an_older_snapshot_goes_only_after_the_new_one_is_on_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("test.db").display());
+        let db = connect_test_db(&db_url).await;
+        seed_marker_table(&db, "before-backup").await;
+        let config = DbBackupConfig::with_dir(dir.path().join("backups"));
+
+        for (failing, synced, left) in [
+            (None, vec![Sync::Contents, Sync::Name], 1),
+            (Some(Sync::Contents), vec![Sync::Contents], 0),
+            (Some(Sync::Name), vec![Sync::Contents, Sync::Name], 1),
+        ] {
+            let before = std::fs::read_dir(&config.dir).map_or(0, |dir| dir.count());
+            let calls = Mutex::new(Vec::new());
+            let result = run_backup_once_with_ops(
+                &db,
+                &config,
+                |what, path| {
+                    // The name that is synced is on the file by then.
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    assert!(path.is_file(), "{what:?}: {name}");
+                    assert_eq!(is_scheduled_snapshot(&name), what == Sync::Name, "{name}");
+                    calls.lock().unwrap().push(what);
+                    let refused = failing == Some(what);
+                    async move {
+                        if refused {
+                            return Err(std::io::Error::other("synthetic sync failure"));
+                        }
+                        sync_to_disk(what, path).await
+                    }
+                },
+                snapshot_size,
+                |_, _, _| {
+                    assert_eq!(failing, None, "old snapshots go after a failed sync");
+                    assert_eq!(*calls.lock().unwrap(), synced, "rotation came too early");
+                    (0, 0)
+                },
+            )
+            .await;
+
+            assert_eq!(
+                result.is_err(),
+                failing.is_some(),
+                "{failing:?}: {result:?}"
+            );
+            assert_eq!(*calls.lock().unwrap(), synced, "{failing:?}");
+            let after = std::fs::read_dir(&config.dir).unwrap().count();
+            assert_eq!(after - before, left, "{failing:?}");
+        }
+    }
+
     /// A completed temp snapshot is not a successful backup until its size can
     /// be measured. The metadata error must keep its errno and path, and the
     /// unpublished temp file must follow the same cleanup policy as a failed
@@ -877,6 +971,7 @@ mod tests {
         let error = run_backup_once_with_ops(
             &db,
             &config,
+            sync_to_disk,
             move |path| async move {
                 assert!(path.is_file());
                 *captured_path.lock().unwrap() = Some(path);
@@ -919,7 +1014,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let period = Duration::from_secs(24 * 3_600);
 
-        assert_eq!(initial_delay(dir.path(), period), Duration::ZERO);
+        assert_eq!(
+            initial_delay(newest_snapshot(dir.path()), period),
+            Duration::ZERO
+        );
 
         std::fs::write(
             dir.path().join(format!(
@@ -929,7 +1027,7 @@ mod tests {
             b"x",
         )
         .unwrap();
-        let delay = initial_delay(dir.path(), period);
+        let delay = initial_delay(newest_snapshot(dir.path()), period);
         assert!(delay > Duration::ZERO, "{delay:?}");
         assert!(delay <= period, "{delay:?}");
     }

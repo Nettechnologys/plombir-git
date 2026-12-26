@@ -18,7 +18,7 @@
   import { auth, isPasskeySupported, type PublicSsoProvider } from '#lib/api/client.svelte';
   import { isUnavailable, optionalSection } from '#lib/optionalSection';
   import { readSsoError, ssoErrorMessage, type SsoError } from '#lib/ssoError';
-  import { getRegistrationOpen } from '#lib/stores/instance.svelte';
+  import { getMaintenanceMode, getRegistrationOpen } from '#lib/stores/instance.svelte';
   import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '#lib/passwordPolicy';
   import { goto } from '$app/navigation';
 
@@ -161,6 +161,12 @@
       <h1>{t('auth.login.title')}</h1>
     </div>
 
+    {#if getMaintenanceMode()}
+      <p class="maintenance-notice" role="status" data-testid="maintenance-notice">
+        {t('auth.login.maintenance_notice')}
+      </p>
+    {/if}
+
     {#if ssoErrorText}
       <div class="error-banner" role="alert">{ssoErrorText}</div>
     {/if}
@@ -297,6 +303,16 @@
 </div>
 
 <style>
+  .maintenance-notice {
+    margin: 0 0 16px;
+    padding: 8px 12px;
+    font-size: 13px;
+    background: var(--warning-bg);
+    color: var(--warning-text);
+    border: 1px solid var(--warning-border);
+    border-radius: var(--radius);
+  }
+
   .remember-me { gap: 8px; }
   .remember-hint { margin: -8px 0 12px; font-size: 12px; color: var(--text-secondary); }
 

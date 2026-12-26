@@ -8,7 +8,9 @@
 //! tests, the CLI, any binary that never boots the metrics registry — the
 //! helpers are cheap no-ops.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Observer invoked when a webhook delivery attempt finishes. The `bool` is
 /// `true` when the endpoint returned a 2xx status, `false` for a non-2xx
@@ -195,9 +197,40 @@ pub fn set_db_backup_observer(observer: fn(bool)) {
     }
 }
 
-/// Record a finished scheduled database backup. No-op when no observer is
-/// installed.
+/// When the last scheduled backup was written, in Unix seconds; 0 while there is
+/// none, [`NO_BACKUP_SCHEDULE`] while backups are not scheduled at all.
+///
+/// A value and not an event: the scheduler learns it from the disk while the
+/// server starts, before the HTTP layer has installed an observer, so it is
+/// read when somebody asks for the metrics.
+static LAST_DB_BACKUP: AtomicI64 = AtomicI64::new(NO_BACKUP_SCHEDULE);
+const NO_BACKUP_SCHEDULE: i64 = -1;
+
+fn unix_seconds(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+/// Backups are scheduled from here on, and the last one was written at `last`.
+pub fn set_db_backup_schedule(last: Option<SystemTime>) {
+    LAST_DB_BACKUP.store(last.map_or(0, unix_seconds), Ordering::Relaxed);
+}
+
+/// When the last scheduled backup was written, in Unix seconds: `None` when
+/// backups are not scheduled, 0 when there is none yet.
+pub fn last_db_backup() -> Option<i64> {
+    let last = LAST_DB_BACKUP.load(Ordering::Relaxed);
+    (last != NO_BACKUP_SCHEDULE).then_some(last)
+}
+
+/// Record a finished scheduled database backup, for [`last_db_backup`] and the
+/// observer, if one is installed.
 pub fn record_db_backup(success: bool) {
+    if success {
+        LAST_DB_BACKUP.store(unix_seconds(SystemTime::now()), Ordering::Relaxed);
+    }
     if let Some(observer) = DB_BACKUP_OBSERVER.get() {
         observer(success);
     }
@@ -246,5 +279,27 @@ pub fn set_ci_pipeline_finished_observer(observer: fn(&str)) {
 pub fn record_ci_pipeline_finished(status: &str) {
     if let Some(observer) = CI_PIPELINE_FINISHED_OBSERVER.get() {
         observer(status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{last_db_backup, record_db_backup, set_db_backup_schedule, unix_seconds};
+    use std::time::{Duration, SystemTime};
+
+    /// One test, because the value is the process's.
+    #[test]
+    fn the_last_backup_is_the_one_on_disk_until_the_next_good_run() {
+        assert_eq!(last_db_backup(), None, "nobody scheduled a backup");
+        set_db_backup_schedule(None);
+        assert_eq!(last_db_backup(), Some(0), "scheduled, and none written yet");
+
+        let yesterday = SystemTime::now() - Duration::from_secs(86_400);
+        set_db_backup_schedule(Some(yesterday));
+        record_db_backup(false);
+        assert_eq!(last_db_backup(), Some(unix_seconds(yesterday)));
+
+        record_db_backup(true);
+        assert!(last_db_backup() > Some(unix_seconds(yesterday)));
     }
 }

@@ -915,12 +915,11 @@ async fn refuse_a_daemon_that_forwards_dns(program: &OsStr) -> Result<(), String
     ))
 }
 
-/// The `docker run` arguments of the proxy container, after the image is
+/// The `docker create` arguments of the proxy container, after the image is
 /// resolved to `image_id`.
 fn proxy_run_args(proxy: &str, labels: &[String], image_id: &str, allow: &[String]) -> Vec<String> {
     let mut args: Vec<String> = [
-        "run",
-        "-d",
+        "create",
         "--pull",
         "never",
         "--name",
@@ -977,9 +976,17 @@ async fn start_proxy(
         })?;
     let labels = crate::ci_services::owner_labels(owner);
     let args = proxy_run_args(proxy, &labels, &image.id, &policy.allow);
-    crate::ci_services::run_docker(program, &args)
+    let not_started = |failed: crate::container_start::NotStarted| {
+        format!("the egress proxy could not be started:\n{failed}")
+    };
+    let mut create = crate::ci_services::cli(program);
+    create.args(&args);
+    let created = crate::container_start::create(program, &mut create)
         .await
-        .map_err(|log| format!("the egress proxy could not be started:\n{log}"))?;
+        .map_err(not_started)?;
+    crate::container_start::start(program, &created.id)
+        .await
+        .map_err(not_started)?;
     crate::ci_services::run_docker(
         program,
         &["network", "connect", "--alias", PROXY_ALIAS, network, proxy],

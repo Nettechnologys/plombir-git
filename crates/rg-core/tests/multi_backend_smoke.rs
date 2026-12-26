@@ -5,7 +5,7 @@
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, NotSet, QueryFilter, Set, Statement, TransactionTrait,
+    EntityTrait, NotSet, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
 };
 
 #[path = "integration/common/commit_in_flight.rs"]
@@ -32,6 +32,31 @@ where
             panic!("{crossed} — the probe panicked instead of waiting: {panic}")
         }
     }
+}
+
+/// The audit log's line about the deletion of row `id`, by an account that has
+/// that very id: whoever is deleted may be who asked for it.
+fn deletion_line(resource_type: &str, id: i64) -> rg_db::ops::audit_log_ops::AuditEntry {
+    rg_db::ops::audit_log_ops::AuditEntry::new(rg_db::entities::audit_log::ActiveModel {
+        user_id: Set(Some(id)),
+        action: Set(format!("{resource_type}.delete")),
+        resource_type: Set(Some(resource_type.to_string())),
+        resource_id: Set(Some(id)),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    })
+}
+
+/// How often the audit log says that row `id` was deleted.
+async fn deletion_lines(db: &DatabaseConnection, resource_type: &str, id: i64) -> usize {
+    use rg_db::entities::audit_log::{Column, Entity};
+    Entity::find()
+        .filter(Column::Action.eq(format!("{resource_type}.delete")))
+        .filter(Column::ResourceId.eq(id))
+        .all(db)
+        .await
+        .expect("read the audit log")
+        .len()
 }
 
 /// A repository row in the namespace given by `org_id` (`None` = personal).
@@ -168,9 +193,13 @@ async fn exercise_organization_update_contract(
         .expect("retirement keeps the row until storage is retired");
     assert!(retiring_row.deleted_at.is_some());
     assert_eq!(retiring_row.display_name, None);
-    assert!(rg_db::ops::org_ops::delete_org(db, retiring_org.id)
-        .await
-        .expect("finish deleting the smoke-test organization"));
+    let line = deletion_line("org", retiring_org.id);
+    assert!(
+        rg_db::ops::org_ops::delete_org_with_audit(db, retiring_org.id, &line)
+            .await
+            .expect("finish deleting the smoke-test organization")
+    );
+    assert_eq!(deletion_lines(db, "org", retiring_org.id).await, 1);
     assert!(rg_db::ops::org_ops::update_org(
         db,
         retiring_org.id,
@@ -274,9 +303,13 @@ async fn exercise_admin_user_mutation_contract(db: &DatabaseConnection, suffix: 
         Some("Retiring Admin Patch")
     );
     assert!(!retiring_patch_row.is_admin);
-    assert!(rg_db::ops::user_ops::delete_by_id(db, retiring_patch.id)
-        .await
-        .expect("finish deleting the admin-PATCH account"));
+    let line = deletion_line("user", retiring_patch.id);
+    assert!(
+        rg_db::ops::user_ops::delete_by_id_with_audit(db, retiring_patch.id, &line)
+            .await
+            .expect("finish deleting the admin-PATCH account")
+    );
+    assert_eq!(deletion_lines(db, "user", retiring_patch.id).await, 1);
     assert!(rg_db::ops::user_ops::update_by_id(
         db,
         retiring_patch.id,
@@ -716,6 +749,91 @@ async fn exercise_ci_job_token_finalization_contract(db: &DatabaseConnection, su
     );
 }
 
+/// card_874068a11b6d: what the server asks and writes about the jobs a runner
+/// names, and about the one it lost.
+async fn exercise_lost_runner_job_contract(db: &DatabaseConnection, repo_id: i64, runner_id: i64) {
+    use rg_db::ops::{pipeline_ops, runner_ops};
+
+    let pipeline = pipeline_ops::create_pipeline(
+        db,
+        repo_id,
+        "3333333333333333333333333333333333333333",
+        "refs/heads/main",
+        "push",
+        None,
+    )
+    .await
+    .expect("create the lost job's pipeline");
+    let stage = pipeline_ops::create_stage(db, pipeline.id, "deploy", 0)
+        .await
+        .expect("create the lost job's stage");
+    let job_id = pipeline_ops::create_job(
+        db, stage.id, "deploy", "echo ok", None, None, None, None, None, None, false, None, None,
+        None,
+    )
+    .await
+    .expect("create the lost job")
+    .id;
+    let read = || async {
+        pipeline_ops::get_job(db, job_id)
+            .await
+            .expect("read the lost job")
+            .expect("the lost job exists")
+    };
+
+    // Handed out in an answer nobody read, and handed out again.
+    for attempt in 1..=2 {
+        assert!(pipeline_ops::assign_job(db, job_id, runner_id)
+            .await
+            .expect("assign the job"));
+        let assigned = read().await;
+        assert_eq!(assigned.attempt, attempt);
+        if attempt == 1 {
+            assert!(pipeline_ops::hand_back_unstarted_job(db, &assigned)
+                .await
+                .expect("hand the unread job back"));
+        }
+    }
+    assert!(
+        pipeline_ops::start_runner_job(db, &read().await, chrono::Utc::now().naive_utc())
+            .await
+            .expect("start the job")
+    );
+    runner_ops::update_heartbeat_of_held_jobs(db, runner_id, &[(job_id, Some(2))])
+        .await
+        .expect("name the job");
+    // A stop that does not name it leaves it.
+    assert!(runner_ops::stop_runner_holding(db, runner_id, &[])
+        .await
+        .expect("stop the runner"));
+    let later = chrono::Utc::now().naive_utc() + chrono::Duration::minutes(1);
+    let open = pipeline_ops::open_jobs_of_runner(db, runner_id, Some(later))
+        .await
+        .expect("list the runner's silent jobs");
+    assert_eq!(open.len(), 1);
+    assert_eq!((open[0].id, open[0].status.as_str()), (job_id, "running"));
+
+    let ended = pipeline_ops::fail_lost_job(db, &open[0], "the runner no longer has it")
+        .await
+        .expect("end the lost job")
+        .expect("nothing was heard of the job");
+    assert_eq!(
+        ended.completed_pipeline.map(|pipeline| pipeline.status),
+        Some("failed".to_string())
+    );
+    let lost = read().await;
+    assert_eq!(lost.status, "failed");
+    let log = pipeline_ops::get_job_log_slice(db, job_id, 0, 10_000)
+        .await
+        .expect("read the lost job's log")
+        .and_then(|slice| slice.content)
+        .unwrap_or_default();
+    assert!(log.contains("the runner no longer has it"), "{log:?}");
+    runner_ops::update_status(db, runner_id, "online")
+        .await
+        .expect("bring the runner back");
+}
+
 async fn exercise_ci_graph_transition_contract(db: &DatabaseConnection, suffix: &str) {
     let owner = rg_db::ops::user_ops::create_user(
         db,
@@ -821,31 +939,44 @@ async fn exercise_ci_graph_transition_contract(db: &DatabaseConnection, suffix: 
             .await
             .expect("assign manual job to the runner")
     );
-    rg_db::ops::pipeline_ops::update_job_result(
-        db,
-        manual_job.id,
-        "running",
-        None,
-        None,
-        Some(chrono::Utc::now().naive_utc()),
-        None,
-    )
-    .await
-    .expect("start the assigned manual job");
-    rg_db::ops::pipeline_ops::update_stage_status(db, manual_stage.id, "running", None, None)
+    let assigned_manual_job = rg_db::ops::pipeline_ops::get_job(db, manual_job.id)
         .await
-        .expect("start manual stage");
-    rg_db::ops::pipeline_ops::update_pipeline_status(db, manual_pipeline.id, "running", None, None)
+        .expect("read assigned manual job")
+        .expect("manual job exists");
+    assert_eq!(assigned_manual_job.attempt, 1);
+    let start = || async {
+        rg_db::ops::pipeline_ops::start_runner_job(
+            db,
+            &assigned_manual_job,
+            chrono::Utc::now().naive_utc(),
+        )
         .await
-        .expect("start manual pipeline");
+        .expect("start the assigned manual job")
+    };
+    assert!(start().await);
+    let running = rg_db::ops::pipeline_ops::get_pipeline(db, manual_pipeline.id)
+        .await
+        .expect("read started manual pipeline")
+        .expect("manual pipeline exists");
+    assert_eq!(running.status, "running");
+    assert!(running.started_at.is_some());
+    assert_eq!(
+        rg_db::ops::pipeline_ops::get_stage_by_id(db, manual_stage.id)
+            .await
+            .expect("read started manual stage")
+            .expect("manual stage exists")
+            .status,
+        "running"
+    );
+    // A runner that did not hear the answer starts again.
+    assert!(start().await);
     rg_db::ops::runner_ops::update_status(db, runner.id, "busy")
         .await
         .expect("mark CI graph runner busy");
     let finished = rg_db::ops::pipeline_ops::finish_runner_job(
         db,
         runner.id,
-        manual_job.id,
-        manual_stage.id,
+        &assigned_manual_job,
         "success",
         Some(0),
         None,
@@ -869,6 +1000,8 @@ async fn exercise_ci_graph_transition_contract(db: &DatabaseConnection, suffix: 
             .status,
         "online"
     );
+
+    exercise_lost_runner_job_contract(db, repo.id, runner.id).await;
 
     let approval_pipeline = rg_db::ops::pipeline_ops::create_pipeline(
         db,
@@ -1591,6 +1724,137 @@ async fn portable_merge_queue_pr(
     .expect("create portable merge-queue pull request")
 }
 
+/// What a pass writes about an entry that breaks, against the time and the head
+/// as the backend gives them back.
+async fn exercise_failing_queue_entry_contract(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    actor_id: i64,
+) {
+    use rg_db::ops::merge_queue_ops;
+    let pr = portable_merge_queue_pr(db, repo_id, actor_id, 3).await;
+    let head = pr.head_sha.as_deref();
+    let fresh = merge_queue_ops::enqueue(db, repo_id, pr.id, actor_id, "merge")
+        .await
+        .expect("enqueue the portable failing fixture")
+        .expect("the portable parents remain live");
+    let other = "b".repeat(40);
+    assert!(
+        !merge_queue_ops::note_failure(db, &fresh, Some(&other))
+            .await
+            .expect("note a failure on another head"),
+        "a failure on another head was counted"
+    );
+    assert!(merge_queue_ops::note_failure(db, &fresh, head)
+        .await
+        .expect("note a failure"));
+    let failing = merge_queue_ops::find_by_pr(db, pr.id)
+        .await
+        .expect("read the portable failing entry")
+        .expect("the entry stays");
+    assert!(failing.failing_since.is_some());
+    assert!(
+        !merge_queue_ops::give_up(db, &fresh, head, "portable")
+            .await
+            .expect("give up as read before the failure"),
+        "an entry was given up on an old reading"
+    );
+    assert!(
+        !merge_queue_ops::give_up(db, &failing, Some(&other), "portable")
+            .await
+            .expect("give up on another head"),
+        "an entry was given up for another head"
+    );
+    assert!(merge_queue_ops::forget_failure(db, &failing, head)
+        .await
+        .expect("forget the failure"));
+    assert!(
+        !merge_queue_ops::give_up(db, &failing, head, "portable")
+            .await
+            .expect("give up after the failure was forgotten"),
+        "an entry was given up over a failure that ended"
+    );
+    assert!(merge_queue_ops::note_failure(db, &fresh, head)
+        .await
+        .expect("note another failure"));
+    let failing = merge_queue_ops::find_by_pr(db, pr.id)
+        .await
+        .expect("read the portable entry again")
+        .expect("the entry stays");
+    assert!(merge_queue_ops::give_up(db, &failing, head, "portable")
+        .await
+        .expect("give up the entry as it is"));
+    let failed = merge_queue_ops::find_by_pr(db, pr.id)
+        .await
+        .expect("read the given up entry")
+        .expect("the entry stays");
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.failure_reason.as_deref(), Some("portable"));
+}
+
+/// An entry a pass has claimed is given back to the queue, unless the head was
+/// moved without consent meanwhile: it is canceled then, for the reason of the move.
+async fn exercise_released_queue_entry_contract(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    actor_id: i64,
+) {
+    use rg_db::ops::{
+        merge_queue_ops::{self, Released},
+        pull_request_ops,
+    };
+    let pr = portable_merge_queue_pr(db, repo_id, actor_id, 4).await;
+    let entry = merge_queue_ops::enqueue(db, repo_id, pr.id, actor_id, "merge")
+        .await
+        .expect("enqueue the portable released fixture")
+        .expect("the portable parents remain live");
+    let status = || async {
+        let entry = merge_queue_ops::find_by_pr(db, pr.id)
+            .await
+            .expect("read the portable released entry")
+            .expect("the entry stays");
+        (entry.status, entry.failure_reason)
+    };
+
+    for withdrawn in [false, true] {
+        assert!(merge_queue_ops::claim(db, entry.id, entry.attempt_number)
+            .await
+            .expect("claim the portable entry"));
+        if withdrawn {
+            let moved = pull_request_ops::move_open_head_without_consent(
+                db,
+                pr.id,
+                pr.head_sha.as_deref(),
+                Some(&"b".repeat(40)),
+                "portable",
+            )
+            .await
+            .expect("move the head without consent")
+            .expect("nobody else moved the head");
+            assert!(moved.queue_entry.is_none(), "a running entry was canceled");
+        }
+        let released = merge_queue_ops::release(db, entry.id, entry.attempt_number)
+            .await
+            .expect("release the portable entry");
+        if withdrawn {
+            let Released::Canceled(canceled) = released else {
+                panic!("an entry without consent was {released:?}");
+            };
+            assert_eq!(canceled.failure_reason.as_deref(), Some("portable"));
+            assert_eq!(status().await, ("canceled".to_string(), None));
+        } else {
+            assert!(matches!(released, Released::Queued), "{released:?}");
+            assert_eq!(status().await, ("queued".to_string(), None));
+        }
+    }
+    assert!(matches!(
+        merge_queue_ops::release(db, entry.id, entry.attempt_number)
+            .await
+            .expect("release a finished entry"),
+        Released::NotHeld
+    ));
+}
+
 async fn exercise_auto_merge_attempt_contract(
     db: &DatabaseConnection,
     owner: &rg_db::entities::user::Model,
@@ -1742,6 +2006,9 @@ async fn exercise_merge_queue_parent_delete_contract(
         .is_none(),
         "a stale portable live snapshot survived its PR cascade"
     );
+
+    exercise_failing_queue_entry_contract(db, repo_delete_repo_id, actor_id).await;
+    exercise_released_queue_entry_contract(db, repo_delete_repo_id, actor_id).await;
 
     let terminal_pr = portable_merge_queue_pr(db, repo_delete_repo_id, actor_id, 2).await;
     let terminal = rg_db::ops::merge_queue_ops::enqueue(
@@ -2490,23 +2757,42 @@ async fn exercise_release_asset_mutation_contract(
     )
     .await
     .expect("create release for the asset mutation smoke");
+    let model = rg_db::entities::release_asset::ActiveModel {
+        id: NotSet,
+        release_id: Set(release.id),
+        filename: Set("portable.bin".to_string()),
+        size: Set(8),
+        content_type: Set("application/octet-stream".to_string()),
+        download_count: Set(0),
+        uploader_id: Set(Some(actor_id)),
+        created_at: Set(now),
+        sha256: Set(None),
+        attestation: Set(None),
+    };
+    let reserved = rg_db::ops::release_ops::reserve_asset_id(db, model.clone())
+        .await
+        .expect("reserve an id for the file of a release");
+    assert!(
+        rg_db::ops::release_ops::find_asset_by_id(db, reserved)
+            .await
+            .expect("look for the reserved row")
+            .is_none(),
+        "a reserved id lists a file whose bytes are not stored"
+    );
+    let another = rg_db::ops::release_ops::create_asset(db, model.clone())
+        .await
+        .expect("create another asset meanwhile");
+    assert_ne!(another.id, reserved, "a reserved id was given away");
     let asset = rg_db::ops::release_ops::create_asset(
         db,
         rg_db::entities::release_asset::ActiveModel {
-            id: NotSet,
-            release_id: Set(release.id),
-            filename: Set("portable.bin".to_string()),
-            size: Set(8),
-            content_type: Set("application/octet-stream".to_string()),
-            download_count: Set(0),
-            uploader_id: Set(Some(actor_id)),
-            created_at: Set(now),
-            sha256: Set(None),
-            attestation: Set(None),
+            id: Set(reserved),
+            ..model
         },
     )
     .await
     .expect("create release asset for the mutation smoke");
+    assert_eq!(asset.id, reserved);
 
     let envelope = r#"{"payloadType":"application/vnd.in-toto+json"}"#.to_string();
     let signed =
@@ -3101,11 +3387,14 @@ async fn branch_pushes_outlive_accounts_and_go_with_the_repository() {
         message: String::new(),
     };
     for push in admitted {
-        push.before_publish(&[
-            update("ok", &long_ref),
-            update("error", "refs/heads/refused"),
-            update("ok", "refs/tags/v1"),
-        ])
+        push.before_publish(
+            std::path::Path::new("no-branch-is-deleted"),
+            &mut [
+                update("ok", &long_ref),
+                update("error", "refs/heads/refused"),
+                update("ok", "refs/tags/v1"),
+            ],
+        )
         .await
         .expect("record the bot's push");
     }
@@ -3140,13 +3429,15 @@ async fn branch_pushes_outlive_accounts_and_go_with_the_repository() {
         .await
         .expect("erase a repository row");
     assert!(pushes_of(repositories[1]).await.is_empty());
-    rg_db::ops::repo_ops::soft_delete_unless_mirror_syncing(
+    rg_db::ops::repo_ops::soft_delete_with_audit(
         &db,
         repositories[2],
         chrono::Utc::now(),
+        &deletion_line("repo", repositories[2]),
     )
     .await
     .expect("delete a repository");
+    assert_eq!(deletion_lines(&db, "repo", repositories[2]).await, 1);
     assert!(pushes_of(repositories[2]).await.is_empty());
     assert_eq!(pushes_of(repositories[0]).await.len(), 3);
 }
@@ -3480,7 +3771,7 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
         source.id,
         "feature",
         Some(published),
-        |_| std::future::ready(Ok(())),
+        |_| std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands)),
     )
     .await
     .unwrap();
@@ -3500,7 +3791,7 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
     for next in [Some(moved), None, Some(recreated)] {
         let refreshed =
             rg_core::pull_request::refresh_open_heads(&db, source.id, "feature", next, |_| {
-                std::future::ready(Ok(()))
+                std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands))
             })
             .await
             .unwrap();
@@ -3590,7 +3881,7 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
     rg_core::repo::service::invalidate_perm_cache_user(&db, source.id, author.id);
     let resumed =
         rg_core::pull_request::refresh_open_heads(&db, source.id, "feature", Some(winner), |_| {
-            std::future::ready(Ok(()))
+            std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands))
         })
         .await
         .unwrap();
@@ -3633,6 +3924,82 @@ async fn ci_cache_eviction_upsert_is_portable() {
     .expect("create portable cache repository");
 
     exercise_ci_cache_eviction_contract(&db, repo.id).await;
+}
+
+/// The leases of a server that is gone are found by what their tokens begin
+/// with, and a removal by what it ends with: `LIKE`, on every table that has a
+/// lease.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn the_leases_of_a_dead_server_are_released_on_every_backend() {
+    use rg_db::ops::{lease_ops, lfs_object_ops, oci_ops};
+
+    let database_url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    let db = rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 2)
+        .await
+        .expect("connect to test database");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = &suffix[..10];
+    let username = format!("leases{suffix}");
+    let owner = rg_db::ops::user_ops::create_user(
+        &db,
+        &username,
+        &format!("{username}@example.invalid"),
+        "unused",
+        "Lease Smoke",
+    )
+    .await
+    .expect("create the owner");
+    let repo = rg_db::ops::repo_ops::create(
+        &db,
+        namespace_repo(owner.id, None, &format!("leasesrepo{suffix}")),
+    )
+    .await
+    .expect("create the repository");
+    let (dead, alive) = (format!("srv-{suffix}-"), format!("srv-{suffix}0-"));
+    let long_ago = chrono::Utc::now() - chrono::Duration::days(30);
+    let object = |oid: String, token: String| rg_db::entities::lfs_object::ActiveModel {
+        repo_id: Set(repo.id),
+        oid: Set(oid),
+        size: Set(1),
+        uploaded: Set(true),
+        created_at: Set(long_ago),
+        publisher_token: Set(Some(token)),
+        publisher_since: Set(Some(chrono::Utc::now())),
+        last_claimed_at: Set(None),
+        ..Default::default()
+    };
+    let removing = lfs_object_ops::removing_token(&format!("{dead}1"));
+    for (oid, token) in [
+        ("a", format!("{dead}1")),
+        ("b", removing),
+        ("c", format!("{alive}1")),
+    ] {
+        lfs_object_ops::create(&db, object(oid.repeat(64), token))
+            .await
+            .expect("record an LFS object");
+    }
+    for (key, token) in [("dead", &dead), ("alive", &alive)] {
+        oci_ops::bid_for_publication_lease(&db, &format!("{key}/{suffix}"), token, long_ago)
+            .await
+            .expect("lease a registry key");
+    }
+
+    let released = lease_ops::release_of_server(&db, &dead).await.unwrap();
+
+    assert_eq!(released, 3);
+    let mut objects = Vec::new();
+    for oid in ["a", "b", "c"] {
+        let row = lfs_object_ops::find_by_repo_and_oid(&db, repo.id, &oid.repeat(64))
+            .await
+            .unwrap()
+            .unwrap();
+        objects.push((row.uploaded, row.publisher_token.is_some()));
+    }
+    assert_eq!(objects, [(true, false), (false, false), (true, true)]);
 }
 
 /// Push mirrors write their state with single conditional `UPDATE`s —
@@ -4852,6 +5219,8 @@ const NARROW_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
 /// from the migration's own list (card_4ca2a54bcbd1).
 const CASE_SENSITIVE_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
     ("agent_runs", &["trigger_key"]),
+    ("branch_pushes", &["ref_name"]),
+    ("ci_environments", &["name"]),
     ("ci_schedule_ticks", &["cron", "workflow"]),
     ("commit_signing_keys", &["fingerprint"]),
     ("commit_statuses", &["context"]),
@@ -4872,6 +5241,7 @@ const CASE_SENSITIVE_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
     ("packages", &["name", "protocol_name_key"]),
     ("passkey_credentials", &["credential_id"]),
     ("pipeline_concurrency_locks", &["group_name"]),
+    ("pipeline_jobs", &["matrix_group"]),
     (
         "pipelines",
         &[
@@ -4887,6 +5257,7 @@ const CASE_SENSITIVE_MYSQL_COLUMNS: &[(&str, &[&str])] = &[
     ("pull_requests", &["base_branch", "head_branch"]),
     ("releases", &["tag_name", "target_commitish"]),
     ("ssh_keys", &["fingerprint"]),
+    ("teams", &["name"]),
     ("webauthn_ceremony_spend", &["ceremony_id"]),
     ("wiki_pages", &["title"]),
 ];
@@ -4945,10 +5316,8 @@ const FOLDED_UNIQUE_MYSQL_COLUMNS: &[&str] = &[
     // boundary.
     "board_columns.name",
     "boards.name",
-    "ci_environments.name",
     "labels.name",
     "milestones.title",
-    "teams.name",
 ];
 
 /// Git, a file tree, a package client and an identity provider all tell
@@ -5520,6 +5889,182 @@ async fn package_version_yank_concurrent_delete_is_portable() {
     exercise_package_version_yank_contract(&db, repo.id, owner.id, suffix).await;
 }
 
+/// What npm changes about a package is one transaction that owns the package's
+/// row, and so does everything else that changes what clients are told about it.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn npm_package_changes_are_serialized_and_whole() {
+    use rg_core::package_registry::{
+        change_npm_package, service, NpmDeprecation, NpmPackage, NpmPackageChanges,
+        PackageArtifact, PackageStorage, PublishInfo,
+    };
+
+    let database_url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    let db = rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 8)
+        .await
+        .expect("connect to test database");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = &suffix[..10];
+    let owner_name = format!("npmchange{suffix}");
+    let owner = rg_db::ops::user_ops::create_user(
+        &db,
+        &owner_name,
+        &format!("{owner_name}@example.invalid"),
+        "unused",
+        "Npm Change Smoke",
+    )
+    .await
+    .expect("create the package owner");
+    let repo_name = format!("npmchangerepo{suffix}");
+    let repo = rg_db::ops::repo_ops::create(&db, namespace_repo(owner.id, None, &repo_name))
+        .await
+        .expect("create the package repository");
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let storage = PackageStorage::new(directory.path());
+    let publish = |version: &str| {
+        let info = PublishInfo {
+            owner: owner_name.clone(),
+            repo: repo_name.clone(),
+            package_type: "npm".into(),
+            name: "smoke".into(),
+            version: version.into(),
+            semver: Some(version.into()),
+            metadata: None,
+            description: None,
+            homepage: None,
+            repository_url: None,
+            author_id: owner.id,
+            npm_dist_tag: Some("latest".into()),
+            files: vec![(
+                format!("smoke-{version}.tgz"),
+                PackageArtifact::from_bytes(version.as_bytes()),
+            )],
+        };
+        let (db, storage, root) = (&db, &storage, directory.path());
+        async move { service::publish(db, storage, root, info, &Default::default()).await }
+    };
+    for version in ["1.0.0", "2.0.0"] {
+        publish(version).await.expect("publish a version");
+    }
+
+    let at = (owner_name.as_str(), repo_name.as_str(), "smoke");
+    let read = || async {
+        let package = NpmPackage::load(&db, at.0, at.1, at.2)
+            .await
+            .expect("read the package");
+        let revision = package.revision(at.0, at.1, at.2).expect("name its state");
+        (package, revision)
+    };
+    let deprecate = |package: &NpmPackage, message: &str| {
+        package
+            .versions
+            .iter()
+            .map(|version| NpmDeprecation {
+                version_id: version.id,
+                version: version.version.clone(),
+                message: message.into(),
+                metadata: format!("{{\"deprecated\":\"{message}\"}}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // One revision, two changes: the second is told that the package is not as
+    // it has read it.
+    let (_, revision) = read().await;
+    let change = |message: &'static str| {
+        change_npm_package(&db, at, Some(&revision), move |package| {
+            Ok(NpmPackageChanges {
+                deprecations: deprecate(package, message),
+                ..Default::default()
+            })
+        })
+    };
+    let (one, other) = tokio::join!(change("one"), change("other"));
+    let refused = match (one, other) {
+        (Ok(_), Err(refused)) | (Err(refused), Ok(_)) => refused,
+        (one, other) => panic!("{:?}, {:?}", one.err(), other.err()),
+    };
+    assert!(
+        refused.downcast_ref::<rg_core::error::Conflict>().is_some(),
+        "{refused:#}"
+    );
+
+    // The last step fails after the others were written.
+    let (_, before) = read().await;
+    let failed = change_npm_package(&db, at, Some(&before), |package| {
+        let mut gone = package.versions[0].clone();
+        gone.id = i64::MAX;
+        Ok(NpmPackageChanges {
+            deprecations: deprecate(package, "never"),
+            dist_tags: vec![("next".into(), "1.0.0".into())],
+            withdrawn: vec![package.versions[0].clone(), gone],
+        })
+    })
+    .await;
+    assert!(failed.is_err());
+    assert_eq!(read().await.1, before);
+
+    // Whoever changes the package waits for the owner of its row.
+    let package_id = {
+        let registry = rg_db::ops::package_registry_ops::find_by_repo_and_type(&db, repo.id, "npm")
+            .await
+            .expect("look the registry up")
+            .expect("the registry exists");
+        rg_db::ops::package_ops::find_by_registry_and_name(&db, registry.id, "smoke")
+            .await
+            .expect("look the package up")
+            .expect("the package exists")
+            .id
+    };
+    let finished = std::sync::Mutex::new(Vec::new());
+    let holder = async {
+        let transaction = db.begin().await.expect("open the holding transaction");
+        rg_db::ops::package_ops::lock(&transaction, package_id)
+            .await
+            .expect("take the package row");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let early = finished.lock().unwrap().clone();
+        transaction.commit().await.expect("let the package go");
+        assert!(early.is_empty(), "did not wait: {early:?}");
+    };
+    tokio::join!(
+        holder,
+        after_the_holder(&finished, "publish", async {
+            publish("3.0.0").await.map(|_| ())
+        }),
+        after_the_holder(
+            &finished,
+            "yank",
+            service::yank_version(&db, at.0, at.1, "npm", at.2, "1.0.0".into(), true),
+        ),
+        after_the_holder(
+            &finished,
+            "tag",
+            service::set_npm_dist_tag(&db, at.0, at.1, at.2, "next", "2.0.0"),
+        ),
+    );
+    let (package, _) = read().await;
+    assert_eq!(package.dist_tags["latest"], "3.0.0");
+    assert_eq!(package.dist_tags["next"], "2.0.0");
+    assert!(package.version("1.0.0").is_none());
+}
+
+/// Start `work` once the holder has the package, and note when it is through.
+async fn after_the_holder(
+    finished: &std::sync::Mutex<Vec<&'static str>>,
+    what: &'static str,
+    work: impl std::future::Future<Output = anyhow::Result<()>>,
+) {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    work.await
+        .unwrap_or_else(|error| panic!("{what}: {error:#}"));
+    finished.lock().unwrap().push(what);
+}
+
 #[tokio::test]
 #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
 async fn release_asset_mutations_are_portable() {
@@ -5949,9 +6494,50 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             .expect("ask who waits"),
         std::collections::HashMap::from([(rows[1].id, rows[0].id)])
     );
+    // The first is at work on a runner, which has to stop it before the second
+    // begins (card_61894acf4908).
+    let (runner, _token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        other_repo.id,
+        "deploys",
+        "[]",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("register a runner");
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'running', runner_id = {} WHERE id = {}",
+        runner.id, queue[0].1
+    ))
+    .await
+    .expect("start the first job");
     rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, rows[0].id)
         .await
-        .expect("free the group");
+        .expect("cancel the first");
+    assert_eq!(offered().await, None, "the first is still being stopped");
+    assert_eq!(
+        rg_db::ops::pipeline_concurrency_ops::waits_for(&db, &rows)
+            .await
+            .expect("ask who waits"),
+        std::collections::HashMap::from([(rows[1].id, rows[0].id)])
+    );
+    let stopped = rg_db::ops::pipeline_ops::get_job(&db, queue[0].1)
+        .await
+        .expect("read the first job")
+        .expect("the first job exists");
+    rg_db::ops::pipeline_ops::finish_runner_job(
+        &db,
+        runner.id,
+        &stopped,
+        "failed",
+        Some(-1),
+        None,
+        None,
+    )
+    .await
+    .expect("report the end of the first job");
     assert_eq!(offered().await, Some(queue[1].1), "the second has its turn");
     let tx = db.begin().await.expect("begin a trigger");
     rg_db::ops::pipeline_ops::acquire_pipeline_concurrency_lock(&tx, other_repo.id, "queue")
@@ -6304,7 +6890,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         repo.id,
         "feature",
         Some(refreshed_pr_head),
-        |_| std::future::ready(Ok(())),
+        |_| std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands)),
     )
     .await
     .expect("CAS-refresh the PR head");
@@ -6335,7 +6921,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         "the losing writer must not roll the PR head back"
     );
     let deleted = rg_core::pull_request::refresh_open_heads(&db, repo.id, "feature", None, |_| {
-        std::future::ready(Ok(()))
+        std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands))
     })
     .await
     .expect("clear the PR head for a deleted branch");
@@ -6346,7 +6932,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         repo.id,
         "feature",
         Some(recreated_pr_head),
-        |_| std::future::ready(Ok(())),
+        |_| std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands)),
     )
     .await
     .expect("restore the PR head after branch recreation");
@@ -6842,6 +7428,21 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .await
     .expect("update smoke-test milestone")
     .expect("smoke-test milestone still exists");
+    assert!(milestone.state_changed, "this update closed it");
+    let milestone = rg_db::ops::milestone_ops::update(
+        &db,
+        milestone.milestone.id,
+        None,
+        None,
+        Some("closed".to_string()),
+        None,
+        chrono::Utc::now(),
+    )
+    .await
+    .expect("close the smoke-test milestone again")
+    .expect("smoke-test milestone still exists");
+    assert!(!milestone.state_changed, "it was closed already");
+    let milestone = milestone.milestone;
     assert_eq!(milestone.state, "closed");
     assert_eq!(
         milestone.description.as_deref(),
@@ -7673,7 +8274,6 @@ async fn neighbouring_issue_relabels_all_land() {
                     None,
                     None,
                     None,
-                    None,
                 )
                 .await
                 .map_err(|error| format!("issue {number}, round {round}: {error:#}"))?;
@@ -7976,6 +8576,84 @@ async fn pipeline_job_steps_are_portable() {
         rerun.outputs, None,
         "the outputs of the previous run are not the next run's"
     );
+
+    // card_b83c129ccf81: the end of a job ends its steps, and a report that
+    // crosses it waits and then finds no running job to write under.
+    let canceled = rg_db::ops::pipeline_ops::create_job(
+        &db,
+        stage.id,
+        "canceled",
+        "echo flat",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    pipeline_step_ops::create_job_steps(
+        &db,
+        canceled.id,
+        r#"[{"name":"One","run":"echo one"},{"name":"Two","run":"echo two"}]"#,
+        &["One".into(), "Two".into()],
+    )
+    .await
+    .unwrap();
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(&db, canceled.id, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        pipeline_step_ops::report_job_step(&db, canceled.id, &report(1, "running"))
+            .await
+            .unwrap()
+    );
+    let ending = db.begin().await.unwrap();
+    assert!(rg_db::ops::pipeline_ops::settle_job_if_active(
+        &ending,
+        canceled.id,
+        "canceled",
+        None,
+        None,
+        Some(chrono::Utc::now().naive_utc()),
+    )
+    .await
+    .unwrap());
+    let mut late = {
+        let (db, job_id) = (db.clone(), canceled.id);
+        tokio::spawn(async move {
+            let report = StepReport {
+                number: 2,
+                status: "running",
+                conclusion: None,
+                exit_code: None,
+                log: None,
+            };
+            pipeline_step_ops::report_job_step(&db, job_id, &report)
+                .await
+                .unwrap()
+        })
+    };
+    assert_probe_stays_blocked(&mut late, "a step was reported past the end of its job").await;
+    ending.commit().await.unwrap();
+    assert!(!late.await.unwrap(), "a canceled job took a step report");
+    let steps = pipeline_step_ops::list_step_summaries(&db, &[canceled.id])
+        .await
+        .unwrap();
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| (step.status.as_str(), step.finished_at.is_some()))
+            .collect::<Vec<_>>(),
+        [("cancelled", true), ("skipped", false)]
+    );
 }
 
 /// card_d97de416d0b0: the variants of a matrix job on a real backend — the
@@ -8069,11 +8747,14 @@ async fn pipeline_matrix_variants_are_portable() {
     assert!(pipeline_ops::start_job_if_active(&db, variants[0], None)
         .await
         .unwrap());
+    let started = pipeline_ops::get_job(&db, variants[0])
+        .await
+        .unwrap()
+        .unwrap();
     pipeline_ops::finish_runner_job(
         &db,
         runner.id,
-        variants[0],
-        first.id,
+        &started,
         "failed",
         Some(1),
         None,
@@ -8163,7 +8844,11 @@ async fn pipeline_matrix_variants_are_portable() {
         })
         .await
         .unwrap();
-        assert_eq!(expanded, expected, "one caller takes the placeholder");
+        assert_eq!(
+            (expanded.taken, expanded.finished),
+            (expected, None),
+            "one caller takes the placeholder, and its variant is still to run"
+        );
     }
     assert!(pipeline_ops::get_job(&db, placeholder)
         .await
@@ -8478,6 +9163,7 @@ async fn local_numbers_are_unique_under_concurrency_and_never_reused_after_delet
         &repository,
         newest,
         owner.id,
+        None,
     )
     .await
     .expect("delete the newest pull request");
@@ -8846,6 +9532,491 @@ async fn agent_run_launch_writes_are_race_free() {
     .unwrap());
 }
 
+/// Handing an agent run's job out, taking it back from a runner and ending the
+/// run lock the same rows: the run, then its pipeline, then the job
+/// (card_056a2d510411). A transaction that held the job while it waited for the
+/// run or for the pipeline met the end of the run coming the other way, and the
+/// server could only kill one of the two.
+///
+/// Each crossing is held open on a second connection, and the job is asked for
+/// on a third: whoever waits for what comes before the job does not hold it.
+/// Whoever wins, a run that ended leaves no job to run and no token that works.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn an_agent_run_and_its_job_are_locked_in_one_order() {
+    use rg_core::agent::{job::hand_out, profile, run::end_run_in};
+    use rg_db::entities::{access_token, agent_run, agent_run_attempt, pipeline, pipeline_job};
+    use rg_db::ops::{agent_run_ops, pipeline_ops, runner_ops};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const KEY: &str = "agent-lock-order-smoke";
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 6)
+        .await
+        .unwrap();
+    rg_db::run_migrations(&db).await.unwrap();
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = &suffix[..10];
+    let username = format!("lockowner{suffix}");
+    let owner = rg_db::ops::user_ops::create_user(
+        &db,
+        &username,
+        &format!("{username}@example.invalid"),
+        "unused",
+        "Agent Lock Order Smoke",
+    )
+    .await
+    .unwrap();
+    let repo = rg_db::ops::repo_ops::create(
+        &db,
+        namespace_repo(owner.id, None, &format!("lockrepo{suffix}")),
+    )
+    .await
+    .unwrap();
+    let bot = rg_core::user::bots::create_bot(
+        &db,
+        rg_core::user::service::LdapDirectories {
+            encryption_key: KEY,
+            transport_policy: &Default::default(),
+        },
+        owner.id,
+        &format!("lockbot{suffix}"),
+        None,
+    )
+    .await
+    .unwrap();
+    profile::save(
+        &db,
+        &rg_core::auth::encryption::derive_key(KEY),
+        &bot,
+        profile::ProfileUpdate {
+            enabled: true,
+            preset: "custom".to_string(),
+            image: Some("ghcr.io/acme/agent:1".to_string()),
+            command: Some("run-agent".to_string()),
+            runner_tags: None,
+            model_key: profile::ModelKey::Set("sk-smoke-0123456789".to_string()),
+            timeout_secs: None,
+            max_runs_per_day: None,
+            max_iterations: None,
+            egress_allow: Vec::new(),
+            repository_ids: vec![repo.id],
+        },
+    )
+    .await
+    .unwrap();
+    let (runner, _) = runner_ops::register_runner(&db, repo.id, "locks", "[]", None, None, None)
+        .await
+        .unwrap();
+
+    // A run as `enqueue_agent_run` leaves it: queued, its job waiting for a
+    // runner.
+    let queue_run = |name: &'static str| {
+        let db = db.clone();
+        let (repo_id, owner_id, bot_id) = (repo.id, owner.id, bot.id);
+        let trigger_key = format!("{name}:{suffix}");
+        async move {
+            let run = agent_run::ActiveModel {
+                bot_id: Set(bot_id),
+                repository_id: Set(repo_id),
+                iteration: Set(1),
+                triggered_by: Set(owner_id),
+                trigger_key: Set(trigger_key),
+                status: Set("queued".to_string()),
+                active: Set(Some(true)),
+                created_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            let attempt = agent_run_attempt::ActiveModel {
+                run_id: Set(run.id),
+                attempt: Set(1),
+                created_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            let pipeline = pipeline_ops::create_pipeline(
+                &db,
+                repo_id,
+                "0000000000000000000000000000000000000000",
+                "refs/heads/main",
+                "agent_run",
+                Some(owner_id),
+            )
+            .await
+            .unwrap();
+            let stage = pipeline_ops::create_stage(&db, pipeline.id, "agent", 0)
+                .await
+                .unwrap();
+            let job = pipeline_ops::create_job(
+                &db, stage.id, "agent", "echo", None, None, None, None, None, None, false, None,
+                None, None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                agent_run_ops::link_attempt_pipeline(&db, attempt.id, pipeline.id)
+                    .await
+                    .unwrap()
+            );
+            (run, attempt, pipeline, job)
+        }
+    };
+    let token_of = |pipeline: pipeline::Model| {
+        let db = db.clone();
+        async move {
+            rg_core::agent::job::job_credentials(&db, KEY, Some("https://forge.example"), &pipeline)
+                .await
+                .unwrap()
+                .expect("an agent run's pipeline")
+                .expect("a run that is handed out")
+                .token
+        }
+    };
+    let ended_whole = |crossing: &'static str, run_id: i64, attempt_id: i64, job_id: i64| {
+        let db = db.clone();
+        async move {
+            let run = agent_run::Entity::find_by_id(run_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            let job = pipeline_ops::get_job(&db, job_id).await.unwrap().unwrap();
+            assert_eq!(
+                (run.status.as_str(), run.active, job.status.as_str()),
+                ("cancelled", None, "canceled"),
+                "{crossing}"
+            );
+            let token = access_token::Entity::find()
+                .filter(access_token::Column::AgentRunAttemptId.eq(attempt_id))
+                .one(&db)
+                .await
+                .unwrap();
+            assert!(token.is_none(), "{crossing}: a token outlived its run");
+        }
+    };
+
+    // The end of the run is under way, and the job is wanted by another.
+    for crossing in ["handed out", "handed back", "given up as lost"] {
+        let (run, attempt, pipeline, job) = queue_run(crossing).await;
+        let token = token_of(pipeline.clone()).await;
+        let ending = db.begin().await.unwrap();
+        if crossing == "handed out" {
+            agent_run::Entity::find_by_id(run.id)
+                .lock_exclusive()
+                .one(&ending)
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            assert!(pipeline_ops::assign_job_with_mask_snapshot(
+                &db,
+                job.id,
+                runner.id,
+                "mask",
+                Some(&*hand_out(token.clone())),
+            )
+            .await
+            .unwrap());
+            let assigned = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+            assert!(
+                pipeline_ops::start_runner_job(&db, &assigned, chrono::Utc::now().naive_utc())
+                    .await
+                    .unwrap()
+            );
+            pipeline::Entity::find_by_id(pipeline.id)
+                .lock_exclusive()
+                .one(&ending)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let mut wanted = {
+            let (db, job_id, runner_id) = (db.clone(), job.id, runner.id);
+            tokio::spawn(async move {
+                match crossing {
+                    "handed out" => {
+                        pipeline_ops::assign_job_with_mask_snapshot(
+                            &db,
+                            job_id,
+                            runner_id,
+                            "mask",
+                            Some(&*hand_out(token)),
+                        )
+                        .await
+                    }
+                    "handed back" => pipeline_ops::hand_back_active_job(&db, job_id).await,
+                    _ => runner_ops::retire_unreachable_runner(&db, runner_id)
+                        .await
+                        .map(|handed_back| handed_back > 0),
+                }
+            })
+        };
+        assert_probe_stays_blocked(&mut wanted, crossing).await;
+        let free = tokio::time::timeout(Duration::from_secs(5), async {
+            let asking = db.begin().await.unwrap();
+            pipeline_job::Entity::find_by_id(job.id)
+                .lock_exclusive()
+                .one(&asking)
+                .await
+                .unwrap()
+                .unwrap();
+            asking.rollback().await.unwrap();
+        })
+        .await;
+        assert!(
+            free.is_ok(),
+            "{crossing}: the job is locked by a transaction that still waits for its run or pipeline"
+        );
+        assert!(end_run_in(&ending, run.id, "cancelled", "unassigned")
+            .await
+            .unwrap()
+            .is_some());
+        ending.commit().await.unwrap();
+        assert!(
+            !wanted.await.unwrap().unwrap(),
+            "{crossing}: the job of a run that ended went out again"
+        );
+        ended_whole(crossing, run.id, attempt.id, job.id).await;
+    }
+
+    // The other way round: the hand-out is under way, and the end of the run
+    // waits for it and takes back what it gave.
+    let crossing = "ended while handed out";
+    let (run, attempt, pipeline, job) = queue_run(crossing).await;
+    let (stored, go_on) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let paused: Box<pipeline_ops::HandOutFn> = {
+        let store = Arc::new(hand_out(token_of(pipeline).await));
+        let (stored, go_on) = (stored.clone(), go_on.clone());
+        Box::new(move |tx| {
+            let (store, stored, go_on) = (store.clone(), stored.clone(), go_on.clone());
+            Box::pin(async move {
+                store(tx).await?;
+                stored.notify_one();
+                go_on.notified().await;
+                Ok(())
+            })
+        })
+    };
+    let handing_out = {
+        let (db, job_id, runner_id) = (db.clone(), job.id, runner.id);
+        tokio::spawn(async move {
+            pipeline_ops::assign_job_with_mask_snapshot(
+                &db,
+                job_id,
+                runner_id,
+                "mask",
+                Some(&*paused),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), stored.notified())
+        .await
+        .expect("the hand-out stored its token");
+    let mut ending = {
+        let (db, run_id) = (db.clone(), run.id);
+        tokio::spawn(async move {
+            let tx = db.begin().await.unwrap();
+            let ended = end_run_in(&tx, run_id, "cancelled", "unassigned").await;
+            tx.commit().await.unwrap();
+            ended.map(|ended| ended.is_some())
+        })
+    };
+    assert_probe_stays_blocked(&mut ending, crossing).await;
+    go_on.notify_one();
+    assert!(
+        handing_out.await.unwrap().unwrap(),
+        "the job was handed out"
+    );
+    assert!(ending.await.unwrap().unwrap(), "the run was ended");
+    ended_whole(crossing, run.id, attempt.id, job.id).await;
+
+    a_runner_is_locked_after_its_jobs(&db, repo.id).await;
+}
+
+/// The other half of the order: the pipelines by id, the jobs by id, then the
+/// runner. A heartbeat took the runner before its jobs, and taking the work of a
+/// runner back took a second pipeline while it held the first one's job.
+///
+/// Whoever waits for a row holds none that comes after it, which a lock that
+/// does not wait shows.
+async fn a_runner_is_locked_after_its_jobs(db: &rg_db::DatabaseConnection, repo_id: i64) {
+    use rg_db::entities::{pipeline, pipeline_job, runner};
+    use rg_db::ops::{pipeline_ops, runner_ops};
+    use sea_orm::sea_query::{LockBehavior, LockType};
+
+    /// `row` can be locked right now.
+    macro_rules! assert_free {
+        ($entity:ident, $id:expr, $what:expr) => {{
+            let asking = db.begin().await.unwrap();
+            let locked = $entity::Entity::find_by_id($id)
+                .lock_with_behavior(LockType::Update, LockBehavior::Nowait)
+                .one(&asking)
+                .await;
+            asking.rollback().await.unwrap();
+            assert!(matches!(locked, Ok(Some(_))), "{}: {locked:?}", $what);
+        }};
+    }
+    /// Lock the row in a transaction of its own and keep it.
+    macro_rules! hold {
+        ($entity:ident, $id:expr) => {{
+            let holding = db.begin().await.unwrap();
+            $entity::Entity::find_by_id($id)
+                .lock_exclusive()
+                .one(&holding)
+                .await
+                .unwrap()
+                .unwrap();
+            holding
+        }};
+    }
+    // Two jobs of a runner of their own, the first in the pipeline with the
+    // higher id.
+    let two_jobs = |name: String, first_trigger: &'static str| async move {
+        let (runner, _) = runner_ops::register_runner(db, repo_id, &name, "[]", None, None, None)
+            .await
+            .unwrap();
+        let mut stages = Vec::new();
+        for trigger in ["agent_run", first_trigger] {
+            let pipeline = pipeline_ops::create_pipeline(
+                db,
+                repo_id,
+                "0000000000000000000000000000000000000000",
+                "refs/heads/main",
+                trigger,
+                None,
+            )
+            .await
+            .unwrap();
+            stages.push(
+                pipeline_ops::create_stage(db, pipeline.id, "work", 0)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut jobs = Vec::new();
+        for stage in stages.iter().rev() {
+            let job = pipeline_ops::create_job(
+                db, stage.id, "work", "echo", None, None, None, None, None, None, false, None,
+                None, None,
+            )
+            .await
+            .unwrap();
+            assert!(pipeline_ops::assign_job(db, job.id, runner.id)
+                .await
+                .unwrap());
+            jobs.push(job.id);
+        }
+        // The jobs by id, and the pipeline of each.
+        let pipelines = [stages[1].pipeline_id, stages[0].pipeline_id];
+        (runner.id, [jobs[0], jobs[1]], pipelines)
+    };
+    let start = |job_id: i64| async move {
+        let job = pipeline_ops::get_job(db, job_id).await.unwrap().unwrap();
+        assert!(
+            pipeline_ops::start_runner_job(db, &job, chrono::Utc::now().naive_utc())
+                .await
+                .unwrap()
+        );
+    };
+
+    for says_what_it_holds in [true, false] {
+        let crossing = format!("heartbeat, naming its jobs: {says_what_it_holds}");
+        let name = format!("beats-{says_what_it_holds}");
+        let (runner_id, jobs, _) = two_jobs(name, "push").await;
+        for job_id in jobs {
+            start(job_id).await;
+        }
+        let holding = hold!(pipeline_job, jobs[0]);
+        let mut beating = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                if says_what_it_holds {
+                    let held = [(jobs[1], None), (jobs[0], None)];
+                    runner_ops::update_heartbeat_of_held_jobs(&db, runner_id, &held).await
+                } else {
+                    runner_ops::update_heartbeat(&db, runner_id).await
+                }
+            })
+        };
+        assert_probe_stays_blocked(&mut beating, &crossing).await;
+        assert_free!(runner, runner_id, format!("{crossing}: the runner"));
+        assert_free!(pipeline_job, jobs[1], format!("{crossing}: the later job"));
+        holding.rollback().await.unwrap();
+        beating.await.unwrap().expect("the heartbeat landed");
+    }
+
+    for operation in ["stop", "deregister", "retire"] {
+        for held in ["a pipeline", "a job"] {
+            let crossing = format!("{operation} while {held} is held");
+            // Agent runs both, or a job that goes back to the queue before one.
+            let first_trigger = if held == "a pipeline" {
+                "agent_run"
+            } else {
+                "push"
+            };
+            let name = format!("{operation}-{}", held.replace(' ', "-"));
+            let (runner_id, jobs, pipelines) = two_jobs(name, first_trigger).await;
+            start(jobs[1]).await;
+            let holding = if held == "a pipeline" {
+                hold!(pipeline, pipelines[1])
+            } else {
+                hold!(pipeline_job, jobs[0])
+            };
+            let mut taking_back = {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    match operation {
+                        "stop" => runner_ops::stop_runner(&db, runner_id).await,
+                        "deregister" => runner_ops::deregister_runner(&db, runner_id).await,
+                        _ => runner_ops::retire_unreachable_runner(&db, runner_id)
+                            .await
+                            .map(|_| true),
+                    }
+                })
+            };
+            assert_probe_stays_blocked(&mut taking_back, &crossing).await;
+            assert_free!(runner, runner_id, format!("{crossing}: the runner"));
+            assert_free!(pipeline_job, jobs[1], format!("{crossing}: the later job"));
+            if held == "a pipeline" {
+                assert_free!(
+                    pipeline,
+                    pipelines[0],
+                    format!("{crossing}: the later pipeline")
+                );
+                assert_free!(pipeline_job, jobs[0], format!("{crossing}: the first job"));
+            }
+            holding.rollback().await.unwrap();
+            assert!(taking_back.await.unwrap().unwrap(), "{crossing}");
+            let first = pipeline_ops::get_job(db, jobs[0]).await.unwrap().unwrap();
+            assert_eq!(
+                first.status,
+                if held == "a pipeline" {
+                    "failed"
+                } else {
+                    "pending"
+                },
+                "{crossing}"
+            );
+            let agent = pipeline_ops::get_pipeline(db, pipelines[1])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(agent.status, "failed", "{crossing}");
+        }
+    }
+}
+
 /// A free file lock says that the server which held it is gone, not that the
 /// database is done with the last `COMMIT` it was sent. An ordinary read does
 /// not wait for that on either server.
@@ -8863,4 +10034,161 @@ async fn recovery_waits_for_a_commit_under_way() {
     commit_in_flight::package_rows_wait_for_the_address(&db).await;
     commit_in_flight::images_wait_for_the_address(&db).await;
     commit_in_flight::a_publication_is_not_taken_back(&db).await;
+}
+
+/// card_8bd15249545e: one query, one answer, whichever database is underneath.
+///
+/// Words are joined by AND in any order, quotes ask for a phrase, and the case
+/// of a letter means nothing in any alphabet. SQLite read the whole query as a
+/// phrase, MySQL joined the words by OR and could not find `is` at all, and
+/// `иван` did not find `Иван` among pull requests and users on SQLite.
+async fn exercise_search_semantics(db: &DatabaseConnection) {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = &suffix[..10];
+    let owner_name = format!("search{suffix}");
+    let owner = rg_db::ops::user_ops::create_user(
+        db,
+        &owner_name,
+        &format!("{owner_name}@example.invalid"),
+        "unused",
+        &format!("Иван Петров{suffix}"),
+    )
+    .await
+    .expect("create search owner");
+    let repo_name = format!("searchrepo{suffix}");
+    let repo = rg_db::ops::repo_ops::create(db, namespace_repo(owner.id, None, &repo_name))
+        .await
+        .expect("create search repository");
+    for (title, body) in [
+        ("Crash on login page", "It goes wrong after the password."),
+        ("Login form is fine", "No crash here, жалоб на вход нет."),
+        (
+            "Иван не может войти",
+            "See snake_case in the login-page helper.",
+        ),
+    ] {
+        rg_core::issue::service::create_issue(
+            db,
+            repo.id,
+            owner.id,
+            title.to_string(),
+            Some(body.to_string()),
+            None,
+            None,
+        )
+        .await
+        .expect("create issue");
+    }
+    let pull = portable_merge_queue_pr(db, repo.id, owner.id, 9).await;
+    rg_db::entities::pull_request::ActiveModel {
+        id: Set(pull.id),
+        title: Set("Исправить Вход в форму".to_string()),
+        ..Default::default()
+    }
+    .update(db)
+    .await
+    .expect("title the pull request");
+    let owner_id = owner.id;
+
+    let found = |search_type: &'static str, query: String| async move {
+        let (results, total) =
+            rg_core::search::service::search(db, &query, search_type, Some(owner_id), 1, 50)
+                .await
+                .unwrap_or_else(|error| panic!("{search_type} {query:?}: {error:#}"));
+        assert_eq!(total, results.len() as i64, "{search_type} {query:?}");
+        let mut numbers: Vec<i64> = results.iter().filter_map(|result| result.number).collect();
+        numbers.sort_unstable();
+        (numbers, results.len())
+    };
+    let here = format!("repo:{owner_name}/{repo_name}");
+    let mut wrong = Vec::new();
+    for (query, expected) in [
+        ("login crash", vec![1, 2]),
+        ("LOGIN Crash", vec![1, 2]),
+        ("absent login", vec![]),
+        ("\"login page\"", vec![1, 3]),
+        ("\"page login\"", vec![]),
+        ("\"login page\" crash", vec![1]),
+        ("login-page", vec![1, 3]),
+        ("snake_case", vec![3]),
+        ("иван", vec![3]),
+        ("ВОЙТИ иВАН", vec![3]),
+        // Too short, or too common, for MySQL to keep in its index.
+        ("is login", vec![2]),
+        ("не", vec![3]),
+        ("\"login form is\"", vec![2]),
+        // A word with no letter in it says nothing about the text.
+        ("login ++", vec![1, 2, 3]),
+        ("++", vec![]),
+    ] {
+        let (numbers, _) = found("issues", format!("{query} {here}")).await;
+        if numbers != expected {
+            wrong.push(format!("issues {query:?}: {numbers:?}, not {expected:?}"));
+        }
+    }
+    for (query, expected) in [
+        ("вход исправить", vec![9]),
+        ("\"ИСПРАВИТЬ вход\"", vec![9]),
+        ("\"вход исправить\"", vec![]),
+        ("вход absent", vec![]),
+        ("[и]", vec![]),
+        ("*", vec![]),
+    ] {
+        let (numbers, _) = found("pulls", format!("{query} {here}")).await;
+        if numbers != expected {
+            wrong.push(format!("pulls {query:?}: {numbers:?}, not {expected:?}"));
+        }
+    }
+    for (query, expected) in [
+        (format!("иван ПЕТРОВ{suffix}"), 1),
+        (format!("{} петров{suffix}", owner_name.to_uppercase()), 1),
+        // A name nobody has. Not «пётр»: MySQL reads `ё` as `е` and finds that
+        // in «Петров».
+        (format!("павел петров{suffix}"), 0),
+    ] {
+        let (_, count) = found("users", query.clone()).await;
+        if count != expected {
+            wrong.push(format!("users {query:?}: {count}, not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let endless = (0..200).map(|n| format!("w{n} ")).collect::<String>();
+    for search_type in ["issues", "users", "all"] {
+        let error = rg_core::search::service::search(db, &endless, search_type, None, 1, 20)
+            .await
+            .expect_err("two hundred words are not a search");
+        assert!(
+            error
+                .downcast_ref::<rg_core::error::InvalidRequest>()
+                .is_some(),
+            "{search_type}: {error:#}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn search_reads_a_query_the_same_on_a_server_database() {
+    let database_url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    let db = rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+        .await
+        .expect("connect to test database");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+    exercise_search_semantics(&db).await;
+}
+
+#[tokio::test]
+async fn search_reads_a_query_the_same_on_sqlite() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("search.db").display()
+    );
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+        .await
+        .expect("connect to SQLite");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+    exercise_search_semantics(&db).await;
 }

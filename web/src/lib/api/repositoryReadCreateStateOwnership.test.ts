@@ -105,7 +105,8 @@ describe('repository read and create state ownership', () => {
 		await settle();
 		expect(navigation.goto).toHaveBeenLastCalledWith('/alice/demo/blob/src/lib.rs?ref=main');
 
-		for (const destination of ['branches', 'tags', 'new']) {
+		// A new file goes to the branch being read.
+		for (const destination of ['branches', 'tags', 'new?ref=main']) {
 			const link = element<HTMLAnchorElement>(rendered.container, `.repo-toolbar a[href="/alice/demo/${destination}"]`);
 			expect(link.getAttribute('role')).not.toBe('tab');
 		}

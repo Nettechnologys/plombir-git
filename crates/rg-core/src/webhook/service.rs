@@ -49,7 +49,7 @@ pub struct CreateWebhookRequest {
     pub secret: Option<String>,
     pub active: Option<bool>,
     /// Subscription list; every entry must be one of [`WEBHOOK_EVENTS`]
-    /// (e.g. `["push", "issue.opened"]`).
+    /// (e.g. `["push", "issue.opened"]`), and there has to be one.
     pub events: Vec<String>,
 }
 
@@ -312,10 +312,19 @@ pub fn is_known_event(event: &str) -> bool {
 /// produce a subscription entry that can never be matched — the same silent
 /// dead end by a different route.
 ///
+/// An empty list is refused for the same reason: the hook would look configured
+/// and never fire. `active: false` is how a hook is silenced.
+///
 /// A repeated name is kept once. Repetition subscribes to nothing more, and
 /// without it the stored value is bounded by the canon: every declared event
 /// once, which the `TEXT` column holds on every backend.
 fn encode_subscriptions(events: &[String]) -> Result<String> {
+    if events.is_empty() {
+        return Err(crate::error::invalid_request(format!(
+            "a webhook needs at least one event; this server delivers: {}",
+            WEBHOOK_EVENTS.join(", ")
+        )));
+    }
     let mut subscribed: Vec<&str> = Vec::with_capacity(events.len().min(WEBHOOK_EVENTS.len()));
     for event in events {
         if !is_known_event(event) {
@@ -1775,10 +1784,11 @@ mod event_vocabulary_tests {
             "the refusal has to name what is on offer: {message}"
         );
 
-        // Not the caller's fault, and not refused: an empty list is a hook that
-        // is registered and subscribed to nothing, which the API has always
-        // allowed.
-        assert_eq!(encode_subscriptions(&[]).expect("empty list"), "");
+        // Subscribed to nothing, it would be just as silent.
+        let error = encode_subscriptions(&[]).expect_err("a hook without events");
+        assert!(error
+            .downcast_ref::<crate::error::InvalidRequest>()
+            .is_some());
     }
 
     #[test]

@@ -109,3 +109,260 @@ async fn chunk_ranges_count_unicode_characters_and_split_large_uploads() {
     assert_eq!(slice.content.as_deref(), Some("ééé\n終"));
     assert_eq!(slice.total_length, Some(40_002));
 }
+
+/// The whole log, read in small slices: a slice that depended on where the
+/// parts of the log are stored would not add up.
+async fn whole_log(db: &rg_db::DatabaseConnection, id: i64) -> String {
+    log_in_slices(db, id, 37).await
+}
+
+async fn log_in_slices(db: &rg_db::DatabaseConnection, id: i64, characters: i64) -> String {
+    let mut log = String::new();
+    let mut offset = 0;
+    loop {
+        let slice = rg_db::ops::pipeline_ops::get_job_log_slice(db, id, offset, characters)
+            .await
+            .unwrap()
+            .unwrap();
+        let content = slice.content.unwrap_or_default();
+        if content.is_empty() {
+            assert_eq!(slice.total_length, Some(offset));
+            return log;
+        }
+        offset += i64::try_from(content.chars().count()).unwrap();
+        log.push_str(&content);
+    }
+}
+
+/// card_787f94d4f679, W5B-R2: a job that is handed back runs again on the same
+/// row. What the interrupted attempt had written, step by step and as a whole,
+/// was wiped by the next one.
+#[tokio::test]
+async fn an_interrupted_attempt_keeps_its_log_when_the_job_runs_again() {
+    use rg_db::ops::{pipeline_ops, pipeline_step_ops};
+
+    let (db, _dir, id) = job().await;
+    let job = pipeline_ops::get_job(&db, id).await.unwrap().unwrap();
+    let pipeline_id = pipeline_ops::get_stage_by_id(&db, job.stage_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .pipeline_id;
+    pipeline_step_ops::create_job_steps(
+        &db,
+        id,
+        r#"[{"name":"Build","run":"make"},{"name":"Tests","run":"make test"}]"#,
+        &["Build".to_string(), "Tests".to_string()],
+    )
+    .await
+    .unwrap();
+    let written = |attempt: i64| {
+        [
+            format!("live output {attempt}"),
+            format!("build log {attempt} été"),
+            format!("test log {attempt}"),
+        ]
+    };
+
+    let mut kept = String::new();
+    for attempt in 1..=3 {
+        assert!(pipeline_ops::start_job_if_active(&db, id, None)
+            .await
+            .unwrap());
+        let [live, build, tests] = written(attempt);
+        pipeline_ops::stream_job_log(&db, id, &format!("{live}\n"))
+            .await
+            .unwrap();
+        for (number, status, log) in [(1, "success", &build), (2, "failure", &tests)] {
+            let recorded = pipeline_step_ops::report_job_step(
+                &db,
+                id,
+                &pipeline_step_ops::StepReport {
+                    number,
+                    status,
+                    conclusion: Some(status),
+                    exit_code: Some(0),
+                    log: Some(log),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(recorded);
+        }
+        let read_so_far = whole_log(&db, id).await;
+        assert!(read_so_far.starts_with(&kept), "{read_so_far:?}");
+
+        assert!(pipeline_ops::hand_back_active_job(&db, id).await.unwrap());
+
+        let log = whole_log(&db, id).await;
+        assert!(
+            log.starts_with(&read_so_far),
+            "what a reader had read moved: {read_so_far:?} is not the start of {log:?}"
+        );
+        for earlier in 1..=attempt {
+            for text in written(earlier) {
+                assert_eq!(log.matches(&text).count(), 1, "{text:?} in {log:?}");
+            }
+            assert!(
+                log.contains(&format!("ttempt {earlier} was interrupted")),
+                "{log:?}"
+            );
+        }
+        for step in pipeline_step_ops::list_step_summaries(&db, &[id])
+            .await
+            .unwrap()
+        {
+            assert_eq!((step.status.as_str(), step.has_log), ("pending", false));
+        }
+        kept = log;
+    }
+
+    // The attempt that ends replaces its own live log and nothing before it.
+    assert!(pipeline_ops::start_job_if_active(&db, id, None)
+        .await
+        .unwrap());
+    pipeline_ops::stream_job_log(&db, id, "live output 4\n")
+        .await
+        .unwrap();
+    assert!(whole_log(&db, id).await.ends_with("live output 4\n"));
+    // As both runners do: the external one uploads its log whole, more than
+    // once when an answer was lost; the embedded one settles the job with it.
+    for _ in 0..2 {
+        pipeline_ops::update_job_log(&db, id, "uploaded log 4")
+            .await
+            .unwrap();
+        assert_eq!(whole_log(&db, id).await, format!("{kept}uploaded log 4"));
+    }
+    let settled = pipeline_ops::finish_embedded_job(
+        &db,
+        pipeline_id,
+        job.stage_id,
+        id,
+        "success",
+        Some(0),
+        Some("final log 4"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(settled.job_settled);
+    assert_eq!(whole_log(&db, id).await, format!("{kept}final log 4"));
+}
+
+/// A pipeline that could not go on is settled as a whole, with the reason in
+/// the log of every job that was still waiting — beside what is there already.
+#[tokio::test]
+async fn a_pipeline_that_fails_later_keeps_the_log_of_an_interrupted_attempt() {
+    use rg_db::ops::pipeline_ops;
+
+    let (db, _dir, id) = job().await;
+    let stage_id = pipeline_ops::get_job(&db, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .stage_id;
+    let pipeline_id = pipeline_ops::get_stage_by_id(&db, stage_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .pipeline_id;
+    assert!(pipeline_ops::start_job_if_active(&db, id, None)
+        .await
+        .unwrap());
+    pipeline_ops::stream_job_log(&db, id, "first half of a deploy\n")
+        .await
+        .unwrap();
+    assert!(pipeline_ops::hand_back_active_job(&db, id).await.unwrap());
+    assert!(
+        pipeline_ops::fail_pipeline_chain(&db, pipeline_id, "no workspace")
+            .await
+            .unwrap()
+    );
+
+    let log = whole_log(&db, id).await;
+    assert!(log.starts_with("first half of a deploy\n"), "{log:?}");
+    assert!(log.ends_with("no workspace"), "{log:?}");
+}
+
+/// A server that crashes on every start must not fill the database with the
+/// logs of a job it keeps starting over. The limit is one of bytes, and the
+/// headings and the lines about the attempts are within it: they went on being
+/// added to a full log, and three bytes of a character counted as one.
+#[tokio::test]
+async fn the_log_of_a_job_interrupted_over_and_over_stops_growing() {
+    use rg_db::ops::{pipeline_ops, pipeline_step_ops};
+
+    const LIMIT: usize = 8 * 1024 * 1024;
+    const SLICE: i64 = 1024 * 1024;
+    let (db, _dir, id) = job().await;
+    pipeline_step_ops::create_job_steps(
+        &db,
+        id,
+        r#"[{"name":"Build","run":"make"}]"#,
+        &["Build".to_string()],
+    )
+    .await
+    .unwrap();
+    // 3 MiB in a third as many characters.
+    let printed = "終".repeat(1024 * 1024);
+    let mut kept = String::new();
+    for attempt in 1..=7 {
+        assert!(pipeline_ops::start_job_if_active(&db, id, None)
+            .await
+            .unwrap());
+        pipeline_ops::stream_job_log(&db, id, &printed)
+            .await
+            .unwrap();
+        let recorded = pipeline_step_ops::report_job_step(
+            &db,
+            id,
+            &pipeline_step_ops::StepReport {
+                number: 1,
+                status: "failure",
+                conclusion: Some("failure"),
+                exit_code: Some(1),
+                log: Some("why the step failed"),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(recorded);
+        assert!(pipeline_ops::hand_back_active_job(&db, id).await.unwrap());
+
+        let log = log_in_slices(&db, id, SLICE).await;
+        assert!(
+            log.len() <= LIMIT,
+            "after attempt {attempt} the log takes {} bytes, more than {LIMIT}",
+            log.len()
+        );
+        assert!(
+            attempt > 3 || log.starts_with(&kept),
+            "attempt {attempt} changed what was kept before it"
+        );
+        if attempt < 3 {
+            assert!(log.contains(&format!("Attempt {attempt} was interrupted")));
+            assert!(!log.contains("at its limit"));
+        } else if attempt == 3 {
+            // Filled up to the limit, and the last line says so.
+            assert!(log.len() > LIMIT - 8, "{} bytes", log.len());
+            let last = log.lines().last().unwrap();
+            assert!(last.contains("at its limit"), "{last}");
+            assert_eq!(log.matches("at its limit").count(), 1);
+        } else {
+            assert!(log == kept, "attempt {attempt} wrote into a full log");
+        }
+        kept = log;
+    }
+
+    // A full log takes nothing away from the attempt that runs now.
+    assert!(pipeline_ops::start_job_if_active(&db, id, None)
+        .await
+        .unwrap());
+    pipeline_ops::stream_job_log(&db, id, "live output 8\n")
+        .await
+        .unwrap();
+    pipeline_ops::update_job_log(&db, id, "uploaded log 8")
+        .await
+        .unwrap();
+    assert!(log_in_slices(&db, id, SLICE).await == format!("{kept}uploaded log 8"));
+}

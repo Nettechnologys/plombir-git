@@ -33,6 +33,9 @@
 
   let settingsLoading = $state(true);
   let settingsError = $state('');
+  // Before the first answer the fields below hold defaults, and saving those
+  // would switch maintenance mode off and drop the banner.
+  let settingsLoaded = $state(false);
   let saving = $state(false);
   let maintenanceMode = $state(false);
   let bannerMessage = $state('');
@@ -62,6 +65,13 @@
   let editingSsoId = $state<number | null>(null);
   let ssoForm = $state<SsoProviderPayload>(emptySsoProviderForm());
 
+  // The only slugs plain OAuth2 has endpoints for. A new instance lists both
+  // from the start, and a slug is taken once.
+  const OAUTH2_SLUGS = ['github', 'gitlab'];
+  const freeOauth2Slug = $derived(
+    OAUTH2_SLUGS.find((slug) => !ssoProviders.some((provider) => provider.slug === slug)) ?? '',
+  );
+
   // The slug decides which endpoints the backend can resolve, and which slugs
   // are usable depends on the type — so the example has to follow the type
   // rather than always suggesting `google`, which plain OAuth2 rejects.
@@ -70,14 +80,26 @@
       ? 'corp-ldap'
       : ssoForm.provider_type === 'oidc'
         ? 'keycloak'
-        : 'github',
+        : freeOauth2Slug,
+  );
+  const ssoNamePlaceholder = $derived(
+    ssoForm.provider_type === 'ldap'
+      ? 'Corporate LDAP'
+      : ssoForm.provider_type === 'oidc'
+        ? 'Keycloak'
+        : freeOauth2Slug === 'gitlab'
+          ? 'GitLab'
+          : freeOauth2Slug === 'github'
+            ? 'GitHub'
+            : '',
   );
 
   function emptySsoProviderForm(): SsoProviderPayload {
     return {
       name: '',
       slug: '',
-      provider_type: 'oauth2',
+      // The type a new provider can be of on any instance: see OAUTH2_SLUGS.
+      provider_type: 'oidc',
       client_id: '',
       client_secret: '',
       discovery_url: '',
@@ -156,6 +178,7 @@
       const data = await admin.getSettings();
       if (!settingsRequests.owns(claim, SETTINGS_SLOT)) return;
       publishSettings(data);
+      settingsLoaded = true;
     } catch (e: any) {
       if (!settingsRequests.owns(claim, SETTINGS_SLOT)) return;
       settingsError = e.message;
@@ -430,6 +453,8 @@
 
   {#if settingsLoading}
     <p class="text-secondary">{t('common.loading')}</p>
+  {:else if !settingsLoaded}
+    <button type="button" class="btn-primary settings-retry" onclick={loadSettings}>{t('common.retry')}</button>
   {:else}
     <div class="section">
       <h2>{t('admin.settings.maintenance.title')}</h2>
@@ -517,7 +542,7 @@
       <div class="form-grid">
         <div class="form-group">
           <label for="sso-name">{t('admin.settings.sso.name')}</label>
-          <input id="sso-name" type="text" bind:value={ssoForm.name} placeholder="Google Workspace" />
+          <input id="sso-name" type="text" bind:value={ssoForm.name} placeholder={ssoNamePlaceholder} />
         </div>
         <div class="form-group">
           <label for="sso-slug">{t('admin.settings.sso.slug')}</label>
@@ -529,6 +554,9 @@
               else. Saying which slugs it holds beats finding out from a 400.
             -->
             <p class="field-hint">{t('admin.settings.sso.oauth2_hint_before')} <code>github</code> {t('admin.settings.sso.oauth2_hint_and')} <code>gitlab</code>{t('admin.settings.sso.oauth2_hint_after')}</p>
+            {#if editingSsoId === null && !freeOauth2Slug}
+              <p class="field-hint">{t('admin.settings.sso.oauth2_taken')}</p>
+            {/if}
           {/if}
         </div>
         <div class="form-group">

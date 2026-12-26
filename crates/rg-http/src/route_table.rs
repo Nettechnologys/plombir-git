@@ -234,6 +234,9 @@ pub(crate) struct RouteTable {
     prefix: &'static str,
     router: Router<AppState>,
     facts: Vec<RouteFact>,
+    /// What the requests that change something run on, for a table whose
+    /// clients may leave before the answer. See [`crate::carried_out`].
+    carried_out_on: Option<rg_core::task_tracker::TaskTracker>,
 }
 
 /// Applied to a route's `MethodRouter` before it is registered — the per-route
@@ -409,7 +412,18 @@ impl RouteTable {
             prefix,
             router: Router::new(),
             facts: Vec::new(),
+            carried_out_on: None,
         }
+    }
+
+    /// Carry out every request to a route added from here on that may change
+    /// something, whether or not its client stays ([`crate::carried_out`]).
+    ///
+    /// Not for git over HTTP: serving a clone nobody receives any more is work
+    /// for nothing, and a push looks after itself.
+    pub(crate) fn carried_out_on(mut self, state: &AppState) -> Self {
+        self.carried_out_on = Some(state.delivery_tracker.clone());
+        self
     }
 
     /// The finished router and the facts about it.
@@ -450,6 +464,19 @@ impl RouteTable {
                 crate::agent_scope::enforce(access, gateway, route.clone(), req, next)
             },
         ));
+        // Around everything else the route does, so that a refusal written to
+        // the audit log is written too.
+        let method_router = match &self.carried_out_on {
+            Some(tracker) if crate::carried_out::applies_to(method, &full_path) => {
+                let tracker = tracker.clone();
+                method_router.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        crate::carried_out::carry_out(tracker.clone(), req, next)
+                    },
+                ))
+            }
+            _ => method_router,
+        };
         self.facts.push(RouteFact {
             method,
             path: full_path,

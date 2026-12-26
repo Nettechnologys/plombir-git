@@ -18,6 +18,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
+urlencoding = { workspace = true }
 
 [features]
 # `test_support`'s contention helpers, for `rg-db-migration`'s tests (its

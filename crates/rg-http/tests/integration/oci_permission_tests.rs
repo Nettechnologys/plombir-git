@@ -8,6 +8,7 @@ use axum::{
 };
 use base64::Engine as _;
 use sea_orm::ConnectionTrait;
+use sha2::Digest as _;
 
 async fn create_repo(base: &str, token: &str, name: &str, is_private: bool) {
     let client = reqwest::Client::new();
@@ -133,6 +134,90 @@ async fn oci_token_endpoint_grants_only_authorized_scopes() {
     )
     .await;
     assert!(other_push.scope.is_none());
+}
+
+/// A push that mounts a layer from another repository asks for a token with a
+/// `scope` parameter for each of the two, as the token specification has it.
+/// All of them count, and each is granted on its own: one the caller may not
+/// have adds nothing (card_f6487c4558ac).
+#[tokio::test]
+async fn every_scope_parameter_is_granted_on_its_own() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let client = reqwest::Client::new();
+    let (owner, _) = register_full(&base, "oci_scopes", "oci_scopes@example.com").await;
+    let (stranger, _) = register_full(&base, "oci_stranger", "oci_stranger@example.com").await;
+    create_repo(&base, &owner, "app", true).await;
+    create_repo(&base, &owner, "neighbour", true).await;
+    create_repo(&base, &stranger, "secret", true).await;
+    create_repo(&base, &stranger, "open", false).await;
+
+    let ask = |scopes: &[&str]| {
+        let mut query = vec![("service", "plombir-git-registry".to_string())];
+        query.extend(scopes.iter().map(|scope| ("scope", scope.to_string())));
+        client
+            .get(format!("{base}/v2/auth/token"))
+            .query(&query)
+            .header("authorization", basic_auth("oci_scopes", "Qz7$wRtm"))
+            .send()
+    };
+    let answer = ask(&[
+        "repository:oci_scopes/app:pull,push",
+        "repository:oci_scopes/neighbour:pull",
+        "repository:oci_stranger/secret:pull,push",
+        "repository:oci_stranger/open:pull,push",
+    ])
+    .await
+    .unwrap();
+    assert_eq!(answer.status(), 200);
+    let body: serde_json::Value = answer.json().await.unwrap();
+    let token = body["token"].as_str().unwrap();
+    let claims = rg_core::auth::oci_token::validate_oci_token(token, "test-secret-key").unwrap();
+    assert_eq!(
+        claims.scope.as_deref(),
+        Some(
+            "repository:oci_scopes/app:pull,push repository:oci_scopes/neighbour:pull \
+             repository:oci_stranger/open:pull"
+        )
+    );
+
+    // The layer of the neighbour, mounted with that one token.
+    let layer = b"a layer both images have";
+    let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(layer)));
+    let started = start_upload_with(&base, "oci_scopes", "neighbour", &owner).await;
+    assert_eq!(started.status(), 202);
+    let upload = started.headers()["location"].to_str().unwrap().to_string();
+    let pushed = client
+        .put(format!("{base}{upload}"))
+        .query(&[("digest", digest.as_str())])
+        .bearer_auth(&owner)
+        .body(layer.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pushed.status(), 201, "{}", pushed.text().await.unwrap());
+    let mount = |from: &'static str| {
+        client
+            .post(format!("{base}/v2/oci_scopes/app/blobs/uploads/"))
+            .query(&[("mount", digest.as_str()), ("from", from)])
+            .bearer_auth(token)
+            .send()
+    };
+    let mounted = mount("oci_scopes/neighbour").await.unwrap();
+    assert_eq!(mounted.status(), 201, "{}", mounted.text().await.unwrap());
+    // Not granted, so not mounted: an ordinary upload begins, and it does not
+    // say why.
+    let refused = mount("oci_stranger/secret").await.unwrap();
+    assert_eq!(refused.status(), 202);
+    assert!(!refused.headers().contains_key("docker-content-digest"));
+
+    // Every scope is a permission check, so one request cannot ask for any
+    // number of them.
+    let many: Vec<String> = (0..200)
+        .map(|n| format!("repository:oci_scopes/image-{n}:pull"))
+        .collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(ask(&many).await.unwrap().status(), 400);
+    assert_eq!(ask(&[many.join(" ").as_str()]).await.unwrap().status(), 400);
 }
 
 /// The spec's version check is `GET /v2/`, trailing slash included.

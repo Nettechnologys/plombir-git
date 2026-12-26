@@ -835,7 +835,7 @@ async fn creating_pr_requests_matching_codeowner_user() {
         .to_string();
     let updated_prs =
         rg_core::pull_request::refresh_open_heads(&db, repo_id, "feature", Some(&new_head), |_| {
-            std::future::ready(Ok(()))
+            std::future::ready(Ok(rg_core::pull_request::HeadConsent::Stands))
         })
         .await
         .unwrap()

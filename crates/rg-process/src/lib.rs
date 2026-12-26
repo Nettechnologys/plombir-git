@@ -11,19 +11,28 @@ compile_error!("rg-process supports Unix and Windows process trees only");
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
+pub mod cache_key;
 pub mod ci_condition;
 pub mod ci_services;
 pub mod ci_steps;
+pub mod claimed_job;
 pub mod client_policy;
+mod config_syntax;
+pub mod container_start;
 pub mod docker_job;
 pub mod egress;
+mod env_flag;
 pub mod image_reference;
 pub mod job_environment;
+pub mod leftover;
 pub mod live_log;
 pub mod log_mask;
 mod retired_environment;
+pub mod work_lock;
 pub mod workspace_archive;
 
+pub use config_syntax::describe_config_error;
+pub use env_flag::{env_flag, parse_flag, UnreadableFlag};
 pub use retired_environment::{refuse_retired_environment, RetiredEnvironment};
 
 /// Unix permissions for state created by a Plombir Git process.
@@ -183,6 +192,10 @@ pub enum TimedOutput {
         bytes: u64,
         limit_bytes: u64,
     },
+    /// The [`StdoutSink`] had enough while the command was still running, and
+    /// the tree was killed for that reason alone. A command that ended by
+    /// itself is [`Self::Completed`] with its own status, whatever the sink said.
+    StoppedByReader,
 }
 
 /// A ceiling on what a command may write beneath one directory.
@@ -223,9 +236,9 @@ impl DiskBudget {
 /// noise next to the clone itself.
 const DISK_BUDGET_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long a tree killed over its [`DiskBudget`] is given to be reaped before
-/// the refusal is returned anyway.
-const DISK_BUDGET_KILL_GRACE: Duration = Duration::from_secs(5);
+/// How long a tree killed over its [`DiskBudget`], or because its reader had
+/// enough, is given to be reaped before the answer is returned anyway.
+const KILL_GRACE: Duration = Duration::from_secs(5);
 
 /// The bytes of the regular files beneath `root`. Symlinks are neither followed
 /// nor counted, so the walk cannot leave the measured directory.
@@ -450,6 +463,28 @@ impl CappedJobOutput {
     }
 }
 
+tokio::task_local! {
+    /// The file the processes started now are to keep open.
+    static HELD_OPEN: std::sync::Arc<std::fs::File>;
+}
+
+/// Run `operation`; every job process it starts has `file` open too, and so do
+/// the processes those start.
+///
+/// For the lock of what the job works on. A server killed outright kills none
+/// of them, and the next one must not take their workspace: the lock stays
+/// taken until the last of them is gone. On Windows they are killed with the
+/// server (a job object), and inherit nothing.
+pub async fn with_file_held_by_children<F: std::future::Future>(
+    file: Option<std::sync::Arc<std::fs::File>>,
+    operation: F,
+) -> F::Output {
+    match file {
+        Some(file) => HELD_OPEN.scope(file, operation).await,
+        None => operation.await,
+    }
+}
+
 /// Read CI process output incrementally with a fixed memory ceiling. This is
 /// used for local shells and Docker clients by both runner binaries.
 /// Dropping this future kills the direct child and its process tree.
@@ -518,6 +553,10 @@ async fn output_in_process_tree_with_capture_limit(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+
+    if let Ok(file) = HELD_OPEN.try_with(std::sync::Arc::clone) {
+        platform::keep_open_in_child(command.as_std_mut(), file);
+    }
 
     let (mut child, tree) = platform::spawn_async(command)?;
     let mut stdout_pipe = child
@@ -621,8 +660,13 @@ pub fn output_in_process_tree_with_timeout_and_limit(
         stdout_limit_bytes,
         stderr_limit_bytes,
         None,
+        None,
     )
 }
+
+/// Takes the stdout of a command as it arrives, instead of having it kept. After
+/// a `Break` nothing more is read, and a command that still runs is stopped.
+pub type StdoutSink = Box<dyn FnMut(&[u8]) -> std::ops::ControlFlow<()> + Send>;
 
 /// [`output_in_process_tree_with_timeout_and_limit`], plus an optional ceiling
 /// on what the tree writes beneath one directory.
@@ -634,17 +678,51 @@ pub fn output_in_process_tree_with_timeout_and_limit(
 /// so one that crossed the ceiling between two polls is refused too. Nothing
 /// removes what the tree wrote: the caller named the directory and decides
 /// whether it survives.
+///
+/// With a `stdout_sink` the output goes there and none of it is kept, so the
+/// ceiling on stdout does not apply and the answer has an empty one. When the
+/// sink breaks off, a command that has already ended is answered for as ever;
+/// one that runs is killed, and the answer is [`TimedOutput::StoppedByReader`].
+/// Our end of the pipe stays open until then, so that no failure to write to it
+/// can pass for the command's own.
 pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
     command: &mut std::process::Command,
     timeout: Duration,
     stdout_limit_bytes: u64,
     stderr_limit_bytes: u64,
     disk_budget: Option<&DiskBudget>,
+    stdout_sink: Option<StdoutSink>,
+) -> Result<TimedOutput, ProcessOutputError> {
+    output_in_process_tree_with_input(
+        command,
+        Stdio::null(),
+        timeout,
+        stdout_limit_bytes,
+        stderr_limit_bytes,
+        disk_budget,
+        stdout_sink,
+    )
+}
+
+/// [`output_in_process_tree_with_timeout_limit_and_disk_budget`], with something
+/// to read for the command: a file, which needs nobody to feed it.
+pub fn output_in_process_tree_with_input(
+    command: &mut std::process::Command,
+    stdin: Stdio,
+    timeout: Duration,
+    stdout_limit_bytes: u64,
+    stderr_limit_bytes: u64,
+    disk_budget: Option<&DiskBudget>,
+    stdout_sink: Option<StdoutSink>,
 ) -> Result<TimedOutput, ProcessOutputError> {
     command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    if let Ok(file) = HELD_OPEN.try_with(std::sync::Arc::clone) {
+        platform::keep_open_in_child(command, file);
+    }
 
     let (mut child, tree) = platform::spawn_sync(command).map_err(ProcessOutputError::Spawn)?;
     let stdout_pipe = child
@@ -656,26 +734,30 @@ pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
         .take()
         .ok_or_else(|| ProcessOutputError::Spawn(std::io::Error::other("stderr was not piped")))?;
 
-    let deadline = std::time::Instant::now() + timeout;
-    // Room for both events, so the waiter never blocks on a slow receiver.
-    let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+    let mut deadline = std::time::Instant::now() + timeout;
+    // Room for every event, so no sender ever blocks on a slow receiver.
+    let (sender, receiver) = std::sync::mpsc::sync_channel(3);
     let waiter = std::thread::Builder::new()
         .name("rg-process-wait-bounded".into())
         .spawn(move || {
             let exited = sender.clone();
+            let has_enough = sender.clone();
             let result = wait_with_capped_output(
                 child,
                 stdout_pipe,
                 stderr_pipe,
                 stdout_limit_bytes,
                 stderr_limit_bytes,
-                move || drop(exited.send(WaiterEvent::ChildExited)),
+                stdout_sink,
+                move || drop(has_enough.send(WaiterEvent::ReaderHasEnough)),
+                move |status| drop(exited.send(WaiterEvent::ChildExited(status))),
             );
             drop(sender.send(WaiterEvent::Finished(result)));
         })
         .map_err(ProcessOutputError::Wait)?;
 
     let mut tree = Some(tree);
+    let mut stopped_by_reader = false;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let slice = match disk_budget {
@@ -683,7 +765,17 @@ pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
             None => remaining,
         };
         match receiver.recv_timeout(slice) {
-            Ok(WaiterEvent::ChildExited) => {
+            Ok(WaiterEvent::ReaderHasEnough) => {
+                // No tree: the child is gone already, and by itself.
+                if let Some(tree) = tree.take() {
+                    drop(tree);
+                    stopped_by_reader = true;
+                    deadline = deadline.min(std::time::Instant::now() + KILL_GRACE);
+                }
+            }
+            Ok(WaiterEvent::ChildExited(status)) => {
+                // It may have ended by itself in the moment before the kill.
+                stopped_by_reader &= platform::may_have_been_killed(&status);
                 // The direct child is reaped while the readers may still be
                 // blocked on a pipe a background descendant inherited. Killing
                 // the group now is what lets them reach EOF; waiting for EOF
@@ -708,7 +800,12 @@ pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
                         });
                     }
                 }
-                return result.map_err(ProcessOutputError::Wait);
+                let output = result.map_err(ProcessOutputError::Wait)?;
+                return Ok(if stopped_by_reader {
+                    TimedOutput::StoppedByReader
+                } else {
+                    output
+                });
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 let overrun =
@@ -722,7 +819,7 @@ pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
                     // a timeout, so an escaped pipe holder cannot stretch the
                     // refusal.
                     drop(tree.take());
-                    match receiver.recv_timeout(DISK_BUDGET_KILL_GRACE) {
+                    match receiver.recv_timeout(KILL_GRACE) {
                         Ok(WaiterEvent::Finished(_)) => {
                             join_waiter(waiter).map_err(ProcessOutputError::Wait)?;
                         }
@@ -743,7 +840,11 @@ pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
                 // waiter retains and eventually reaps the direct child; its
                 // threads exit when the escaped process closes the pipe.
                 drop(waiter);
-                return Ok(TimedOutput::TimedOut);
+                return Ok(if stopped_by_reader {
+                    TimedOutput::StoppedByReader
+                } else {
+                    TimedOutput::TimedOut
+                });
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 drop(tree.take());
@@ -758,15 +859,37 @@ pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
 
 /// What the waiter thread reports to the thread that owns the process tree.
 enum WaiterEvent {
+    /// The [`StdoutSink`] wants no more; the pipe is still open.
+    ReaderHasEnough,
     /// The direct child has been reaped; the readers may still be draining.
-    ChildExited,
+    ChildExited(std::process::ExitStatus),
     Finished(std::io::Result<TimedOutput>),
 }
 
 /// What one reader thread returns after draining (or refusing) its pipe.
 enum ReaderOutcome {
     Full(Vec<u8>),
-    Exceeded { limit: u64, bytes_read: u64 },
+    /// The [`StdoutSink`] broke off. The pipe is open for as long as this is kept.
+    HasEnough(std::process::ChildStdout),
+    Exceeded {
+        limit: u64,
+        bytes_read: u64,
+    },
+}
+
+impl ReaderOutcome {
+    /// What was kept of the output. Called once the child is reaped, when nobody
+    /// is left to miss the pipe of a reader that had enough.
+    fn kept(self) -> Vec<u8> {
+        match self {
+            Self::Full(bytes) => bytes,
+            Self::HasEnough(pipe) => {
+                drop(pipe);
+                Vec::new()
+            }
+            Self::Exceeded { .. } => Vec::new(),
+        }
+    }
 }
 
 fn read_capped<R: std::io::Read>(mut reader: R, limit: u64) -> std::io::Result<ReaderOutcome> {
@@ -796,17 +919,47 @@ fn read_capped<R: std::io::Read>(mut reader: R, limit: u64) -> std::io::Result<R
     }
 }
 
+/// Hand a pipe to `sink` as it is read. When `sink` breaks off, `on_enough` says
+/// so to the owner of the process, and the pipe is given back still open.
+fn read_into(
+    mut reader: std::process::ChildStdout,
+    mut sink: StdoutSink,
+    on_enough: impl FnOnce(),
+) -> std::io::Result<ReaderOutcome> {
+    use std::io::Read as _;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => return Ok(ReaderOutcome::Full(Vec::new())),
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if sink(&chunk[..n]).is_break() {
+            on_enough();
+            return Ok(ReaderOutcome::HasEnough(reader));
+        }
+    }
+}
+
+// Wide by design: both pipes with their ceilings, and the two events of the wait.
+#[allow(clippy::too_many_arguments)]
 fn wait_with_capped_output(
     mut child: std::process::Child,
     stdout_pipe: std::process::ChildStdout,
     stderr_pipe: std::process::ChildStderr,
     stdout_limit: u64,
     stderr_limit: u64,
-    on_child_exit: impl FnOnce(),
+    stdout_sink: Option<StdoutSink>,
+    on_enough: impl FnOnce() + Send + 'static,
+    on_child_exit: impl FnOnce(std::process::ExitStatus),
 ) -> std::io::Result<TimedOutput> {
     let stdout_handle = std::thread::Builder::new()
         .name("rg-process-read-stdout".into())
-        .spawn(move || read_capped(stdout_pipe, stdout_limit))?;
+        .spawn(move || match stdout_sink {
+            Some(sink) => read_into(stdout_pipe, sink, on_enough),
+            None => read_capped(stdout_pipe, stdout_limit),
+        })?;
     let stderr_handle = std::thread::Builder::new()
         .name("rg-process-read-stderr".into())
         .spawn(move || read_capped(stderr_pipe, stderr_limit))?;
@@ -818,7 +971,7 @@ fn wait_with_capped_output(
     // next write returns EPIPE and it exits; a child that ignores SIGPIPE
     // hits the outer deadline instead, which is what the tree guard is for.
     let status = child.wait()?;
-    on_child_exit();
+    on_child_exit(status);
 
     let stdout_result = stdout_handle
         .join()
@@ -838,13 +991,11 @@ fn wait_with_capped_output(
             limit,
             bytes_read,
         }),
-        (ReaderOutcome::Full(stdout), ReaderOutcome::Full(stderr)) => {
-            Ok(TimedOutput::Completed(Output {
-                status,
-                stdout,
-                stderr,
-            }))
-        }
+        (stdout, stderr) => Ok(TimedOutput::Completed(Output {
+            status,
+            stdout: stdout.kept(),
+            stderr: stderr.kept(),
+        })),
     }
 }
 
@@ -957,6 +1108,96 @@ mod bounded_tests {
             }
             other => panic!("expected OutputTooLarge on stderr, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_sink_is_given_the_whole_output_and_none_of_it_is_kept() {
+        let (sender, received) = std::sync::mpsc::channel();
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "head -c 300000 /dev/zero; exit 3"]);
+        let result = output_in_process_tree_with_timeout_limit_and_disk_budget(
+            &mut command,
+            Duration::from_secs(30),
+            1024,
+            1024,
+            None,
+            Some(Box::new(move |chunk: &[u8]| {
+                sender.send(chunk.len()).expect("the test is listening");
+                std::ops::ControlFlow::Continue(())
+            })),
+        )
+        .expect("the run failed");
+        let output = match result {
+            TimedOutput::Completed(output) => output,
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(output.status.code(), Some(3));
+        assert!(output.stdout.is_empty());
+        assert_eq!(received.iter().sum::<usize>(), 300_000);
+    }
+
+    #[test]
+    fn a_sink_that_has_enough_ends_an_endless_command() {
+        let mut command = std::process::Command::new("yes");
+        let result = output_in_process_tree_with_timeout_limit_and_disk_budget(
+            &mut command,
+            Duration::from_secs(30),
+            1024,
+            1024,
+            None,
+            Some(Box::new(|_: &[u8]| std::ops::ControlFlow::Break(()))),
+        )
+        .expect("the run failed");
+        assert!(matches!(result, TimedOutput::StoppedByReader), "{result:?}");
+    }
+
+    #[test]
+    fn a_command_that_ended_by_itself_keeps_its_status_whatever_the_sink_says() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "printf enough; echo why >&2; exit 3"]);
+        let result = output_in_process_tree_with_timeout_limit_and_disk_budget(
+            &mut command,
+            Duration::from_secs(30),
+            1024,
+            1024,
+            None,
+            Some(Box::new(|_: &[u8]| {
+                // Let it get to its exit.
+                std::thread::sleep(Duration::from_secs(1));
+                std::ops::ControlFlow::Break(())
+            })),
+        )
+        .expect("the run failed");
+        let output = match result {
+            TimedOutput::Completed(output) => output,
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stderr, b"why\n");
+    }
+
+    /// A command that has said enough and computes on without a word is not
+    /// waited for: its next write, or the deadline, may be minutes away.
+    #[test]
+    fn a_sink_that_has_enough_ends_a_command_that_writes_no_more() {
+        let started = std::time::Instant::now();
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "printf enough; sleep 60"]);
+        let result = output_in_process_tree_with_timeout_limit_and_disk_budget(
+            &mut command,
+            Duration::from_secs(30),
+            1024,
+            1024,
+            None,
+            Some(Box::new(|_: &[u8]| std::ops::ControlFlow::Break(()))),
+        )
+        .expect("the run failed");
+        assert!(matches!(result, TimedOutput::StoppedByReader), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// The measurement the whole ceiling exists for.
@@ -1381,7 +1622,40 @@ mod background_job_tests {
 
 #[cfg(unix)]
 mod platform {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
+
+    /// Leave `file` open in the process `command` starts. Everything else this
+    /// process has open is closed there, as the standard library opens it.
+    ///
+    /// The flag is cleared in the child alone, between `fork` and `exec`: in
+    /// this process every other child started meanwhile would inherit it.
+    pub(super) fn keep_open_in_child(
+        command: &mut std::process::Command,
+        file: std::sync::Arc<std::fs::File>,
+    ) {
+        let keep = move || {
+            let descriptor = file.as_raw_fd();
+            // SAFETY: `fcntl` on a descriptor `file` keeps open, with no memory
+            // passed either way.
+            let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+            // SAFETY: as above.
+            let kept = flags != -1
+                && unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) }
+                    != -1;
+            if kept {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        };
+        // SAFETY: between `fork` and `exec` the closure only calls `fcntl`,
+        // which is async-signal-safe, and reads `errno`; it neither allocates
+        // nor takes a lock.
+        unsafe {
+            command.pre_exec(keep);
+        }
+    }
 
     pub(super) struct ProcessTree {
         pgid: i32,
@@ -1408,6 +1682,12 @@ mod platform {
         let child = command.spawn()?;
         let tree = ProcessTree::from_pid(child.id())?;
         Ok((child, tree))
+    }
+
+    /// Whether `status` is what dropping a [`ProcessTree`] leaves behind.
+    pub(super) fn may_have_been_killed(status: &std::process::ExitStatus) -> bool {
+        use std::os::unix::process::ExitStatusExt as _;
+        status.signal() == Some(libc::SIGKILL)
     }
 
     impl ProcessTree {
@@ -1465,6 +1745,12 @@ mod platform {
         job: OwnedHandle,
     }
 
+    /// Closing a job leaves no mark on the exit code that would tell it from the
+    /// process's own.
+    pub(super) fn may_have_been_killed(_status: &std::process::ExitStatus) -> bool {
+        true
+    }
+
     impl ProcessTree {
         fn new() -> std::io::Result<Self> {
             // SAFETY: null security/name pointers request the documented default
@@ -1516,6 +1802,13 @@ mod platform {
             }
             Ok(())
         }
+    }
+
+    /// The job object kills the children with this process.
+    pub(super) fn keep_open_in_child(
+        _command: &mut std::process::Command,
+        _file: std::sync::Arc<std::fs::File>,
+    ) {
     }
 
     pub(super) fn spawn_async(
@@ -1741,6 +2034,7 @@ mod disk_budget_tests {
             65_536,
             65_536,
             Some(&budget),
+            None,
         )
         .unwrap();
 
@@ -1791,6 +2085,7 @@ mod disk_budget_tests {
             65_536,
             65_536,
             Some(&DiskBudget::new(&destination, 1024 * 1024)),
+            None,
         )
         .unwrap();
 
@@ -1824,6 +2119,7 @@ mod disk_budget_tests {
             65_536,
             65_536,
             Some(&DiskBudget::new(&destination, 1024 * 1024)),
+            None,
         )
         .unwrap();
 
@@ -1852,6 +2148,7 @@ mod disk_budget_tests {
             65_536,
             65_536,
             Some(&DiskBudget::new(dir.path().join("never"), 1024)),
+            None,
         )
         .unwrap();
 

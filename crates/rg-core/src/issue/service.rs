@@ -553,10 +553,6 @@ pub async fn get_issue(
 /// `agent_runs` is how an assignment to a bot starts an agent run
 /// ([`crate::agent::run`]); `None` for a caller with no CI wiring, whose
 /// assignments start nothing.
-///
-/// `delivery_tracker` is where the milestone-completion watch fan-out is
-/// detached to; `None` = the process-global delivery tracker. See
-/// [`crate::notification::spawn_notify_watchers`].
 #[allow(clippy::too_many_arguments)]
 pub async fn update_issue(
     db: &impl crate::db::DbPools,
@@ -569,7 +565,6 @@ pub async fn update_issue(
     labels: Option<Vec<String>>,
     assignee_id: Option<Option<i64>>,
     milestone_id: Option<Option<i64>>,
-    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     actor_id: Option<i64>,
     agent_runs: Option<&crate::agent::run::AgentRunLauncher<'_>>,
 ) -> Result<Issue> {
@@ -627,7 +622,6 @@ pub async fn update_issue(
     };
     let issue_id = existing.id;
     let issue_repo_id = existing.repo_id;
-    let issue_milestone_id = existing.milestone_id;
     let was_open = existing.state == "open";
     let edited = title.as_ref().is_some_and(|value| value != &existing.title)
         || body
@@ -834,21 +828,6 @@ pub async fn update_issue(
             {
                 tracing::warn!(error = %format!("{e:#}"), "failed to trigger issue.closed webhook");
             }
-
-            if let Some(mid) = issue_milestone_id {
-                if let Ok(remaining) =
-                    rg_db::ops::milestone_ops::count_open_by_milestone(db, issue_repo_id, mid).await
-                {
-                    if remaining == 0 {
-                        if let Err(e) =
-                            notify_milestone_closed(&pools, issue_repo_id, mid, delivery_tracker)
-                                .await
-                        {
-                            tracing::warn!(milestone_id = %mid, error = %format!("{e:#}"), "failed to notify milestone closed");
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -976,11 +955,15 @@ pub async fn list_comments(
 
 // ── Helpers ─────────────────────────────────────────────────────────────
 
-/// Notify watchers and trigger webhook when all issues in a milestone are closed.
-async fn notify_milestone_closed(
+/// Tell the webhooks and the watchers that a milestone was closed.
+///
+/// For the caller that closed it, once: closing the last issue of a milestone
+/// does not close the milestone.
+pub async fn notify_milestone_closed(
     db: &impl crate::db::DbPools,
     repo_id: i64,
     milestone_id: i64,
+    actor_id: Option<i64>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<()> {
     let pools = db.owned();
@@ -999,7 +982,7 @@ async fn notify_milestone_closed(
     // Notify watchers about milestone completion. Missing rows mean that there
     // is no longer context to announce; a failed read is a different outcome
     // and must remain visible even though this best-effort side effect does not
-    // unwind the issue update that was already committed.
+    // unwind the closing that was already committed.
     let milestone = match rg_db::ops::milestone_ops::find_by_id(db, milestone_id).await {
         Ok(Some(milestone)) => milestone,
         Ok(None) => return Ok(()),
@@ -1030,14 +1013,26 @@ async fn notify_milestone_closed(
         }
     };
 
-    // Detached: closing the last issue of a milestone answers an HTTP request,
-    // and the fan-out below is a read check plus an insert for every subscriber.
+    // Whoever closed it is not told about it. An account that cannot be read
+    // costs that courtesy and nothing else.
+    let author_name = match actor_id {
+        Some(actor_id) => {
+            crate::notification::best_effort_user_by_id(db, actor_id, repo_id, "milestone", "actor")
+                .await
+                .map(|user| user.username)
+                .unwrap_or_default()
+        }
+        None => String::new(),
+    };
+
+    // Detached: closing a milestone answers an HTTP request, and the fan-out
+    // below is a read check plus an insert for every subscriber.
     crate::notification::spawn_notify_watchers(
         &pools,
         delivery_tracker.unwrap_or_else(|| crate::task_tracker::delivery_tracker()),
         crate::notification::WatchEvent {
             repo_id,
-            author_name: String::new(),
+            author_name,
             title: format!("Milestone {} in {}", "closed", repo.name),
             notification_type: "milestone".to_string(),
             body: Some(format!("Milestone '{}' {}", milestone.title, "closed")),
@@ -1308,7 +1303,7 @@ mod notification_lookup_tests {
             .expect("drop milestones");
         let (logs, _guard) = CapturedLogs::capture();
 
-        notify_milestone_closed(&db, 7, 11, None)
+        notify_milestone_closed(&db, 7, 11, None, None)
             .await
             .expect("notification lookup failure stays best-effort");
 
@@ -1377,7 +1372,7 @@ mod notification_lookup_tests {
             .expect("break repository lookup without removing milestone");
         let (logs, _guard) = CapturedLogs::capture();
 
-        notify_milestone_closed(&db, repo.id, milestone.id, None)
+        notify_milestone_closed(&db, repo.id, milestone.id, None, None)
             .await
             .expect("notification lookup failure stays best-effort");
 

@@ -24,7 +24,8 @@
 use std::collections::HashSet;
 
 use crate::package_registry::adapter::{ExtractedMetadata, PackageAdapter};
-use crate::package_registry::artifact::{read_manifest_to_string, PackageArtifact};
+use crate::package_registry::artifact::PackageArtifact;
+use crate::package_registry::own_manifest::{read_own_manifest_text, Container, Place};
 use crate::package_registry::url_path::encode_path_segment;
 use rg_db::package_version_key::NuGetVersion;
 
@@ -296,27 +297,8 @@ fn nuspec_dependencies(xml: &str, path: &str) -> Result<Vec<NuGetDependency>, an
 
 /// Parse metadata from a .nupkg file (ZIP containing .nuspec).
 fn extract_from_nupkg(artifact: &PackageArtifact) -> Result<ExtractedMetadata, anyhow::Error> {
-    let mut archive = zip::ZipArchive::new(artifact.reader()?)
-        .map_err(|e| anyhow::anyhow!("invalid .nupkg (not a valid ZIP): {e}"))?;
-
-    let mut nuspec_content = None;
-
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| anyhow::anyhow!("failed to read .nupkg entry {}: {e}", i))?;
-        // A name the archive cannot decode is not the `.nuspec`.
-        let Ok(name) = entry.name().map(|name| name.to_lowercase()) else {
-            continue;
-        };
-        if name.ends_with(".nuspec") {
-            nuspec_content = Some(read_manifest_to_string(&mut entry, ".nuspec")?);
-            break;
-        }
-    }
-
-    let nuspec =
-        nuspec_content.ok_or_else(|| anyhow::anyhow!("invalid .nupkg: no .nuspec file found"))?;
+    let nuspec = read_own_manifest_text(artifact, Container::Zip, Place::RootExtension(".nuspec"))?
+        .ok_or_else(|| anyhow::anyhow!("invalid .nupkg: no .nuspec file found"))?;
 
     extract_from_nuspec(&nuspec)
 }

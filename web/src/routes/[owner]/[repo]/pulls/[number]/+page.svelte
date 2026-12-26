@@ -4,6 +4,8 @@
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import AttachmentPanel from '#lib/components/AttachmentPanel.svelte';
   import BotBadge from '#lib/components/BotBadge.svelte';
+  import CommitStatuses from '#lib/components/CommitStatuses.svelte';
+  import DiffTruncationNote from '#lib/components/DiffTruncationNote.svelte';
   import ImportedBadge from '#lib/components/ImportedBadge.svelte';
   import ImportedPeople from '#lib/components/ImportedPeople.svelte';
   import Modal from '#lib/components/Modal.svelte';
@@ -15,6 +17,7 @@
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { optionalSection, sectionOr } from '#lib/optionalSection';
   import { isHeadMoved } from '#lib/api/error';
+  import { hasLineCounts, omittedPatchNote } from '#lib/diffOmission';
   import type { DiffLine, MergeQueueEntry, PrDiff } from '#lib/api/pulls';
   import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
   import { revealHash } from '#lib/htmlUrlTargets';
@@ -60,6 +63,7 @@
   let activeTab = $state('conversation');
   let mergeStrategy = $state('merge');
   let merging = $state(false);
+  let settlingMerge = $state(false);
   // Off by default: deleting someone's branch is opt-in per merge. The server
   // reports the outcome beside the merge — a kept branch is not a failed merge
   // (card_2060696224ff).
@@ -188,6 +192,7 @@
     applyingSuggestionId = null;
     applyingSuggestions = false;
     merging = false;
+    settlingMerge = false;
     managingAutoMerge = false;
     managingMergeQueue = false;
     dismissingReviewId = null;
@@ -585,6 +590,29 @@
     );
   }
 
+  /**
+   * Say what became of a merge the server was interrupted in and cannot tell
+   * about. It refuses while somebody is at work on the merge, and may find by now
+   * that it took place, so the pull request is read again either way.
+   */
+  async function settleMerge(state: 'open' | 'closed') {
+    await runMutation(
+      async (route) => {
+        let refusal: unknown = null;
+        try {
+          await pulls.update(route.owner, route.repo, route.number, { state });
+        } catch (e) {
+          refusal = e;
+        }
+        if (isCurrentRoute(route)) {
+          await loadPR(route.owner, route.repo, route.number, route.generation);
+        }
+        if (refusal) throw refusal;
+      },
+      (busy) => settlingMerge = busy,
+    );
+  }
+
   async function enableAutoMerge() {
     const strategy = mergeStrategy;
     const head = seenHead;
@@ -849,7 +877,25 @@
             </div>
           {/if}
 
+          {#if pr.head_sha}<CommitStatuses {owner} {repo} sha={pr.head_sha} />{/if}
+
           <!-- Merge box -->
+          {#if pr.state === 'merging'}
+            <div class="merge-unfinished" role="status">
+              <strong>{pr.merge_undecided ? t('pulls.unfinished.undecided_title') : t('pulls.unfinished.under_way_title')}</strong>
+              <p>{pr.merge_undecided ? t('pulls.unfinished.undecided') : t('pulls.unfinished.under_way')}</p>
+              {#if pr.merge_undecided && permission.canWrite}
+                <div class="merge-row">
+                  <button type="button" class="btn-secondary merge-close" onclick={() => settleMerge('closed')} disabled={mutationBusy || settlingMerge}>
+                    {t('pulls.unfinished.close')}
+                  </button>
+                  <button type="button" class="btn-secondary merge-reopen" onclick={() => settleMerge('open')} disabled={mutationBusy || settlingMerge}>
+                    {t('pulls.unfinished.reopen')}
+                  </button>
+                </div>
+              {/if}
+            </div>
+          {/if}
           {#if pr.state === 'open'}
             <div class="merge-box">
               {#if pr.is_draft}
@@ -1052,12 +1098,15 @@
               <span class="addition-text">+{diffData.stats.total_additions}</span>
               <span class="deletion-text">−{diffData.stats.total_deletions}</span>
             </div>
+            <DiffTruncationNote diff={diffData} />
             {#each diffData.files_changed as file (file.path)}
+              {@const omitted = omittedPatchNote(file, t)}
               <section class="diff-file">
                 <header class="diff-file-header">
                   <code>{file.path}</code>
-                  <span><span class="addition-text">+{file.additions}</span> <span class="deletion-text">−{file.deletions}</span></span>
+                  {#if hasLineCounts(file)}<span><span class="addition-text">+{file.additions}</span> <span class="deletion-text">−{file.deletions}</span></span>{/if}
                 </header>
+                {#if omitted}<p class="patch-omitted">{omitted}</p>{/if}
                 <div class="diff-lines">
                   {#each file.lines as line, index (`${file.path}:${index}`)}
                     {@const target = commentLocation(file.path, line, index)}
@@ -1377,6 +1426,8 @@
   .auto-merge-pending > div { display: flex; flex-direction: column; gap: 4px; }
   .auto-merge-pending small { color: var(--text-secondary); }
   .queue-summary { display: flex; flex-direction: column; gap: 4px; margin: -8px 0 16px; padding: 10px 16px; border: 1px solid var(--border); border-radius: var(--radius); color: var(--text-secondary); font-size: 12px; }
+  .merge-unfinished { margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning, var(--border)); border-radius: var(--radius); background: var(--bg-tertiary); }
+  .merge-unfinished p { margin: 8px 0; color: var(--text-secondary); }
   .changes-not-loaded { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning, var(--border)); border-radius: var(--radius); background: var(--bg-tertiary); }
   .ci-held { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning, var(--border)); border-radius: var(--radius); background: var(--bg-tertiary); }
   .ci-held > div { display: flex; flex-direction: column; gap: 4px; }
@@ -1429,6 +1480,7 @@
   .deletion-text { color: var(--red); }
   .diff-file { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
   .diff-file-header { display: flex; justify-content: space-between; padding: 10px 12px; background: var(--bg-tertiary); border-bottom: 1px solid var(--border); font-size: 13px; }
+  .patch-omitted { margin: 0; padding: 10px 12px; color: var(--text-secondary); font-size: 13px; }
   .diff-lines { overflow-x: auto; }
   .diff-line {
     display: grid;

@@ -52,6 +52,13 @@ const INNER_RESPONSE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Per-call ceiling, the in-process twin of `plombir-git-mcp`'s HTTP timeout.
 const INNER_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// What the audit log keeps of a tool name this server does not have. The
+/// names it does have are far shorter.
+const TOOL_NAME_MAX_CHARS: usize = 100;
+
+/// What the audit log keeps of a path a tool call names.
+const PATH_MAX_CHARS: usize = 1024;
+
 /// JSON-RPC error code for a tool the caller's token does not admit.
 const TOOL_NOT_PERMITTED: i32 = -32003;
 
@@ -267,7 +274,7 @@ pub async fn mcp_endpoint(
                     &headers,
                     serde_json::json!({
                         "reason": "mcp_tool",
-                        "tool": tool,
+                        "tool": rg_core::audit::clipped(tool, TOOL_NAME_MAX_CHARS),
                         "method": request.method,
                     }),
                 )
@@ -306,17 +313,45 @@ pub async fn mcp_endpoint(
     let mcp_state = rg_mcp::AppState::in_process(Arc::new(transport));
 
     // The tools are synchronous and drive their API calls with `block_on`, so
-    // they run on the blocking pool, never on a runtime worker.
+    // they run on the blocking pool, never on a runtime worker. There a tool
+    // runs to its end even if the agent hangs up, so its audit row is written
+    // by a task that outlives the request too — otherwise hanging up in time
+    // would be the way to act without leaving one (card_e574bdc1b5c0).
     let request = Arc::new(request);
-    let dispatched = {
+    let call = {
         let request = Arc::clone(&request);
-        tokio::task::spawn_blocking(move || rg_mcp::dispatch(&mcp_state, &request)).await
+        let state = state.clone();
+        async move {
+            let dispatched = {
+                let request = Arc::clone(&request);
+                tokio::task::spawn_blocking(move || rg_mcp::dispatch(&mcp_state, &request)).await
+            };
+            // One audit row per tool call; a resource read keeps the journal
+            // it had. A tool that panicked was called as well.
+            if let Some(tool) = tool.filter(|_| request.method == "tools/call") {
+                let is_error = match &dispatched {
+                    Ok(Some(response)) => tool_call_failed(response),
+                    Ok(None) => false,
+                    Err(_) => true,
+                };
+                record_tool_call(
+                    &state,
+                    user_id,
+                    &headers,
+                    &tool,
+                    request.params.as_ref(),
+                    is_error,
+                )
+                .await;
+            }
+            dispatched.map_err(anyhow::Error::from)
+        }
     };
-    let response = match dispatched {
+    let response = match state.tracked_ref_operation(call).await {
         Ok(Some(response)) => response,
         Ok(None) => return StatusCode::ACCEPTED.into_response(),
         Err(error) => {
-            return crate::error::AppError::internal(format!("MCP dispatch failed: {error}"))
+            return crate::error::AppError::internal(format!("MCP dispatch failed: {error:#}"))
                 .into_response();
         }
     };
@@ -357,49 +392,72 @@ pub async fn mcp_endpoint(
         }
     }
 
-    // One audit row per tool call; a resource read keeps the journal it had.
-    if let Some(tool) = tool.as_ref().filter(|_| request.method == "tools/call") {
-        let is_error = response
-            .pointer("/result/isError")
-            .and_then(|flag| flag.as_bool())
-            .unwrap_or(response.get("error").is_some());
-        let actor = rg_core::audit::AuditActor::resolve_after_the_fact(&state.db, user_id).await;
-        let target = ToolCallTarget::of(request.params.as_ref());
-        let resource_id = match &target.repository {
-            Some((owner, name)) => {
-                rg_core::repo::service::find_repo_by_owner_name(&state.db, owner, name)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|repository| repository.id)
-            }
-            None => None,
-        };
-        let resource_name = target
-            .repository
-            .as_ref()
-            .map(|(owner, name)| format!("{owner}/{name}"));
-        let mut details = serde_json::json!({ "tool": tool, "is_error": is_error });
-        if let Some(number) = target.number {
-            details["number"] = serde_json::json!(number);
-        }
-        if let Some(path) = target.path {
-            details["path"] = serde_json::json!(path);
-        }
-        rg_core::audit::record(
-            &state.db,
-            &actor,
-            MCP_TOOL_CALL_ACTION,
-            resource_name.as_ref().map(|_| "repo"),
-            resource_id,
-            resource_name.as_deref(),
-            Some(&headers),
-            Some(details),
-        )
-        .await;
-    }
-
     json_rpc(StatusCode::OK, response)
+}
+
+/// Whether a `tools/call` answer reports a failure: a tool result with
+/// `isError`, or a JSON-RPC error in place of a result.
+fn tool_call_failed(response: &rg_mcp::protocol::JsonRpcResponse) -> bool {
+    response
+        .result
+        .as_ref()
+        .and_then(|result| result.get("isError"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(response.error.is_some())
+}
+
+/// Write the audit row of one tool call.
+async fn record_tool_call(
+    state: &AppState,
+    user_id: i64,
+    headers: &HeaderMap,
+    tool: &str,
+    params: Option<&serde_json::Value>,
+    is_error: bool,
+) {
+    let actor = rg_core::audit::AuditActor::resolve_after_the_fact(&state.db, user_id).await;
+    let target = ToolCallTarget::of(params);
+    let resource_id = match &target.repository {
+        Some((owner, name)) => {
+            rg_core::repo::service::find_repo_by_owner_name(&state.db, owner, name)
+                .await
+                .ok()
+                .flatten()
+                .map(|repository| repository.id)
+        }
+        None => None,
+    };
+    let resource_name = target
+        .repository
+        .as_ref()
+        .map(|(owner, name)| format!("{owner}/{name}"));
+    // A name this server does not implement is only what the caller typed.
+    let mut details = if rg_mcp::tools::tool_routes(tool).is_some() {
+        serde_json::json!({ "tool": tool, "is_error": is_error })
+    } else {
+        serde_json::json!({
+            "tool": null,
+            "unknown_tool": rg_core::audit::clipped(tool, TOOL_NAME_MAX_CHARS),
+            "is_error": is_error,
+        })
+    };
+    if let Some(number) = target.number {
+        details["number"] = serde_json::json!(number);
+    }
+    if let Some(path) = target.path {
+        details["path"] = serde_json::json!(rg_core::audit::clipped(&path, PATH_MAX_CHARS));
+    }
+    rg_core::audit::record(
+        &state.db,
+        &actor,
+        MCP_TOOL_CALL_ACTION,
+        resource_name.as_ref().map(|_| "repo"),
+        resource_id,
+        resource_name.as_deref(),
+        Some(headers),
+        Some(details),
+    )
+    .await;
 }
 
 /// The audit action every tool call through this endpoint writes.

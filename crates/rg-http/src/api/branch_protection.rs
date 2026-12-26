@@ -7,8 +7,8 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::api::access_audit::{grant_actor, named_grant_list, record_grant};
-use crate::api::repo_access::{RepoAdmin, RepoRead};
-use crate::api::user_ref::{name_allow_list, resolve_allow_list, AllowedUser};
+use crate::api::repo_access::{may_write, RepoAdmin, RepoRead};
+use crate::api::user_ref::{name_allow_list, resolve_allow_list, shown_to, AllowedUser};
 use crate::error::AppError;
 use crate::AppState;
 
@@ -134,15 +134,23 @@ fn protection_details(response: &ProtectionResponse) -> serde_json::Value {
         ("name" = String, Path, description = "name"),
     ),
     responses(
-        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 200, description = "Success. `allowed_push_users` and \
+                                     `allowed_push_user_ids` only for a caller who may write to \
+                                     the repository", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
 pub async fn list_protections(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((owner, repo)): Path<(String, String)>,
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
+    let viewer = super::auth::extract_user_id(&headers, &state.jwt_secret);
+    let writer = match may_write(&state, &repository, viewer).await {
+        Ok(writer) => writer,
+        Err(error) => return error.into_response(),
+    };
     let protections =
         match rg_core::branch_protection::service::list_protections(&state.db, &owner, &repo).await
         {
@@ -154,9 +162,13 @@ pub async fn list_protections(
         };
     let mut named = Vec::with_capacity(protections.len());
     for protection in protections {
-        match named_response(&state.db, protection).await {
-            Ok(response) => named.push(response),
+        let response = match named_response(&state.db, protection).await {
+            Ok(response) => response,
             Err(e) => return AppError::from(e).into_response(),
+        };
+        match shown_to(response, writer) {
+            Ok(shown) => named.push(shown),
+            Err(e) => return e.into_response(),
         }
     }
     (StatusCode::OK, Json(named)).into_response()
@@ -258,20 +270,31 @@ pub async fn create_protection(
         ("id" = i64, Path, description = "id"),
     ),
     responses(
-        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 200, description = "Success. `allowed_push_users` and \
+                                     `allowed_push_user_ids` only for a caller who may write to \
+                                     the repository", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
 pub async fn get_protection(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((owner, repo, id)): Path<(String, String, i64)>,
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
+    let viewer = super::auth::extract_user_id(&headers, &state.jwt_secret);
+    let writer = match may_write(&state, &repository, viewer).await {
+        Ok(writer) => writer,
+        Err(error) => return error.into_response(),
+    };
     match rg_core::branch_protection::service::get_protection_for_repo(&state.db, &owner, &repo, id)
         .await
     {
         Ok(protection) => match named_response(&state.db, protection).await {
-            Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+            Ok(response) => match shown_to(response, writer) {
+                Ok(shown) => (StatusCode::OK, Json(shown)).into_response(),
+                Err(e) => e.into_response(),
+            },
             Err(e) => AppError::from(e).into_response(),
         },
         Err(e) => AppError::from(e).into_response(),

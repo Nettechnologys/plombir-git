@@ -8,6 +8,7 @@ use crate::entities::attachment::{
     self, ActiveModel as AttachmentActiveModel, Entity as AttachmentEntity,
     Model as AttachmentModel,
 };
+use crate::entities::{issue_comment, review_comment};
 
 /// Record an attachment. An error that is not [`crate::CommitOutcomeUnknown`]
 /// leaves no row.
@@ -124,6 +125,68 @@ async fn list_for_target(
         .all(db)
         .await
         .context("db: list attachments for target")
+}
+
+/// The attachments of an issue and of its comments.
+pub fn in_issue(issue_id: i64) -> Condition {
+    let comments = sea_query::Query::select()
+        .column(issue_comment::Column::Id)
+        .from(issue_comment::Entity)
+        .and_where(issue_comment::Column::IssueId.eq(issue_id))
+        .to_owned();
+    Condition::any()
+        .add(attachment::Column::IssueId.eq(issue_id))
+        .add(attachment::Column::IssueCommentId.in_subquery(comments))
+}
+
+/// The attachments of a pull request and of its review comments.
+pub fn in_pull_request(pr_id: i64) -> Condition {
+    let comments = sea_query::Query::select()
+        .column(review_comment::Column::Id)
+        .from(review_comment::Entity)
+        .and_where(review_comment::Column::PrId.eq(pr_id))
+        .to_owned();
+    Condition::any()
+        .add(attachment::Column::PullRequestId.eq(pr_id))
+        .add(attachment::Column::ReviewCommentId.in_subquery(comments))
+}
+
+/// The attachments of one issue comment.
+pub fn in_issue_comment(comment_id: i64) -> Condition {
+    Condition::all().add(attachment::Column::IssueCommentId.eq(comment_id))
+}
+
+/// The attachments of one review comment.
+pub fn in_review_comment(comment_id: i64) -> Condition {
+    Condition::all().add(attachment::Column::ReviewCommentId.eq(comment_id))
+}
+
+/// The keys the files of `these` attachments have in the blob storage.
+pub async fn blob_keys<C: ConnectionTrait>(db: &C, these: Condition) -> Result<Vec<String>> {
+    AttachmentEntity::find()
+        .select_only()
+        .column(attachment::Column::BlobKey)
+        .filter(these)
+        .order_by_asc(attachment::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list the files of attachments")
+}
+
+/// Delete `these` attachments with what they hang on, whose rows the
+/// transaction holds, and return the keys of their files.
+pub(crate) async fn delete_all(
+    transaction: &DatabaseTransaction,
+    these: Condition,
+) -> Result<Vec<String>> {
+    let keys = blob_keys(transaction, these.clone()).await?;
+    AttachmentEntity::delete_many()
+        .filter(these)
+        .exec(transaction)
+        .await
+        .context("db: delete attachments with what they hang on")?;
+    Ok(keys)
 }
 
 pub async fn repo_size(db: &DatabaseConnection, repo_id: i64) -> Result<i64> {

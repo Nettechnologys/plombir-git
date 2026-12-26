@@ -29,6 +29,7 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
+use crate::agent_scope::TokenGrant;
 use crate::error::AppError;
 use crate::AppState;
 
@@ -60,6 +61,7 @@ pub(crate) async fn follow_renamed_repository(
         .map(|original| original.0.clone())
         .unwrap_or_else(|| request.uri().clone());
     let headers = request.headers().clone();
+    let grant = request.extensions().get::<TokenGrant>().cloned();
     let response = next.run(request).await;
     if !matches!(
         response.status(),
@@ -68,8 +70,12 @@ pub(crate) async fn follow_renamed_repository(
         return response;
     }
     // An invalid explicit credential is refused independently of the target.
-    // Only the anonymous LFS challenge may need an alias lookup before retry.
-    if response.status() == StatusCode::UNAUTHORIZED && headers.contains_key(header::AUTHORIZATION)
+    // Only an anonymous challenge may need an alias lookup before the retry —
+    // and a package registry's, which it also sends to a client whose
+    // credentials are simply not an account's (`crate::registry_challenge`).
+    if response.status() == StatusCode::UNAUTHORIZED
+        && headers.contains_key(header::AUTHORIZATION)
+        && !crate::registry_challenge::is_registry_path(uri.path())
     {
         return response;
     }
@@ -82,7 +88,7 @@ pub(crate) async fn follow_renamed_repository(
         return response;
     };
     let lfs = is_lfs_api(rest);
-    match redirect_target(&state, &headers, owner, name).await {
+    match redirect_target(&state, &headers, grant.as_ref(), owner, name).await {
         RenamedTarget::Readable(new_owner, new_name) => {
             let location = format!(
                 "{API_REPOS}{new_owner}/{new_name}{rest}{}",
@@ -127,10 +133,14 @@ enum RenamedTarget {
     Nothing,
 }
 
-/// The repository `owner/name` was moved away from, checked against the caller.
+/// The repository `owner/name` was moved away from, checked against the caller
+/// — the account, and the token it came with: one confined to repositories is
+/// not told what became of another, though its account may know (audit finding
+/// F13).
 async fn redirect_target(
     state: &AppState,
     headers: &HeaderMap,
+    grant: Option<&TokenGrant>,
     owner: &str,
     name: &str,
 ) -> RenamedTarget {
@@ -143,6 +153,9 @@ async fn redirect_target(
         }
     };
     let (target, new_owner) = found;
+    if grant.is_some_and(|grant| !grant.admits_repository(target.id)) {
+        return RenamedTarget::Nothing;
+    }
     match crate::api::repo_access::check_read(state, headers, &target).await {
         Ok(()) => RenamedTarget::Readable(new_owner, target.name),
         Err(_) => RenamedTarget::Nothing,

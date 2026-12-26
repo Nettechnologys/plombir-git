@@ -525,6 +525,7 @@ pub struct VerifyMfaResponse {
         (status = 400, description = "MFA not enabled"),
         (status = 401, description = "Invalid credentials or MFA code"),
         (status = 500, description = "Internal server error"),
+        (status = 503, description = "`MAINTENANCE_MODE`: only an administrator can sign in"),
     ),
 )]
 pub async fn verify_mfa(
@@ -562,6 +563,9 @@ pub async fn verify_mfa(
     if !user.mfa_enabled {
         return Err(AppError::bad_request("MFA not enabled"));
     }
+    // The challenge proves the first factor, so the answer goes to the account's
+    // holder; before the code, so a refusal does not spend it.
+    crate::middleware::admit_sign_in(&state, &user).await?;
 
     confirm_second_factor(
         &state,

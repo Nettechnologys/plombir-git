@@ -106,7 +106,8 @@ treat an agent as a participant of its own rather than as its owner:
   same thing (`file://` needs `read_file`, `issue://` needs `get_issue`,
   `repo://` needs `list_repos`).
 - **A person approves.** An agent can do the whole loop through MCP — start a
-  branch with `write_file`, `create_pr`, read inline review with
+  branch with `write_file` (`from` says what the new branch starts from; a
+  `branch` that does not exist is refused without it), `create_pr`, read inline review with
   `list_review_comments`, push a fix, answer in the thread
   (`create_review_comment` with `reply_to_id`), and read CI with
   `list_pipelines` / `get_commit_status` — but a bot's approval never counts
@@ -131,6 +132,9 @@ treat an agent as a participant of its own rather than as its owner:
   request outside a token's narrowing answers `403` and is written as
   `agent.scope_denied`; and every audit row made through a token carries
   `credential.token_id` and, through MCP, `credential.mcp_tool`.
+- **[Maintenance mode](install.md#maintenance-mode).** Reading tools keep
+  working; a tool that writes answers with an error that says the instance is in
+  maintenance mode.
 
 #### One person and their agent
 

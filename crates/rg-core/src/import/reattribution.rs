@@ -255,10 +255,24 @@ pub async fn claim(
     identities: &[SourceIdentity],
     repo_ids: &[i64],
 ) -> Result<ClaimOutcome> {
-    let mut outcome = ClaimOutcome::default();
     if identities.is_empty() || repo_ids.is_empty() {
-        return Ok(outcome);
+        return Ok(ClaimOutcome::default());
     }
+    // Five tables in one transaction: a server may end it in favour of another
+    // one, and a retry starts from nothing.
+    rg_db::contention::retry_transaction("claim imported records", || {
+        claim_once(db, user_id, identities, repo_ids)
+    })
+    .await
+}
+
+async fn claim_once(
+    db: &DatabaseConnection,
+    user_id: i64,
+    identities: &[SourceIdentity],
+    repo_ids: &[i64],
+) -> Result<ClaimOutcome> {
+    let mut outcome = ClaimOutcome::default();
     let txn = db
         .begin()
         .await

@@ -525,66 +525,28 @@ pub async fn submit_review(
         Err(e) => return AppError::from(e).into_response(),
     };
 
-    match rg_core::review::service::submit_review(
-        &state.db_pools(),
-        repo_model.id,
-        number,
-        user_id,
-        action,
-        req.body,
-        commit_id,
-    )
-    .await
-    {
-        Ok(review) => {
+    // One operation from the review to the last thing it owes. An approval may be
+    // what a merge waited for, and then the base branch moves in here, on a thread
+    // nothing can cancel: a reviewer who closes the page must not take the hooks of
+    // that merge along (card_5c8c3448232a).
+    let operation_state = state.clone();
+    let body = req.body;
+    let submitted = state
+        .tracked_ref_operation(async move {
+            let state = operation_state;
+            let review = rg_core::review::service::submit_review(
+                &state.db_pools(),
+                repo_model.id,
+                number,
+                user_id,
+                action,
+                body,
+                commit_id,
+            )
+            .await?;
             if should_attempt_auto_merge {
-                // An approval is the last condition an auto-merge or a queued PR
-                // was waiting on, so this is a merge path like any other: the
-                // base branch it moves owes the post-push hooks, and until
-                // card_73a1ec5b32f3 both ref moves here were dropped.
-                let mut merged = Vec::new();
-                match rg_core::pull_request::try_auto_merge(
-                    &state.db_pools(),
-                    &state.repo_root,
-                    &owner,
-                    &repo,
-                    number,
-                    &state.storage_limits,
-                )
-                .await
-                {
-                    Ok(outcome) => {
-                        tracing::info!(pr_id = pr.id, status = %outcome.status, "auto-merge evaluated after approval");
-                        merged.extend(outcome.merge.and_then(|merge| merge.base_ref_update));
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            pr_id = pr.id,
-                            error = %format!("{error:#}"),
-                            "auto-merge attempt after approval failed"
-                        )
-                    }
-                }
-                let queue_run = rg_core::pull_request::merge_queue::process_repository_with_ci(
-                    &state.db,
-                    &state.repo_root,
-                    &repo_model,
-                    &state.pipeline_ci(),
-                )
-                .await;
-                // A pass that stopped part-way still merged everything ahead of
-                // the failure. Those ref moves are taken first, so a failure on
-                // a later entry no longer silently costs the earlier merges
-                // their hooks (card_94dbd5fd4bce).
-                merged.extend(queue_run.done.merged_ref_updates);
-                if let Some(error) = queue_run.error {
-                    tracing::warn!(
-                        repo_id = repo_model.id,
-                        error = %format!("{error:#}"),
-                        "merge queue evaluation after approval failed"
-                    );
-                }
-                state.spawn_merge_push_hooks(Some(user_id), merged);
+                merge_what_the_approval_allowed(&state, &owner, &repo, &repo_model, &pr, user_id)
+                    .await;
             }
             if let Some(body) = review.body.as_deref() {
                 start_iteration_on_mention(
@@ -596,10 +558,72 @@ pub async fn submit_review(
                 )
                 .await;
             }
-            (StatusCode::CREATED, Json(review)).into_response()
-        }
+            Ok(review)
+        })
+        .await;
+
+    match submitted {
+        Ok(review) => (StatusCode::CREATED, Json(review)).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
+}
+
+/// An approval is the last condition an auto-merge or a queued PR was waiting
+/// on, so this is a merge path like any other: the base branch it moves owes the
+/// post-push hooks, and until card_73a1ec5b32f3 both ref moves here were dropped.
+///
+/// The approval itself stands whatever happens here, so a failure is logged and
+/// not returned.
+async fn merge_what_the_approval_allowed(
+    state: &AppState,
+    owner: &str,
+    repo: &str,
+    repo_model: &rg_db::entities::repository::Model,
+    pr: &rg_db::entities::pull_request::Model,
+    user_id: i64,
+) {
+    let mut merged = Vec::new();
+    match rg_core::pull_request::try_auto_merge(
+        &state.db_pools(),
+        &state.repo_root,
+        owner,
+        repo,
+        pr.number,
+        &state.storage_limits,
+    )
+    .await
+    {
+        Ok(outcome) => {
+            tracing::info!(pr_id = pr.id, status = %outcome.status, "auto-merge evaluated after approval");
+            merged.extend(outcome.merge.and_then(|merge| merge.base_ref_update));
+        }
+        Err(error) => {
+            tracing::warn!(
+                pr_id = pr.id,
+                error = %format!("{error:#}"),
+                "auto-merge attempt after approval failed"
+            )
+        }
+    }
+    let queue_run = rg_core::pull_request::merge_queue::process_repository_with_ci(
+        &state.db,
+        &state.repo_root,
+        repo_model,
+        &state.pipeline_ci(),
+    )
+    .await;
+    // A pass that stopped part-way still merged everything ahead of the
+    // failure. Those ref moves are taken first, so a failure on a later entry no
+    // longer silently costs the earlier merges their hooks (card_94dbd5fd4bce).
+    merged.extend(queue_run.done.merged_ref_updates);
+    if let Some(error) = queue_run.error {
+        tracing::warn!(
+            repo_id = repo_model.id,
+            error = %format!("{error:#}"),
+            "merge queue evaluation after approval failed"
+        );
+    }
+    state.spawn_merge_push_hooks(Some(user_id), merged);
 }
 
 /// A review or a line comment that mentions the bot of the pull request may
@@ -1329,18 +1353,22 @@ pub async fn apply_review_suggestion(
         Err(error) => return error.into_response(),
     };
 
-    match rg_core::review::service::apply_suggestion(
-        &state.db,
-        &state.repo_root,
-        &source_repo,
-        &source_namespace,
-        &pr,
-        id,
-        &actor,
-    )
-    .await
-    {
-        Ok(applied) => {
+    // The commit moves the head branch, so what it owes is in the same operation:
+    // whoever applied it may be gone by then (card_71ae11daab64).
+    let operation_state = state.clone();
+    let applied = state
+        .tracked_ref_operation(async move {
+            let state = operation_state;
+            let applied = rg_core::review::service::apply_suggestion(
+                &state.db,
+                &state.repo_root,
+                &source_repo,
+                &source_namespace,
+                &pr,
+                id,
+                &actor,
+            )
+            .await?;
             after_suggestions_applied(
                 &state,
                 actor_id,
@@ -1349,6 +1377,11 @@ pub async fn apply_review_suggestion(
                 &source_namespace,
                 &applied.commit_sha,
             );
+            Ok(applied)
+        })
+        .await;
+    match applied {
+        Ok(applied) => {
             let rg_core::review::service::AppliedSuggestion {
                 comment,
                 commit_sha,
@@ -1411,18 +1444,21 @@ pub async fn apply_review_suggestions(
         Ok(access) => access,
         Err(error) => return error.into_response(),
     };
-    match rg_core::review::service::apply_suggestions(
-        &state.db,
-        &state.repo_root,
-        &source_repo,
-        &source_namespace,
-        &pr,
-        &request.comment_ids,
-        &actor,
-    )
-    .await
-    {
-        Ok(applied) => {
+    // One operation, as in `apply_review_suggestion`.
+    let operation_state = state.clone();
+    let applied = state
+        .tracked_ref_operation(async move {
+            let state = operation_state;
+            let applied = rg_core::review::service::apply_suggestions(
+                &state.db,
+                &state.repo_root,
+                &source_repo,
+                &source_namespace,
+                &pr,
+                &request.comment_ids,
+                &actor,
+            )
+            .await?;
             after_suggestions_applied(
                 &state,
                 actor_id,
@@ -1431,8 +1467,11 @@ pub async fn apply_review_suggestions(
                 &source_namespace,
                 &applied.commit_sha,
             );
-            applied_suggestions_response(&state, &owner, &repo, number, applied).await
-        }
+            Ok(applied)
+        })
+        .await;
+    match applied {
+        Ok(applied) => applied_suggestions_response(&state, &owner, &repo, number, applied).await,
         // "Outdated suggestion" and "branch head changed" carry
         // `rg_core::error::Conflict` and still answer 409; the shape checks carry
         // `InvalidRequest` and answer 400. Matching on the rendered message used

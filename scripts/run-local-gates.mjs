@@ -121,6 +121,13 @@ export const CARGO_JOBS = new Map([
     'mysql-smoke',
     { ciOnly: 'needs a live MySQL; the workflow gets one from a service container.' },
   ],
+  [
+    'forge-journeys',
+    {
+      ciOnly: 'walks the HTTP journeys on SQLite, a live PostgreSQL and a live MySQL; '
+        + 'the workflow gets the servers from service containers.',
+    },
+  ],
 ]);
 
 // Ordered cheapest-first, so the fastest feedback lands first when several fail.

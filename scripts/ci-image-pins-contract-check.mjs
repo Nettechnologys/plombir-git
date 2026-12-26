@@ -56,8 +56,8 @@ const ROOT_DOCKERFILE = 'Dockerfile';
 // The stages the pin file must declare, and why each is there. A new pin is a
 // new entry here, so the reader that consumes it is named in review.
 const STAGES = new Map([
-  ['postgres', 'the postgres-smoke service in .github/workflows/regression.yml'],
-  ['mysql', 'the mysql-smoke service in .github/workflows/regression.yml'],
+  ['postgres', 'the postgres-smoke and forge-journeys services in .github/workflows/regression.yml'],
+  ['mysql', 'the mysql-smoke and forge-journeys services in .github/workflows/regression.yml'],
   ['nginx', `the nginx image ${PROXY_SCRIPT} loads deploy/nginx.conf.example with`],
   ['caddy', `the Caddy image ${PROXY_SCRIPT} loads deploy/Caddyfile.example with`],
   ['dockerfile-frontend', `the \`# syntax=\` directive on the first line of ${ROOT_DOCKERFILE}`],

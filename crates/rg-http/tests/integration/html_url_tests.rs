@@ -133,7 +133,9 @@ async fn every_listed_resource_names_its_page() {
         .http
         .post(f.url("/contents/feature.txt"))
         .bearer_auth(&f.token)
-        .json(&json!({ "content": "feature\n", "message": "feature", "branch": "feature" }))
+        .json(&json!({
+            "content": "feature\n", "message": "feature", "branch": "feature", "from": "main",
+        }))
         .send()
         .await
         .unwrap();

@@ -264,6 +264,23 @@ describe('account and admin collection state ownership', () => {
 		expect(rendered.container.textContent).not.toContain('stale-page-user');
 	});
 
+	it('finds a user from the first page on and keeps the words while paging', async () => {
+		admin.listUsers.mockResolvedValue({ data: [adminUser(1, 'someone')], pagination: pagination(1, 3) });
+		rendered = await renderComponent(AdminUsersPage);
+		await click(element(rendered.container, '.pagination button:last-child'));
+
+		await input(element(rendered.container, '#admin-user-search'), ' ivan ');
+		await submit(element<HTMLFormElement>(rendered.container, 'form.user-search'));
+		expect(admin.listUsers).toHaveBeenLastCalledWith(1, 20, 'ivan');
+		await click(element(rendered.container, '.pagination button:last-child'));
+		expect(admin.listUsers).toHaveBeenLastCalledWith(2, 20, 'ivan');
+
+		admin.listUsers.mockResolvedValue({ data: [], pagination: pagination(1, 1) });
+		await input(element(rendered.container, '#admin-user-search'), 'nobody');
+		await submit(element<HTMLFormElement>(rendered.container, 'form.user-search'));
+		expect(rendered.container.textContent).toContain('No users found');
+	});
+
 	it('shares one admin-user row claim between unlock, edit and delete controls', async () => {
 		const mutation = deferred<unknown>();
 		admin.listUsers.mockResolvedValue({

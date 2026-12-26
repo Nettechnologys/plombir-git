@@ -267,6 +267,18 @@ describe('agent profile', () => {
 		});
 	});
 
+	it('offers no form over a profile it could not read', async () => {
+		bots.getAgentProfile.mockRejectedValueOnce(new ApiError('database is busy', 503));
+		await openProfile();
+		expect(rendered!.container.textContent).toContain('database is busy');
+		expect(rendered!.container.querySelector('form.profile-form')).toBeNull();
+
+		bots.getAgentProfile.mockResolvedValue(storedProfile());
+		await click(element(rendered!.container, '.agent-profile .retry'));
+		expect(rendered!.container.textContent).not.toContain('database is busy');
+		expect(field('Repositories').value).toBe('alice/app');
+	});
+
 	it('says when this instance does not run agents', async () => {
 		instance.get.mockResolvedValue({ agents_enabled: false });
 		await openProfile();

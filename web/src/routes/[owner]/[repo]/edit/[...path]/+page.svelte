@@ -191,7 +191,7 @@
     }
   }
 
-  async function saveFile(payload: { path: string; content: string; message: string; branch: string; sha?: string }) {
+  async function saveFile(payload: { path: string; content: string; message: string; branch: string; from?: string; sha?: string }) {
     const expectedOwner = owner;
     const expectedRepo = repo;
     const expectedPath = path;
@@ -201,6 +201,7 @@
 
     await repos.saveContent(expectedOwner, expectedRepo, expectedPath, {
       branch: next.branch,
+      from: next.from,
       content: next.content,
       message: next.message,
       sha: next.sha,
@@ -236,6 +237,7 @@
       initialContent={blobData.content}
       initialSha={blobData.sha}
       branch={targetBranch}
+      viewedRef={branch}
       cancelHref={blobHref(path, branch)}
       {disabledReason}
       onSave={saveFile}

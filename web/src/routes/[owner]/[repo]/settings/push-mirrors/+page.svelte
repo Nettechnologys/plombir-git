@@ -277,7 +277,7 @@
         </div>
         <div class="form-group small">
           <label for="push-mirror-interval">{t('settings.push_mirrors.interval_hours')}</label>
-          <input id="push-mirror-interval" type="number" min="0" step="1" bind:value={intervalHours} disabled={creating} />
+          <input id="push-mirror-interval" type="number" min="0" max="8760" step="1" bind:value={intervalHours} disabled={creating} />
           <p class="hint">{t('settings.push_mirrors.interval_hint')}</p>
         </div>
         <div class="form-group checkbox-group">

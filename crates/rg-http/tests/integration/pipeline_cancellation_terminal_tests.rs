@@ -314,8 +314,8 @@ async fn an_unreadable_finish_status_is_refused_instead_of_hanging_the_pipeline(
     assert_eq!(
         chain_statuses(&db, &fixture).await,
         (
-            "pending".to_string(),
-            "pending".to_string(),
+            "running".to_string(),
+            "running".to_string(),
             "running".to_string()
         ),
         "a refused report must leave the chain exactly where it was"

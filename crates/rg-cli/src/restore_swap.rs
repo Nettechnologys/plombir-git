@@ -34,7 +34,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use rg_core::platform::fs::{create_new_owner_only, discard_file};
+use rg_core::platform::fs::{create_new_owner_only, discard_file, sync_directory_of};
 use rg_db::sqlite_process_guard::RESTORE_RECORD_SUFFIX;
 use serde::{Deserialize, Serialize};
 
@@ -533,24 +533,6 @@ pub(crate) fn is_taken(path: &Path) -> anyhow::Result<bool> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("failed to inspect {}", path.display())),
-    }
-}
-
-/// Make the renames in `path`'s directory survive a power loss.
-pub(crate) fn sync_directory_of(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::File::open(directory)?.sync_all()
-    }
-    // A directory cannot be opened as a file elsewhere.
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
     }
 }
 

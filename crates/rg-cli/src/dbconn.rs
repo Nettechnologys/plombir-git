@@ -9,7 +9,10 @@
 //! `package list`) failed opaquely on exactly the same misconfiguration. Route
 //! all of them through here instead.
 
+use std::sync::Arc;
+
 use anyhow::Context;
+use rg_db::server_presence::ServerPresence;
 use rg_db::DatabaseConnection;
 
 /// A database connection paired with the process lease that makes opening it
@@ -17,6 +20,7 @@ use rg_db::DatabaseConnection;
 pub(crate) struct GuardedDatabaseConnection {
     connection: DatabaseConnection,
     process_guard: Option<rg_db::sqlite_process_guard::SqliteProcessGuard>,
+    server_presence: Option<Arc<ServerPresence>>,
 }
 
 impl GuardedDatabaseConnection {
@@ -31,6 +35,18 @@ impl GuardedDatabaseConnection {
     /// restart really does overlap two processes there.
     pub(crate) fn excludes_other_processes(&self) -> bool {
         self.process_guard.is_some()
+    }
+
+    /// Close the database and then give up the lease, at the end of a command
+    /// that had the database to itself: a SQLite database is one file then.
+    pub(crate) async fn close(self) {
+        rg_db::close(&self.connection, None).await;
+    }
+
+    /// The place this server holds in a PostgreSQL or MySQL database, by which
+    /// `rotate-encryption-key` knows that it runs. `None` for anything else.
+    pub(crate) fn server_presence(&self) -> Option<Arc<ServerPresence>> {
+        self.server_presence.clone()
     }
 }
 
@@ -88,7 +104,7 @@ pub(crate) enum OnlineAccess {
     /// since the endpoint stays there either way.
     SameWorkAsALiveHandler,
     /// The command never asks for the source's write lock at all — it reads the
-    /// database and writes somewhere else.
+    /// database and writes somewhere else, or nowhere.
     NoWriteLockOnTheSource,
     /// The command reads the instance signing keys and writes at most a few of
     /// their rows in one short transaction (a rotation retires one row and
@@ -290,9 +306,13 @@ pub(crate) async fn connect_server_with_timeouts(
     let connection = rg_db::connect_with_pool(db_url, connect_secs, idle_secs, max_connections)
         .await
         .map_err(|e| annotate_db_open_error(e, db_url))?;
+    let server_presence = rg_db::server_presence::announce(&connection)
+        .await?
+        .map(Arc::new);
     Ok(GuardedDatabaseConnection {
         connection,
         process_guard,
+        server_presence,
     })
 }
 
@@ -316,6 +336,7 @@ pub(crate) async fn connect_offline_migration(
     Ok(GuardedDatabaseConnection {
         connection,
         process_guard,
+        server_presence: None,
     })
 }
 
@@ -339,6 +360,7 @@ pub(crate) async fn connect_offline_maintenance(
     Ok(GuardedDatabaseConnection {
         connection,
         process_guard,
+        server_presence: None,
     })
 }
 

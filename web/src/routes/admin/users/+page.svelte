@@ -8,6 +8,7 @@
   import Modal from '#lib/components/Modal.svelte';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import { stillStopping } from '#lib/leftAccess';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -19,6 +20,8 @@
   let total = $state(0);
   let loading = $state(true);
   let error = $state('');
+  // Of the last change: an agent run that rested on it is still going.
+  let runsStopping = $state('');
   let selectedUser = $state<AdminUser | null>(null);
   let editDisplayName = $state('');
   let editBio = $state('');
@@ -37,6 +40,9 @@
   // A generated password is shown once, right after it was made, for the
   // administrator to hand over; its holder has to replace it at first sign-in.
   let issuedPassword = $state<{ username: string; password: string } | null>(null);
+  // What is typed, and what the list shows: paging goes on with the latter.
+  let searchText = $state('');
+  let search = $state('');
   const listRequests = new LatestRequestFence<string>();
 
   $effect(() => {
@@ -48,8 +54,8 @@
     untrack(() => void loadUsers());
   });
 
-  function pageRequestKey(expectedPage: number, expectedPerPage: number): string {
-    return `${expectedPage}:${expectedPerPage}`;
+  function pageRequestKey(expectedPage: number, expectedPerPage: number, expectedSearch: string): string {
+    return `${expectedPage}:${expectedPerPage}:${expectedSearch}`;
   }
 
   function isUserBusy(id: number): boolean {
@@ -71,23 +77,26 @@
   async function loadUsers() {
     const expectedPage = page;
     const expectedPerPage = perPage;
-    const identity = pageRequestKey(expectedPage, expectedPerPage);
+    const expectedSearch = search;
+    const identity = pageRequestKey(expectedPage, expectedPerPage, expectedSearch);
     const claim = listRequests.begin(identity);
     loading = true;
     error = '';
     try {
-      const result = await admin.listUsers(expectedPage, expectedPerPage);
-      if (listRequests.owns(claim, pageRequestKey(page, perPage))) {
+      const result = expectedSearch
+        ? await admin.listUsers(expectedPage, expectedPerPage, expectedSearch)
+        : await admin.listUsers(expectedPage, expectedPerPage);
+      if (listRequests.owns(claim, pageRequestKey(page, perPage, search))) {
         users = result.data;
         total = result.pagination?.total ?? 0;
         totalPages = result.pagination?.total_pages ?? 1;
       }
     } catch (e: any) {
-      if (listRequests.owns(claim, pageRequestKey(page, perPage))) {
+      if (listRequests.owns(claim, pageRequestKey(page, perPage, search))) {
         error = e.message || t('errors.load_failed');
       }
     } finally {
-      if (listRequests.owns(claim, pageRequestKey(page, perPage))) loading = false;
+      if (listRequests.owns(claim, pageRequestKey(page, perPage, search))) loading = false;
     }
   }
 
@@ -119,8 +128,9 @@
     if (!claimUser(userId)) return;
     saving = true;
     error = '';
+    runsStopping = '';
     try {
-      await admin.updateUser(userId, payload);
+      runsStopping = stillStopping(t, await admin.updateUser(userId, payload));
       if (selectedUser?.id === userId) closeEdit();
       await loadUsers();
     } catch (e: any) {
@@ -240,6 +250,13 @@
     }
   }
 
+  function searchUsers(event: SubmitEvent) {
+    event.preventDefault();
+    search = searchText.trim();
+    page = 1;
+    void loadUsers();
+  }
+
   function prevPage() {
     if (page > 1) { page--; loadUsers(); }
   }
@@ -263,6 +280,9 @@
 
   {#if error}
     <div class="error">{error}</div>
+  {/if}
+  {#if runsStopping}
+    <p class="meta" role="status">{runsStopping}</p>
   {/if}
 
   {#if issuedPassword}
@@ -294,9 +314,17 @@
     {/if}
   </div>
 
+  <form class="user-search" role="search" onsubmit={searchUsers}>
+    <input id="admin-user-search" type="search" maxlength="1000" aria-label={t('admin.users.search_placeholder')} placeholder={t('admin.users.search_placeholder')} bind:value={searchText} autocomplete="off" />
+    <button type="submit" class="btn-sm">{t('common.search')}</button>
+  </form>
+
   {#if loading}
     <p class="loading">{t('common.loading')}</p>
   {:else}
+    {#if users.length === 0 && !error}
+      <p class="loading">{t('admin.users.none_found')}</p>
+    {/if}
     <div class="table-wrap">
       <table class="users-table">
         <thead>
@@ -453,6 +481,19 @@
   .temporary-password { font-size: 15px; user-select: all; }
 
   .create-user { margin-bottom: 16px; }
+
+  .user-search {
+    display: flex;
+    gap: 8px;
+    max-width: 420px;
+    margin-bottom: 16px;
+  }
+
+  .user-search input {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 10px;
+  }
 
   .create-user-form {
     display: flex;

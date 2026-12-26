@@ -9,7 +9,11 @@
   import { createT, formatDate } from '#lib/i18n';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import { packageFormatLabel } from '#lib/packageFormats';
-  import { packageInstallSnippet, packageInstallText } from '#lib/packageInstall';
+  import {
+    packageInstallSnippet,
+    packageInstallText,
+    packagePublicSourceOption,
+  } from '#lib/packageInstall';
 
   const t = createT();
 
@@ -18,6 +22,7 @@
   // Yanking and deleting a version are `RepoWrite` (card_270a0a77fd79).
   const permission = viewerPermission(() => owner, () => repo);
   let format = $derived(page.params.format!);
+  let publicSource = $derived(packagePublicSourceOption(format));
   let name = $derived(page.params.name!);
 
   type PackageFile = {
@@ -277,6 +282,9 @@
       <!-- Version list -->
       <div class="versions-section">
         <h2>{t('packages.versions')}</h2>
+        {#if publicSource}
+          <p class="install-note">{t('packages.public_dependencies', { option: publicSource })}</p>
+        {/if}
         {#each versions as version}
           <div class="version-card" class:yanked={version.is_yanked}>
             <div class="version-header">
@@ -387,6 +395,11 @@
   .package-meta {
     font-size: 13px;
     color: var(--text-muted);
+  }
+
+  .install-note {
+    color: var(--text-muted);
+    margin-bottom: 12px;
   }
 
   .versions-section {

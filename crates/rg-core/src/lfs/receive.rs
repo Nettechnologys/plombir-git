@@ -8,9 +8,16 @@
 //!    counting and hashing them, and refuses the first byte past the ceiling;
 //! 2. [`accept_spooled`] checks the digest against the oid, the size against
 //!    the one the batch registered, the repository's storage budget, and hands
-//!    the file to [`store_object_from_file`] — or retires it.
+//!    the file to [`store_object_in_place`] — or retires it.
+//!
+//! The repository can be renamed while an object arrives. What has arrived is
+//! stored where the repository is by then, and keeps it there meanwhile.
+//!
+//! Both tell [`UploadActivity`] that the repository is being uploaded to: a push
+//! whose hook makes the upload waits for it.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use sea_orm::DatabaseConnection;
@@ -18,8 +25,10 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::blob_storage::BlobStorage;
-use crate::lfs::service::store_object_from_file;
+use crate::lfs::activity::UploadActivity;
+use crate::lfs::service::{spool_in_place, store_object_in_place};
 use crate::platform::fs::{discard_file_async, path_error, LFS_STORAGE_HINT};
+use crate::repo::service::{keep_storage_for_upload, StorageInPlace};
 
 /// An upload longer than the ceiling its spool was opened with.
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +58,7 @@ pub struct ObjectSpool {
     written: usize,
     max_bytes: usize,
     hasher: Sha256,
+    activity: Arc<UploadActivity>,
 }
 
 /// A complete spool: the file, its length and the SHA-256 of its bytes.
@@ -60,8 +70,9 @@ pub struct SpooledObject {
 }
 
 impl ObjectSpool {
-    /// Open a new spool at `path`, whose directory must exist.
-    pub async fn create(path: PathBuf, max_bytes: usize) -> Result<Self> {
+    /// Open a new spool at `path`, whose directory must exist, for an upload
+    /// into repository `repo_id`.
+    pub async fn create(path: PathBuf, max_bytes: usize, repo_id: i64) -> Result<Self> {
         // `create_new`: the name is this upload's own, so finding a file there
         // means something else wrote it, and truncating it is not ours to do.
         let file = tokio::fs::OpenOptions::new()
@@ -76,6 +87,7 @@ impl ObjectSpool {
             written: 0,
             max_bytes,
             hasher: Sha256::new(),
+            activity: UploadActivity::of(repo_id),
         })
     }
 
@@ -95,6 +107,7 @@ impl ObjectSpool {
             .await
             .map_err(|error| staging_error(&self.path, &error))?;
         self.hasher.update(data);
+        self.activity.progressed();
         Ok(())
     }
 
@@ -108,7 +121,7 @@ impl ObjectSpool {
         // `tokio::fs::File` buffers: `write_all` returns once the bytes are
         // queued for the blocking pool, not once they are in the file, and
         // dropping the handle does not wait for that queue either. The spool is
-        // handed straight to `store_object_from_file`, which opens it with
+        // handed straight to `store_object_in_place`, which opens it with
         // `std::fs` and compresses whatever is there — so without this the
         // object that reaches storage is the upload minus whatever had not
         // landed yet, filed under a size that says the whole thing arrived
@@ -137,12 +150,11 @@ fn staging_error(path: &Path, error: &std::io::Error) -> anyhow::Error {
     path_error("LFS staging file", path, error, LFS_STORAGE_HINT)
 }
 
-/// The repository an upload is for, as the store addresses it.
+/// The object an upload is, and the repository it is for.
 #[derive(Clone, Copy, Debug)]
 pub struct UploadTarget<'a> {
+    pub repo_root: &'a Path,
     pub repo_id: i64,
-    pub owner: &'a str,
-    pub repo: &'a str,
     pub oid: &'a str,
 }
 
@@ -150,21 +162,41 @@ pub struct UploadTarget<'a> {
 ///
 /// Refusals are [`crate::error::InvalidRequest`] (digest or size disagree with
 /// what the client said) or the storage budget's own error; anything else is
-/// the server's. The spool is gone afterwards either way: published, or
-/// discarded.
+/// the server's, or [`RepositoryInUse`](crate::operation_lock::RepositoryInUse).
+/// The spool is gone afterwards either way: published, or discarded.
 pub async fn accept_spooled(
     db: &DatabaseConnection,
     storage: &dyn BlobStorage,
     limits: &crate::storage_quota::StorageLimits,
     target: UploadTarget<'_>,
-    spooled: SpooledObject,
+    mut spooled: SpooledObject,
 ) -> Result<()> {
     let UploadTarget {
-        repo_id,
-        owner,
-        repo,
-        oid,
+        repo_root, repo_id, ..
     } = target;
+    let _storing = UploadActivity::of(repo_id).storing();
+    let place = match keep_storage_for_upload(db, repo_root, repo_id).await {
+        Ok(place) => place,
+        Err(error) => {
+            discard_file_async("LFS staging file", &spooled.path).await;
+            return Err(error);
+        }
+    };
+    spooled.path = spool_in_place(repo_root, &place, &spooled.path).await;
+    let accepted = accept_in_place(db, storage, limits, target, &place, spooled);
+    place.lock.scope(accepted).await
+}
+
+/// [`accept_spooled`] while the repository stays at `place`.
+async fn accept_in_place(
+    db: &DatabaseConnection,
+    storage: &dyn BlobStorage,
+    limits: &crate::storage_quota::StorageLimits,
+    target: UploadTarget<'_>,
+    place: &StorageInPlace,
+    spooled: SpooledObject,
+) -> Result<()> {
+    let UploadTarget { repo_id, oid, .. } = target;
     let spool = &spooled.path;
     let refuse = |error: anyhow::Error| async move {
         discard_file_async("LFS staging file", spool).await;
@@ -216,12 +248,11 @@ pub async fn accept_spooled(
     }
 
     // Ownership of the spool passes to the store, which retires it.
-    store_object_from_file(
+    store_object_in_place(
         db,
         repo_id,
         storage,
-        owner,
-        repo,
+        place,
         oid,
         &spooled.path,
         spooled.written as i64,
@@ -237,7 +268,7 @@ mod tests {
     async fn a_spool_refuses_the_byte_past_its_ceiling_and_discards_cleanly() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("spool");
-        let mut spool = ObjectSpool::create(path.clone(), 4).await.unwrap();
+        let mut spool = ObjectSpool::create(path.clone(), 4, 1).await.unwrap();
         spool.write(b"123").await.unwrap();
         let error = spool.write(b"45").await.unwrap_err();
         assert!(error.downcast_ref::<LfsObjectTooLarge>().is_some());
@@ -249,7 +280,7 @@ mod tests {
     async fn a_finished_spool_carries_its_length_and_digest() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("spool");
-        let mut spool = ObjectSpool::create(path.clone(), 1024).await.unwrap();
+        let mut spool = ObjectSpool::create(path.clone(), 1024, 1).await.unwrap();
         spool.write(b"hello ").await.unwrap();
         spool.write(b"world").await.unwrap();
         let spooled = spool.finish().await.unwrap();

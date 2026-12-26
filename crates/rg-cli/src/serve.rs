@@ -14,8 +14,9 @@ use anyhow::Context;
 use crate::admin::{validate_jwt_secret, validate_signing_secret};
 use crate::config::{
     default_db_connect_timeout, default_db_idle_timeout, default_git_idle_timeout,
-    default_git_stream_timeout, default_git_timeout, default_job_timeout, default_shutdown_grace,
-    ensure_regular_file, load_config_file, resolve_encryption_key_file,
+    default_git_stream_timeout, default_git_timeout, default_http_header_timeout,
+    default_http_idle_timeout, default_job_timeout, default_max_http_connections,
+    default_shutdown_grace, ensure_regular_file, load_config_file, resolve_encryption_key_file,
     resolve_import_transport_policy, resolve_ldap_transport_policy,
     resolve_mirror_transport_policy, resolve_oidc_transport_policy,
     resolve_package_upload_max_bytes, resolve_settings, resolve_trusted_import_origins,
@@ -25,6 +26,7 @@ use crate::config::{
     DEFAULT_AUTH_RATE_LIMIT_WINDOW, DEFAULT_BACKUP_ENABLED, DEFAULT_CI_ALLOW_HOST_RUNNER,
     DEFAULT_CI_DOCKER, DEFAULT_CI_EXTERNAL_RUNNERS, DEFAULT_DB_BACKUP_DIR, DEFAULT_HSTS_PRELOAD,
     DEFAULT_METRICS_ENABLED, DEFAULT_MIRROR_ENABLED, DEFAULT_RATE_LIMIT_MAX_KEYS,
+    DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_MAX, DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_WINDOW,
     DEFAULT_RETENTION_ENABLED, DEFAULT_SEARCH_RATE_LIMIT_MAX, DEFAULT_SEARCH_RATE_LIMIT_WINDOW,
 };
 use crate::dbconn;
@@ -390,8 +392,8 @@ fn resolve_smtp_config(
 /// Knobs that *do* document `0` as "disable the bound" are deliberately never
 /// routed through here: `timeouts.git_stream_secs` (see `with_git_timeout`),
 /// `timeouts.job_secs` (see `PipelineRunner::set_job_timeout`),
-/// `rate_limit.max`, `rate_limit.max_keys`, `rate_limit.auth_max`, and
-/// `rate_limit.search_max`.
+/// `rate_limit.max`, `rate_limit.max_keys`, `rate_limit.auth_max`,
+/// `rate_limit.search_max` and `rate_limit.registry_token_max`.
 fn require_positive(key: &str, value: u64) -> anyhow::Result<()> {
     if value == 0 {
         anyhow::bail!(
@@ -623,7 +625,25 @@ fn require_mail_for_registration(
 pub(crate) struct AuthSecrets {
     pub(crate) jwt_secret: String,
     pub(crate) encryption_key: String,
+    /// Where `encryption_key` was taken from, in words.
+    key_origin: String,
     missing_key_file: Option<PathBuf>,
+}
+
+impl AuthSecrets {
+    /// What to say with an error about a key that does not fit: where it was
+    /// taken from is the first thing to look at.
+    pub(crate) fn key_context(&self) -> String {
+        if self.missing_key_file.is_none() {
+            return self.key_origin.clone();
+        }
+        format!(
+            "{}. A server keeps that file beside its SSH host key: name the same --host-key as \
+             `serve` is started with, or set [server].host_key or [auth].key_file in the config \
+             file",
+            self.key_origin
+        )
+    }
 }
 
 pub(crate) fn resolve_auth_secrets(
@@ -658,12 +678,14 @@ pub(crate) fn resolve_auth_secrets(
     // durable key file. A missing file is handled only after migrations and
     // preflight: legacy ciphertext first proves the effective JWT-era key,
     // while an empty database receives a new random key.
-    let (resolved_encryption_key, missing_key_file) = if let Some(env_key) =
+    let given_by = |source: &str| format!("the encryption key is the one given with {source}");
+    let (resolved_encryption_key, key_origin, missing_key_file) = if let Some(env_key) =
         env_secret("PLOMBIR_GIT_ENCRYPTION_KEY")
     {
         validate_jwt_secret(&env_key, "environment variable PLOMBIR_GIT_ENCRYPTION_KEY")?;
         tracing::info!("Using at-rest encryption key from PLOMBIR_GIT_ENCRYPTION_KEY");
-        (env_key, None)
+        let origin = given_by("PLOMBIR_GIT_ENCRYPTION_KEY");
+        (env_key, origin, None)
     } else if let Some(cli_key) = encryption_key {
         validate_jwt_secret(&cli_key, "--encryption-key CLI argument")?;
         tracing::warn!(
@@ -671,24 +693,34 @@ pub(crate) fn resolve_auth_secrets(
              local account can read through /proc; prefer PLOMBIR_GIT_ENCRYPTION_KEY or [auth].key_file"
         );
         tracing::info!("Using at-rest encryption key from --encryption-key");
-        (cli_key, None)
+        (cli_key, given_by("--encryption-key"), None)
     } else if let Some(cfg_key) = cfg.and_then(|c| c.auth.encryption_key.clone()) {
         validate_jwt_secret(&cfg_key, "config file [auth].encryption_key")?;
         tracing::info!("Using at-rest encryption key from config file [auth].encryption_key");
-        (cfg_key, None)
+        let origin = given_by("[auth].encryption_key in the config file");
+        (cfg_key, origin, None)
     } else {
         match read_key_file(key_file)? {
             Some(key) => {
                 validate_jwt_secret(&key, "[auth].key_file")?;
                 tracing::info!(path = %key_file.display(), "Using at-rest encryption key from key file");
-                (key, None)
+                (key, key_file_origin(key_file), None)
             }
             None => {
                 tracing::info!(
                     path = %key_file.display(),
                     "No explicit at-rest encryption key or key file; startup will establish one"
                 );
-                (resolved_jwt_secret.clone(), Some(key_file.to_owned()))
+                let origin = format!(
+                    "there is no encryption key file at {}, so the JWT secret was tried in its \
+                     place",
+                    crate::config::absolute_path(key_file).display()
+                );
+                (
+                    resolved_jwt_secret.clone(),
+                    origin,
+                    Some(key_file.to_owned()),
+                )
             }
         }
     };
@@ -696,12 +728,30 @@ pub(crate) fn resolve_auth_secrets(
     Ok(AuthSecrets {
         jwt_secret: resolved_jwt_secret,
         encryption_key: resolved_encryption_key,
+        key_origin,
         missing_key_file,
     })
 }
 
+fn key_file_origin(path: &Path) -> String {
+    format!(
+        "the encryption key is the one in the file {}",
+        crate::config::absolute_path(path).display()
+    )
+}
+
 fn read_key_file(path: &Path) -> anyhow::Result<Option<String>> {
-    if !path.exists() {
+    // A file that cannot be looked at is not a missing one: treated as such,
+    // another key would be tried, or made, in its place.
+    let present = path.try_exists().map_err(|error| {
+        anyhow::anyhow!(rg_core::platform::fs::describe_path_error(
+            "at-rest encryption key file",
+            path,
+            &error,
+            "run the command as the user the server runs as",
+        ))
+    })?;
+    if !present {
         return Ok(None);
     }
     ensure_regular_file(
@@ -817,8 +867,9 @@ async fn establish_encryption_key(
     secrets: &mut AuthSecrets,
 ) -> anyhow::Result<()> {
     let had_marker = rg_core::auth::key_check::has_encryption_key_check(db).await?;
-    let legacy_probe =
-        rg_core::auth::key_check::verify_encryption_key(db, &secrets.encryption_key).await?;
+    let legacy_probe = rg_core::auth::key_check::verify_encryption_key(db, &secrets.encryption_key)
+        .await
+        .with_context(|| secrets.key_context())?;
     let holds_encrypted_data = had_marker || !legacy_probe.is_empty();
 
     // An at-rest key set to the signing secret makes the two one secret again:
@@ -858,7 +909,10 @@ async fn establish_encryption_key(
         secrets.encryption_key = ensure_key_file(&path, &key_to_persist)?;
         // A concurrent first start may have supplied this file. Check the value
         // that will actually be used rather than assuming it matches ours.
-        rg_core::auth::key_check::verify_encryption_key(db, &secrets.encryption_key).await?;
+        secrets.key_origin = key_file_origin(&path);
+        rg_core::auth::key_check::verify_encryption_key(db, &secrets.encryption_key)
+            .await
+            .with_context(|| secrets.key_context())?;
         tracing::info!(path = %path.display(), "at-rest encryption key file ready");
     }
 
@@ -1072,6 +1126,8 @@ struct RateLimits {
     agent_window: u64,
     search_max: u32,
     search_window: u64,
+    registry_token_max: u32,
+    registry_token_window: u64,
 }
 
 /// The transport policies of every outbound client that may carry a
@@ -1095,20 +1151,16 @@ struct ServeTimeouts {
     db_idle: u64,
     db_max_connections: u32,
     shutdown_grace: u64,
+    http_connections: rg_http::HttpConnectionLimits,
 }
 
 /// Every setting `serve` runs with: CLI args > config file > built-in default,
 /// resolved and range-checked before anything is created.
 ///
-/// Resolving logs nothing. The subscriber is installed only after this, so a
-/// line written here went nowhere — which is how the warnings about plaintext
-/// credential transports and an open `/metrics` came to be printed to nobody.
-/// They are [`Self::announce`]d once logging is up.
+/// Resolved once logging is up: a warning about a value, such as a short
+/// encryption key, has to reach somebody.
 struct ServeSettings {
     cfg: Option<crate::config::ConfigFile>,
-    log_max_size_mb_was_set: bool,
-    log_format: crate::config::LogFormat,
-    log_file: Option<String>,
     base: ResolvedSettings,
     encryption_key_file: PathBuf,
     auth_secrets: AuthSecrets,
@@ -1141,8 +1193,54 @@ struct ServeSettings {
     trial: Option<crate::trial::TrialMode>,
 }
 
+/// Where the log goes, and the permissions its file is created with: what has
+/// to be known before anything can be said about the other settings.
+struct LoggingSettings {
+    file: Option<String>,
+    format: crate::config::LogFormat,
+    max_size_mb_was_set: bool,
+    max_size_mb: u64,
+    max_files: usize,
+    state_permissions: rg_process::StateCreationPermissions,
+}
+
+impl LoggingSettings {
+    fn resolve(args: &ServeArgs, cfg: Option<&crate::config::ConfigFile>) -> Self {
+        let base = resolve_settings(
+            CliSettings {
+                log_max_size_mb: args.log_max_size_mb,
+                log_max_files: args.log_max_files,
+                ..CliSettings::default()
+            },
+            cfg,
+        );
+        Self {
+            file: args
+                .log_file
+                .clone()
+                .or_else(|| cfg.and_then(|c| c.logging.file.clone())),
+            format: args
+                .log_format
+                .or_else(|| cfg.and_then(|c| c.logging.format))
+                .unwrap_or_default(),
+            // Whether anyone *asked* for a size cap decides the rotation
+            // strategy: explicitly set means size rotation, absent means daily
+            // rotation (the built-in default is only ever a placeholder for the
+            // config table).
+            max_size_mb_was_set: args.log_max_size_mb.is_some()
+                || cfg.is_some_and(|c| c.logging.max_size_mb.is_some()),
+            max_size_mb: base.log_max_size_mb,
+            max_files: base.log_max_files,
+            state_permissions: base.state_permissions,
+        }
+    }
+}
+
 impl ServeSettings {
-    fn resolve(args: ServeArgs) -> anyhow::Result<(Self, DeferredServeArgs)> {
+    fn resolve(
+        args: ServeArgs,
+        cfg: Option<crate::config::ConfigFile>,
+    ) -> anyhow::Result<(Self, DeferredServeArgs)> {
         let ServeArgs {
             repo_root,
             http_addr,
@@ -1164,26 +1262,16 @@ impl ServeSettings {
             smtp_from,
             tls_cert,
             tls_key,
-            config,
-            log_file,
-            log_format,
+            config: _,
+            log_file: _,
+            log_format: _,
             log_max_size_mb,
             log_max_files,
             listen_address_file,
             trial,
         } = args;
-        let cfg = config.as_deref().map(load_config_file).transpose()?;
-
-        // Whether anyone *asked* for a size cap decides the rotation strategy:
-        // explicitly set means size rotation, absent means daily rotation (the
-        // built-in default is only ever a placeholder for the config table).
-        let log_max_size_mb_was_set = log_max_size_mb.is_some()
-            || cfg
-                .as_ref()
-                .is_some_and(|c| c.logging.max_size_mb.is_some());
-        let log_format = log_format
-            .or_else(|| cfg.as_ref().and_then(|c| c.logging.format))
-            .unwrap_or_default();
+        // Read per push, so a value nobody can read is refused here instead.
+        rg_git::protocol::receive_pack::native_index_pack_enabled()?;
 
         // Resolve every dual-source knob in one place: CLI args > config file >
         // built-in default.
@@ -1234,16 +1322,15 @@ impl ServeSettings {
         // `search_max = 0` disables that limiter; a zero window would not.
         require_positive("rate_limit.search_window_secs", rate_limits.search_window)?;
         require_positive(
+            "rate_limit.registry_token_window_secs",
+            rate_limits.registry_token_window,
+        )?;
+        require_positive(
             "database.max_connections",
             u64::from(timeouts.db_max_connections),
         )?;
 
         let settings = Self {
-            log_max_size_mb_was_set,
-            log_format,
-            // Logging: CLI takes precedence, fallback to config (rotation sizes
-            // are resolved alongside the other dual-source knobs above).
-            log_file: log_file.or_else(|| cfg.as_ref().and_then(|c| c.logging.file.clone())),
             encryption_key_file,
             auth_secrets,
             docker: ci_switch(docker, cfg.as_ref(), |c| c.ci.docker, DEFAULT_CI_DOCKER),
@@ -1273,7 +1360,7 @@ impl ServeSettings {
             actions_policy: crate::config::resolve_actions_policy(cfg.as_ref())?,
             registration,
             registration_source,
-            attestation_enabled: resolve_attestation_enabled(cfg.as_ref()),
+            attestation_enabled: resolve_attestation_enabled(cfg.as_ref())?,
             agents_enabled: cfg
                 .as_ref()
                 .and_then(|c| c.agents.enabled)
@@ -1294,11 +1381,7 @@ impl ServeSettings {
                 mirror: resolve_mirror_transport_policy(cfg.as_ref()),
                 webhook: resolve_webhook_transport_policy(cfg.as_ref()),
             },
-            // External URL: the top-level key first, then `[server]`.
-            external_url: cfg
-                .as_ref()
-                .and_then(|c| c.external_url.clone())
-                .or_else(|| cfg.as_ref().and_then(|c| c.server.external_url.clone())),
+            external_url: crate::config::resolve_external_url(cfg.as_ref())?,
             ssh_clone_port: cfg.as_ref().and_then(|c| c.server.ssh_clone_port),
             hsts_preload: cfg
                 .as_ref()
@@ -1423,13 +1506,10 @@ fn ci_switch(
 }
 
 /// Env var wins over config file; both default off (opt-in).
-fn resolve_attestation_enabled(cfg: Option<&crate::config::ConfigFile>) -> bool {
-    match std::env::var("PLOMBIR_GIT_ATTESTATION_ENABLED") {
-        Ok(v) => matches!(v.trim(), "1" | "true" | "yes" | "on"),
-        Err(_) => cfg
-            .and_then(|c| c.releases.attestation_enabled)
-            .unwrap_or(DEFAULT_ATTESTATION_ENABLED),
-    }
+fn resolve_attestation_enabled(cfg: Option<&crate::config::ConfigFile>) -> anyhow::Result<bool> {
+    Ok(rg_process::env_flag("PLOMBIR_GIT_ATTESTATION_ENABLED")?
+        .or_else(|| cfg.and_then(|c| c.releases.attestation_enabled))
+        .unwrap_or(DEFAULT_ATTESTATION_ENABLED))
 }
 
 /// The limiter knobs. The trusted proxies come from the CLI when given there;
@@ -1472,6 +1552,14 @@ fn resolve_rate_limits(
             |c| c.rate_limit.search_window_secs,
             DEFAULT_SEARCH_RATE_LIMIT_WINDOW,
         ),
+        registry_token_max: count(
+            |c| c.rate_limit.registry_token_max,
+            DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_MAX,
+        ),
+        registry_token_window: knob(
+            |c| c.rate_limit.registry_token_window_secs,
+            DEFAULT_REGISTRY_TOKEN_RATE_LIMIT_WINDOW,
+        ),
     })
 }
 
@@ -1498,6 +1586,16 @@ fn resolve_serve_timeouts(
         shutdown_grace: cfg
             .and_then(|c| c.server.shutdown_grace_secs)
             .unwrap_or_else(default_shutdown_grace),
+        http_connections: rg_http::HttpConnectionLimits {
+            max_connections: cfg
+                .and_then(|c| c.server.max_http_connections)
+                .unwrap_or_else(default_max_http_connections),
+            header_timeout_secs: timeout(
+                |c| c.timeouts.http_header_secs,
+                default_http_header_timeout,
+            ),
+            idle_timeout_secs: timeout(|c| c.timeouts.http_idle_secs, default_http_idle_timeout),
+        },
     })
 }
 
@@ -1505,18 +1603,21 @@ fn resolve_serve_timeouts(
 /// compose the fmt layer with an optional OTLP export layer. The returned
 /// guard owns the non-blocking appender worker and the OTLP tracer provider;
 /// it is flushed on shutdown at the end of [`run_serve`].
-fn init_logging(settings: &ServeSettings) -> anyhow::Result<telemetry::TelemetryGuard> {
+fn init_logging(
+    logging: &LoggingSettings,
+    cfg: Option<&crate::config::ConfigFile>,
+) -> anyhow::Result<telemetry::TelemetryGuard> {
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
     let (log_writer, appender_guard): (
         BoxMakeWriter,
         Option<tracing_appender::non_blocking::WorkerGuard>,
-    ) = if let Some(ref log_path) = settings.log_file {
+    ) = if let Some(ref log_path) = logging.file {
         let log_path = std::path::Path::new(log_path);
         let appender = open_file_log_appender(
             log_path,
-            settings.log_max_size_mb_was_set,
-            settings.base.log_max_size_mb,
-            settings.base.log_max_files,
+            logging.max_size_mb_was_set,
+            logging.max_size_mb,
+            logging.max_files,
         )?;
         let (non_blocking, guard) = tracing_appender::non_blocking(appender);
         (BoxMakeWriter::new(non_blocking), Some(guard))
@@ -1524,17 +1625,15 @@ fn init_logging(settings: &ServeSettings) -> anyhow::Result<telemetry::Telemetry
         (BoxMakeWriter::new(std::io::stdout), None)
     };
 
-    let cfg = settings.cfg.as_ref();
     let otel_config = telemetry::resolve_otel_config(
         cfg.and_then(|c| c.observability.otlp_endpoint.clone()),
         cfg.and_then(|c| c.observability.service_name.clone()),
         cfg.and_then(|c| c.observability.sample_ratio),
     );
 
-    let telemetry_guard =
-        telemetry::init(log_writer, appender_guard, otel_config, settings.log_format)?;
+    let telemetry_guard = telemetry::init(log_writer, appender_guard, otel_config, logging.format)?;
 
-    let permissions = &settings.base.state_permissions;
+    let permissions = &logging.state_permissions;
     tracing::info!(
         state_permissions = %permissions,
         umask = %format!("{:04o}", permissions.umask()),
@@ -1543,13 +1642,13 @@ fn init_logging(settings: &ServeSettings) -> anyhow::Result<telemetry::Telemetry
         "Installed the process-wide creation policy for server-owned state"
     );
 
-    let format = settings.log_format.as_str();
-    match settings.log_file {
-        Some(ref log_path) if settings.log_max_size_mb_was_set => tracing::info!(
+    let format = logging.format.as_str();
+    match logging.file {
+        Some(ref log_path) if logging.max_size_mb_was_set => tracing::info!(
             file = %log_path,
             format,
-            max_size_mb = settings.base.log_max_size_mb,
-            max_files = settings.base.log_max_files,
+            max_size_mb = logging.max_size_mb,
+            max_files = logging.max_files,
             "Logging to file with size rotation"
         ),
         Some(ref log_path) => tracing::info!(
@@ -1566,9 +1665,11 @@ fn init_logging(settings: &ServeSettings) -> anyhow::Result<telemetry::Telemetry
 /// request.
 struct ServeStorage {
     repo_root: PathBuf,
-    /// The connection that holds the SQLite process lease. Never read: it is
-    /// here to be dropped last, after the shutdown sequence.
+    /// The connection that holds the SQLite process lease, or this server's
+    /// place in a PostgreSQL or MySQL database. It is dropped last, after the
+    /// shutdown sequence.
     _lease: dbconn::GuardedDatabaseConnection,
+    server_presence: Option<std::sync::Arc<rg_db::server_presence::ServerPresence>>,
     db: rg_db::DatabaseConnection,
     db_write: rg_db::DatabaseConnection,
     setup_token: rg_core::user::registration::SetupToken,
@@ -1640,6 +1741,10 @@ async fn init_storage(settings: &mut ServeSettings) -> anyhow::Result<ServeStora
     .await
     .map_err(|e| dbconn::annotate_db_open_error(e, &db_url))?;
 
+    // Before this server takes a lease, so that the next one can tell by it
+    // whether this one still runs.
+    rg_core::lease::announce_server(&repo_root).await;
+
     // What the previous run left is settled now, before the first request. Where
     // no operation lock tells whether somebody is still working on it, it is
     // settled when nobody else can be, and otherwise once its age says so.
@@ -1682,6 +1787,7 @@ async fn init_storage(settings: &mut ServeSettings) -> anyhow::Result<ServeStora
 
     Ok(ServeStorage {
         repo_root,
+        server_presence: server_db.server_presence(),
         _lease: server_db,
         db,
         db_write,
@@ -2317,6 +2423,8 @@ fn build_transports(
         rate_limit_agent_window_secs: settings.rate_limits.agent_window,
         rate_limit_search_max: settings.rate_limits.search_max,
         rate_limit_search_window_secs: settings.rate_limits.search_window,
+        rate_limit_registry_token_max: settings.rate_limits.registry_token_max,
+        rate_limit_registry_token_window_secs: settings.rate_limits.registry_token_window,
         smtp_config,
         tls_config,
         external_url: settings.external_url,
@@ -2329,6 +2437,7 @@ fn build_transports(
         ci_engine,
         shutdown_rx: shutdown_rx.clone(),
         shutdown_grace_secs: settings.timeouts.shutdown_grace,
+        connection_limits: settings.timeouts.http_connections,
         attestation_enabled: settings.attestation_enabled,
         agents_enabled: settings.agents_enabled,
         agent_limits: settings.agent_limits,
@@ -2406,12 +2515,18 @@ async fn run_transports(
 
 /// Wait for HTTP to stop, raise the shutdown signal if it failed, and give SSH
 /// a bounded chance to follow. HTTP's own result is the process's.
+///
+/// Also answers by when the rest has to stop: the grace window, counted from
+/// the signal and not from here, and [`rg_http::SHUTDOWN_DRAIN`]. Everything
+/// waited for from now on saw the same signal, so the waits share that one
+/// deadline, and `docker stop` can be told a time that holds.
 async fn await_transports(
     http_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
     ssh_handle: tokio::task::JoinHandle<()>,
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    signalled_at: &std::sync::OnceLock<tokio::time::Instant>,
     shutdown_grace: u64,
-) -> anyhow::Result<()> {
+) -> (anyhow::Result<()>, tokio::time::Instant) {
     let http_result = match http_handle.await {
         Ok(result) => result,
         Err(error) => Err(anyhow::Error::new(error).context("HTTP server task terminated")),
@@ -2420,31 +2535,35 @@ async fn await_transports(
         // Every receiver stopped before the failed primary transport returned.
     }
 
+    let stop_by = signalled_at
+        .get()
+        .copied()
+        .unwrap_or_else(tokio::time::Instant::now)
+        + std::time::Duration::from_secs(shutdown_grace.max(1))
+        + rg_http::SHUTDOWN_DRAIN;
+
     // Give the second transport a bounded chance to observe the same signal and
     // drain its in-flight git sessions. The pre-bound entry point does so; the
     // ordinary entry point still bypasses that shutdown-aware accept path
     // (reopened card_5317e172fd25), so the timeout remains a necessary backstop.
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(shutdown_grace) * 2,
-        ssh_handle,
-    )
-    .await
-    {
+    match tokio::time::timeout(time_left(stop_by), ssh_handle).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::error!("SSH server task terminated: {:#}", e),
         Err(_) => tracing::warn!(
             grace_secs = shutdown_grace,
-            "SSH server did not stop within twice its grace window — releasing the database lease \
-             anyway"
+            "SSH server did not stop within its grace window — releasing the database lease anyway"
         ),
     }
-    http_result
+    (http_result, stop_by)
+}
+
+fn time_left(stop_by: tokio::time::Instant) -> std::time::Duration {
+    stop_by.saturating_duration_since(tokio::time::Instant::now())
 }
 
 /// Wait, bounded, for the work the transports left running: embedded CI
 /// runners first, then the deliveries they and late SSH pushes spawned.
-async fn drain_after_transports(shutdown_grace: u64) {
-    let grace = std::time::Duration::from_secs(shutdown_grace);
+async fn drain_after_transports(stop_by: tokio::time::Instant) {
     // Now the executor. HTTP has stopped and SSH has either stopped or exhausted
     // its bounded wait, so nothing new should be triggered; the open wiring gap
     // above remains operator-visible rather than being described as success.
@@ -2461,11 +2580,10 @@ async fn drain_after_transports(shutdown_grace: u64) {
     let ci_tracker = rg_core::task_tracker::ci_tracker();
     ci_tracker.close();
     if !ci_tracker.is_empty() {
-        match tokio::time::timeout(grace, ci_tracker.wait()).await {
+        match tokio::time::timeout(time_left(stop_by), ci_tracker.wait()).await {
             Ok(()) => tracing::info!("embedded CI runners stopped and handed their jobs back"),
             Err(_) => tracing::warn!(
-                grace_secs = shutdown_grace,
-                "embedded CI runners did not stop within the grace window; the jobs they held \
+                "embedded CI runners did not stop before the shutdown deadline; the jobs they held \
                  stay `running` until the stuck-job sweep reclaims them"
             ),
         }
@@ -2481,11 +2599,11 @@ async fn drain_after_transports(shutdown_grace: u64) {
     let delivery_tracker = rg_core::task_tracker::delivery_tracker();
     delivery_tracker.close();
     if !delivery_tracker.is_empty() {
-        match tokio::time::timeout(grace, delivery_tracker.wait()).await {
+        match tokio::time::timeout(time_left(stop_by), delivery_tracker.wait()).await {
             Ok(()) => tracing::info!("post-shutdown delivery tasks drained"),
             Err(_) => tracing::warn!(
-                grace_secs = shutdown_grace,
-                "delivery tasks spawned after the HTTP drain did not finish within the grace window"
+                "delivery tasks spawned after the HTTP drain did not finish before the shutdown \
+                 deadline"
             ),
         }
     }
@@ -2493,15 +2611,17 @@ async fn drain_after_transports(shutdown_grace: u64) {
 
 /// Initialise and run the Plombir Git server (HTTP + SSH).
 pub(crate) async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
-    let (mut settings, deferred) = ServeSettings::resolve(args)?;
+    let cfg = args.config.as_deref().map(load_config_file).transpose()?;
+    let logging = LoggingSettings::resolve(&args, cfg.as_ref());
     // Git, gix, SQLite, the registry stores and embedded CI all create state.
     // Several of those writers do not expose an open mode, so install the one
     // policy they all inherit before the first creating filesystem call (the
-    // optional log appender in `init_logging` is the first one). Resolving the
-    // settings reads files and creates none.
-    let resolved_state_permissions = settings.base.state_permissions;
+    // optional log appender in `init_logging` is the first one).
+    let resolved_state_permissions = logging.state_permissions;
     resolved_state_permissions.install();
-    let telemetry_guard = init_logging(&settings)?;
+    let telemetry_guard = init_logging(&logging, cfg.as_ref())?;
+    // Reads files and creates none.
+    let (mut settings, deferred) = ServeSettings::resolve(args, cfg)?;
     settings.announce();
 
     // A half-written `[smtp]` or `[tls]` stops the start here, before the
@@ -2526,9 +2646,18 @@ pub(crate) async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     let shutdown_grace = settings.timeouts.shutdown_grace;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let _background = spawn_maintenance_tasks(settings.cfg.as_ref(), &storage, &shutdown_rx)?;
+    let presence_watch = crate::presence_watch::PresenceWatch::start(
+        storage.server_presence.clone(),
+        &storage.db,
+        &settings.auth_secrets.encryption_key,
+        &shutdown_tx,
+    );
     let signal_shutdown_tx = shutdown_tx.clone();
+    let signalled_at = std::sync::Arc::new(std::sync::OnceLock::new());
+    let signal_time = signalled_at.clone();
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
+        signal_time.get_or_init(tokio::time::Instant::now);
         if signal_shutdown_tx.send(true).is_err() {
             // Every receiver has already shut down.
         }
@@ -2542,8 +2671,19 @@ pub(crate) async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         workers: _workers,
     } = transports;
     let (http_handle, ssh_handle) = run_transports(http, ssh, deferred.listen_address_file).await?;
-    let http_result = await_transports(http_handle, ssh_handle, &shutdown_tx, shutdown_grace).await;
-    drain_after_transports(shutdown_grace).await;
+    let (http_result, stop_by) = await_transports(
+        http_handle,
+        ssh_handle,
+        &shutdown_tx,
+        &signalled_at,
+        shutdown_grace,
+    )
+    .await;
+    drain_after_transports(stop_by).await;
+    let http_result = http_result.and(presence_watch.finish().await);
+    // Nothing uses the database from here on, and the lease is still held: a
+    // restore must not find the files half closed.
+    rg_db::close(&storage.db, Some(&storage.db_write)).await;
 
     // Flush the OTLP exporter (and the non-blocking log appender) before exit so
     // the final batch of spans reaches the collector.
@@ -3111,6 +3251,7 @@ mod serve_tests {
         super::AuthSecrets {
             jwt_secret: jwt_secret.to_owned(),
             encryption_key: jwt_secret.to_owned(),
+            key_origin: String::new(),
             missing_key_file: Some(key_file),
         }
     }
@@ -3146,6 +3287,7 @@ mod serve_tests {
         let mut second = super::AuthSecrets {
             jwt_secret: "a-rotated-jwt-secret".to_owned(),
             encryption_key: super::read_key_file(&key_file).unwrap().unwrap(),
+            key_origin: String::new(),
             missing_key_file: None,
         };
         super::establish_encryption_key(&db, &mut second)
@@ -3188,6 +3330,7 @@ mod serve_tests {
         let mut after_jwt_rotation = super::AuthSecrets {
             jwt_secret: "a-new-jwt-signing-secret".to_owned(),
             encryption_key: super::read_key_file(&key_file).unwrap().unwrap(),
+            key_origin: String::new(),
             missing_key_file: None,
         };
         super::establish_encryption_key(&db, &mut after_jwt_rotation)
@@ -3210,6 +3353,7 @@ mod serve_tests {
         let mut substituted = super::AuthSecrets {
             jwt_secret: "a-new-jwt-secret".to_owned(),
             encryption_key: super::read_key_file(&key_file).unwrap().unwrap(),
+            key_origin: String::new(),
             missing_key_file: None,
         };
         let error = super::establish_encryption_key(&db, &mut substituted)
@@ -3234,6 +3378,7 @@ mod serve_tests {
         let mut equal = super::AuthSecrets {
             jwt_secret: shared.to_owned(),
             encryption_key: shared.to_owned(),
+            key_origin: String::new(),
             missing_key_file: None,
         };
         let error = super::establish_encryption_key(&db, &mut equal)
@@ -3251,6 +3396,7 @@ mod serve_tests {
         let mut distinct = super::AuthSecrets {
             jwt_secret: shared.to_owned(),
             encryption_key: "a-key-of-its-own".to_owned(),
+            key_origin: String::new(),
             missing_key_file: None,
         };
         super::establish_encryption_key(&db, &mut distinct)
@@ -3266,6 +3412,7 @@ mod serve_tests {
         let mut first = super::AuthSecrets {
             jwt_secret: "a-different-signing-secret".to_owned(),
             encryption_key: shared.to_owned(),
+            key_origin: String::new(),
             missing_key_file: None,
         };
         super::establish_encryption_key(&db, &mut first)
@@ -3275,6 +3422,7 @@ mod serve_tests {
         let mut equal = super::AuthSecrets {
             jwt_secret: shared.to_owned(),
             encryption_key: shared.to_owned(),
+            key_origin: String::new(),
             missing_key_file: None,
         };
         super::establish_encryption_key(&db, &mut equal)

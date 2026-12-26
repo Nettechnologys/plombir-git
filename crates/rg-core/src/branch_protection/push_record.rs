@@ -26,21 +26,28 @@
 //! - the pass of a pull mirror, an import, a fork and the first commit of a new
 //!   repository. No account of this server pushed those.
 //!
+//! The same step is the last look at a branch that is to be deleted: one that
+//! open pull requests go into stays (card_5364c569f431). The look and the
+//! deletion are under one lock, [`Subject::Bases`], which whoever opens a pull
+//! request takes to look at the branch.
+//!
 //! What has no row, a push made before the table was there among it, is judged
 //! by the e-mails in its commits.
 //!
 //! [`PushPolicy::before_publish`]: rg_git::protocol::receive_pack::PushPolicy::before_publish
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 
 use anyhow::{Context, Result};
 use sea_orm::DatabaseConnection;
 
-use rg_db::ops::{branch_push_ops, user_ops};
-use rg_git::protocol::receive_pack::{BeforePublish, RefUpdate};
+use rg_db::ops::{branch_push_ops, pull_request_ops, user_ops};
+use rg_git::protocol::receive_pack::{BeforePublish, HeldWhilePublishing, RefUpdate};
 
 use crate::db::DbPools;
+use crate::operation_lock::{self, OperationLock, Subject};
 
 /// Who one push is made by, read when the push is admitted.
 #[derive(Clone, Debug)]
@@ -98,6 +105,44 @@ impl PushRecord {
         Ok(())
     }
 
+    /// Refuse the deletion of every branch an open pull request of this
+    /// repository goes into: without it the pull request can be neither shown
+    /// nor merged. No pull request is opened into the others until the lock
+    /// that comes back is dropped; `None` when no branch is to be deleted.
+    async fn keep_bases(
+        &self,
+        repo_path: &Path,
+        updates: &mut [RefUpdate],
+    ) -> Result<Option<OperationLock>> {
+        let mut deletions: Vec<_> = updates
+            .iter_mut()
+            .filter(|update| update.status == "ok" && is_null(&update.new_sha))
+            .filter_map(|update| {
+                let branch = update.refname.strip_prefix("refs/heads/")?.to_owned();
+                Some((branch, update))
+            })
+            .collect();
+        if deletions.is_empty() {
+            return Ok(None);
+        }
+        // `<root>/<namespace>/<name>.git`.
+        let repo_root = repo_path
+            .parent()
+            .and_then(Path::parent)
+            .context("the repository is under no repository root")?;
+        let lock = operation_lock::wait(repo_root, Subject::Bases(self.repo_id)).await?;
+        for (branch, update) in &mut deletions {
+            let open =
+                pull_request_ops::count_open_with_base(&self.db, self.repo_id, branch).await?;
+            if open > 0 {
+                update.status = "error".to_string();
+                update.message =
+                    format!("branch '{branch}' is the base of {open} open pull request(s)");
+            }
+        }
+        Ok(Some(lock))
+    }
+
     /// A record of nobody's push, for a policy a test makes by hand.
     #[cfg(test)]
     pub(super) fn disconnected() -> Self {
@@ -111,24 +156,31 @@ impl PushRecord {
     }
 }
 
+fn is_null(sha: &str) -> bool {
+    sha.chars().all(|digit| digit == '0')
+}
+
 impl BeforePublish for PushRecord {
     /// One row for every branch the push is about to leave at a commit. A
     /// refused update moves nothing, a deletion leaves no commit, and a tag
-    /// brings a pull request nothing.
+    /// brings a pull request nothing. Then the last word on the branches it
+    /// deletes, under a lock that is held until they are gone.
     fn before_publish<'a>(
         &'a self,
-        updates: &'a [RefUpdate],
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        repo_path: &'a Path,
+        updates: &'a mut [RefUpdate],
+    ) -> Pin<Box<dyn Future<Output = Result<HeldWhilePublishing>> + Send + 'a>> {
         Box::pin(async move {
-            for update in updates {
+            for update in updates.iter() {
                 let leaves_a_branch = update.status == "ok"
                     && update.refname.starts_with("refs/heads/")
-                    && update.new_sha.chars().any(|digit| digit != '0');
+                    && !is_null(&update.new_sha);
                 if leaves_a_branch {
                     self.write(&update.refname, &update.new_sha).await?;
                 }
             }
-            Ok(())
+            let lock = self.keep_bases(repo_path, updates).await?;
+            Ok(lock.map(|lock| Box::new(lock) as Box<dyn Send>))
         })
     }
 }

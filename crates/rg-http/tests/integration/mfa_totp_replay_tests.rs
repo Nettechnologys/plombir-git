@@ -184,3 +184,51 @@ async fn one_totp_code_is_answered_a_session_once() {
     );
     assert!(stale_session.is_empty());
 }
+
+/// card_87f5f7b8ea29: maintenance mode closes the second step of a sign-in to
+/// everybody but an administrator, and before the code is spent — the same code
+/// still works once the mode is off.
+#[tokio::test]
+async fn maintenance_lets_only_an_administrator_past_the_second_factor() {
+    use crate::maintenance_mode_tests::{admin_token, set_maintenance};
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let admin = admin_token(&base, &db, "totp_maint_admin").await;
+    let admin_secret = enrol(&base, &admin).await;
+    let (member, _) = register_full(&base, "totp_maint_user", "totp_maint_user@example.com").await;
+    let member_secret = enrol(&base, &member).await;
+    let member_challenge = primary_factor(&base, "totp_maint_user").await;
+
+    // Enrolling ends the sessions opened before it, so the mode is turned on
+    // with one that passed the second factor.
+    let step = current_step();
+    let challenge = primary_factor(&base, "totp_maint_admin").await;
+    let (status, session) = verify(
+        &base,
+        &challenge,
+        "totp_maint_admin",
+        &code_for_step(&admin_secret, step),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(set_maintenance(&base, &session, true).await.status(), 200);
+
+    let member_code = code_for_step(&member_secret, step + 1);
+    let (status, refused) = verify(&base, &member_challenge, "totp_maint_user", &member_code).await;
+    assert_eq!(status, 503);
+    assert!(refused.is_empty(), "a refused sign-in handed out a session");
+
+    let challenge = primary_factor(&base, "totp_maint_admin").await;
+    let (status, session) = verify(
+        &base,
+        &challenge,
+        "totp_maint_admin",
+        &code_for_step(&admin_secret, step + 1),
+    )
+    .await;
+    assert_eq!(status, 200, "the administrator is locked out");
+    assert_eq!(set_maintenance(&base, &session, false).await.status(), 200);
+
+    let (status, _) = verify(&base, &member_challenge, "totp_maint_user", &member_code).await;
+    assert_eq!(status, 200, "the refusal spent the code");
+}

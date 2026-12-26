@@ -419,3 +419,237 @@ async fn a_pipeline_waiting_for_a_person_is_not_an_abandoned_one() {
          for a person out of a sweep that looks for pipelines waiting for nobody"
     );
 }
+
+/// Hold `pipeline_id` as another server that executes it does, or a process of
+/// a job that outlived its own server: a lock on its file, which goes when
+/// whoever has the file open is gone.
+fn worked_on_elsewhere(repo_root: &Path, pipeline_id: i64) -> std::fs::File {
+    let directory = repo_root.join(".locks");
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = std::fs::File::create(directory.join(format!("pipeline-{pipeline_id}.lock")))
+        .expect("create the pipeline's lock file");
+    file.try_lock().expect("nobody else has it");
+    file
+}
+
+/// W5B-R3: two servers share the database and the storage. The one that starts
+/// second finds the first one's pipeline unfinished, and it is not left over:
+/// it is being executed, in a workspace the recovery used to delete.
+#[tokio::test]
+async fn a_pipeline_another_server_is_executing_is_left_to_it() {
+    let fixture = fixture("shared-owner", "shared-repo").await;
+    let (pipeline_id, executing, _waiting) = seed_pipeline(&fixture, "running").await;
+
+    let held = worked_on_elsewhere(&fixture.repo_root, pipeline_id);
+    rg_http::recover_interrupted_pipelines(&fixture.state, now()).await;
+    rg_http::recover_abandoned_pipelines(&fixture.state, now()).await;
+    assert!(
+        fixture.ci_engine.resumed().is_empty(),
+        "a second runner was started beside the one that is executing the pipeline"
+    );
+    assert_eq!(
+        job_status(&fixture.db, executing).await,
+        "running",
+        "the job was taken from whoever is executing it"
+    );
+
+    // That server is gone, and with it everything it had started.
+    drop(held);
+    rg_http::recover_abandoned_pipelines(&fixture.state, now()).await;
+    assert_eq!(fixture.ci_engine.resumed().len(), 1);
+    assert_eq!(job_status(&fixture.db, executing).await, "pending");
+}
+
+/// Write down containers of `pipeline_id` as its runner does before they start.
+fn leave_containers(fixture: &Fixture, pipeline_id: i64) {
+    let directory = fixture
+        .repo_root
+        .join("_ci_workspaces")
+        .join(fixture.repo_id.to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join(format!("{pipeline_id}.containers")), "{}").unwrap();
+}
+
+/// W5I-R2: a pipeline that was canceled after its server had died is not an
+/// unfinished one, so nobody came back for its containers.
+#[tokio::test]
+async fn a_canceled_pipeline_with_containers_gets_a_runner_to_remove_them() {
+    let fixture = fixture("leftover-owner", "leftover-repo").await;
+    let (pipeline_id, _executing, _waiting) = seed_pipeline(&fixture, "canceled").await;
+    let runners = || fixture.ci_engine.resumed().len();
+
+    rg_http::recover_interrupted_pipelines(&fixture.state, now()).await;
+    rg_http::recover_abandoned_pipelines(&fixture.state, now()).await;
+    assert_eq!(runners(), 0, "nothing is left of the pipeline");
+
+    leave_containers(&fixture, pipeline_id);
+    {
+        let _held = worked_on_elsewhere(&fixture.repo_root, pipeline_id);
+        rg_http::recover_interrupted_pipelines(&fixture.state, now()).await;
+        rg_http::recover_abandoned_pipelines(&fixture.state, now()).await;
+        assert_eq!(runners(), 0, "another server is still at work on it");
+    }
+    {
+        let _lease = rg_core::ci::embedded_runners::claim_embedded_runner(pipeline_id);
+        rg_http::recover_abandoned_pipelines(&fixture.state, now()).await;
+        assert_eq!(runners(), 0, "its runner here is still at work on it");
+    }
+
+    rg_http::recover_interrupted_pipelines(&fixture.state, now()).await;
+    assert_eq!(
+        fixture.ci_engine.resumed(),
+        vec![ResumedPipeline {
+            repo_id: fixture.repo_id,
+            pipeline_id,
+            repo_path: fixture
+                .repo_root
+                .join(format!("{}/{}.git", fixture.owner, fixture.repo_name)),
+        }],
+        "the start of a server left the containers of a canceled pipeline at work"
+    );
+    // Docker may not answer at the start, so they are asked about again.
+    rg_http::recover_abandoned_pipelines(&fixture.state, now()).await;
+    assert_eq!(
+        runners(),
+        2,
+        "nobody asks again about the containers of a canceled pipeline"
+    );
+}
+
+/// W5I-R2: the containers of a repository that was deleted go too.
+#[tokio::test]
+async fn containers_of_a_deleted_repository_get_a_runner_to_remove_them() {
+    let mut fixture = fixture("gone-owner", "gone-repo").await;
+    fixture.repo_id += 1000;
+    leave_containers(&fixture, 4242);
+
+    rg_http::recover_abandoned_pipelines(&fixture.state, now()).await;
+
+    let resumed: Vec<(i64, i64)> = fixture
+        .ci_engine
+        .resumed()
+        .iter()
+        .map(|resumed| (resumed.repo_id, resumed.pipeline_id))
+        .collect();
+    assert_eq!(resumed, [(fixture.repo_id, 4242)]);
+}
+
+/// The workspace of `pipeline_id` as a server killed in the middle leaves it.
+fn leave_workspace(fixture: &Fixture, repo_id: i64, pipeline_id: i64) -> PathBuf {
+    let workspace = fixture
+        .repo_root
+        .join(format!("_ci_workspaces/{repo_id}/{pipeline_id}"));
+    std::fs::create_dir_all(workspace.join("target")).unwrap();
+    std::fs::write(workspace.join("target/app"), "built").unwrap();
+    workspace
+}
+
+/// card_6d5173edf31d: a pipeline without containers that was canceled after its
+/// server had died left its workspace on the disk for good. One that is not over
+/// keeps it: its runner is on its way, or a person has to release it.
+#[tokio::test]
+async fn the_workspace_of_a_finished_pipeline_goes_at_the_next_start() {
+    let fixture = fixture("disk-owner", "disk-repo").await;
+    let mut kept = Vec::new();
+    for status in ["running", "manual", "waiting_approval"] {
+        let (pipeline_id, ..) = seed_pipeline(&fixture, status).await;
+        kept.push(leave_workspace(&fixture, fixture.repo_id, pipeline_id));
+    }
+    let mut left = Vec::new();
+    for status in ["canceled", "failed", "success"] {
+        let (pipeline_id, ..) = seed_pipeline(&fixture, status).await;
+        left.push(leave_workspace(&fixture, fixture.repo_id, pipeline_id));
+    }
+    // Its repository was deleted, and the pipeline with it.
+    left.push(leave_workspace(&fixture, fixture.repo_id + 1000, 4242));
+
+    rg_http::recover_interrupted_pipelines(&fixture.state, now()).await;
+
+    for workspace in &left {
+        assert!(!workspace.exists(), "{} was left", workspace.display());
+    }
+    for workspace in &kept {
+        assert!(
+            workspace.join("target/app").exists(),
+            "{} belongs to a pipeline that is not over",
+            workspace.display()
+        );
+    }
+}
+
+/// The lock says that somebody is at work on the pipeline: another server that
+/// is still stopping it, or a process of its job that outlived the server.
+#[tokio::test]
+async fn the_workspace_of_a_canceled_pipeline_stays_while_its_lock_is_held() {
+    let fixture = fixture("held-owner", "held-repo").await;
+    let (pipeline_id, ..) = seed_pipeline(&fixture, "canceled").await;
+    let workspace = leave_workspace(&fixture, fixture.repo_id, pipeline_id);
+
+    let held = worked_on_elsewhere(&fixture.repo_root, pipeline_id);
+    rg_http::recover_interrupted_pipelines(&fixture.state, now()).await;
+    assert!(
+        workspace.join("target/app").exists(),
+        "the workspace was deleted under whoever is at work in it"
+    );
+
+    drop(held);
+    rg_http::recover_interrupted_pipelines(&fixture.state, now()).await;
+    assert!(!workspace.exists(), "nobody is at work in it any more");
+}
+
+/// A daemon closes the files it was started with, the lock among them, and goes
+/// on in the directory of the job.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_workspace_of_a_canceled_pipeline_stays_while_a_process_is_in_it() {
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+
+    let fixture = fixture("daemon-owner", "daemon-repo").await;
+    let (pipeline_id, ..) = seed_pipeline(&fixture, "canceled").await;
+    let workspace = leave_workspace(&fixture, fixture.repo_id, pipeline_id);
+
+    let daemon = Daemon(
+        std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(workspace.join("target"))
+            .spawn()
+            .unwrap(),
+    );
+    rg_http::recover_interrupted_pipelines(&fixture.state, now()).await;
+    assert!(
+        workspace.join("target/app").exists(),
+        "the workspace was deleted under a process that works in it"
+    );
+
+    drop(daemon);
+    rg_http::recover_interrupted_pipelines(&fixture.state, now()).await;
+    assert!(!workspace.exists(), "nobody is at work in it any more");
+}
+
+/// A container writes as root what the server may not delete. That is no reason
+/// to leave the other workspaces.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_workspace_that_cannot_be_deleted_does_not_keep_the_others() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = fixture("stuck-owner", "stuck-repo").await;
+    let (stuck, ..) = seed_pipeline(&fixture, "canceled").await;
+    let (next, ..) = seed_pipeline(&fixture, "canceled").await;
+    let stuck = leave_workspace(&fixture, fixture.repo_id, stuck).join("target");
+    let next = leave_workspace(&fixture, fixture.repo_id, next);
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    rg_http::recover_interrupted_pipelines(&fixture.state, now()).await;
+
+    if stuck.exists() {
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert!(!next.exists(), "{} was left", next.display());
+}

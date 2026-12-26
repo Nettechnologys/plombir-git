@@ -270,6 +270,10 @@ async fn staged_credentials_cannot_survive_revocation_or_switch_basic_identity()
                 .await;
             if change == "restricted" {
                 assert_eq!(status, 404, "push={push} {change}: {body}");
+            } else if change == "scope" {
+                // The token is good, only not for this: a `401` would have git
+                // forget it (card_af72b8f5b26b).
+                assert_eq!(status, 403, "push={push} {change}: {body}");
             } else {
                 assert_eq!(status, 401, "push={push} {change}: {body}");
                 assert_eq!(challenge.as_deref(), Some("Basic realm=\"Plombir Git\""));

@@ -50,6 +50,65 @@ This project records user-facing changes here. The format follows
   and a registry login to one is refused with `401` instead of `500`.
 - A username made of digits names its account, no longer the account with that
   id.
+- The commented CI runner in `deploy/docker-compose.yml` and
+  `deploy/docker-compose.hostdir.yml` gave its jobs the server's data volume,
+  and the second one also the server's `.env`. As shipped, its command refused
+  to start over plain HTTP. If you changed it so that it did start, take
+  `env_file`, the data volume and the Docker socket out of your copy, and treat
+  everything in them as known to whoever could push a job to that runner:
+  - Replace `PLOMBIR_GIT_JWT_SECRET`; this ends every session.
+  - Move the database to a new key with `rotate-encryption-key` (see "Secrets
+    and rotation" in `deploy/README.md`), then replace at its source what the
+    old key protected: CI secrets, mirror, LDAP and SMTP passwords, SSO client
+    secrets, OAuth tokens and two-factor secrets.
+  - Run `rotate-instance-key --reason compromised`, replace the SSH host key
+    (`/data/ssh_host_key`) and tell your users the new fingerprint.
+  - Register the runner again and remove the old one. Replace every other value
+    in `.env`, such as the Grafana password.
+  - The jobs could read and change all repositories, the database with its
+    password hashes, and the backups: have users change their passwords, revoke
+    access tokens and check the repositories.
+  - If the runner could use the Docker socket, treat the host as compromised.
+- A private repository or organization answers like one that does not exist in
+  comparisons, pull requests, imports, owner listings, token lists and
+  redirects. A branch or a release can no longer be created at a commit that no
+  branch or tag of the repository reaches.
+- The deployment environments of a public repository no longer tell readers who
+  approves deployments.
+- A push over SSH meets the rules that stand when its refs move. Access, branch
+  protection and maintenance mode were read when the channel opened, and a push
+  may wait hours for its LFS upload after that.
+- An SSH connection on which no command has run for 10 minutes is closed. One
+  account may hold 128 `git-lfs-transfer` sessions at once, the server 512.
+  Every connection that tried to log in and did not leaves one warning with its
+  address.
+- An external CI webhook requires `sha`, and a check reported under a name that
+  only looks like a required one is refused.
+- The commands on the package pages install a gem from this registry only.
+  Before, a gem of the same name on rubygems.org could be installed instead.
+- A mailbox kept under an older spelling can no longer be registered by, or
+  moved to, another account.
+- After a lockout expires, failed sign-ins are counted from zero, and a wrong
+  password during a lock no longer extends it. In maintenance mode a refused
+  sign-in no longer tells a right password from a wrong one.
+- A `request_id` or username sent by a client can no longer forge log lines, and
+  a refused setting or an unreadable config file no longer prints a password.
+
+### Added
+
+- Packages, release assets, OCI layers, LFS objects, CI artifacts, caches and
+  attachments can be downloaded in parts (`Range`, `If-Range`), so an
+  interrupted download goes on where it stopped.
+- `npm deprecate` and `npm unpublish` work; an unpublished version is withdrawn,
+  not deleted. `plombir-git package check` lists npm and Composer versions whose
+  recorded metadata is not what their archive says.
+- `plombir-git set-org-owner` gives an organization an owner; the admin list
+  marks organizations nobody can manage.
+- `/health` reports the SSH server as `checks.ssh`, and `plombir_git_ssh_up`
+  with the `SshServerDown` alert tells when Git over SSH is not served.
+- `plombir-git disable-maintenance` ends maintenance mode from the host, and an
+  administrator can sign in while it is on.
+- Administrators can search users by name or e-mail.
 
 ### Changed
 
@@ -58,6 +117,13 @@ This project records user-facing changes here. The format follows
   `working-directory`; the job's log names the runner to upgrade. A runner too
   old for one job now takes the next job it can run instead of stopping at the
   first.
+- The runner protocol is now 10. A runner below it is handed the jobs it ran
+  before the upgrade and runs them as it did: it leaves out an `actions/cache` or
+  `actions/upload-artifact` whose `if:` waits for `steps.*` or `needs.*`, takes
+  the workflow's own `env:` whatever a step wrote, and leaves `cache-hit` and the
+  outputs of a failed job empty. In a step's `if:` it takes `true` and `'true'`
+  for equal, tells `É` from `é`, and tells case apart in `contains()`,
+  `startsWith()` and `endsWith()`. The job's log names each step this may touch.
 - Pipelines created before the upgrade keep the old reading of `if:` and
   inputs. Finish or cancel them before upgrading, and retry them afterwards.
 - `contains`, `startsWith` and `endsWith` in a workflow ignore case, as on
@@ -95,6 +161,79 @@ This project records user-facing changes here. The format follows
 - An import tells what it brought before by a record of the source server. A
   repository imported by an earlier version has no such record, so importing it
   again reports conflicts instead of updating it.
+- **Behaviour change (CI):** a failed or skipped workflow job skips only the
+  jobs that depend on it through `needs`, at any depth, as on GitHub. Jobs that
+  do not depend on it now run, deployments included, where a failure used to
+  skip every later stage of the file. A job behind a skipped one needs an `if:`
+  of its own even when a job in between ran. Stages of the native format are
+  unchanged.
+- **Behaviour change (CI):** in a workflow `if:`, values of different types are
+  compared as numbers, as on GitHub. `inputs.deploy == 'true'` for a `boolean`
+  input and `steps.a.outputs.b == true` are now false: write `inputs.deploy` and
+  `== 'true'`. `if: matrix.flag` is false for `false`.
+- A job whose external runner was killed or stopped answering ends as `failed`
+  with the reason in its log and is not run a second time by itself.
+  `ci_jobs_total` counts a failed job of an external runner as
+  `status="failed"`, no longer `failure`.
+- A setting the server cannot read now stops the start, and the message names it
+  and says what to fix.
+- The server closes HTTP connections nobody uses and keeps at most
+  `[server].max_http_connections` (4096) open; see `[timeouts].http_header_secs`
+  and `http_idle_secs`. `git_idle_secs` alone bounds clone, fetch and push over
+  HTTP; a push that goes quiet is answered `504`.
+- Cleartext HTTP/2 (h2c) is no longer accepted; proxies must use HTTP/1.1
+  upstream.
+- A stopping server is gone within `shutdown_grace_secs` plus 5 seconds. Add
+  `stop_grace_period: 45s` to your compose file: without it Docker kills the
+  server after 10.
+- `rotate-encryption-key` refuses to run while a server uses the database on
+  PostgreSQL and MySQL too, `--dry-run` included, and a server does not start
+  during a rotation. Each server holds one more database connection. Servers of
+  older versions are not noticed: stop them yourself.
+- On MySQL one migration copies the tables `access_tokens`, `milestones`,
+  `artifacts` and `ci_cache_entries`, and writes to them wait until it is done.
+  Stop every server of the previous version first. If `database_url` sets a
+  `timezone` other than `+00:00`, remove it before the upgrade and check the
+  expiry dates of tokens and milestones afterwards.
+- On MySQL the second of two names that only look the same is refused with a
+  reason.
+- **Breaking (API):** `POST …/contents/{path}` and the MCP `write_file` tool
+  create a branch only when `from` says what it starts from; a `branch` that
+  does not exist is otherwise a `409`.
+- **Breaking (API):** creating a branch, tag or release takes a branch, a tag or
+  a commit id, no longer a git expression (`main~1`, `v1^{}`) or a spelling such
+  as `heads/main`. If a branch and a tag share a name, the branch is meant.
+- **Breaking (API):** `GET …/collaborators` needs write access, `allowed_*` of
+  protection rules and environments are shown to writers only, and artifact
+  responses no longer carry `file_path`.
+- Git over HTTP answers `403` with the reason to a personal access token without
+  the `repo` scope, on public repositories too.
+- A request that takes access away answers `202` with `agent_runs_stopping: true`
+  when an agent run that rested on it could not be ended at once.
+- The deletion of a repository, account or organization always reaches the audit
+  log with who asked for it. If it cannot be written, the deletion answers `500`
+  and nothing is deleted.
+- A branch that open pull requests go into cannot be deleted (`409`).
+- Large diffs open: at most 1000 files are listed, and what is past the limits is
+  left out and marked with `truncated` and `patch_omitted`.
+- Saving or deleting a file in the browser or over the API, and applying a
+  suggestion, no longer clone the repository. A push, a listing of refs and the
+  issue templates no longer start a git process per ref or per file.
+- Repository overview, file history and commit counts are remembered per commit
+  and stopped when the client disconnects. `GET …/log` returns `complete`; with
+  `path` it searches the newest 100,000 commits.
+- The web app is sent compressed, its versioned files are cached for a year, and
+  only the chosen language is downloaded.
+- Stored files are checked against their digest while they are sent, so the
+  first byte no longer waits for the whole file; a damaged one breaks the
+  transfer before its end.
+- A pushed pack may unpack to 16 GiB and one object may take 1 GiB of indexer
+  memory; past that the push is refused with the reason.
+- An import saves issues and pull requests page by page, and refuses an answer
+  over 64 MiB, a list over 10,000 pages, or more records than
+  `[imports].max_clone_size_mb` allows. Mirror intervals are at most a year.
+- Search requires every word on all three databases and ignores the case of
+  Cyrillic letters. Dates outside the years 1000–9999 are a `400`.
 
 ### Fixed
 
@@ -181,6 +320,146 @@ This project records user-facing changes here. The format follows
   settings no longer deadlock on PostgreSQL and MySQL.
 - `list-tombstones` no longer reports empty directories of finished repository
   deletions.
+- A pipeline goes on after the server was killed. The log of an interrupted
+  attempt is kept, up to 8 MiB in all, and the next attempt does not start while
+  containers or processes of the earlier one are still there.
+- An external runner reports the end of a job until the server takes it, for up
+  to an hour. One that is stopped while it stores the cache or publishes the
+  artifact reports the job's result instead of handing the job back, and a late
+  upload or result no longer lands in the next attempt.
+- A runner that starts after another one was killed stops the processes and the
+  containers of its job and deletes its files before it asks for work. A server
+  that starts deletes the workspaces a killed server left of finished pipelines.
+- A pipeline that waits for its concurrency group is not run again by a second
+  server, and a canceled one holds its group until its containers have stopped,
+  for five minutes at most on an external runner.
+- When a job is canceled or its runner is lost, the step it was stopped in is
+  recorded as cancelled with an end time, and the steps after it as skipped.
+- A cache key with `$NAME` takes the whole variable name, so `$CI_COMMIT_SHA`
+  gives each commit its own cache. Caches saved under such keys miss once.
+- `if:`, `key`, `name` and `path` of `actions/cache` and
+  `actions/upload-artifact` read `steps.*`, `needs.*` and variables written to
+  `$GITHUB_ENV` by the steps before them, and `cache-hit`, `outcome` and
+  `conclusion` are set for the built-in actions.
+- The outputs of a failed job reach the jobs that need it, and `env.*` in
+  `outputs:` sees `$GITHUB_ENV`. A job after a matrix that was skipped because
+  of a failure sees that failure.
+- An expression in single quotes keeps its value after `<<` in shell arithmetic
+  and after the word `case` in a command's arguments.
+- A deployment to a protected environment that is the last job of its stage can
+  be approved when an external runner runs the pipeline.
+- A repository with a very long queue no longer answers its runners with a `500`
+  on PostgreSQL. Handing out an agent run's job while the run ends no longer
+  deadlocks on PostgreSQL and MySQL.
+- The commented CI runner in the compose files starts as written once its id and
+  token are set. It runs jobs without an `image:`.
+- A merge that loses a race answers `409` instead of `500`, a rebase waits for
+  the lock of the base branch like every other merge, and auto-merge tries again
+  by itself. A merge whose request was cancelled keeps the pull request locked
+  until its last ref is written.
+- A merged pull request can no longer be reopened, closed or deleted, and names
+  the head that was merged. Its head branch stays while another open pull request
+  goes into it.
+- One failing merge-queue entry no longer holds up the others; the queue also
+  wakes when an entry is cancelled or its pull request is closed.
+- A push to a fork's branch sends `pull_request.synchronize` to the webhooks of
+  the repository the pull request is in, and auto-merge continues when CI turns
+  green on a fork's pull request.
+- Editing a file while viewing a tag or a commit no longer creates a branch that
+  hides it. An edit git cannot commit is refused with the reason, and deleting a
+  file whose name contains `*` no longer deletes other files. The commit log
+  follows the order of `git log`.
+- A request that changes something is carried out to its end when the client
+  disconnects: mentions, notifications, webhooks and audit records are no longer
+  lost. A push that times out while its refs are written still runs the hooks of
+  the branches that moved.
+- Publishing the same release twice at once no longer removes the tag of the one
+  that won. A release file is listed only once it can be downloaded.
+- Files of a release, artifact, cache or package version come back when their
+  deletion did not succeed; until it is settled a second one answers `409`. A
+  long upload is no longer deleted when a second server starts, and storage that
+  is being cleaned up no longer races with a rename or transfer.
+- An interrupted LFS upload, registry push or mirror sync no longer blocks the
+  next one for minutes or hours. "Sync now" finishes even if the client hangs up.
+- A shallow clone goes on pulling after the server repacks, `clone --depth` works
+  on very long histories, and `fetch --depth` sends only what is new.
+- A push over SSH is answered as soon as its pack has arrived, also when the
+  client keeps the channel open (JGit), and one behind a long LFS upload is no
+  longer cut off.
+- SSH keeps running after a failed `accept()`, such as running out of file
+  descriptors. Port scanners no longer fill its log with errors.
+- Package registries ask `mvn`, `dotnet`, `cargo` and other clients to sign in,
+  so packages of a private repository can be installed. cargo also needs
+  `global-credential-providers`; see `docs/api.md`.
+- `mvn deploy` and `gradle publish` store module metadata, signatures and SBOMs,
+  and a deployed snapshot resolves. `dotnet nuget push` accepts an API key, and
+  `dotnet nuget delete` unlists. `gem install`, `gem search` and `gem yank` work.
+  `twine upload` accepts a project with an underscore in its name.
+- npm packages, crates, charts and Python archives no longer take metadata from a
+  nested manifest, and publishing refuses an archive with more than one of its
+  own. A Composer package without `version` keeps `require` and `autoload`.
+- A Helm or Composer registry with nothing published answers with an empty index
+  instead of `404`.
+- Container registry tokens have a rate limit of their own
+  (`[rate_limit].registry_token_max`), so frequent pulls no longer lock an
+  address out of the web login. A token request with several scopes is granted
+  all of them the caller may have, and a mount that cannot be made begins an
+  ordinary upload.
+- One version of a package can no longer be published twice under two old
+  spellings of its name, and a new gem under a taken file name is refused.
+- An import started again brings the commits of pull requests opened or pushed to
+  since the clone. One with a title, label or milestone longer than 255
+  characters no longer stops on MySQL, and says what it shortened.
+- On MySQL a push to a branch whose name only looks like another's no longer
+  moves that branch's pull requests or stops its pipelines; the same goes for
+  tags, files, packages, wiki pages and protected branches.
+- The consent to merge a pull request, by auto-merge or by the queue, is taken
+  back in the same step as its head moves when somebody the consent does not
+  extend to pushed the change, a merge under way included. A pull request the
+  server caught up with after the push gets its webhook and its CI once.
+- A merge queue entry whose base branch is gone fails at once, and the temporary
+  `refs/forks` of an operation go away with it.
+- A pipeline whose later stage holds only a manual job, or one that waits for an
+  approval, runs the stages before it first. It used to wait for that person from
+  the start, and its first stage did not run. Such a job can be started or
+  approved once the stages before it have finished. A pipeline that is stuck this
+  way already moves on when the job is started or approved.
+- An upload of an LFS object, a package or an image layer that arrives while its
+  repository is renamed is stored where the repository is now. One that arrives
+  during a transfer, a deletion or an import waits up to ten seconds and is then
+  answered `503`; it was lost or left behind before.
+- On MySQL an e-mail address that differs from another only by an accent or an
+  invisible character no longer finds that other account, replaces its pending
+  registration or counts as the person who merged a change. A sign-in provider
+  can be renamed from `Corp` to `corp`, its links moving along; the slug in
+  `/auth/sso/<slug>` now has to be written as it is stored, as on SQLite and
+  PostgreSQL.
+- On MySQL a CI environment, a matrix job, a team in `CODEOWNERS` and the branch
+  a push was recorded for are found only under their exact name, as on SQLite and
+  PostgreSQL. Before, a job that named `Production` got the secrets of
+  `production`, and `@org/Security` meant the team `security`. **Check your
+  `CODEOWNERS` and workflows on MySQL:** a team or environment written with other
+  capitals than its name is no longer found, and the pipeline is refused.
+- A token expiry or milestone due date past January 2038 no longer fails on
+  MySQL.
+- Every MCP tool call that is carried out leaves an audit row, and the reading
+  tools work during maintenance mode. A CI job taken before maintenance mode
+  reports its log and result during it.
+- If the connection breaks while a key rotation is being committed, the command
+  says whether the new key applies. `instance-key-status`, `rotate-instance-key`,
+  `revoke-instance-key` and `rotate-encryption-key` take `--host-key`.
+- A stopped server leaves its whole SQLite database in the `.db` file, and the
+  first write of a new connection waits for another writer. A SQLite address with
+  `%20` names one file for the server, backup and restore.
+- `BackupTooOld` no longer fires after every restart, and a scheduled backup and
+  an audit archive reach the disk before what they replace is deleted.
+- Settings pages that fail to load show the error and a retry instead of a form
+  with defaults. Rate-limited requests carry `Retry-After` and the JSON error
+  envelope.
+- `/index.html` no longer opens an empty page, and a WebSocket whose client is
+  gone is closed.
+- A repository created in an organization during an ownership handover belongs to
+  its current owner.
 
 ## [0.4.6] - 2026-12-25
 

@@ -456,7 +456,7 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
     record_probe(
         "send_heartbeat",
         probe(&recorder, "send_heartbeat", async {
-            rg_runner::api::send_heartbeat(&client, &base, runner_id, token).await
+            rg_runner::api::send_heartbeat(&client, &base, runner_id, token, None).await
         })
         .await,
     );
@@ -511,7 +511,7 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
                 client: &client,
                 server: &base,
                 runner_id,
-                job_id,
+                job: job_id.into(),
                 token,
             }
             .download(PROBE_ACTION_KEY, &workspace.join("action.tar"))
@@ -573,7 +573,7 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
     record_probe(
         "deregister_runner",
         probe(&recorder, "deregister_runner", async {
-            rg_runner::api::deregister_runner(&client, &base, runner_id, token).await
+            rg_runner::api::deregister_runner(&client, &base, runner_id, token, None).await
         })
         .await,
     );
