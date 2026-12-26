@@ -78,30 +78,45 @@ where
     B: Fn() -> F,
     F: Future<Output = bool>,
 {
+    assert!(
+        was_cut_short(work, begun).await,
+        "the work ended before it could be cut short"
+    );
+}
+
+/// [`cut_short`] for work that may take and give back its lease within one
+/// poll. `false` when it was over first.
+async fn was_cut_short<W, B, F>(work: W, begun: B) -> bool
+where
+    W: Future,
+    B: Fn() -> F,
+    F: Future<Output = bool>,
+{
     let mut work = Box::pin(work);
     let woken = Arc::new(Woken::default());
     let waker = Waker::from(woken.clone());
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            assert!(
-                work.as_mut()
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending(),
-                "the work ended before it could be cut short"
-            );
+            if work
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_ready()
+            {
+                return false;
+            }
             let mut goes_on = false;
             while !goes_on {
                 goes_on = tokio::time::timeout(Duration::from_millis(1), woken.0.notified())
                     .await
                     .is_ok();
                 if begun().await {
-                    return;
+                    return true;
                 }
             }
         }
     })
     .await
-    .expect("the work never got to where it is to be cut short");
+    .expect("the work never got to where it is to be cut short")
 }
 
 fn oid_of(payload: &[u8]) -> String {
@@ -294,13 +309,19 @@ async fn a_mirror_pass_cut_short_leaves_the_mirror_to_the_next_one() {
     let fixture = fixture(directory.path()).await;
     let mirror = fixture.mirror().await;
 
-    cut_short(fixture.sync(&mirror), || async {
+    let mut attempts = 0..50;
+    while !was_cut_short(fixture.sync(&mirror), || async {
         mirror_ops::sync_lease_in_flight(&fixture.db, fixture.repo.id, long_ago())
             .await
             .expect("read the lease")
             .is_some()
     })
-    .await;
+    .await
+    {
+        attempts
+            .next()
+            .expect("every pass ended before it could be cut short");
+    }
 
     tokio::time::timeout(SOON, async {
         while fixture.sync(&mirror).await == SyncOutcome::AlreadySyncing {

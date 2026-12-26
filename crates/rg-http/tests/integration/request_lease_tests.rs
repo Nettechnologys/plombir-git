@@ -17,11 +17,15 @@ use crate::common::{create_repo, register_full, spawn_test_app_with_state};
 
 const OWNER: &str = "lease_client";
 
+/// How often a test tries to cut a request that may be over sooner.
+const ATTEMPTS: usize = 50;
+
 /// Send `request` and hang up once `begun` says so. The request stands still
 /// while `begun` looks, so what it saw is where the request was cut.
 ///
-/// `false` when it was answered first, which only a request whose work goes on
-/// without it can be.
+/// `false` when it was answered first: its work goes on without it, or took and
+/// gave back its lease within one poll. That says nothing about a request that
+/// is cut, so a test sends another one.
 async fn cut_short<B, F>(state: &rg_http::AppState, request: Request<Body>, begun: B) -> bool
 where
     B: Fn() -> F,
@@ -48,22 +52,30 @@ async fn an_lfs_upload_works_right_after_one_that_hung_up() {
     let (base, db, state) = spawn_test_app_with_state().await;
     let (token, _) = register_full(&base, OWNER, "lease-client@example.com").await;
     let repo_id = create_repo(&base, &token, "assets").await;
-    let payload = b"the client hangs up while this is being stored".to_vec();
-    let oid = hex::encode(Sha256::digest(&payload));
-    let path = format!("/api/v1/repos/{OWNER}/assets/lfs/objects/{oid}");
-
-    let request = Request::put(path.as_str())
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::from(payload.clone()))
-        .unwrap();
-    let cut = cut_short(&state, request, || async {
-        rg_db::ops::lfs_object_ops::find_by_repo_and_oid(&db, repo_id, &oid)
-            .await
-            .unwrap()
-            .is_some_and(|object| object.publisher_token.is_some())
-    })
-    .await;
-    assert!(cut, "the upload was answered before it could be cut short");
+    let mut attempts = 0..ATTEMPTS;
+    let (payload, path) = loop {
+        let attempt = attempts
+            .next()
+            .expect("every upload was answered before it could be cut short");
+        // An object of its own: one that is stored is not stored again.
+        let payload = format!("the client hangs up while this is being stored: {attempt}");
+        let oid = hex::encode(Sha256::digest(&payload));
+        let path = format!("/api/v1/repos/{OWNER}/assets/lfs/objects/{oid}");
+        let request = Request::put(path.as_str())
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(payload.clone()))
+            .unwrap();
+        let cut = cut_short(&state, request, || async {
+            rg_db::ops::lfs_object_ops::find_by_repo_and_oid(&db, repo_id, &oid)
+                .await
+                .unwrap()
+                .is_some_and(|object| object.publisher_token.is_some())
+        })
+        .await;
+        if cut {
+            break (payload, path);
+        }
+    };
 
     let client = reqwest::Client::new();
     let again = client
@@ -82,7 +94,7 @@ async fn an_lfs_upload_works_right_after_one_that_hung_up() {
         .await
         .unwrap();
     assert_eq!(stored.status(), 200);
-    assert_eq!(stored.bytes().await.unwrap().as_ref(), payload);
+    assert_eq!(stored.bytes().await.unwrap().as_ref(), payload.as_bytes());
 }
 
 #[tokio::test]
