@@ -536,8 +536,17 @@ impl ShallowServer {
     /// Stock git, pinned to one protocol version.
     fn client(&self, version: &str, args: &[&str], cwd: Option<&Path>) -> String {
         let protocol = format!("protocol.version={version}");
-        // Every fetch keeps the pack it was sent, so a test can count it.
-        let mut full = vec!["-c", protocol.as_str(), "-c", "fetch.unpackLimit=1"];
+        // Every fetch keeps the pack it was sent, so a test can count it. Newer
+        // git repacks a clone in the background after a fetch, and would take the
+        // pack from under the `fsck` that follows.
+        let mut full = vec![
+            "-c",
+            protocol.as_str(),
+            "-c",
+            "fetch.unpackLimit=1",
+            "-c",
+            "maintenance.auto=false",
+        ];
         full.extend_from_slice(args);
         git(&full, cwd)
     }
