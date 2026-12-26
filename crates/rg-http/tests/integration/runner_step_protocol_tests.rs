@@ -985,6 +985,187 @@ async fn the_external_runner_reads_a_working_directory_from_the_jobs_variables()
     );
 }
 
+/// card_201c1acaec2e on the external runner: `${DEPLOY_KEY}` typed into the
+/// dispatch form, or left by an earlier step as an output, is text there too.
+/// The first comes over the wire the way the server stores such an input
+/// (`rg_ci`, `a_dispatch_input_that_spells_a_secret_stays_text`) — in a form
+/// a runner of any protocol reads back as the text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_external_runner_reads_event_data_as_text() {
+    use sea_orm::ConnectionTrait;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let owner = "text-runner";
+    let (token, _) = register_full(&base, owner, &format!("{owner}@example.com")).await;
+    let client = reqwest::Client::new();
+    let created = client
+        .post(format!("{base}/api/v1/repos"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"name":"text","auto_init":true,"readme":"default"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let repo_id = created.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let stored = client
+        .put(format!(
+            "{base}/api/v1/repos/{owner}/text/actions/secrets/DEPLOY_KEY"
+        ))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "value": "s3cr3t-value" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stored.status(), StatusCode::CREATED);
+    let sha = client
+        .get(format!("{base}/api/v1/repos/{owner}/text/log"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["commits"][0]["sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+        &db,
+        repo_id,
+        &sha,
+        "refs/heads/main",
+        rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+        None,
+    )
+    .await
+    .unwrap();
+    let stage = rg_db::ops::pipeline_ops::create_stage(&db, pipeline.id, "build", 0)
+        .await
+        .unwrap();
+    let typed = "${PLOMBIR_GIT_DOLLAR}{DEPLOY_KEY}";
+    let variables = serde_json::json!({
+        "PLOMBIR_GIT_DOLLAR": "$",
+        "INPUT_TARGET": typed,
+        "JOB": typed,
+    });
+    let created_job = rg_db::ops::pipeline_ops::create_job(
+        &db,
+        stage.id,
+        "ship",
+        "echo flat",
+        None,
+        None,
+        Some(&variables.to_string()),
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    // Process-unique, as in `the_external_runner_runs_and_reports_each_step`.
+    let job_id = 40_000_000 + i64::from(std::process::id());
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET id = {job_id} WHERE id = {}",
+        created_job.id
+    ))
+    .await
+    .unwrap();
+    // The comparison is the shell's: the log hides a secret's value.
+    let steps = serde_json::json!([
+        {
+            "name": "Title",
+            "id": "t",
+            "run": "echo 'title=${DEPLOY_KEY}' >> \"$GITHUB_OUTPUT\"",
+        },
+        {
+            "name": "Read",
+            "run": "want='${DEPLOY_KEY}'\n\
+                    [ \"$KEY\" = s3cr3t-value ] || echo 'WRONG KEY'\n\
+                    [ \"$INPUT_TARGET\" = \"$want\" ] || echo 'WRONG INPUT_TARGET'\n\
+                    [ \"$JOB\" = \"$want\" ] || echo 'WRONG JOB'\n\
+                    [ \"$STEP\" = \"$want\" ] || echo 'WRONG STEP'\n\
+                    [ \"$TITLE\" = \"$want\" ] || echo 'WRONG TITLE'\n\
+                    echo checked",
+            "env": {
+                "KEY": "${DEPLOY_KEY}",
+                "STEP": typed,
+                "TITLE": "${{ steps.t.outputs.title }}",
+            },
+            "secrets": ["DEPLOY_KEY"],
+        },
+    ]);
+    rg_db::ops::pipeline_step_ops::create_job_steps(
+        &db,
+        job_id,
+        &steps.to_string(),
+        &["Title".into(), "Read".into()],
+    )
+    .await
+    .unwrap();
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, job_id, r#"{"secrets":["DEPLOY_KEY"]}"#)
+        .await
+        .unwrap();
+
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        repo_id,
+        "text-runner",
+        "[]",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let agent = tokio::spawn(rg_runner::run_jobs_until_shutdown_checking_every(
+        reqwest::Client::new(),
+        base.clone(),
+        runner.id,
+        runner_token,
+        rg_runner::JobLimits::default(),
+        async {
+            drop(stopped.await);
+        },
+        std::time::Duration::from_millis(200),
+    ));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+    let job = loop {
+        let job = rg_db::ops::pipeline_ops::get_job(&db, job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if !rg_db::ops::pipeline_ops::is_active_pipeline_work(&job.status) {
+            break job;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the job never ended: {}",
+            job.status
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    stop.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.status, "success", "{:?}", job.log);
+    let log = rg_db::ops::pipeline_step_ops::find_job_step(&db, job_id, 2)
+        .await
+        .unwrap()
+        .unwrap()
+        .log
+        .unwrap_or_default();
+    assert!(log.contains("checked") && !log.contains("WRONG"), "{log}");
+}
+
 /// card_bc6676ec0ae3: a job's `services:` travel to the runner with the job,
 /// and a runner that runs steps but does not start services — protocol 2 — is
 /// refused such a job by name instead of running its steps against a
@@ -1102,6 +1283,297 @@ async fn an_actions_job_is_given_only_the_secrets_it_names() {
     assert_eq!(variables["ALPHA"], "alpha-value", "{body}");
     assert!(!variables.contains_key("BRAVO"), "{body}");
     assert_eq!(body["secrets"], serde_json::json!(["ALPHA"]));
+}
+
+/// card_201c1acaec2e: `PLOMBIR_GIT_DOLLAR` is a `$` the server writes for the
+/// runner. A secret stored under that name before it was reserved neither
+/// takes its place in what an external runner is handed nor is announced as a
+/// secret of the job, which would hide the `$` from the steps.
+#[tokio::test]
+async fn a_stored_secret_never_replaces_the_dollar_a_runner_is_handed() {
+    use sea_orm::ConnectionTrait;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "dollar").await;
+    let stored = reqwest::Client::new()
+        .put(format!(
+            "{base}/api/v1/repos/{owner}/{owner}/actions/secrets/STORED_BEFORE",
+            owner = seeded.owner
+        ))
+        .bearer_auth(&seeded.owner_token)
+        .json(&serde_json::json!({ "value": "stored-before" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stored.status(), StatusCode::CREATED);
+    let renamed = db
+        .execute_unprepared(
+            "UPDATE ci_secrets SET name = 'PLOMBIR_GIT_DOLLAR' WHERE name = 'STORED_BEFORE'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.rows_affected(), 1);
+    let job_id = job(&db, seeded.stage_id, "build", &["Build"]).await;
+    rg_db::ops::pipeline_step_ops::set_job_context(
+        &db,
+        job_id,
+        r#"{"secrets":["PLOMBIR_GIT_DOLLAR"]}"#,
+    )
+    .await
+    .unwrap();
+
+    let response = poll(
+        &base,
+        &seeded,
+        Some(&rg_core::ci::SCOPED_SECRETS_PROTOCOL.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"].as_i64(), Some(job_id));
+    assert_eq!(body["variables"]["PLOMBIR_GIT_DOLLAR"], "$", "{body}");
+    assert_eq!(body["secrets"], serde_json::json!([]), "{body}");
+}
+
+/// card_201c1acaec2e: what a step or a needed job left is put into `env:` and
+/// `working-directory` by the runner, and one of protocol 7 reads a `${NAME}`
+/// in it as a variable of the job. It is refused such a job before it is given
+/// one, and the job's own log tells its owner which runner to upgrade. Every
+/// other job of steps goes to it as before.
+#[tokio::test]
+async fn an_output_put_into_a_field_needs_a_runner_that_keeps_it_text() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let step = |fields: serde_json::Value| {
+        let mut step = serde_json::json!({ "name": "Read", "run": "true" });
+        step.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        step
+    };
+    let needed = "${{ needs.a.outputs.title }}";
+    let left = "${{ steps.t.outputs.title }}";
+    for (case, fields, variables, kept) in [
+        (
+            "env",
+            step(serde_json::json!({ "env": { "TITLE": format!("t-{left}") } })),
+            None,
+            true,
+        ),
+        (
+            "directory",
+            step(serde_json::json!({ "working_directory": needed })),
+            None,
+            true,
+        ),
+        (
+            "job-env",
+            step(serde_json::json!({})),
+            Some(serde_json::json!({ "TITLE": needed })),
+            true,
+        ),
+        // The runner puts these into no such field, or they are no text
+        // somebody chose.
+        (
+            "script",
+            step(serde_json::json!({ "run": format!("echo '{left}'") })),
+            None,
+            false,
+        ),
+        (
+            "result",
+            step(serde_json::json!({ "env": { "T": "${{ steps.t.outcome }}" } })),
+            None,
+            false,
+        ),
+        (
+            "plain",
+            step(serde_json::json!({ "env": { "T": "${INPUT_TARGET}" } })),
+            Some(serde_json::json!({ "INPUT_TARGET": "x" })),
+            false,
+        ),
+    ] {
+        let seeded = seed(&base, &db, &format!("text-{case}")).await;
+        let created = rg_db::ops::pipeline_ops::create_job(
+            &db,
+            seeded.stage_id,
+            case,
+            "echo flat",
+            None,
+            None,
+            variables.map(|variables| variables.to_string()).as_deref(),
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        rg_db::ops::pipeline_step_ops::create_job_steps(
+            &db,
+            created.id,
+            &serde_json::json!([fields]).to_string(),
+            &["Read".to_string()],
+        )
+        .await
+        .unwrap();
+        rg_db::ops::pipeline_step_ops::set_job_context(&db, created.id, r#"{"secrets":[]}"#)
+            .await
+            .unwrap();
+
+        let response = poll(&base, &seeded, Some("7")).await;
+        if !kept {
+            assert_eq!(response.status(), StatusCode::OK, "{case}");
+            continue;
+        }
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED, "{case}");
+        let error = response.json::<serde_json::Value>().await.unwrap()["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            error.contains(&format!("job #{}", created.id))
+                && error.contains("Upgrade plombir-git-runner"),
+            "{case}: {error}"
+        );
+        let waiting = rg_db::ops::pipeline_ops::get_job(&db, created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (waiting.status.as_str(), waiting.runner_id),
+            ("pending", None),
+            "{case}"
+        );
+        // Said once, however often the runner asks.
+        let again = poll(&base, &seeded, Some("7")).await;
+        assert_eq!(again.status(), StatusCode::UPGRADE_REQUIRED, "{case}");
+        let log = rg_db::ops::pipeline_ops::get_job_log_slice(&db, created.id, 0, 10_000)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .unwrap_or_default();
+        let runner = format!("`runner-text-{case}`");
+        assert_eq!(log.matches(&runner).count(), 1, "{case}: {log}");
+        assert!(log.contains("Upgrade plombir-git-runner"), "{case}: {log}");
+
+        let response = poll(&base, &seeded, Some("8")).await;
+        assert_eq!(response.status(), StatusCode::OK, "{case}");
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(body["job_id"].as_i64(), Some(created.id), "{case}");
+    }
+}
+
+/// card_201c1acaec2e: a job an older runner cannot run keeps it from no other.
+/// The runner is handed the jobs behind it, oldest first, and is told to
+/// upgrade only when none of them is left. The job it was passed over for
+/// stays for a newer runner, and says in its log which one to upgrade.
+#[tokio::test]
+async fn an_old_runner_is_handed_the_next_job_it_can_run() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let output = serde_json::json!({ "T": "${{ steps.t.outputs.title }}" });
+    let service = serde_json::json!([{ "key": "db", "image": "postgres:17" }]);
+    let archive = |using: &str| {
+        serde_json::json!({
+            "files": { "kind": "archive", "key": "a".repeat(64) },
+            "using": using,
+        })
+    };
+    for (case, protocol, fields, context) in [
+        (
+            "outputs",
+            "7",
+            serde_json::json!({ "env": output }),
+            serde_json::json!({ "secrets": [] }),
+        ),
+        (
+            "services",
+            "2",
+            serde_json::json!({}),
+            serde_json::json!({ "services": service }),
+        ),
+        (
+            "secrets",
+            "3",
+            serde_json::json!({}),
+            serde_json::json!({ "secrets": ["ALPHA"] }),
+        ),
+        (
+            "javascript",
+            "4",
+            serde_json::json!({ "action": archive("node20") }),
+            serde_json::json!({}),
+        ),
+        (
+            "composite",
+            "5",
+            serde_json::json!({ "action": archive(rg_core::ci::COMPOSITE_ACTION_USING) }),
+            serde_json::json!({}),
+        ),
+    ] {
+        let seeded = seed(&base, &db, &format!("next-{case}")).await;
+        let mut waiting = Vec::new();
+        for name in ["first", "second"] {
+            let id = job(&db, seeded.stage_id, name, &[]).await;
+            let mut step = serde_json::json!({ "name": "Read", "run": "true" });
+            step.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            rg_db::ops::pipeline_step_ops::create_job_steps(
+                &db,
+                id,
+                &serde_json::json!([step]).to_string(),
+                &["Read".to_string()],
+            )
+            .await
+            .unwrap();
+            rg_db::ops::pipeline_step_ops::set_job_context(&db, id, &context.to_string())
+                .await
+                .unwrap();
+            waiting.push(id);
+        }
+        let older = job(&db, seeded.stage_id, "older", &["Build"]).await;
+        let newer = job(&db, seeded.stage_id, "newer", &["Build"]).await;
+
+        for expected in [older, newer] {
+            let response = poll(&base, &seeded, Some(protocol)).await;
+            assert_eq!(response.status(), StatusCode::OK, "{case}");
+            let body = response.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(body["job_id"].as_i64(), Some(expected), "{case}");
+        }
+        let response = poll(&base, &seeded, Some(protocol)).await;
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED, "{case}");
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains(&format!("job #{}", waiting[0])),
+            "{case}: {error}"
+        );
+
+        for id in waiting {
+            let stored = rg_db::ops::pipeline_ops::get_job(&db, id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (stored.status.as_str(), stored.runner_id),
+                ("pending", None),
+                "{case}"
+            );
+            if case == "outputs" {
+                let log = rg_db::ops::pipeline_ops::get_job_log_slice(&db, id, 0, 10_000)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .content
+                    .unwrap_or_default();
+                assert_eq!(log.matches("`runner-next-outputs`").count(), 1, "{log}");
+            }
+        }
+    }
 }
 
 /// card_a1290adf28fd: a job that runs a JavaScript action goes only to a

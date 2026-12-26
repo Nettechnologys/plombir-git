@@ -98,7 +98,9 @@ pub struct CreateOrUpdateFileRequest {
     /// Branch name (default: repo's default branch)
     #[serde(default)]
     pub branch: Option<String>,
-    /// File content (UTF-8 string, not base64)
+    /// File content (UTF-8 string, not base64). Content with U+FFFD replacement
+    /// characters is refused over a file that is not UTF-8: it is the lossy
+    /// reading of `GET /blob`, and saving it would destroy the file's text.
     pub content: String,
     /// Commit message
     pub message: String,
@@ -177,6 +179,11 @@ pub struct BlobContent {
     pub content: String,
     pub encoding: String, // "utf-8" | "base64" | "none"
     pub is_binary: bool,
+    /// True when the file is text to this API (no NUL byte) but not valid
+    /// UTF-8 — CP1251, KOI8-R, Latin-1. `content` then has U+FFFD in place of
+    /// every byte that did not decode: good enough to read, not to save back.
+    /// The exact bytes are at `GET /repos/{owner}/{name}/raw/{path}`.
+    pub lossy: bool,
     /// True when the blob is larger than `MAX_BLOB_API_BYTES` and was therefore
     /// NOT read into memory or encoded: `content` is empty and `encoding` is
     /// "none" (only `size`/`sha` are meaningful). Clients should fetch the file
@@ -539,7 +546,7 @@ fn branch_names(repo: &gix::Repository) -> anyhow::Result<Vec<String>> {
         BlobQuery,
     ),
     responses(
-        (status = 200, description = "The committed blob. A Git LFS pointer file also carries `lfs: {oid, size, available}`; its content is served by `/repos/{owner}/{name}/raw/{path}`", body = serde_json::Value),
+        (status = 200, description = "The committed blob. A Git LFS pointer file also carries `lfs: {oid, size, available}`; its content is served by `/repos/{owner}/{name}/raw/{path}`. `lossy: true` marks a text file that is not UTF-8: its undecodable bytes are U+FFFD in `content`, which must not be saved back", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 404, description = "Repository or ref not found", body = serde_json::Value),
         (status = 500, description = "Repository storage or commit history could not be read", body = serde_json::Value),
@@ -1452,6 +1459,7 @@ fn get_blob_content(
             content: String::new(),
             encoding: "none".to_string(),
             is_binary: false,
+            lossy: false,
             too_large: true,
             lfs: None,
         });
@@ -1483,15 +1491,16 @@ fn get_blob_content(
     // Check if binary by looking for null bytes
     let is_binary = data.contains(&0);
 
-    let (content, encoding) = if is_binary {
+    let (content, encoding, lossy) = if is_binary {
         use base64::Engine as _;
         let s = base64::engine::general_purpose::STANDARD.encode(data);
-        (s, "base64".to_string())
+        (s, "base64", false)
     } else {
-        (
-            String::from_utf8_lossy(data).to_string(),
-            "utf-8".to_string(),
-        )
+        // Borrowed exactly when every byte was valid UTF-8; U+FFFD in the
+        // result proves nothing, a UTF-8 file may contain it.
+        let text = String::from_utf8_lossy(data);
+        let lossy = matches!(text, std::borrow::Cow::Owned(_));
+        (text.into_owned(), "utf-8", lossy)
     };
 
     Ok(BlobContent {
@@ -1499,11 +1508,64 @@ fn get_blob_content(
         sha: object_id.to_string(),
         size,
         content,
-        encoding,
+        encoding: encoding.to_string(),
         is_binary,
+        lossy,
         too_large: false,
         lfs,
     })
+}
+
+/// Refuse an edit that would write a lossy reading of a file back over it.
+///
+/// A client that reads a CP1251 file as JSON holds U+FFFD where its characters
+/// were, and saving that text destroys them. The web editor does not offer the
+/// edit, but it is not the only client: an MCP agent and a script that reads,
+/// changes and writes back get here with the same text.
+///
+/// Judged by the blob the caller says it replaces, not by looking the path up
+/// again: `create_or_update_file` answers `409` unless that is exactly the blob
+/// at the path, so nothing can change between this check and the write. For the
+/// same reason an id that names no blob here is left for it to refuse.
+fn refuse_lossy_overwrite(
+    repo_path: &std::path::Path,
+    path: &str,
+    replaced_sha: &str,
+) -> anyhow::Result<()> {
+    let Ok(id) = gix::ObjectId::from_hex(replaced_sha.as_bytes()) else {
+        return Ok(());
+    };
+    let repo = rg_git::repository::open(repo_path)
+        .map_err(|e| crate::error::repository_storage_open_error(repo_path, e))?;
+    let Some(header) = repo
+        .try_find_header(id)
+        .with_context(|| format!("reading blob header {id} before replacing it"))?
+    else {
+        return Ok(());
+    };
+    if header.kind() != gix::object::Kind::Blob {
+        return Ok(());
+    }
+    // This API never gave out the text of such a file, and reading it whole to
+    // find out is the memory cost the limit exists to avoid.
+    if header.size() > MAX_BLOB_API_BYTES {
+        return Err(rg_core::error::invalid_request(format!(
+            "the new content of '{path}' contains U+FFFD replacement characters, and the current \
+             file is over the {MAX_BLOB_API_BYTES}-byte limit, so it cannot be checked that they \
+             do not replace text in another encoding; commit this change with git"
+        )));
+    }
+    let current = repo
+        .find_object(id)
+        .with_context(|| format!("reading blob {id} before replacing it"))?;
+    if std::str::from_utf8(&current.data).is_err() {
+        return Err(rg_core::error::invalid_request(format!(
+            "'{path}' is not UTF-8 text, and the new content has U+FFFD replacement characters \
+             where its bytes could not be decoded; saving it would destroy them. Edit the file \
+             with git, or send its text converted to UTF-8"
+        )));
+    }
+    Ok(())
 }
 
 fn get_blob_size(repo: &gix::Repository, oid: gix::ObjectId) -> anyhow::Result<i64> {
@@ -2334,6 +2396,19 @@ pub async fn create_or_update_file(
 
     let branch = req.branch.unwrap_or(repo_model.default_branch.clone());
     let repo_path = state.repo_root.join(format!("{}/{}.git", owner, repo));
+
+    // Only such content can be a lossy reading, so ordinary edits cost nothing.
+    if let Some(replaced_sha) = req.sha.clone().filter(|_| req.content.contains('\u{FFFD}')) {
+        let (repo_path, path) = (repo_path.clone(), path.clone());
+        if let Err(e) = rg_core::blocking::run_blocking_git(
+            "checking the encoding of an edited file",
+            move || refuse_lossy_overwrite(&repo_path, &path, &replaced_sha),
+        )
+        .await
+        {
+            return AppError::from(e).into_response();
+        }
+    }
 
     // Call business logic
     match rg_core::repo::service::create_or_update_file(

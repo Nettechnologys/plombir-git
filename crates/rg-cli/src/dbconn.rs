@@ -106,7 +106,9 @@ impl OnlineAccess {
 /// unwritable-directory SQLite failure.
 ///
 /// The opener with no lease, and `access` is what keeps that from being the
-/// path of least resistance — see [`OnlineAccess`].
+/// path of least resistance — see [`OnlineAccess`]. A restore is kept away all
+/// the same: every pool holds the files shared, see
+/// [`rg_db::sqlite_process_guard`].
 pub(crate) async fn connect_online(
     db_url: &str,
     operation: &str,
@@ -147,15 +149,20 @@ pub(crate) fn check_database_presence(
     let Some(path) = rg_db::sqlite_database_file(db_url) else {
         return Ok(());
     };
-    match path.try_exists() {
-        Ok(true) => return Ok(()),
-        Ok(false) => {}
-        Err(error) => {
-            // In particular, never let create_if_missing turn an inconclusive
-            // presence check into a new instance.
-            return Err(error)
-                .with_context(|| format!("inspect SQLite database `{}`", path.display()));
-        }
+    // An error, in particular, never lets create_if_missing turn an
+    // inconclusive presence check into a new instance.
+    let present = path
+        .try_exists()
+        .with_context(|| format!("inspect SQLite database `{}`", path.display()))?;
+    // Asked before the answer about presence: a database set aside by a killed
+    // restore is neither missing nor a clean installation. This only makes the
+    // refusal the right one; what holds the restore off is `rg_db::connect`,
+    // which asks again under a lock it keeps for as long as the pool lives.
+    if !matches!(missing, MissingDatabase::CreateFromBackup) {
+        rg_db::sqlite_process_guard::refuse_an_interrupted_restore(db_url)?;
+    }
+    if present {
+        return Ok(());
     }
 
     let resolved = crate::config::absolute_path(&path);
@@ -324,6 +331,39 @@ pub(crate) async fn connect_offline_maintenance(
         connection,
         _process_guard: process_guard,
     })
+}
+
+/// Open one SQLite file to look inside it, changing neither it nor its
+/// directory.
+///
+/// `immutable` is what holds that line. The ordinary openers switch the file to
+/// WAL mode, and even a read-only connection creates `-wal` / `-shm` beside a
+/// database that is already in it.
+///
+/// The one opener past the lock and the restore record that `rg_db::connect`
+/// answers to. It is for the copy a restore is about to install: the caller
+/// holds the restore lease and has just written this file under a name nobody
+/// else knows. Never for a database in use.
+pub(crate) async fn open_file_for_inspection(
+    path: &std::path::Path,
+) -> anyhow::Result<DatabaseConnection> {
+    use rg_db::sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use rg_db::sea_orm::sqlx::ConnectOptions as _;
+
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(true)
+        // Checking a large database is one long statement, not a slow query.
+        .disable_statement_logging();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .with_context(|| format!("SQLite could not open `{}`", path.display()))?;
+    Ok(rg_db::sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(
+        pool,
+    ))
 }
 
 /// What a write probe actually established about a directory.

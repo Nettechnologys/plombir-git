@@ -13,5 +13,6 @@ mod sqlite_backup_same_file;
 mod sqlite_db_presence;
 mod sqlite_migration_offline;
 mod sqlite_restore_offline;
+mod sqlite_restore_validation;
 mod state_permissions;
 mod trial_start;

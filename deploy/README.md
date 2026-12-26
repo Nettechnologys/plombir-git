@@ -615,6 +615,32 @@ docker compose run --rm plombir-git plombir-git restore-db \
 docker compose up -d plombir-git
 ```
 
+The backup is copied beside the database and checked there before anything else
+is touched: a file that is not SQLite, is damaged, belongs to another program or
+was written by a newer version of Plombir Git is refused, and the current
+database stays as it was. A backup of an older version is taken; the next start
+migrates it. A database copied by hand together with a non-empty `-wal` is
+refused too, because the file alone is missing what is still in the log; make
+the backup with `backup-db`.
+
+The replaced database is not deleted. It stays beside the restored one as
+`plombir-git.db.before-restore-<UTC time>`, with its `-wal` under the same name,
+and opens as a database again. So a restore needs free space for a second copy;
+delete the old one once the instance has proved itself. The restored file is
+always `0600`, whatever mode the backup had.
+
+If the restore is killed halfway, `plombir-git.db.restore-in-progress` stays
+beside the database. It records which file was renamed to what, and until it is
+resolved neither the server nor any other command opens the database. Run the
+`restore-db` command again, with or without the backup file still there: it
+undoes or finishes the interrupted restore, says which, and does nothing else.
+Its exit status is 0 only if the backup you named is now in place; otherwise run
+it once more to restore. It also asks for another run, with a non-zero status,
+when a file is in place but its directory could not be synced to the disk.
+Do not delete the record by hand: without it a server starts on whatever files
+happen to be there. If the command says the record cannot be used, follow
+[the steps in the CLI guide](../docs/cli.md#when-the-restore-record-cannot-be-used).
+
 If you deploy with a config file, pass `--config /app/plombir-git.toml` instead of
 `--db-url`: every DB-touching subcommand (`migrate`, `rebuild-fts`, `backup-db`,
 `restore-db`, `rotate-instance-key`, `revoke-instance-key`, `instance-key-status`,
@@ -639,9 +665,12 @@ docker compose run --rm plombir-git plombir-git migrate --config /app/plombir-gi
 docker compose up -d plombir-git
 ```
 
-The `.plombir-git.lock` sidecar next to the database is persistent by design; do
-not delete it as a stale PID file. The lock itself is owned by the OS and is
-released automatically when the server or migration process exits.
+The `.plombir-git.lock` and `.open.plombir-git.lock` sidecars next to the
+database are persistent by design; do not delete them as stale PID files. The
+locks themselves are owned by the OS and are released automatically when the
+process exits. The first keeps a second server, a migration and other offline
+commands apart; the second is held by every process that has the database open,
+and keeps `restore-db` away from it.
 
 On PostgreSQL and MySQL there is no sidecar: a server backend has no
 cross-process schema cache. Routine additive migrations can stay online, but a

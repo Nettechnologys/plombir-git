@@ -21,6 +21,13 @@ use rg_core::deletion_recovery::{self, RecoveryReport, StagedBytes};
 use crate::artifact_deletion_storage_tests::{download, upload_artifact};
 use crate::common::{create_repo, fault::spawn_test_app_for_fault_sweep, register_full};
 
+async fn promote_user_to_admin(db: &rg_db::DatabaseConnection, user_id: i64) {
+    rg_db::ops::user_ops::update_by_id(db, user_id, None, None, Some(true), None)
+        .await
+        .expect("promote user to admin")
+        .expect("registered user must exist");
+}
+
 /// Where an artifact deletion parks the object it is about to destroy.
 fn staged_key(artifact_id: i64, deletion_id: &str) -> BlobKey {
     BlobKey::from_segments([
@@ -257,5 +264,81 @@ async fn create_and_fork_refuse_to_claim_a_path_they_cannot_record() {
             .unwrap()
             .is_none(),
         "repository fork wrote metadata after its journal failed"
+    );
+}
+
+/// F67, through the doors a person uses: `POST /repos` dies between its journal
+/// entry and its row, the account is deleted, the name is registered again, and
+/// the new holder creates a repository of the same name. The next startup pass
+/// still reads the old entry, and the repository at its path is no longer the
+/// one the entry is about.
+#[tokio::test]
+async fn an_interrupted_create_never_costs_the_next_holder_of_the_name_a_repository() {
+    let app = spawn_test_app_for_fault_sweep().await;
+    let client = reqwest::Client::new();
+    let (admin_token, admin_id) =
+        register_full(&app.base, "reuse-admin", "reuse-admin@example.com").await;
+    promote_user_to_admin(&app.db, admin_id).await;
+    let (_, first_id) = register_full(&app.base, "reused", "reused-first@example.com").await;
+
+    let storage = deletion_recovery::journal_at(&app.repo_root);
+    let path = app.repo_root.join("reused/dotfiles.git");
+    deletion_recovery::open_repository_creation(
+        &storage,
+        "0123456789abcdef0123456789abcdef",
+        "repository creation",
+        &path,
+        first_id,
+        None,
+        "dotfiles",
+    )
+    .await
+    .expect("open the entry the interrupted create left");
+
+    let deleted = client
+        .delete(format!("{}/api/v1/admin/users/{first_id}", app.base))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("delete the first holder");
+    assert_eq!(deleted.status(), 200, "fixture: the account must be gone");
+    let (second_token, second_id) =
+        register_full(&app.base, "reused", "reused-second@example.com").await;
+    assert_ne!(
+        first_id, second_id,
+        "fixture: the name must have changed hands"
+    );
+    let created = client
+        .post(format!("{}/api/v1/repos", app.base))
+        .bearer_auth(&second_token)
+        .json(&serde_json::json!({"name": "dotfiles", "auto_init": true, "readme": "default"}))
+        .send()
+        .await
+        .expect("create the second holder's repository");
+    assert_eq!(created.status(), 201);
+
+    let report =
+        deletion_recovery::recover_interrupted_storage_at(&app.db, &app.repo_root, Duration::ZERO)
+            .await;
+
+    assert!(
+        path.join("HEAD").is_file(),
+        "the startup pass destroyed a live repository: {report:?}"
+    );
+    assert_eq!(report.discarded_creations, 0);
+    let branches = client
+        .get(format!(
+            "{}/api/v1/repos/reused/dotfiles/branches",
+            app.base
+        ))
+        .bearer_auth(&second_token)
+        .send()
+        .await
+        .expect("read the surviving repository");
+    assert_eq!(branches.status(), 200);
+    let branches = branches.text().await.expect("branch list body");
+    assert!(
+        branches.contains("main"),
+        "the repository survived without its history: {branches}"
     );
 }

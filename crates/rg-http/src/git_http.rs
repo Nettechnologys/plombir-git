@@ -1657,7 +1657,7 @@ pub(crate) async fn handle_git_receive_pack(
     }
 
     // Record push duration + count across every return path below.
-    let _op_timer = GitOpTimer::new("push");
+    let op_timer = GitOpTimer::new("push");
 
     let repo_model = match find_repo_by_name(&state.db, &owner, &repo).await {
         Ok(Some(repo_model)) => repo_model,
@@ -1757,126 +1757,150 @@ pub(crate) async fn handle_git_receive_pack(
             Ok(policy) => policy,
             Err(response) => return response,
         };
-    // Held until this handler returns, which is when the `git` children of
-    // the push are gone.
-    let _session = match acquire_git_session(state.git_sessions, actor_id, &headers, "receive-pack")
+    // Goes into the operation below and is given back when it ends, which is
+    // when the `git` children of the push are gone.
+    let session = match acquire_git_session(state.git_sessions, actor_id, &headers, "receive-pack")
     {
         Ok(permit) => permit,
         Err(saturated) => return git_busy_response(saturated),
     };
-    let StagedGitBody {
-        file,
-        path: _staged_path,
-    } = staged;
 
-    let (buf_reader, mut buf_writer) = tokio::io::duplex(64 * 1024);
-    // Spawn concurrent reader to prevent duplex deadlock when response > 64KB
-    let reader_task = spawn_git_response_reader(buf_reader);
+    // One operation from the first Git process to the hook hand-off. The refs
+    // are published on a thread nothing can cancel, so a client that hangs up
+    // while they are being written used to leave moved branches behind and no
+    // one to run their hooks — and its retry is told `Everything up-to-date`
+    // (F77). The staged body, the session place and the timer go in with the
+    // work: a push whose client left still occupies them until it is done.
+    let operation_state = state.clone();
+    let finished = state
+        .tracked_ref_operation(async move {
+            let state = operation_state;
+            let _held = (session, op_timer);
+            let StagedGitBody {
+                file,
+                path: _staged_path,
+            } = staged;
 
-    // Created out here on purpose: `with_git_timeout` bounds the *whole* push
-    // handler, and an elapsed budget drops that future rather than letting it
-    // report anything — so a sink living inside it would be dropped along with
-    // the ref updates it holds. See [`AppliedRefUpdates`].
-    let applied = rg_git::protocol::receive_pack::AppliedRefUpdates::new();
+            let (buf_reader, mut buf_writer) = tokio::io::duplex(64 * 1024);
+            // Spawn concurrent reader to prevent duplex deadlock when response > 64KB
+            let reader_task = spawn_git_response_reader(buf_reader);
 
-    let session = match with_git_timeout(
-        state.git_stream_timeout_secs,
-        rg_git::protocol::receive_pack::handle_receive_pack_http_with_rejections(
-            &repo_path,
-            file,
-            &mut buf_writer,
-            push_policy,
-            &applied,
-        ),
-    )
-    .await
-    {
-        Ok(Ok(outcome)) => Ok(outcome),
-        Ok(Err(error)) => Err(ReceivePackFailure::Handler(error)),
-        Err(_elapsed) => Err(ReceivePackFailure::TimedOut),
-    };
+            // Created out here on purpose: `with_git_timeout` bounds the *whole* push
+            // handler, and an elapsed budget drops that future rather than letting it
+            // report anything — so a sink living inside it would be dropped along with
+            // the ref updates it holds. See [`AppliedRefUpdates`].
+            let applied = rg_git::protocol::receive_pack::AppliedRefUpdates::new();
 
-    match session {
-        // The push has landed — the pack is indexed and the refs are written.
-        // What is left is the client's report-status, and whether that reaches
-        // it decides the status code, *not* whether the hooks run.
-        Ok(outcome) => {
-            let (ref_updates, response) =
-                finish_landed_receive_pack(outcome, buf_writer, reader_task).await;
-            record_token_push_denials(
-                credential.as_ref(),
-                &headers,
-                &owner,
-                &repo,
-                repo_model.id,
-                &ref_updates,
+            let received = match with_git_timeout(
+                state.git_stream_timeout_secs,
+                rg_git::protocol::receive_pack::handle_receive_pack_http_with_rejections(
+                    &repo_path,
+                    file,
+                    &mut buf_writer,
+                    push_policy,
+                    &applied,
+                ),
             )
-            .await;
+            .await
+            {
+                Ok(Ok(outcome)) => Ok(outcome),
+                Ok(Err(error)) => Err(ReceivePackFailure::Handler(error)),
+                Err(_elapsed) => Err(ReceivePackFailure::TimedOut),
+            };
 
-            // ── Post-push hooks: trigger CI + Webhook ───────────────
-            //
-            // Shared with every other path that moves a ref (SSH's
-            // `receive-pack`, the web editor's `POST /contents/*`) through
-            // `AppState::spawn_post_push_hooks`, which owns the detach: the
-            // work is tracked by `delivery_tracker()`, not a bare
-            // `tokio::spawn`, so the shutdown drain in `rg_http::run` awaits it
-            // instead of a SIGTERM severing the pipeline / webhook / PR
-            // head-SHA refresh the client was already told it got.
-            //
-            // Unconditional on the response above by design: a push whose
-            // report-status died on the wire still moved the branch, and a
-            // retry would only be told `Everything up-to-date`.
-            state.spawn_post_push_hooks(
-                repo_path.clone(),
-                owner.clone(),
-                repo.clone(),
-                actor_id,
-                push_origin,
-                ref_updates,
-            );
+            match received {
+                // The push has landed — the pack is indexed and the refs are written.
+                // What is left is the client's report-status, and whether that reaches
+                // it decides the status code, *not* whether the hooks run.
+                Ok(outcome) => {
+                    let (ref_updates, response) =
+                        finish_landed_receive_pack(outcome, buf_writer, reader_task).await;
+                    record_token_push_denials(
+                        credential.as_ref(),
+                        &headers,
+                        &owner,
+                        &repo,
+                        repo_model.id,
+                        &ref_updates,
+                    )
+                    .await;
 
-            response.into_response()
-        }
-        // No outcome came back — but "no outcome" does not mean "nothing
-        // happened". A wall-clock budget that elapses after `update_ref` drops
-        // the handler mid-report-status, leaving a branch that has moved and a
-        // client that will be told nothing landed; its retry carries no objects
-        // and is answered `Everything up-to-date`, so this is the only chance
-        // the pipeline, the `push` webhook, the watch fan-out and the open-PR
-        // head-SHA refresh get (card_ca431156e7df). The sink outlived the drop
-        // and knows what actually landed.
-        Err(failure) => {
-            // Neither arm will read the drained response, so the duplex goes and
-            // the collector is cancelled for both — the timeout arm always did
-            // this, and the handler-error arm was only relying on the writer's
-            // scope end to reach the same place.
-            drop(buf_writer);
-            reader_task.abort();
-            if matches!(failure, ReceivePackFailure::TimedOut) {
-                tracing::warn!(
-                    %owner, %repo, timeout_secs = state.git_stream_timeout_secs,
-                    "git receive-pack exceeded wall-clock timeout — killed git, returning 504"
-                );
+                    // ── Post-push hooks: trigger CI + Webhook ───────────────
+                    //
+                    // Shared with every other path that moves a ref (SSH's
+                    // `receive-pack`, the web editor's `POST /contents/*`) through
+                    // `AppState::spawn_post_push_hooks`, which owns the detach: the
+                    // work is tracked by `delivery_tracker()`, not a bare
+                    // `tokio::spawn`, so the shutdown drain in `rg_http::run` awaits it
+                    // instead of a SIGTERM severing the pipeline / webhook / PR
+                    // head-SHA refresh the client was already told it got.
+                    //
+                    // Unconditional on the response above by design: a push whose
+                    // report-status died on the wire still moved the branch, and a
+                    // retry would only be told `Everything up-to-date`.
+                    state.spawn_post_push_hooks(
+                        repo_path.clone(),
+                        owner.clone(),
+                        repo.clone(),
+                        actor_id,
+                        push_origin,
+                        ref_updates,
+                    );
+
+                    Ok(response.into_response())
+                }
+                // No outcome came back — but "no outcome" does not mean "nothing
+                // happened". A wall-clock budget that elapses after `update_ref` drops
+                // the handler mid-report-status, leaving a branch that has moved and a
+                // client that will be told nothing landed; its retry carries no objects
+                // and is answered `Everything up-to-date`, so this is the only chance
+                // the pipeline, the `push` webhook, the watch fan-out and the open-PR
+                // head-SHA refresh get (card_ca431156e7df). The sink outlived the drop
+                // and knows what actually landed.
+                Err(failure) => {
+                    // Neither arm will read the drained response, so the duplex goes and
+                    // the collector is cancelled for both — the timeout arm always did
+                    // this, and the handler-error arm was only relying on the writer's
+                    // scope end to reach the same place.
+                    drop(buf_writer);
+                    reader_task.abort();
+                    if matches!(failure, ReceivePackFailure::TimedOut) {
+                        tracing::warn!(
+                            %owner, %repo, timeout_secs = state.git_stream_timeout_secs,
+                            "git receive-pack exceeded wall-clock timeout — killed git, returning 504"
+                        );
+                    }
+
+                    let (landed, response) = split_failed_receive_pack(failure, &applied);
+                    if let Some(ref_updates) = landed {
+                        tracing::warn!(
+                            %owner, %repo, refs = ref_updates.len(),
+                            "git receive-pack came back empty-handed after its refs landed — running the post-push hooks anyway"
+                        );
+                        state.spawn_post_push_hooks(
+                            repo_path.clone(),
+                            owner.clone(),
+                            repo.clone(),
+                            actor_id,
+                            push_origin,
+                            ref_updates,
+                        );
+                    }
+
+                    Ok(response.into_response())
+                }
             }
-
-            let (landed, response) = split_failed_receive_pack(failure, &applied);
-            if let Some(ref_updates) = landed {
-                tracing::warn!(
-                    %owner, %repo, refs = ref_updates.len(),
-                    "git receive-pack came back empty-handed after its refs landed — running the post-push hooks anyway"
-                );
-                state.spawn_post_push_hooks(
-                    repo_path.clone(),
-                    owner.clone(),
-                    repo.clone(),
-                    actor_id,
-                    push_origin,
-                    ref_updates,
-                );
-            }
-
-            response.into_response()
-        }
+        })
+        .await;
+    match finished {
+        Ok(response) => response,
+        // The operation itself always answers; this is its task dying.
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "text/plain")],
+            Body::from(git_failure_body("receive-pack", &error)),
+        )
+            .into_response(),
     }
 }
 

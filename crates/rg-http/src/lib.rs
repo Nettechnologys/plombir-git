@@ -253,6 +253,7 @@ pub struct AppState {
     pub metrics_access: metrics::MetricsAccess,
 }
 
+/// The body of [`AppState::tracked_ref_operation`], which holds the contract.
 async fn run_tracked_ref_operation<T, F>(
     tracker: &rg_core::task_tracker::TaskTracker,
     operation: F,
@@ -261,16 +262,30 @@ where
     T: Send + 'static,
     F: std::future::Future<Output = Result<T>> + Send + 'static,
 {
+    use tracing::Instrument as _;
+
+    // Task-locals do not cross a spawn, so each one the request published is
+    // read here, on the request's side of it.
     let credential = rg_core::auth::credential_context::current();
+    let operation = rg_db::notification::scope(
+        rg_db::notification::current_actor_id(),
+        rg_db::notification::current_metadata(),
+        operation,
+    );
     tracker
-        .spawn(async move {
-            match credential {
-                Some(context) => rg_core::auth::credential_context::scope(context, operation).await,
-                None => operation.await,
+        .spawn(
+            async move {
+                match credential {
+                    Some(context) => {
+                        rg_core::auth::credential_context::scope(context, operation).await
+                    }
+                    None => operation.await,
+                }
             }
-        })
+            .in_current_span(),
+        )
         .await
-        .context("tracked ref operation task failed")?
+        .context("tracked operation task failed")?
 }
 
 #[cfg(test)]
@@ -295,6 +310,30 @@ mod tracked_ref_operation_tests {
         })
         .await;
         assert_eq!(observed, Some(context));
+    }
+
+    /// The account behind the request is a task-local too, and the writes of a
+    /// composite operation read it: whose action a notification reports, and
+    /// whether its recipient is the person who acted.
+    #[tokio::test]
+    async fn tracked_ref_operation_preserves_who_the_notifications_are_about() {
+        let tracker = rg_core::task_tracker::TaskTracker::new();
+        let metadata = rg_db::notification::Metadata {
+            actor: Some("alice".into()),
+            ..Default::default()
+        };
+        let observed = rg_db::notification::scope(Some(7), metadata.clone(), async {
+            super::run_tracked_ref_operation(&tracker, async {
+                Ok((
+                    rg_db::notification::current_actor_id(),
+                    rg_db::notification::current_metadata(),
+                ))
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(observed, (Some(7), metadata));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -415,9 +454,46 @@ impl AppState {
         });
     }
 
-    /// Keep an API ref publication and its hook hand-off alive when the HTTP
-    /// future is cancelled. The operation owns its inputs and is tracked by
-    /// the same graceful-shutdown drain as the hooks it schedules.
+    /// Run a composite operation to its end whether or not the client stays to
+    /// hear the answer.
+    ///
+    /// hyper drops a request's future when its connection goes away, at
+    /// whichever `.await` it is parked on. A handler that makes one durable
+    /// change and returns loses nothing by that; one that has more to do after
+    /// the change — hand a moved ref to the hooks, mark a merged row, clean up
+    /// what the change retired — leaves the first half standing without the
+    /// second, and usually with no retry that would redo it. This is the one
+    /// mechanism for that class: any such handler goes through it, not only
+    /// the ref-moving ones it was first written for.
+    ///
+    /// **What it gives.**
+    /// - `operation` is a task of its own on `delivery_tracker`. The caller
+    ///   only waits for its result; dropping the caller stops the wait and not
+    ///   the task.
+    /// - A graceful stop waits for it in the drain of [`run`], bounded by the
+    ///   shutdown grace window, together with the hooks it spawned.
+    /// - The request's task-local context goes along: the credential, which
+    ///   write policy and the audit log read, the acting account behind a
+    ///   notification, and the tracing span with the request id.
+    /// - The operation's own error comes back untouched, so typed refusals
+    ///   keep their status. A panic comes back as an error of ours.
+    ///
+    /// **What the caller owes.**
+    /// - Put the first durable write *and everything it obliges* inside. An
+    ///   obligation left after this call is lost exactly as before.
+    /// - Decide authorization before the call, or inside it, but never after:
+    ///   once started, the operation is not taken back by a disconnect.
+    /// - Move in whatever has to live as long as the work: permits, staged
+    ///   files, leases. One that stays in the handler is released by the
+    ///   disconnect while the work still runs.
+    /// - Bound the work itself where it can hang. Nothing here times it out,
+    ///   and the client that used to cut it short by leaving no longer does.
+    ///
+    /// **What it does not give.** It is a task in this process: `SIGKILL`, a
+    /// crash or a stop past the grace window ends it wherever it stands, and
+    /// nothing resumes it. State that must be repaired after that needs a
+    /// recovery pass of its own (`rg_core::deletion_recovery` is one), and
+    /// effects outside this process are not exactly-once.
     pub(crate) async fn tracked_ref_operation<T, F>(&self, operation: F) -> Result<T>
     where
         T: Send + 'static,

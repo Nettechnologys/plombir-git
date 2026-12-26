@@ -21,6 +21,7 @@ mod config;
 mod dbconn;
 mod log_rotation;
 mod repo_root;
+mod restore_swap;
 mod runner;
 mod serve;
 mod telemetry;
@@ -238,7 +239,7 @@ async fn run() -> anyhow::Result<()> {
             config: _,
             input,
             force,
-        } => commands::cmd_restore_db(db_url, state_cfg(), input, force)?,
+        } => commands::cmd_restore_db(db_url, state_cfg(), input, force).await?,
 
         Commands::CreateRepo {
             owner,

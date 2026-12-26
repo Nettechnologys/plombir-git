@@ -29,6 +29,8 @@ export interface BlobResponse {
   sha: string;
   encoding: string;
   is_binary: boolean;
+  /** Not UTF-8: `content` has U+FFFD where bytes did not decode and must not be saved back. */
+  lossy?: boolean;
   lfs?: BlobLfs;
 }
 

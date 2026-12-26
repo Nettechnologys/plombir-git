@@ -3243,24 +3243,44 @@ pub async fn fork_repo(
     let source_path_for_clone = source_path.clone();
     let target_path_for_clone = target_path.clone();
     let repo_name_for_clone = repo_name.to_string();
+    let namespace_for_clone = destination_namespace.clone();
     let cloned = crate::blocking::run_blocking_git("cloning repository fork", move || {
+        // Claim the path before anything answers for it. The guard below
+        // removes the directory when the clone fails, and an occupied path is
+        // a failed clone: created first, it destroyed the bytes of whoever got
+        // there earlier — another fork or a creation whose row was still to
+        // come. `git clone` accepts the empty directory this leaves it.
+        let claimed = target_path_for_clone
+            .parent()
+            .context("target path has no parent directory")
+            .and_then(|namespace_dir| {
+                std::fs::create_dir_all(namespace_dir)
+                    .with_context(|| format!("failed to create directory: {namespace_dir:?}"))
+            })
+            .and_then(|()| match std::fs::create_dir(&target_path_for_clone) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(crate::error::conflict(format!(
+                        "repository storage for '{namespace_for_clone}/{repo_name_for_clone}' is \
+                         already occupied"
+                    )))
+                }
+                Err(error) => Err(crate::platform::fs::path_error(
+                    "repository directory",
+                    &target_path_for_clone,
+                    &error,
+                    crate::platform::fs::REPO_ROOT_HINT,
+                )),
+            });
+        if let Err(error) = claimed {
+            // Nothing was claimed, so the journal entry has nothing to name.
+            return Ok(Err((error, true)));
+        }
         let pending = UncommittedRepositoryStorage::new(
             target_path_for_clone.clone(),
             recreate_blocked_by(&repo_name_for_clone),
         );
         let clone_result = (|| -> Result<()> {
-            std::fs::create_dir_all(
-                target_path_for_clone
-                    .parent()
-                    .context("target path has no parent directory")?,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to create directory: {:?}",
-                    target_path_for_clone.parent()
-                )
-            })?;
-
             // TODO(gix): Local bare clone - gix doesn't support local bare clone via
             // prepare_clone_bare. For now, use git CLI for local fork operations.
             let git = rg_git::cli_gateway::global_gateway()
@@ -7847,6 +7867,76 @@ mod repository_deletion_tests {
                 .expect("read destination repository")
                 .is_none(),
             "the rejected transfer created a destination-owned row"
+        );
+    }
+
+    /// A path that is occupied before the fork gets there belongs to somebody
+    /// else: a creation or another fork of the same source that has its bytes
+    /// down and its row still to insert. `git clone` refuses the path, and the
+    /// rollback of the refused fork must not take the winner's directory along.
+    #[tokio::test]
+    async fn a_fork_refused_an_occupied_path_leaves_that_directory_alone() {
+        let db = setup_db().await;
+        let source = user_ops::create_user(
+            &db,
+            "fork-occupied-source",
+            "fork-occupied-source@example.invalid",
+            "unused",
+            "Fork Occupied Source",
+        )
+        .await
+        .expect("create source owner");
+        let forker = user_ops::create_user(
+            &db,
+            "fork-occupied-forker",
+            "fork-occupied-forker@example.invalid",
+            "unused",
+            "Fork Occupied Forker",
+        )
+        .await
+        .expect("create forker");
+        let sandbox = tempfile::tempdir().expect("create repository root");
+        let repo_root = sandbox.path().join("repos");
+        let upstream = create_repo(&db, source.id, "forkable", None, false, &repo_root, None)
+            .await
+            .expect("create the upstream repository");
+        let occupied = repo_root.join("fork-occupied-forker/forkable.git");
+        std::fs::create_dir_all(&occupied).expect("occupy the fork path");
+        std::fs::write(occupied.join("HEAD"), b"ref: refs/heads/main\n").expect("occupant");
+
+        let error = fork_repo(
+            &db,
+            forker.id,
+            None,
+            None,
+            "fork-occupied-source",
+            &upstream,
+            &crate::blob_storage::LocalBlobStorage::new(&repo_root),
+            &repo_root,
+            &crate::storage_quota::StorageLimits::default(),
+        )
+        .await
+        .map(|forked| forked.repo.id)
+        .expect_err("a fork cannot take an occupied path");
+
+        assert!(
+            occupied.join("HEAD").is_file(),
+            "the refused fork removed a directory it never claimed: {error:#}"
+        );
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<crate::error::Conflict>()),
+            "an occupied path is a state conflict, not a server fault: {error:#}"
+        );
+        assert!(
+            crate::deletion_recovery::journalled_deletion_ids(
+                &crate::deletion_recovery::journal_at(&repo_root)
+            )
+            .await
+            .expect("read the recovery journal")
+            .is_empty(),
+            "a fork that claimed nothing left an entry that names somebody else's directory"
         );
     }
 

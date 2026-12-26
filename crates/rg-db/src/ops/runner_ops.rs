@@ -288,7 +288,17 @@ pub async fn list_for_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<
 /// Returns `false` when no runner row matched — the caller's 404 — and rolls
 /// the reset back rather than leaving jobs reset in the name of a runner that
 /// was not there to deregister.
+///
+/// The jobs are read before anything is written, a shape SQLite refuses while
+/// anyone else writes (see `crate::contention`), so the transaction is re-run.
 pub async fn deregister_runner(db: &DatabaseConnection, runner_id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("deregister a runner", || {
+        deregister_runner_once(db, runner_id)
+    })
+    .await
+}
+
+async fn deregister_runner_once(db: &DatabaseConnection, runner_id: i64) -> Result<bool> {
     let txn = db.begin().await.context("db: begin transaction")?;
 
     crate::ops::pipeline_ops::reset_runner_jobs(&txn, runner_id).await?;

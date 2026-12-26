@@ -713,6 +713,115 @@ pub struct GiteaJob {
     /// a job nobody read that way: its own and its workflow's decide.
     #[serde(skip)]
     pub(crate) token_permissions: Option<crate::permissions::Permissions>,
+
+    /// Never in a workflow: the calls a job came through, outermost first —
+    /// for a job a reusable workflow brought (`expand_reusable_jobs`). It runs
+    /// only when every one of them would.
+    #[serde(skip)]
+    pub(crate) calls: Vec<ReusableCall>,
+
+    /// Never in a workflow: `needs` are those of the job that calls the
+    /// workflow this one is a root of, not its own.
+    #[serde(skip)]
+    pub(crate) needs_of_caller: bool,
+
+    /// Never in a workflow: the variables of `env` that hold an input
+    /// (`INPUT_*`, `EVENT_INPUT_*`). Their values are text somebody typed or
+    /// passed on, not the workflow's own: no reference in one is filled in.
+    #[serde(skip)]
+    pub(crate) input_variables: BTreeSet<String>,
+}
+
+/// What a job that calls a reusable workflow says about whether the call is
+/// made: its `if:` and the jobs it waits for. Kept beside each job the call
+/// brings rather than written into that job's own `if:`, because the two are
+/// read in different files: `needs.*` and the status functions of the caller's
+/// condition speak of the caller's `needs:`.
+#[derive(Debug, Clone)]
+pub(crate) struct ReusableCall {
+    /// The calling job, by its name in the flattened workflow.
+    pub(crate) job: String,
+    pub(crate) condition: Option<String>,
+    pub(crate) needs: Vec<String>,
+}
+
+impl GiteaJob {
+    /// Give the job a variable that holds an input, as the text it is. A
+    /// default the workflow wrote as an expression is still its own text; one
+    /// typed into the form holds no `${{` (`resolve_dispatch_inputs`).
+    fn install_input(&mut self, name: String, value: String) {
+        if value.contains("${{") {
+            self.input_variables.remove(&name);
+        } else {
+            self.input_variables.insert(name.clone());
+        }
+        self.env.insert(name, value);
+    }
+}
+
+impl ReusableCall {
+    /// The call one level further in: every job of the called workflow is
+    /// named `<caller>/<job>` once it is flattened into the caller's.
+    fn nested_in(mut self, caller: &str) -> Self {
+        self.job = format!("{caller}/{}", self.job);
+        for needed in &mut self.needs {
+            *needed = format!("{caller}/{needed}");
+        }
+        self
+    }
+}
+
+/// The keys of a job that calls a reusable workflow which the call has no way
+/// to honour, in the order a workflow lists them. Each is refused by name:
+/// the call is flattened into the called workflow's jobs, so one left unread
+/// would vanish — an `environment:` with the approval it asks for, a
+/// `strategy:` with every run but one.
+///
+/// Destructured exhaustively, so a key added to [`GiteaJob`] does not compile
+/// until it is either carried by `expand_reusable_jobs` or refused here.
+fn keys_a_call_cannot_carry(job: &GiteaJob) -> Vec<&'static str> {
+    let GiteaJob {
+        // Carried: read by `expand_reusable_jobs`.
+        name: _,
+        uses: _,
+        with: _,
+        secrets: _,
+        needs: _,
+        condition: _,
+        permissions: _,
+        // Never in a workflow.
+        token_permissions: _,
+        calls: _,
+        needs_of_caller: _,
+        input_variables: _,
+        runs_on,
+        steps,
+        defaults,
+        container,
+        services,
+        env,
+        timeout_minutes,
+        continue_on_error,
+        environment,
+        strategy,
+        outputs,
+    } = job;
+    [
+        ("runs-on", runs_on.is_some()),
+        ("environment", environment.is_some()),
+        ("strategy", strategy.is_some()),
+        ("env", !env.is_empty()),
+        ("timeout-minutes", timeout_minutes.is_some()),
+        ("continue-on-error", continue_on_error.is_some()),
+        ("container", container.is_some()),
+        ("services", !services.is_empty()),
+        ("defaults", defaults.is_some()),
+        ("outputs", !outputs.is_empty()),
+        ("steps", !steps.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(key, written)| written.then_some(key))
+    .collect()
 }
 
 /// The two `runs-on` forms Plombir Git can preserve without weakening runner
@@ -1014,12 +1123,6 @@ pub struct GiteaServiceCredentials {
 fn unsupported_service_declarations(workflow: &GiteaWorkflow) -> Vec<String> {
     let mut problems = Vec::new();
     for (job_name, job) in &workflow.jobs {
-        if job.uses.is_some() && !job.services.is_empty() {
-            problems.push(format!(
-                "{job_name}: services on a job that calls a reusable workflow; declare them on \
-                 the called workflow's jobs"
-            ));
-        }
         for (key, service) in &job.services {
             let site = format!("{job_name}: services.{key}");
             if !rg_process::ci_services::valid_service_key(key) {
@@ -1473,10 +1576,120 @@ fn unsupported_run_expression_sites(workflow: &GiteaWorkflow) -> Vec<String> {
     unsupported
 }
 
-/// The `steps.*` / `needs.*` names a condition reads, outside its quoted
-/// strings. A condition is an expression of its own rather than text with
-/// `${{ }}` in it, so the names are read off its identifiers.
-fn runtime_names_in_condition(condition: &str) -> Vec<String> {
+/// Every place a workflow sets or reads a variable called
+/// [`rg_process::ci_steps::DOLLAR_PLACEHOLDER`].
+///
+/// The name is the mark a `$` of somebody's text is written with. A workflow's
+/// variable of that name would stand in every such place, and reading it would
+/// be reading the mark. A matrix key is a variable as well; it is refused with
+/// the variant it names (`create_variant_jobs`), for a job may have left it.
+fn uses_of_the_reserved_dollar(workflow: &GiteaWorkflow) -> Vec<String> {
+    const NAME: &str = rg_process::ci_steps::DOLLAR_PLACEHOLDER;
+
+    fn read_in(expression: &str) -> impl Iterator<Item = String> {
+        names_in_condition(expression).into_iter().filter(|name| {
+            ["env", "secrets"]
+                .iter()
+                .any(|context| context_member(name, context) == Some(NAME))
+        })
+    }
+
+    let mut found = BTreeSet::new();
+    let mut env = |site: String, values: &HashMap<String, String>| {
+        if values.contains_key(NAME) {
+            found.insert(format!("{site}env.{NAME}"));
+        }
+        for (name, value) in values {
+            for expression in workflow_expressions(value) {
+                found.extend(read_in(&expression).map(|read| format!("{site}env.{name} `{read}`")));
+            }
+        }
+    };
+    env(String::new(), &workflow.env);
+    for (job_name, job) in &workflow.jobs {
+        env(format!("{job_name}: "), &job.env);
+        if let Some(container) = &job.container {
+            env(format!("{job_name}: container."), &container.env);
+        }
+        for (key, service) in &job.services {
+            env(format!("{job_name}: services.{key}."), &service.env);
+        }
+        for (index, step) in job.steps.iter().enumerate() {
+            env(format!("{job_name}: step {} ", index + 1), &step.env);
+        }
+    }
+
+    let mut text = |site: String, value: &str| {
+        for expression in workflow_expressions(value) {
+            found.extend(read_in(&expression).map(|read| format!("{site} `{read}`")));
+        }
+    };
+    let directory = |defaults: &Option<GiteaDefaults>| {
+        defaults
+            .as_ref()
+            .and_then(|defaults| defaults.run.as_ref())
+            .and_then(|run| run.working_directory.clone())
+            .unwrap_or_default()
+    };
+    text(
+        "defaults.run.working-directory".into(),
+        &directory(&workflow.defaults),
+    );
+    for (job_name, job) in &workflow.jobs {
+        text(
+            format!("{job_name}: defaults.run.working-directory"),
+            &directory(&job.defaults),
+        );
+        for (name, value) in &job.outputs {
+            text(format!("{job_name}: outputs.{name}"), value);
+        }
+        for (key, service) in &job.services {
+            let site = format!("{job_name}: services.{key}");
+            text(format!("{site}.image"), &service.image);
+            if let Some(credentials) = &service.credentials {
+                text(format!("{site}.credentials"), &credentials.username);
+                text(format!("{site}.credentials"), &credentials.password);
+            }
+        }
+        for (index, step) in job.steps.iter().enumerate() {
+            let site = format!("{job_name}: step {}", index + 1);
+            for (field, value) in [
+                ("name", &step.name),
+                ("run", &step.run),
+                ("working-directory", &step.working_directory),
+            ] {
+                text(
+                    format!("{site} {field}"),
+                    value.as_deref().unwrap_or_default(),
+                );
+            }
+            for (input, value) in &step.with {
+                text(format!("{site} with.{input}"), value);
+            }
+        }
+    }
+
+    for (job_name, job) in &workflow.jobs {
+        let of_the_job = job.condition.iter().map(|condition| ("", condition));
+        let of_its_steps = job
+            .steps
+            .iter()
+            .filter_map(|step| Some(("a step's ", step.condition.as_ref()?)));
+        for (whose, condition) in of_the_job.chain(of_its_steps) {
+            found.extend(read_in(condition).map(|read| format!("{job_name}: {whose}if: `{read}`")));
+        }
+    }
+
+    found
+        .into_iter()
+        .map(|site| format!("{site}: {}", crate::RESERVED_DOLLAR))
+        .collect()
+}
+
+/// The names a condition reads, outside its quoted strings. A condition is an
+/// expression of its own rather than text with `${{ }}` in it, so the names
+/// are read off its identifiers.
+fn names_in_condition(condition: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut current = String::new();
     let mut quote = None;
@@ -1501,9 +1714,66 @@ fn runtime_names_in_condition(condition: &str) -> Vec<String> {
         names.push(current);
     }
     names
+}
+
+/// The `steps.*` / `needs.*` names among [`names_in_condition`].
+fn runtime_names_in_condition(condition: &str) -> Vec<String> {
+    names_in_condition(condition)
         .into_iter()
         .filter(|name| rg_process::ci_steps::RuntimeKey::parse(name).is_some())
         .collect()
+}
+
+/// What is wrong with the `if:` of the jobs that call a reusable workflow, once
+/// each is flattened into the jobs it brings.
+///
+/// It is judged as the condition of any other job is, against the caller's own
+/// `needs:`. Only `env.*` and `matrix.*` are refused besides: a call has
+/// neither, as on GitHub, and here they would be read off the called job.
+fn unsupported_call_conditions(workflow: &GiteaWorkflow) -> Vec<String> {
+    let mut problems = BTreeSet::new();
+    for call in workflow.jobs.values().flat_map(|job| &job.calls) {
+        let Some(condition) = call.condition.as_deref() else {
+            continue;
+        };
+        let job_name = &call.job;
+        if let Err(error) = validate_condition_of_job(condition, !call.needs.is_empty()) {
+            problems.insert(format!(
+                "{job_name}: unsupported job condition {condition}: {error:#}"
+            ));
+            continue;
+        }
+        let needs = aliased_needs(job_name, &call.needs);
+        for name in names_in_condition(condition) {
+            if name.starts_with("env.") || name.starts_with("matrix.") {
+                problems.insert(format!(
+                    "{job_name}: unsupported job condition {condition}: `{name}` has no value in \
+                     the condition of a job that calls a reusable workflow"
+                ));
+            } else if let Some(
+                rg_process::ci_steps::RuntimeKey::NeedsOutput { job, .. }
+                | rg_process::ci_steps::RuntimeKey::NeedsResult(job),
+            ) = rg_process::ci_steps::RuntimeKey::parse(&name)
+            {
+                if !needs.contains_key(&job) {
+                    problems.insert(format!(
+                        "{job_name}: if expression `{name}`: `{job}` is not a job this job needs"
+                    ));
+                }
+            }
+        }
+    }
+    problems.into_iter().collect()
+}
+
+/// Judge the `if:` of a job: one that lists `needs:` is decided once they have
+/// finished and may read what they left, any other when the graph is written.
+fn validate_condition_of_job(condition: &str, has_needs: bool) -> Result<()> {
+    if has_needs {
+        crate::condition::validate_job_condition(condition)
+    } else {
+        crate::condition::validate_condition(condition)
+    }
 }
 
 /// The id each `needs:` entry of `job` is named by in its own expressions →
@@ -1514,12 +1784,16 @@ fn runtime_names_in_condition(condition: &str) -> Vec<String> {
 /// spells the sibling `needs.sibling`. The prefix is the caller's, so it is
 /// taken off again for the alias.
 fn needs_aliases(job_name: &str, job: &GiteaJob) -> std::collections::BTreeMap<String, String> {
+    aliased_needs(job_name, job.needs.as_deref().unwrap_or_default())
+}
+
+/// [`needs_aliases`] for a `needs:` list on its own — a job's or a call's.
+fn aliased_needs(job_name: &str, needs: &[String]) -> std::collections::BTreeMap<String, String> {
     let prefix = job_name
         .rsplit_once('/')
         .map(|(prefix, _)| format!("{prefix}/"));
-    job.needs
+    needs
         .iter()
-        .flatten()
         .map(|dependency| {
             let alias = prefix
                 .as_deref()
@@ -2215,10 +2489,12 @@ impl GiteaWorkflow {
     }
 
     fn install_inputs(&mut self, inputs: HashMap<String, GiteaInputValue>) {
-        for job in self.jobs.values_mut() {
+        // A job that calls a reusable workflow has no process to give them to:
+        // its `with:` reads them typed, from `resolved_inputs`. An `env:` found
+        // on one is its author's, and refused (`keys_a_call_cannot_carry`).
+        for job in self.jobs.values_mut().filter(|job| job.uses.is_none()) {
             for (name, value) in &inputs {
-                job.env
-                    .insert(input_environment_name(name), value.as_string());
+                job.install_input(input_environment_name(name), value.as_string());
             }
         }
         self.resolved_inputs = inputs;
@@ -2638,13 +2914,21 @@ impl GiteaWorkflow {
                 .condition
                 .as_deref()
                 .filter(|condition| {
-                    if job.needs.iter().flatten().next().is_some() {
-                        crate::condition::validate_job_condition(condition).is_err()
-                    } else {
-                        !supported_condition(condition, true)
-                    }
+                    // A root of a called workflow needs nothing in the file
+                    // its condition is written in, whatever its call waits for.
+                    let has_needs =
+                        !job.needs_of_caller && job.needs.iter().flatten().next().is_some();
+                    validate_condition_of_job(condition, has_needs).is_err()
                 })
-                .map(|condition| format!("{job_name}: unsupported job condition {condition}"));
+                .map(|condition| {
+                    let why = if job.needs_of_caller {
+                        " (it has no `needs:` of its own; how the jobs its caller needs ended is \
+                         for the `if:` of the job that calls the workflow)"
+                    } else {
+                        ""
+                    };
+                    format!("{job_name}: unsupported job condition {condition}{why}")
+                });
             let step_conditions = job.steps.iter().filter_map(move |step| {
                 step.condition
                     .as_deref()
@@ -2772,9 +3056,11 @@ impl GiteaWorkflow {
                 .then(|| format!("{job_name}: {uploads} actions/upload-artifact steps in one job"))
         }));
         unsupported.extend(unsupported_service_declarations(self));
+        unsupported.extend(uses_of_the_reserved_dollar(self));
         unsupported.extend(unsupported_run_expression_sites(self));
         unsupported.extend(unsupported_job_field_expression_sites(self));
         unsupported.extend(unresolvable_runtime_references(self));
+        unsupported.extend(unsupported_call_conditions(self));
 
         if unsupported.is_empty() {
             Ok(())
@@ -2986,7 +3272,9 @@ impl GiteaWorkflow {
                 cache,
                 artifacts,
                 steps,
-            } = self.build_job_script(name, job, ctx);
+            } = self.build_job_script(job, ctx);
+            let shown_env = opened(&self.env, &job.input_variables);
+            let shown_vars = opened(&job_vars, &job.input_variables);
             // What the job's steps read of the jobs it needs, and what it
             // leaves for the jobs that need it.
             let job_context = rg_process::ci_steps::JobContext {
@@ -2997,7 +3285,13 @@ impl GiteaWorkflow {
                     .map(|(output, value)| {
                         (
                             output.clone(),
-                            substitute_expr(value, name, &self.env, &job_vars, None),
+                            substitute_expr(
+                                value,
+                                &job.input_variables,
+                                &shown_env,
+                                &shown_vars,
+                                None,
+                            ),
                         )
                     })
                     .collect(),
@@ -3005,8 +3299,9 @@ impl GiteaWorkflow {
                     .services
                     .iter()
                     .map(|(key, service)| {
-                        let substitute =
-                            |value: &str| substitute_expr(value, name, &self.env, &job_vars, None);
+                        let substitute = |value: &str| {
+                            substitute_expr(value, &job.input_variables, &self.env, &job_vars, None)
+                        };
                         rg_process::ci_services::ServiceSpec {
                             key: key.clone(),
                             image: substitute(&service.image),
@@ -3143,6 +3438,17 @@ impl GiteaWorkflow {
                     action_templates,
                     steps: Some(steps),
                     job_context: Some(job_context),
+                    calls: job
+                        .calls
+                        .iter()
+                        .map(|call| crate::config::CallGate {
+                            job: call.job.clone(),
+                            condition: call.condition.clone(),
+                            needs: aliased_needs(&call.job, &call.needs),
+                        })
+                        .collect(),
+                    needs_of_caller: job.needs_of_caller,
+                    input_variables: job.input_variables.clone(),
                     actions_matrix: job
                         .strategy
                         .as_ref()
@@ -3232,12 +3538,7 @@ impl GiteaWorkflow {
     /// translates each step (`uses: checkout` → implicit, `uses: cache` →
     /// `CacheConfig`, `uses: upload-artifact` → `ArtifactsConfig`, other
     /// `uses:` → hard failure, `run:` → exported env + command).
-    fn build_job_script(
-        &self,
-        job_name: &str,
-        job: &GiteaJob,
-        ctx: &WorkflowContext,
-    ) -> JobTranslation {
+    fn build_job_script(&self, job: &GiteaJob, ctx: &WorkflowContext) -> JobTranslation {
         // GitHub's default bash invocation is fail-fast; preserving this
         // prevents a later successful step from masking an earlier failure.
         let mut script: Vec<String> = vec!["set -e".into()];
@@ -3279,7 +3580,7 @@ impl GiteaWorkflow {
             for (k, v) in env {
                 job_vars.insert(
                     k.clone(),
-                    substitute_expr(v, job_name, &self.env, &job.env, None),
+                    substitute_expr(v, &job.input_variables, &self.env, &job.env, None),
                 );
             }
         }
@@ -3287,14 +3588,14 @@ impl GiteaWorkflow {
         for (k, v) in &self.env {
             job_vars.insert(
                 k.clone(),
-                substitute_expr(v, job_name, &self.env, &job.env, None),
+                substitute_expr(v, &job.input_variables, &self.env, &job.env, None),
             );
         }
         // Copy job-level env
         for (k, v) in &job.env {
             job_vars.insert(
                 k.clone(),
-                substitute_expr(v, job_name, &self.env, &job.env, None),
+                substitute_expr(v, &job.input_variables, &self.env, &job.env, None),
             );
         }
 
@@ -3316,6 +3617,11 @@ impl GiteaWorkflow {
             secrets_named(value, &mut job_level_secrets);
         }
 
+        // What `env.*` reads where no runner fills a reference in.
+        let shown_env = opened(&self.env, &job.input_variables);
+        let shown_job_env = opened(&job.env, &job.input_variables);
+        let shown_job_vars = opened(&job_vars, &job.input_variables);
+
         // Process steps
         let mut has_checkout = false;
         let default_working_directory = job
@@ -3333,8 +3639,10 @@ impl GiteaWorkflow {
             // A step's label reads `env.*` as text here; its other expressions
             // are rendered per matrix variant when the graph is written
             // (`create_variant_jobs`).
-            let step_label =
-                |label: String| substitute_env(&label, &self.env, &job.env, Some(&step.env));
+            let shown_step_env = opened(&step.env, &BTreeSet::new());
+            let step_label = |label: String| {
+                substitute_env(&label, &shown_env, &shown_job_env, Some(&shown_step_env))
+            };
             // Resolve a step's env against the enclosing scopes first, then
             // expose the resolved values to every expression surface in this
             // step. Entries in one `env:` map do not depend on HashMap order or
@@ -3345,12 +3653,13 @@ impl GiteaWorkflow {
                 .map(|(name, value)| {
                     (
                         name.clone(),
-                        substitute_expr(value, job_name, &self.env, &job_vars, None),
+                        substitute_expr(value, &job.input_variables, &self.env, &job_vars, None),
                     )
                 })
                 .collect::<HashMap<_, _>>();
-            let mut step_vars = job_vars.clone();
-            step_vars.extend(resolved_step_env.clone());
+            let shown_resolved_env = opened(&resolved_step_env, &BTreeSet::new());
+            let mut step_vars = shown_job_vars.clone();
+            step_vars.extend(shown_resolved_env.clone());
 
             // The flat `script` rendering — what the job page shows, and what
             // a pre-steps runner is told it cannot run — reads every condition
@@ -3380,11 +3689,12 @@ impl GiteaWorkflow {
                         // expands it against the job's variables; the paths
                         // reach no shell, so they are rendered per matrix
                         // variant (`ActionJobTemplates::cache_paths`).
-                        let paths = action_field_lines(path, &self.env, &job.env, &step.env);
+                        let paths =
+                            action_field_lines(path, &shown_env, &shown_job_env, &shown_step_env);
                         cache = Some(CacheConfig {
                             key: substitute_expr(
                                 key,
-                                job_name,
+                                &job.input_variables,
                                 &self.env,
                                 &job_vars,
                                 Some(&resolved_step_env),
@@ -3417,10 +3727,18 @@ impl GiteaWorkflow {
                         // default — the job's name — is `<file>/<job>` here,
                         // which no artifact name may spell, so every unnamed
                         // upload used to be refused.
-                        let paths = action_field_lines(path, &self.env, &job.env, &step.env);
+                        let paths =
+                            action_field_lines(path, &shown_env, &shown_job_env, &shown_step_env);
                         let name = step.with.get("name").map_or_else(
                             || DEFAULT_ARTIFACT_NAME.to_owned(),
-                            |name| substitute_env(name, &self.env, &job.env, Some(&step.env)),
+                            |name| {
+                                substitute_env(
+                                    name,
+                                    &shown_env,
+                                    &shown_job_env,
+                                    Some(&shown_step_env),
+                                )
+                            },
                         );
                         artifacts = Some(ArtifactsConfig {
                             name: Some(name),
@@ -3480,10 +3798,10 @@ impl GiteaWorkflow {
                 // Substitute expressions in the command
                 let expanded_cmd = substitute_expr(
                     run_cmd,
-                    job_name,
-                    &self.env,
-                    &job_vars,
-                    Some(&resolved_step_env),
+                    &job.input_variables,
+                    &shown_env,
+                    &shown_job_vars,
+                    Some(&shown_resolved_env),
                 );
                 let working_directory = step
                     .working_directory
@@ -3492,7 +3810,7 @@ impl GiteaWorkflow {
                     .map(|directory| {
                         substitute_expr(
                             directory,
-                            job_name,
+                            &job.input_variables,
                             &self.env,
                             &job_vars,
                             Some(&resolved_step_env),
@@ -3791,6 +4109,37 @@ fn expand_reusable_jobs(
                 anyhow::bail!("reusable workflow '{name}' supports only `secrets: inherit`; named secret remapping is not supported");
             }
         }
+        let refused = keys_a_call_cannot_carry(original);
+        if !refused.is_empty() {
+            // GitHub runs the call once per variant; the other keys it refuses
+            // on a calling job as well.
+            let not_supported = refused.contains(&"strategy").then(|| {
+                format!(
+                    "jobs.{name}.strategy: Plombir Git does not support a matrix on a job that \
+                     calls a reusable workflow; write one calling job per variant"
+                )
+            });
+            let misplaced = refused
+                .iter()
+                .filter(|key| **key != "strategy")
+                .map(|key| format!("jobs.{name}.{key}:"))
+                .collect::<Vec<_>>();
+            let misplaced = (!misplaced.is_empty()).then(|| {
+                format!(
+                    "{} a job that calls a reusable workflow has no steps or runner of its own \
+                     to apply this to; set it on the called workflow's jobs",
+                    misplaced.join(" ")
+                )
+            });
+            anyhow::bail!(
+                "{}",
+                misplaced
+                    .into_iter()
+                    .chain(not_supported)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
         let source = sources
             .get(target)
             .ok_or_else(|| anyhow::anyhow!("local reusable workflow not found: {uses}"))?;
@@ -3890,7 +4239,15 @@ fn expand_reusable_jobs(
             });
             if roots.contains(&child_name) {
                 child.needs = original.needs.clone();
+                child.needs_of_caller = original.needs.iter().flatten().next().is_some();
             }
+            child.calls = std::iter::once(ReusableCall {
+                job: name.clone(),
+                condition: original.condition.clone(),
+                needs: original.needs.clone().unwrap_or_default(),
+            })
+            .chain(child.calls.into_iter().map(|call| call.nested_in(name)))
+            .collect();
             if let Some(caller_name) = &original.name {
                 let shown = child.name.take().unwrap_or_else(|| child_name.clone());
                 child.name = Some(format!("{caller_name} / {shown}"));
@@ -3906,19 +4263,26 @@ fn expand_reusable_jobs(
         );
     }
 
+    // A `needs:` on a calling job waits for the last jobs its call brings.
+    let rewrite = |needs: Vec<String>| {
+        let mut rewritten = Vec::new();
+        for dependency in needs {
+            if let Some(leaves) = expansion.get(&dependency) {
+                rewritten.extend(leaves.clone());
+            } else {
+                rewritten.push(dependency);
+            }
+        }
+        rewritten.sort();
+        rewritten.dedup();
+        rewritten
+    };
     for job in jobs.values_mut() {
         if let Some(needs) = job.needs.take() {
-            let mut rewritten = Vec::new();
-            for dependency in needs {
-                if let Some(leaves) = expansion.get(&dependency) {
-                    rewritten.extend(leaves.clone());
-                } else {
-                    rewritten.push(dependency);
-                }
-            }
-            rewritten.sort();
-            rewritten.dedup();
-            job.needs = (!rewritten.is_empty()).then_some(rewritten);
+            job.needs = Some(rewrite(needs)).filter(|needs| !needs.is_empty());
+        }
+        for call in &mut job.calls {
+            call.needs = rewrite(std::mem::take(&mut call.needs));
         }
     }
     Ok(jobs)
@@ -4732,11 +5096,6 @@ fn unsupported_step_condition(step: &GiteaStep, condition: &str) -> Option<Strin
     })
 }
 
-fn supported_condition(condition: &str, allow_matrix: bool) -> bool {
-    crate::condition::validate_condition(condition).is_ok()
-        && (allow_matrix || !condition.contains("matrix."))
-}
-
 pub(crate) fn actions_condition_context(
     ctx: &WorkflowContext,
     variables: &HashMap<String, String>,
@@ -4908,23 +5267,46 @@ fn map_expression_groups(
     Ok(out)
 }
 
-/// A text field: `${{ vars.NAME }}` becomes the value as written, and every
-/// other group has its `vars.*` turned into literals — a group left holding a
-/// single literal becomes that literal's text.
+/// A text field: `${{ vars.NAME }}` becomes the value as `spelt` writes it for
+/// the field, and every other group has its `vars.*` turned into literals — a
+/// group left holding a single literal becomes that literal's text.
+///
+/// `spelt` is where a value parts from the workflow's own text. A field whose
+/// `${NAME}` references a runner fills in takes it sealed ([`crate::seal_text`]):
+/// one the value spells is no reference of the workflow's (card_201c1acaec2e).
 fn vars_in_text(
     text: &str,
     vars: &BTreeMap<String, String>,
+    spelt: fn(&str) -> String,
 ) -> std::result::Result<String, String> {
     if !text.contains("vars.") {
         return Ok(text.to_string());
     }
     map_expression_groups(text, |body| {
-        let body = vars_in_expression(body, vars)?;
-        Ok(match crate::actions::single_literal(&body) {
+        let read = vars_in_expression(body, vars)?;
+        Ok(match crate::actions::single_literal(&read) {
+            Some(value) if read != body => spelt(&value),
             Some(literal) => literal,
-            None => format!("${{{{ {body} }}}}"),
+            None => format!("${{{{ {read} }}}}"),
         })
     })
+}
+
+/// `values` as a reader that fills in no `${NAME}` sees them: a script, a
+/// condition, a name, a path. A variable of `inputs` holds an input as it was
+/// typed, with nothing sealed in it to open.
+fn opened(values: &HashMap<String, String>, inputs: &BTreeSet<String>) -> HashMap<String, String> {
+    values
+        .iter()
+        .map(|(name, value)| {
+            let text = if inputs.contains(name) {
+                value.clone()
+            } else {
+                crate::open_text(value)
+            };
+            (name.clone(), text)
+        })
+        .collect()
 }
 
 /// An `if:`, with or without its `${{ }}`: every `vars.*` becomes a literal,
@@ -4948,7 +5330,9 @@ impl GiteaWorkflow {
     /// Fill in `vars.*` — the repository's and its organization's
     /// configuration variables (`rg_db::ops::ci_variable_ops::for_repo`) —
     /// everywhere a workflow reads them, before anything else reads the file.
-    /// What is left is the workflow as if its author had written the values.
+    /// What is left is the workflow as if its author had written the values —
+    /// but for a `$` in one, which is the value's and starts no reference: a
+    /// field a runner fills in holds it sealed.
     ///
     /// Run after the actions are written into the jobs, so a step an action
     /// brings reads them too.
@@ -4957,7 +5341,15 @@ impl GiteaWorkflow {
         vars: &BTreeMap<String, String>,
     ) -> std::result::Result<(), String> {
         let text = |value: &mut String| -> std::result::Result<(), String> {
-            *value = vars_in_text(value, vars)?;
+            *value = vars_in_text(value, vars, str::to_owned)?;
+            Ok(())
+        };
+        let filled_in = |value: &mut String| -> std::result::Result<(), String> {
+            *value = vars_in_text(value, vars, crate::seal_text)?;
+            Ok(())
+        };
+        let cache_key = |value: &mut String| -> std::result::Result<(), String> {
+            *value = vars_in_text(value, vars, crate::cache_key_text)?;
             Ok(())
         };
         let condition = |value: &mut String| -> std::result::Result<(), String> {
@@ -4965,18 +5357,26 @@ impl GiteaWorkflow {
             Ok(())
         };
         for value in self.env.values_mut() {
-            text(value)?;
+            filled_in(value)?;
         }
         if let Some(concurrency) = &mut self.concurrency {
             text(&mut concurrency.group)?;
         }
         for (job_name, job) in &mut self.jobs {
             let at = |error: String| format!("jobs.{job_name}: {error}");
-            for value in job.env.values_mut().chain(job.outputs.values_mut()) {
+            for value in job.env.values_mut() {
+                filled_in(value).map_err(at)?;
+            }
+            for value in job.outputs.values_mut() {
                 text(value).map_err(at)?;
             }
             if let Some(job_condition) = &mut job.condition {
                 condition(job_condition).map_err(at)?;
+            }
+            for call in &mut job.calls {
+                if let Some(call_condition) = &mut call.condition {
+                    condition(call_condition).map_err(at)?;
+                }
             }
             if let Some(name) = &mut job.name {
                 text(name).map_err(at)?;
@@ -4998,28 +5398,42 @@ impl GiteaWorkflow {
             if let Some(container) = &mut job.container {
                 text(&mut container.image).map_err(at)?;
                 for value in container.env.values_mut() {
-                    text(value).map_err(at)?;
+                    filled_in(value).map_err(at)?;
                 }
             }
             for service in job.services.values_mut() {
-                text(&mut service.image).map_err(at)?;
+                filled_in(&mut service.image).map_err(at)?;
                 for value in service.env.values_mut() {
-                    text(value).map_err(at)?;
+                    filled_in(value).map_err(at)?;
                 }
                 if let Some(credentials) = &mut service.credentials {
-                    text(&mut credentials.username).map_err(at)?;
-                    text(&mut credentials.password).map_err(at)?;
+                    filled_in(&mut credentials.username).map_err(at)?;
+                    filled_in(&mut credentials.password).map_err(at)?;
                 }
             }
             for step in &mut job.steps {
-                for value in [&mut step.name, &mut step.run, &mut step.working_directory]
-                    .into_iter()
-                    .flatten()
-                {
+                for value in [&mut step.name, &mut step.run].into_iter().flatten() {
                     text(value).map_err(at)?;
                 }
-                for value in step.env.values_mut().chain(step.with.values_mut()) {
-                    text(value).map_err(at)?;
+                for value in step
+                    .working_directory
+                    .iter_mut()
+                    .chain(step.env.values_mut())
+                {
+                    filled_in(value).map_err(at)?;
+                }
+                // Read by the engine itself, but for the key of a cache, which
+                // both runners fill in.
+                let caches = step
+                    .uses
+                    .as_deref()
+                    .is_some_and(|uses| uses.starts_with("actions/cache@"));
+                for (name, value) in &mut step.with {
+                    if caches && name == "key" {
+                        cache_key(value).map_err(at)?;
+                    } else {
+                        text(value).map_err(at)?;
+                    }
                 }
                 if let Some(step_condition) = &mut step.condition {
                     condition(step_condition).map_err(at)?;
@@ -5375,9 +5789,9 @@ impl GiteaWorkflow {
     /// `with:` and the rest of [`job_texts`] — reads it the way it reads
     /// `inputs.*`, from a job variable ([`event_input_environment_name`]) that
     /// is installed here on every job of a workflow reading one
-    /// (card_71a3e7424faa). A job variable is expanded as the workflow's own
-    /// text is, which is why `resolve_dispatch_inputs` refuses a value typed
-    /// into the form that holds `${{`.
+    /// (card_71a3e7424faa). The variable is marked as an input
+    /// ([`GiteaJob::input_variables`]), so a `${NAME}` in its value stays text;
+    /// a value holding `${{` never gets here (`resolve_dispatch_inputs`).
     ///
     /// Run after the reusable workflows and actions are expanded: a job they
     /// bring reads the event of the run it is part of, which is this file's.
@@ -5424,11 +5838,19 @@ impl GiteaWorkflow {
         jobs.sort_by_key(|(name, _)| *name);
         for (job_name, job) in jobs {
             let at = |error: String| format!("jobs.{job_name}: {error}");
-            let conditions = job.condition.iter_mut().chain(
-                job.steps
-                    .iter_mut()
-                    .filter_map(|step| step.condition.as_mut()),
-            );
+            let conditions = job
+                .condition
+                .iter_mut()
+                .chain(
+                    job.steps
+                        .iter_mut()
+                        .filter_map(|step| step.condition.as_mut()),
+                )
+                .chain(
+                    job.calls
+                        .iter_mut()
+                        .filter_map(|call| call.condition.as_mut()),
+                );
             for condition in conditions {
                 *condition =
                     context_in_condition(condition, "github.event.inputs.", literal).map_err(at)?;
@@ -5465,7 +5887,9 @@ impl GiteaWorkflow {
             .map(|name| (event_input_environment_name(name), text(name)))
             .collect::<Vec<_>>();
         for job in self.jobs.values_mut() {
-            job.env.extend(installed.iter().cloned());
+            for (name, value) in &installed {
+                job.install_input(name.clone(), value.clone());
+            }
         }
         Ok(())
     }
@@ -5525,9 +5949,13 @@ fn substitute_env(
 }
 
 /// Basic `${{ expression }}` substitution.
+///
+/// `inputs` names the variables of `job_env` that hold an input: `env.*` of one
+/// reads the variable, as `inputs.*` does, and never writes its text in among
+/// the workflow's own, where a `${NAME}` in it would be a reference.
 fn substitute_expr(
     input: &str,
-    _job_name: &str,
+    inputs: &BTreeSet<String>,
     workflow_env: &HashMap<String, String>,
     job_env: &HashMap<String, String>,
     step_env: Option<&HashMap<String, String>>,
@@ -5544,6 +5972,10 @@ fn substitute_expr(
             return Some((*replacement).to_owned());
         }
         if let Some(name) = context_member(key, "env") {
+            let of_the_step = step_env.is_some_and(|env| env.contains_key(name));
+            if inputs.contains(name) && !of_the_step {
+                return Some(format!("${{{name}}}"));
+            }
             return Some(env_value(name, workflow_env, job_env, step_env));
         }
         if let Some(name) = context_member(key, "secrets") {

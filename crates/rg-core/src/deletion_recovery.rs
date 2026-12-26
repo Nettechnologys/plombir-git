@@ -58,6 +58,12 @@
 //! before the marker write. Creation entries therefore carry the database key,
 //! and the startup pass keeps the bytes whenever that live row exists. Only a
 //! successful database read proving the row absent authorises removal.
+//!
+//! A repository path needs one more read. Blob keys and cache paths are private
+//! to the request that wrote them, but `<namespace>/<name>.git` is spelled from
+//! names that change hands, so an old entry can point at a repository created
+//! long after it. The path itself is therefore looked up as well, and a live
+//! repository there — whoever owns it — keeps its directory.
 
 use std::path::Path;
 use std::time::Duration;
@@ -335,7 +341,9 @@ pub async fn open_move(
 /// Unlike a deletion or move, recovery must consult the database: a missing
 /// marker can mean either "the process died before the insert" or "the insert
 /// committed and the process died before writing the marker". The namespace
-/// tuple is the same unique identity used by the create path itself.
+/// tuple is the same unique identity used by the create path itself; it
+/// identifies this create, not the path, whose names may belong to another
+/// account by the time the entry is read — recovery asks about both.
 pub async fn open_repository_creation(
     storage: &dyn BlobStorage,
     creation_id: &str,
@@ -816,15 +824,26 @@ async fn recover_interrupted_deletions(
     report
 }
 
+/// Whether the directory a creation entry names belongs to a live repository.
+///
+/// The entry's `(owner_id, org_id, name)` is the identity of the create that
+/// died, and it answers only "did *that* create commit". The directory is
+/// addressed by path, and a path is spelled from a **name**: once the account
+/// is gone and its name registered again, the same path is the new holder's
+/// repository while the old id still answers "absent". So a "no" by id is
+/// followed by the question the removal actually depends on — does any live
+/// row resolve to this path today (F67).
+///
+/// An error is doubt, and the caller leaves the bytes and the entry alone.
 async fn repository_creation_exists(
     db: &rg_db::DatabaseConnection,
     entry: &DeletionJournalEntry,
 ) -> anyhow::Result<bool> {
     let [StagedBytes::RepositoryCreation {
+        path,
         owner_id,
         org_id,
         name,
-        ..
     }] = entry.staged.as_slice()
     else {
         anyhow::bail!("repository creation journal entry has an invalid payload");
@@ -833,7 +852,94 @@ async fn repository_creation_exists(
         Some(org_id) => rg_db::ops::repo_ops::find_by_org_and_name(db, *org_id, name).await?,
         None => rg_db::ops::repo_ops::find_personal_by_owner_and_name(db, *owner_id, name).await?,
     };
-    Ok(repository.is_some())
+    if repository.is_some() {
+        return Ok(true);
+    }
+
+    let Some(repo_id) = live_repository_at(db, Path::new(path)).await? else {
+        return Ok(false);
+    };
+    tracing::warn!(
+        deletion_id = entry.deletion_id,
+        what = entry.what,
+        path,
+        repo_id,
+        "the path of an interrupted repository creation belongs to another live repository now; \
+         its directory was left alone"
+    );
+    Ok(true)
+}
+
+/// The id of the live repository whose bytes sit at `path`, a
+/// `<repo root>/<namespace>/<name>.git`.
+///
+/// Fails — rather than answering "nobody" — when the path cannot be read as
+/// that shape, and when a live row matches it in every way but letter case:
+/// whether those two spellings are one directory is the filesystem's answer,
+/// and the caller is about to delete recursively.
+async fn live_repository_at(
+    db: &rg_db::DatabaseConnection,
+    path: &Path,
+) -> anyhow::Result<Option<i64>> {
+    use rg_db::ops::{org_ops, owner_name_ops, repo_ops, user_ops};
+
+    let address = path
+        .file_name()
+        .and_then(|file| file.to_str())
+        .and_then(|file| file.strip_suffix(".git"))
+        .zip(
+            path.parent()
+                .and_then(Path::file_name)
+                .and_then(|namespace| namespace.to_str()),
+        );
+    let Some((name, namespace)) = address else {
+        anyhow::bail!(
+            "{} is not a <namespace>/<name>.git path, so no row can be asked about it",
+            path.display()
+        );
+    };
+
+    // Users and organizations share the directory tree, so both are asked, by
+    // the exact spelling and by the folded one. A name that predates the case
+    // rule holds no folded key and is found only by the first two lookups.
+    let mut users = Vec::new();
+    let mut orgs = Vec::new();
+    users.extend(user_ops::find_by_username(db, namespace).await?);
+    orgs.extend(org_ops::get_org_by_name(db, namespace).await?);
+    if let Some((kind, id)) = owner_name_ops::find_holder_in_any_case(db, namespace).await? {
+        if kind == "org" {
+            orgs.extend(org_ops::get_org(db, id).await?);
+        } else {
+            users.extend(user_ops::find_by_id(db, id).await?);
+        }
+    }
+    let holders = users
+        .into_iter()
+        .map(|user| (user.id, None, user.username))
+        .chain(
+            orgs.into_iter()
+                .map(|org| (org.owner_id, Some(org.id), org.name)),
+        );
+
+    let mut differs_by_case = None;
+    for (owner_id, org_id, holder) in holders {
+        for repository in
+            repo_ops::find_in_namespace_in_any_case(db, owner_id, org_id, name).await?
+        {
+            if holder == namespace && repository.name == name {
+                return Ok(Some(repository.id));
+            }
+            differs_by_case = Some(format!("{holder}/{}", repository.name));
+        }
+    }
+    if let Some(live) = differs_by_case {
+        anyhow::bail!(
+            "live repository {live} differs from {} only by letter case, and the two may be one \
+             directory",
+            path.display()
+        );
+    }
+    Ok(None)
 }
 
 async fn attachment_creation_exists(
@@ -2476,6 +2582,156 @@ mod tests {
             path.join("HEAD").is_file(),
             "a missing marker must not let recovery delete a repository whose row exists"
         );
+    }
+
+    /// An entry of a creation whose row never committed, by an account that is
+    /// gone. Its id answers "no such repository" forever, whoever holds the
+    /// name the path is spelled from today.
+    async fn stale_creation_entry(storage: &dyn BlobStorage, id: &str, path: &Path, name: &str) {
+        open_repository_creation(
+            storage,
+            id,
+            "repository creation",
+            path,
+            i64::from(i32::MAX),
+            None,
+            name,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// F67: the entry names its victim by path and used to decide by account
+    /// id, so a name that had changed hands had its new holder's repository
+    /// destroyed at the next restart.
+    #[tokio::test]
+    async fn a_stale_creation_entry_spares_the_account_that_holds_the_name_now() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = storage(root.path());
+        let (db, owner_id) = repository_db().await;
+        let path = root.path().join("creation-recovery/dotfiles.git");
+        stale_creation_entry(
+            &storage,
+            "a1111111111111111111111111111111",
+            &path,
+            "dotfiles",
+        )
+        .await;
+        crate::repo::service::create_repo(
+            &db,
+            owner_id,
+            "dotfiles",
+            None,
+            false,
+            root.path(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let report = recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await;
+
+        assert!(
+            path.join("HEAD").is_file(),
+            "a stale creation entry destroyed the repository of the name's new holder"
+        );
+        assert_eq!(
+            report,
+            RecoveryReport {
+                kept: 1,
+                ..RecoveryReport::default()
+            }
+        );
+        assert!(
+            journalled_deletion_ids(&storage).await.unwrap().is_empty(),
+            "the entry has nothing left to claim and must not be asked again"
+        );
+    }
+
+    /// The same path, held by an organization this time: its repositories sit
+    /// in another namespace of the same directory tree.
+    #[tokio::test]
+    async fn a_stale_creation_entry_spares_the_organization_that_holds_the_name_now() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = storage(root.path());
+        let (db, owner_id) = repository_db().await;
+        let org =
+            rg_db::ops::org_ops::create_org(&db, "reused-name", None, None, owner_id, "public")
+                .await
+                .unwrap();
+        let path = root.path().join("reused-name/dotfiles.git");
+        stale_creation_entry(
+            &storage,
+            "b1111111111111111111111111111111",
+            &path,
+            "dotfiles",
+        )
+        .await;
+        crate::repo::service::create_repo(
+            &db,
+            owner_id,
+            "dotfiles",
+            None,
+            false,
+            root.path(),
+            Some(org.id),
+        )
+        .await
+        .unwrap();
+        assert!(path.join("HEAD").is_file(), "fixture: wrong storage path");
+
+        let report = recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await;
+
+        assert!(
+            path.join("HEAD").is_file(),
+            "a stale creation entry destroyed the organization's repository"
+        );
+        assert_eq!(report.kept, 1);
+        assert_eq!(report.discarded_creations, 0);
+    }
+
+    /// Whether `Creation-Recovery/Dotfiles.git` and
+    /// `creation-recovery/dotfiles.git` are one directory is the filesystem's
+    /// answer, not the database's. A live row that differs from the path only
+    /// by case is doubt, and doubt keeps the bytes and the entry.
+    #[tokio::test]
+    async fn a_live_row_in_another_case_keeps_the_directory_and_the_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = storage(root.path());
+        let (db, owner_id) = repository_db().await;
+        crate::repo::service::create_repo(
+            &db,
+            owner_id,
+            "dotfiles",
+            None,
+            false,
+            root.path(),
+            None,
+        )
+        .await
+        .unwrap();
+        let path = root.path().join("Creation-Recovery/Dotfiles.git");
+        write_file(&path.join("HEAD"), "ref: refs/heads/main");
+        let entry_id = "c1111111111111111111111111111111";
+        stale_creation_entry(&storage, entry_id, &path, "Dotfiles").await;
+
+        let report = recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await;
+
+        assert!(
+            path.join("HEAD").is_file(),
+            "a directory a live row may own was removed"
+        );
+        assert_eq!(
+            report,
+            RecoveryReport {
+                failed: 1,
+                ..RecoveryReport::default()
+            }
+        );
+        assert!(journalled_deletion_ids(&storage)
+            .await
+            .unwrap()
+            .contains(entry_id));
     }
 
     /// An entry a build without dispositions wrote carries no field at all, and

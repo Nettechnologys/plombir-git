@@ -69,6 +69,15 @@ pub fn prepare_sql(backend: sea_orm::DatabaseBackend, sql: &str) -> String {
     result
 }
 
+/// The name of every migration this build knows, in the order they run: what
+/// `seaql_migrations` holds for a database it can open.
+pub fn migration_names() -> Vec<String> {
+    migrations::Migrator::migrations()
+        .iter()
+        .map(|migration| migration.name().to_string())
+        .collect()
+}
+
 /// Run all pending migrations.
 ///
 /// Every caller is serialised against every other process migrating the same

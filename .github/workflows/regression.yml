@@ -521,6 +521,10 @@ jobs:
       - name: Prove the notification page query on PostgreSQL
         run: "cargo test -p rg-db -j 6 --test integration notification_due_order:: -- --nocapture"
 
+      # Statements every SQLite test ran and one server backend refused.
+      - name: Prove dialect-dependent statements on PostgreSQL
+        run: "cargo test -p rg-db -j 6 --test integration server_dialects:: -- --nocapture"
+
       - name: Prove single-use credentials hold on PostgreSQL
         run: >-
           cargo test -p rg-db -j 6 --test integration -- --nocapture
@@ -593,6 +597,9 @@ jobs:
 
       - name: Prove remote values and repository credential retirement on PostgreSQL
         run: "cargo test -p rg-http --test integration -j 6 remote_storage_lifecycle_tests:: -- --ignored --nocapture"
+
+      - name: Prove dialect-dependent answers over HTTP on PostgreSQL
+        run: "cargo test -p rg-http --test integration -j 6 server_dialect_tests:: -- --ignored --nocapture"
 
       # PostgreSQL compares repository names exactly; the folded key is what
       # makes `payments` next to `Payments` a conflict here (card_552648b36416).
@@ -684,6 +691,10 @@ jobs:
       - name: Prove the notification page query on MySQL
         run: "cargo test -p rg-db -j 6 --test integration notification_due_order:: -- --nocapture"
 
+      # Statements every SQLite test ran and one server backend refused.
+      - name: Prove dialect-dependent statements on MySQL
+        run: "cargo test -p rg-db -j 6 --test integration server_dialects:: -- --nocapture"
+
       - name: Prove single-use credentials hold on MySQL
         run: >-
           cargo test -p rg-db -j 6 --test integration -- --nocapture
@@ -760,6 +771,9 @@ jobs:
 
       - name: Prove remote values and repository credential retirement on MySQL
         run: "cargo test -p rg-http --test integration -j 6 remote_storage_lifecycle_tests:: -- --ignored --nocapture"
+
+      - name: Prove dialect-dependent answers over HTTP on MySQL
+        run: "cargo test -p rg-http --test integration -j 6 server_dialect_tests:: -- --ignored --nocapture"
 
       # MySQL's default collation hands one repository to several spellings of
       # its address, and only here can a durable key built from the request's
