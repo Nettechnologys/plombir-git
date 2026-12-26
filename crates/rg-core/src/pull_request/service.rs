@@ -70,6 +70,11 @@ pub async fn create_pr(
     // Distinct from the "not found" answers further down: this says the name
     // cannot exist, those say no such branch exists here.
     for (label, branch) in [("head", &head_branch), ("base", &base_branch)] {
+        crate::text_limits::check(
+            &format!("{label} branch name"),
+            branch,
+            crate::text_limits::MAX_LINE_CHARS,
+        )?;
         rg_git::refname::validate_branch_name(branch)
             .map_err(|_| crate::error::invalid_request(format!("invalid {label} branch name")))?;
     }

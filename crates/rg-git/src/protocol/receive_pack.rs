@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::pkt_line::{read_pkt_line, write_flush, write_pkt_line, PktLine};
-use crate::refname::validate_refname;
+use crate::refname::{check_new_refname_length, validate_refname};
 use crate::sideband;
 
 const NULL_SHA1: &str = "0000000000000000000000000000000000000000";
@@ -666,6 +666,12 @@ fn checked_command(old_sha: String, new_sha: String, refname: String) -> RefUpda
         .or_else(|| {
             validate_refname(&refname)
                 .err()
+                .map(|error| error.to_string())
+        })
+        .or_else(|| {
+            (old_sha == NULL_SHA1)
+                .then(|| check_new_refname_length(&refname).err())
+                .flatten()
                 .map(|error| error.to_string())
         })
         // The server writes some of these for its own work and compares what
@@ -3268,6 +3274,41 @@ mod wire_tests {
     use crate::pkt_line::read_pkt_line;
     use std::io::Cursor;
     use tokio::io::BufReader;
+
+    /// `pipelines.ref_name` holds 255 characters on MySQL. A longer ref was
+    /// accepted there and never built (card_eccda2fd5010).
+    #[test]
+    fn a_ref_too_long_to_record_is_not_created() {
+        let branch = |bytes: usize| {
+            let prefix = "refs/heads/";
+            let mut name = "abcdefg/".repeat(bytes / 8);
+            name.truncate(bytes - prefix.len());
+            // Neither may end in a slash.
+            name.pop();
+            format!("{prefix}{name}x")
+        };
+        let (old, new) = ("1".repeat(40), "2".repeat(40));
+        let answer = |old: &str, new: &str, refname: String| {
+            checked_command(old.to_string(), new.to_string(), refname)
+        };
+
+        let longest = branch(255);
+        assert_eq!(longest.len(), 255);
+        assert_eq!(answer(NULL_SHA1, &new, longest).status, "ok");
+
+        let too_long = branch(256);
+        let refused = answer(NULL_SHA1, &new, too_long.clone());
+        assert_eq!(refused.status, "error");
+        assert!(
+            refused.message.contains("at most 255 bytes"),
+            "{}",
+            refused.message
+        );
+
+        // One that is already there can still be pushed to and deleted.
+        assert_eq!(answer(&old, &new, too_long.clone()).status, "ok");
+        assert_eq!(answer(&old, NULL_SHA1, too_long).status, "ok");
+    }
 
     #[test]
     fn receive_negotiation_refuses_wire_bytes_past_its_ceiling() {

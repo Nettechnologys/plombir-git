@@ -2,6 +2,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -44,17 +46,16 @@ impl MigrationTrait for Migration {
                 "UPDATE webhooks SET scope_id = repo_id WHERE scope_kind = 'repo' AND scope_id = 0",
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_webhook_scope")
-                    .table(Webhooks::Table)
-                    .col(Webhooks::ScopeKind)
-                    .col(Webhooks::ScopeId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Webhooks::Table,
+            "idx_webhook_scope",
+            Index::create()
+                .col(Webhooks::ScopeKind)
+                .col(Webhooks::ScopeId)
+                .to_owned(),
+        )
+        .await?;
         Ok(())
     }
 

@@ -223,3 +223,45 @@ async fn an_insert_that_yields_says_so_on_every_backend() {
         assert_eq!(outcome, expected);
     }
 }
+
+/// A job prints whatever its commands print. PostgreSQL has no NUL in its text,
+/// so one byte of a binary on the job's output lost the whole log there.
+#[tokio::test]
+async fn a_job_log_keeps_everything_but_the_nul() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let pipeline = pipeline_ops::create_pipeline(
+        db,
+        fixture.repo_id,
+        "2222222222222222222222222222222222222222",
+        "refs/heads/main",
+        "push",
+        None,
+    )
+    .await
+    .expect("create a pipeline");
+    let stage = pipeline_ops::create_stage(db, pipeline.id, "build", 0)
+        .await
+        .expect("create a stage");
+    let job = pipeline_ops::create_job(
+        db, stage.id, "build", "true", None, None, None, None, None, None, false, None, None, None,
+    )
+    .await
+    .expect("create a job");
+
+    pipeline_ops::update_job_log(db, job.id, "one\0two")
+        .await
+        .expect("replace the log");
+    pipeline_ops::append_job_log(db, job.id, "three\0")
+        .await
+        .expect("append to the log");
+    let slice = pipeline_ops::get_job_log_slice(db, job.id, 0, 100)
+        .await
+        .expect("read the log")
+        .expect("the job exists");
+    assert_eq!(
+        slice.content.as_deref(),
+        Some("one\u{fffd}two\nthree\u{fffd}")
+    );
+    assert_eq!(slice.total_length, Some(14));
+}

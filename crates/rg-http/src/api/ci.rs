@@ -963,6 +963,13 @@ pub async fn trigger_pipeline(
     // the branch it should have used was sitting in the row the gate had
     // already read.
     let ref_name = canonical_pipeline_ref(body.ref_name.as_deref(), &repo.default_branch);
+    if let Err(error) = rg_core::text_limits::check(
+        "the full name of the ref",
+        &ref_name,
+        rg_core::text_limits::MAX_LINE_CHARS,
+    ) {
+        return AppError::from(error).into_response();
+    }
     let commit_sha = match resolve_commit_sha(&repo_path, &ref_name).await {
         Ok(Some(sha)) => sha,
         Ok(None) => {

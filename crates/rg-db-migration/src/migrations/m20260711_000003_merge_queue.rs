@@ -2,6 +2,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -13,9 +15,6 @@ impl MigrationName for Migration {
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if manager.has_table("merge_queue_entries").await? {
-            return Ok(());
-        }
         manager
             .create_table(
                 Table::create()
@@ -93,27 +92,27 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_merge_queue_pr_unique")
-                    .table(MergeQueueEntries::Table)
-                    .col(MergeQueueEntries::PrId)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_merge_queue_repo_status_created")
-                    .table(MergeQueueEntries::Table)
-                    .col(MergeQueueEntries::RepoId)
-                    .col(MergeQueueEntries::Status)
-                    .col(MergeQueueEntries::CreatedAt)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            MergeQueueEntries::Table,
+            "idx_merge_queue_pr_unique",
+            Index::create()
+                .col(MergeQueueEntries::PrId)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
+        create_index_if_absent(
+            manager,
+            MergeQueueEntries::Table,
+            "idx_merge_queue_repo_status_created",
+            Index::create()
+                .col(MergeQueueEntries::RepoId)
+                .col(MergeQueueEntries::Status)
+                .col(MergeQueueEntries::CreatedAt)
+                .to_owned(),
+        )
+        .await?;
         Ok(())
     }
 

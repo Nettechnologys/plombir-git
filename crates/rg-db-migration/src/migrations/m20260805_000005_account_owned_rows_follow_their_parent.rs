@@ -76,6 +76,7 @@ pub(super) const REBUILD: RequiredReferenceRebuild = RequiredReferenceRebuild {
         },
     ],
     sqlite_tables: SQLITE_TABLES,
+    before_orphans_go: "",
     cascade_warning: "Running the rebuild without the proven pragma combination could drop \
                       membership, collaborator, or notification rows through an existing \
                       parent constraint.",

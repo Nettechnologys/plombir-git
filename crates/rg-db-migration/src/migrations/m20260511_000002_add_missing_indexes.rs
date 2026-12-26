@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -44,53 +46,43 @@ impl MigrationTrait for Migration {
             .await?;
 
         // repositories(org_id) — used by list_by_org, find_by_org_and_name
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_repositories_org_id")
-                    .table(Repositories::Table)
-                    .col(Repositories::OrgId)
-                    .if_not_exists()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Repositories::Table,
+            "idx_repositories_org_id",
+            Index::create().col(Repositories::OrgId).to_owned(),
+        )
+        .await?;
 
         // repositories(origin_repo_id) — used by list_forks, count forks
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_repositories_origin_repo_id")
-                    .table(Repositories::Table)
-                    .col(Repositories::OriginRepoId)
-                    .if_not_exists()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Repositories::Table,
+            "idx_repositories_origin_repo_id",
+            Index::create().col(Repositories::OriginRepoId).to_owned(),
+        )
+        .await?;
 
         // notifications(user_id, is_read) — used by list_notifications
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_notifications_user_id_is_read")
-                    .table(Notifications::Table)
-                    .col(Notifications::UserId)
-                    .col(Notifications::IsRead)
-                    .if_not_exists()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Notifications::Table,
+            "idx_notifications_user_id_is_read",
+            Index::create()
+                .col(Notifications::UserId)
+                .col(Notifications::IsRead)
+                .to_owned(),
+        )
+        .await?;
 
         // notifications(repo_id) — used by watcher notification lookups
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_notifications_repo_id")
-                    .table(Notifications::Table)
-                    .col(Notifications::RepoId)
-                    .if_not_exists()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Notifications::Table,
+            "idx_notifications_repo_id",
+            Index::create().col(Notifications::RepoId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

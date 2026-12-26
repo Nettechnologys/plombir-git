@@ -5,11 +5,12 @@ use sea_orm_migration::prelude::{SchemaManager, SchemaManagerConnection};
 
 /// Execute a SQLite metadata-FTS upgrade under one write transaction.
 ///
-/// SeaORM 1.1 only wraps PostgreSQL migrations in a transaction.  Keeping this
-/// boundary here prevents a trigger writer from observing (or writing into) a
-/// cleared, half-rebuilt FTS table on SQLite.  `after_statement` is a test seam:
-/// production passes a no-op, while concurrency and fault-injection tests pause
-/// after the destructive stages without depending on scheduler timing.
+/// Inside a migration run this nests in the transaction `sqlite_atomic` opens.
+/// The boundary of its own is for callers outside a run: it prevents a trigger
+/// writer from observing (or writing into) a cleared, half-rebuilt FTS table.
+/// `after_statement` is a test seam: production passes a no-op, while
+/// concurrency and fault-injection tests pause after the destructive stages
+/// without depending on scheduler timing.
 pub(crate) async fn sqlite_fts_maintenance(
     manager: &SchemaManager<'_>,
     statements: &[String],

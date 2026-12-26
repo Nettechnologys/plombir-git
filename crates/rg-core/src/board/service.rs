@@ -11,6 +11,11 @@ use rg_db::entities::board_card::{ActiveModel as CardAM, Model as Card};
 use rg_db::entities::board_column::{ActiveModel as ColumnAM, Model as Column};
 use sea_orm::{ActiveValue::Set, DatabaseConnection};
 
+/// A board's or a column's name fits the `VARCHAR(255)` it is stored in.
+fn check_name(name: Option<&str>) -> Result<()> {
+    crate::text_limits::check_optional("name", name, crate::text_limits::MAX_LINE_CHARS)
+}
+
 // ── Board CRUD ───────────────────────────────────────────────────────────
 
 /// Create a new project board.
@@ -22,6 +27,7 @@ pub async fn create_board(
     org_id: Option<i64>,
     created_by: i64,
 ) -> Result<Board> {
+    check_name(Some(&name))?;
     let db = db.write();
     let now = Utc::now();
     let model = BoardAM {
@@ -139,6 +145,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
+    check_name(name.as_deref())?;
     rg_db::ops::board_ops::find_board_by_id(db.read(), id)
         .await?
         .ok_or_else(|| crate::error::not_found("board"))?;
@@ -164,6 +171,7 @@ pub async fn create_column(
     name: String,
     color: Option<String>,
 ) -> Result<Column> {
+    check_name(Some(&name))?;
     let color = color
         .map(|value| crate::validate_hex_color(&value))
         .transpose()?;
@@ -207,6 +215,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
+    check_name(name.as_deref())?;
     let color = color
         .map(|value| crate::validate_hex_color(&value))
         .transpose()?;

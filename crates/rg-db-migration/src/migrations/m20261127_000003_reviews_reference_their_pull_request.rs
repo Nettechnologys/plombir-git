@@ -73,6 +73,7 @@ pub(super) const REBUILD: RequiredReferenceRebuild = RequiredReferenceRebuild {
         },
     ],
     sqlite_tables: SQLITE_TABLES,
+    before_orphans_go: DETACH,
     cascade_warning: "Running the rebuild without the proven pragma combination would drop \
                       `review_comments` while `attachments` still cascades from it, and every \
                       attachment uploaded into a review comment would go with it.",
@@ -83,16 +84,29 @@ const ORPHAN_REVIEWS: &str = "SELECT r.id FROM pr_reviews r \
      WHERE NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = r.pr_id)";
 
 /// The comments that go: no pull request, no review, or a review that goes.
-const ORPHAN_COMMENTS: &str = "SELECT c.id FROM review_comments c \
-     WHERE NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = c.pr_id) \
-        OR NOT EXISTS (SELECT 1 FROM pr_reviews r WHERE r.id = c.review_id) \
-        OR EXISTS (SELECT 1 FROM pr_reviews r WHERE r.id = c.review_id \
-                   AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = r.pr_id))";
+macro_rules! orphan_comments {
+    () => {
+        "(SELECT c.id FROM review_comments c \
+          WHERE NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = c.pr_id) \
+             OR NOT EXISTS (SELECT 1 FROM pr_reviews r WHERE r.id = c.review_id) \
+             OR EXISTS (SELECT 1 FROM pr_reviews r WHERE r.id = c.review_id \
+                        AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = r.pr_id))) \
+         orphans"
+    };
+}
+
+/// Take the attachments off the comments that go, or they cascade with them.
+const DETACH: &str = concat!(
+    "UPDATE attachments SET review_comment_id = NULL \
+     WHERE review_comment_id IN (SELECT id FROM ",
+    orphan_comments!(),
+    ")"
+);
 
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        settle_orphans(manager.get_connection()).await?;
+        report_orphans(manager.get_connection()).await?;
         REBUILD.apply(manager, true).await
     }
 
@@ -101,31 +115,27 @@ impl MigrationTrait for Migration {
     }
 }
 
-/// Report the orphans the rebuild is about to remove, and detach the
-/// attachments that would otherwise cascade away with them.
-pub(super) async fn settle_orphans<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
+/// Say what the rebuild is about to remove and detach. It only reads: on SQLite
+/// the changes belong in the commit that records the migration.
+async fn report_orphans<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
     let reviews = count(
         db,
         &format!("SELECT COUNT(*) FROM ({ORPHAN_REVIEWS}) orphans"),
     )
     .await?;
-    let comments = count(
-        db,
-        &format!("SELECT COUNT(*) FROM ({ORPHAN_COMMENTS}) orphans"),
-    )
-    .await?;
+    let comments = count(db, concat!("SELECT COUNT(*) FROM ", orphan_comments!())).await?;
     if reviews == 0 && comments == 0 {
         return Ok(());
     }
-    // MySQL refuses a subquery that reads the table being updated; this one
-    // reads `review_comments` only.
-    let detached = db
-        .execute_unprepared(&format!(
-            "UPDATE attachments SET review_comment_id = NULL WHERE review_comment_id IN \
-             (SELECT id FROM ({ORPHAN_COMMENTS}) orphans)"
-        ))
-        .await?
-        .rows_affected();
+    let detached = count(
+        db,
+        concat!(
+            "SELECT COUNT(*) FROM attachments WHERE review_comment_id IN (SELECT id FROM ",
+            orphan_comments!(),
+            ")"
+        ),
+    )
+    .await?;
     tracing::warn!(
         migration = MIGRATION,
         removed_reviews = reviews,

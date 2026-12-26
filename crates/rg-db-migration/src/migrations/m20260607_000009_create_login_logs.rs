@@ -1,6 +1,8 @@
 //! Migration: create `login_logs` table for audit trail.
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -50,27 +52,21 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .table(LoginLogs::Table)
-                    .name("idx_login_logs_user_id")
-                    .col(LoginLogs::UserId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            LoginLogs::Table,
+            "idx_login_logs_user_id",
+            Index::create().col(LoginLogs::UserId).to_owned(),
+        )
+        .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .table(LoginLogs::Table)
-                    .name("idx_login_logs_created_at")
-                    .col(LoginLogs::CreatedAt)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            LoginLogs::Table,
+            "idx_login_logs_created_at",
+            Index::create().col(LoginLogs::CreatedAt).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

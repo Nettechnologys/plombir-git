@@ -192,6 +192,13 @@ pub async fn register(
         }
     };
 
+    if let Err(error) =
+        rg_core::text_limits::check("email", &body.email, rg_core::text_limits::MAX_LINE_CHARS)
+    {
+        crate::metrics::recorder::auth_event("register", "failure");
+        return AppError::from(error).into_response();
+    }
+
     // `verify-email`: nothing is created yet, and a taken address is answered
     // exactly like a free one — same status, same body (card_45f98ab2fe1a).
     if permit.needs_email_confirmation() {

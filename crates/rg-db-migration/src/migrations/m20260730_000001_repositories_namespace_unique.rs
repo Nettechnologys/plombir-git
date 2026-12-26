@@ -211,7 +211,8 @@ where
         SchemaManagerConnection::Transaction(_) => {
             return Err(DbErr::Migration(
                 "m20260730_000001: SQLite rebuild requires a non-transactional migration \
-                 connection so its connection-local PRAGMAs can be set before BEGIN"
+                 connection so its connection-local PRAGMAs can be set before BEGIN; list \
+                 the migration in `sqlite_atomic::REBUILDS`"
                     .to_string(),
             ));
         }
@@ -367,6 +368,9 @@ where
 
         assert_referential_integrity(&mut connection).await?;
         after_step(SqliteRebuildPoint::SchemaRestored).await?;
+        super::sqlite_atomic::record_in_rebuild(&mut connection)
+            .await
+            .map_err(|error| sqlite_error("record the migration as applied", error))?;
         sqlite_execute(&mut connection, "commit the rebuilt table", "COMMIT").await
     }
     .await;
@@ -809,10 +813,6 @@ async fn mysql_up(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
             .await?;
     }
 
-    if mysql_column_exists(manager, "namespace_key").await? {
-        return Ok(());
-    }
-
     // VIRTUAL, not STORED — the one place the three backends genuinely differ.
     // MySQL refuses a *stored* generated column whose base column carries a
     // foreign key with `ON DELETE CASCADE`, and `owner_id` is exactly that
@@ -820,19 +820,29 @@ async fn mysql_up(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     // back as a bare `1215 Cannot add foreign key constraint`. The restriction
     // does not apply to virtual columns, and a secondary index over one is
     // materialized, so uniqueness is enforced by the index just the same.
-    db.execute_unprepared(
-        "ALTER TABLE repositories ADD COLUMN namespace_key VARCHAR(32)
+    if !mysql_column_exists(manager, "namespace_key").await? {
+        db.execute_unprepared(
+            "ALTER TABLE repositories ADD COLUMN namespace_key VARCHAR(32)
          GENERATED ALWAYS AS (
              CASE WHEN deleted_at IS NOT NULL THEN NULL
                   WHEN org_id IS NULL THEN CONCAT('u', owner_id)
                   ELSE CONCAT('o', org_id) END) VIRTUAL",
-    )
-    .await?;
+        )
+        .await?;
+    }
 
-    db.execute_unprepared(&format!(
-        "CREATE UNIQUE INDEX `{NAMESPACE_INDEX}` ON repositories (namespace_key, name)"
-    ))
-    .await?;
+    // Asked separately from the column: a run interrupted between the two
+    // would otherwise come back, find the column and leave namespaces without
+    // the constraint this migration exists to add.
+    if mysql_index(manager, "name,namespace_key", NAMESPACE_INDEX)
+        .await?
+        .is_none()
+    {
+        db.execute_unprepared(&format!(
+            "CREATE UNIQUE INDEX `{NAMESPACE_INDEX}` ON repositories (namespace_key, name)"
+        ))
+        .await?;
+    }
 
     Ok(())
 }

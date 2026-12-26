@@ -22,6 +22,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -117,27 +119,23 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .unique()
-                    .name(UNIQUE_TOKEN)
-                    .table(EmailConfirmations::Table)
-                    .col(EmailConfirmations::TokenHash)
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name(BY_EMAIL)
-                    .table(EmailConfirmations::Table)
-                    .col(EmailConfirmations::Email)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            EmailConfirmations::Table,
+            UNIQUE_TOKEN,
+            Index::create()
+                .unique()
+                .col(EmailConfirmations::TokenHash)
+                .to_owned(),
+        )
+        .await?;
+        create_index_if_absent(
+            manager,
+            EmailConfirmations::Table,
+            BY_EMAIL,
+            Index::create().col(EmailConfirmations::Email).to_owned(),
+        )
+        .await?;
 
         // MySQL's plain BLOB stops at 64 KiB, under the picture ceiling the API
         // accepts; MEDIUMBLOB is the smallest that holds it. The other two

@@ -396,6 +396,11 @@ pub(crate) async fn extract_git_credential(
         let Ok(credentials) = String::from_utf8(decoded) else {
             return Ok(None);
         };
+        // RFC 7617 allows no control character here, and PostgreSQL cannot
+        // compare a name with a NUL in it.
+        if credentials.contains('\0') {
+            return Ok(None);
+        }
         let Some((username, password)) = credentials.split_once(':') else {
             return Ok(None);
         };

@@ -2,6 +2,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::add_column_if_absent;
+
 /// Create Phase 8 tables.
 pub struct Migration;
 
@@ -233,14 +235,12 @@ impl MigrationTrait for Migration {
             .await?;
 
         // ── Add org_id column to repositories ──────────────────────
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Repositories::Table)
-                    .add_column(ColumnDef::new(Repositories::OrgId).big_integer().null())
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            Repositories::Table,
+            ColumnDef::new(Repositories::OrgId).big_integer().null(),
+        )
+        .await?;
 
         Ok(())
     }
