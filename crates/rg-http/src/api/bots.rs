@@ -402,29 +402,36 @@ pub async fn delete_bot(
         Ok(bot) => bot,
         Err(error) => return error.into_response(),
     };
-    if let Err(error) = rg_core::user::service::delete_user(
-        &state.db,
-        &state.repo_root,
-        state.blob_storage.as_ref(),
-        &state.oci_storage,
-        bot.id,
-    )
-    .await
-    {
-        return AppError::from(error).into_response();
+    // Not the request's to give up half way: see the account's own deletion.
+    let operation = state.clone();
+    let deleted = state
+        .tracked_ref_operation(async move {
+            rg_core::user::service::delete_user(
+                &operation.db,
+                &operation.repo_root,
+                operation.blob_storage.as_ref(),
+                operation.oci_storage.as_ref(),
+                bot.id,
+            )
+            .await?;
+            rg_core::audit::record(
+                &operation.db,
+                &actor,
+                "user.delete_bot",
+                Some("user"),
+                Some(bot.id),
+                Some(&bot.username),
+                Some(&headers),
+                None,
+            )
+            .await;
+            Ok(())
+        })
+        .await;
+    match deleted {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => AppError::from(error).into_response(),
     }
-    rg_core::audit::record(
-        &state.db,
-        &actor,
-        "user.delete_bot",
-        Some("user"),
-        Some(bot.id),
-        Some(&bot.username),
-        Some(&headers),
-        None,
-    )
-    .await;
-    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

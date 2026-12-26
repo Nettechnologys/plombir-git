@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -42,18 +44,17 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Unique index: (repo_id, title)
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_wiki_repo_title")
-                    .table(WikiPages::Table)
-                    .col(WikiPages::RepoId)
-                    .col(WikiPages::Title)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            WikiPages::Table,
+            "idx_wiki_repo_title",
+            Index::create()
+                .col(WikiPages::RepoId)
+                .col(WikiPages::Title)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
 
         // ── LFS objects ───────────────────────────────────────────────────
         manager
@@ -88,18 +89,17 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Unique index: (repo_id, oid)
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_lfs_repo_oid")
-                    .table(LfsObjects::Table)
-                    .col(LfsObjects::RepoId)
-                    .col(LfsObjects::Oid)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            LfsObjects::Table,
+            "idx_lfs_repo_oid",
+            Index::create()
+                .col(LfsObjects::RepoId)
+                .col(LfsObjects::Oid)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
 
         // ── Webhooks ──────────────────────────────────────────────────────
         manager
@@ -147,16 +147,13 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Index: repo_id
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_webhook_repo")
-                    .table(Webhooks::Table)
-                    .col(Webhooks::RepoId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Webhooks::Table,
+            "idx_webhook_repo",
+            Index::create().col(Webhooks::RepoId).to_owned(),
+        )
+        .await?;
 
         // ── Webhook deliveries ────────────────────────────────────────────
         manager
@@ -213,16 +210,13 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Index: webhook_id
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_delivery_webhook")
-                    .table(WebhookDeliveries::Table)
-                    .col(WebhookDeliveries::WebhookId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            WebhookDeliveries::Table,
+            "idx_delivery_webhook",
+            Index::create().col(WebhookDeliveries::WebhookId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

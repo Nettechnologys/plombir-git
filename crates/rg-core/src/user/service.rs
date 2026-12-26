@@ -8,6 +8,8 @@ use sea_orm::{ActiveValue::Set, DatabaseConnection};
 use rg_db::{entities::user::ActiveModel as UserActiveModel, ops::user_ops};
 
 use crate::auth::{jwt, password};
+use crate::deletion_recovery::{RecoveryPass, WhenBusy};
+use crate::operation_lock::{self, Subject};
 use crate::user::provisioning::ProvisioningRefusal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1115,6 +1117,9 @@ fn last_administrator_is_a_conflict(error: anyhow::Error) -> anyhow::Error {
 /// atomic. A failure part-way through leaves the already-retired ones retired
 /// and the user row untouched, so re-running the request resumes where it
 /// stopped. What it never does is answer `2xx` with bytes still live.
+///
+/// A process that dies part-way leaves the claim, and with it the obligation:
+/// `finish_interrupted_user_deletions` takes it up.
 pub async fn delete_user(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -1127,6 +1132,10 @@ pub async fn delete_user(
     // going anywhere. The claimed retirement re-reads the same two ownerships
     // on every pass, which is where they are actually load-bearing.
     refuse_ownerships_this_deletion_may_not_cascade(db, user_id).await?;
+
+    // Held until the account is gone or open again, whatever happens to the
+    // request, so that recovery can tell a deletion under way from a dead one.
+    let lock = operation_lock::take(repo_root, Subject::Account(user_id)).await?;
 
     // Close the namespace before inventorying it. Two concurrent deletes both
     // pass the checks above, and this claim is the one statement only one of
@@ -1145,10 +1154,33 @@ pub async fn delete_user(
     {
         return Err(crate::error::not_found("user"));
     }
+    lock.scope(finish_claimed_user_deletion(
+        db,
+        repo_root,
+        blob_storage,
+        oci_storage,
+        user_id,
+        WhenBusy::GiveUp,
+    ))
+    .await
+}
 
+/// Carry the deletion of a claimed account to one of its two ends: the account
+/// is gone with its storage, or it is open again and the error says why.
+async fn finish_claimed_user_deletion(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    user_id: i64,
+    when_busy: WhenBusy,
+) -> Result<()> {
     if let Err(error) =
         retire_account_repositories(db, repo_root, blob_storage, oci_storage, user_id).await
     {
+        if when_busy == WhenBusy::KeepTheClaim && operation_lock::is_busy(&error) {
+            return Err(error);
+        }
         // The failure is retryable — the account and every repository not yet
         // retired are exactly where they were — so the namespace has to reopen
         // with them.
@@ -1172,6 +1204,94 @@ pub async fn delete_user(
             Err(error)
         }
     }
+}
+
+/// Finish the account deletions a previous run did not survive.
+///
+/// The claim is the record: a deletion that ends takes it off or takes the row
+/// with it, and one under way holds the account's
+/// [`operation_lock`](crate::operation_lock), so a claimed account whose lock is
+/// free has no one working on it. Nothing else would ever look at it again —
+/// every route answers `404` for a claimed account, the deletion's own included
+/// — while its name and address stay taken (F41).
+///
+/// Runs after the storage journal is settled, because the repository the dead
+/// run was deleting is in there and not in this list.
+pub(crate) async fn finish_interrupted_user_deletions(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    pass: &mut RecoveryPass<'_>,
+) -> Result<crate::deletion_recovery::SettledRetirements> {
+    let mut settled = crate::deletion_recovery::SettledRetirements::default();
+    for user in user_ops::list_user_retirements(db).await? {
+        let subject = Subject::Account(user.id);
+        let Some(lock) = pass.take_claim(subject, &mut settled).await else {
+            continue;
+        };
+        // Read again: whoever held the lock until now may have finished it, and
+        // the database may still be busy with their last commit.
+        match rg_db::read_decided::<rg_db::entities::user::Entity>(db, user.id).await {
+            Ok(Some(user)) if user.deleted_at.is_some() => {}
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    user_id = user.id,
+                    error = %format!("{error:#}"),
+                    "could not find out whether an interrupted deletion is still wanted; it is \
+                     left claimed for a later pass"
+                );
+                pass.give_up_for_now(subject);
+                settled.failed += 1;
+                continue;
+            }
+        }
+        let finished = lock
+            .scope(finish_claimed_user_deletion(
+                db,
+                repo_root,
+                blob_storage,
+                oci_storage,
+                user.id,
+                WhenBusy::KeepTheClaim,
+            ))
+            .await;
+        let Err(error) = finished else {
+            settled.finished += 1;
+            crate::audit::record(
+                db,
+                &crate::audit::AuditActor::none(),
+                "user.delete_account",
+                Some("user"),
+                Some(user.id),
+                Some(&user.username),
+                None,
+                Some(serde_json::json!({ "finished_after_restart": true })),
+            )
+            .await;
+            continue;
+        };
+        if operation_lock::is_busy(&error) {
+            // One of its repositories is being moved or deleted by somebody
+            // else. The claim stays, for the pass after they are done.
+            settled.retained += 1;
+            continue;
+        }
+        tracing::warn!(
+            user_id = user.id,
+            error = %format!("{error:#}"),
+            "could not finish an account deletion a previous run did not survive; the account is \
+             open again and can be deleted anew"
+        );
+        if user_ops::user_namespace_is_open(db, user.id).await? {
+            settled.reopened += 1;
+        } else {
+            pass.give_up_for_now(subject);
+            settled.failed += 1;
+        }
+    }
+    Ok(settled)
 }
 
 /// How many times the retirement loop re-reads the account's repositories
@@ -2371,11 +2491,11 @@ mod account_retirement_race_tests {
                 uuid::Uuid::new_v4().simple()
             )),
         };
-        let url = format!("sqlite://{}?mode=rwc", temp.path.display());
+        crate::test_support::write_migrated_database(&temp.path).await;
+        let url = format!("sqlite://{}", temp.path.display());
         let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
             .await
             .expect("connect to throwaway database");
-        rg_db::run_migrations(&db).await.expect("run migrations");
         (db, temp)
     }
 

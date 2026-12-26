@@ -208,6 +208,7 @@ async function reconcileIdentity(error: ApiError, token: string | null): Promise
 
 /** `RequestInit` plus the knobs `request` reads itself. */
 type RequestOptions = RequestInit & {
+  /** Overrides {@link DEFAULT_TIMEOUT_MS}; `0` (`NO_TIMEOUT`) waits for the answer. */
   timeoutMs?: number;
   /** Logout can retry the ambient cookie after an explicit bearer is rejected. */
   omitBearer?: boolean;

@@ -108,7 +108,12 @@ fn tar_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
     output
 }
 
-fn tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {
+/// A gem that holds nothing but its gemspec.
+pub(crate) fn bare_gem(gemspec: &str) -> Vec<u8> {
+    tar_archive(&[("metadata.gz", &gzip(gemspec.as_bytes()))])
+}
+
+pub(crate) fn tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {
     gzip(&tar_archive(files))
 }
 

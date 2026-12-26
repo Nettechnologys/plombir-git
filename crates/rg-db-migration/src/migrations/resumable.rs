@@ -1,0 +1,575 @@
+//! Schema changes that can be repeated.
+//!
+//! MySQL commits every DDL statement by itself, so a migration interrupted
+//! between two of them — or between the last one and its `seaql_migrations`
+//! row — is started again from its first line on a schema that already has part
+//! of its work. `CREATE TABLE` has `IF NOT EXISTS` for that. An index does not:
+//! MySQL has no such clause, `sea-query` drops `if_not_exists()` for it without
+//! a word, and the second run fails with `1061 Duplicate key name`. A column
+//! has it nowhere portable.
+//!
+//! So ask the catalogue first. The same check lets a SQLite database that an
+//! older release left half-migrated start again (see `sqlite_atomic` for why a
+//! current one cannot get into that state).
+//!
+//! # A name is not a definition
+//!
+//! What is found has to be what the migration would have made; anything else
+//! under the name stops the migration, which then stays unrecorded. Accepting
+//! it would mark the change as applied on a schema that does not have it, and
+//! no later start would look again.
+//!
+//! Compared are a column's type, nullability, default and — where the caller
+//! asks for one — its reference and `ON DELETE` action, and an index's columns,
+//! their order, direction and prefix lengths, its uniqueness, method and
+//! predicate. Three things are not, because there the catalogue can differ on a
+//! database nobody touched:
+//!
+//! * a MySQL column's character set and collation: they are inherited from the
+//!   table, and through it from the defaults of the server that created it;
+//! * MySQL's display width of an integer, which 8.0.19 stopped reporting;
+//! * SQLite's spelling of a type: `BIGINT` and `integer` are one type there, so
+//!   the affinity is compared.
+//!
+//! # Two shapes that look resumable and are not
+//!
+//! * `if has_table(t) { return }` in front of a `CREATE TABLE` *and* its
+//!   indexes: the second run finds the table and never creates the indexes, so
+//!   the constraint is silently missing for good;
+//! * `if !has_column(c) { add c; create an index on c }`, for the same reason.
+
+use sea_orm::{DatabaseBackend, Statement};
+use sea_orm_migration::prelude::*;
+
+/// Create `index` as `name` on `table`, unless the table already has it.
+pub(super) async fn create_index_if_absent<T>(
+    manager: &SchemaManager<'_>,
+    table: T,
+    name: &str,
+    mut index: IndexCreateStatement,
+) -> Result<(), DbErr>
+where
+    T: IntoIden,
+{
+    let table = table.into_iden();
+    let index = index.name(name).table(table.clone()).to_owned();
+    let table = table.to_string();
+    let Some(found) = index_definition(manager, &table, name).await? else {
+        return manager.create_index(index).await;
+    };
+    let wanted = index_shape(&manager.get_database_backend().build(&index).sql);
+    let found = index_shape(&found);
+    if found == wanted {
+        return Ok(());
+    }
+    Err(taken(
+        &format!("index `{name}` on `{table}`"),
+        &found,
+        &wanted,
+    ))
+}
+
+/// Add `column` to `table`, unless the table already has it.
+pub(super) async fn add_column_if_absent<T>(
+    manager: &SchemaManager<'_>,
+    table: T,
+    column: &mut ColumnDef,
+) -> Result<(), DbErr>
+where
+    T: IntoIden,
+{
+    let table = table.into_iden();
+    if has_this_column(manager, &table.to_string(), column, None).await? {
+        return Ok(());
+    }
+    manager
+        .alter_table(Table::alter().table(table).add_column(column).to_owned())
+        .await
+}
+
+/// Whether `table` already has `column`, as defined here. A column of that name
+/// with another definition is an error.
+///
+/// With `follows`, the column also has to be deleted together with the row of
+/// that table whose `id` it holds.
+pub(super) async fn has_this_column(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    column: &ColumnDef,
+    follows: Option<&str>,
+) -> Result<bool, DbErr> {
+    let backend = manager.get_database_backend();
+    let name = column.get_column_name();
+    let Some(mut found) = column_shape_of(manager, table, &name).await? else {
+        return Ok(false);
+    };
+    let mut wanted = wanted_column_shape(backend, column);
+    if let Some(parent) = follows {
+        let reference = format!("{parent}(id) ON DELETE CASCADE");
+        let references = references_of(manager, table, &name).await?;
+        if !references.contains(&reference) {
+            found.push_str(" with ");
+            found.push_str(if references.is_empty() {
+                "no reference"
+            } else {
+                "a reference to "
+            });
+            found.push_str(&references.join(", "));
+            wanted.push_str(" with a reference to ");
+            wanted.push_str(&reference);
+        }
+    }
+    if found == wanted {
+        return Ok(true);
+    }
+    Err(taken(
+        &format!("column `{name}` of `{table}`"),
+        &found,
+        &wanted,
+    ))
+}
+
+fn taken(what: &str, found: &str, wanted: &str) -> DbErr {
+    DbErr::Migration(format!(
+        "the {what} already exists as `{found}`, where this migration makes it `{wanted}`. It is \
+         left as it is and the migration is not recorded as applied: correct or drop it, then \
+         start again"
+    ))
+}
+
+// ── Columns ─────────────────────────────────────────────────────────────────
+
+fn shape(data_type: &str, required: bool, default: Option<String>) -> String {
+    let mut shape = format!("{data_type} {}", if required { "NOT NULL" } else { "NULL" });
+    if let Some(default) = default {
+        shape.push_str(" DEFAULT ");
+        shape.push_str(&default);
+    }
+    shape
+}
+
+fn wanted_column_shape(backend: DatabaseBackend, column: &ColumnDef) -> String {
+    let mut data_type = String::new();
+    if let Some(column_type) = column.get_column_type() {
+        let builder: &dyn TableBuilder = match backend {
+            DatabaseBackend::Sqlite => &SqliteQueryBuilder,
+            DatabaseBackend::Postgres => &PostgresQueryBuilder,
+            DatabaseBackend::MySql => &MysqlQueryBuilder,
+        };
+        builder.prepare_column_type(column_type, &mut data_type);
+    }
+    let mut required = false;
+    let mut default = None;
+    for spec in column.get_column_spec() {
+        match spec {
+            ColumnSpec::NotNull => required = true,
+            ColumnSpec::Default(value) => {
+                let select = Query::select()
+                    .expr(value.clone())
+                    .to_string(SqliteQueryBuilder);
+                default = default_in_sql(select.trim_start_matches("SELECT "));
+            }
+            _ => {}
+        }
+    }
+    shape(&same_type(backend, &data_type), required, default)
+}
+
+/// The definition the catalogue gives `table.column`, or `None` without one.
+async fn column_shape_of(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    column: &str,
+) -> Result<Option<String>, DbErr> {
+    let backend = manager.get_database_backend();
+    let query = match backend {
+        DatabaseBackend::Sqlite => format!(
+            "SELECT type, CASE \"notnull\" WHEN 0 THEN 'NULL' ELSE 'NOT NULL' END, dflt_value \
+             FROM pragma_table_info('{table}') WHERE name = '{column}'"
+        ),
+        DatabaseBackend::Postgres => format!(
+            "SELECT format_type(a.atttypid, a.atttypmod), \
+                    CASE WHEN a.attnotnull THEN 'NOT NULL' ELSE 'NULL' END, \
+                    pg_get_expr(d.adbin, d.adrelid) \
+             FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE n.nspname = current_schema() AND c.relname = '{table}' \
+               AND a.attname = '{column}' AND NOT a.attisdropped"
+        ),
+        // Only an expression is SQL here; any other default is the bare value.
+        // MariaDB writes all of them as SQL, and MySQL 5.7 does not mark the
+        // one expression it has.
+        DatabaseBackend::MySql => format!(
+            "SELECT COLUMN_TYPE, IF(IS_NULLABLE = 'YES', 'NULL', 'NOT NULL'), COLUMN_DEFAULT, \
+                    IF(VERSION() LIKE '%MariaDB%' OR EXTRA LIKE '%DEFAULT_GENERATED%' \
+                       OR (DATA_TYPE IN ('timestamp', 'datetime') \
+                           AND COLUMN_DEFAULT LIKE 'CURRENT_TIMESTAMP%'), 'SQL', 'VALUE') \
+             FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}' \
+               AND COLUMN_NAME = '{column}'"
+        ),
+    };
+    let Some(row) = read(manager, query).await?.into_iter().next() else {
+        return Ok(None);
+    };
+    let data_type = text(&row, 0)?.unwrap_or_default();
+    let required = text(&row, 1)?.as_deref() == Some("NOT NULL");
+    let default = text(&row, 2)?;
+    let is_value = backend == DatabaseBackend::MySql && text(&row, 3)?.as_deref() == Some("VALUE");
+    let default = if is_value {
+        default.as_deref().map(literal)
+    } else {
+        default.as_deref().and_then(default_in_sql)
+    };
+    Ok(Some(shape(
+        &same_type(backend, &data_type),
+        required,
+        default,
+    )))
+}
+
+/// What `table.column` references, as `parent(column) ON DELETE action`.
+async fn references_of(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    column: &str,
+) -> Result<Vec<String>, DbErr> {
+    let query = match manager.get_database_backend() {
+        DatabaseBackend::Sqlite => format!(
+            "SELECT \"table\" || '(' || COALESCE(\"to\", 'id') || ') ON DELETE ' || on_delete \
+             FROM pragma_foreign_key_list('{table}') WHERE \"from\" = '{column}'"
+        ),
+        DatabaseBackend::Postgres => format!(
+            "SELECT p.relname::text || '(' || pa.attname::text || ') ON DELETE ' || \
+                    CASE k.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' \
+                         WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' \
+                         ELSE 'NO ACTION' END \
+             FROM pg_constraint k \
+             JOIN pg_class c ON c.oid = k.conrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1] \
+             JOIN pg_class p ON p.oid = k.confrelid \
+             JOIN pg_attribute pa ON pa.attrelid = k.confrelid AND pa.attnum = k.confkey[1] \
+             WHERE k.contype = 'f' AND array_length(k.conkey, 1) = 1 \
+               AND n.nspname = current_schema() AND c.relname = '{table}' \
+               AND a.attname = '{column}'"
+        ),
+        DatabaseBackend::MySql => format!(
+            "SELECT CONCAT(k.REFERENCED_TABLE_NAME, '(', k.REFERENCED_COLUMN_NAME, \
+                           ') ON DELETE ', r.DELETE_RULE) \
+             FROM information_schema.KEY_COLUMN_USAGE k \
+             JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
+               ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
+              AND r.TABLE_NAME = k.TABLE_NAME AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+             WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = '{table}' \
+               AND k.COLUMN_NAME = '{column}'"
+        ),
+    };
+    let mut references = Vec::new();
+    for row in read(manager, query).await? {
+        references.extend(text(&row, 0)?);
+    }
+    Ok(references)
+}
+
+/// One spelling for each type a database can report in several.
+fn same_type(backend: DatabaseBackend, data_type: &str) -> String {
+    let data_type = data_type.trim().to_ascii_lowercase();
+    match backend {
+        // https://www.sqlite.org/datatype3.html#determination_of_column_affinity
+        DatabaseBackend::Sqlite => {
+            let holds = |part: &str| data_type.contains(part);
+            if holds("int") {
+                "INTEGER"
+            } else if holds("char") || holds("clob") || holds("text") {
+                "TEXT"
+            } else if holds("blob") || data_type.is_empty() {
+                "BLOB"
+            } else if holds("real") || holds("floa") || holds("doub") {
+                "REAL"
+            } else {
+                "NUMERIC"
+            }
+            .to_owned()
+        }
+        DatabaseBackend::Postgres => match data_type.strip_prefix("character varying") {
+            Some(length) => format!("varchar{length}"),
+            None if data_type == "boolean" => "bool".to_owned(),
+            None => data_type,
+        },
+        DatabaseBackend::MySql => match data_type.split_once('(') {
+            Some((integer, width)) if integer.ends_with("int") => {
+                let modifiers = width.split_once(')').map_or("", |(_, rest)| rest);
+                format!("{integer}{modifiers}")
+            }
+            _ if data_type == "bool" || data_type == "boolean" => "tinyint".to_owned(),
+            _ => data_type,
+        },
+    }
+}
+
+/// One spelling for a default written in SQL, or `None` for `NULL`, which is the
+/// same as having none.
+///
+/// Every literal comes out in quotes, a number and a boolean too: what `0` and
+/// `'0'` leave in a column is up to the column's type, and that is compared
+/// beside it. What is not a literal stays bare, so the text `'NULL'` is never
+/// taken for the absence of a default, nor `'now()'` for a call.
+fn default_in_sql(sql: &str) -> Option<String> {
+    let mut sql = sql.trim();
+    while let Some(inner) = sql.strip_prefix('(').and_then(|sql| sql.strip_suffix(')')) {
+        sql = inner.trim();
+    }
+    if let Some((text, rest)) = quoted(sql) {
+        return Some(if is_a_cast(rest) {
+            literal(&text)
+        } else {
+            sql.to_owned()
+        });
+    }
+    let value = match sql.split_once("::") {
+        Some((value, _)) if is_a_cast(&sql[value.len()..]) => value.trim(),
+        _ => sql,
+    };
+    let is_number = |value: &str| {
+        let digits = value.strip_prefix('-').unwrap_or(value);
+        digits.starts_with(|first: char| first.is_ascii_digit())
+            && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "null" => None,
+        "false" => Some(literal("0")),
+        "true" => Some(literal("1")),
+        value if is_number(value) => Some(literal(value)),
+        expression => Some(expression.to_owned()),
+    }
+}
+
+fn literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// The text of the string literal `sql` starts with, and what follows it.
+fn quoted(sql: &str) -> Option<(String, &str)> {
+    let mut rest = sql.strip_prefix('\'')?;
+    let mut text = String::new();
+    loop {
+        let (before, after) = rest.split_once('\'')?;
+        text.push_str(before);
+        rest = match after.strip_prefix('\'') {
+            Some(after) => after,
+            None => return Some((text, after)),
+        };
+        text.push('\'');
+    }
+}
+
+/// Whether `sql`, found after a value, is nothing or the type PostgreSQL notes
+/// down there: `::character varying(20)`.
+fn is_a_cast(sql: &str) -> bool {
+    let sql = sql.trim();
+    sql.is_empty()
+        || (sql.starts_with("::")
+            && sql
+                .chars()
+                .all(|c| c.is_alphanumeric() || " :()[],._\"".contains(c)))
+}
+
+// ── Indexes ─────────────────────────────────────────────────────────────────
+
+/// The statement that makes `table`'s index `name`, or `None` without one.
+/// SQLite and PostgreSQL keep it; on MySQL it is put together.
+async fn index_definition(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    name: &str,
+) -> Result<Option<String>, DbErr> {
+    let query = match manager.get_database_backend() {
+        DatabaseBackend::Sqlite => format!(
+            "SELECT COALESCE(sql, 'CREATE UNIQUE INDEX automatic ON {table} (automatic)') \
+             FROM sqlite_master \
+             WHERE type = 'index' AND tbl_name = '{table}' AND name = '{name}'"
+        ),
+        DatabaseBackend::Postgres => format!(
+            "SELECT pg_get_indexdef(i.indexrelid) || \
+                    CASE WHEN i.indisvalid THEN '' ELSE ' INVALID' END \
+             FROM pg_index i \
+             JOIN pg_class x ON x.oid = i.indexrelid \
+             JOIN pg_class c ON c.oid = i.indrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = current_schema() AND c.relname = '{table}' \
+               AND x.relname = '{name}'"
+        ),
+        DatabaseBackend::MySql => format!(
+            "SELECT CONCAT('CREATE ', IF(MAX(NON_UNIQUE) = 0, 'UNIQUE ', ''), \
+                           'INDEX {name} ON {table} (', \
+                           GROUP_CONCAT(CONCAT(COALESCE(COLUMN_NAME, 'expression'), \
+                                               IF(SUB_PART IS NULL, '', \
+                                                  CONCAT('(', SUB_PART, ')')), \
+                                               IF(`COLLATION` = 'D', ' DESC', '')) \
+                                        ORDER BY SEQ_IN_INDEX SEPARATOR ', '), ')', \
+                           IF(MAX(INDEX_TYPE) = 'BTREE', '', CONCAT(' ', MAX(INDEX_TYPE)))) \
+             FROM information_schema.STATISTICS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}' \
+               AND INDEX_NAME = '{name}' \
+             HAVING COUNT(*) > 0"
+        ),
+    };
+    match read(manager, query).await?.first() {
+        Some(row) => text(row, 0),
+        None => Ok(None),
+    }
+}
+
+/// What a `CREATE INDEX` makes, in one spelling: `UNIQUE (a, b DESC)`.
+fn index_shape(statement: &str) -> String {
+    let statement = statement
+        .replace(['"', '`', '[', ']', ';'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+        .replacen(" using btree", "", 1);
+    let unique = statement.starts_with("create unique ");
+    let on_table = statement
+        .split_once(" on ")
+        .map_or(statement.as_str(), |(_, rest)| rest);
+    let made = on_table
+        .find([' ', '('])
+        .map_or("", |end| on_table[end..].trim_start())
+        .replace(" (", "(")
+        .replace("( ", "(")
+        .replace(" )", ")")
+        .replace(" ,", ",")
+        .replace(", ", ",")
+        .replace(" asc,", ",")
+        .replace(" asc)", ")")
+        .replace(',', ", ");
+    format!("{}{made}", if unique { "UNIQUE " } else { "" })
+}
+
+// ── The catalogue ───────────────────────────────────────────────────────────
+
+async fn read(
+    manager: &SchemaManager<'_>,
+    query: String,
+) -> Result<Vec<sea_orm::QueryResult>, DbErr> {
+    manager
+        .get_connection()
+        .query_all(Statement::from_string(
+            manager.get_database_backend(),
+            query,
+        ))
+        .await
+}
+
+/// A catalogue value as text. MySQL hands some of them over as bytes.
+fn text(row: &sea_orm::QueryResult, index: usize) -> Result<Option<String>, DbErr> {
+    row.try_get_by_index::<Option<String>>(index).or_else(|_| {
+        Ok(row
+            .try_get_by_index::<Option<Vec<u8>>>(index)?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The left side is what `sea-query` writes, the right side what the
+    /// database answers once it has run it.
+    #[test]
+    fn a_type_is_the_same_in_every_spelling() {
+        use DatabaseBackend::{MySql, Postgres, Sqlite};
+        for (backend, written, answered) in [
+            (Postgres, "varchar(20)", "character varying(20)"),
+            (Postgres, "varchar", "character varying"),
+            (Postgres, "bool", "boolean"),
+            (Postgres, "bigint", "bigint"),
+            (MySql, "bool", "tinyint(1)"),
+            (MySql, "bigint", "bigint(20)"),
+            (MySql, "int", "int"),
+            (MySql, "varchar(255)", "varchar(255)"),
+            (Sqlite, "bigint", "INTEGER"),
+            (Sqlite, "timestamp_with_timezone_text", "TEXT"),
+        ] {
+            assert_eq!(same_type(backend, written), same_type(backend, answered));
+        }
+        for (backend, one, other) in [
+            (Postgres, "varchar(20)", "character varying(255)"),
+            (Postgres, "bigint", "integer"),
+            (MySql, "bigint", "bigint(20) unsigned"),
+            (MySql, "varchar(20)", "varchar(255)"),
+            (Sqlite, "bigint", "varchar"),
+        ] {
+            assert_ne!(same_type(backend, one), same_type(backend, other));
+        }
+    }
+
+    #[test]
+    fn a_literal_is_compared_by_its_text() {
+        for (sql, text) in [
+            ("'local'", "'local'"),
+            ("'local'::character varying", "'local'"),
+            ("('local')", "'local'"),
+            ("'0'::bigint", "'0'"),
+            ("0", "'0'"),
+            ("(-1)", "'-1'"),
+            ("FALSE", "'0'"),
+            ("true", "'1'"),
+            ("'it''s'", "'it''s'"),
+            ("''", "''"),
+        ] {
+            assert_eq!(default_in_sql(sql).as_deref(), Some(text), "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_a_bare_null_is_no_default() {
+        for sql in ["NULL", "null", " (NULL) ", "NULL::character varying"] {
+            assert_eq!(default_in_sql(sql), None, "{sql}");
+        }
+        for (sql, kept) in [
+            ("'NULL'", "'NULL'"),
+            ("'null'::text", "'null'"),
+            ("'a::b'", "'a::b'"),
+            ("'a::b'::character varying(20)", "'a::b'"),
+            ("'''local'''", "'''local'''"),
+            ("'now()'", "'now()'"),
+            ("now()", "now()"),
+            ("CURRENT_TIMESTAMP", "current_timestamp"),
+            ("'a' || 'b'", "'a' || 'b'"),
+        ] {
+            assert_eq!(default_in_sql(sql).as_deref(), Some(kept), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_index_is_the_same_in_every_spelling() {
+        for spelled in [
+            r#"CREATE UNIQUE INDEX IF NOT EXISTS "u" ON "t" ("a", "position")"#,
+            r#"CREATE UNIQUE INDEX u ON public.t USING btree (a, "position")"#,
+            "CREATE UNIQUE INDEX `u` ON `t` (`a` ASC, `position`)",
+            "CREATE UNIQUE INDEX u\n  ON t(a,position);",
+        ] {
+            assert_eq!(index_shape(spelled), "UNIQUE (a, position)", "{spelled}");
+        }
+        assert_eq!(
+            index_shape("CREATE UNIQUE INDEX `k` ON `t` (`blob_key` (768))"),
+            index_shape("CREATE UNIQUE INDEX k ON t (blob_key(768))"),
+        );
+        for other in [
+            "CREATE INDEX u ON t (a, position)",
+            "CREATE UNIQUE INDEX u ON t (position, a)",
+            "CREATE UNIQUE INDEX u ON t (a, position DESC)",
+            "CREATE UNIQUE INDEX u ON t (a(10), position)",
+            "CREATE UNIQUE INDEX u ON t (a, position) WHERE a > 0",
+            "CREATE UNIQUE INDEX u ON public.t USING hash (a, position)",
+            "CREATE UNIQUE INDEX u ON public.t USING btree (a, position) INVALID",
+        ] {
+            assert_ne!(index_shape(other), "UNIQUE (a, position)", "{other}");
+        }
+    }
+}

@@ -26,6 +26,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 pub const NAME: &str = "m20261015_000001_create_push_mirrors";
@@ -139,28 +141,24 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name(REPO_INDEX)
-                    .table(PushMirrors::Table)
-                    .col(PushMirrors::RepoId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PushMirrors::Table,
+            REPO_INDEX,
+            Index::create().col(PushMirrors::RepoId).to_owned(),
+        )
+        .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name(DUE_INDEX)
-                    .table(PushMirrors::Table)
-                    .col(PushMirrors::Enabled)
-                    .col(PushMirrors::NextSyncAt)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PushMirrors::Table,
+            DUE_INDEX,
+            Index::create()
+                .col(PushMirrors::Enabled)
+                .col(PushMirrors::NextSyncAt)
+                .to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

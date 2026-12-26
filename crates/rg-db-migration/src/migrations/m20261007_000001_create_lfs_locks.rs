@@ -13,6 +13,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -63,18 +65,17 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .unique()
-                    .name(UNIQUE_PATH)
-                    .table(LfsLocks::Table)
-                    .col(LfsLocks::RepoId)
-                    .col(LfsLocks::Path)
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            LfsLocks::Table,
+            UNIQUE_PATH,
+            Index::create()
+                .unique()
+                .col(LfsLocks::RepoId)
+                .col(LfsLocks::Path)
+                .to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

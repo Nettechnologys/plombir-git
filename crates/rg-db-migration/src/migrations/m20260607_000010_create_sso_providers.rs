@@ -97,88 +97,53 @@ impl MigrationTrait for Migration {
         // Seed built-in providers (disabled by default)
         // Keep this as a typed timestamp value. PostgreSQL does not implicitly
         // cast a bound TEXT parameter into a timestamp column.
+        // `slug` is unique, so the ones an interrupted run already wrote are
+        // skipped rather than inserted again.
         let now = chrono::Utc::now();
-
-        // GitHub
-        manager
-            .exec_stmt(
-                Query::insert()
-                    .into_table(SsoProviders::Table)
-                    .columns([
-                        SsoProviders::Name,
-                        SsoProviders::Slug,
-                        SsoProviders::ProviderType,
-                        SsoProviders::Scopes,
-                        SsoProviders::Enabled,
-                        SsoProviders::CreatedAt,
-                        SsoProviders::UpdatedAt,
-                    ])
-                    .values_panic([
-                        "GitHub".into(),
-                        "github".into(),
-                        "oauth2".into(),
-                        "read:user user:email".into(),
-                        false.into(),
-                        now.into(),
-                        now.into(),
-                    ])
-                    .to_owned(),
-            )
-            .await?;
-
-        // Google
-        manager
-            .exec_stmt(
-                Query::insert()
-                    .into_table(SsoProviders::Table)
-                    .columns([
-                        SsoProviders::Name,
-                        SsoProviders::Slug,
-                        SsoProviders::ProviderType,
-                        SsoProviders::Scopes,
-                        SsoProviders::Enabled,
-                        SsoProviders::CreatedAt,
-                        SsoProviders::UpdatedAt,
-                    ])
-                    .values_panic([
-                        "Google".into(),
-                        "google".into(),
-                        "oidc".into(),
-                        "openid email profile".into(),
-                        false.into(),
-                        now.into(),
-                        now.into(),
-                    ])
-                    .to_owned(),
-            )
-            .await?;
-
-        // GitLab
-        manager
-            .exec_stmt(
-                Query::insert()
-                    .into_table(SsoProviders::Table)
-                    .columns([
-                        SsoProviders::Name,
-                        SsoProviders::Slug,
-                        SsoProviders::ProviderType,
-                        SsoProviders::Scopes,
-                        SsoProviders::Enabled,
-                        SsoProviders::CreatedAt,
-                        SsoProviders::UpdatedAt,
-                    ])
-                    .values_panic([
-                        "GitLab".into(),
-                        "gitlab".into(),
-                        "oauth2".into(),
-                        "read_user".into(),
-                        false.into(),
-                        now.into(),
-                        now.into(),
-                    ])
-                    .to_owned(),
-            )
-            .await?;
+        for (name, slug, provider_type, scopes) in [
+            ("GitHub", "github", "oauth2", "read:user user:email"),
+            ("Google", "google", "oidc", "openid email profile"),
+            ("GitLab", "gitlab", "oauth2", "read_user"),
+        ] {
+            let seeded = Query::select()
+                .column(SsoProviders::Id)
+                .from(SsoProviders::Table)
+                .and_where(Expr::col(SsoProviders::Slug).eq(slug))
+                .to_owned();
+            let db = manager.get_connection();
+            if db
+                .query_one(manager.get_database_backend().build(&seeded))
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+            manager
+                .exec_stmt(
+                    Query::insert()
+                        .into_table(SsoProviders::Table)
+                        .columns([
+                            SsoProviders::Name,
+                            SsoProviders::Slug,
+                            SsoProviders::ProviderType,
+                            SsoProviders::Scopes,
+                            SsoProviders::Enabled,
+                            SsoProviders::CreatedAt,
+                            SsoProviders::UpdatedAt,
+                        ])
+                        .values_panic([
+                            name.into(),
+                            slug.into(),
+                            provider_type.into(),
+                            scopes.into(),
+                            false.into(),
+                            now.into(),
+                            now.into(),
+                        ])
+                        .to_owned(),
+                )
+                .await?;
+        }
 
         Ok(())
     }

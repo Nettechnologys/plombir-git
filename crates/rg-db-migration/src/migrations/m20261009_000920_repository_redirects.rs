@@ -14,6 +14,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -70,30 +72,26 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .unique()
-                    .name(UNIQUE_ADDRESS)
-                    .table(RepositoryRedirects::Table)
-                    .col(RepositoryRedirects::NamespaceKind)
-                    .col(RepositoryRedirects::NamespaceId)
-                    .col(RepositoryRedirects::Name)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            RepositoryRedirects::Table,
+            UNIQUE_ADDRESS,
+            Index::create()
+                .unique()
+                .col(RepositoryRedirects::NamespaceKind)
+                .col(RepositoryRedirects::NamespaceId)
+                .col(RepositoryRedirects::Name)
+                .to_owned(),
+        )
+        .await?;
         // Deleting a repository finds its redirects by this column.
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name(BY_REPO)
-                    .table(RepositoryRedirects::Table)
-                    .col(RepositoryRedirects::RepoId)
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            RepositoryRedirects::Table,
+            BY_REPO,
+            Index::create().col(RepositoryRedirects::RepoId).to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

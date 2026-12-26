@@ -1139,6 +1139,14 @@ async fn transfer_notices_keep_the_new_private_namespace_out_of_former_principal
         &org.name,
         &repo.name,
         &repo.name,
+        repo_ops::MovedKeyPrefix {
+            source: "packages/producer/access-fixture/",
+            destination: "packages/secret-destination/access-fixture/",
+        },
+        repo_ops::MovedKeyPrefix {
+            source: "oci/producer/access-fixture/",
+            destination: "oci/secret-destination/access-fixture/",
+        },
     )
     .await
     .unwrap();

@@ -52,26 +52,25 @@ pub async fn list_uploaded_by_repo(
         .context("db: list uploaded LFS objects of a repository")
 }
 
-/// Rows per `INSERT` in [`create_many`]: seven bound columns each stays well
+/// Rows per `INSERT` in [`insert_many`]: seven bound columns each stays well
 /// under SQLite's and PostgreSQL's limits on parameters per statement.
 const CREATE_MANY_CHUNK: usize = 500;
 
-/// Record `models` in one transaction, so a repository ends up with all of
-/// them or none.
-pub async fn create_many(db: &DatabaseConnection, models: Vec<ActiveModel>) -> Result<()> {
-    if models.is_empty() {
-        return Ok(());
-    }
-    let txn = db.begin().await.context("db: begin LFS object batch")?;
+/// Record `models` in the caller's transaction, so a repository ends up with
+/// all of them or none.
+pub(crate) async fn insert_many(
+    transaction: &DatabaseTransaction,
+    models: Vec<ActiveModel>,
+) -> Result<()> {
     let mut models = models.into_iter().peekable();
     while models.peek().is_some() {
         let chunk: Vec<ActiveModel> = models.by_ref().take(CREATE_MANY_CHUNK).collect();
         LfsEntity::insert_many(chunk)
-            .exec(&txn)
+            .exec(transaction)
             .await
             .context("db: insert LFS object batch")?;
     }
-    txn.commit().await.context("db: commit LFS object batch")
+    Ok(())
 }
 
 /// Outcome of a bid for an object's publication lease.
@@ -165,6 +164,27 @@ pub async fn release_publication_lease(
         .await
         .context("db: release LFS publication lease")?;
     Ok(released.rows_affected > 0)
+}
+
+/// Start the time of a publication lease anew. Returns whether `token` still
+/// held it: `false` means it was taken over, and whoever has it now may be
+/// storing the very bytes the caller is about to delete.
+pub async fn renew_publication_lease(
+    db: &DatabaseConnection,
+    id: i64,
+    token: &str,
+) -> Result<bool> {
+    let renewed = LfsEntity::update_many()
+        .col_expr(
+            lfs_object::Column::PublisherSince,
+            Expr::value(chrono::Utc::now()),
+        )
+        .filter(lfs_object::Column::Id.eq(id))
+        .filter(lfs_object::Column::PublisherToken.eq(token))
+        .exec(db)
+        .await
+        .context("db: renew LFS publication lease")?;
+    Ok(renewed.rows_affected > 0)
 }
 
 /// How many objects of `repo_id` are stored, and how many bytes they declare.
@@ -403,6 +423,10 @@ mod unused_object_tests {
             PublicationLeaseBid::Busy,
             "an upload started publishing an object being removed"
         );
+        assert!(!renew_publication_lease(&db, row.id, "upload")
+            .await
+            .unwrap());
+        assert!(renew_publication_lease(&db, row.id, "prune").await.unwrap());
         assert!(!delete_leased(&db, 1, row.id, "upload").await.unwrap());
         assert!(delete_leased(&db, 1, row.id, "prune").await.unwrap());
         assert_eq!(

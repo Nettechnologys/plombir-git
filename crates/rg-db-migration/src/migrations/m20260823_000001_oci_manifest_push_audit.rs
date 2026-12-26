@@ -49,14 +49,19 @@ const BACKFILL: &str = "\
     FROM oci_manifest m \
     LEFT JOIN users u ON u.id = m.push_by \
     LEFT JOIN oci_repository r ON r.id = m.oci_repository_id \
-    WHERE m.push_by IS NOT NULL";
+    WHERE m.push_by IS NOT NULL \
+      AND NOT EXISTS (\
+        SELECT 1 FROM audit_log a \
+        WHERE a.action = 'oci.manifest.push' AND a.resource_type = 'oci_manifest' \
+          AND a.resource_id = m.id \
+          AND a.details = '{\"source\":\"backfill:oci_manifest.push_by\"}')";
 
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        // Gated on the column, which makes the whole migration idempotent: once
-        // it is gone the backfill cannot run a second time and duplicate the
-        // journal it just wrote.
+        // Gated on the column: once it is gone the backfill cannot run a second
+        // time. MySQL commits the backfill before it drops the column, so the
+        // backfill also skips the events a run interrupted in between wrote.
         if !manager.has_column("oci_manifest", "push_by").await? {
             return Ok(());
         }

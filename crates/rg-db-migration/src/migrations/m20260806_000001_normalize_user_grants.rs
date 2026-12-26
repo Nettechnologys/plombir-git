@@ -13,6 +13,7 @@ use sea_orm_migration::sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set,
 };
 
+use super::resumable::create_index_if_absent;
 use crate::grant_tables::{
     ci_environment, ci_environment_approver_grant, protected_branch, protected_branch_push_grant,
     protected_tag, protected_tag_push_grant, user,
@@ -183,16 +184,15 @@ async fn create_tables(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
                 .to_owned(),
         )
         .await?;
-    manager
-        .create_index(
-            Index::create()
-                .name("idx_branch_push_grants_user")
-                .table(ProtectedBranchPushGrants::Table)
-                .col(ProtectedBranchPushGrants::UserId)
-                .if_not_exists()
-                .to_owned(),
-        )
-        .await?;
+    create_index_if_absent(
+        manager,
+        ProtectedBranchPushGrants::Table,
+        "idx_branch_push_grants_user",
+        Index::create()
+            .col(ProtectedBranchPushGrants::UserId)
+            .to_owned(),
+    )
+    .await?;
 
     manager
         .create_table(
@@ -237,16 +237,15 @@ async fn create_tables(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
                 .to_owned(),
         )
         .await?;
-    manager
-        .create_index(
-            Index::create()
-                .name("idx_tag_push_grants_user")
-                .table(ProtectedTagPushGrants::Table)
-                .col(ProtectedTagPushGrants::UserId)
-                .if_not_exists()
-                .to_owned(),
-        )
-        .await?;
+    create_index_if_absent(
+        manager,
+        ProtectedTagPushGrants::Table,
+        "idx_tag_push_grants_user",
+        Index::create()
+            .col(ProtectedTagPushGrants::UserId)
+            .to_owned(),
+    )
+    .await?;
 
     manager
         .create_table(
@@ -291,16 +290,15 @@ async fn create_tables(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
                 .to_owned(),
         )
         .await?;
-    manager
-        .create_index(
-            Index::create()
-                .name("idx_environment_approver_grants_user")
-                .table(CiEnvironmentApproverGrants::Table)
-                .col(CiEnvironmentApproverGrants::UserId)
-                .if_not_exists()
-                .to_owned(),
-        )
-        .await
+    create_index_if_absent(
+        manager,
+        CiEnvironmentApproverGrants::Table,
+        "idx_environment_approver_grants_user",
+        Index::create()
+            .col(CiEnvironmentApproverGrants::UserId)
+            .to_owned(),
+    )
+    .await
 }
 
 async fn apply_backfill(db: &impl ConnectionTrait, plan: Backfill) -> Result<(), DbErr> {

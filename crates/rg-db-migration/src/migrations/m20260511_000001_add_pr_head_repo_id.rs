@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::{add_column_if_absent, create_index_if_absent};
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -11,29 +13,23 @@ impl MigrationName for Migration {
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(PullRequests::Table)
-                    .add_column(
-                        ColumnDef::new(PullRequests::HeadRepoId)
-                            .big_integer()
-                            .null(),
-                    )
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            PullRequests::Table,
+            ColumnDef::new(PullRequests::HeadRepoId)
+                .big_integer()
+                .null(),
+        )
+        .await?;
 
         // Create index on head_repo_id for fork PR queries
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_pull_requests_head_repo_id")
-                    .table(PullRequests::Table)
-                    .col(PullRequests::HeadRepoId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PullRequests::Table,
+            "idx_pull_requests_head_repo_id",
+            Index::create().col(PullRequests::HeadRepoId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

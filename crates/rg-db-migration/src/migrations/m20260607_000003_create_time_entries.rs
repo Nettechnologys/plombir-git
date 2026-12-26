@@ -2,6 +2,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -54,25 +56,21 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_time_entries_issue")
-                    .table(TimeEntry::Table)
-                    .col(TimeEntry::IssueId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            TimeEntry::Table,
+            "idx_time_entries_issue",
+            Index::create().col(TimeEntry::IssueId).to_owned(),
+        )
+        .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_time_entries_user")
-                    .table(TimeEntry::Table)
-                    .col(TimeEntry::UserId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            TimeEntry::Table,
+            "idx_time_entries_user",
+            Index::create().col(TimeEntry::UserId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

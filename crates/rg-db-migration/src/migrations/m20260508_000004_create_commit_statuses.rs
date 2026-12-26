@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -94,16 +96,16 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Non-unique index: create separately for SQLite compatibility
-        manager
-            .create_index(
-                Index::create()
-                    .table(CommitStatuses::Table)
-                    .col(CommitStatuses::RepoId)
-                    .col(CommitStatuses::Sha)
-                    .name("idx_commit_statuses_repo_sha")
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            CommitStatuses::Table,
+            "idx_commit_statuses_repo_sha",
+            Index::create()
+                .col(CommitStatuses::RepoId)
+                .col(CommitStatuses::Sha)
+                .to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

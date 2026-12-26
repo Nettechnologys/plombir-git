@@ -286,3 +286,348 @@ async fn comment_notifies_the_thread(base: &str, owner: &str, member: &str) {
     )
     .await;
 }
+
+#[tokio::test]
+async fn text_no_column_can_hold_is_a_bad_request() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    unstorable_text_is_refused(&base, "unstorable").await;
+}
+
+/// PostgreSQL answered 500 to a NUL in any text, with no account needed to send
+/// one, and MySQL to any name past its `VARCHAR(255)` (card_eccda2fd5010).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn text_no_column_can_hold_is_a_bad_request_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, _db, _dir) = server_app().await;
+    unstorable_text_is_refused(&base, &unique("unstorable")).await;
+    an_upload_is_not_text(&base, &unique("uploads")).await;
+}
+
+/// A file that reads `\u0000` is not a request with a NUL in it, whatever type
+/// the client gives it. Its name and the text read out of it still are text
+/// (review of card_eccda2fd5010, R3).
+#[tokio::test]
+async fn an_upload_keeps_its_bytes_whatever_type_it_is_sent_as() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    an_upload_is_not_text(&base, "uploads").await;
+}
+
+async fn an_upload_is_not_text(base: &str, owner: &str) {
+    use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    use reqwest::Method;
+    use serde_json::json;
+    use sha2::Digest as _;
+
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    create_private_repo(base, &token, "files").await;
+    let repo = format!("{base}/api/v1/repos/{owner}/files");
+    let (status, body) = api(
+        Method::POST,
+        format!("{repo}/contents/README.md"),
+        &token,
+        Some(json!({ "content": "hello", "message": "first" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, release) = api(
+        Method::POST,
+        format!("{repo}/releases"),
+        &token,
+        Some(json!({ "tag_name": "v1", "target_commitish": "main", "title": "v1" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{release}");
+    let assets = format!("{repo}/releases/{}/assets", release["id"].as_i64().unwrap());
+
+    let client = reqwest::Client::new();
+    let send = |method: Method, url: String, media_type: &str, name: &str, body: Vec<u8>| {
+        client
+            .request(method, url)
+            .bearer_auth(&token)
+            .header(CONTENT_TYPE, media_type)
+            .header(
+                CONTENT_DISPOSITION,
+                format!("attachment; filename*=UTF-8''{name}"),
+            )
+            .body(body)
+            .send()
+    };
+    let mut wrong = Vec::new();
+
+    for (number, media_type) in [
+        "application/json",
+        "application/vnd.cyclonedx+json",
+        "application/octet-stream",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = format!(r#"{{"number": {number}, "text": "a\u0000b"}}"#).into_bytes();
+        let oid = hex::encode(sha2::Sha256::digest(&file));
+        for (method, url, name) in [
+            (Method::POST, assets.clone(), format!("{number}.json")),
+            (
+                Method::PUT,
+                format!("{repo}/lfs/objects/{oid}"),
+                "object".to_owned(),
+            ),
+            (
+                Method::POST,
+                format!("{repo}/packages/generic/publish?name=report&version={number}.0.0"),
+                "report.json".to_owned(),
+            ),
+        ] {
+            let sent = send(method, url.clone(), media_type, &name, file.clone())
+                .await
+                .unwrap();
+            let status = sent.status();
+            let answer = sent.text().await.unwrap();
+            if !status.is_success() {
+                wrong.push(format!("{url} as {media_type} -> {status} {answer}"));
+                continue;
+            }
+            let stored = if url == assets {
+                let asset: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                format!("{repo}/releases/assets/{}/download", asset["id"])
+            } else if url.contains("/lfs/") {
+                url.clone()
+            } else {
+                format!("{repo}/packages/generic/report/{number}.0.0/report.json")
+            };
+            let kept = client
+                .get(&stored)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            let status = kept.status();
+            if status != 200 || kept.bytes().await.unwrap() != file {
+                wrong.push(format!("{stored} -> {status}, or other bytes"));
+            }
+        }
+    }
+
+    let manifest = br#"{"name":"nul-text","version":"1.0.0","description":"a\u0000b"}"#;
+    for (url, name, body) in [
+        (assets.clone(), "a%00b", b"x".to_vec()),
+        (
+            format!("{repo}/packages/generic/publish?name=named&version=1.0.0"),
+            "a%00b",
+            b"x".to_vec(),
+        ),
+        (
+            format!("{repo}/packages/npm/publish"),
+            "nul-text-1.0.0.tgz",
+            crate::package_format_e2e_tests::tar_gz(&[(
+                "package/package.json",
+                manifest.as_slice(),
+            )]),
+        ),
+        // The platform is part of what makes a gem's version unique, so it is
+        // written to a column of its own.
+        (
+            format!("{repo}/packages/rubygems/publish"),
+            "nul-text-1.0.0.gem",
+            crate::package_format_e2e_tests::bare_gem(
+                "name: nul-text\nversion: '1.0.0'\nplatform: \"a\\0b\"\nsummary: x\n",
+            ),
+        ),
+        (
+            format!("{repo}/packages/rubygems/publish"),
+            "long-platform-1.0.0.gem",
+            crate::package_format_e2e_tests::bare_gem(&format!(
+                "name: long-platform\nversion: '1.0.0'\nplatform: {}\nsummary: x\n",
+                "a".repeat(300)
+            )),
+        ),
+    ] {
+        let refused = send(
+            Method::POST,
+            url.clone(),
+            "application/octet-stream",
+            name,
+            body,
+        )
+        .await
+        .unwrap();
+        let status = refused.status();
+        if status != 400 {
+            let answer = refused.text().await.unwrap();
+            wrong.push(format!("{name} to {url} -> {status} {answer}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+async fn unstorable_text_is_refused(base: &str, owner: &str) {
+    use reqwest::Method;
+    use serde_json::json;
+
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    create_private_repo(base, &token, "texts").await;
+    let api_root = format!("{base}/api/v1");
+    let repo = format!("{api_root}/repos/{owner}/texts");
+    let (status, body) = api(
+        Method::POST,
+        format!("{repo}/contents/README.md"),
+        &token,
+        Some(json!({ "content": "hello", "message": "first" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, issue) = api(
+        Method::POST,
+        format!("{repo}/issues"),
+        &token,
+        Some(json!({ "title": "Text" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{issue}");
+    let issue = format!("{repo}/issues/{}", issue["number"].as_i64().unwrap());
+    let (status, board) = api(
+        Method::POST,
+        format!("{repo}/boards"),
+        &token,
+        Some(json!({ "name": "Board" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{board}");
+    let board = format!("{repo}/boards/{}", board["id"].as_i64().unwrap());
+
+    let long = "x".repeat(300);
+    // Every component of it is short, so no file system refuses the ref first.
+    let long_branch = vec!["x".repeat(60); 6].join("/");
+    let nul = "a\0b";
+    let post = Method::POST;
+    let cases = [
+        // A NUL, in each kind of text and in each place a request carries it.
+        (&post, format!("{repo}/issues"), json!({ "title": nul })),
+        (
+            &post,
+            format!("{repo}/issues"),
+            json!({ "title": "t", "body": nul }),
+        ),
+        (&post, format!("{issue}/comments"), json!({ "body": nul })),
+        (
+            &post,
+            format!("{repo}/labels"),
+            json!({ "name": nul, "color": "#ff0000" }),
+        ),
+        (
+            &post,
+            format!("{repo}/wiki"),
+            json!({ "title": "W", "content": nul }),
+        ),
+        (&Method::PATCH, repo.clone(), json!({ "description": nul })),
+        (
+            &Method::PATCH,
+            format!("{api_root}/users/me"),
+            json!({ "bio": nul }),
+        ),
+        (
+            &post,
+            format!("{repo}/statuses/{}", "b".repeat(40)),
+            json!({ "state": "success", "context": "c", "description": nul }),
+        ),
+        (
+            &Method::PUT,
+            format!("{repo}/actions/variables/NULV"),
+            json!({ "value": nul }),
+        ),
+        (
+            &post,
+            format!("{api_root}/users/login"),
+            json!({ "login": nul, "password": "x" }),
+        ),
+        (
+            &post,
+            format!("{api_root}/users/register"),
+            json!({ "username": "nuluser", "email": "n\0ul@example.com", "password": "Qz7$wRtm" }),
+        ),
+        (
+            &post,
+            format!("{repo}/contents/nul.txt"),
+            json!({ "content": "x", "message": nul }),
+        ),
+        (
+            &Method::GET,
+            format!("{api_root}/search?q=a%00b"),
+            json!(null),
+        ),
+        (
+            &Method::GET,
+            format!("{api_root}/repos/a%00b/texts"),
+            json!(null),
+        ),
+        // A name past the column it is stored in.
+        (
+            &post,
+            format!("{api_root}/users/tokens"),
+            json!({ "name": long }),
+        ),
+        (&post, format!("{repo}/boards"), json!({ "name": long })),
+        (&Method::PATCH, board.clone(), json!({ "name": long })),
+        (&post, format!("{board}/columns"), json!({ "name": long })),
+        (
+            &post,
+            format!("{repo}/branches"),
+            json!({ "name": long_branch }),
+        ),
+        (
+            &post,
+            format!("{repo}/pulls"),
+            json!({ "title": "t", "head": long_branch, "base": "main" }),
+        ),
+        (
+            &Method::PATCH,
+            repo.clone(),
+            json!({ "default_branch": long_branch }),
+        ),
+        (
+            &post,
+            format!("{api_root}/repos"),
+            json!({ "name": "longdefault", "default_branch": long_branch }),
+        ),
+        (
+            &post,
+            format!("{api_root}/users/register"),
+            json!({
+                "username": "longmail",
+                "email": format!("{long}@example.com"),
+                "password": "Qz7$wRtm",
+            }),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (method, url, body) in cases {
+        let sent = (!body.is_null()).then(|| body.clone());
+        let (status, answer) = api(method.clone(), url.clone(), &token, sent).await;
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
+        // The refusal says what is wrong with the text.
+        if status != 400 || !(message.contains("NUL") || message.contains("at most")) {
+            let body: String = body.to_string().chars().take(80).collect();
+            wrong.push(format!("{method} {url} {body} -> {status} {answer}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // A file is bytes, not text in a column: a NUL in one is stored as before.
+    let (status, body) = api(
+        Method::POST,
+        format!("{repo}/contents/data.bin"),
+        &token,
+        Some(json!({ "content": nul, "message": "a NUL in a file" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // The two characters `\0` spelled out are ordinary text.
+    let (status, body) = api(
+        Method::POST,
+        format!("{repo}/issues"),
+        &token,
+        Some(json!({ "title": "a literal \\u0000 in a title" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+}

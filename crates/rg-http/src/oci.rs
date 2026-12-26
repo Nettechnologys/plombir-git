@@ -855,6 +855,11 @@ async fn authenticate_basic(
     let Ok(creds) = std::str::from_utf8(&decoded) else {
         return anonymous();
     };
+    // RFC 7617 allows no control character here, and PostgreSQL cannot compare a
+    // name with a NUL in it.
+    if creds.contains('\0') {
+        return anonymous();
+    }
     let parts: Vec<&str> = creds.splitn(2, ':').collect();
     let [user, pass] = parts[..] else {
         return anonymous();

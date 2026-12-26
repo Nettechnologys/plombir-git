@@ -336,7 +336,11 @@ pub async fn report_job_step(
             )
             .col_expr(
                 pipeline_job_step::Column::Log,
-                Expr::value(report.log.map(str::to_string)),
+                Expr::value(
+                    report
+                        .log
+                        .map(|log| super::pipeline_ops::storable_output(log).into_owned()),
+                ),
             )
             .col_expr(pipeline_job_step::Column::FinishedAt, Expr::value(now));
     }

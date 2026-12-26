@@ -780,9 +780,8 @@ pub async fn apply_suggestions(
     let actor_username_for_git = actor.username.clone();
     let actor_email_for_git = actor.email.clone();
     let repo_root_for_git = repo_root.to_path_buf();
-    let (suggestions_by_path, commit_sha) = crate::blocking::run_blocking_git(
-        "preparing and committing review suggestions",
-        move || {
+    let (suggestions_by_path, file_updates) =
+        crate::blocking::run_blocking_git("preparing review suggestions", move || {
             let git = rg_git::cli_gateway::global_gateway()
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -861,7 +860,20 @@ pub async fn apply_suggestions(
                 });
             }
 
-            let commit_sha = crate::repo::service::update_files_in_commit(
+            Ok((suggestions_by_path, file_updates))
+        })
+        .await?;
+    // As for any file the server writes to a branch (card_a4d189b0974c).
+    let written: Vec<&str> = file_updates
+        .iter()
+        .map(|update| update.content.as_str())
+        .collect();
+    let held = crate::lfs::hold::ObjectHold::of_written_files(db, source_repo.id, &written).await?;
+    let head_sha_for_git = head_sha.to_string();
+    let commit_sha =
+        crate::blocking::run_blocking_git("committing review suggestions", move || {
+            held.ensure_live()?;
+            crate::repo::service::update_files_in_commit(
                 &source_namespace_for_git,
                 &source_repo_name_for_git,
                 &head_branch_for_git,
@@ -872,11 +884,9 @@ pub async fn apply_suggestions(
                 &actor_email_for_git,
                 &repo_root_for_git,
                 &push_policy,
-            )?;
-            Ok((suggestions_by_path, commit_sha))
-        },
-    )
-    .await?;
+            )
+        })
+        .await?;
 
     // ── Point of no return ────────────────────────────────────────────
     //

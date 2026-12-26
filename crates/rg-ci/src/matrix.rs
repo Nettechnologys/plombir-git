@@ -101,6 +101,51 @@ impl MatrixSpec {
         }
     }
 
+    /// [`Self::texts_mut`], to read.
+    pub(crate) fn texts(&self) -> Vec<&String> {
+        fn collect<'v>(value: &'v Value, texts: &mut Vec<&'v String>) {
+            match value {
+                Value::String(text) => texts.push(text),
+                Value::Array(items) => items.iter().for_each(|item| collect(item, texts)),
+                Value::Object(fields) => fields.values().for_each(|field| collect(field, texts)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        if let Self::Entries(entries) = self {
+            for entry in entries.values() {
+                if let MatrixEntry::Value(value) = entry {
+                    collect(value, &mut texts);
+                }
+            }
+        }
+        texts
+    }
+
+    /// Every string written in the file, where an expression may stand. The
+    /// keys are names, and an entry read from an output is not in the file.
+    pub(crate) fn texts_mut(&mut self) -> Vec<&mut String> {
+        fn collect<'v>(value: &'v mut Value, texts: &mut Vec<&'v mut String>) {
+            match value {
+                Value::String(text) => texts.push(text),
+                Value::Array(items) => items.iter_mut().for_each(|item| collect(item, texts)),
+                Value::Object(fields) => {
+                    fields.values_mut().for_each(|field| collect(field, texts))
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        if let Self::Entries(entries) = self {
+            for entry in entries.values_mut() {
+                if let MatrixEntry::Value(value) = entry {
+                    collect(value, &mut texts);
+                }
+            }
+        }
+        texts
+    }
+
     /// The matrix as one JSON mapping, each `fromJSON` replaced by what
     /// `outputs` says the needed job left. `Err` names what could not be read.
     pub(crate) fn resolve(

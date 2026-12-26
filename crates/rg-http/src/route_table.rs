@@ -466,11 +466,12 @@ impl RouteTable {
         H: Handler<T, AppState>,
         T: 'static,
     {
+        let prefix = self.prefix;
         self.add(
             access,
             "GET",
             path,
-            axum::routing::get(handler),
+            crate::nul::refuse::<T>(prefix, path, axum::routing::get(handler)),
             None,
             std::any::type_name::<H>(),
         )
@@ -481,11 +482,12 @@ impl RouteTable {
         H: Handler<T, AppState>,
         T: 'static,
     {
+        let prefix = self.prefix;
         self.add(
             access,
             "HEAD",
             path,
-            axum::routing::head(handler),
+            crate::nul::refuse::<T>(prefix, path, axum::routing::head(handler)),
             None,
             std::any::type_name::<H>(),
         )
@@ -496,11 +498,12 @@ impl RouteTable {
         H: Handler<T, AppState>,
         T: 'static,
     {
+        let prefix = self.prefix;
         self.add(
             access,
             "POST",
             path,
-            axum::routing::post(handler),
+            crate::nul::refuse::<T>(prefix, path, axum::routing::post(handler)),
             None,
             std::any::type_name::<H>(),
         )
@@ -511,11 +514,12 @@ impl RouteTable {
         H: Handler<T, AppState>,
         T: 'static,
     {
+        let prefix = self.prefix;
         self.add(
             access,
             "PUT",
             path,
-            axum::routing::put(handler),
+            crate::nul::refuse::<T>(prefix, path, axum::routing::put(handler)),
             None,
             std::any::type_name::<H>(),
         )
@@ -526,11 +530,12 @@ impl RouteTable {
         H: Handler<T, AppState>,
         T: 'static,
     {
+        let prefix = self.prefix;
         self.add(
             access,
             "PATCH",
             path,
-            axum::routing::patch(handler),
+            crate::nul::refuse::<T>(prefix, path, axum::routing::patch(handler)),
             None,
             std::any::type_name::<H>(),
         )
@@ -541,11 +546,12 @@ impl RouteTable {
         H: Handler<T, AppState>,
         T: 'static,
     {
+        let prefix = self.prefix;
         self.add(
             access,
             "DELETE",
             path,
-            axum::routing::delete(handler),
+            crate::nul::refuse::<T>(prefix, path, axum::routing::delete(handler)),
             None,
             std::any::type_name::<H>(),
         )
@@ -569,11 +575,16 @@ impl RouteTable {
         H: Handler<T, AppState>,
         T: 'static,
     {
+        let prefix = self.prefix;
         self.add(
             access,
             "GET",
             path,
-            (wrap.apply)(axum::routing::get(handler)),
+            (wrap.apply)(crate::nul::refuse::<T>(
+                prefix,
+                path,
+                axum::routing::get(handler),
+            )),
             wrap.credential,
             std::any::type_name::<H>(),
         )
@@ -590,11 +601,16 @@ impl RouteTable {
         H: Handler<T, AppState>,
         T: 'static,
     {
+        let prefix = self.prefix;
         self.add(
             access,
             "POST",
             path,
-            (wrap.apply)(axum::routing::post(handler)),
+            (wrap.apply)(crate::nul::refuse::<T>(
+                prefix,
+                path,
+                axum::routing::post(handler),
+            )),
             wrap.credential,
             std::any::type_name::<H>(),
         )
@@ -611,11 +627,16 @@ impl RouteTable {
         H: Handler<T, AppState>,
         T: 'static,
     {
+        let prefix = self.prefix;
         self.add(
             access,
             "PUT",
             path,
-            (wrap.apply)(axum::routing::put(handler)),
+            (wrap.apply)(crate::nul::refuse::<T>(
+                prefix,
+                path,
+                axum::routing::put(handler),
+            )),
             wrap.credential,
             std::any::type_name::<H>(),
         )
@@ -632,11 +653,16 @@ impl RouteTable {
         H: Handler<T, AppState>,
         T: 'static,
     {
+        let prefix = self.prefix;
         self.add(
             access,
             "PATCH",
             path,
-            (wrap.apply)(axum::routing::patch(handler)),
+            (wrap.apply)(crate::nul::refuse::<T>(
+                prefix,
+                path,
+                axum::routing::patch(handler),
+            )),
             wrap.credential,
             std::any::type_name::<H>(),
         )

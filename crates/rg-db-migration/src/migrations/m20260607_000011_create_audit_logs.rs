@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveIden)]
 enum AuditLog {
     Table,
@@ -63,49 +65,43 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Index for querying by user
-        manager
-            .create_index(
-                Index::create()
-                    .table(AuditLog::Table)
-                    .name("idx_audit_log_user_id")
-                    .col(AuditLog::UserId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            AuditLog::Table,
+            "idx_audit_log_user_id",
+            Index::create().col(AuditLog::UserId).to_owned(),
+        )
+        .await?;
 
         // Index for querying by action
-        manager
-            .create_index(
-                Index::create()
-                    .table(AuditLog::Table)
-                    .name("idx_audit_log_action")
-                    .col(AuditLog::Action)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            AuditLog::Table,
+            "idx_audit_log_action",
+            Index::create().col(AuditLog::Action).to_owned(),
+        )
+        .await?;
 
         // Index for querying by resource
-        manager
-            .create_index(
-                Index::create()
-                    .table(AuditLog::Table)
-                    .name("idx_audit_log_resource")
-                    .col(AuditLog::ResourceType)
-                    .col(AuditLog::ResourceId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            AuditLog::Table,
+            "idx_audit_log_resource",
+            Index::create()
+                .col(AuditLog::ResourceType)
+                .col(AuditLog::ResourceId)
+                .to_owned(),
+        )
+        .await?;
 
         // Index for querying by time
-        manager
-            .create_index(
-                Index::create()
-                    .table(AuditLog::Table)
-                    .name("idx_audit_log_created_at")
-                    .col(AuditLog::CreatedAt)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            AuditLog::Table,
+            "idx_audit_log_created_at",
+            Index::create().col(AuditLog::CreatedAt).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

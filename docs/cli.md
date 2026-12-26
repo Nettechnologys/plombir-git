@@ -65,15 +65,28 @@ then restart the server. The processes coordinate through a persistent sidecar
 lease next to the database; a live server makes these commands fail before they
 open a pool.
 
-PostgreSQL and MySQL migrations stay online — no server has to be stopped — but
-they are no longer unserialised. Every migrator takes a lock inside the database
-itself (`pg_advisory_lock` / `GET_LOCK`) first, so two replicas booting at once,
-a restart overlapping its predecessor, or a `migrate` run alongside a starting
-server queue up instead of racing inside `CREATE TABLE`. A migrator that waits
+On PostgreSQL and MySQL nothing enforces that, and it is still required for an
+upgrade: stop every server of the previous version that uses the database, then
+run `migrate` or start the new version. An old server does not know the new
+schema. What it writes while a migration moves data can fail or be missing
+afterwards, and once the migration is done its queries fail.
+
+Migrators, on the other hand, are safe beside each other. Each takes a lock
+inside the database itself (`pg_advisory_lock` / `GET_LOCK`) first, so two new
+replicas booting at once, or a `migrate` run alongside a new server that is
+starting, queue up instead of racing inside `CREATE TABLE`. The lock keeps out
+migrators only, not a running server. A migrator that waits
 more than five minutes for the holder gives up with a message naming Plombir Git
 and what to do, rather than a PostgreSQL system-index name. The lock belongs to
 a database session, so a crashed migrator releases it without leaving anything
 to clean up.
+
+A migration run may be interrupted at any point — `kill -9`, a container stopped
+during a long upgrade, a power cut. Start the server or `migrate` again and it
+continues: on SQLite each migration commits together with the record that it was
+applied, and on PostgreSQL the whole run is one transaction. MySQL commits every
+schema change by itself, so there the interrupted migration runs again from its
+first statement and skips what is already in place.
 
 That trap is the reason backups are not left to a manual command: enable
 `[backup]` in the config file and the server takes a `VACUUM INTO` snapshot

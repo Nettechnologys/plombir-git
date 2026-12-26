@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::add_column_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -11,14 +13,12 @@ impl MigrationName for Migration {
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(PipelineJobs::Table)
-                    .add_column(ColumnDef::new(PipelineJobs::Tags).string().null())
-                    .to_owned(),
-            )
-            .await
+        add_column_if_absent(
+            manager,
+            PipelineJobs::Table,
+            ColumnDef::new(PipelineJobs::Tags).string().null(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

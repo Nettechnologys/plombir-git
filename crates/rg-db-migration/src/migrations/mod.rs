@@ -1,5 +1,7 @@
 mod fts_safety;
 pub(crate) mod ghost_author;
+#[cfg(test)]
+mod interrupted_start_tests;
 pub mod m20260424_000001_create_users;
 pub mod m20260424_000002_create_repositories;
 pub mod m20260424_000003_create_keys_tokens;
@@ -187,7 +189,12 @@ pub mod m20261128_000001_agent_run_write_ref_prefix;
 pub mod m20261128_000002_agent_run_launch_state;
 pub mod m20261128_000003_agent_run_review_cursor;
 pub mod m20261128_000004_agent_profile_egress_allow;
+#[cfg(test)]
+mod occupied_names_tests;
+mod resumable;
+mod sqlite_atomic;
 
+use sea_orm::DatabaseConnection;
 use sea_orm_migration::prelude::*;
 
 /// Replace every SQLite connection that predates a committed schema change, so
@@ -269,10 +276,42 @@ pub(crate) async fn refresh_sqlite_pool_after_schema_change(
     }
 }
 
+/// The schema history, applied one crash-safe step at a time.
+///
+/// What a process killed mid-run leaves behind differs per backend:
+///
+/// * **SQLite** — each migration and its `seaql_migrations` row are one commit
+///   (`sqlite_atomic`), so the ledger never disagrees with the schema.
+/// * **PostgreSQL** — the whole run is one transaction; a killed run is as if
+///   it had never started.
+/// * **MySQL** — DDL commits implicitly and nothing can prevent it, so every
+///   migration has to finish what an interrupted run of itself began.
 pub struct Migrator;
+
+/// The same history under `sea-orm-migration`'s own runner.
+struct UpstreamRunner;
+
+#[async_trait::async_trait]
+impl MigratorTrait for UpstreamRunner {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        Migrator::migrations()
+    }
+}
 
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
+    async fn up<'c, C>(db: C, steps: Option<u32>) -> Result<(), DbErr>
+    where
+        C: IntoSchemaManagerConnection<'c>,
+    {
+        match db.into_schema_manager_connection() {
+            SchemaManagerConnection::Connection(
+                db @ DatabaseConnection::SqlxSqlitePoolConnection(_),
+            ) => sqlite_atomic::up::<Self>(db, steps).await,
+            connection => UpstreamRunner::up(connection, steps).await,
+        }
+    }
+
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
         vec![
             Box::new(m20260424_000001_create_users::Migration),

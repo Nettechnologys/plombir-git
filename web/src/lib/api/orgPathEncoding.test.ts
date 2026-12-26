@@ -44,7 +44,7 @@ describe('organization API path segments', () => {
     await admin.getOrg('team/members?');
     await admin.deleteOrg('team/members?');
     expect(base.request).toHaveBeenCalledWith('/admin/orgs/team%2Fmembers%3F');
-    expect(base.request).toHaveBeenCalledWith('/admin/orgs/team%2Fmembers%3F', { method: 'DELETE' });
+    expect(base.request).toHaveBeenCalledWith('/admin/orgs/team%2Fmembers%3F', expect.objectContaining({ method: 'DELETE' }));
     expect(() => orgs.get('..')).toThrow('Invalid URL path segment');
   });
 });

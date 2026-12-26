@@ -46,6 +46,7 @@ mod handlers;
 mod html_url;
 mod http_stream;
 mod log_redaction;
+mod nul;
 mod public_url;
 mod refusal;
 mod repo_redirect;
@@ -925,6 +926,7 @@ async fn run_with_listener(
     let folded = rg_core::package_registry::oci::namespace::fold_variant_namespaces(
         &config.db,
         &oci_storage,
+        &config.repo_root,
     )
     .await;
     if folded != rg_core::package_registry::oci::namespace::FoldReport::default() {
@@ -934,6 +936,21 @@ async fn run_with_listener(
             rows = folded.rows,
             failed = folded.failed,
             "moved OCI objects stored under another spelling of their repository's namespace"
+        );
+    }
+    // Same place, same reason: package files whose rows an earlier rename or
+    // transfer pointed at keys that do not exist (F66). Never fails the start.
+    let repointed = rg_core::package_registry::namespace::repoint_moved_files(
+        &config.db,
+        blob_storage.as_ref(),
+        &config.repo_root,
+    )
+    .await;
+    if repointed != rg_core::package_registry::namespace::RepointReport::default() {
+        tracing::info!(
+            rows = repointed.rows,
+            failed = repointed.failed,
+            "pointed package files at the namespace their repository moved to"
         );
     }
 

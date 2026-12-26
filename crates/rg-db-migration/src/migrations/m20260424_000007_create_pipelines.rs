@@ -2,6 +2,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -39,27 +41,21 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_pipelines_repo_id")
-                    .table(Pipelines::Table)
-                    .col(Pipelines::RepoId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Pipelines::Table,
+            "idx_pipelines_repo_id",
+            Index::create().col(Pipelines::RepoId).to_owned(),
+        )
+        .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_pipelines_status")
-                    .table(Pipelines::Table)
-                    .col(Pipelines::Status)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Pipelines::Table,
+            "idx_pipelines_status",
+            Index::create().col(Pipelines::Status).to_owned(),
+        )
+        .await?;
 
         // ── pipeline_stages ────────────────────────────────────────
         manager
@@ -92,16 +88,13 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_pipeline_stages_pipeline_id")
-                    .table(PipelineStages::Table)
-                    .col(PipelineStages::PipelineId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PipelineStages::Table,
+            "idx_pipeline_stages_pipeline_id",
+            Index::create().col(PipelineStages::PipelineId).to_owned(),
+        )
+        .await?;
 
         // ── pipeline_jobs ─────────────────────────────────────────
         manager
@@ -133,16 +126,13 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_pipeline_jobs_stage_id")
-                    .table(PipelineJobs::Table)
-                    .col(PipelineJobs::StageId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PipelineJobs::Table,
+            "idx_pipeline_jobs_stage_id",
+            Index::create().col(PipelineJobs::StageId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

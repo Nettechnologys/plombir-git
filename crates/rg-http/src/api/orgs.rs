@@ -351,20 +351,23 @@ pub async fn delete_org(
         Ok(actor) => actor,
         Err(error) => return AppError::from(error).into_response(),
     };
-    match rg_core::org::delete_org(
-        &state.db,
-        &state.repo_root,
-        state.blob_storage.as_ref(),
-        state.oci_storage.as_ref(),
-        org.id,
-        rg_core::org::OrgDeleteActor::Owner(actor_id),
-    )
-    .await
-    {
-        Ok(()) => {
+    // As long as its repositories take, which is longer than a browser waits:
+    // cut half way, the organization would stay claimed for good (F41).
+    let operation = state.clone();
+    let deleted = state
+        .tracked_ref_operation(async move {
+            rg_core::org::delete_org(
+                &operation.db,
+                &operation.repo_root,
+                operation.blob_storage.as_ref(),
+                operation.oci_storage.as_ref(),
+                org.id,
+                rg_core::org::OrgDeleteActor::Owner(actor_id),
+            )
+            .await?;
             let details = serde_json::json!({"name": org.name});
             rg_core::audit::record(
-                &state.db,
+                &operation.db,
                 &audit_actor,
                 "org.delete",
                 Some("org"),
@@ -374,8 +377,11 @@ pub async fn delete_org(
                 Some(details),
             )
             .await;
-            Json(serde_json::json!({"deleted": true})).into_response()
-        }
+            Ok(())
+        })
+        .await;
+    match deleted {
+        Ok(()) => Json(serde_json::json!({"deleted": true})).into_response(),
         // The refusal was the gate's. A failed lookup or a dead pool
         // underneath is ours, and must not be reported as "you are not allowed
         // to delete this organization".

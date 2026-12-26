@@ -2,6 +2,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -54,15 +56,15 @@ impl MigrationTrait for Migration {
                     .await?;
             }
         }
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_merge_queue_group_sha")
-                    .table(MergeQueueEntries::Table)
-                    .col(MergeQueueEntries::MergeGroupSha)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            MergeQueueEntries::Table,
+            "idx_merge_queue_group_sha",
+            Index::create()
+                .col(MergeQueueEntries::MergeGroupSha)
+                .to_owned(),
+        )
+        .await?;
         Ok(())
     }
 

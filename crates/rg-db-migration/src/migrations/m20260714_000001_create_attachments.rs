@@ -3,6 +3,10 @@
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::DatabaseBackend;
 
+use super::resumable::create_index_if_absent;
+
+const BLOB_KEY_INDEX: &str = "idx_attachments_blob_key";
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -14,14 +18,15 @@ impl MigrationName for Migration {
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if manager.has_table("attachments").await? {
-            return Ok(());
-        }
         manager.create_table(attachments_table_statement()).await?;
 
-        manager
-            .create_index(blob_key_index_statement(manager.get_database_backend()))
-            .await?;
+        create_index_if_absent(
+            manager,
+            Attachments::Table,
+            BLOB_KEY_INDEX,
+            blob_key_index_statement(manager.get_database_backend()),
+        )
+        .await?;
 
         for (name, columns) in [
             ("idx_attachments_repo", vec![Attachments::RepoId]),
@@ -37,11 +42,10 @@ impl MigrationTrait for Migration {
             ),
         ] {
             let mut index = Index::create();
-            index.name(name).table(Attachments::Table);
             for column in columns {
                 index.col(column);
             }
-            manager.create_index(index.to_owned()).await?;
+            create_index_if_absent(manager, Attachments::Table, name, index).await?;
         }
         Ok(())
     }
@@ -166,7 +170,7 @@ fn attachments_table_statement() -> TableCreateStatement {
 fn blob_key_index_statement(backend: DatabaseBackend) -> IndexCreateStatement {
     let mut index = Index::create();
     index
-        .name("idx_attachments_blob_key")
+        .name(BLOB_KEY_INDEX)
         .table(Attachments::Table)
         .unique();
     if backend == DatabaseBackend::MySql {

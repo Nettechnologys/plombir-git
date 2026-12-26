@@ -272,6 +272,18 @@ pub async fn register(
     {
         return AppError::bad_request("repository must use owner/name format").into_response();
     }
+    for (field, value) in [
+        ("name", Some(req.name.as_str())),
+        ("version", req.version.as_deref()),
+        ("os", req.os.as_deref()),
+        ("arch", req.arch.as_deref()),
+    ] {
+        if let Err(error) =
+            rg_core::text_limits::check_optional(field, value, rg_core::text_limits::MAX_LINE_CHARS)
+        {
+            return AppError::from(error).into_response();
+        }
+    }
     let repository =
         match rg_core::repo::service::find_repo_by_owner_name(&state.db, owner, repo_name).await {
             Ok(Some(repository)) => repository,

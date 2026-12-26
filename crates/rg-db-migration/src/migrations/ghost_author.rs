@@ -143,6 +143,9 @@ pub(crate) struct RequiredReferenceRebuild {
     pub staging_suffix: &'static str,
     pub references: &'static [RequiredReference],
     pub sqlite_tables: &'static [SqliteTable],
+    /// What has to happen to other tables before the orphans go, or an empty
+    /// string. SQLite runs it inside the rebuild's transaction.
+    pub before_orphans_go: &'static str,
     pub cascade_warning: &'static str,
 }
 
@@ -193,6 +196,7 @@ impl GhostAuthorRebuild {
         self.sqlite_rendered_with_hook(
             manager,
             |table| table.columns,
+            "",
             |table| Ok(table.body.replace("{rule}", shape.nullability())),
             |table| Ok(table.foreign_keys.replace("{on_delete}", shape.on_delete())),
             |_| Ok(String::new()),
@@ -201,10 +205,12 @@ impl GhostAuthorRebuild {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn sqlite_rendered_with_hook<F, Fut, L, B, K, W>(
         &self,
         manager: &SchemaManager<'_>,
         live_columns_for: L,
+        before_tables: &str,
         body_for: B,
         foreign_keys_for: K,
         copy_filter_for: W,
@@ -231,7 +237,8 @@ impl GhostAuthorRebuild {
             SchemaManagerConnection::Transaction(_) => {
                 return Err(DbErr::Migration(format!(
                     "{migration}: SQLite rebuild requires a non-transactional migration \
-                     connection so its connection-local PRAGMAs can be set before BEGIN"
+                     connection so its connection-local PRAGMAs can be set before BEGIN; \
+                     list the migration in `sqlite_atomic::REBUILDS`"
                 )));
             }
         };
@@ -264,6 +271,14 @@ impl GhostAuthorRebuild {
 
         let work_result = async {
             after_step(SqliteRebuildPoint::WriteBoundary).await?;
+            if !before_tables.is_empty() {
+                self.execute(
+                    &mut connection,
+                    "prepare the tables that stay",
+                    before_tables,
+                )
+                .await?;
+            }
             for (table, sequence) in self.sqlite_tables.iter().zip(sequences) {
                 let body = body_for(table)?;
                 let foreign_keys = foreign_keys_for(table)?;
@@ -281,6 +296,9 @@ impl GhostAuthorRebuild {
             }
             self.assert_referential_integrity(&mut connection).await?;
             after_step(SqliteRebuildPoint::SchemaRestored).await?;
+            super::sqlite_atomic::record_in_rebuild(&mut connection)
+                .await
+                .map_err(|error| self.error("record the migration as applied", error))?;
             self.execute(&mut connection, "commit the rebuilt tables", "COMMIT")
                 .await
         }
@@ -410,10 +428,10 @@ impl GhostAuthorRebuild {
     /// `foreign_keys = OFF` is separately what stops `DROP TABLE`'s implicit
     /// `DELETE` from firing `ON DELETE CASCADE`.
     ///
-    /// Both are also per-connection and no-ops inside a transaction, and SeaORM
-    /// happens not to wrap SQLite migrations in one — an implementation detail
-    /// of a dependency, holding up the difference between a migration and a data
-    /// loss. So rather than trust the combination, exercise it.
+    /// Both are also per-connection and no-ops inside a transaction, and what
+    /// keeps a rebuild out of one is an entry in `sqlite_atomic::REBUILDS` — a
+    /// list, holding up the difference between a migration and a data loss. So
+    /// rather than trust the combination, exercise it.
     async fn prepare_connection(&self, connection: &mut SqlitePoolConnection) -> Result<(), DbErr> {
         self.execute(
             connection,
@@ -905,6 +923,11 @@ impl RequiredReferenceRebuild {
             .sqlite_rendered_with_hook(
                 manager,
                 |table| table.columns,
+                if with_references {
+                    self.before_orphans_go
+                } else {
+                    ""
+                },
                 |table| Ok(table.body.to_string()),
                 |table| self.sqlite_foreign_keys(table, with_references),
                 |table| self.sqlite_copy_filter(table, with_references),
@@ -984,6 +1007,9 @@ impl RequiredReferenceRebuild {
         };
 
         if with_references {
+            if !self.before_orphans_go.is_empty() {
+                db.execute_unprepared(self.before_orphans_go).await?;
+            }
             self.cleanup_orphans(db, '"').await?;
         }
         for reference in self.references {
@@ -1029,6 +1055,9 @@ impl RequiredReferenceRebuild {
         };
 
         if with_references {
+            if !self.before_orphans_go.is_empty() {
+                db.execute_unprepared(self.before_orphans_go).await?;
+            }
             self.cleanup_orphans(db, '`').await?;
         }
         for reference in self.references {
@@ -1146,6 +1175,7 @@ impl SqliteReshape {
             .sqlite_rendered_with_hook(
                 manager,
                 |_| live_columns,
+                "",
                 |table| Ok(table.body.to_string()),
                 |table| Ok(table.foreign_keys.to_string()),
                 |_| Ok(String::new()),

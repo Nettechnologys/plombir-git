@@ -1,6 +1,8 @@
 //! Migration: create `password_reset_tokens` table.
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -55,27 +57,23 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .table(PasswordResetTokens::Table)
-                    .name("idx_reset_tokens_hash")
-                    .col(PasswordResetTokens::TokenHash)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PasswordResetTokens::Table,
+            "idx_reset_tokens_hash",
+            Index::create()
+                .col(PasswordResetTokens::TokenHash)
+                .to_owned(),
+        )
+        .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .table(PasswordResetTokens::Table)
-                    .name("idx_reset_tokens_user_id")
-                    .col(PasswordResetTokens::UserId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            PasswordResetTokens::Table,
+            "idx_reset_tokens_user_id",
+            Index::create().col(PasswordResetTokens::UserId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

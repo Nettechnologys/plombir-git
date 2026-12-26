@@ -127,6 +127,21 @@ PATs are rejected on these writes regardless of scope; clients must not retry wi
 PAT or treat the refusal as success. Ordinary operations, CI variables and emergency
 credential revocation retain their existing role/scope contract.
 
+### What a text field accepts
+
+The limits are the same on SQLite, PostgreSQL and MySQL, and past them the
+answer is a `400` that names the field:
+
+- a title or a name holds 255 characters, a body 65 536;
+- a new branch or tag holds 255 bytes, `refs/heads/` or `refs/tags/` included.
+  `git push` refuses a longer one too. A longer ref that already exists can
+  still be read, pushed to and deleted;
+- no text contains a NUL character (`\u0000` in JSON, `%00` in an address). A
+  file may hold one, whether it is written through the contents API or uploaded
+  — a release asset, an LFS object, an artifact, a package — and whatever
+  `Content-Type` it is sent with. Its name may not, and neither may the
+  description or another field read out of a package.
+
 ### Repository overview (0.4.4)
 
 Four read endpoints serve the repository home page. Each takes `?ref=` (a

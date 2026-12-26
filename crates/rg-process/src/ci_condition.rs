@@ -38,6 +38,26 @@ impl Value {
         }
     }
 }
+
+/// `text` as GitHub compares it: case is ignored in any alphabet, letter by
+/// letter — a letter whose capital is several (`ß`) is only itself.
+fn without_case(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            let mut upper = ch.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(single), None) => single,
+                _ => ch,
+            }
+        })
+        .collect()
+}
+
+/// `==` of two values.
+fn same(left: &Value, right: &Value) -> bool {
+    left == right || without_case(&left.text()) == without_case(&right.text())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
     Ident(String),
@@ -553,16 +573,12 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
             Token::Eq => {
                 self.take();
                 let right = self.parse_unary()?;
-                Ok(Value::Bool(
-                    left == right || left.text().eq_ignore_ascii_case(&right.text()),
-                ))
+                Ok(Value::Bool(same(&left, &right)))
             }
             Token::Ne => {
                 self.take();
                 let right = self.parse_unary()?;
-                Ok(Value::Bool(
-                    !(left == right || left.text().eq_ignore_ascii_case(&right.text())),
-                ))
+                Ok(Value::Bool(!same(&left, &right)))
             }
             _ => Ok(left),
         }
@@ -632,7 +648,7 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
         if self.take() != Token::RParen {
             bail!("{name}() requires two arguments");
         }
-        let (left, right) = (left.text(), right.text());
+        let (left, right) = (without_case(&left.text()), without_case(&right.text()));
         Ok(Value::Bool(match lower.as_str() {
             "startswith" => left.starts_with(&right),
             "endswith" => left.ends_with(&right),
@@ -732,6 +748,34 @@ mod tests {
         let context = HashMap::from([("github.ref_name".into(), "Release".into())]);
         assert!(evaluate_condition("github.ref_name == 'release'", &context).unwrap());
         assert!(!evaluate_condition("github.ref_name != 'RELEASE'", &context).unwrap());
+    }
+    /// card_9430b5af79cd: GitHub's `contains`, `startsWith` and `endsWith` are
+    /// "not case sensitive", and it "ignores case when comparing strings" — in
+    /// any alphabet.
+    #[test]
+    fn string_functions_ignore_case_as_comparisons_do() {
+        let context = HashMap::from([
+            ("github.ref".into(), "refs/heads/Main".into()),
+            ("github.ref_name".into(), "Релиз".into()),
+        ]);
+        for condition in [
+            "contains(github.ref, 'mAIN')",
+            "startsWith(github.ref, 'REFS/heads/')",
+            "endsWith(github.ref, '/main')",
+            "contains(github.ref_name, 'РЕЛ')",
+            "github.ref_name == 'релиз'",
+        ] {
+            assert!(
+                evaluate_condition(condition, &context).unwrap(),
+                "{condition}"
+            );
+            assert!(
+                !evaluate_condition(&format!("!({condition})"), &context).unwrap(),
+                "!({condition})"
+            );
+        }
+        assert!(!evaluate_condition("contains(github.ref, 'dev')", &context).unwrap());
+        assert!(!evaluate_condition("github.ref_name != 'РЕЛИЗ'", &context).unwrap());
     }
     #[test]
     fn step_status_functions_answer_for_the_steps_before() {

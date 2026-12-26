@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -48,28 +50,26 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Create unique index for repo_stars (user_id, repo_id)
-        manager
-            .create_index(
-                Index::create()
-                    .unique()
-                    .name("idx_repo_stars_user_repo_unique")
-                    .table(RepoStars::Table)
-                    .col(RepoStars::UserId)
-                    .col(RepoStars::RepoId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            RepoStars::Table,
+            "idx_repo_stars_user_repo_unique",
+            Index::create()
+                .unique()
+                .col(RepoStars::UserId)
+                .col(RepoStars::RepoId)
+                .to_owned(),
+        )
+        .await?;
 
         // Create index for repo_stars (repo_id)
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_repo_stars_repo_id")
-                    .table(RepoStars::Table)
-                    .col(RepoStars::RepoId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            RepoStars::Table,
+            "idx_repo_stars_repo_id",
+            Index::create().col(RepoStars::RepoId).to_owned(),
+        )
+        .await?;
 
         // --- repo_watches ---
         manager
@@ -119,28 +119,26 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Create unique index for repo_watches (user_id, repo_id)
-        manager
-            .create_index(
-                Index::create()
-                    .unique()
-                    .name("idx_repo_watches_user_repo_unique")
-                    .table(RepoWatches::Table)
-                    .col(RepoWatches::UserId)
-                    .col(RepoWatches::RepoId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            RepoWatches::Table,
+            "idx_repo_watches_user_repo_unique",
+            Index::create()
+                .unique()
+                .col(RepoWatches::UserId)
+                .col(RepoWatches::RepoId)
+                .to_owned(),
+        )
+        .await?;
 
         // Create index for repo_watches (repo_id)
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_repo_watches_repo_id")
-                    .table(RepoWatches::Table)
-                    .col(RepoWatches::RepoId)
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            RepoWatches::Table,
+            "idx_repo_watches_repo_id",
+            Index::create().col(RepoWatches::RepoId).to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

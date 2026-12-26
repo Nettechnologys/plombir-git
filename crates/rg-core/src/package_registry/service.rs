@@ -326,6 +326,32 @@ pub async fn publish(
     limits: &crate::storage_quota::StorageLimits,
 ) -> Result<PublishResult> {
     refuse_reserved_package_name(&info.package_type, &info.name)?;
+    {
+        use crate::text_limits::{check, check_optional, refuse_nul, MAX_LINE_CHARS};
+        check("package name", &info.name, MAX_LINE_CHARS)?;
+        check("package version", &info.version, MAX_LINE_CHARS)?;
+        check_optional(
+            "package semantic version",
+            info.semver.as_deref(),
+            MAX_LINE_CHARS,
+        )?;
+        for (filename, _) in &info.files {
+            check("package file name", filename, MAX_LINE_CHARS)?;
+            refuse_nul("package file name", filename)?;
+        }
+        // Most of it comes out of a manifest inside the upload.
+        for (field, text) in [
+            ("package name", Some(&info.name)),
+            ("package version", Some(&info.version)),
+            ("package semantic version", info.semver.as_ref()),
+            ("package metadata", info.metadata.as_ref()),
+            ("package description", info.description.as_ref()),
+            ("package homepage", info.homepage.as_ref()),
+            ("package repository URL", info.repository_url.as_ref()),
+        ] {
+            refuse_nul(field, text.map_or("", String::as_str))?;
+        }
+    }
     if let Some(tag) = info.npm_dist_tag.as_deref() {
         if info.package_type != package_types::NPM {
             return Err(crate::error::invalid_request(
@@ -345,11 +371,19 @@ pub async fn publish(
                 "RubyGems package metadata is required to determine its platform identity",
             )
         })?;
-        rubygems_platform_from_metadata(metadata).ok_or_else(|| {
+        let platform = rubygems_platform_from_metadata(metadata).ok_or_else(|| {
             crate::error::invalid_request(
                 "RubyGems package metadata does not contain a readable platform identity",
             )
-        })?
+        })?;
+        // JSON spells a NUL `\u0000`, so the metadata passed for clean above.
+        crate::text_limits::refuse_nul("gem platform", &platform)?;
+        crate::text_limits::check(
+            "gem platform",
+            &platform,
+            crate::text_limits::MAX_LINE_CHARS,
+        )?;
+        platform
     } else {
         String::new()
     };

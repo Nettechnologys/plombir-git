@@ -6,7 +6,10 @@
 //! exists: every tombstone an instance accumulated *before* it — a
 //! `<name>.deleted-<id>` sibling left beside a live file, a subtree parked
 //! under `_deleted/` — was made by a build that recorded nothing, so the
-//! startup pass does not see it and never will.
+//! startup pass does not see it and never will. The startup pass adds to them
+//! one kind of its own: a repository whose deletion was never recorded as
+//! committed but whose row is gone. It drops the journal entry and leaves the
+//! bytes for this report, because the row's absence is all it has to go by.
 //!
 //! Walking the disk and deciding is the design that was deliberately not
 //! taken. Without a journal entry, "put these bytes back or destroy them" has
@@ -162,7 +165,7 @@ fn is_deletion_id(text: &str) -> bool {
 /// The split is from the right: a tombstone of a tombstone (a live file that
 /// was itself once staged and put back) keeps the earlier suffix as part of its
 /// live name, and the last one is the one this deletion added.
-fn staged_sibling(file_name: &str) -> Option<(String, Option<String>, &str)> {
+pub(crate) fn staged_sibling(file_name: &str) -> Option<(String, Option<String>, &str)> {
     let (live, tail) = file_name.rsplit_once(DELETED_SUFFIX)?;
     if live.is_empty() {
         return None;

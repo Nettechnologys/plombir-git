@@ -6,6 +6,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::add_column_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -18,28 +20,22 @@ impl MigrationName for Migration {
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         // Add compression column (separate ALTER TABLE for SQLite)
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(LfsObjects::Table)
-                    .add_column(ColumnDef::new(Alias::new("compression")).string().null())
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            LfsObjects::Table,
+            ColumnDef::new(Alias::new("compression")).string().null(),
+        )
+        .await?;
 
         // Add compressed_size column (separate ALTER TABLE for SQLite)
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(LfsObjects::Table)
-                    .add_column(
-                        ColumnDef::new(Alias::new("compressed_size"))
-                            .big_integer()
-                            .null(),
-                    )
-                    .to_owned(),
-            )
-            .await?;
+        add_column_if_absent(
+            manager,
+            LfsObjects::Table,
+            ColumnDef::new(Alias::new("compressed_size"))
+                .big_integer()
+                .null(),
+        )
+        .await?;
 
         tracing::info!("Added compression fields to lfs_objects table");
         Ok(())

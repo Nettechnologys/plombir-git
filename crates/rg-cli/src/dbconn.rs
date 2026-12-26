@@ -16,12 +16,21 @@ use rg_db::DatabaseConnection;
 /// safe for an offline-only SQLite role.
 pub(crate) struct GuardedDatabaseConnection {
     connection: DatabaseConnection,
-    _process_guard: Option<rg_db::sqlite_process_guard::SqliteProcessGuard>,
+    process_guard: Option<rg_db::sqlite_process_guard::SqliteProcessGuard>,
 }
 
 impl GuardedDatabaseConnection {
     pub(crate) fn connection(&self) -> &DatabaseConnection {
         &self.connection
+    }
+
+    /// Whether no other Plombir Git process can be working on this instance.
+    ///
+    /// True for a file-backed SQLite server, whose lease every process that
+    /// writes takes first. A server database has no such lease, and a rolling
+    /// restart really does overlap two processes there.
+    pub(crate) fn excludes_other_processes(&self) -> bool {
+        self.process_guard.is_some()
     }
 }
 
@@ -283,7 +292,7 @@ pub(crate) async fn connect_server_with_timeouts(
         .map_err(|e| annotate_db_open_error(e, db_url))?;
     Ok(GuardedDatabaseConnection {
         connection,
-        _process_guard: process_guard,
+        process_guard,
     })
 }
 
@@ -306,7 +315,7 @@ pub(crate) async fn connect_offline_migration(
         .map_err(|e| annotate_db_open_error(e, db_url))?;
     Ok(GuardedDatabaseConnection {
         connection,
-        _process_guard: process_guard,
+        process_guard,
     })
 }
 
@@ -329,7 +338,7 @@ pub(crate) async fn connect_offline_maintenance(
         .map_err(|e| annotate_db_open_error(e, db_url))?;
     Ok(GuardedDatabaseConnection {
         connection,
-        _process_guard: process_guard,
+        process_guard,
     })
 }
 
@@ -510,6 +519,7 @@ mod tests {
         let server = super::connect_server_with_timeouts(&url, &repo_root, 10, 60, 2)
             .await
             .unwrap();
+        assert!(server.excludes_other_processes());
 
         let message = format!(
             "{:#}",

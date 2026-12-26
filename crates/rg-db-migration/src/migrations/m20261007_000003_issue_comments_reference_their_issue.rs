@@ -61,19 +61,32 @@ pub(super) const REBUILD: RequiredReferenceRebuild = RequiredReferenceRebuild {
         constraint: "fk_issue_comments_issue_id_issues",
     }],
     sqlite_tables: SQLITE_TABLES,
+    before_orphans_go: DETACH,
     cascade_warning: "Running the rebuild without the proven pragma combination would drop \
                       `issue_comments` while `attachments` still cascades from it, and every \
                       attachment uploaded into a comment would go with it.",
 };
 
 /// The comments whose `issue_id` names no issue.
-const ORPHANS: &str =
-    "SELECT c.id FROM issue_comments c WHERE NOT EXISTS (SELECT 1 FROM issues i WHERE i.id = c.issue_id)";
+macro_rules! orphans {
+    () => {
+        "(SELECT c.id FROM issue_comments c \
+          WHERE NOT EXISTS (SELECT 1 FROM issues i WHERE i.id = c.issue_id)) orphans"
+    };
+}
+
+/// Take the attachments off the comments that go, or they cascade with them.
+const DETACH: &str = concat!(
+    "UPDATE attachments SET issue_comment_id = NULL \
+     WHERE issue_comment_id IN (SELECT id FROM ",
+    orphans!(),
+    ")"
+);
 
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        settle_orphans(manager.get_connection()).await?;
+        report_orphans(manager.get_connection()).await?;
         REBUILD.apply(manager, true).await
     }
 
@@ -82,10 +95,10 @@ impl MigrationTrait for Migration {
     }
 }
 
-/// Report the orphans the rebuild is about to remove, and detach the
-/// attachments that would otherwise cascade away with them.
-pub(super) async fn settle_orphans<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
-    let orphans = count(db, &format!("SELECT COUNT(*) FROM ({ORPHANS}) orphans")).await?;
+/// Say what the rebuild is about to remove and detach. It only reads: on SQLite
+/// the changes belong in the commit that records the migration.
+async fn report_orphans<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
+    let orphans = count(db, concat!("SELECT COUNT(*) FROM ", orphans!())).await?;
     if orphans == 0 {
         return Ok(());
     }
@@ -96,13 +109,15 @@ pub(super) async fn settle_orphans<C: ConnectionTrait>(db: &C) -> Result<(), DbE
            AND EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = c.issue_id)",
     )
     .await?;
-    let detached = db
-        .execute_unprepared(&format!(
-            "UPDATE attachments SET issue_comment_id = NULL WHERE issue_comment_id IN \
-             (SELECT id FROM ({ORPHANS}) orphans)"
-        ))
-        .await?
-        .rows_affected();
+    let detached = count(
+        db,
+        concat!(
+            "SELECT COUNT(*) FROM attachments WHERE issue_comment_id IN (SELECT id FROM ",
+            orphans!(),
+            ")"
+        ),
+    )
+    .await?;
     tracing::warn!(
         migration = MIGRATION,
         removed_comments = orphans,

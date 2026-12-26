@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -50,15 +52,13 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_artifacts_job_id")
-                    .table(Artifacts::Table)
-                    .col(Artifacts::JobId)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Artifacts::Table,
+            "idx_artifacts_job_id",
+            Index::create().col(Artifacts::JobId).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }

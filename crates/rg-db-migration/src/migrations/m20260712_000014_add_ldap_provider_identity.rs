@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -21,18 +23,17 @@ impl MigrationTrait for Migration {
                 )
                 .await?;
         }
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("uq_users_ldap_provider_uid")
-                    .table(Users::Table)
-                    .col(Users::LdapProviderId)
-                    .col(Users::LdapUid)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            Users::Table,
+            "uq_users_ldap_provider_uid",
+            Index::create()
+                .col(Users::LdapProviderId)
+                .col(Users::LdapUid)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
         Ok(())
     }
 

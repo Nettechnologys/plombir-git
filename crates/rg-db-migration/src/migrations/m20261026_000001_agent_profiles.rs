@@ -20,6 +20,8 @@
 
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 pub struct Migration;
 
 impl MigrationName for Migration {
@@ -102,17 +104,16 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_agent_profiles_bot_id")
-                    .table(AgentProfiles::Table)
-                    .col(AgentProfiles::BotId)
-                    .unique()
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            AgentProfiles::Table,
+            "idx_agent_profiles_bot_id",
+            Index::create()
+                .col(AgentProfiles::BotId)
+                .unique()
+                .to_owned(),
+        )
+        .await?;
 
         manager
             .create_table(
@@ -157,16 +158,15 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_agent_profile_repositories_repository_id")
-                    .table(AgentProfileRepositories::Table)
-                    .col(AgentProfileRepositories::RepositoryId)
-                    .to_owned(),
-            )
-            .await
+        create_index_if_absent(
+            manager,
+            AgentProfileRepositories::Table,
+            "idx_agent_profile_repositories_repository_id",
+            Index::create()
+                .col(AgentProfileRepositories::RepositoryId)
+                .to_owned(),
+        )
+        .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

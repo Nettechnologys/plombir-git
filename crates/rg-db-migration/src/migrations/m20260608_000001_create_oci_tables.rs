@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use super::resumable::create_index_if_absent;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -50,17 +52,17 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .unique()
-                    .name("idx_oci_repo_namespace")
-                    .table(OciRepository::Table)
-                    .col(OciRepository::RepoId)
-                    .col(OciRepository::Namespace)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            OciRepository::Table,
+            "idx_oci_repo_namespace",
+            Index::create()
+                .unique()
+                .col(OciRepository::RepoId)
+                .col(OciRepository::Namespace)
+                .to_owned(),
+        )
+        .await?;
 
         // 2. OCI manifests — maps tag/digest pairs + manifest JSON content
         manager
@@ -106,30 +108,30 @@ impl MigrationTrait for Migration {
             .await?;
 
         // Digest must be unique per repository (only one manifest per digest)
-        manager
-            .create_index(
-                Index::create()
-                    .unique()
-                    .name("idx_oci_manifest_digest")
-                    .table(OciManifest::Table)
-                    .col(OciManifest::OciRepositoryId)
-                    .col(OciManifest::Digest)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            OciManifest::Table,
+            "idx_oci_manifest_digest",
+            Index::create()
+                .unique()
+                .col(OciManifest::OciRepositoryId)
+                .col(OciManifest::Digest)
+                .to_owned(),
+        )
+        .await?;
 
         // Tag uniqueness per repository
-        manager
-            .create_index(
-                Index::create()
-                    .unique()
-                    .name("idx_oci_manifest_tag")
-                    .table(OciManifest::Table)
-                    .col(OciManifest::OciRepositoryId)
-                    .col(OciManifest::Tag)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            OciManifest::Table,
+            "idx_oci_manifest_tag",
+            Index::create()
+                .unique()
+                .col(OciManifest::OciRepositoryId)
+                .col(OciManifest::Tag)
+                .to_owned(),
+        )
+        .await?;
 
         // 3. OCI blobs — content-addressed layer storage
         manager
@@ -168,17 +170,17 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .unique()
-                    .name("idx_oci_blob_digest")
-                    .table(OciBlob::Table)
-                    .col(OciBlob::OciRepositoryId)
-                    .col(OciBlob::Digest)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            OciBlob::Table,
+            "idx_oci_blob_digest",
+            Index::create()
+                .unique()
+                .col(OciBlob::OciRepositoryId)
+                .col(OciBlob::Digest)
+                .to_owned(),
+        )
+        .await?;
 
         // 4. OCI uploads — tracks in-progress chunked upload sessions
         manager
@@ -221,16 +223,13 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        manager
-            .create_index(
-                Index::create()
-                    .unique()
-                    .name("idx_oci_upload_uuid")
-                    .table(OciUpload::Table)
-                    .col(OciUpload::Uuid)
-                    .to_owned(),
-            )
-            .await?;
+        create_index_if_absent(
+            manager,
+            OciUpload::Table,
+            "idx_oci_upload_uuid",
+            Index::create().unique().col(OciUpload::Uuid).to_owned(),
+        )
+        .await?;
 
         Ok(())
     }
