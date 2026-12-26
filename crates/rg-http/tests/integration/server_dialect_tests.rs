@@ -160,3 +160,129 @@ async fn job_log_pages(base: &str, db: &rg_db::DatabaseConnection, owner: &str) 
         assert_eq!(body["content"], "");
     }
 }
+
+#[tokio::test]
+async fn a_comment_reaches_the_people_in_the_thread() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    comment_notifies_the_thread(&base, "threadowner", "threadmember").await;
+}
+
+/// On MySQL no event in an issue or a pull request was delivered to anyone,
+/// and nobody was subscribed by taking part (card_be2c9392797f).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_comment_reaches_the_people_in_the_thread_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, _db, _dir) = server_app().await;
+    comment_notifies_the_thread(&base, &unique("towner"), &unique("tmember")).await;
+}
+
+/// Ask `url` until `accepts` likes the answer: delivery is detached from the
+/// request that caused it.
+async fn eventually(
+    url: &str,
+    token: &str,
+    what: &str,
+    accepts: impl Fn(&serde_json::Value) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let (status, body) = api(reqwest::Method::GET, url.to_string(), token, None).await;
+        assert_eq!(status, 200, "{body}");
+        if accepts(&body) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what} never arrived: {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn comment_notifies_the_thread(base: &str, owner: &str, member: &str) {
+    let (owner_token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let (member_token, _) = register_full(base, member, &format!("{member}@example.com")).await;
+    create_private_repo(base, &owner_token, "thread").await;
+    let repo = format!("{base}/api/v1/repos/{owner}/thread");
+    let (status, body) = api(
+        reqwest::Method::POST,
+        format!("{repo}/collaborators"),
+        &owner_token,
+        Some(serde_json::json!({ "username": member, "permission": "read" })),
+    )
+    .await;
+    assert!(status == 200 || status == 201, "{status} {body}");
+    let (status, issue) = api(
+        reqwest::Method::POST,
+        format!("{repo}/issues"),
+        &owner_token,
+        Some(serde_json::json!({ "title": "Thread" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{issue}");
+    let thread = format!("{repo}/issues/{}", issue["number"].as_i64().unwrap());
+    let inbox = format!("{base}/api/v1/notifications?per_page=100");
+    let told = |reason: &'static str| {
+        move |body: &serde_json::Value| {
+            body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note["subject_type"] == "issue" && note["reason"] == reason)
+        }
+    };
+    let subscribed_as = |reason: &'static str| {
+        move |body: &serde_json::Value| body["subscribed"] == true && body["reason"] == reason
+    };
+    let subscription = format!("{thread}/subscription");
+    eventually(
+        &subscription,
+        &owner_token,
+        "the author's subscription",
+        subscribed_as("author"),
+    )
+    .await;
+
+    // The member comments: the author, who follows the issue, is told, and the
+    // member follows it from here on.
+    let (status, body) = api(
+        reqwest::Method::POST,
+        format!("{thread}/comments"),
+        &member_token,
+        Some(serde_json::json!({ "body": "I can reproduce" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    eventually(
+        &inbox,
+        &owner_token,
+        "the author's notification",
+        told("participating"),
+    )
+    .await;
+    eventually(
+        &subscription,
+        &member_token,
+        "the commenter's subscription",
+        subscribed_as("commented"),
+    )
+    .await;
+
+    // The author answers and names the member.
+    let (status, body) = api(
+        reqwest::Method::POST,
+        format!("{thread}/comments"),
+        &owner_token,
+        Some(serde_json::json!({ "body": format!("Thanks @{member}") })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    eventually(
+        &inbox,
+        &member_token,
+        "the commenter's notification",
+        told("mention"),
+    )
+    .await;
+}

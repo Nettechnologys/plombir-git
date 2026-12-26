@@ -7,11 +7,13 @@
 //! file.
 
 use rg_db::entities::repository;
-use rg_db::ops::pipeline_ops;
+use rg_db::ops::oci_ops::{self, ManifestInsertOutcome};
+use rg_db::ops::{pipeline_ops, thread_subscription_ops};
 use rg_db::sea_orm::{DatabaseConnection, NotSet, Set};
 
 struct Fixture {
     db: DatabaseConnection,
+    user_id: i64,
     repo_id: i64,
     /// Holds the SQLite file for the test's lifetime; `None` on a server.
     _dir: Option<tempfile::TempDir>,
@@ -68,6 +70,7 @@ async fn fixture() -> Fixture {
     .expect("create the repository the rows hang off");
     Fixture {
         db,
+        user_id: user.id,
         repo_id: repo.id,
         _dir: dir,
     }
@@ -132,5 +135,91 @@ async fn a_job_log_is_read_in_pages_on_every_backend() {
     // page, not a number the backend's `substr` has no overload for.
     for offset in [18, i64::from(i32::MAX), 1 << 40, i64::MAX - 1] {
         assert_eq!(page(offset, 262_144).await, (String::new(), 18));
+    }
+}
+
+/// Taking part subscribes an account once and never overrules what is already
+/// there. MySQL has no `DO NOTHING` and refused the statement, so there nobody
+/// followed a thread and no event in one was delivered (card_be2c9392797f).
+#[tokio::test]
+async fn taking_part_in_a_thread_keeps_the_first_row_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    // The account is this test's own, so the subject id needs no issue behind
+    // it to keep the key apart from other runs.
+    let (kind, subject) = ("issue", fixture.repo_id);
+    let take_part = |reason: &'static str| async move {
+        thread_subscription_ops::subscribe_if_absent(
+            db,
+            fixture.user_id,
+            fixture.repo_id,
+            kind,
+            subject,
+            reason,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("subscribe as {reason}: {error:#}"));
+        let row = thread_subscription_ops::find(db, fixture.user_id, kind, subject)
+            .await
+            .expect("read the subscription")
+            .expect("the subscription exists");
+        (row.id, row.subscribed, row.reason)
+    };
+
+    let (id, subscribed, reason) = take_part("author").await;
+    assert_eq!((subscribed, reason.as_str()), (true, "author"));
+    assert_eq!(
+        take_part("commented").await,
+        (id, true, "author".to_string()),
+        "a later reason does not replace the first"
+    );
+    assert_eq!(
+        thread_subscription_ops::list_subscribers(db, kind, subject)
+            .await
+            .expect("list subscribers"),
+        [fixture.user_id]
+    );
+
+    thread_subscription_ops::set(db, fixture.user_id, fixture.repo_id, kind, subject, false)
+        .await
+        .expect("unsubscribe");
+    assert_eq!(
+        take_part("commented").await,
+        (id, false, "manual".to_string()),
+        "an explicit unsubscribe survives taking part again"
+    );
+}
+
+/// `insert_digest_manifest` decides by the outcome of an insert that yields to
+/// an existing row. On MySQL that insert is a no-op update of the key, and the
+/// driver counts the matched row as affected, so the outcome has to be asked
+/// of the real server.
+#[tokio::test]
+async fn an_insert_that_yields_says_so_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let namespace = format!("dialects/{}", uuid::Uuid::new_v4().simple());
+    let registry = oci_ops::find_or_create_repo(db, fixture.repo_id, &namespace, fixture.user_id)
+        .await
+        .expect("create an OCI repository");
+    let digest = format!("sha256:{}", "a".repeat(64));
+    for expected in [
+        ManifestInsertOutcome::Inserted,
+        ManifestInsertOutcome::Existing,
+        ManifestInsertOutcome::Existing,
+    ] {
+        let outcome = oci_ops::insert_digest_manifest(
+            db,
+            registry.id,
+            &digest,
+            "application/vnd.oci.image.manifest.v1+json",
+            2,
+            "{}",
+            2,
+            &[],
+        )
+        .await
+        .expect("insert the manifest");
+        assert_eq!(outcome, expected);
     }
 }
