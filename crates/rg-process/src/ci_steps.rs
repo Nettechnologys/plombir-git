@@ -1833,9 +1833,9 @@ impl BuiltInRun {
             let environment = action_environment(run, action, &runtime, carried_env, carried_path);
             let mut failure = None;
             let taken = match &action.does {
+                BuiltIn::Decided { taken, .. } => *taken && !status.failed,
                 // Its `if:` would read the variables that were left out.
                 _ if environment.refused.is_some() => false,
-                BuiltIn::Decided { taken, .. } => *taken && !status.failed,
                 _ => match takes(action, &runtime, &environment.env, status) {
                     Ok(()) => true,
                     Err(NotTaken::Skipped(why)) => {
@@ -1907,11 +1907,13 @@ impl BuiltInRun {
                 BuiltIn::Artifact { name, paths } => Some((filled(name), paths_of(paths))),
                 BuiltIn::Decided { .. } => None,
             };
-            let refused = environment.refused.clone().or_else(|| room.refusal());
-            let with = with.filter(|_| refused.is_none());
-            if let Some(reason) = refused {
-                self.say(action, &format!("did nothing: {reason}"));
+            // A name or a key past what a step may read is none, as one past its
+            // own limit is.
+            if !matches!(action.does, BuiltIn::Decided { .. }) {
+                let refused = environment.refused.clone().or_else(|| room.refusal());
+                failure = refused.or(failure);
             }
+            let with = with.filter(|_| failure.is_none());
             // The server refuses the same before the job starts, unless it takes a
             // step to tell.
             let usable = match (&action.does, &with) {

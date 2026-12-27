@@ -3676,12 +3676,7 @@ async fn what_a_step_reads_of_other_steps_has_a_limit_on_both_runners() {
             } else {
                 "at most 16 MiB"
             };
-            // What an action was to keep is not kept, and the job goes on.
-            let status = match *job {
-                "artifact" | "cache" => "success",
-                _ => "failed",
-            };
-            if ran.jobs[*job].status != status || !log.contains(limit) || log.len() > 100_000 {
+            if ran.jobs[*job].status != "failed" || !log.contains(limit) || log.len() > 100_000 {
                 wrong.push(format!(
                     "{runner}, {job}: {} {} bytes: {}",
                     ran.jobs[*job].status,
