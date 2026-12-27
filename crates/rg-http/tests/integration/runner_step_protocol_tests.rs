@@ -5516,3 +5516,43 @@ jobs:
         );
     }
 }
+
+/// card_e567ae382219: a `concurrency.group` that comes out empty is refused by the
+/// expression it was written as. It was the group `` of every such pipeline of the
+/// repository, and they cancelled one another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_concurrency_group_is_refused_by_its_expression() {
+    const WORKFLOW: &str = r#"
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      target: { type: string }
+concurrency:
+  group: ${{ inputs.target }}
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "deployed ${{ inputs.target }}"
+"#;
+    let ran = run_on("embedded", WORKFLOW).await;
+    let logs = ran.jobs.values().filter_map(|job| job.log.as_deref());
+    let logs = logs.collect::<String>();
+    assert_eq!(ran.pipeline.status, "failed", "{logs}");
+    assert!(
+        logs.contains("ci.yml: concurrency.group `${{ inputs.target }}` is empty in this run"),
+        "{logs}"
+    );
+    assert!(!ran.jobs.contains_key("deploy"), "{logs}");
+
+    let started = Started::Dispatch(&[("target", "staging")]);
+    let ran = run_started_by("embedded", WORKFLOW, started).await;
+    assert!(ran.log("deploy").contains("deployed staging"));
+    assert_eq!(
+        ran.pipeline.concurrency_group.as_deref(),
+        Some("staging"),
+        "a group with a value is kept"
+    );
+}

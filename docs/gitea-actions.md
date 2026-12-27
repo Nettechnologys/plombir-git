@@ -2097,7 +2097,10 @@ jobs:
 
 A dispatch with `staging` and one with `production` run side by side; of two with
 `staging` the second waits for the first. In a run that was not dispatched the input is
-`''`, as on GitHub, so every push shares the group `deploy-`. An input the
+`''`, as on GitHub, so every push shares the group `deploy-`. A group that comes
+out empty altogether — `group: ${{ inputs.environment }}` on a push — is refused,
+as on GitHub, and so is the workflow: `${{ inputs.environment || 'none' }}` gives
+such a run a group of its own. An input the
 workflow does not declare is refused by name, as in `if:`, and so is an input
 value that holds `${{`. A group may compute its value —
 `deploy-${{ inputs.environment || 'staging' }}` — from these names and the

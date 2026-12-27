@@ -819,6 +819,22 @@ async fn resume_pipeline_with_engine(
     Ok(())
 }
 
+/// Why a group that came out empty is refused, as GitHub refuses it: every
+/// pipeline of the repository with such a group would wait for the others or
+/// cancel them, whatever each of them deploys. There is no one job to fail for
+/// it, and running without a group would drop the order the file asks for.
+fn empty_concurrency_group(written: &str) -> String {
+    let what = if written.trim().is_empty() {
+        "concurrency.group is empty".to_owned()
+    } else {
+        format!("concurrency.group `{written}` is empty in this run")
+    };
+    format!(
+        "{what}, and a group has to have a name. Give the expression another value for such a run, \
+         as in `${{{{ inputs.NAME || 'none' }}}}`, or put a text beside it"
+    )
+}
+
 /// The group this trigger serializes on, refusing one that is not fully
 /// resolved.
 ///
@@ -849,6 +865,11 @@ fn resolved_concurrency_group(
              ${{{{ github.event.inputs.NAME }}}}, ${{{{ vars.NAME }}}} — and ${{{{ ref }}}} / \
              ${{{{ branch }}}} in .plombir-git-ci.yml. Left unresolved it is one literal group shared by every ref of \
              this repository."
+        )));
+    }
+    if group.trim().is_empty() {
+        return Err(rg_core::error::invalid_request(empty_concurrency_group(
+            &concurrency.group,
         )));
     }
     // Checked once resolved: `${{ github.ref }}` grows with the branch name.
@@ -5648,6 +5669,8 @@ fn try_read_gitea_workflows(
                 rg_core::error::invalid_request(format!("invalid inputs for {dir}/{name}: {e:#}"))
             })?;
         }
+        let written_group = workflow.concurrency.as_ref();
+        let written_group = written_group.map(|concurrency| concurrency.group.clone());
         // Before the reusable workflows are expanded: each of those reads its
         // own `inputs.*` as it is expanded, not this file's.
         workflow.resolve_condition_inputs().map_err(|reason| {
@@ -5746,6 +5769,13 @@ fn try_read_gitea_workflows(
                 .unwrap_or_else(|| workflow_prefix(&name).to_string());
             concurrency.group =
                 gitea_actions::expand_concurrency_group(&concurrency.group, &ctx, &label, &budget);
+            within_budget()?;
+            if concurrency.group.trim().is_empty() {
+                let reason = empty_concurrency_group(&written_group.unwrap_or_default());
+                return Err(rg_core::error::invalid_request(format!(
+                    "unsupported workflow {dir}/{name}: {reason}"
+                )));
+            }
             declared_concurrency.push((name.clone(), concurrency));
         }
 
