@@ -3140,6 +3140,67 @@ async fn keep_attempt_log(db: &impl ConnectionTrait, job: &pipeline_job::Model) 
     Ok(())
 }
 
+/// Whether waiting `job` may have the log of an attempt that nobody closed.
+fn may_have_an_open_log(job: &pipeline_job::Model) -> bool {
+    job.status == "pending" && job.attempt > 0 && job.log_kept == 0 && job.started_at.is_some()
+}
+
+/// Close what an interrupted attempt of a waiting job left in its log, before the
+/// job is handed out: the attempt that comes next replaces everything after
+/// `log_kept` when it ends.
+///
+/// [`requeue_job`] does so as it hands a job back. A server of v0.4.6 or older
+/// handed it back without, and left the text to be lost (card_82a14157d5d7). A
+/// job that has not started yet has only notes on why it waits, and those are to
+/// be replaced.
+pub async fn keep_log_of_a_lost_attempt(db: &DatabaseConnection, job_id: i64) -> Result<()> {
+    match get_job(db, job_id).await? {
+        Some(job) if may_have_an_open_log(&job) => {}
+        _ => return Ok(()),
+    }
+    crate::contention::retry_transaction("keep the log of a lost attempt", || async {
+        let tx = db.begin().await.context("db: begin keeping a job's log")?;
+        let kept = async {
+            // Writes first, as `requeue_job` does.
+            let locked = pipeline_job::Entity::update_many()
+                .filter(pipeline_job::Column::Id.eq(job_id))
+                .filter(pipeline_job::Column::Status.eq("pending"))
+                .col_expr(
+                    pipeline_job::Column::LogLength,
+                    Expr::col(pipeline_job::Column::LogLength).add(1),
+                )
+                .exec(&tx)
+                .await
+                .context("db: lock the job whose log is kept")?;
+            if locked.rows_affected != 1 {
+                return Ok(());
+            }
+            let mut job = get_job(&tx, job_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("job {job_id} disappeared under its lock"))?;
+            job.log_length -= 1;
+            set_job_log_length(&tx, job_id, job.log_length).await?;
+            // Another server may have closed it since.
+            if may_have_an_open_log(&job) {
+                keep_attempt_log(&tx, &job).await?;
+                super::pipeline_step_ops::reset_job_steps(&tx, job_id).await?;
+            }
+            Ok(())
+        }
+        .await;
+        match kept {
+            Ok(()) => tx.commit().await.context("db: commit a job's kept log"),
+            Err(error) => {
+                if let Err(rollback) = tx.rollback().await {
+                    tracing::error!(job_id, error = %format!("{rollback:#}"), "keeping a job's log could not be rolled back");
+                }
+                Err(error)
+            }
+        }
+    })
+    .await
+}
+
 /// The lines of a job's live log, to tell which of its steps it shows whole.
 ///
 /// By line and not as one text: the live log has the two streams of a step in
@@ -3575,6 +3636,7 @@ async fn assign_job_with_snapshot(
     runner_id: i64,
     encrypted_snapshot: Option<&str>,
 ) -> Result<bool> {
+    keep_log_of_a_lost_attempt(db, job_id).await?;
     // A variant of a matrix with `max-parallel` is claimed under the graph
     // lock: two pollers that both saw one slot left must not both take it.
     let limited = match get_job(db, job_id).await? {

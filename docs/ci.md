@@ -497,7 +497,8 @@ text of the interrupted attempt where it was, followed by the logs of those step
 the text does not show whole, and a line that says the attempt was interrupted, and the next attempt writes
 after that. All interrupted attempts of one job keep at most 8 MiB together,
 headings included. A log that reaches the limit ends with a line that says so,
-and nothing of a later interrupted attempt is added to it.
+and nothing of a later interrupted attempt is added to it. An attempt that a server
+of v0.4.6 or older put back in the queue before the upgrade is kept in the same way.
 
 The embedded runner never runs a job beside itself. It works on a pipeline
 under a file lock, `<repository root>/.locks/pipeline-<id>.lock`, and whatever

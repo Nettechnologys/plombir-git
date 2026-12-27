@@ -243,6 +243,81 @@ async fn a_live_log_takes_each_piece_once_while_its_attempt_runs_on_every_backen
     }
 }
 
+/// card_82a14157d5d7: a server of v0.4.6 put a job back in the queue and did not
+/// close the log of its attempt. Whoever takes the job next does, once. What a
+/// job that never started has in its log says why it waits, and is replaced.
+#[tokio::test]
+async fn a_claim_keeps_the_log_an_older_server_left_open_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let (runner, _) =
+        runner_ops::register_runner(db, fixture.repo_id, "takes", "[]", None, None, None)
+            .await
+            .expect("register a runner");
+    let pipeline = pipeline_ops::create_pipeline(
+        db,
+        fixture.repo_id,
+        "1111111111111111111111111111111111111111",
+        "refs/heads/main",
+        "push",
+        None,
+    )
+    .await
+    .expect("create a pipeline");
+    let stage = pipeline_ops::create_stage(db, pipeline.id, "build", 0)
+        .await
+        .expect("create a stage");
+    for started in [true, false] {
+        let id = pipeline_ops::create_job(
+            db, stage.id, "build", "true", None, None, None, None, None, None, false, None, None,
+            None,
+        )
+        .await
+        .expect("create a job")
+        .id;
+        if started {
+            let now = chrono::Utc::now().naive_utc();
+            assert!(pipeline_ops::start_job_if_active(db, id, Some(now))
+                .await
+                .expect("start it"));
+        }
+        pipeline_ops::append_job_log(db, id, "wörld 終\n")
+            .await
+            .expect("write into its log");
+        db.execute_unprepared(&format!(
+            "UPDATE pipeline_jobs SET status = 'pending' WHERE id = {id}"
+        ))
+        .await
+        .expect("put it back as v0.4.6 did");
+
+        assert!(pipeline_ops::assign_job(db, id, runner.id)
+            .await
+            .expect("claim it"));
+        assert!(pipeline_ops::start_job_if_active(db, id, None)
+            .await
+            .expect("start it"));
+        let attempt = pipeline_ops::attempt_of_job(db, id).await.expect("ask");
+        let shown = pipeline_ops::stream_job_log(db, id, attempt, 0, "live\n")
+            .await
+            .expect("show a line");
+        assert_eq!(shown, pipeline_ops::LiveLogPiece::Written);
+        pipeline_ops::update_job_log(db, id, "all of it")
+            .await
+            .expect("store the whole log");
+
+        let log = pipeline_ops::get_job_log_slice(db, id, 0, 10_000)
+            .await
+            .expect("read the log")
+            .expect("the job exists")
+            .content
+            .unwrap_or_default();
+        let kept = "wörld 終\n\n[plombir-git] Attempt 1 was interrupted; the job runs again \
+                    from the start.\n";
+        let expected = format!("{}all of it", if started { kept } else { "" });
+        assert_eq!(log, expected, "started: {started}");
+    }
+}
+
 /// W18E-N8: a variant that is canceled because another one failed keeps what it
 /// has shown, with the reason after it, and shows no more. One that has printed
 /// nothing has the reason alone.
