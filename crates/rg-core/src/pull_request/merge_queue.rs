@@ -1242,6 +1242,7 @@ async fn process_entry(
         // wide. Pinning the verified commit makes a moved head a `Conflict`
         // the next pass rebuilds the group on (card_758aa42d9d22).
         Some(&verified_head_sha),
+        None,
         &ci.storage_limits,
         &lock,
     )

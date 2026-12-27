@@ -337,3 +337,58 @@ async fn an_auto_merge_that_was_cut_short_is_made_after_all() {
     assert_eq!(merged.state, "merged");
     assert!(!merged.auto_merge_enabled);
 }
+
+/// An attempt reads the rules and then waits for the objects of the repository.
+/// Whoever calls the auto-merge off by then has called it off.
+#[tokio::test]
+async fn an_auto_merge_called_off_before_its_merge_is_claimed_does_not_take_place() {
+    use rg_core::operation_lock::{self, Subject};
+
+    let f = fixture("calledoff").await;
+    let pr = pull_request(&f).await;
+    rg_core::pull_request::enable_auto_merge(
+        &f.db,
+        &f.owner.username,
+        &f.repo.name,
+        1,
+        MergeStrategy::Merge,
+        f.owner.id,
+        pr.head_sha.as_deref(),
+    )
+    .await
+    .expect("enable auto-merge");
+
+    let objects = operation_lock::take(&f.repo_root, Subject::Objects(f.repo.id))
+        .await
+        .unwrap();
+    let attempt = tokio::spawn({
+        let (db, repo_root) = (f.db.clone(), f.repo_root.clone());
+        async move {
+            rg_core::pull_request::try_waiting_auto_merge(
+                &db,
+                &repo_root,
+                pr.id,
+                &Default::default(),
+            )
+            .await
+        }
+    });
+    // It asks again and again for the objects, with everything read by then.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!attempt.is_finished(), "nothing was waited for");
+    rg_core::pull_request::disable_auto_merge(
+        &f.db,
+        &f.owner.username,
+        &f.repo.name,
+        1,
+        f.owner.id,
+    )
+    .await
+    .expect("call the auto-merge off");
+    drop(objects);
+
+    if let Ok(outcome) = attempt.await.unwrap() {
+        assert_ne!(outcome.status, "merged", "it was called off");
+    }
+    assert_eq!(pull_request(&f).await.state, "open");
+}

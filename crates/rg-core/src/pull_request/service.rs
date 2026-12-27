@@ -5478,6 +5478,7 @@ pub async fn try_auto_merge(
             actor_id,
             strategy,
             pr.head_sha.as_deref(),
+            Some(&pr),
             storage_limits,
             &lock,
         )
@@ -5750,6 +5751,7 @@ pub async fn merge_pr(
         actor_id,
         strategy,
         expected_head_sha,
+        None,
         delivery_tracker,
         storage_limits,
         &lock,
@@ -5759,6 +5761,9 @@ pub async fn merge_pr(
 
 /// [`merge_pr`] for whoever holds `lock`, the one of this merge, already: the
 /// merge queue for as long as it has the entry, an auto-merge for its attempts.
+///
+/// `auto_merge` is the row an auto-merge was read from. One that is called off
+/// before the merge is claimed does not take place.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn merge_pr_holding(
     db: &crate::db::Db,
@@ -5769,6 +5774,7 @@ pub(super) async fn merge_pr_holding(
     actor_id: i64,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    auto_merge: Option<&PullRequest>,
     storage_limits: &crate::storage_quota::StorageLimits,
     lock: &OperationLock,
 ) -> Result<MergeResult> {
@@ -5782,6 +5788,7 @@ pub(super) async fn merge_pr_holding(
         actor_id,
         strategy,
         expected_head_sha,
+        auto_merge,
         None,
         storage_limits,
         lock,
@@ -5800,6 +5807,7 @@ async fn merge_under_lock(
     actor_id: i64,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    auto_merge: Option<&PullRequest>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
     lock: &OperationLock,
@@ -5867,7 +5875,7 @@ async fn merge_under_lock(
     // A merge finds much of what it writes in the repository already, a tree
     // that nothing reached until now among it.
     let objects = crate::repo::objects::keep(repo_root, pr.repo_id).await?;
-    if !pull_request_ops::claim_merge(db, pr.id, strategy.as_str()).await? {
+    if !pull_request_ops::claim_merge(db, pr.id, strategy.as_str(), auto_merge).await? {
         return Err(crate::error::conflict(
             "the pull request changed while its merge began; retry the merge",
         ));

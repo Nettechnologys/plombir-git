@@ -2137,10 +2137,20 @@ async fn exercise_auto_merge_attempt_contract(
             .expect("look whether the auto-merge stands")
     };
     assert!(stands().await);
+    let claim = || async {
+        pull_request_ops::claim_merge(db, pr.id, "merge", Some(&enabled))
+            .await
+            .expect("claim the merge of an auto-merge")
+    };
+    assert!(claim().await);
+    pull_request_ops::restore_merge_claim(db, pr.id)
+        .await
+        .expect("give the claim back");
     assert!(pull_request_ops::clear_auto_merge_attempt(db, &enabled)
         .await
         .unwrap());
     assert!(!stands().await);
+    assert!(!claim().await, "what was called off is not merged");
     assert!(waiting().await.is_empty(), "it was called off");
     let cleared = pull_request_ops::find_by_id(db, pr.id)
         .await

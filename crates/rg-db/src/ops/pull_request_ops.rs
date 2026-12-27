@@ -944,7 +944,16 @@ fn auto_merge_attempt(attempt: &PullRequest) -> Condition {
 ///
 /// `strategy` is written with the claim: whoever finishes the merge of a
 /// process that died has nothing else to learn it from.
-pub async fn claim_merge(db: &DatabaseConnection, pr_id: i64, strategy: &str) -> Result<bool> {
+///
+/// For an auto-merge, `attempt` is the row it was read from, and the claim holds
+/// only while it stands ([`auto_merge_stands`]): much is read between that
+/// question and this write, and whoever calls it off meanwhile has called it off.
+pub async fn claim_merge(
+    db: &DatabaseConnection,
+    pr_id: i64,
+    strategy: &str,
+    attempt: Option<&PullRequest>,
+) -> Result<bool> {
     let result = PrEntity::update_many()
         .col_expr(pull_request::Column::State, Expr::value("merging"))
         .col_expr(pull_request::Column::MergeStrategy, Expr::value(strategy))
@@ -953,6 +962,7 @@ pub async fn claim_merge(db: &DatabaseConnection, pr_id: i64, strategy: &str) ->
             Expr::value(chrono::Utc::now()),
         )
         .filter(pull_request::Column::Id.eq(pr_id))
+        .filter(attempt.map_or_else(Condition::all, auto_merge_attempt))
         .filter(pull_request::Column::State.eq("open"))
         .exec(db)
         .await
@@ -1216,7 +1226,7 @@ mod head_sha_refresh_tests {
             title: Set(title.to_string()),
             ..Default::default()
         };
-        assert!(claim_merge(&db, pr_id, "merge").await.unwrap());
+        assert!(claim_merge(&db, pr_id, "merge", None).await.unwrap());
 
         let closed = ActiveModel {
             state: Set("closed".to_string()),
