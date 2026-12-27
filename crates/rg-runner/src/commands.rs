@@ -1153,8 +1153,14 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             .into_iter()
                             .collect::<Vec<_>>(),
                     );
-                    let mut live_log =
-                        crate::api::LiveLogUpload::new(client, server, runner_id, claimed, token);
+                    let mut live_log = crate::api::LiveLogUpload::new(
+                        client,
+                        server,
+                        runner_id,
+                        claimed,
+                        token,
+                        receiver.job(),
+                    );
                     // What runs the job is on the heap: it is large, and the
                     // futures around it would each hold it on the stack of the
                     // thread that polls them.

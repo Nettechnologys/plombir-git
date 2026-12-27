@@ -98,15 +98,37 @@ impl LivePiece {
     }
 }
 
+/// Whether the job may print more, for a sink that waits for somewhere to send
+/// what it has printed: nobody waits for a live log once the job is over.
+#[derive(Clone)]
+pub struct JobPrints(mpsc::WeakUnboundedSender<LivePiece>);
+
+impl JobPrints {
+    pub fn goes_on(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 /// The other end of a [`LiveOutput`].
 pub struct LiveReceiver {
     receiver: mpsc::UnboundedReceiver<LivePiece>,
+    job: JobPrints,
     waiting: Arc<AtomicUsize>,
     open: Arc<AtomicBool>,
     printed: Printed,
 }
 
 impl LiveReceiver {
+    pub fn job(&self) -> JobPrints {
+        self.job.clone()
+    }
+
+    /// The view was switched off, and what had been offered before is read. Its
+    /// reason is said now: the job may go on for hours.
+    fn fell_behind(&self) -> bool {
+        !self.open.load(Ordering::Relaxed) && self.receiver.is_empty()
+    }
+
     pub async fn recv(&mut self) -> Option<LivePiece> {
         let piece = self.receiver.recv().await;
         self.took(piece)
@@ -141,6 +163,7 @@ impl LiveOutput {
         let waiting = Arc::new(AtomicUsize::new(0));
         let open = Arc::new(AtomicBool::new(true));
         let printed = Printed::default();
+        let job = JobPrints(sender.downgrade());
         (
             Self {
                 sender,
@@ -150,6 +173,7 @@ impl LiveOutput {
             },
             LiveReceiver {
                 receiver,
+                job,
                 waiting,
                 open,
                 printed,
@@ -413,6 +437,9 @@ async fn forward_to_the_end(
             ));
         }
         shown.add(masking.push(&std::mem::take(&mut batch))).await?;
+        if receiver.fell_behind() {
+            break;
+        }
     }
     if !receiver.open.load(Ordering::Relaxed) {
         return Err(Ends::Because(LIVE_LOG_FELL_BEHIND));
@@ -725,6 +752,26 @@ mod tests {
             received += 1;
         }
         assert_eq!(received, fit);
+    }
+
+    /// card_c9fba9c95ece: a view that fell behind says so while the job goes on, and
+    /// not when it ends.
+    #[tokio::test]
+    async fn a_view_that_fell_behind_says_so_at_once() {
+        let (live, receiver) = LiveOutput::channel();
+        while live.is_open() {
+            live.offer(Stream::Stdout, &[b'x'; 1024]);
+        }
+        let mut sink = Collect(Vec::new(), usize::MAX);
+        let mask = LogMask::new(&[]);
+        let shown = forward(receiver, &mask, &mut sink);
+        tokio::time::timeout(FLUSH_INTERVAL * 10, shown)
+            .await
+            .expect("the view waits for the job to end");
+        let last = sink.0.last().unwrap();
+        assert!(last.contains(LIVE_LOG_FELL_BEHIND), "{last}");
+        // The job goes on until here.
+        drop(live);
     }
 
     /// What was taken no longer counts: only what waits is bounded, not what a
