@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::ci_condition::{evaluate_step_condition, StepStatus};
+use crate::ci_condition::{end_of_expression, evaluate_step_condition, StepStatus};
 use crate::job_directory::Directory;
 use crate::job_masks::{mask_log, mask_value};
 use crate::kept_files::{check_artifact, check_cache};
@@ -799,7 +799,7 @@ pub fn takes_an_output(text: &str) -> bool {
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
-        let Some(close) = after.find("}}") else {
+        let Some(close) = end_of_expression(after) else {
             return false;
         };
         if matches!(
@@ -892,16 +892,17 @@ pub fn reads_too_much_of_needs<'a>(
     for text in texts {
         let mut rest = text;
         while let Some(open) = rest.find("${{") {
-            let Some(close) = rest[open..].find("}}") else {
+            let after = &rest[open + 3..];
+            let Some(close) = end_of_expression(after) else {
                 break;
             };
-            let expression = rest[open + 3..open + close].trim();
+            let expression = after[..close].trim();
             if let Some(key) = RuntimeKey::parse(expression) {
                 if !room.takes(expression, runtime.value(&key).len()) {
                     return room.refusal();
                 }
             }
-            rest = &rest[open + close + 2..];
+            rest = &after[close + 2..];
         }
     }
     None
@@ -937,7 +938,7 @@ fn fill_in(
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
-        let Some(close) = after.find("}}") else {
+        let Some(close) = end_of_expression(after) else {
             break;
         };
         out.push_str(&literal(&rest[..open]));

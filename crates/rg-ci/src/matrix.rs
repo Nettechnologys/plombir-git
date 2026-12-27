@@ -57,7 +57,7 @@ impl MatrixExpression {
     /// The expression `text` is and nothing beside it, if it reads only what a
     /// run has when it starts.
     fn parse(text: &str) -> Option<Self> {
-        let inner = crate::gitea_actions::whole_expression(text)?;
+        let inner = rg_process::ci_condition::whole_expression(text)?;
         let written = rg_process::ci_condition::dotted(inner).into_owned();
         crate::gitea_actions::validate_run_expression(&written).ok()?;
         Some(Self {
@@ -339,7 +339,7 @@ impl MatrixSpec {
 /// `${{ fromJSON(needs.<job>.outputs.<name>) }}` and nothing else around it.
 /// GitHub's function names ignore case.
 fn from_json_expression(text: &str) -> Option<NeedsOutput> {
-    let inner = text.trim().strip_prefix("${{")?.strip_suffix("}}")?.trim();
+    let inner = rg_process::ci_condition::whole_expression(text)?;
     let (function, rest) = inner.split_once('(')?;
     if !function.trim().eq_ignore_ascii_case("fromjson") {
         return None;

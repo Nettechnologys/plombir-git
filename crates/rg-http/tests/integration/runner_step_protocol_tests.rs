@@ -5722,7 +5722,8 @@ on:
     inputs:
       note: { type: string }
 concurrency:
-  group: ${{ GitHub.Ref_Name }}-${{ Inputs.note }}
+  # The end of the first expression is not in its text; ${{ is not open here.
+  group: ${{ GitHub['Ref_Name'] || '}}' }}-${{ Inputs.note == '}}' && 'no' || Inputs.note }}
 jobs:
   first:
     if: GitHub.Event_Name == 'workflow_dispatch' && Inputs.note == 'asked'
@@ -5731,13 +5732,13 @@ jobs:
       word: ${{ Steps.say.Outputs.word }}
     steps:
       - id: say
-        run: echo "word=said" >> "$GITHUB_OUTPUT"
+        run: echo "word=said" >> "$GITHUB_OUTPUT"  # {{ Matrix.os }}
   second:
     needs: first
     if: Needs.first.Result == 'success'
     runs-on: ubuntu-latest
     strategy: { matrix: { os: [linux], region: ["${{ Vars.REGION }}"] } }
-    env: { WORD: "${{ Needs.first.Outputs.word }}" }
+    env: { WORD: "${{ Needs.first['Outputs'].word }}", SHAPE: "{{ Matrix.os }}" }
     steps:
       - uses: actions/checkout@v4
       - if: Matrix.os == 'linux' && Vars.REGION == 'eu-west' && Env.WORD == 'said'
@@ -5746,6 +5747,9 @@ jobs:
         run: echo "in braces"
       - env: { SEEN: "${{ Matrix.region }}|${{ Env.WORD }}" }
         run: echo "text [${{ Matrix.os }}|$SEEN|${{ GitHub.Event.Inputs.note }}] Matrix.os"
+      - run: echo "index [${{ GitHub['Ref_Name'] }}|${{ Matrix['os'] }}] $SHAPE {{ GitHub.Ref }}"
+      - if: ${{ Matrix.os != '}}' && Matrix.region == 'eu-west' }}
+        run: echo "braces in quotes"
       - if: "'Matrix.os' == 'matrix.os'"
         run: echo "texts are compared without regard to case"
       - uses: ./greet
@@ -5766,6 +5770,8 @@ jobs:
             "bare names",
             "in braces",
             "text [linux|eu-west|said|asked] Matrix.os",
+            "index [main|linux] {{ Matrix.os }} {{ GitHub.Ref }}",
+            "braces in quotes",
             "texts are compared without regard to case",
             "greeted plain on linux",
         ] {

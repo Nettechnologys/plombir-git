@@ -984,6 +984,23 @@ fn unwrap_expression(input: &str) -> Result<&str> {
     Ok(value)
 }
 
+/// Where the `}}` stands that ends an expression, in the text `after` its `${{`: the
+/// first that is not in a `'…'`, as on GitHub.
+pub fn end_of_expression(after: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    after.as_bytes().windows(2).position(|pair| {
+        in_quotes ^= pair[0] == b'\'';
+        !in_quotes && pair == b"}}"
+    })
+}
+
+/// The inside of the expression `text` is, when there is nothing beside it.
+pub fn whole_expression(text: &str) -> Option<&str> {
+    let after = text.trim().strip_prefix("${{")?;
+    let end = end_of_expression(after)?;
+    (end + 2 == after.len()).then(|| after[..end].trim())
+}
+
 /// `expression` with every index that spells a name — `github['sha']`,
 /// `needs[*].result` — written with a dot, the way everything that looks for
 /// the names of a condition reads them. Text in quotes is left alone, and so is
@@ -1715,6 +1732,14 @@ mod tests {
         ] {
             assert_eq!(with_contexts_in_lower_case(written), expected);
         }
+    }
+
+    /// W20CI-R3: an expression ends where GitHub ends it.
+    #[test]
+    fn an_expression_ends_outside_its_quotes() {
+        assert_eq!(whole_expression(" ${{ '}}' }} "), Some("'}}'"));
+        assert_eq!(whole_expression("${{ a }}-${{ b }}"), None);
+        assert_eq!(whole_expression("${{ a }} b }}"), None);
     }
 
     /// `&&` and `||` give back an operand, as on GitHub — the default of

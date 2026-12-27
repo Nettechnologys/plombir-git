@@ -36,6 +36,7 @@ use anyhow::Context as _;
 use serde::Deserialize;
 
 use crate::budget::Budget;
+use crate::condition::end_of_expression;
 use crate::gitea_actions::{GiteaStep, GiteaWorkflow};
 
 /// The forge `uses: owner/repo@ref` is fetched from when the instance does not
@@ -475,8 +476,8 @@ struct NodeRuns {
 const NODE_RUNTIMES: &[&str] = &["node12", "node16", "node20", "node24"];
 
 fn parse_manifest(label: &str, manifest: &str) -> Result<ParsedAction, String> {
-    let manifest = crate::gitea_actions::with_contexts_in_lower_case(manifest);
-    let manifest: ActionManifest = rg_core::yaml::from_str(&manifest)
+    let spell = crate::gitea_actions::with_names_spelled_one_way;
+    let manifest: ActionManifest = rg_core::yaml::from_str_spelled(manifest, spell)
         .map_err(|error| format!("action {label}: action.yml: {error:#}"))?;
     let using = manifest
         .runs
@@ -1420,7 +1421,7 @@ fn map_groups(
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
-        let Some(close) = after.find("}}") else {
+        let Some(close) = end_of_expression(after) else {
             break;
         };
         out.push_str(&rest[..open]);

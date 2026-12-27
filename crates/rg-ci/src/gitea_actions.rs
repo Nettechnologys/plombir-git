@@ -23,6 +23,7 @@
 
 use crate::budget::Budget;
 use anyhow::{Context, Result};
+use rg_process::ci_condition::{end_of_expression, whole_expression};
 use rg_process::ci_steps::{is_a_mark, named};
 use rg_process::step_text::{given_in, GIVEN};
 use rg_process::step_text::{EnvReads, TextPiece};
@@ -702,12 +703,6 @@ pub(crate) struct RunValues<'a> {
     pub(crate) github: HashMap<String, String>,
 }
 
-/// The expression `text` is, when there is nothing beside it.
-pub(crate) fn whole_expression(text: &str) -> Option<&str> {
-    let inner = text.trim().strip_prefix("${{")?.strip_suffix("}}")?;
-    (!inner.contains("${{")).then(|| inner.trim())
-}
-
 /// Accept an expression the server evaluates as it reads a workflow: one over
 /// `inputs.*`, `github.event.inputs.*`, `vars.*` and `github.*`. `Err` says what
 /// else it reads, or what is wrong with it.
@@ -859,7 +854,7 @@ fn evaluated_input(
             let mut rest = text;
             while let Some(open) = rest.find("${{") {
                 let after = &rest[open + 3..];
-                let Some(close) = after.find("}}") else {
+                let Some(close) = end_of_expression(after) else {
                     return Err("`${{` has no `}}`".into());
                 };
                 let expression = after[..close].trim();
@@ -1652,7 +1647,7 @@ fn expression_keys(text: &str) -> Vec<String> {
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
-        let Some(close) = after.find("}}") else {
+        let Some(close) = end_of_expression(after) else {
             break;
         };
         keys.push(after[..close].trim().to_string());
@@ -1827,7 +1822,7 @@ fn workflow_expressions(input: &str) -> Vec<String> {
     let mut rest = input;
     while let Some(open) = rest.find("${{") {
         let after_open = &rest[open + 3..];
-        let Some(close) = after_open.find("}}") else {
+        let Some(close) = end_of_expression(after_open) else {
             expressions.push("<missing closing `}}`>".into());
             break;
         };
@@ -1879,7 +1874,7 @@ pub(crate) fn compile_action_template(input: &str) -> Option<ActionTemplate> {
             parts.push(ActionTemplatePart::Literal(rest[..open].to_owned()));
         }
         let after_open = &rest[open + 3..];
-        let Some(close) = after_open.find("}}") else {
+        let Some(close) = end_of_expression(after_open) else {
             parts.push(ActionTemplatePart::Expression(
                 ActionExpression::Unsupported("<missing closing `}}`>".into()),
             ));
@@ -2946,38 +2941,40 @@ fn validate_job_runs_on(raw: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-/// `yaml` with `${{ Matrix.os }}` as `${{ matrix.os }}` in every field there is, as
-/// long as it was: the place of a mistake stays the one it has in the file. An
-/// `if:` may do without the braces, and is read so by [`deserialize_condition`].
-pub(crate) fn with_contexts_in_lower_case(yaml: &str) -> String {
-    let mut out = String::with_capacity(yaml.len());
-    let mut rest = yaml;
-    while let Some(close) = rest.find("}}") {
-        let (before, after) = rest.split_at(close);
-        match before.rfind("${{") {
-            Some(open) => {
-                let (text, expression) = before.split_at(open);
-                out.push_str(text);
-                out.push_str(&crate::condition::with_contexts_in_lower_case(expression));
-            }
-            None => out.push_str(before),
-        }
+/// `text` with the names in its expressions spelled one way: `${{ GitHub['Ref_Name'] }}`
+/// is `${{ github.ref_name }}` to everything that looks for what a text reads. What
+/// stands beside the expressions is left alone.
+pub(crate) fn with_names_spelled_one_way(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("${{") {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("${{") {
+        let (before, after) = rest.split_at(open + 3);
+        let Some(end) = end_of_expression(after) else {
+            break;
+        };
+        out.push_str(before);
+        out.push_str(&crate::condition::with_contexts_in_lower_case(
+            &crate::condition::dotted(&after[..end]),
+        ));
         out.push_str("}}");
-        rest = &after[2..];
+        rest = &after[end + 2..];
     }
     out.push_str(rest);
-    out
+    out.into()
 }
 
 impl GiteaWorkflow {
     /// Parse a Gitea Actions workflow YAML string.
     pub fn parse(yaml: &str) -> Result<Self> {
-        let yaml = &with_contexts_in_lower_case(yaml);
-        let raw: serde_json::Value = rg_core::yaml::from_str(yaml)?;
+        let spell = with_names_spelled_one_way;
+        let raw: serde_json::Value = rg_core::yaml::from_str_spelled(yaml, spell)?;
         validate_job_runs_on(&raw)?;
         validate_job_environments(&raw)?;
         validate_job_strategies(&raw)?;
-        let wf: GiteaWorkflow = rg_core::yaml::from_str(yaml)?;
+        let wf: GiteaWorkflow = rg_core::yaml::from_str_spelled(yaml, spell)?;
         Ok(wf)
     }
 
@@ -5236,14 +5233,15 @@ fn call_outputs(
         let mut pieces = Vec::new();
         let mut rest = value.as_str();
         while let Some(open) = rest.find("${{") {
-            let Some(close) = rest[open..].find("}}") else {
+            let after = &rest[open + 3..];
+            let Some(close) = end_of_expression(after) else {
                 return Err(format!("{at}: `${{{{` has no `}}}}`"));
             };
-            let expression = rest[open + 3..open + close].trim();
+            let expression = after[..close].trim();
             if open > 0 {
                 pieces.push(CallText::Text(rest[..open].to_owned()));
             }
-            rest = &rest[open + close + 2..];
+            rest = &after[close + 2..];
             // Spelled as `needs.*`, and of the same shape.
             let key = expression
                 .strip_prefix("jobs.")
@@ -6231,7 +6229,7 @@ fn expand_expressions(template: &str, lookup: impl Fn(&str) -> Option<String>) -
     let mut rest = template;
     while let Some(open) = rest.find("${{") {
         let after_open = &rest[open + 3..];
-        let Some(close) = after_open.find("}}") else {
+        let Some(close) = end_of_expression(after_open) else {
             break;
         };
         let key = after_open[..close].trim();
@@ -6320,7 +6318,7 @@ fn map_expression_groups(
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
-        let Some(close) = after.find("}}") else {
+        let Some(close) = end_of_expression(after) else {
             break;
         };
         out.push_str(&rest[..open]);
@@ -7441,7 +7439,7 @@ impl<'a> JobEnv<'a> {
         let mut rest = text;
         while let Some(open) = rest.find("${{") {
             let after = &rest[open + 3..];
-            let Some(close) = after.find("}}") else {
+            let Some(close) = end_of_expression(after) else {
                 break;
             };
             if open > 0 {
@@ -8010,6 +8008,29 @@ fn action_field_lines(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// W20CI-R3: only what is in an expression is spelled another way, and all of it.
+    #[test]
+    fn the_names_in_the_expressions_of_a_text_are_spelled_one_way() {
+        for (written, expected) in [
+            (
+                "a ${{ GitHub['Ref_Name'] }} b ${{Steps.Build['Outputs'].Ver}} Matrix.OS",
+                "a ${{ github.ref_name }} b ${{steps.Build.outputs.Ver}} Matrix.OS",
+            ),
+            (
+                "${{ Inputs.a == '}}' && Inputs.b }} {{ Matrix.OS }}",
+                "${{ inputs.a == '}}' && inputs.b }} {{ Matrix.OS }}",
+            ),
+            (
+                "${{ 'it''s }} Env.A' }}${{ Env.A }}",
+                "${{ 'it''s }} Env.A' }}${{ env.A }}",
+            ),
+            ("echo ${{ Env.A } }", "echo ${{ Env.A } }"),
+            ("no Env.A here }}", "no Env.A here }}"),
+        ] {
+            assert_eq!(with_names_spelled_one_way(written), expected);
+        }
+    }
 
     /// W10E-N5: a status function is one a condition calls, not one it quotes.
     #[test]

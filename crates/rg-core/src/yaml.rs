@@ -26,8 +26,8 @@
 
 #![allow(clippy::disallowed_methods)] // the one module allowed to call the parser
 
-use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::de::{DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, Visitor};
+use serde::{Deserializer, Serialize};
 use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle};
 use std::borrow::Cow;
 
@@ -76,6 +76,176 @@ fn options() -> serde_saphyr::Options {
 pub fn from_str<T: DeserializeOwned>(input: &str) -> Result<T, YamlError> {
     let input = quote_leading_zero_decimals(input);
     serde_saphyr::from_str_with_options(&input, options()).map_err(|e| YamlError(e.to_string()))
+}
+
+/// [`from_str`] with every text of the document, but for the keys of its mappings,
+/// as `spell` writes it. What is given to `spell` is the value and not the file:
+/// without its quotes, its escapes and the comments around it.
+pub fn from_str_spelled<T: DeserializeOwned>(input: &str, spell: Spell) -> Result<T, YamlError> {
+    let input = quote_leading_zero_decimals(input);
+    serde_saphyr::with_deserializer_from_str_with_options(&input, options(), |inner| {
+        T::deserialize(Spelled { inner, spell })
+    })
+    .map_err(|e| YamlError(e.to_string()))
+}
+
+/// How [`from_str_spelled`] writes a text.
+pub type Spell = fn(&str) -> Cow<'_, str>;
+
+/// A part of a deserializer whose texts go through `spell`.
+struct Spelled<T> {
+    inner: T,
+    spell: Spell,
+}
+
+macro_rules! spelled_deserializer {
+    ($($method:ident($($argument:ident: $type:ty),*))*) => {$(
+        fn $method<V: Visitor<'de>>(
+            self,
+            $($argument: $type,)*
+            visitor: V,
+        ) -> Result<V::Value, D::Error> {
+            let spell = self.spell;
+            self.inner.$method($($argument,)* Spelled { inner: visitor, spell })
+        }
+    )*};
+}
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for Spelled<D> {
+    type Error = D::Error;
+
+    spelled_deserializer! {
+        deserialize_any() deserialize_bool()
+        deserialize_i8() deserialize_i16() deserialize_i32() deserialize_i64() deserialize_i128()
+        deserialize_u8() deserialize_u16() deserialize_u32() deserialize_u64() deserialize_u128()
+        deserialize_f32() deserialize_f64() deserialize_char()
+        deserialize_str() deserialize_string() deserialize_bytes() deserialize_byte_buf()
+        deserialize_option() deserialize_unit()
+        deserialize_unit_struct(name: &'static str)
+        deserialize_newtype_struct(name: &'static str)
+        deserialize_seq()
+        deserialize_tuple(len: usize)
+        deserialize_tuple_struct(name: &'static str, len: usize)
+        deserialize_map()
+        deserialize_struct(name: &'static str, fields: &'static [&'static str])
+        deserialize_enum(name: &'static str, variants: &'static [&'static str])
+        deserialize_identifier() deserialize_ignored_any()
+    }
+
+    fn is_human_readable(&self) -> bool {
+        self.inner.is_human_readable()
+    }
+}
+
+macro_rules! spelled_visitor {
+    ($($method:ident: $type:ty),* $(,)?) => {$(
+        fn $method<E: serde::de::Error>(self, value: $type) -> Result<V::Value, E> {
+            self.inner.$method(value)
+        }
+    )*};
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for Spelled<V> {
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    spelled_visitor! {
+        visit_bool: bool,
+        visit_i64: i64,
+        visit_i128: i128,
+        visit_u64: u64,
+        visit_u128: u128,
+        visit_f64: f64,
+        visit_char: char,
+        visit_bytes: &[u8],
+        visit_byte_buf: Vec<u8>,
+    }
+
+    /// The other two texts, borrowed and owned, come here by default.
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<V::Value, E> {
+        self.inner.visit_str(&(self.spell)(value))
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<V::Value, E> {
+        self.inner.visit_none()
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<V::Value, E> {
+        self.inner.visit_unit()
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, inner: D) -> Result<V::Value, D::Error> {
+        let spell = self.spell;
+        self.inner.visit_some(Spelled { inner, spell })
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, inner: D) -> Result<V::Value, D::Error> {
+        let spell = self.spell;
+        self.inner.visit_newtype_struct(Spelled { inner, spell })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, inner: A) -> Result<V::Value, A::Error> {
+        let spell = self.spell;
+        self.inner.visit_seq(Spelled { inner, spell })
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, inner: A) -> Result<V::Value, A::Error> {
+        let spell = self.spell;
+        self.inner.visit_map(Spelled { inner, spell })
+    }
+
+    /// The name of a variant is no text of the document's author.
+    fn visit_enum<A: EnumAccess<'de>>(self, inner: A) -> Result<V::Value, A::Error> {
+        self.inner.visit_enum(inner)
+    }
+}
+
+impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Spelled<S> {
+    type Value = S::Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, inner: D) -> Result<S::Value, D::Error> {
+        let spell = self.spell;
+        self.inner.deserialize(Spelled { inner, spell })
+    }
+}
+
+impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Spelled<A> {
+    type Error = A::Error;
+
+    fn next_element_seed<S: DeserializeSeed<'de>>(
+        &mut self,
+        inner: S,
+    ) -> Result<Option<S::Value>, A::Error> {
+        let spell = self.spell;
+        self.inner.next_element_seed(Spelled { inner, spell })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for Spelled<A> {
+    type Error = A::Error;
+
+    fn next_key_seed<S: DeserializeSeed<'de>>(
+        &mut self,
+        key: S,
+    ) -> Result<Option<S::Value>, A::Error> {
+        self.inner.next_key_seed(key)
+    }
+
+    fn next_value_seed<S: DeserializeSeed<'de>>(&mut self, inner: S) -> Result<S::Value, A::Error> {
+        let spell = self.spell;
+        self.inner.next_value_seed(Spelled { inner, spell })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
 }
 
 /// Quote every untagged plain scalar spelled as a decimal with a redundant
@@ -242,6 +412,55 @@ mod tests {
         let tagged: Tagged<Value> = from_str(gemspec).unwrap();
         assert_eq!(tagged.1.as_deref(), Some("!ruby/object:Gem::Specification"));
         assert_eq!(tagged.0["name"], json!("demo"));
+    }
+
+    /// The texts of a document are spelled wherever they stand; its keys, its
+    /// comments and what is no text are as they were, and so is an error's place.
+    #[test]
+    fn a_document_is_read_with_its_texts_spelled_another_way() {
+        let loud = |text: &str| Cow::Owned(text.to_uppercase());
+        let input =
+            "a: x # x\nb: [y, 'it''s', 1.5, true, ~]\nc: {d: \"\\x7a\"}\ne: |\n  two\n  lines\n";
+        assert_eq!(
+            from_str_spelled::<Value>(input, loud).unwrap(),
+            json!({
+                "a": "X",
+                "b": ["Y", "IT'S", 1.5, true, null],
+                "c": {"d": "Z"},
+                "e": "TWO\nLINES\n",
+            })
+        );
+
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(untagged)]
+        enum Either {
+            One(String),
+            Many(Vec<String>),
+        }
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Typed {
+            version: String,
+            either: Option<Either>,
+            list: Either,
+            count: Option<u8>,
+        }
+        let input = "version: 1.10\neither: a\nlist: [b, c]\ncount: 3\n";
+        assert_eq!(
+            from_str_spelled::<Typed>(input, loud).unwrap(),
+            Typed {
+                version: "1.10".into(),
+                either: Some(Either::One("A".into())),
+                list: Either::Many(vec!["B".into(), "C".into()]),
+                count: Some(3),
+            }
+        );
+        let input = "version: a\nlist: b\ncount: many\n";
+        assert_eq!(
+            from_str_spelled::<Typed>(input, |text| text.into())
+                .unwrap_err()
+                .to_string(),
+            from_str::<Typed>(input).unwrap_err().to_string()
+        );
     }
 
     #[test]
