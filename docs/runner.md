@@ -72,7 +72,10 @@ plombir-git-runner run --config ~/.plombir-git/runner.toml
 
 `run` registers on its own when the config file carries no identity yet — which
 needs `--auth-token` / `PLOMBIR_GIT_AUTH_TOKEN` for the same reason. Ordinary
-settings resolve as **CLI arg > config file > built-in default**. The
+settings resolve as **CLI arg > config file > built-in default**. The id and the
+token may also come from the [environment](#environment), which goes between the
+first two; `--token` on the command line can be read by every account of the
+machine. The
 `allow_insecure_http` safety exception is additive: explicit `true` in the file
 or `--allow-insecure-http` enables it. `plombir-git runner` is a deprecated alias
 for `plombir-git-runner run`; it delegates to the same implementation, flag for
@@ -301,7 +304,7 @@ containers_only = false
 | `state_permissions` | config only | Creation policy inherited by workspaces, caches, artifacts and job processes (default `owner-only`; shared-group alternatives: `group-readable`, `group-writable`) |
 | `allow_insecure_http` | `--allow-insecure-http` | Permit credentials on the configured non-loopback `http://` server (default `false`) |
 | `runner_id` | `--runner-id` (`run`) | Identity issued by `register` |
-| `token` | `--token` (`run`) | Runner token issued by `register` |
+| `token` | `--token` (`run`) | Runner token issued by `register`. Prefer this file or the [environment](#environment) to the flag |
 | `repository` | `--repository` | Repository the token may serve, in `owner/name` form; required for registration |
 | `name` | `--name` | Display name (default: system hostname) |
 | `labels` | repeatable `--label` | What a job's `tags:` is matched against — one exact value per flag, a list in the file |
@@ -354,3 +357,8 @@ gets a directory created in its place, and the runner then fails with that path.
 | Variable | Purpose |
 |----------|---------|
 | `PLOMBIR_GIT_AUTH_TOKEN` | Admin JWT for `register`, and for the auto-registration `run` may do — the environment spelling of `--auth-token` |
+| `PLOMBIR_GIT_RUNNER_ID` | Which runner `run` starts as; needs `PLOMBIR_GIT_RUNNER_TOKEN` as well. Read when neither `--runner-id` nor `--token` is given, and used instead of the pair in the config file |
+| `PLOMBIR_GIT_RUNNER_TOKEN` | The token of that runner, which the compose examples pass this way |
+
+A job does not get any of them in its environment. One that runs without a
+container can still read them, and the config file, as the runner's own user.

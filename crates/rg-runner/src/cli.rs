@@ -474,7 +474,7 @@ mod tests {
         }
 
         // Floors, not counts: both shipped compose files carry the `run` block
-        // with three flags each, and docs/runner.md's `register` example names five.
+        // with two flags each, and docs/runner.md's `register` example names five.
         assert!(
             offered >= 3,
             "only {offered} subcommand invocations found across the operator pages — \

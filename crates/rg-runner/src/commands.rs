@@ -16,8 +16,8 @@ use crate::api::{
     JobEnd, JobLiveness,
 };
 use crate::config::{
-    config_not_persisted_warning, load_config, resolve_auth_token, resolve_runner, save_config,
-    ResolvedRunner, RunnerCliArgs, RunnerIdentity,
+    config_not_persisted_warning, identity_of_start, load_config, resolve_auth_token,
+    resolve_runner, save_config, ResolvedRunner, RunnerCliArgs, RunnerIdentity,
 };
 use crate::executor::{
     artifact_of, job_container_name, job_variables, pack_artifact, resolved_artifacts,
@@ -544,6 +544,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
     // degrading to "no config": continuing would re-register the runner under a
     // fresh identity and leave the operator's file quietly ignored.
     let cfg = load_config(&config)?;
+    let (runner_id, token) = identity_of_start(runner_id, token)?;
     let ResolvedRunner {
         server: server_url,
         state_permissions,

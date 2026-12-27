@@ -110,7 +110,8 @@ pub(crate) fn parse_legacy_labels(raw: &str) -> Vec<String> {
 }
 
 /// Apply the documented `CLI arg > config file > built-in default` precedence to
-/// every runner setting that has both a flag and a config key.
+/// every runner setting that has both a flag and a config key. The identity may
+/// come from the environment too, which [`identity_of_start`] puts between the two.
 ///
 /// Extracted as a pure function so the wiring is unit-testable without talking
 /// to a server — the bug this replaces was a missing wire, not a bad value:
@@ -251,6 +252,54 @@ fn resolve_job_limits(
         .and_then(|limits| limits.with_cpus(cpus_from, &cpus))
         .and_then(|limits| limits.with_pids(pids_from, pids))
         .map_err(anyhow::Error::msg)
+}
+
+/// The `(runner_id, token)` pair for [`RunnerCliArgs`]: that of the flags or, with
+/// neither flag given, that of the environment. The command line of a process is
+/// there for every account of the machine to read, its environment is not.
+pub(crate) fn identity_of_start(
+    runner_id: Option<i64>,
+    token: Option<String>,
+) -> Result<(Option<i64>, Option<String>)> {
+    if runner_id.is_some() || token.is_some() {
+        return Ok((runner_id, token));
+    }
+    identity_of_environment(
+        std::env::var("PLOMBIR_GIT_RUNNER_ID").ok(),
+        std::env::var("PLOMBIR_GIT_RUNNER_TOKEN").ok(),
+    )
+}
+
+/// An empty variable is one that is not set: Compose makes one of a `${NAME:-}`.
+fn identity_of_environment(
+    runner_id: Option<String>,
+    token: Option<String>,
+) -> Result<(Option<i64>, Option<String>)> {
+    let said = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    match (said(runner_id), said(token)) {
+        (None, None) => Ok((None, None)),
+        (Some(runner_id), Some(token)) => {
+            let runner_id = runner_id.parse().map_err(|_| {
+                anyhow::anyhow!("PLOMBIR_GIT_RUNNER_ID is `{runner_id}`, which is not a number")
+            })?;
+            Ok((Some(runner_id), Some(token)))
+        }
+        (runner_id, _) => {
+            let (given, missing) = if runner_id.is_some() {
+                ("PLOMBIR_GIT_RUNNER_ID", "PLOMBIR_GIT_RUNNER_TOKEN")
+            } else {
+                ("PLOMBIR_GIT_RUNNER_TOKEN", "PLOMBIR_GIT_RUNNER_ID")
+            };
+            anyhow::bail!(
+                "{given} is set without {missing}: a runner token is good only for the runner it \
+                 was issued to, so set both or neither"
+            )
+        }
+    }
 }
 
 /// Take the `(runner_id, token)` pair out of the config file, if it holds one.
@@ -610,6 +659,30 @@ mod tests {
 
     /// A missing config file is the legitimate "no config yet" case: the runner
     /// falls back to CLI flags and auto-registration, no diagnostics needed.
+    /// card_8bfd960a902f: the environment names a runner as the flags do, whole or
+    /// not at all. That the flags go first is `tests/runner_settings.rs`.
+    #[test]
+    fn the_environment_names_a_runner_whole_or_not_at_all() {
+        let of = |runner_id: &str, token: &str| {
+            super::identity_of_environment(Some(runner_id.into()), Some(token.into()))
+        };
+        assert_eq!(of("7", "secret").unwrap(), (Some(7), Some("secret".into())));
+        assert_eq!(of("", " ").unwrap(), (None, None));
+        assert_eq!(
+            super::identity_of_environment(None, None).unwrap(),
+            (None, None)
+        );
+        for (runner_id, token, missing) in [
+            ("7", "", "PLOMBIR_GIT_RUNNER_TOKEN"),
+            ("", "secret", "PLOMBIR_GIT_RUNNER_ID"),
+            ("seven", "secret", "PLOMBIR_GIT_RUNNER_ID"),
+        ] {
+            let error = of(runner_id, token).unwrap_err().to_string();
+            assert!(error.contains(missing), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
     #[test]
     fn a_missing_config_file_is_a_quiet_none() {
         let dir = tempfile::tempdir().unwrap();

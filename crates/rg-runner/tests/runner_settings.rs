@@ -60,6 +60,10 @@ impl Host {
     }
 
     fn start_runner(&self, arguments: &[&str]) -> Runner {
+        self.start_runner_with(arguments, &[])
+    }
+
+    fn start_runner_with(&self, arguments: &[&str], environment: &[(&str, &str)]) -> Runner {
         let root = self.root.path();
         let path = std::env::var("PATH").unwrap();
         let log = std::fs::File::create(root.join("runner.log")).unwrap();
@@ -71,6 +75,7 @@ impl Host {
             .env("PATH", format!("{}:{path}", root.join("bin").display()))
             .env("HOME", root)
             .env("TMPDIR", root.join("tmp"))
+            .envs(environment.iter().copied())
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);
@@ -252,6 +257,50 @@ fn a_job_without_an_image_runs_on_the_host_by_default() {
     let end: serde_json::Value = serde_json::from_str(&end).unwrap();
     assert_eq!(end["status"], "success", "{end}");
     assert!(host.root.path().join("ran").exists());
+}
+
+/// card_8bfd960a902f: every account of the machine can read the command line of a
+/// process. A runner starts with its id and token in the environment alone, and
+/// its jobs do not find them in theirs. The flags go first, and the config file last.
+#[test]
+fn a_runner_takes_its_identity_from_the_environment() {
+    let environment = [
+        ("PLOMBIR_GIT_RUNNER_ID", "8"),
+        ("PLOMBIR_GIT_RUNNER_TOKEN", "of-the-environment"),
+    ];
+    for (more, flags, asks_as, token) in [
+        (
+            serde_json::json!({ "script": ["env > \"$ROOT/found\""] }),
+            &[][..],
+            "/runners/8/jobs/poll",
+            "of-the-environment",
+        ),
+        (
+            serde_json::json!({ "steps": [{ "name": "one", "run": "env > \"$ROOT/found\"" }] }),
+            &IDENTITY[..4],
+            "/runners/7/jobs/poll",
+            "secret",
+        ),
+    ] {
+        let host = Host::new(job_on_the_host(more));
+        let config = host.root.path().join("runner.toml");
+        std::fs::write(&config, "runner_id = 9\ntoken = \"of-the-file\"\n").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut arguments = flags.to_vec();
+        arguments.extend(["--config", config.to_str().unwrap()]);
+        let runner = host.start_runner_with(&arguments, &environment);
+
+        let head = host.asked_for(asks_as, |asked| asked.head.clone());
+        assert!(head.contains(token), "{head}");
+        let command = std::fs::read(format!("/proc/{}/cmdline", runner.0.id())).unwrap();
+        let command = String::from_utf8_lossy(&command).into_owned();
+        assert!(!command.contains("of-the-environment"), "{command}");
+
+        let end = host.asked_for("/finish", |asked| asked.body.clone());
+        assert!(end.contains("success"), "{end}");
+        let found = std::fs::read_to_string(host.root.path().join("found")).unwrap();
+        assert!(!found.contains("PLOMBIR_GIT_RUNNER"), "{found}");
+    }
 }
 
 /// card_278a118aff5a: a runner that cannot work in the directory of the jobs ends
