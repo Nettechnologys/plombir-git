@@ -142,6 +142,12 @@ This project records user-facing changes here. The format follows
   takes no merge then, and under `fail-fast` such a matrix variant cancels the
   others. A job whose `container.image` comes out empty fails instead of running
   on the runner's host.
+- What a CI step asks to be masked with `::add-mask::` is hidden in every log of
+  the job, wherever in a long output it asked, and so is each line of a value of
+  several lines (`%0A`, `%0D` and `%25` are read as on GitHub). A job may ask
+  for up to 1000 values of 32 KiB together.
+- A long job log is cut where no secret of the job is. Upgrade the external
+  runners right after the server: v0.4.6 cuts wherever the limit falls.
 
 ### Added
 
@@ -168,6 +174,10 @@ This project records user-facing changes here. The format follows
   on, and why not.
 - A CI secret of several lines, such as a private key, can be typed or pasted
   into the form as it is.
+- The output of a step is shown while the step runs, in the log of its job, on
+  the embedded runner and on external ones. It shows at most 8 MiB per attempt,
+  and ends early when the server did not take the piece before, for example
+  after a restart. The whole log is there when the job ends.
 
 ### Changed
 
@@ -445,6 +455,8 @@ This project records user-facing changes here. The format follows
   declared a `number` too; a `string` input is refused, whatever it spells.
 - An older `plombir-git-runner` that cannot run an agent's job is handed the
   next job it can run, instead of `426`.
+- What an issue or a pull request offers to decide waits while the page reads
+  its data again, and one the reader may no longer see leaves the screen.
 
 ### Fixed
 
@@ -890,6 +902,48 @@ This project records user-facing changes here. The format follows
   Markdown, release notes are no longer cut after 200 characters, and task lists
   show their checkboxes. A single line break in them is now a space, as in a
   pull request.
+- A job or a step that runs out of time keeps what it had printed, with the
+  reason at the end of the log. A canceled job of steps keeps its log as well,
+  and so does a matrix variant canceled by `fail-fast`.
+- A job that prints many short lines at once no longer loses its live log.
+- Choosing a step that is running, or was canceled, shows what it has printed so
+  far, without the output of later steps, and the log stays where it is read.
+- A stopping server removes the services of a job that runs on the host, and
+  waits for a Docker that does not answer once, for three seconds at most.
+- An interrupted job goes back to the queue only once its containers are gone;
+  its log says what it waits for.
+- Deleting a job's directory no longer gives up when names in it keep being
+  exchanged, and no longer deletes what is mounted in it. Everything around the
+  mount point goes, and the log names the place.
+- Actions: `matrix.db` and `secrets.MATRIX_DB` are two values in a job that
+  names both, and so are an input and a secret called `INPUT_…`: steps,
+  services, caches and called workflows read each where the workflow names it. A
+  service credential written empty in the file is refused even if the other one
+  is a variable nobody set.
+- Actions: a runner before protocol 10 gets the job's `outputs:` that read
+  `env.*` with the values of the matrix, the inputs and the run in them, not
+  `${NAME}`. A new CI secret cannot have a name that starts with
+  `PLOMBIR_GIT_GIVEN_` or `PLOMBIR_GIT_WRITTEN_`.
+- Git is stopped as soon as the client of an archive or a workspace download is
+  gone.
+- When a cache or an artifact names a directory twice, the later permissions
+  hold.
+- The page of an issue or a pull request stays in place while it reads its data
+  again after an action: the focus, the scroll position and what is being typed
+  are kept.
+- A link to a heading of a wiki page, and the table of contents beside it, move
+  the keyboard focus there too, as does a link to a comment. Headings that mix
+  scripts keep all their letters in the link; links made before still work. The
+  navigation no longer covers the target, nor the sidebar the wiki text on a
+  narrow screen.
+- The timeline of a pull request names every event in the reader's language.
+- The cards of signing in, registering and resetting a password fit a narrow
+  screen, and so do the branch lists of a new pull request. Disabled buttons
+  look disabled everywhere.
+- The button that comments on a line of a diff names the line and the file to a
+  screen reader, and is larger on a touch screen.
+- A file that ends with a line break is no longer counted one line too long, and
+  code is shown in the same fonts on every page.
 
 ## [0.4.6] - 2026-12-25
 

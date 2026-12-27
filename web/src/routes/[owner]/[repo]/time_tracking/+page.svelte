@@ -451,8 +451,11 @@
   /* ── Sidebar ── */
   .issue-sidebar {
     background: var(--bg-secondary); border: 1px solid var(--border);
-    border-radius: var(--radius); overflow: hidden; position: sticky; top: 24px;
+    border-radius: var(--radius); overflow: hidden;
+    position: sticky; top: calc(var(--nav-height) + 8px);
   }
+  /* In one column with the entries it would stay over them. */
+  @media (max-width: 600px) { .issue-sidebar { position: static; } }
   .sidebar-header {
     padding: 10px 14px; border-bottom: 1px solid var(--border);
     background: var(--bg-tertiary);

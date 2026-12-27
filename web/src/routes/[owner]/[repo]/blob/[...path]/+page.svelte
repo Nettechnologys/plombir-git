@@ -1,7 +1,7 @@
 <script lang="ts">
   import { copyToClipboard } from '#lib/clipboard';
   import { goto, replaceState } from '$app/navigation';
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { page } from '$app/state';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import GoToFile from '#lib/components/GoToFile.svelte';
@@ -75,6 +75,10 @@
   let viewsBranch = $state(true);
   const blobRequests = new LatestRepositoryResourceRequestFence<string>();
   let routeGeneration = 0;
+  // Nothing is asked of a page that was left: what it derives is gone.
+  onDestroy(() => {
+    routeGeneration += 1;
+  });
 
   let isMarkdown = $derived(/\.(md|markdown)$/i.test(filePath));
   let lfs = $derived(blobData?.lfs ?? null);
@@ -431,7 +435,10 @@
   }
 
   function getLineNumbers(content: string): { num: number; text: string }[] {
-    return content.split('\n').map((line, i) => ({ num: i + 1, text: line }));
+    const lines = content.split('\n');
+    // The end of the last line does not begin another one.
+    if (lines.length > 1 && lines.at(-1) === '') lines.pop();
+    return lines.map((line, i) => ({ num: i + 1, text: line }));
   }
 
 
@@ -804,7 +811,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
     font-weight: 600;
   }
 
@@ -899,7 +906,7 @@
   .delete-panel p {
     margin: 3px 0 0;
     color: var(--text-muted);
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
   }
 
   .delete-panel label {
@@ -959,7 +966,7 @@
   .line-content {
     padding: 0 16px;
     white-space: pre;
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
   }
 
   .line-number a {

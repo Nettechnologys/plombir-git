@@ -64,11 +64,20 @@ describe('CSS custom properties', () => {
 
 // What a walk through the pages in a browser showed: each of these looked
 // broken without anything failing.
+describe('Code', () => {
+	it('is set in the one list of fonts there is', () => {
+		const own = readdirSync(src, { recursive: true, encoding: 'utf8' })
+			.filter((path: string) => path.endsWith('.svelte'))
+			.filter((path: string) => /font-family:(?!\s*(var\(|inherit))[^;]*monospace/.test(readFileSync(join(src, path), 'utf8')));
+		expect(own).toEqual([]);
+	});
+});
+
 describe('Page styles', () => {
 	const read = (path: string) => readFileSync(join(src, path), 'utf8');
 	/** The declarations of every rule whose selector list has `selector`. */
 	const declarations = (css: string, selector: string) =>
-		[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+		[...css.replace(/^[\s\S]*<style>/, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)]
 			.filter(([, selectors]) =>
 				selectors.replace(/\/\*[\s\S]*?\*\//g, '').split(',').some((one) => one.trim() === selector),
 			)
@@ -84,6 +93,19 @@ describe('Page styles', () => {
 		}
 	});
 
+	it('keep the cards of signing in within a narrow screen', () => {
+		for (const page of ['login', 'register', 'forgot-password', 'verify-email']) {
+			// Centered, a card wider than the screen loses its left edge for good.
+			expect(declarations(read(`routes/${page}/+page.svelte`), '.login-card'), page).toMatch(/width: min\(\d+px, 100%\)/);
+		}
+	});
+
+	it('show that a button with a variant class alone is disabled', () => {
+		expect(read('lib/app.css')).toMatch(
+			/:where\(\.btn-primary, \.btn-secondary, \.btn-outline, \.btn-danger\):where\(:disabled\) \{[^}]*opacity:/,
+		);
+	});
+
 	it('give a button with a variant class alone the look of a button', () => {
 		const shared = read('lib/app.css').match(/:where\(\.btn-primary, \.btn-secondary, \.btn-outline, \.btn-danger\) \{([^}]*)\}/)?.[1];
 		for (const property of ['padding', 'border', 'border-radius', 'font-size']) {
@@ -95,11 +117,16 @@ describe('Page styles', () => {
 	it('show how to comment on a line without a mouse over it', () => {
 		const css = read(pull);
 		expect(declarations(css, '.comment-gutter button:focus-visible')).toMatch(/color: var\(--on-fill\)/);
-		expect(css).toMatch(/@media \(hover: none\) \{\s*\.comment-gutter button \{ color: var\(--accent\); \}/);
+		expect(css).toMatch(/@media \(hover: none\) \{\s*\.comment-gutter button \{ width: 24px; height: 24px; color: var\(--accent\); \}/);
+		// The lines scroll, which cuts off a ring drawn around the first and the last.
+		expect(declarations(css, '.comment-gutter button')).toMatch(/--focus-offset: 0px/);
 	});
 
 	it('keep the branches of a new pull request inside its form', () => {
-		expect(declarations(read('routes/[owner]/[repo]/pulls/+page.svelte'), '.branch-row')).toMatch(/flex-wrap:\s*wrap/);
+		const css = read('routes/[owner]/[repo]/pulls/+page.svelte');
+		expect(declarations(css, '.branch-row')).toMatch(/flex-wrap:\s*wrap/);
+		// A list is as wide as its longest branch, unless it is told otherwise.
+		expect(declarations(css, '.branch-row select')).toMatch(/max-width: 100%/);
 	});
 
 	it('count one changed file in words that fit one', () => {

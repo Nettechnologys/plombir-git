@@ -1098,9 +1098,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         Err(error) => {
                             let log = format!("Invalid cache configuration: {error}");
                             end_job(&log, JobEnd::failed()).await;
-                            if let Err(error) = tokio::fs::remove_dir_all(&workspace).await {
-                                tracing::warn!(job_id = job.job_id, %error, "failed to clean runner workspace");
-                            }
+                            retire_job(job.job_id, &workspace, None).await;
                             return;
                         }
                     };
@@ -1144,7 +1142,26 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     // open network, so it is not run at all.
                     let unconfinable = job.egress.is_some()
                         && (job.steps.is_some() || job.image.is_none() || !job.services.is_empty());
-                    let execution = async {
+                    // The log is shown while the job runs, masked of the job
+                    // token here and of the job's secrets on the server
+                    // (card_e925c7cedd46). The live view ends before the whole
+                    // log is uploaded below.
+                    let (live, receiver) = rg_process::live_log::LiveOutput::channel();
+                    let printed = live.printed();
+                    let job_mask = rg_process::log_mask::LogMask::new(
+                        &polled_job_token(job.variables.as_ref())
+                            .into_iter()
+                            .collect::<Vec<_>>(),
+                    );
+                    let mut live_log =
+                        crate::api::LiveLogUpload::new(client, server, runner_id, claimed, token);
+                    // What runs the job is on the heap: it is large, and the
+                    // futures around it would each hold it on the stack of the
+                    // thread that polls them.
+                    let run = async {
+                        // The live view ends with this block, whichever way the
+                        // job goes.
+                        let live = live;
                         if unconfinable {
                             (
                                 -1,
@@ -1154,8 +1171,6 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     .to_string(),
                             )
                         } else if let Some(steps) = &job.steps {
-                            let mask =
-                                |log: &str| mask_polled_job_token(log, job.variables.as_ref());
                             let mut reporter = HttpStepReporter {
                                 client,
                                 server,
@@ -1185,7 +1200,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 &variables,
                             )
                             .await;
-                            let run = rg_process::ci_steps::run_job_steps(
+                            let run = Box::pin(rg_process::ci_steps::run_job_steps(
                                 steps,
                                 &variables,
                                 &workspace,
@@ -1208,7 +1223,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                         health_timeout: rg_process::ci_services::HEALTH_TIMEOUT,
                                     }
                                 }),
-                                &mask,
+                                &job_mask,
                                 &job.needs,
                                 &job.outputs,
                                 job.secrets.as_ref(),
@@ -1218,56 +1233,48 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     caches: Some(&caches),
                                     cache_was_there,
                                     tool_cache: tool_cache.as_ref().map(|cache| cache.path()),
+                                    live: Some(&live),
+                                    // The server masks with the secrets among
+                                    // the variables; which they are is not said.
+                                    uncut: None,
                                 },
                                 &mut reporter,
-                            )
+                            ))
                             .await;
                             job_outputs = run.outputs;
                             taken = run.taken;
                             (run.exit_code, run.log)
                         } else {
-                            // The log is shown while the job runs, masked of
-                            // the job token here and of the job's secrets on
-                            // the server (card_e925c7cedd46). The live view
-                            // ends before the whole log is uploaded below.
-                            let (live, receiver) = rg_process::live_log::LiveOutput::channel();
-                            let mask = rg_process::log_mask::LogMask::new(
-                                &polled_job_token(job.variables.as_ref())
-                                    .into_iter()
-                                    .collect::<Vec<_>>(),
-                            );
-                            let mut sink = crate::api::LiveLogUpload::new(
-                                client, server, runner_id, claimed, token,
-                            );
-                            let run = async {
-                                held.begun();
-                                let (exit_code, log) = if let Some(img) = &job.image {
-                                    run_job_docker(
-                                        img,
-                                        &script_str,
-                                        &variables,
-                                        &workspace,
-                                        container_name
-                                            .as_deref()
-                                            .expect("docker job has a container name"),
-                                        job_limits,
-                                        live,
-                                        job.egress.as_ref(),
-                                    )
+                            held.begun();
+                            let (exit_code, log) = if let Some(img) = &job.image {
+                                Box::pin(run_job_docker(
+                                    img,
+                                    &script_str,
+                                    &variables,
+                                    &workspace,
+                                    container_name
+                                        .as_deref()
+                                        .expect("docker job has a container name"),
+                                    job_limits,
+                                    live,
+                                    job.egress.as_ref(),
+                                ))
+                                .await
+                            } else {
+                                Box::pin(run_job_local(&script_str, &variables, &workspace, live))
                                     .await
-                                } else {
-                                    run_job_local(&script_str, &variables, &workspace, live).await
-                                };
-                                // The end of the live view still has to be sent.
-                                held.ended(&JobEnd::of(exit_code, Default::default()));
-                                (exit_code, log)
                             };
-                            let (ran, ()) = tokio::join!(
-                                run,
-                                rg_process::live_log::forward(receiver, &mask, &mut sink)
-                            );
-                            ran
+                            // The end of the live view still has to be sent.
+                            held.ended(&JobEnd::of(exit_code, Default::default()));
+                            (exit_code, log)
                         }
+                    };
+                    let execution = async {
+                        let (ran, ()) = tokio::join!(
+                            run,
+                            rg_process::live_log::forward(receiver, &job_mask, &mut live_log)
+                        );
+                        ran
                     };
                     let execution = rg_process::work_lock::WorkLock::new(processes.clone(), ())
                         .scope(rg_process::with_file_held_by_children(
@@ -1294,7 +1301,27 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                         Ordering::Relaxed,
                                     );
                                 }
-                                (-1, rg_process::job_timed_out_message(timeout_seconds))
+                                if let Some(step) = printed.open_step() {
+                                    let log =
+                                        mask_polled_job_token(&step.log, job.variables.as_ref());
+                                    let ended = serde_json::json!({
+                                        "status": "cancelled",
+                                        "conclusion": "cancelled",
+                                        "log": log,
+                                    });
+                                    report_step(
+                                        client,
+                                        server,
+                                        runner_id,
+                                        claimed,
+                                        token,
+                                        step.number,
+                                        &ended,
+                                    )
+                                    .await;
+                                }
+                                let why = rg_process::job_timed_out_message(timeout_seconds);
+                                (-1, printed.log_of_stopped(&why))
                             }
                         }
                     };

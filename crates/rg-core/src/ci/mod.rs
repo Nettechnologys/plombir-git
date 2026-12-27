@@ -192,6 +192,7 @@ pub const PIPELINE_EVENTS: [&str; 5] = [
 pub const AGENT_RUN_EVENT: &str = rg_db::ops::pipeline_ops::AGENT_RUN_TRIGGER;
 
 /// How both runners say a job outran its time limit (`rg_process`).
+pub use rg_process::live_log::{LIVE_LOG_IS_FULL, MAX_LIVE_LOG_BYTES};
 pub use rg_process::{job_timed_out_message, JOB_TIMED_OUT_PREFIX};
 
 /// Whether a job of a pipeline created under `trigger_type` is handed the
@@ -388,10 +389,10 @@ pub async fn needed_jobs(
 /// The runner protocol of the step model, for the HTTP layer that hands jobs
 /// out — see [`rg_process::ci_steps::STEPS_PROTOCOL`].
 pub use rg_process::ci_steps::{
-    reads_too_much_of_needs, takes_an_output, NeededCalls, NeededJob, BUILT_IN_CONDITIONS_PROTOCOL,
-    COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER, EGRESS_PROTOCOL, JS_ACTIONS_PROTOCOL,
-    MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER, SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL,
-    STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
+    is_a_mark, reads_too_much_of_needs, takes_an_output, NeededCalls, NeededJob,
+    BUILT_IN_CONDITIONS_PROTOCOL, COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER, EGRESS_PROTOCOL,
+    JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER, SCOPED_SECRETS_PROTOCOL,
+    SERVICES_PROTOCOL, STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
 };
 
 /// How an external runner names its jobs and their attempts, for the HTTP layer

@@ -13,6 +13,8 @@
     owner: string;
     repo: string;
     sha: string;
+    /** Another value when the page has read its data again: what was reported may have changed. */
+    reads?: number;
   }
 
   interface CommitStatus {
@@ -23,24 +25,32 @@
     target_url?: string | null;
   }
 
-  let { owner, repo, sha }: Props = $props();
+  let { owner, repo, sha, reads = 0 }: Props = $props();
 
   const t = createT();
 
   let statuses = $state<CommitStatus[]>([]);
   let unavailable = $state(false);
   let generation = 0;
+  let shownFor = '';
 
   $effect(() => {
+    void reads;
+    const commit = `${owner}/${repo}/${sha}`;
+    if (commit !== shownFor) {
+      shownFor = commit;
+      statuses = [];
+      unavailable = false;
+    }
     void load(owner, repo, sha, ++generation);
   });
 
   async function load(expectedOwner: string, expectedRepo: string, expectedSha: string, mine: number) {
-    statuses = [];
-    unavailable = false;
     try {
       const listed = await repos.listCommitStatuses(expectedOwner, expectedRepo, expectedSha);
-      if (mine === generation) statuses = listed ?? [];
+      if (mine !== generation) return;
+      statuses = listed ?? [];
+      unavailable = false;
     } catch (err) {
       console.warn('Could not load the statuses of the commit:', err);
       if (mine === generation) unavailable = true;

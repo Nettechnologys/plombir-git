@@ -144,6 +144,43 @@ async fn an_organizations_variables_are_held_to_its_administrators() {
     );
 }
 
+/// W19CS-N4: no secret is made under a name an Actions workflow cannot read. One
+/// stored before is still shown, given a new value and removed: a native job
+/// reads it.
+#[tokio::test]
+async fn a_name_of_the_runners_own_is_no_name_for_a_new_secret() {
+    use reqwest::Method;
+    use sea_orm::ConnectionTrait;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let (owner, _) = register_full(&base, "vars_marks", "vars_marks@example.com").await;
+    create_repo(&base, &owner, "app").await;
+    let secrets = format!("{base}/api/v1/repos/vars_marks/app/actions/secrets");
+    let url = |name: &str| format!("{secrets}/{name}");
+    let value = || Some(serde_json::json!({ "value": "mine" }));
+    for name in ["PLOMBIR_GIT_GIVEN_0_MATRIX_DB", "PLOMBIR_GIT_WRITTEN_FOO"] {
+        let (status, body) = call(Method::PUT, url(name), &owner, value()).await;
+        assert_eq!(status, 400, "{name}: {body}");
+        let (status, body) = call(Method::PUT, url("STORED_BEFORE"), &owner, value()).await;
+        assert_eq!(status, 201, "{body}");
+        db.execute_unprepared(&format!(
+            "UPDATE ci_secrets SET name = '{name}' WHERE name = 'STORED_BEFORE'"
+        ))
+        .await
+        .unwrap();
+        let (status, body) = call(Method::PUT, url(name), &owner, value()).await;
+        assert_eq!(status, 201, "{name}: {body}");
+        let (status, body) = call(Method::GET, secrets.clone(), &owner, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body.as_array().map(Vec::len), Some(1), "{body}");
+        assert_eq!(body[0]["name"], name, "{body}");
+        let (status, body) = call(Method::DELETE, url(name), &owner, None).await;
+        assert_eq!(status, 204, "{name}: {body}");
+    }
+    let (status, body) = call(Method::PUT, url("PLOMBIR_GIT_KEY"), &owner, value()).await;
+    assert_eq!(status, 201, "{body}");
+}
+
 /// card_201c1acaec2e: `PLOMBIR_GIT_DOLLAR` is the runner's own, so neither
 /// store takes it for a new value. One stored before the name was reserved is
 /// still shown and can be removed.

@@ -367,6 +367,9 @@ pub struct PipelineRunner {
     /// `None` for a test or a one-off `rg-cli` command: the pipeline then runs
     /// to its end, exactly as before. See [`PipelineRunner::set_shutdown`].
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+
+    /// Until when a stopping server waits for Docker: [`Self::stop_deadline`].
+    stop_until: std::sync::OnceLock<tokio::time::Instant>,
     /// Executable used for Docker CLI calls.
     ///
     /// Production always uses `docker`; keeping the program on the runner lets
@@ -439,6 +442,7 @@ impl PipelineRunner {
             notifications: crate::CiNotifications::default(),
             runner_labels: rg_core::ci::default_runner_labels(),
             shutdown: None,
+            stop_until: Default::default(),
             docker_program: "docker".into(),
             job_heartbeat_interval: JOB_HEARTBEAT_INTERVAL,
             storage_limits: rg_core::storage_quota::StorageLimits::default(),
@@ -488,6 +492,7 @@ impl PipelineRunner {
             notifications: crate::CiNotifications::default(),
             runner_labels: rg_core::ci::default_runner_labels(),
             shutdown: None,
+            stop_until: Default::default(),
             docker_program: "docker".into(),
             job_heartbeat_interval: JOB_HEARTBEAT_INTERVAL,
             storage_limits: rg_core::storage_quota::StorageLimits::default(),
@@ -623,23 +628,29 @@ impl PipelineRunner {
         job_container_name(job_id, self.runner_id)
     }
 
-    /// Force-remove the container a job ran in.
-    ///
-    /// The Docker client is attached to it, but the container is still not this
-    /// process's child: dropping the Docker *client* leaves daemon-owned work
-    /// running, so it has to be removed by name. Never fails the caller — there
-    /// is nothing left to abort — but the failure is named, because what it
-    /// leaves behind holds CPU, memory and the job's workspace mount.
+    /// Force-remove the container a job ran in, and its services first: they are
+    /// named after it, and their network cannot go while it is still on it —
+    /// `remove_services_of` disconnects it before removing the network.
     async fn remove_job_container(&self, job_id: i64) {
-        let container_name = self.job_container_name(job_id);
-        // Its services first: they are named after it, and their network
-        // cannot go while it is still on it — `remove_services_of`
-        // disconnects it before removing the network.
+        self.remove_job_services(job_id).await;
+        self.remove_only_job_container(job_id).await;
+    }
+
+    async fn remove_job_services(&self, job_id: i64) {
         rg_process::ci_services::remove_services_of(
             self.docker_program.as_os_str(),
-            &container_name,
+            &self.job_container_name(job_id),
         )
         .await;
+    }
+
+    /// The Docker client is attached to the container, but the container is still
+    /// not this process's child: dropping the Docker *client* leaves daemon-owned
+    /// work running, so it has to be removed by name. Never fails the caller —
+    /// there is nothing left to abort — but the failure is named, because what it
+    /// leaves behind holds CPU, memory and the job's workspace mount.
+    async fn remove_only_job_container(&self, job_id: i64) {
+        let container_name = self.job_container_name(job_id);
         let mut command = self.docker_command();
         command
             .args(rg_process::ci_services::REMOVE_CONTAINERS)
@@ -661,6 +672,51 @@ impl PipelineRunner {
                 "`docker rm` did not answer within {CONTAINER_REMOVAL_TIMEOUT:?}; the job's \
                  container may still be running"
             ),
+        }
+    }
+
+    /// Remove everything named after the job's container, its services included.
+    /// Whether all of it is shown to be gone before [`Self::stop_deadline`].
+    async fn containers_are_gone(&self, job_id: i64) -> bool {
+        let owner = [self.job_container_name(job_id)];
+        let removal = async {
+            while let Err(error) = rg_process::ci_services::remove_everything_of(
+                self.docker_program.as_os_str(),
+                &owner,
+                &[],
+            )
+            .await
+            {
+                tracing::debug!(job_id, %error, "the job's containers are still there");
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        };
+        tokio::time::timeout_at(self.stop_deadline(), removal)
+            .await
+            .is_ok()
+    }
+
+    /// Until when this runner waits for Docker once the server is stopping:
+    /// [`CONTAINER_REMOVAL_TIMEOUT`] from the first time it is asked, for all it
+    /// asks of Docker together. The process has been told to go, and has other
+    /// things to end.
+    fn stop_deadline(&self) -> tokio::time::Instant {
+        *self
+            .stop_until
+            .get_or_init(|| tokio::time::Instant::now() + CONTAINER_REMOVAL_TIMEOUT)
+    }
+
+    /// What `asked` of Docker comes to; `None` when the server is stopping and it
+    /// did not end before [`Self::stop_deadline`].
+    async fn unless_stopping<T>(&self, asked: impl std::future::Future<Output = T>) -> Option<T> {
+        let stopping = async {
+            self.shutdown_requested().await;
+            tokio::time::sleep_until(self.stop_deadline()).await;
+        };
+        tokio::select! {
+            biased;
+            answer = asked => Some(answer),
+            () = stopping => None,
         }
     }
 
@@ -713,17 +769,27 @@ impl PipelineRunner {
     /// Give one interrupted job back to the pool.
     ///
     /// Order matters the same way it does on the external runner
-    /// (card_3027b2187d42): the container goes first, while this process still
-    /// knows the job id, and the row goes back only afterwards — the moment it
-    /// reads `pending`, any external runner may claim it, and it must not find
-    /// the previous container still holding the workspace mount.
+    /// (card_3027b2187d42): the containers go first, while this process still
+    /// knows the job id, and the row goes back only once they are shown to be
+    /// gone — the moment it reads `pending`, any external runner may claim it, and
+    /// the job must not run beside what is left of it.
     ///
-    /// Neither half is allowed to fail the stop path. A container that will not
-    /// die still has to be named, and a row that cannot be handed back is not
-    /// lost — it is exactly what the ten-minute stuck-job sweep is for.
+    /// Neither half is allowed to fail the stop path. A job whose containers may
+    /// still be there stays `running`, like that of a server that was killed: the
+    /// next one takes it back, and removes its containers before it runs it.
     async fn hand_job_back(&self, job: &rg_db::entities::pipeline_job::Model) {
-        if job.image.is_some() {
-            self.remove_job_container(job.id).await;
+        let has_services = job.job_context.as_deref().is_some_and(|context| {
+            serde_json::from_str::<rg_process::ci_steps::JobContext>(context)
+                .is_ok_and(|context| !context.services.is_empty())
+        });
+        if (job.image.is_some() || has_services) && !self.containers_are_gone(job.id).await {
+            tracing::warn!(
+                job_id = job.id,
+                pipeline_id = self.pipeline_id,
+                "the containers of an interrupted CI job were not shown to be gone within \
+                 {CONTAINER_REMOVAL_TIMEOUT:?}; the job is not handed back until they are"
+            );
+            return;
         }
         match pipeline_ops::hand_back_active_job(&self.db_write, job.id).await {
             Ok(true) => tracing::info!(
@@ -740,7 +806,7 @@ impl PipelineRunner {
                 job_id = job.id,
                 pipeline_id = self.pipeline_id,
                 error = %format!("{error:#}"),
-                "failed to hand an interrupted CI job back; the stuck-job sweep will reclaim it"
+                "failed to hand an interrupted CI job back; the next runner of the pipeline takes it back"
             ),
         }
     }
@@ -789,6 +855,24 @@ impl PipelineRunner {
             .await
     }
 
+    /// Put the jobs an embedded runner of this pipeline was on when it ended
+    /// without a word back in the queue, for the external runners that go on
+    /// with it: as [`Self::run`] does before it runs them itself, under the
+    /// pipeline's lock and once their containers are gone.
+    pub async fn take_back(&self) -> Result<()> {
+        let Some(lock) = self.wait_for_the_pipeline().await? else {
+            return Ok(());
+        };
+        rg_process::work_lock::WorkLock::new(lock.file(), lock)
+            .scope(Box::pin(async {
+                if self.take_back_interrupted_jobs().await? {
+                    self.remove_workspace().await;
+                }
+                Ok(())
+            }))
+            .await
+    }
+
     /// The pipeline's lock, or nothing when there is no more for this runner to
     /// do: whoever had it finished the pipeline or left it to a person, or the
     /// server is stopping.
@@ -827,18 +911,9 @@ impl PipelineRunner {
     }
 
     async fn run_under_the_lock(&self) -> Result<()> {
-        // A container is no process of anybody's here and holds no lock. Until
-        // the ones of an earlier runner are known to be gone, their workspace
-        // stays and their jobs do not run again.
-        if let Err(error) = self.stop_recorded_containers().await {
-            self.say_what_the_pipeline_waits_for(&format!("{error:#}"))
-                .await;
-            return Err(error.context(
-                "the pipeline was not continued: a container of an earlier run may still be \
-                 working in its workspace",
-            ));
+        if !self.take_back_interrupted_jobs().await? {
+            return Ok(());
         }
-        self.take_back_interrupted_jobs().await?;
         match self.wait_for_concurrency_group().await {
             Turn::Come => {}
             Turn::Over => {
@@ -859,11 +934,16 @@ impl PipelineRunner {
             return Err(error);
         }
         let result = self.run_pipeline().await;
-        if let Err(error) = self.stop_recorded_containers().await {
+        let left = match self.unless_stopping(self.stop_recorded_containers()).await {
+            Some(Ok(_)) => None,
+            Some(Err(error)) => Some(format!("{error:#}")),
+            None => Some("the server is stopping, and Docker does not answer".to_string()),
+        };
+        if let Some(error) = left {
             tracing::warn!(
                 pipeline_id = self.pipeline_id,
                 workspace = %self.workspace_path().display(),
-                error = %format!("{error:#}"),
+                error,
                 "a job container could not be shown to be gone; its workspace was left in place"
             );
             return result;
@@ -1056,28 +1136,73 @@ impl PipelineRunner {
 
     /// Hand back the jobs an earlier embedded runner of this pipeline was on
     /// when it ended without a word. This one holds the lock that runner had, so
-    /// nobody is executing them. A job of a registered runner is that runner's.
-    async fn take_back_interrupted_jobs(&self) -> Result<()> {
+    /// no process of theirs is left.
+    ///
+    /// A container is no process of anybody's here and holds no lock. Until the
+    /// ones of that runner are known to be gone, their workspace stays, and a job
+    /// in the queue could be taken by a registered runner beside them: this is an
+    /// error, the jobs stay as they are, and the log of one says why. `false` when
+    /// the server is stopping before that is known: the next one asks again.
+    async fn take_back_interrupted_jobs(&self) -> Result<bool> {
+        let Some(gone) = self.unless_stopping(self.stop_recorded_containers()).await else {
+            return Ok(false);
+        };
+        if let Err(error) = gone {
+            self.say_what_the_pipeline_waits_for(&format!("{error:#}"))
+                .await;
+            return Err(error.context(
+                "the pipeline was not continued: a container of an earlier run may still be \
+                 working in its workspace",
+            ));
+        }
         for job in pipeline_ops::list_jobs_by_pipeline(&self.db_write, self.pipeline_id).await? {
-            if job.status == "running" && job.runner_id.is_none() {
-                pipeline_ops::hand_back_active_job(&self.db_write, job.id)
+            if pipeline_ops::is_of_the_embedded_runner(&job) {
+                let handed_back = pipeline_ops::hand_back_active_job(&self.db_write, job.id)
                     .await
                     .with_context(|| format!("hand back interrupted CI job {}", job.id))?;
+                if handed_back {
+                    // How this attempt ended. The job is to have another one.
+                    rg_core::metrics_hook::record_ci_job_finished("timeout", None);
+                }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Put `reason` into the log of the first job that waits for it. Said again
-    /// on every try, it replaces itself.
+    /// Put `reason` into the log of the job that waits for it: the one that was
+    /// interrupted, after what it had printed, or the first one in the queue.
+    /// Said again on every try, it is there once.
     async fn say_what_the_pipeline_waits_for(&self, reason: &str) {
         let said = async {
             let jobs =
                 pipeline_ops::list_jobs_by_pipeline(&self.db_write, self.pipeline_id).await?;
+            let notice = format!("{JOB_NOTICE_PREFIX}This job is waiting: {reason}\n");
+            if let Some(job) = jobs
+                .iter()
+                .find(|job| pipeline_ops::is_of_the_embedded_runner(job))
+            {
+                let end = pipeline_ops::get_job_log_slice(&self.db_write, job.id, 0, 0)
+                    .await?
+                    .and_then(|log| log.total_length)
+                    .unwrap_or(0);
+                let from = (end - NOTICE_SEARCH_CHARS).max(job.log_kept);
+                let said_before = pipeline_ops::get_job_log_slice(
+                    &self.db_write,
+                    job.id,
+                    from,
+                    NOTICE_SEARCH_CHARS,
+                )
+                .await?
+                .and_then(|log| log.content)
+                .is_some_and(|log| log.contains(&notice));
+                if said_before {
+                    return Ok(());
+                }
+                return pipeline_ops::append_job_log(&self.db_write, job.id, &notice).await;
+            }
             let Some(job) = jobs.iter().find(|job| job.status == "pending") else {
                 return Ok(());
             };
-            let notice = format!("{JOB_NOTICE_PREFIX}This job is waiting: {reason}\n");
             pipeline_ops::update_job_log(&self.db_write, job.id, &notice).await
         }
         .await;
@@ -1134,7 +1259,11 @@ impl PipelineRunner {
                 record.daemon,
                 match ours {
                     Ok(ours) => format!("talks to {ours}, which is not shown to be the same one"),
-                    Err(error) => format!("gets no answer from Docker ({})", error.trim()),
+                    // The client says much about itself ahead of the reason.
+                    Err(error) => format!(
+                        "gets no answer from Docker ({})",
+                        error.trim().lines().last().unwrap_or_default()
+                    ),
                 },
                 path.display()
             );
@@ -1945,9 +2074,25 @@ impl PipelineRunner {
         }
         // What the job's own actions took between its steps.
         let taken = std::sync::Mutex::new(rg_process::ci_steps::TakenActions::default());
-        let exec_future = async {
+        // The live view of what the job prints (card_e925c7cedd46): masked with
+        // the job's secrets before it reaches the database, and announced to the
+        // job's WebSocket subscribers. It is a preview: the log the job settles
+        // with replaces it, and the last of it is written before that.
+        let (live, receiver) = rg_process::live_log::LiveOutput::channel();
+        let printed = live.printed();
+        let live_mask = rg_core::auth::log_mask::LogMask::new(&secret_values);
+        let mut live_log = EmbeddedLiveLog {
+            db: &self.db_write,
+            job_id,
+            attempt: pipeline_ops::attempt_of_job(&self.db_write, job_id).await?,
+            next: 0,
+            notifier: self.notifications.notifier.as_deref(),
+        };
+        // Each of them on the heap: they are large, and the futures around them
+        // would each hold one on the stack of the thread that polls them.
+        let run = async {
             if let Some(steps) = &steps {
-                self.run_job_steps(
+                Box::pin(self.run_job_steps(
                     job_id,
                     steps,
                     &job_context,
@@ -1956,22 +2101,30 @@ impl PipelineRunner {
                     &secret_values,
                     cache_was_there,
                     &taken,
-                )
+                    live,
+                ))
                 .await
             } else if let Some(img) = image {
-                self.run_job_docker(
+                Box::pin(self.run_job_docker(
                     job_id,
                     script,
                     img,
                     &job_environment,
                     &secret_values,
+                    live,
                     egress.as_ref(),
-                )
+                ))
                 .await
             } else {
-                self.run_job_local(job_id, script, &job_environment, &secret_values)
-                    .await
+                Box::pin(self.run_job_local(script, &job_environment, &secret_values, live)).await
             }
+        };
+        let exec_future = async {
+            let (ran, ()) = tokio::join!(
+                run,
+                rg_process::live_log::forward(receiver, &live_mask, &mut live_log),
+            );
+            ran
         };
         let exec_future = rg_process::container_start::with_start_journal(
             std::sync::Arc::new(self.containers_journal(job_id)),
@@ -1996,7 +2149,11 @@ impl PipelineRunner {
                         }
                         let msg = rg_process::job_timed_out_message(timeout_secs);
                         tracing::warn!(job_id, "{}", msg);
-                        Ok((-1, msg))
+                        if let Some(step) = printed.open_step() {
+                            self.record_stopped_step(job_id, &step, &secret_values)
+                                .await;
+                        }
+                        Ok((-1, printed.log_of_stopped(&msg)))
                     }
                 }
             } else {
@@ -2163,6 +2320,7 @@ impl PipelineRunner {
         secret_values: &[String],
         cache_was_there: bool,
         taken: &std::sync::Mutex<rg_process::ci_steps::TakenActions>,
+        live: rg_process::live_log::LiveOutput,
     ) -> Result<(i32, String)> {
         // What the jobs it needs left — they ran in earlier stages, so their
         // rows are settled by now.
@@ -2197,7 +2355,9 @@ impl PipelineRunner {
             limits: &self.job_limits,
             health_timeout: rg_process::ci_services::HEALTH_TIMEOUT,
         };
-        let mask = |log: &str| rg_core::auth::encryption::mask_values(log, secret_values);
+        let mask = rg_core::auth::log_mask::LogMask::new(secret_values);
+        // This runner knows every secret of the job.
+        let uncut = rg_process::log_cut::Uncut::of_secrets(secret_values);
         let mut reporter = DbStepReporter {
             db: &self.db_write,
             job_id,
@@ -2246,6 +2406,8 @@ impl PipelineRunner {
                 caches: Some(&caches),
                 cache_was_there,
                 tool_cache: tool_cache.as_ref().map(|cache| cache.path()),
+                live: Some(&live),
+                uncut: Some(&uncut),
             },
             &mut reporter,
         );
@@ -2283,16 +2445,38 @@ impl PipelineRunner {
         Ok((exit_code, log))
     }
 
+    /// Record the step a job's time ran out in, with what it had printed.
+    async fn record_stopped_step(
+        &self,
+        job_id: i64,
+        step: &rg_process::printed::OpenStep,
+        secret_values: &[String],
+    ) {
+        let log = rg_core::auth::encryption::mask_values(&step.log, secret_values);
+        DbStepReporter {
+            db: &self.db_write,
+            job_id,
+        }
+        .write(&rg_db::ops::pipeline_step_ops::StepReport {
+            number: i32::try_from(step.number).unwrap_or(i32::MAX),
+            status: "cancelled",
+            conclusion: Some("cancelled"),
+            exit_code: None,
+            log: Some(&log),
+        })
+        .await;
+    }
+
     /// Execute script locally via platform-appropriate shell.
     ///
     /// The process runs with a sanitized environment (standard CI vars + PATH/LANG)
     /// plus CI_JOB_TOKEN for authenticated API access.
     async fn run_job_local(
         &self,
-        job_id: i64,
         script: &str,
         job_environment: &[(String, String)],
         secret_values: &[String],
+        live: rg_process::live_log::LiveOutput,
     ) -> Result<(i32, String)> {
         #[cfg(unix)]
         let mut cmd = {
@@ -2323,9 +2507,11 @@ impl PipelineRunner {
             c
         };
 
+        // This runner knows every secret of the job.
+        let uncut = rg_process::log_cut::Uncut::of_secrets(secret_values);
         let output = rg_process::with_file_held_by_children(
             pipeline_lock_file(),
-            self.output_with_live_log(job_id, &mut cmd, secret_values),
+            rg_process::output_ci_job_in_process_tree_live(&mut cmd, live, uncut),
         )
         .await
         .context("failed to spawn job process")?;
@@ -2333,37 +2519,12 @@ impl PipelineRunner {
         Ok((output.status.code().unwrap_or(-1), output.log()))
     }
 
-    /// Run `command`, writing its output into the job's log while it runs
-    /// (card_e925c7cedd46): masked with the job's secrets before it reaches
-    /// the database, and announced to the job's WebSocket subscribers. The
-    /// live text is a preview — the log the job settles with replaces it —
-    /// and this returns only once the last of it was written, so none lands
-    /// after that log.
-    async fn output_with_live_log(
-        &self,
-        job_id: i64,
-        command: &mut tokio::process::Command,
-        secret_values: &[String],
-    ) -> std::io::Result<rg_process::CappedJobOutput> {
-        let (live, receiver) = rg_process::live_log::LiveOutput::channel();
-        let mask = rg_core::auth::log_mask::LogMask::new(secret_values);
-        let mut sink = EmbeddedLiveLog {
-            db: &self.db_write,
-            job_id,
-            notifier: self.notifications.notifier.as_deref(),
-        };
-        let (output, ()) = tokio::join!(
-            rg_process::output_ci_job_in_process_tree_live(command, live),
-            rg_process::live_log::forward(receiver, &mask, &mut sink),
-        );
-        output
-    }
-
     /// Execute script inside a Docker container.
     ///
     /// Uses a container of the specified image that is removed when it ends.
     /// The repo working directory is mounted as a volume.
     /// If Docker is unavailable, the job **fails** — no silent fallback to local.
+    #[allow(clippy::too_many_arguments)]
     async fn run_job_docker(
         &self,
         job_id: i64,
@@ -2371,6 +2532,7 @@ impl PipelineRunner {
         image: &str,
         job_environment: &[(String, String)],
         secret_values: &[String],
+        live: rg_process::live_log::LiveOutput,
         egress: Option<&rg_process::egress::EgressPolicy>,
     ) -> Result<(i32, String)> {
         let workspace_path = self.workspace_path();
@@ -2471,9 +2633,9 @@ impl PipelineRunner {
             }
         };
         let mut command = prepared.command;
-        let output = self
-            .output_with_live_log(job_id, &mut command, secret_values)
-            .await;
+        let uncut = rg_process::log_cut::Uncut::of_secrets(secret_values);
+        let output =
+            rg_process::output_ci_job_in_process_tree_live(&mut command, live, uncut).await;
         let proxy_stopped = match &egress {
             Some(started) => started.stopped().await,
             None => None,
@@ -3084,28 +3246,47 @@ fn remove_cache_archive(archive: &std::path::Path, why: &str) {
 /// job script's own output.
 const JOB_NOTICE_PREFIX: &str = "[plombir-git] ";
 
+/// How much of the end of an interrupted job's log is read for a notice that was
+/// written there before.
+const NOTICE_SEARCH_CHARS: i64 = 16 * 1024;
+
 /// The embedded runner's live log: straight into the job's log, as streamed
 /// pieces, and on to the hub.
 struct EmbeddedLiveLog<'a> {
     db: &'a sea_orm::DatabaseConnection,
     job_id: i64,
+    attempt: i64,
+    /// The number of the piece it goes on with.
+    next: i64,
     notifier: Option<&'a dyn rg_core::push_hooks::PushNotifier>,
 }
 
 impl rg_process::live_log::LiveSink for EmbeddedLiveLog<'_> {
     async fn send(&mut self, text: String) -> bool {
-        if let Err(error) = pipeline_ops::stream_job_log(self.db, self.job_id, &text).await {
-            tracing::warn!(
-                job_id = self.job_id,
-                error = %format!("{error:#}"),
-                "a live log piece could not be written; the job's log shows when it ends"
-            );
-            return false;
+        let written =
+            pipeline_ops::stream_job_log(self.db, self.job_id, self.attempt, self.next, &text)
+                .await;
+        match written {
+            Ok(pipeline_ops::LiveLogPiece::Refused) => return false,
+            Ok(_) => self.next += 1,
+            Err(error) => {
+                tracing::warn!(
+                    job_id = self.job_id,
+                    error = %format!("{error:#}"),
+                    "a live log piece could not be written; the job's log shows when it ends"
+                );
+                return false;
+            }
         }
         if let Some(notifier) = self.notifier {
             notifier.job_log(self.job_id, &text, false);
         }
         true
+    }
+
+    async fn end(&mut self, why: String) {
+        // All the text that comes here is masked, so nothing is held.
+        self.send(why).await;
     }
 }
 
@@ -3926,11 +4107,7 @@ mod tests {
                 std::fs::write(registered[0].join("locked"), "initializing").unwrap();
             }
 
-            // The next process: `recover_one_pipeline` hands the job back and
-            // resumes the pipeline.
-            rg_db::ops::pipeline_ops::hand_back_active_job(&db, job.id)
-                .await
-                .unwrap();
+            // The next process.
             runner
                 .run()
                 .await
@@ -4104,7 +4281,15 @@ mod tests {
         );
         let job_id = 9_000_001;
         let outcome = runner
-            .run_job_docker(job_id, &script, "alpine:3", &[], &[], Some(&policy))
+            .run_job_docker(
+                job_id,
+                &script,
+                "alpine:3",
+                &[],
+                &[],
+                rg_process::live_log::LiveOutput::channel().0,
+                Some(&policy),
+            )
             .await;
         let _removed = std::process::Command::new("docker")
             .args(["rm", "-f", &target])
@@ -4808,6 +4993,7 @@ mod tests {
                 &[],
                 false,
                 &std::sync::Mutex::default(),
+                rg_process::live_log::LiveOutput::channel().0,
             )
             .await
             .unwrap();
@@ -5173,9 +5359,6 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(job.status, "running");
-        assert!(rg_db::ops::pipeline_ops::hand_back_active_job(&db, job.id)
-            .await
-            .unwrap());
         let mut runner = PipelineRunner::new_local_only(
             db.clone(),
             &temp.path().join("repos"),
@@ -5344,7 +5527,8 @@ mod tests {
     ///
     /// The daemon says it is whatever `daemon` holds, and that it is reached at
     /// what `address` holds. With `silent` there it does not tell who it is, and
-    /// says nothing at all when it is asked once more. When the first container
+    /// says nothing at all when it is asked once more. With `hangs` there it answers
+    /// nothing. When the first container
     /// starts, `record` gets what the runner has written down and `descriptors`
     /// the files the client has open.
     #[cfg(unix)]
@@ -5358,6 +5542,7 @@ mod tests {
             &program,
             r#"#!/bin/sh
 state=$(dirname "$0")
+[ -e "$state/hangs" ] && exec sleep 300
 create() {
   while [ "$1" != --name ]; do shift; done
   echo created >> "$state/created"
@@ -5483,10 +5668,129 @@ esac
         }
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
-        assert!(rg_db::ops::pipeline_ops::hand_back_active_job(&db, job.id)
-            .await
-            .unwrap());
+        let left = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+        assert_eq!(left.status, "running");
         (next, db, job, docker)
+    }
+
+    #[cfg(unix)]
+    async fn whole_log(db: &rg_db::DatabaseConnection, job_id: i64) -> String {
+        pipeline_ops::get_job_log_slice(db, job_id, 0, 100_000)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .unwrap_or_default()
+    }
+
+    /// card_c81ec7f0461d: a job was put back in the queue before its containers
+    /// were known to be gone, and a registered runner could take it beside them.
+    /// It stays where it is, below what it had printed its log says once what it
+    /// waits for, and it is put back when Docker answers: to run here, or for the
+    /// external runners.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_interrupted_job_is_put_back_once_its_containers_are_gone() {
+        for here in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let (next, db, job, docker) =
+                container_that_outlived_its_server(temp.path(), "put-back", "first-host").await;
+            pipeline_ops::append_job_log(&db, job.id, "said before\n")
+                .await
+                .unwrap();
+            let go_on = async || match here {
+                true => next.run().await,
+                false => next.take_back().await,
+            };
+            let calls = || std::fs::read_to_string(docker.join("calls")).unwrap();
+            let read = async || pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+
+            let begun = read().await.attempt;
+            for (daemon, reasons) in [("second-host", 1), ("second-host", 1), ("third-host", 2)] {
+                std::fs::write(docker.join("daemon"), daemon).unwrap();
+                go_on().await.expect_err("nothing shows that it is gone");
+                let left = read().await;
+                assert_eq!((left.status.as_str(), left.attempt), ("running", begun));
+                let log = whole_log(&db, job.id).await;
+                assert!(log.starts_with("said before\n"), "{log}");
+                let said = log.matches("[plombir-git] This job is waiting: ").count();
+                assert_eq!(said, reasons, "{log}");
+                assert!(log.contains(daemon), "{log}");
+            }
+            assert_eq!(calls().lines().count(), 1, "{}", calls());
+
+            std::fs::write(docker.join("daemon"), "first-host").unwrap();
+            go_on().await.unwrap();
+            let kinds = calls();
+            let kinds: Vec<_> = kinds
+                .lines()
+                .filter_map(|call| call.split(' ').next())
+                .collect();
+            assert!(!next.containers_record_path().exists());
+            assert!(!next.workspace_path().exists());
+            let status = read().await.status;
+            if here {
+                assert_eq!(
+                    (kinds, status.as_str()),
+                    (vec!["start", "rm", "start"], "success")
+                );
+            } else {
+                assert_eq!((kinds, status.as_str()), (vec!["start", "rm"], "pending"));
+            }
+            let log = whole_log(&db, job.id).await;
+            assert!(log.starts_with("said before\n"), "{log}");
+        }
+    }
+
+    /// W18L-N5: a server that stops waits for a Docker that does not answer once,
+    /// and only so long: whether a job of it runs, or one is to be taken back. The
+    /// job is left to the next server, and its log is not told of the stop.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_stops_does_not_wait_for_docker_twice() {
+        for runs in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let (stop, stopping) = tokio::sync::watch::channel(false);
+            let (mut runner, db, job, docker) = if runs {
+                let docker = temp.path().join("fake-docker");
+                let program = daemon_that_keeps_containers(&docker);
+                let (mut runner, db, job) =
+                    runner_with_one_job(temp.path(), "hung", "make", Some("fixture:success"), 300)
+                        .await;
+                runner.set_docker_program(&program);
+                (runner, db, job, docker)
+            } else {
+                container_that_outlived_its_server(temp.path(), "hung", "first-host").await
+            };
+            runner.set_shutdown(Some(stopping));
+            let hangs = docker.join("hangs");
+            if !runs {
+                std::fs::write(&hangs, "").unwrap();
+            }
+            let record = runner.containers_record_path();
+            let running = tokio::spawn(async move { runner.run().await });
+            if runs {
+                wait_until("the job's container runs", || docker.join("again").exists()).await;
+                std::fs::write(&hangs, "").unwrap();
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+
+            let begun = std::time::Instant::now();
+            stop.send(true).unwrap();
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(20), running).await;
+            let took = begun.elapsed();
+            ended.expect("the runner goes on asking").unwrap().unwrap();
+            assert!(
+                took < CONTAINER_REMOVAL_TIMEOUT + std::time::Duration::from_millis(1500),
+                "{took:?}"
+            );
+            assert!(record.exists(), "the next server does not know of them");
+            let left = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+            assert_eq!(left.status, "running");
+            let log = whole_log(&db, job.id).await;
+            assert!(!log.contains("This job is waiting"), "{log}");
+        }
     }
 
     /// W5B-R3: a container belongs to the daemon, so it outlives the server
@@ -5520,6 +5824,61 @@ esac
         assert_eq!(finished.status, "success", "{:?}", finished.log);
     }
 
+    /// card_c81ec7f0461d: where jobs run on external runners, one that an embedded
+    /// runner was interrupted in is put back in the queue by a runner that runs
+    /// nothing, once nobody is at work on the pipeline. One of a registered
+    /// runner is left to it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_left_by_an_embedded_runner_is_put_back_for_external_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runner, db, job) =
+            runner_with_one_job(temp.path(), "for-external", "true", None, 60).await;
+        let engine = crate::CiEngine::new();
+        let resume = async || {
+            let params = crate::ResumePipelineParams {
+                db: &db,
+                repo_root: &runner.storage_root,
+                repo_path: &runner.repo_path,
+                repo_id: runner.repo_id,
+                pipeline_id: runner.pipeline_id,
+                docker_enabled: false,
+                external_runners: true,
+                allow_host_runner: false,
+                jwt_secret: None,
+                encryption_key: None,
+                external_url: None,
+            };
+            crate::resume_pipeline_with_engine(params, &engine)
+                .await
+                .unwrap();
+        };
+        let at_work = || rg_core::ci::embedded_runners::has_embedded_runner(runner.pipeline_id);
+        let read = async || pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+
+        resume().await;
+        assert!(!at_work(), "nothing was left of an embedded runner");
+
+        assert!(pipeline_ops::start_job_if_active(&db, job.id, None)
+            .await
+            .unwrap());
+        let held = worked_on_elsewhere(&runner);
+        resume().await;
+        assert!(at_work());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(read().await.status, "running", "somebody is at work on it");
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while at_work() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the runner did not end");
+        let left = read().await;
+        assert_eq!((left.status.as_str(), left.log), ("pending", None));
+    }
+
     /// The container may run under a daemon this server does not talk to — the
     /// other of two hosts on one storage. Nothing here can say it has stopped,
     /// so its job is not run again and its workspace stays.
@@ -5544,7 +5903,7 @@ esac
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(waiting.status, "pending");
+        assert_eq!(waiting.status, "running");
         let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&db, next.pipeline_id)
             .await
             .unwrap()
@@ -6828,6 +7187,8 @@ case "$1" in
     exit 0
     ;;
   ps)
+    # By the name of a job: its container, while it is there.
+    case "$*" in *name=^*) [ -e "$state/container.live" ] && printf '7%063d\n' 0 ;; esac
     exit 0
     ;;
   logs)
@@ -7079,7 +7440,6 @@ esac
             60,
         )
         .await;
-        let container_name = runner.job_container_name(job.id);
         runner.set_docker_program(&fixture.program);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         runner.set_shutdown(Some(shutdown_rx));
@@ -7108,11 +7468,115 @@ esac
             std::fs::read_to_string(fixture.root.join("rm.args"))
                 .unwrap()
                 .trim(),
-            format!("rm -f -v {container_name}")
+            format!("rm -f -v 7{:063}", 0)
         );
         assert_process_stops(fixture.pid("client.pid"), "docker client").await;
         assert_process_stops(fixture.pid("container.pid"), "docker container").await;
         assert!(!fixture.root.join("container.live").exists());
+    }
+
+    /// W18L-R3: a job that prints many short lines writes its row once for each
+    /// piece of its live log, and those are few.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn twenty_thousand_lines_are_few_writes_to_the_jobs_row() {
+        use sea_orm::ConnectionTrait as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let script = "seq 20000 | while read -r n; do echo \"line $n\"; done";
+        let (runner, db, job) =
+            runner_with_one_job(temp.path(), "many-lines", script, None, 120).await;
+        db.execute_unprepared(
+            "CREATE TABLE written (was BIGINT, goes_on BIGINT, length BIGINT); \
+             CREATE TRIGGER count_writes AFTER UPDATE ON pipeline_jobs \
+             WHEN OLD.log_length <> NEW.log_length OR OLD.live_log_next <> NEW.live_log_next \
+             BEGIN INSERT INTO written VALUES \
+               (OLD.live_log_next, NEW.live_log_next, NEW.log_length); END;",
+        )
+        .await
+        .unwrap();
+        runner.run().await.unwrap();
+
+        let writes: Vec<(i64, i64, i64)> = db
+            .query_all(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT was, goes_on, length FROM written ORDER BY rowid",
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let column = |name: &str| row.try_get::<i64>("", name).unwrap();
+                (column("was"), column("goes_on"), column("length"))
+            })
+            .collect();
+        let pieces = writes.len() - 1;
+        assert!((1..=60).contains(&pieces), "{pieces} pieces: {writes:?}");
+        for (number, (was, goes_on, _)) in (0_i64..).zip(&writes[..pieces]) {
+            assert_eq!((*was, *goes_on), (number, number + 1), "{writes:?}");
+        }
+        let printed: usize = (1..=20_000).map(|n| format!("line {n}\n").len()).sum();
+        let printed = i64::try_from(printed).unwrap();
+        assert_eq!(writes[pieces - 1].2, printed, "all of it was shown live");
+        assert_eq!(
+            writes[pieces],
+            (i64::try_from(pieces).unwrap(), -1, printed)
+        );
+        let job = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((job.status.as_str(), job.live_log_next), ("success", -1));
+    }
+
+    /// The services of a job that runs on the host are removed when the server
+    /// stops. A daemon that refuses holds the stop up only so long, and a job whose
+    /// services may still run is not given to another runner (W18L-R4).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_hands_a_job_back_only_once_its_services_are_gone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for (rm, status) in [("exit 1", "running"), (": > \"$0.gone\"", "pending")] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut runner, db, mut job) =
+                runner_with_one_job(temp.path(), "service-shutdown", "sleep 600", None, 60).await;
+            assert!(
+                rg_db::ops::pipeline_ops::start_job_if_active(&db, job.id, None)
+                    .await
+                    .unwrap()
+            );
+            job.job_context = Some(
+                serde_json::json!({"services": [{"key": "db", "image": "fixture:db"}]}).to_string(),
+            );
+            let program = temp.path().join("docker-fixture");
+            std::fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> \"$0.calls\"\n\
+                     case \"$1\" in ps) [ -e \"$0.gone\" ] || echo 0123456789ab ;; rm) {rm} ;; esac\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            runner.set_docker_program(&program);
+
+            let begun = std::time::Instant::now();
+            runner.hand_job_back(&job).await;
+            let took = begun.elapsed();
+            assert!(
+                took < CONTAINER_REMOVAL_TIMEOUT + std::time::Duration::from_millis(1500),
+                "{took:?}"
+            );
+            let calls = std::fs::read_to_string(temp.path().join("docker-fixture.calls")).unwrap();
+            assert!(calls.contains("rm -f -v 0123456789ab"), "{calls}");
+            assert!(!calls.contains("rm -f -v plombir-git-job"), "{calls}");
+            let job = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.status, status, "rm) {rm}");
+        }
     }
 
     /// card_f42b96e48e66: the embedded runner hands an agent run the result
@@ -7482,6 +7946,125 @@ esac
         assert_process_stops(recorded_pid(&child_pid_file), "local shell descendant").await;
     }
 
+    /// card_5d7e93c6948a: what a job printed before its time ran out stays in its
+    /// log, and the reason is the last line of it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_out_of_time_keeps_what_it_printed() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = "echo 'first line said this'; printf 'no newline'; sleep 60";
+        let (runner, db, job) =
+            runner_with_one_job(temp.path(), "timeout-log", script, None, 2).await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), runner.run())
+            .await
+            .expect("the job returns after its timeout")
+            .unwrap();
+        let job = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "failed");
+        assert_eq!(
+            job.log.as_deref(),
+            Some("first line said this\nno newline\nJob timed out after 2 seconds\n")
+        );
+    }
+
+    /// The same for a job of steps: the steps that ended, and the one that did
+    /// not, whose own log has its output too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_of_steps_out_of_time_keeps_what_they_printed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runner, db, job) =
+            runner_with_one_job(temp.path(), "timeout-steps", "true", None, 3).await;
+        let names = ["First".to_string(), "Second".to_string()];
+        let steps = serde_json::json!([
+            {"name": names[0], "run": "echo first step said this", "shell": "sh"},
+            {"name": names[1], "run": "echo second step begins; sleep 60", "shell": "sh"},
+        ]);
+        rg_db::ops::pipeline_step_ops::create_job_steps(&db, job.id, &steps.to_string(), &names)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), runner.run())
+            .await
+            .expect("the job returns after its timeout")
+            .unwrap();
+        let job = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "failed");
+        assert_eq!(
+            job.log.as_deref(),
+            Some(
+                "▶ step 1/2: First — success\nfirst step said this\n\
+                 ▶ step 2/2: Second — cancelled\nsecond step begins\n\
+                 Job timed out after 3 seconds\n"
+            )
+        );
+        let second = rg_db::ops::pipeline_step_ops::find_job_step(&db, job.id, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.status, "cancelled");
+        assert_eq!(second.log.as_deref(), Some("second step begins\n"));
+    }
+
+    /// card_55ccc94b2628: what a step prints is in the job's log while the step
+    /// runs, and stays there when the job is canceled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_output_of_a_step_is_shown_while_it_runs_and_outlives_a_cancel() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut runner, db, job) =
+            runner_with_one_job(temp.path(), "live-steps", "true", None, 300).await;
+        runner.set_job_heartbeat_interval(std::time::Duration::from_millis(200));
+        let pipeline_id = runner.pipeline_id;
+        let names = ["First".to_string(), "Second".to_string()];
+        let steps = serde_json::json!([
+            {"name": names[0], "run": "echo '::add-mask::flamingo'; echo first saw flamingo", "shell": "sh"},
+            {"name": names[1], "run": "echo second sees flamingo; sleep 60", "shell": "sh"},
+        ]);
+        rg_db::ops::pipeline_step_ops::create_job_steps(&db, job.id, &steps.to_string(), &names)
+            .await
+            .unwrap();
+        let log = || async {
+            rg_db::ops::pipeline_ops::get_job_log_slice(&db, job.id, 0, 10_000)
+                .await
+                .unwrap()
+                .unwrap()
+                .content
+                .unwrap_or_default()
+        };
+        let execution = tokio::spawn(async move { runner.run().await });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !log().await.contains("second sees") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the running step shows nothing: {:?}",
+                log().await
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let shown = "▶ step 1/2: First\n::add-mask::***\nfirst saw ***\n\
+                     ▶ step 2/2: Second\nsecond sees ***\n";
+        assert_eq!(log().await, shown);
+
+        assert!(
+            rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, pipeline_id)
+                .await
+                .unwrap()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(30), execution)
+            .await
+            .expect("a canceled job is stopped")
+            .unwrap()
+            .unwrap();
+        let log = log().await;
+        assert!(log.starts_with(shown), "{log:?}");
+    }
+
     /// card_944be22fcd3c: the runner's job result and the stage roll-up it
     /// makes due are one write or none.
     ///
@@ -7661,6 +8244,20 @@ esac
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        // They are told right after it is stored.
+        let told = || {
+            let heard = heard.0.lock().unwrap();
+            heard
+                .iter()
+                .any(|(log, replaced)| !replaced && log.contains("first-line"))
+        };
+        while !told() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the job's subscribers were not told while it ran"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         let running = rg_db::ops::pipeline_ops::get_job(&db, job.id)
             .await
             .unwrap()
@@ -7668,15 +8265,6 @@ esac
         assert_eq!(
             running.status, "running",
             "the line arrived before the job ended"
-        );
-        assert!(
-            heard
-                .0
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(log, replaced)| !replaced && log.contains("first-line")),
-            "the job's subscribers were told while it ran"
         );
 
         std::fs::write(&marker, b"").unwrap();
@@ -8243,7 +8831,7 @@ esac
             &db,
             stage.id,
             "variables",
-            &format!("test \"$MESSAGE\" = hello && test \"$CI_SHA\" = {commit_sha} && test \"$CI_REPOSITORY\" = ci-vars/variables && test \"$CI_REPOSITORY_OWNER\" = ci-vars && test -f README.md && echo \"secret=$DEPLOY_SECRET\""),
+            &format!("test \"$MESSAGE\" = hello && test \"$CI_SHA\" = {commit_sha} && test \"$CI_REPOSITORY\" = ci-vars/variables && test \"$CI_REPOSITORY_OWNER\" = ci-vars && test -f README.md && yes \"$DEPLOY_SECRET\" | head -n 150000 && echo \"secret=$DEPLOY_SECRET\""),
             None,
             None,
             Some(r#"{"MESSAGE":"hello","CI_JOB_TOKEN":"must-not-override"}"#),
@@ -8328,7 +8916,9 @@ esac
         assert_eq!(completed.status, "success", "{:?}", completed.log);
         let log = completed.log.unwrap_or_default();
         assert!(log.contains("secret=***"));
-        assert!(!log.contains("super-secret-value"));
+        // Nor a part of it where the middle of the log was left out.
+        assert!(log.contains(" omitted here"));
+        assert!(!log.contains("super") && !log.contains("value"));
         let allowed_failure = rg_db::ops::pipeline_ops::get_job(&db, allowed_failure.id)
             .await
             .unwrap()

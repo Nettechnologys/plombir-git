@@ -304,6 +304,12 @@ export async function fetchUser() {
   }
 }
 
+/** Ask who is signed in now, for a page whose session has ended. Throws when the server cannot say. */
+export async function confirmUser(): Promise<void> {
+  await fetchUser();
+  if (sessionCheckError !== null) throw new Error(sessionCheckError);
+}
+
 export async function logout() {
   // Invalidate pending profile probes so a late answer cannot undo logout.
   sessionGeneration++;

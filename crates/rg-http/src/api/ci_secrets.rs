@@ -7,6 +7,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use rg_core::auth::log_mask::MAX_SECRET_BYTES;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -138,14 +139,39 @@ pub async fn put(
     if !valid_secret_name(&secret_name) {
         return AppError::bad_request("secret names must match [A-Z_][A-Z0-9_]*, be at most 100 characters, and not use reserved CI names").into_response();
     }
-    if body.value.len() < 4 || body.value.len() > 65_536 {
-        return AppError::bad_request("secret value must contain 4-65536 bytes").into_response();
+    if body.value.len() < 4 || body.value.len() > MAX_SECRET_BYTES {
+        return AppError::bad_request(format!(
+            "secret value must contain 4-{MAX_SECRET_BYTES} bytes"
+        ))
+        .into_response();
     }
     let environment = match environment_scope(&state, repo.id, body.environment.as_deref()).await {
         Ok(environment) => environment,
         Err(error) => return error.into_response(),
     };
     let (environment_id, environment_name) = environment.unzip();
+    // No Actions workflow can read such a secret. One stored before the names
+    // were reserved still takes a new value: a native job reads it.
+    if rg_core::ci::is_a_mark(&secret_name) {
+        match rg_db::ops::ci_secret_ops::find_by_repo_and_name(
+            &state.db,
+            repo.id,
+            environment_id,
+            &secret_name,
+        )
+        .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return AppError::bad_request(
+                    "names that start with PLOMBIR_GIT_GIVEN_ or PLOMBIR_GIT_WRITTEN_ are the \
+                     runner's own, and no new secret can have one",
+                )
+                .into_response()
+            }
+            Err(error) => return AppError::from(error).into_response(),
+        }
+    }
     let key = rg_core::auth::encryption::derive_key(&state.encryption_key);
     let encrypted = match rg_core::auth::encryption::encrypt(&body.value, &key) {
         Ok(v) => v,

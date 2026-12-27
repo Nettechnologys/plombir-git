@@ -5,6 +5,7 @@
   server — commenting again does not resubscribe.
 -->
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { notifications, type ThreadKind, type ThreadSubscription } from '#lib/api/client.svelte';
   import { createT, formatTranslationFallback } from '#lib/i18n';
   import { isLoggedIn } from '#lib/stores/auth.svelte';
@@ -14,9 +15,11 @@
     repo: string;
     kind: ThreadKind;
     number: number;
+    /** Another value when the page has read its data again: what was done there may have subscribed the viewer. */
+    reads?: number;
   }
 
-  let { owner, repo, kind, number }: Props = $props();
+  let { owner, repo, kind, number, reads = 0 }: Props = $props();
 
   const t = createT();
 
@@ -24,6 +27,7 @@
   let busy = $state(false);
   let error = $state('');
   let generation = 0;
+  let shownFor = '';
 
   let signedIn = $derived(isLoggedIn() === true);
   let reasonText = $derived(
@@ -41,9 +45,16 @@
     const expectedRepo = repo;
     const expectedKind = kind;
     const expectedNumber = number;
+    const thread = `${expectedOwner}/${expectedRepo}/${expectedKind}/${expectedNumber}`;
+    void reads;
+    if (thread !== shownFor) {
+      shownFor = thread;
+      subscription = null;
+      busy = false;
+    } else if (untrack(() => busy)) {
+      return; // The answer to the click is the newer one.
+    }
     const mine = ++generation;
-    subscription = null;
-    busy = false;
     error = '';
     if (!signedIn || !Number.isFinite(expectedNumber)) return;
     void load(expectedOwner, expectedRepo, expectedKind, expectedNumber, mine);
@@ -60,7 +71,7 @@
 
   async function toggle() {
     if (!subscription || busy) return;
-    const mine = generation;
+    const mine = ++generation;
     busy = true;
     error = '';
     try {

@@ -7,27 +7,27 @@
 //! variables they are — and the masking has to see across pieces: a secret
 //! cut by the border of two pieces is whole in neither. So per job this keeps:
 //!
-//! - the number of the next piece it expects: a piece it has already taken
-//!   (a retry whose answer was lost) is acknowledged and not written again;
 //! - a [`MaskStream`] holding back the end of what arrived until it can no
 //!   longer be the start of a secret. Only what the stream emits is written
-//!   and broadcast, so nothing unmasked reaches the database or a WebSocket.
+//!   and broadcast, so nothing unmasked reaches the database or a WebSocket;
+//! - the number of the piece that stream goes on with, and how much was written.
 //!
-//! A piece is taken only once its text is written: if the write fails, the
-//! number and the stream stay where they were and the runner's retry of the
-//! same piece is a first attempt.
-//!
-//! The final log the runner uploads whole when the job ends **closes** the
-//! job's entry first, under the same lock, so no live piece can land after it.
-//!
-//! A job that was handed back runs again, and its new attempt sends its pieces
-//! from 0: the entry is about one attempt ([`LiveEntry::turn_to`]).
+//! What may be written the database decides, by the number in the job's row
+//! (`pipeline_ops::stream_job_log`): each piece once, whichever server it comes to,
+//! and none after the job has its whole log or has ended. A piece is taken here
+//! only once it is written there: if the write fails, the stream stays where it
+//! was and the runner's retry of the same piece is a first attempt.
 //!
 //! The state is per process and bounded: at most [`MAX_JOBS`] jobs, each
 //! holding what its stream holds (bounded by its longest secret form, see
-//! `rg_process::log_mask`). A server restart forgets it; the runner's next
-//! piece then starts a fresh stream, and the final upload replaces whatever
-//! the live view showed.
+//! `rg_process::log_mask`), and only while a runner is on the job ([`forget_ended`]).
+//! A server that does not have it — after a restart, for a
+//! job it dropped, sent to another server before — cannot tell whether a piece begins
+//! with the second half of a secret. So it does not go on: the live log of the
+//! attempt ends with a line that says so, and the final upload brings all of it.
+//!
+//! A job that was handed back runs again, and its new attempt sends its pieces
+//! from 0: the entry is about one attempt ([`LiveEntry::turn_to`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -43,13 +43,15 @@ const IDLE_ENTRY: Duration = Duration::from_secs(60 * 60);
 
 /// Where a job's live log stands.
 pub enum LiveState {
-    /// No piece taken yet (or the server restarted since).
+    /// No piece was taken here.
     New,
     Open {
-        next_seq: u64,
+        next: i64,
         stream: MaskStream,
+        /// How many bytes of it were written.
+        written: usize,
     },
-    /// The final log arrived; later pieces are refused.
+    /// The live log is over; later pieces are refused.
     Closed,
 }
 
@@ -60,15 +62,17 @@ pub struct LiveEntry {
     touched: Instant,
 }
 
-/// What became of one numbered piece.
+/// What a numbered piece is to the state kept here.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Piece {
-    /// The text to write and broadcast now (possibly empty: all held back).
-    Take(String),
-    /// Already taken: acknowledge, write nothing.
-    Duplicate,
-    /// The job's log is complete.
-    Closed,
+pub enum Place {
+    /// The one the stream goes on with.
+    Next,
+    /// The last one taken, sent again.
+    LastTaken,
+    /// The text before it is not known here.
+    Lost,
+    /// One before the last, or one after the end.
+    Refused,
 }
 
 #[derive(Default)]
@@ -99,13 +103,59 @@ impl LiveJobLogs {
         entry
     }
 
-    /// Jobs followed now.
-    #[cfg(test)]
-    fn followed(&self) -> usize {
+    /// Drop what is kept of `job_id`, which has ended: the database takes no more
+    /// of its live log.
+    pub fn forget(&self, job_id: i64) {
         self.jobs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
+            .remove(&job_id);
+    }
+
+    /// The same if nothing was done with it since `then`: a job that was handed
+    /// back may run again by now.
+    fn forget_untouched_since(&self, job_id: i64, then: Instant) {
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Whoever is about to lock it holds it as well.
+        let untouched = jobs.get(&job_id).is_some_and(|entry| {
+            Arc::strong_count(entry) == 1
+                && entry.try_lock().is_ok_and(|entry| entry.touched < then)
+        });
+        if untouched {
+            jobs.remove(&job_id);
+        }
+    }
+
+    /// The jobs followed now.
+    pub fn followed(&self) -> Vec<i64> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+}
+
+/// [`LiveJobLogs::forget`] every job that no runner is on any more: one that was
+/// canceled is told of nowhere here.
+pub(crate) async fn forget_ended(state: &crate::AppState) {
+    let asked_at = Instant::now();
+    let followed = state.live_job_logs.followed();
+    if followed.is_empty() {
+        return;
+    }
+    match rg_db::ops::pipeline_ops::jobs_under_way(&state.db_write, &followed).await {
+        Ok(under_way) => followed
+            .iter()
+            .filter(|job| !under_way.contains(job))
+            .for_each(|job| state.live_job_logs.forget_untouched_since(*job, asked_at)),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "the live logs of jobs that ended stay in memory for now");
+        }
     }
 }
 
@@ -143,39 +193,58 @@ impl LiveEntry {
         attempt == self.attempt
     }
 
-    /// Read piece `seq` with `text`: what to write, without taking it yet.
-    /// `start` makes the stream of a job seen for the first time.
-    /// [`Self::commit`] takes it once the write succeeded.
-    pub fn read(
-        &mut self,
-        seq: u64,
-        text: &str,
-        start: impl FnOnce() -> MaskStream,
-    ) -> (Piece, Option<MaskStream>) {
+    pub fn place_of(&mut self, number: i64) -> Place {
         self.touched = Instant::now();
+        match &self.state {
+            LiveState::New if number == 0 => Place::Next,
+            LiveState::Open { next, .. } if number == *next => Place::Next,
+            LiveState::Open { next, .. } if number + 1 == *next => Place::LastTaken,
+            LiveState::Open { next, .. } if number < *next => Place::Refused,
+            LiveState::New | LiveState::Open { .. } => Place::Lost,
+            LiveState::Closed => Place::Refused,
+        }
+    }
+
+    /// Read the piece that is [`Place::Next`]: what to write of it, and the stream
+    /// after it. `start` makes the stream of a job seen for the first time.
+    /// [`Self::take`] takes the piece once that is written.
+    ///
+    /// `cut` says that it does not follow the piece before it. What is held of that
+    /// one may be the first half of a secret, and is dropped.
+    pub fn read(
+        &self,
+        text: &str,
+        cut: bool,
+        start: impl FnOnce() -> MaskStream,
+    ) -> (String, MaskStream) {
         let mut stream = match &self.state {
-            LiveState::Closed => return (Piece::Closed, None),
-            LiveState::Open { next_seq, .. } if seq < *next_seq => return (Piece::Duplicate, None),
-            // The next piece. A later one means pieces were lost to this
-            // process (a restart): what the old stream held back is not
-            // joined to text that does not follow it.
-            LiveState::Open { next_seq, stream } if seq == *next_seq => stream.clone(),
-            LiveState::Open { stream, .. } => stream.restarted(),
-            LiveState::New => start(),
+            LiveState::Open { stream, .. } => stream.clone(),
+            LiveState::New | LiveState::Closed => start(),
         };
-        let emitted = stream.push(text);
-        (Piece::Take(emitted), Some(stream))
+        if cut {
+            stream.cut();
+        }
+        (stream.push(text), stream)
     }
 
-    /// Take piece `seq`: its text was written.
-    pub fn commit(&mut self, seq: u64, stream: MaskStream) {
+    /// How many bytes of the live log were written.
+    pub fn written(&self) -> usize {
+        match &self.state {
+            LiveState::Open { written, .. } => *written,
+            LiveState::New | LiveState::Closed => 0,
+        }
+    }
+
+    /// Take piece `number`: `bytes` of it were written.
+    pub fn take(&mut self, number: i64, stream: MaskStream, bytes: usize) {
         self.state = LiveState::Open {
-            next_seq: seq + 1,
+            next: number + 1,
             stream,
+            written: self.written() + bytes,
         };
     }
 
-    /// The final log is being written: no live piece after it.
+    /// No live piece after this.
     pub fn close(&mut self) {
         self.touched = Instant::now();
         self.state = LiveState::Closed;
@@ -191,12 +260,15 @@ mod tests {
         LogMask::new(&["secret-value-123".to_string()])
     }
 
-    fn send(entry: &mut LiveEntry, seq: u64, text: &str) -> Piece {
-        let (piece, stream) = entry.read(seq, text, || mask().stream());
-        if let (Piece::Take(_), Some(stream)) = (&piece, stream) {
-            entry.commit(seq, stream);
+    fn send(entry: &mut LiveEntry, number: i64, text: &str) -> Result<String, Place> {
+        match entry.place_of(number) {
+            Place::Next => {
+                let (emitted, stream) = entry.read(text, false, || mask().stream());
+                entry.take(number, stream, emitted.len());
+                Ok(emitted)
+            }
+            place => Err(place),
         }
-        piece
     }
 
     fn fresh() -> LiveEntry {
@@ -210,69 +282,82 @@ mod tests {
     #[test]
     fn a_secret_cut_by_two_pieces_is_masked_across_them() {
         let mut entry = fresh();
-        let Piece::Take(first) = send(&mut entry, 0, "key=secret-") else {
-            panic!("taken")
-        };
+        let first = send(&mut entry, 0, "key=secret-").unwrap();
         assert!(!first.contains("secret-"), "{first}");
-        let Piece::Take(second) = send(&mut entry, 1, "value-123 and more text") else {
-            panic!("taken")
-        };
+        let second = send(&mut entry, 1, "value-123 and more text").unwrap();
         let written = format!("{first}{second}");
         assert!(written.starts_with("key=***"), "{written}");
         assert!(!written.contains("value-123"), "{written}");
+        assert_eq!(entry.written(), written.len());
     }
 
     #[test]
-    fn a_piece_sent_twice_is_written_once() {
+    fn a_piece_sent_twice_is_read_once() {
         let mut entry = fresh();
-        let piece = "a line that is long enough to come out\n".repeat(4);
-        assert!(matches!(send(&mut entry, 0, &piece), Piece::Take(_)));
-        assert_eq!(send(&mut entry, 0, &piece), Piece::Duplicate);
-        assert!(matches!(send(&mut entry, 1, &piece), Piece::Take(_)));
-        assert_eq!(send(&mut entry, 1, &piece), Piece::Duplicate);
+        for number in 0..3 {
+            assert!(send(&mut entry, number, "a line\n").is_ok());
+            assert_eq!(send(&mut entry, number, "a line\n"), Err(Place::LastTaken));
+        }
+        assert_eq!(send(&mut entry, 0, "a line\n"), Err(Place::Refused));
+        assert!(send(&mut entry, 3, "a line\n").is_ok());
     }
 
     #[test]
     fn a_piece_whose_write_failed_is_read_again_as_new() {
         let mut entry = fresh();
-        let (first, _) = entry.read(0, "hello world, long enough line\n", || mask().stream());
-        // Not committed: the write failed.
-        let (again, _) = entry.read(0, "hello world, long enough line\n", || mask().stream());
+        assert_eq!(entry.place_of(0), Place::Next);
+        let (first, _) = entry.read("hello world\n", false, || mask().stream());
+        // Not taken: the write failed.
+        assert_eq!(entry.place_of(0), Place::Next);
+        let (again, _) = entry.read("hello world\n", false, || mask().stream());
         assert_eq!(first, again);
     }
 
+    /// W18L-R6: the line that says why a live log ends does not follow what was
+    /// sent before it, and let go of the half of a secret that was held.
     #[test]
-    fn a_gap_in_the_numbers_keeps_masking_with_the_jobs_secrets() {
+    fn half_a_secret_before_a_cut_is_never_shown() {
+        for cut in [true, false] {
+            let mut entry = fresh();
+            let first = send(&mut entry, 0, "key=secret-val").unwrap();
+            assert_eq!(first, "key=");
+            let (why, stream) = entry.read("\nit ends here\n", cut, || mask().stream());
+            assert_eq!(why.contains("secret-val"), !cut, "{why}");
+            assert!(why.ends_with("\nit ends here\n"), "{why}");
+            entry.take(1, stream, why.len());
+            assert_eq!(send(&mut entry, 2, "on\n").unwrap(), "on\n");
+        }
+    }
+
+    /// W18L-R3: what came before a piece may end with the first half of a secret.
+    #[test]
+    fn a_piece_after_something_unknown_is_not_read() {
         let mut entry = fresh();
-        send(&mut entry, 0, "first line, long enough to come out\n");
-        let (piece, _) = entry.read(5, "secret-value-123 and a tail long enough\n", || {
-            panic!("the job's mask is already known")
-        });
-        let Piece::Take(text) = piece else {
-            panic!("taken")
-        };
-        assert!(text.starts_with("***"), "{text}");
+        assert_eq!(send(&mut entry, 1, "value-123\n"), Err(Place::Lost));
+        send(&mut entry, 0, "key=secret-").unwrap();
+        assert_eq!(send(&mut entry, 2, "value-123\n"), Err(Place::Lost));
     }
 
     #[test]
     fn nothing_is_taken_after_the_final_log() {
         let mut entry = fresh();
-        send(&mut entry, 0, "first\n");
+        send(&mut entry, 0, "first\n").unwrap();
         entry.close();
-        assert_eq!(send(&mut entry, 1, "late\n"), Piece::Closed);
-        assert_eq!(send(&mut entry, 0, "first\n"), Piece::Closed);
+        for number in 0..3 {
+            assert_eq!(send(&mut entry, number, "late\n"), Err(Place::Refused));
+        }
     }
 
     #[test]
     fn an_attempt_that_runs_again_is_followed_from_its_first_piece() {
         let mut entry = fresh();
         assert!(entry.turn_to(1));
-        send(&mut entry, 0, "first\n");
+        send(&mut entry, 0, "first\n").unwrap();
         entry.close();
         assert!(entry.turn_to(2));
-        assert!(matches!(send(&mut entry, 0, "again\n"), Piece::Take(_)));
+        assert!(send(&mut entry, 0, "again\n").is_ok());
         assert!(!entry.turn_to(1), "a late piece of the first attempt");
-        assert_eq!(send(&mut entry, 0, "again\n"), Piece::Duplicate);
+        assert_eq!(send(&mut entry, 0, "again\n"), Err(Place::LastTaken));
     }
 
     #[test]
@@ -281,6 +366,29 @@ mod tests {
         for job in 0..(MAX_JOBS as i64 + 10) {
             drop(logs.entry(job));
         }
-        assert!(logs.followed() <= MAX_JOBS, "{}", logs.followed());
+        assert!(logs.followed().len() <= MAX_JOBS);
+    }
+
+    /// W18L-N12: a job that was handed back is in no runner's hands when it is
+    /// asked about, and may be in one's when the answer is here.
+    #[tokio::test]
+    async fn a_job_that_runs_again_meanwhile_is_followed_on() {
+        let logs = LiveJobLogs::default();
+        for job in 1..=3 {
+            send(&mut *logs.entry(job).lock().await, 0, "first\n").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        let asked_at = Instant::now();
+        send(&mut *logs.entry(2).lock().await, 1, "again\n").unwrap();
+        let held = logs.entry(3);
+        for job in 1..=3 {
+            logs.forget_untouched_since(job, asked_at);
+        }
+        let mut followed = logs.followed();
+        followed.sort_unstable();
+        assert_eq!(followed, [2, 3]);
+        drop(held);
+        logs.forget_untouched_since(3, asked_at);
+        assert_eq!(logs.followed(), [2]);
     }
 }

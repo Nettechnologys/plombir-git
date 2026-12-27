@@ -25,12 +25,37 @@ export function fragmentId(hash: string): string | null {
 }
 
 /**
- * Scroll to the element the URL fragment names, once the page has rendered it.
+ * Bring `element` into view and the keyboard with it: the next Tab goes on from
+ * there, and a screen reader says what it is.
+ */
+export function reveal(element: Element, options: ScrollIntoViewOptions = { block: 'start' }): void {
+  element.scrollIntoView?.(options);
+  if (!(element instanceof HTMLElement)) return;
+  if (element.tabIndex < 0) element.tabIndex = -1;
+  element.focus({ preventScroll: true });
+}
+
+/**
+ * Whether somebody is at work where the focus is: typing, or in a dialog, which
+ * hears no Escape and holds no Tab once the focus has left it.
+ */
+function isFocusTaken(): boolean {
+  return Boolean(
+    document.querySelector('[role="dialog"]')
+      ?? document.activeElement?.closest(
+        'input, textarea, select, [contenteditable]:not([contenteditable="false"])',
+      ),
+  );
+}
+
+/**
+ * [`reveal`] the element the URL fragment names, once the page has rendered it.
  *
  * A comment's `html_url` is `…/issues/3#comment-41`, and a browser only scrolls
  * to a fragment that exists when the document loads — a comment fetched
  * afterwards is never reached. A page calls this after its data has arrived,
- * with a `find` of its own when only a part of it is meant.
+ * with a `find` of its own when only a part of it is meant. Nobody has asked for
+ * it at that moment, so whoever [`isFocusTaken`] tells of is left alone.
  */
 export async function revealHash(
   find: (id: string) => Element | null = (id) => document.getElementById(id),
@@ -39,5 +64,6 @@ export async function revealHash(
   const id = fragmentId(window.location.hash);
   if (!id) return;
   await tick();
-  find(id)?.scrollIntoView?.({ block: 'start' });
+  const element = find(id);
+  if (element && !isFocusTaken()) reveal(element);
 }

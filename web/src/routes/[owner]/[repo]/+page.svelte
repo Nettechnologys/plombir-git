@@ -959,7 +959,7 @@ git push -u origin {repoInfo?.default_branch || 'main'}</code></pre>
     padding: 1px 6px;
     border-radius: 3px;
     font-size: 13px;
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
   }
 
   .markdown-body :global(a) {

@@ -9,6 +9,7 @@ use crate::ci_steps::{
     run_job_steps, ActionArchives, ActionFiles, ActionStep, JobRun, JobSupport, Silent, StepSpec,
     StepsImage,
 };
+use crate::job_directory::system;
 use crate::workspace_archive::{unpack_into, WorkspaceArchive};
 
 const MARKER: &str = "MARKER=of-the-machine";
@@ -98,7 +99,7 @@ fn run(
                 limits: &limits,
             }),
             None,
-            &|log: &str| log.to_string(),
+            &crate::log_mask::LogMask::new(&[]),
             &BTreeMap::new(),
             &BTreeMap::new(),
             None,
@@ -494,6 +495,192 @@ fn a_directory_is_deleted_while_it_changes() {
         assert!(!own.exists(), "round {round}");
         machine.assert_untouched("a directory that changes");
     }
+}
+
+/// Two names that are exchanged all the time do not hold a deletion up: it takes
+/// both of them away, and needs none of its many tries for that.
+#[cfg(target_os = "linux")]
+#[test]
+fn exchanged_names_cost_a_deletion_no_tries() {
+    const TRIES: usize = 3;
+
+    let machine = machine();
+    let own = machine.root.path().join("own");
+    let begun = std::time::Instant::now();
+    let mut round = 0;
+    while begun.elapsed() < FOR {
+        round += 1;
+        std::fs::create_dir_all(own.join("directory/deep")).unwrap();
+        std::fs::create_dir_all(own.join("in/directory")).unwrap();
+        for file in ["file", "directory/deep/file", "in/file"] {
+            std::fs::write(own.join(file), "").unwrap();
+        }
+        let _changing = [
+            exchanging(&own.join("directory"), &own.join("file")),
+            exchanging(&own.join("in/directory"), &own.join("in/file")),
+        ];
+        let removed = system::remove_tree_within(&own, TRIES, system::is_mount_point);
+        assert!(removed.is_ok(), "round {round}: {removed:?}");
+    }
+}
+
+/// What is mounted in a directory is not the job's: a deletion leaves all of it,
+/// deletes what is beside it, and says where it is.
+#[test]
+fn a_deletion_leaves_what_is_mounted_in_a_directory() {
+    let machine = machine();
+    for place in ["mounted", "in/mounted", "in/deep/mounted"] {
+        let own = machine.root.path().join("own");
+        std::fs::create_dir_all(own.join(place).join("deep")).unwrap();
+        for file in ["file", "deep/file"] {
+            std::fs::write(own.join(place).join(file), "").unwrap();
+        }
+        // On either side of it, in whatever order they are listed.
+        let around = own.join(place).parent().unwrap().to_path_buf();
+        for beside in ["a", "b", "y", "z"] {
+            std::fs::create_dir_all(around.join(beside).join("deep/deeper")).unwrap();
+            std::fs::write(around.join(beside).join("deep/file"), "").unwrap();
+            std::fs::write(around.join(format!("{beside}.txt")), "").unwrap();
+        }
+        let removed = system::remove_tree_within(&own, 3, |_, name, _| Ok(name == "mounted"));
+        let error = removed.expect_err(place);
+        let left = files_under(&own);
+        // What it is in may have been moved up.
+        let stays_at = left.last().unwrap().strip_suffix("/file").unwrap();
+        assert!(stays_at.ends_with("mounted"), "{left:?}");
+        assert_eq!(
+            left,
+            ["deep/file", "file"].map(|file| format!("{stays_at}/{file}"))
+        );
+        assert_eq!(error.kind(), std::io::ErrorKind::CrossesDevices);
+        let error = error.to_string();
+        assert!(error.contains(&format!("`{stays_at}`")), "{error}");
+        assert!(error.contains("mount point"), "{error}");
+        crate::job_directory::remove(&own).unwrap();
+        assert!(!own.exists());
+    }
+}
+
+/// The files under `directory`, sorted.
+fn files_under(directory: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut left = vec![directory.to_path_buf()];
+    while let Some(next) = left.pop() {
+        for entry in std::fs::read_dir(next).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                left.push(entry.path());
+            } else {
+                let path = entry.path();
+                let path = path.strip_prefix(directory).unwrap();
+                files.push(path.to_str().unwrap().to_string());
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Something is mounted between the look at a directory and its opening: what was
+/// opened is looked at again, before it is changed in any way.
+#[test]
+fn a_deletion_leaves_what_is_mounted_while_it_looks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let machine = machine();
+    // One that is opened, one that is not without its mode being changed.
+    for mode in [0o500, 0o000] {
+        let own = machine.root.path().join("own");
+        let mounted = own.join("mounted");
+        std::fs::create_dir_all(&mounted).unwrap();
+        std::fs::write(mounted.join("file"), "").unwrap();
+        std::fs::set_permissions(&mounted, PermissionsExt::from_mode(mode)).unwrap();
+        let removed = system::remove_tree_within(&own, 3, |_, name, opened| {
+            Ok(name == "mounted" && opened.is_some())
+        });
+        let now = mounted
+            .metadata()
+            .map(|there| there.permissions().mode() & 0o777);
+        assert_eq!(now.ok(), Some(mode), "{removed:?}");
+        std::fs::set_permissions(&mounted, PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(mounted.join("file").exists());
+        assert!(removed.unwrap_err().to_string().contains("`mounted`"));
+        crate::job_directory::remove(&own).unwrap();
+    }
+}
+
+/// `/proc` is mounted on every Linux; a directory somebody makes is not. What was
+/// opened is what counts, whatever has the name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_point_is_told_from_a_directory() {
+    use std::ffi::OsStr;
+    use std::os::fd::AsFd as _;
+
+    let machine = machine();
+    let made = machine.root.path().join("made");
+    std::fs::create_dir(&made).unwrap();
+    let root = system::Directory::open(Path::new("/")).unwrap();
+    let own = system::Directory::open(machine.root.path()).unwrap();
+    let (mounted, made) = [Path::new("/proc"), made.as_path()]
+        .map(|path| std::fs::File::open(path).unwrap())
+        .into();
+    for told in [system::is_mount_point, system::is_on_another_device] {
+        assert!(told(&root, OsStr::new("proc"), None).unwrap());
+        assert!(!told(&own, OsStr::new("made"), None).unwrap());
+        assert!(!told(&own, OsStr::new("gone"), None).unwrap());
+        assert!(told(&own, OsStr::new("made"), Some(mounted.as_fd())).unwrap());
+        assert!(!told(&own, OsStr::new("made"), Some(made.as_fd())).unwrap());
+    }
+}
+
+/// Somebody takes the owner's right to write away while a name is moved: it is
+/// given back, and what has the name need not be a directory.
+#[test]
+fn a_file_or_a_link_is_moved_out_of_a_directory_that_was_closed() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+
+    let machine = machine();
+    let own = machine.root.path().join("own");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("file"), "").unwrap();
+    symlink(&machine.outside, own.join("link")).unwrap();
+    let top = system::Directory::open(&own).unwrap();
+    let mut moved = 0;
+    for name in ["file", "link"] {
+        std::fs::set_permissions(&own, PermissionsExt::from_mode(0o500)).unwrap();
+        let new = system::move_up(
+            &top,
+            OsStr::new(name),
+            &top,
+            &mut moved,
+            system::is_mount_point,
+        );
+        let new = new
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .unwrap();
+        assert!(own.join(new).symlink_metadata().is_ok(), "{name}");
+        assert!(own.join(name).symlink_metadata().is_err(), "{name}");
+    }
+    machine.assert_untouched("a link that is moved");
+}
+
+/// A name is taken away from those who exchange it, so the new one is another,
+/// also when the job has given it one of the runner's.
+#[test]
+fn a_name_is_not_moved_to_itself() {
+    use std::ffi::OsStr;
+
+    let machine = machine();
+    let own = machine.root.path().join("own");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join(".1"), "").unwrap();
+    let top = system::Directory::open(&own).unwrap();
+    let new =
+        system::move_up(&top, OsStr::new(".1"), &top, &mut 0, system::is_mount_point).unwrap();
+    assert_eq!(new.as_deref(), Some(OsStr::new(".2")));
+    assert!(!own.join(".1").exists());
 }
 
 /// One that somebody keeps filling is left to them in the end, and goes when they

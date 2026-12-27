@@ -203,15 +203,42 @@ const HEADING_ID_PREFIX = 'user-content-';
 export interface TextHeading {
   /** What a link to the heading names. */
   id: string;
+  /** What a link names that was made while ids left out most letters. */
+  formerId: string;
   text: string;
   level: number;
 }
 
+/** The words of `text`, with the marks of their letters: an accent, a vowel sign. */
 function headingSlug(text: string): string {
+  const plain = text.normalize('NFC').toLowerCase().replace(/[\ufe0e\ufe0f]/g, '');
+  return plain.match(/(?:\p{L}\p{M}*|[\p{N}_])+/gu)?.join('-') ?? 'section';
+}
+
+/** Never to change: the links that are out there are made of it. */
+function formerSlug(text: string): string {
   const slug = (others: RegExp) => text.toLowerCase().replace(others, '-').replace(/^-|-$/g, '');
-  // The first is how the links that are out there were made. It has nothing left
-  // of a heading in, say, Russian.
   return slug(/[^\w\u4e00-\u9fff]+/g) || slug(/[^\p{L}\p{N}_]+/gu) || 'section';
+}
+
+/** `slugs`, each different from the others and from all of `used`. */
+function numbered(slugs: string[], used: Iterable<string> = []): string[] {
+  const others = new Set(used);
+  const taken = new Set([...others, ...slugs]);
+  const lastNumber = new Map<string, number>();
+  return slugs.map((slug) => {
+    let number = lastNumber.get(slug) ?? 0;
+    do number += 1;
+    while (number > 1 ? taken.has(`${slug}-${number}`) : others.has(slug));
+    lastNumber.set(slug, number);
+    return number > 1 ? `${slug}-${number}` : slug;
+  });
+}
+
+/** The heading that `name` names. No id is what another heading was called. */
+function headingNamed(headings: TextHeading[], name: string): TextHeading | undefined {
+  const composed = name.normalize('NFC');
+  return headings.find(({ id, formerId }) => id === composed || formerId === name);
 }
 
 /**
@@ -226,26 +253,29 @@ export function withHeadingIds(html: string): { html: string; headings: TextHead
     const found = elements.flatMap((element) => {
       const level = /^h([1-6])$/.exec(htmlTagName(element) ?? '')?.[1];
       const text = element.textContent?.trim();
-      return level && text ? [{ element, text, level: Number(level), slug: headingSlug(text) }] : [];
+      return level && text ? [{ element, text, level: Number(level) }] : [];
     });
 
-    const taken = new Set(found.map(({ slug }) => slug));
-    const lastNumber = new Map<string, number>();
-    const headings = found.map(({ element, text, level, slug }) => {
-      let number = lastNumber.get(slug) ?? 0;
-      do number += 1;
-      while (number > 1 && taken.has(`${slug}-${number}`));
-      lastNumber.set(slug, number);
-      const id = number > 1 ? `${slug}-${number}` : slug;
+    const formerIds = numbered(found.map(({ text }) => formerSlug(text)));
+    // A heading that lost no letters keeps its id, whatever the others get.
+    const renamed = found.filter(({ text }) => headingSlug(text) !== formerSlug(text));
+    const newIds = numbered(renamed.map(({ text }) => headingSlug(text)), formerIds);
+    const idOf = new Map(renamed.map(({ element }, index) => [element, newIds[index]]));
+    const byName = new Map<string, string>();
+    const headings = found.map(({ element, text, level }, index) => {
+      const formerId = formerIds[index];
+      const id = idOf.get(element) ?? formerId;
       element.setAttribute('id', HEADING_ID_PREFIX + id);
-      return { id, text, level };
+      byName.set(id, id).set(formerId, id);
+      return { id, formerId, text, level };
     });
 
-    const ids = new Set(headings.map(({ id }) => id));
     for (const element of elements) {
       const href = htmlTagName(element) === 'a' ? element.getAttribute('href') : null;
-      const id = href?.startsWith('#') ? fragmentId(href) : null;
-      if (id && ids.has(id)) element.setAttribute('href', `#${encodeURIComponent(HEADING_ID_PREFIX + id)}`);
+      const name = (href?.startsWith('#') ? fragmentId(href) : null) ?? '';
+      const id = byName.get(name) ?? byName.get(name.normalize('NFC'));
+      // One whose new address is what another heading is called finds it as it is.
+      if (id && !byName.has(HEADING_ID_PREFIX + id)) element.setAttribute('href', `#${encodeURIComponent(HEADING_ID_PREFIX + id)}`);
     }
     return { html: body.innerHTML, headings };
   } catch (error) {
@@ -254,9 +284,20 @@ export function withHeadingIds(html: string): { html: string; headings: TextHead
   }
 }
 
-/** The heading in `content` that `id` names, with the prefix or, as in older links, without. */
-export function findHeading(content: Element | undefined, id: string): Element | null {
-  const headings = Array.from(content?.querySelectorAll('h1, h2, h3, h4, h5, h6') ?? []);
-  const named = (name: string) => headings.find((heading) => heading.getAttribute('id') === name);
-  return named(HEADING_ID_PREFIX + id) ?? (id.startsWith(HEADING_ID_PREFIX) ? named(id) : null) ?? null;
+/**
+ * The one of `headings` that `name` names, in the `content` that shows them: with
+ * the prefix or, as in older links, without.
+ */
+export function findHeading(
+  content: Element | undefined,
+  headings: TextHeading[],
+  name: string,
+): Element | null {
+  const heading = headingNamed(headings, name)
+    ?? (name.startsWith(HEADING_ID_PREFIX)
+      ? headingNamed(headings, name.slice(HEADING_ID_PREFIX.length))
+      : undefined);
+  if (!heading) return null;
+  const shown = Array.from(content?.querySelectorAll('h1, h2, h3, h4, h5, h6') ?? []);
+  return shown.find((element) => element.getAttribute('id') === HEADING_ID_PREFIX + heading.id) ?? null;
 }

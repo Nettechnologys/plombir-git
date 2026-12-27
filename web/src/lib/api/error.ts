@@ -27,6 +27,20 @@ export class ApiError extends Error {
 }
 
 /**
+ * Whether the server said that what was asked for is not there, or not there for
+ * this reader: what a page still shows of it is to go. A server that is away or
+ * broken says nothing of the kind.
+ */
+export function isGone(error: unknown): boolean {
+  return error instanceof ApiError && [401, 403, 404].includes(error.status);
+}
+
+/** Whether the server refused because nobody is signed in: the session of the page has ended. */
+export function isSignedOut(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401;
+}
+
+/**
  * The refusal of an approval or a merge whose pull request got new commits after
  * the page was loaded. Nothing was done; the reader has to see the new ones.
  */

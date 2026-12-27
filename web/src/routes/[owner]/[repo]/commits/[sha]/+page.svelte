@@ -415,7 +415,7 @@
   }
 
   .commit-sha code {
-    font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
+    font-family: var(--font-mono);
     font-size: 0.875rem;
     background: var(--bg-primary);
     padding: 0.25rem 0.5rem;

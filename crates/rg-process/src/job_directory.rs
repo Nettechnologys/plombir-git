@@ -95,14 +95,17 @@ fn beside(directory: &Path, suffix: &str) -> PathBuf {
 
 /// Delete what a runner that was killed left beside `workspace`.
 pub fn remove_beside(workspace: &Path) -> io::Result<()> {
+    // One that stays does not keep the others.
     BESIDE_A_WORKSPACE
         .iter()
-        .try_for_each(|suffix| remove(&beside(workspace, suffix)))
+        .map(|suffix| remove(&beside(workspace, suffix)))
+        .fold(Ok(()), Result::and)
 }
 
 /// Delete `path` with all it holds, following no link. Directories to any depth
 /// go, and those their owner may not write to, which [`std::fs::remove_dir_all`]
-/// leaves. Nothing there is not an error.
+/// leaves. Nothing there is not an error. What cannot be deleted, and what is
+/// mounted there, does not keep the rest: the error names the first of it.
 pub fn remove(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_dir() => return absent_is_done(std::fs::remove_file(path)),
@@ -135,6 +138,9 @@ pub(crate) mod unix {
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::io;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsFd, BorrowedFd};
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
     use std::path::{Component, Path, PathBuf};
 
@@ -391,7 +397,7 @@ pub(crate) mod unix {
         }
     }
 
-    fn open_directory(at: impl std::os::fd::AsFd, name: &OsStr) -> Result<File, Errno> {
+    fn open_directory(at: impl AsFd, name: &OsStr) -> Result<File, Errno> {
         rustix::fs::openat(
             at,
             name,
@@ -525,32 +531,78 @@ pub(crate) mod unix {
     /// The directories in one of its directories are moved up into `path` itself
     /// before that one is deleted. So the depth of the tree is no matter: no more
     /// than three directories are open at a time, and nothing here calls itself.
+    ///
+    /// Others may be at work in it. What a name stood for when it was looked at
+    /// may be something else when it is deleted, and two names that are exchanged
+    /// all the time could go on like that for as long as it lasts. So such a name
+    /// is taken away from them: under a name of its own it stays what it is.
     pub(super) fn remove_tree(path: &Path) -> io::Result<()> {
-        let top = open_closed(rustix::fs::CWD, path.as_os_str())?;
+        remove_tree_within(path, MOST_TRIES, is_mount_point)
+    }
+
+    /// Whether something is mounted on the directory of that name in another one: of
+    /// what was opened by the name, where that is given, for the name may stand for
+    /// something else by now.
+    pub(crate) type IsMountPoint =
+        fn(&Directory, &OsStr, Option<BorrowedFd<'_>>) -> io::Result<bool>;
+
+    /// [`remove_tree`], giving up after `most_tries`.
+    pub(crate) fn remove_tree_within(
+        path: &Path,
+        most_tries: usize,
+        is_mount_point: IsMountPoint,
+    ) -> io::Result<()> {
+        // Whatever is mounted on that one: the caller has named it.
+        let top = open_closed(rustix::fs::CWD, path.as_os_str(), |_| Ok(false))?;
         let started = in_seconds(std::time::SystemTime::now());
         let mut moved = 0;
         let mut tries = 0;
         loop {
             top.open_up()?;
-            let before = moved;
+            let mut before = moved;
             let mut changed = false;
+            let mut left = None;
             for name in top.names()? {
-                match take_apart(&top, &name, &mut moved, started) {
-                    Ok(is_new) => changed |= is_new,
-                    // It is something else by now: the next round sees what.
-                    Err(error) if is_changed(&error) => changed = true,
-                    Err(error) => return Err(error),
+                let mut take_apart = |name: &OsStr, moved: &mut u64| {
+                    take_apart(&top, name, moved, started, &mut changed, is_mount_point)
+                };
+                let mut deleted = take_apart(&name, &mut moved);
+                if deleted.as_ref().is_err_and(is_something_else) {
+                    let was = moved;
+                    deleted = match move_up(&top, &name, &top, &mut moved, is_mount_point) {
+                        Ok(Some(own)) => {
+                            // This is no level of the tree.
+                            before += moved - was;
+                            take_apart(&own, &mut moved)
+                        }
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error),
+                    };
+                }
+                match deleted {
+                    Ok(()) => {}
+                    // The next round sees what there is now.
+                    Err(error) if is_something_else(&error) || is_filled(&error) => changed = true,
+                    Err(error) => {
+                        left.get_or_insert_with(|| at(Path::new(&name), error));
+                    }
                 }
             }
             match std::fs::remove_dir(path) {
                 Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
                     // However deep a tree is, a round of its own takes a level
-                    // off. With nothing moved up, somebody else has put it there.
-                    if changed || moved == before {
+                    // off. With nothing moved up, somebody else has put it there,
+                    // or it is what cannot be deleted.
+                    let is_level_off = moved != before;
+                    if changed || !is_level_off {
                         tries += 1;
                     }
-                    if tries == MOST_TRIES {
-                        return Err(error);
+                    match left {
+                        Some(left) if tries == most_tries || !changed && !is_level_off => {
+                            return Err(left)
+                        }
+                        None if tries == most_tries => return Err(error),
+                        _ => {}
                     }
                 }
                 other => return other,
@@ -558,19 +610,79 @@ pub(crate) mod unix {
         }
     }
 
+    /// Whether something is mounted on the directory `name` in `here`: another file
+    /// system, or another place of the same one.
+    pub(crate) fn is_mount_point(
+        here: &Directory,
+        name: &OsStr,
+        opened: Option<BorrowedFd<'_>>,
+    ) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Some(answer) = is_said_to_be_mounted(here, name, opened) {
+            return Ok(answer);
+        }
+        is_on_another_device(here, name, opened)
+    }
+
+    fn is_mounted() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::CrossesDevices,
+            "it is a mount point, and nothing in that is deleted",
+        )
+    }
+
+    /// What the system itself says, which only it can of a place of the same file
+    /// system; `None` before Linux 5.8.
+    #[cfg(target_os = "linux")]
+    fn is_said_to_be_mounted(
+        here: &Directory,
+        name: &OsStr,
+        opened: Option<BorrowedFd<'_>>,
+    ) -> Option<bool> {
+        use rustix::fs::{statx, StatxAttributes, StatxFlags};
+
+        let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
+        let stat = match opened {
+            Some(opened) => statx(opened, "", flags | AtFlags::EMPTY_PATH, StatxFlags::empty()),
+            None => statx(&here.0, name, flags, StatxFlags::empty()),
+        }
+        .ok()?;
+        stat.stx_attributes_mask
+            .contains(StatxAttributes::MOUNT_ROOT)
+            .then(|| stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
+    }
+
+    /// Whether `name` in `here` is on another file system than `here`.
+    pub(crate) fn is_on_another_device(
+        here: &Directory,
+        name: &OsStr,
+        opened: Option<BorrowedFd<'_>>,
+    ) -> io::Result<bool> {
+        let stat = match opened {
+            Some(opened) => rustix::fs::fstat(opened),
+            None => here.stat(name),
+        };
+        match stat {
+            Ok(stat) => Ok(stat.st_dev != rustix::fs::fstat(&here.0)?.st_dev),
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Whether this is the answer for a name that stands for something else than a
-    /// moment ago, or for a directory that has got something new.
-    fn is_changed(error: &io::Error) -> bool {
+    /// moment ago.
+    fn is_something_else(error: &io::Error) -> bool {
         matches!(
             Errno::from_io_error(error),
-            Some(
-                Errno::NOTDIR
-                    | Errno::LOOP
-                    | Errno::MLINK
-                    | Errno::ISDIR
-                    | Errno::NOTEMPTY
-                    | Errno::EXIST
-            )
+            Some(Errno::NOTDIR | Errno::LOOP | Errno::MLINK | Errno::ISDIR)
+        )
+    }
+
+    /// Whether this is the answer for a directory that has got something new.
+    fn is_filled(error: &io::Error) -> bool {
+        matches!(
+            Errno::from_io_error(error),
+            Some(Errno::NOTEMPTY | Errno::EXIST)
         )
     }
 
@@ -586,58 +698,125 @@ pub(crate) mod unix {
     const MOST_TRIES: usize = 100;
 
     /// Delete `name` in `top`; when it is a directory, what is no directory in it
-    /// too, after moving the others to `top` under names made of `moved`. Whether
-    /// one of those was made or changed since `started`, so by somebody else.
+    /// too, after moving the others to `top` under names made of `moved`. It is
+    /// `changed` when one of those was made or changed since `started`, so by
+    /// somebody else. What is mounted there is not entered, and that or whatever
+    /// else cannot be deleted does not keep the rest.
     fn take_apart(
         top: &Directory,
         name: &OsStr,
         moved: &mut u64,
         started: i64,
-    ) -> io::Result<bool> {
+        changed: &mut bool,
+        is_mount_point: IsMountPoint,
+    ) -> io::Result<()> {
         if !top.has_directory(name)? {
-            return top.unlink(name, AtFlags::empty()).map(|()| false);
+            return top.unlink(name, AtFlags::empty());
         }
-        let mut is_new = false;
-        let directory = match open_closed(&top.0, name) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        if is_mount_point(top, name, None)? {
+            return Err(is_mounted());
+        }
+        // And what was opened, for it may have been mounted since.
+        let opened = open_closed(&top.0, name, |it| is_mount_point(top, name, Some(it)));
+        let directory = match opened {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             other => other?,
         };
         directory.open_up()?;
         let names = match directory.names() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             other => other?,
         };
+        let mut left = None;
         for inner in names {
-            if directory.has_directory(&inner)? {
-                // Not the time it was written to, which anybody may set.
-                is_new |= directory
-                    .stat(&inner)
-                    .is_ok_and(|stat| stat.st_ctime > started);
-                move_up(&directory, &inner, top, moved)?;
-            } else {
-                directory.unlink(&inner, AtFlags::empty())?;
+            match take_out(
+                &directory,
+                &inner,
+                top,
+                moved,
+                started,
+                changed,
+                is_mount_point,
+            ) {
+                Err(error) if !is_something_else(&error) => {
+                    left.get_or_insert_with(|| at(&Path::new(name).join(&inner), error));
+                }
+                other => other?,
             }
         }
-        top.unlink(name, AtFlags::REMOVEDIR)?;
-        Ok(is_new)
+        match left {
+            Some(left) => Err(left),
+            None => top.unlink(name, AtFlags::REMOVEDIR),
+        }
     }
 
-    fn move_up(from: &Directory, name: &OsStr, top: &Directory, moved: &mut u64) -> io::Result<()> {
+    /// Take `name` out of `from`: a directory to `top`, the rest for good.
+    fn take_out(
+        from: &Directory,
+        name: &OsStr,
+        top: &Directory,
+        moved: &mut u64,
+        started: i64,
+        changed: &mut bool,
+        is_mount_point: IsMountPoint,
+    ) -> io::Result<()> {
+        if !from.has_directory(name)? {
+            return from.unlink(name, AtFlags::empty());
+        }
+        if is_mount_point(from, name, None)? {
+            return Err(is_mounted());
+        }
+        // Not the time it was written to, which anybody may set.
+        *changed |= from.stat(name).is_ok_and(|stat| stat.st_ctime > started);
+        move_up(from, name, top, moved, is_mount_point).map(drop)
+    }
+
+    /// Move `name` out of `from` to `top`, under a name made of `moved`: which one,
+    /// unless it is gone. `moved` stays what it was when nothing was moved.
+    pub(crate) fn move_up(
+        from: &Directory,
+        name: &OsStr,
+        top: &Directory,
+        moved: &mut u64,
+        is_mount_point: IsMountPoint,
+    ) -> io::Result<Option<OsString>> {
         let mut opened = false;
+        let mut number = *moved;
         loop {
-            *moved += 1;
-            match from.rename(name, top, OsStr::new(&format!(".{moved}"))) {
-                Ok(()) | Err(Errno::NOENT) => return Ok(()),
+            number += 1;
+            let own = OsString::from(format!(".{number}"));
+            // To itself it would not move at all.
+            if own == name {
+                continue;
+            }
+            match from.rename(name, top, &own) {
+                Ok(()) => {
+                    *moved = number;
+                    return Ok(Some(own));
+                }
+                Err(Errno::NOENT) => return Ok(None),
+                // Mounted since it was looked at; or that is what has the new name.
+                Err(Errno::BUSY) if !is_mount_point(top, &own, None)? => return Err(is_mounted()),
                 // Something has that name.
-                Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR) => {}
+                Err(
+                    Errno::BUSY | Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR | Errno::ISDIR,
+                ) => {}
                 // A directory that changes its parent is written to, as both
                 // parents are.
                 Err(Errno::ACCESS | Errno::PERM) if !opened => {
                     from.open_up()?;
                     top.open_up()?;
-                    super::absent_is_done(
-                        open_closed(&from.0, name).and_then(|it| it.open_up().map(|_| ())),
-                    )?;
+                    let it = open_closed(&from.0, name, |it| is_mount_point(from, name, Some(it)));
+                    match it.and_then(|it| it.open_up()) {
+                        // A file or a link is not written to when it is moved.
+                        Err(error)
+                            if error.kind() != io::ErrorKind::NotFound
+                                && !is_something_else(&error) =>
+                        {
+                            return Err(error);
+                        }
+                        _ => {}
+                    }
                     opened = true;
                 }
                 Err(error) => return Err(error.into()),
@@ -696,9 +875,18 @@ pub(crate) mod unix {
         Ok(false)
     }
 
-    /// Open a directory its owner may not even list.
-    fn open_closed(at: impl std::os::fd::AsFd, name: &OsStr) -> io::Result<Directory> {
-        match open_directory(&at, name) {
+    /// Open a directory its owner may not even list. For one that `is_mounted_on`
+    /// says is mounted that is the error, and its mode stays as it is.
+    fn open_closed(
+        at: impl AsFd,
+        name: &OsStr,
+        is_mounted_on: impl Fn(BorrowedFd<'_>) -> io::Result<bool>,
+    ) -> io::Result<Directory> {
+        let refuse_mounted = |held: BorrowedFd<'_>| match is_mounted_on(held)? {
+            true => Err(is_mounted()),
+            false => Ok(()),
+        };
+        let opened = match open_directory(&at, name) {
             #[cfg(target_os = "linux")]
             Err(Errno::ACCESS) => {
                 let held = rustix::fs::openat(
@@ -707,16 +895,20 @@ pub(crate) mod unix {
                     OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
                 )?;
-                // The mode of what is held, not of what has the name by now.
-                let held = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&held));
+                refuse_mounted(held.as_fd())?;
+                // The mode of what is held, not of what has the name by now; and
+                // that is what is opened.
+                let by_number = format!("/proc/self/fd/{}", held.as_raw_fd());
                 std::fs::set_permissions(
-                    held,
+                    by_number,
                     std::os::unix::fs::PermissionsExt::from_mode(0o700),
                 )?;
-                Ok(Directory(open_directory(&at, name)?))
+                return Ok(Directory(open_directory(&held, OsStr::new("."))?));
             }
-            other => Ok(Directory(other?)),
-        }
+            other => other?,
+        };
+        refuse_mounted(opened.as_fd())?;
+        Ok(Directory(opened))
     }
 }
 

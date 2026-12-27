@@ -422,7 +422,7 @@
     margin-bottom: 4px;
     color: var(--text-muted);
     font-size: 13px;
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
   }
 
   h1 {
@@ -457,7 +457,7 @@
   }
 
   .path-input {
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
   }
 
   .path-input[readonly] {
@@ -509,7 +509,7 @@
     padding: 14px;
     margin: 0;
     border: none;
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 13px;
     line-height: 1.55;
     tab-size: 4;
@@ -567,7 +567,7 @@
     margin: 0;
     padding: 16px;
     white-space: pre-wrap;
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 13px;
     line-height: 1.55;
   }
@@ -606,7 +606,7 @@
   .diff-pane table {
     width: 100%;
     border-collapse: collapse;
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 13px;
     line-height: 1.55;
   }

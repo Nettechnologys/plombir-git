@@ -884,6 +884,8 @@ pub async fn update_job_log(db: &DatabaseConnection, id: i64, log: &str) -> Resu
 /// The text of earlier attempts ends at `log_kept` and is not touched: a
 /// reader that followed it keeps its offset. A job on its first attempt has
 /// none, and its log is the column alone.
+///
+/// Its live log is over with it: a piece that comes later is refused.
 async fn replace_attempt_log(db: &impl ConnectionTrait, id: i64, log: &str) -> Result<()> {
     let log = &*storable_output(log);
     let kept = pipeline_job::Entity::find_by_id(id)
@@ -909,6 +911,10 @@ async fn replace_attempt_log(db: &impl ConnectionTrait, id: i64, log: &str) -> R
     };
     update
         .col_expr(pipeline_job::Column::LogLength, Expr::value(length))
+        .col_expr(
+            pipeline_job::Column::LiveLogNext,
+            Expr::value(LIVE_LOG_IS_OVER),
+        )
         .exec(db)
         .await
         .context("db: replace job log")?;
@@ -956,14 +962,177 @@ async fn write_log_chunks(
 /// The row update takes the per-job write lock before reading its length, so
 /// concurrent servers cannot allocate the same character offset.
 pub async fn append_job_log(db: &DatabaseConnection, id: i64, text: &str) -> Result<()> {
-    append_job_log_text(db, id, text, true).await
+    append_job_log_text(db, id, text).await
 }
 
-/// Append `text` exactly as given: a piece of a log streamed while the job
-/// runs, which may end and begin mid-line (card_e925c7cedd46). Unlike
-/// [`append_job_log`], no newline is put between it and what came before.
-pub async fn stream_job_log(db: &DatabaseConnection, id: i64, text: &str) -> Result<()> {
-    append_job_log_text(db, id, text, false).await
+/// [`pipeline_job::Model::live_log_next`] of an attempt whose live log takes no
+/// more: its whole log is there, or the live one could not go on.
+pub const LIVE_LOG_IS_OVER: i64 = -1;
+
+/// What became of a piece of a live log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveLogPiece {
+    Written,
+    /// It is the last one that was written.
+    WrittenBefore,
+    /// The live log goes on with another piece, or it is over: the job's whole log
+    /// is there, the job has ended, or this attempt of it has.
+    Refused,
+}
+
+/// The attempt of a job that its live log is of, while it runs.
+fn attempt_under_way(id: i64, attempt: i64) -> Condition {
+    Condition::all()
+        .add(pipeline_job::Column::Id.eq(id))
+        .add(pipeline_job::Column::Attempt.eq(attempt))
+        .add(pipeline_job::Column::Status.is_in(["assigned", "running"]))
+}
+
+/// Those of `jobs` that a runner is on.
+pub async fn jobs_under_way(
+    db: &DatabaseConnection,
+    jobs: &[i64],
+) -> Result<std::collections::HashSet<i64>> {
+    pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .filter(pipeline_job::Column::Id.is_in(jobs.iter().copied()))
+        .filter(pipeline_job::Column::Status.is_in(["assigned", "running"]))
+        .into_tuple::<i64>()
+        .all(db)
+        .await
+        .map(|found| found.into_iter().collect())
+        .context("db: ask which jobs run")
+}
+
+/// Write piece `number` of the live log of `attempt`, exactly as given: it may
+/// begin and end in the middle of a line (card_e925c7cedd46).
+///
+/// The number is asked for and moved on by the one write to the job's row, so of
+/// two servers one writes the piece, and neither does once the job has its whole
+/// log or has ended.
+pub async fn stream_job_log(
+    db: &DatabaseConnection,
+    id: i64,
+    attempt: i64,
+    number: i64,
+    text: &str,
+) -> Result<LiveLogPiece> {
+    let text = &*storable_output(text);
+    crate::contention::retry_transaction("write a piece of a live log", || async move {
+        let next = number.checked_add(1).context("live log piece number")?;
+        let going_on = pipeline_job::Column::LiveLogNext.eq(number);
+        if append_live_text(
+            db,
+            attempt_under_way(id, attempt).add(going_on),
+            id,
+            next,
+            text,
+        )
+        .await?
+        {
+            return Ok(LiveLogPiece::Written);
+        }
+        Ok(if live_log_goes_on_with(db, id, attempt, next).await? {
+            LiveLogPiece::WrittenBefore
+        } else {
+            LiveLogPiece::Refused
+        })
+    })
+    .await
+}
+
+/// Whether the live log of `attempt` goes on with piece `number`.
+pub async fn live_log_goes_on_with(
+    db: &impl ConnectionTrait,
+    id: i64,
+    attempt: i64,
+    number: i64,
+) -> Result<bool> {
+    Ok(pipeline_job::Entity::find()
+        .filter(attempt_under_way(id, attempt))
+        .filter(pipeline_job::Column::LiveLogNext.eq(number))
+        .count(db)
+        .await
+        .context("db: ask which piece a live log goes on with")?
+        > 0)
+}
+
+/// End the live log of `attempt` before the job ends, with `why` in its last line.
+/// The text written; `None` when it was over already.
+pub async fn end_live_job_log(
+    db: &DatabaseConnection,
+    id: i64,
+    attempt: i64,
+    why: &str,
+) -> Result<Option<String>> {
+    // Nobody knows here whether the last piece ended its line.
+    let text = &format!("\n[plombir-git] {why}\n");
+    crate::contention::retry_transaction("end a live log", || async move {
+        let open = pipeline_job::Column::LiveLogNext.ne(LIVE_LOG_IS_OVER);
+        let of_the_attempt = attempt_under_way(id, attempt).add(open);
+        append_live_text(db, of_the_attempt, id, LIVE_LOG_IS_OVER, text)
+            .await
+            .map(|ended| ended.then(|| text.clone()))
+    })
+    .await
+}
+
+/// Append `text` to the log of the job `held` finds, and have its live log go on
+/// with `next`. `false` when `held` finds none. The job's row is written once.
+async fn append_live_text(
+    db: &DatabaseConnection,
+    held: Condition,
+    id: i64,
+    next: i64,
+    text: &str,
+) -> Result<bool> {
+    let characters = i64::try_from(text.chars().count())?;
+    let tx = db.begin().await.context("db: begin a live log piece")?;
+    // It locks the row, so the offset read after it is this piece's alone.
+    let moved_on = pipeline_job::Entity::update_many()
+        .filter(held)
+        .col_expr(pipeline_job::Column::LiveLogNext, Expr::value(next))
+        .col_expr(
+            pipeline_job::Column::LogLength,
+            Expr::col(pipeline_job::Column::LogLength).add(characters),
+        )
+        .col_expr(
+            pipeline_job::Column::UpdatedAt,
+            Expr::value(chrono::Utc::now().naive_utc()),
+        )
+        .exec(&tx)
+        .await
+        .context("db: move a live log on")?;
+    if moved_on.rows_affected != 1 {
+        tx.rollback().await.context("db: leave a live log alone")?;
+        return Ok(false);
+    }
+    if !text.is_empty() {
+        let end = pipeline_job::Entity::find_by_id(id)
+            .select_only()
+            .column(pipeline_job::Column::LogLength)
+            .into_tuple::<i64>()
+            .one(&tx)
+            .await
+            .context("db: read where a live log ends")?
+            .ok_or_else(|| anyhow::anyhow!("job {id} disappeared during a live log piece"))?;
+        write_log_chunks(&tx, id, end - characters, text).await?;
+    }
+    tx.commit().await.context("db: commit a live log piece")?;
+    Ok(true)
+}
+
+/// Which attempt of the job runs now.
+pub async fn attempt_of_job(db: &impl ConnectionTrait, id: i64) -> Result<i64> {
+    pipeline_job::Entity::find_by_id(id)
+        .select_only()
+        .column(pipeline_job::Column::Attempt)
+        .into_tuple::<i64>()
+        .one(db)
+        .await
+        .context("db: read the attempt of a job")?
+        .ok_or_else(|| anyhow::anyhow!("job {id} not found"))
 }
 
 /// What a job printed, as every backend can store it: PostgreSQL's `text` has
@@ -981,10 +1150,44 @@ async fn append_job_log_text<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     id: i64,
     text: &str,
-    on_its_own_line: bool,
+) -> Result<()> {
+    let tx = db.begin().await.context("db: begin job log append")?;
+    append_job_log_in_transaction(&tx, id, text).await?;
+    tx.commit().await.context("db: commit job log append")?;
+    Ok(())
+}
+
+/// Say in the log of a job that is ended for `reason` why it is: after what this
+/// attempt has logged, or alone. In the caller's transaction.
+pub(crate) async fn log_reason_of_end(
+    db: &impl ConnectionTrait,
+    job: &pipeline_job::Model,
+    reason: &str,
+) -> Result<()> {
+    // The live log is in pieces, and `job.log` has none of it. The row is locked
+    // by what ended the job, so nothing was added since.
+    let (length, kept) = pipeline_job::Entity::find_by_id(job.id)
+        .select_only()
+        .column(pipeline_job::Column::LogLength)
+        .column(pipeline_job::Column::LogKept)
+        .into_tuple::<(i64, i64)>()
+        .one(db)
+        .await
+        .context("db: read how much a job has logged")?
+        .with_context(|| format!("job {} disappeared while it was ended", job.id))?;
+    if length > kept {
+        append_job_log_in_transaction(db, job.id, reason).await
+    } else {
+        replace_attempt_log(db, job.id, reason).await
+    }
+}
+
+async fn append_job_log_in_transaction(
+    db: &impl ConnectionTrait,
+    id: i64,
+    text: &str,
 ) -> Result<()> {
     let text = &*storable_output(text);
-    let tx = db.begin().await.context("db: begin job log append")?;
     let now = chrono::Utc::now().naive_utc();
     let updated = pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(id))
@@ -993,7 +1196,7 @@ async fn append_job_log_text<C: ConnectionTrait + TransactionTrait>(
             Expr::col(pipeline_job::Column::LogLength).add(1),
         )
         .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now))
-        .exec(&tx)
+        .exec(db)
         .await
         .context("db: lock job for log append")?;
     if updated.rows_affected != 1 {
@@ -1003,27 +1206,26 @@ async fn append_job_log_text<C: ConnectionTrait + TransactionTrait>(
         .select_only()
         .column(pipeline_job::Column::LogLength)
         .into_tuple::<i64>()
-        .one(&tx)
+        .one(db)
         .await
         .context("db: read job log length")?
         .ok_or_else(|| anyhow::anyhow!("job {id} disappeared during log append"))?
         - 1;
     let mut end_offset = old_length;
     if !text.is_empty() {
-        let content = if old_length == 0 || !on_its_own_line {
+        let content = if old_length == 0 {
             text.to_owned()
         } else {
             format!("\n{text}")
         };
-        end_offset = write_log_chunks(&tx, id, old_length, &content).await?;
+        end_offset = write_log_chunks(db, id, old_length, &content).await?;
     }
     pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(id))
         .col_expr(pipeline_job::Column::LogLength, Expr::value(end_offset))
-        .exec(&tx)
+        .exec(db)
         .await
         .context("db: advance job log length")?;
-    tx.commit().await.context("db: commit job log append")?;
     Ok(())
 }
 
@@ -1253,6 +1455,9 @@ pub async fn update_job_result(
     }
     if finished_at.is_some() {
         active.finished_at = Set(finished_at);
+    }
+    if is_finished_pipeline_work(status) {
+        active.live_log_next = Set(LIVE_LOG_IS_OVER);
     }
     active.update(db).await.context("db: update job result")?;
     if is_finished_pipeline_work(status) {
@@ -2659,7 +2864,7 @@ pub async fn fail_agent_run_jobs<C: ConnectionTrait + TransactionTrait>(
         // one that ended in the meantime was not stopped here.
         let pipeline = lock_pipeline_for_transition(db, pipeline.id, "a lost agent job").await?;
         if is_active_pipeline_work(&pipeline.status) {
-            append_job_log_text(db, job.id, AGENT_JOB_LOST_NOTICE, true).await?;
+            append_job_log_text(db, job.id, AGENT_JOB_LOST_NOTICE).await?;
             settle_pipeline_chain_in_transaction(db, pipeline.id, "failed", None).await?;
         }
         failed.push(job.id);
@@ -2718,8 +2923,8 @@ const LOG_KEPT_BEFORE_NOTICE: usize = LOG_KEPT_OF_ALL_ATTEMPTS - LOG_LIMIT_NOTIC
 ///
 /// The next attempt runs on the same row, and it replaces the log and starts
 /// the steps over. So what this attempt left moves out of its way first, in
-/// the same transaction: the job's log stays where it is, the logs of its
-/// steps follow, then a line that says the attempt was interrupted, and all of
+/// the same transaction: the job's log stays where it is, the logs of the
+/// steps it does not show whole follow, then a line that says the attempt was interrupted, and all of
 /// it lies before `log_kept` from then on. The heading comes after the text
 /// and not above it, because a page that follows the log reads on from an
 /// offset, and nothing it has read may move.
@@ -2826,9 +3031,11 @@ async fn keep_attempt_log(db: &impl ConnectionTrait, job: &pipeline_job::Model) 
     }
     let attempt = job.attempt.max(1);
     let mut room_for_steps = STEP_LOGS_KEPT_PER_ATTEMPT;
+    let own_lines = text.clone();
+    let mut shown = ShownLines::of(&own_lines);
     for step in &steps {
         let log = step.log.as_deref().unwrap_or_default();
-        if log.is_empty() {
+        if log.is_empty() || shown.take(log) {
             continue;
         }
         // A step says why it failed at its end.
@@ -2882,6 +3089,42 @@ async fn keep_attempt_log(db: &impl ConnectionTrait, job: &pipeline_job::Model) 
         .await
         .context("db: keep the log of an interrupted attempt")?;
     Ok(())
+}
+
+/// The lines of a job's live log, to tell which of its steps it shows whole.
+///
+/// By line and not as one text: the live log has the two streams of a step in
+/// the order they came, the step's own log has one after the other.
+struct ShownLines<'a>(std::collections::HashMap<&'a str, usize>);
+
+impl<'a> ShownLines<'a> {
+    fn of(live: &'a str) -> Self {
+        let mut lines = std::collections::HashMap::new();
+        for line in live.lines() {
+            *lines.entry(line).or_default() += 1;
+        }
+        Self(lines)
+    }
+
+    /// Whether every line of `log` is there. If so they are taken: another step
+    /// that printed the same is not shown by them.
+    fn take(&mut self, log: &str) -> bool {
+        let mut needed = std::collections::HashMap::<&str, usize>::new();
+        for line in log.lines().filter(|line| !line.is_empty()) {
+            *needed.entry(line).or_default() += 1;
+        }
+        let all = needed
+            .iter()
+            .all(|(line, count)| self.0.get(line).is_some_and(|left| left >= count));
+        if all {
+            for (line, count) in needed {
+                if let Some(left) = self.0.get_mut(line) {
+                    *left -= count;
+                }
+            }
+        }
+        all
+    }
 }
 
 /// What the attempt `job` is on has put into the job's log so far: all of it, or
@@ -2955,6 +3198,12 @@ pub async fn reset_stuck_job(db: &DatabaseConnection, job_id: i64) -> Result<()>
 /// still active and therefore handed back.
 pub async fn hand_back_active_job(db: &DatabaseConnection, job_id: i64) -> Result<bool> {
     requeue_job_alone(db, job_id, Condition::all()).await
+}
+
+/// Whether `job` is one the embedded runner has begun: it is registered nowhere,
+/// so its jobs name no runner.
+pub fn is_of_the_embedded_runner(job: &pipeline_job::Model) -> bool {
+    job.status == "running" && job.runner_id.is_none()
 }
 
 /// Put `job`, handed out and never started, back in the queue. Nothing of it
@@ -3192,7 +3441,7 @@ async fn settle_runner_work(
                 continue;
             }
         };
-        append_job_log_text(tx, job.id, runner_goes.notice(), true).await?;
+        append_job_log_text(tx, job.id, runner_goes.notice()).await?;
         if let (RunnerGoes::Removed, Some(pipeline)) =
             (runner_goes, pipelines.get(&read.pipeline_id))
         {
@@ -3390,6 +3639,7 @@ async fn claim_pending_job(
             pipeline_job::Column::Attempt,
             Expr::col(pipeline_job::Column::Attempt).add(1),
         )
+        .col_expr(pipeline_job::Column::LiveLogNext, Expr::value(0_i64))
         .col_expr(pipeline_job::Column::RunnerId, Expr::value(runner_id))
         .col_expr(
             pipeline_job::Column::MaskSecretsEncrypted,
@@ -3752,6 +4002,10 @@ async fn settle_pipeline_chain_in_transaction(
         )
         .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now))
         .col_expr(pipeline_job::Column::FinishedAt, Expr::value(now))
+        .col_expr(
+            pipeline_job::Column::LiveLogNext,
+            Expr::value(LIVE_LOG_IS_OVER),
+        )
         .filter(pipeline_job::Column::Id.is_in(active_jobs.iter().copied()))
         .exec(db)
         .await
@@ -3898,6 +4152,12 @@ pub async fn settle_job_if_active(
         .col_expr(pipeline_job::Column::UpdatedAt, Expr::value(now));
     if let Some(finished_at) = finished_at {
         update = update.col_expr(pipeline_job::Column::FinishedAt, Expr::value(finished_at));
+    }
+    if is_finished_pipeline_work(status) {
+        update = update.col_expr(
+            pipeline_job::Column::LiveLogNext,
+            Expr::value(LIVE_LOG_IS_OVER),
+        );
     }
     let settled = update
         .exec(db)
@@ -4115,7 +4375,7 @@ pub async fn fail_lost_job(
                     ..Default::default()
                 }
             } else {
-                append_job_log_text(&tx, current.id, reason, true).await?;
+                append_job_log_text(&tx, current.id, reason).await?;
                 let now = chrono::Utc::now().naive_utc();
                 settle_and_roll_up(&tx, &current, "failed", None, None, Some(now)).await?
             };
@@ -4159,7 +4419,7 @@ pub async fn fail_waiting_job(
             let Some(current) = waiting else {
                 return Ok(None);
             };
-            append_job_log_text(&tx, current.id, reason, true).await?;
+            append_job_log_text(&tx, current.id, reason).await?;
             let now = chrono::Utc::now().naive_utc();
             settle_and_roll_up(&tx, &current, "failed", None, None, Some(now))
                 .await
@@ -4664,6 +4924,7 @@ pub async fn start_job_if_active(
         pipeline_job::Column::Attempt,
         Expr::col(pipeline_job::Column::Attempt).add(1),
     )
+    .col_expr(pipeline_job::Column::LiveLogNext, Expr::value(0_i64))
     .exec(db)
     .await
     .context("db: start a queued job")?;

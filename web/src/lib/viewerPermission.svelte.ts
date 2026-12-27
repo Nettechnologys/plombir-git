@@ -1,6 +1,6 @@
 import type { RepoPermission } from '#lib/api/client.svelte';
 import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
-import { canWriteRepo, isRepoAdmin, loadViewerPermission } from '#lib/repoPermission';
+import { canWriteRepo, isRepoAdmin, loadViewerPermission, reloadViewerPermission } from '#lib/repoPermission';
 
 /**
  * The viewer's level on the repository a page shows, kept current as the route
@@ -35,6 +35,14 @@ export function viewerPermission(owner: () => string, repo: () => string) {
   });
 
   return {
+    /** Ask again, for a page that reads its data again. The level known so far stays until the answer. */
+    async refresh(): Promise<void> {
+      const claim = requests.begin(owner(), repo());
+      const permission = await reloadViewerPermission(claim.owner, claim.repo, current);
+      if (!requests.owns(claim, owner(), repo())) return;
+      current = permission;
+      settled = true;
+    },
     get current() {
       return current;
     },

@@ -24,6 +24,7 @@
   import { leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
   import { parseServerTime } from '#lib/serverTime';
   import { personGate, type PersonGate } from '#lib/pipelineGate';
+  import { stepOutput } from '#lib/stepOutput';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -49,6 +50,9 @@
   let selectedStep = $state<number | null>(null);
   let stepLog = $state('');
   let stepLogError = $state('');
+  // A step has a log of its own once it has ended; until then, and when its job
+  // was canceled, the job's log is what shows its output.
+  let shownLog = $derived(selectedStep === null ? logContent : stepLogError || stepLog || stepOutput(logContent, selectedStep));
   const selectedJobSteps = $derived<any[]>(
     (selectedPipeline?.stages ?? [])
       .flatMap((stage: any) => stage.jobs || [])
@@ -667,12 +671,13 @@
     stepLogError = '';
     if (number === null || !selectedJob || selectedPipelineId === null) return;
     const [expectedOwner, expectedRepo, pipelineId, jobId] = [owner, repo, selectedPipelineId, selectedJob.id];
+    const isShown = () =>
+      selectedStep === number && selectedJob?.id === jobId && owner === expectedOwner && repo === expectedRepo;
     try {
       const step = await pipelines.jobStepLog(expectedOwner, expectedRepo, pipelineId, jobId, number);
-      if (selectedStep !== number || selectedJob?.id !== jobId || owner !== expectedOwner || repo !== expectedRepo) return;
-      stepLog = step.content;
+      if (isShown()) stepLog = step.content;
     } catch (e: any) {
-      if (selectedStep === number) stepLogError = t('pipeline.log.step_load_failed', { error: e.message });
+      if (isShown()) stepLogError = t('pipeline.log.step_load_failed', { error: e.message });
     }
   }
 
@@ -762,6 +767,7 @@
     try {
       do {
         logSyncRequestedClaim = null;
+        const [shownStep, shown] = [selectedStep, shownLog];
         let more = true;
         while (more) {
           if (logResetPending) {
@@ -785,7 +791,8 @@
           more = logOffset < slice.total_length;
           if (more && !slice.content) throw new Error('empty log slice');
         }
-        requestAnimationFrame(() => {
+        // What a step that has ended printed does not grow, and stays where it is read.
+        if (selectedStep === shownStep && shownLog !== shown) requestAnimationFrame(() => {
           if (logContentEl) logContentEl.scrollTop = logContentEl.scrollHeight;
         });
       } while (logSyncRequestedClaim === claim);
@@ -1192,11 +1199,9 @@
           {/each}
         </nav>
       {/if}
-      {#if selectedStep !== null}
-        <pre class="log-content"><code>{stepLogError || stepLog || t('pipeline.log.empty')}</code></pre>
-      {:else}
-        <pre class="log-content" bind:this={logContentEl}><code>{logContent || t('pipeline.log.empty')}</code></pre>
-      {/if}
+      {#key selectedStep}
+        <pre class="log-content" bind:this={logContentEl}><code>{shownLog || t('pipeline.log.empty')}</code></pre>
+      {/key}
     </div>
   </Modal>
 {/if}

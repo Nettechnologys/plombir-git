@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
@@ -32,6 +33,10 @@
   let canWrite = $derived(canWriteRepo(viewerPermission));
   const metadataRequests = new LatestRepositoryRequestFence();
   let routeGeneration = 0;
+  // Nothing is asked of a page that was left: what it derives is gone.
+  onDestroy(() => {
+    routeGeneration += 1;
+  });
 
   $effect(() => {
     const expectedOwner = owner;
@@ -42,7 +47,7 @@
   });
 
   function isCurrentRoute(expectedOwner: string, expectedRepo: string, expectedRoute: number) {
-    return owner === expectedOwner && repo === expectedRepo && routeGeneration === expectedRoute;
+    return routeGeneration === expectedRoute && owner === expectedOwner && repo === expectedRepo;
   }
 
   function resetRouteState() {

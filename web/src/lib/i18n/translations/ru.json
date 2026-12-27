@@ -1090,15 +1090,23 @@
       "thread_resolved": "завершил(а) обсуждение проверки",
       "reviewer_requested": "запросил(а) проверку у {reviewer}",
       "auto_merge_enabled": "включил(а) автослияние способом «{strategy}»",
+      "merge_group_created": "собрал(а) коммит очереди слияния и запустил(а) его проверки",
       "merge_queue_enqueued": "добавил(а) пул-реквест в очередь слияния способом «{strategy}»",
       "merge_queue_merged": "слил(а) пул-реквест из очереди",
       "merge_queue_failed": "отметил(а) ошибку в очереди слияния",
       "merge_queue_canceled": "отменил(а) слияние в очереди",
       "pull_request_merged": "слил(а) этот пул-реквест",
-      "pull_request_closed": "закрыл(а) этот пул-реквест"
+      "pull_request_closed": "закрыл(а) этот пул-реквест",
+      "pull_request_reopened": "снова открыл(а) этот пул-реквест",
+      "pull_request_converted_to_draft": "перевёл(а) этот пул-реквест в черновик",
+      "pull_request_marked_ready": "отметил(а) пул-реквест готовым к проверке",
+      "reviewer_removed": "отменил(а) запрос проверки у {reviewer}",
+      "auto_merge_disabled": "выключил(а) автослияние",
+      "thread_reopened": "возобновил(а) обсуждение проверки"
     },
     "diff": {
       "add_comment": "Добавить комментарий к строке",
+      "add_comment_on": "Добавить комментарий к строке {line} файла {file}",
       "comment_placeholder": "Оставьте комментарий к строке…",
       "submit_comment": "Отправить комментарий",
       "unavailable": "Не удалось загрузить изменения этого пул-реквеста."

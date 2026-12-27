@@ -17,6 +17,7 @@
 //! support (runner sends lines during execution) can call `write()` for each
 //! chunk. A full queue returns an error to the caller for retry.
 
+use rg_db::ops::pipeline_ops::{self, LiveLogPiece};
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
@@ -34,7 +35,7 @@ struct LogWriteRequest {
     /// Log text chunk to append.
     pub log_text: String,
     pub mode: WriteMode,
-    pub reply: oneshot::Sender<anyhow::Result<()>>,
+    pub reply: oneshot::Sender<anyhow::Result<Written>>,
     _pending_bytes: OwnedSemaphorePermit,
 }
 
@@ -45,9 +46,18 @@ enum WriteMode {
     Append,
     /// The whole log (`update_job_log`).
     Replace,
-    /// The next piece of a log streamed while the job runs, joined as is
-    /// (`stream_job_log`).
-    Stream,
+    /// Piece `number` of the live log of an attempt (`stream_job_log`).
+    Stream { attempt: i64, number: i64 },
+    /// Why that live log goes no further (`end_live_job_log`).
+    EndLive { attempt: i64 },
+}
+
+/// What a request has done.
+enum Written {
+    Log,
+    Piece(LiveLogPiece),
+    /// The text a live log was ended with, if it was not over.
+    EndOfLive(Option<String>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -116,18 +126,46 @@ impl LogWriteQueue {
     /// A successful return means the chunk is committed, not merely buffered.
     /// A full queue is reported to the caller for a retry.
     pub async fn write(&self, job_id: i64, log_text: &str) -> Result<(), LogWriteError> {
-        self.submit(job_id, log_text, WriteMode::Append).await
+        self.submit(job_id, log_text, WriteMode::Append)
+            .await
+            .map(drop)
     }
 
     /// Serialize a full-log replacement behind already accepted appends.
     pub async fn replace(&self, job_id: i64, log_text: &str) -> Result<(), LogWriteError> {
-        self.submit(job_id, log_text, WriteMode::Replace).await
+        self.submit(job_id, log_text, WriteMode::Replace)
+            .await
+            .map(drop)
     }
 
-    /// Queue the next piece of a log streamed while its job runs: joined to
-    /// what came before exactly as given, with no newline between them.
-    pub async fn stream(&self, job_id: i64, log_text: &str) -> Result<(), LogWriteError> {
-        self.submit(job_id, log_text, WriteMode::Stream).await
+    /// Queue piece `number` of the live log of an attempt.
+    pub async fn stream(
+        &self,
+        job_id: i64,
+        attempt: i64,
+        number: i64,
+        text: &str,
+    ) -> Result<LiveLogPiece, LogWriteError> {
+        let mode = WriteMode::Stream { attempt, number };
+        match self.submit(job_id, text, mode).await? {
+            Written::Piece(piece) => Ok(piece),
+            _ => Err(LogWriteError::Closed),
+        }
+    }
+
+    /// Queue the end of the live log of an attempt that runs on: the text it was
+    /// ended with, if it was not over.
+    pub async fn end_live(
+        &self,
+        job_id: i64,
+        attempt: i64,
+        why: &str,
+    ) -> Result<Option<String>, LogWriteError> {
+        let mode = WriteMode::EndLive { attempt };
+        match self.submit(job_id, why, mode).await? {
+            Written::EndOfLive(text) => Ok(text),
+            _ => Err(LogWriteError::Closed),
+        }
     }
 
     async fn submit(
@@ -135,7 +173,7 @@ impl LogWriteQueue {
         job_id: i64,
         log_text: &str,
         mode: WriteMode,
-    ) -> Result<(), LogWriteError> {
+    ) -> Result<Written, LogWriteError> {
         let bytes = u32::try_from(log_text.len().max(1)).map_err(|_| LogWriteError::Full)?;
         let permit = self
             .pending_bytes
@@ -209,16 +247,22 @@ impl LogWriteQueue {
 
     /// Persist one request and report its result to the waiting HTTP handler.
     async fn process_request(db: &DatabaseConnection, req: LogWriteRequest) {
+        let (id, text) = (req.job_id, &req.log_text);
         let result = match req.mode {
-            WriteMode::Replace => {
-                rg_db::ops::pipeline_ops::update_job_log(db, req.job_id, &req.log_text).await
+            WriteMode::Replace => pipeline_ops::update_job_log(db, id, text)
+                .await
+                .map(|()| Written::Log),
+            WriteMode::Append => pipeline_ops::append_job_log(db, id, text)
+                .await
+                .map(|()| Written::Log),
+            WriteMode::Stream { attempt, number } => {
+                pipeline_ops::stream_job_log(db, id, attempt, number, text)
+                    .await
+                    .map(Written::Piece)
             }
-            WriteMode::Append => {
-                rg_db::ops::pipeline_ops::append_job_log(db, req.job_id, &req.log_text).await
-            }
-            WriteMode::Stream => {
-                rg_db::ops::pipeline_ops::stream_job_log(db, req.job_id, &req.log_text).await
-            }
+            WriteMode::EndLive { attempt } => pipeline_ops::end_live_job_log(db, id, attempt, text)
+                .await
+                .map(Written::EndOfLive),
         };
         if let Err(ref e) = result {
             tracing::warn!(

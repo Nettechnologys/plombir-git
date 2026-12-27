@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
@@ -30,6 +31,10 @@
   const listRequests = new LatestRepositoryRequestFence();
   const createRequests = new LatestRepositoryRequestFence();
   let routeGeneration = 0;
+  // Nothing is asked of a page that was left: what it derives is gone.
+  onDestroy(() => {
+    routeGeneration += 1;
+  });
 
   $effect(() => {
     const expectedOwner = owner;
@@ -90,11 +95,11 @@
       newContent = '';
       await goto(`/${expectedOwner}/${expectedRepo}/wiki/${encodeURIComponent(createdTitle)}`);
     } catch (e: any) {
-      if (createRequests.owns(claim, owner, repo) && isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
+      if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute) && createRequests.owns(claim, owner, repo)) {
         error = e.message;
       }
     } finally {
-      if (createRequests.owns(claim, owner, repo) && isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
+      if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute) && createRequests.owns(claim, owner, repo)) {
         createBusy = false;
       }
     }

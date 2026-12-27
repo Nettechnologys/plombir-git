@@ -140,6 +140,8 @@ pub(crate) async fn run_job_local(
     workspace: &std::path::Path,
     live: rg_process::live_log::LiveOutput,
 ) -> (i32, String) {
+    // Which of them are secrets the server knows.
+    let uncut = rg_process::log_cut::Uncut::of_variables(variables);
     #[cfg(unix)]
     let output = {
         let mut command = tokio::process::Command::new("sh");
@@ -151,7 +153,7 @@ pub(crate) async fn run_job_local(
         for (key, value) in variables {
             command.env(key, value);
         }
-        rg_process::output_ci_job_in_process_tree_live(&mut command, live).await
+        rg_process::output_ci_job_in_process_tree_live(&mut command, live, uncut).await
     };
 
     #[cfg(windows)]
@@ -164,7 +166,7 @@ pub(crate) async fn run_job_local(
         for (key, value) in variables {
             command.env(key, value);
         }
-        rg_process::output_ci_job_in_process_tree_live(&mut command, live).await
+        rg_process::output_ci_job_in_process_tree_live(&mut command, live, uncut).await
     };
 
     match output {
@@ -325,7 +327,8 @@ async fn run_container(
     };
 
     let mut command = prepared.command;
-    match rg_process::output_ci_job_in_process_tree_live(&mut command, live).await {
+    let uncut = rg_process::log_cut::Uncut::of_variables(variables);
+    match rg_process::output_ci_job_in_process_tree_live(&mut command, live, uncut).await {
         Ok(o) => {
             let code = o.status.code().unwrap_or(-1);
             let mut log = o.log();
@@ -564,6 +567,28 @@ mod tests {
         .await;
         assert_eq!(code, 0, "{log}");
         assert!(log.contains("ok"));
+    }
+
+    /// W18L-R6: the server masks the log with the secrets among the variables, and
+    /// finds one only whole.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_cut_in_the_log_goes_through_a_variable() {
+        let secret: String = (0..400).map(|n| format!("{n:x}/")).collect();
+        let (code, log) = run_job_local(
+            "yes \"$KEY\" | head -n 1500",
+            &[("KEY".into(), secret.clone())],
+            std::path::Path::new("."),
+            rg_process::live_log::LiveOutput::channel().0,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert!(log.contains(" omitted here"));
+        let masked = log.replace(&secret, "***");
+        let line = masked
+            .lines()
+            .find(|line| !line.is_empty() && *line != "***" && !line.contains(" omitted here"));
+        assert_eq!(line, None);
     }
 
     #[cfg(unix)]

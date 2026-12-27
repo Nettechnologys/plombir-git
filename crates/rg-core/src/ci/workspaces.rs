@@ -180,24 +180,36 @@ fn size_of(repo_path: &Path, commit_sha: &str) -> anyhow::Result<TreeSize> {
 /// Delete `workspace` with what its jobs had beside it, and take it off the list
 /// of worktrees of the repository at `repo_path`. This blocks.
 pub fn remove(repo_path: &Path, workspace: &Path) -> anyhow::Result<()> {
-    let gateway = rg_git::cli_gateway::global_gateway()
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let workspace_text = workspace.to_string_lossy();
-    let output = gateway.run(
-        &["worktree", "remove", "--force", &workspace_text],
-        Some(repo_path),
-    )?;
-    if !output.success() {
-        job_directory::remove(workspace)
-            .with_context(|| format!("failed to remove CI workspace `{}`", workspace.display()))?;
-    }
-    job_directory::remove_beside(workspace).with_context(|| {
+    remove_by(job_directory::remove, repo_path, workspace)
+}
+
+fn remove_by(
+    delete: impl Fn(&Path) -> io::Result<()>,
+    repo_path: &Path,
+    workspace: &Path,
+) -> anyhow::Result<()> {
+    let deleted = delete(workspace)
+        .with_context(|| format!("failed to remove CI workspace `{}`", workspace.display()));
+    // A workspace that stays does not keep what is beside it.
+    let beside = job_directory::remove_beside(workspace).with_context(|| {
         format!(
             "failed to remove what jobs had beside the CI workspace `{}`",
             workspace.display()
         )
-    })
+    });
+    deleted?;
+    // Git would go into what is mounted there. Of a workspace that is gone it only
+    // takes the registration away, a locked one when it is told so twice; there may
+    // be none when `worktree add` was cut off.
+    let gateway = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let workspace_text = workspace.to_string_lossy();
+    gateway.run(
+        &["worktree", "remove", "--force", "--force", &workspace_text],
+        Some(repo_path),
+    )?;
+    beside
 }
 
 /// [`remove`] for what a killed server left of the finished `pipeline_id`. An
@@ -318,6 +330,49 @@ mod tests {
         }
         let left = names_in(&of_repository(root.path(), 1)).unwrap();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// Git goes into what is mounted in a worktree it removes, and deletes all of
+    /// it: a workspace that [`job_directory::remove`] leaves is not left to git.
+    #[test]
+    fn a_workspace_is_deleted_by_the_runner_and_not_by_git() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = root.path().join("repository");
+        std::fs::create_dir(&repository).unwrap();
+        let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let git = |args: &[&str]| {
+            let output = gateway.run(args, Some(&repository)).unwrap();
+            assert!(output.success(), "git {args:?}: {}", output.stderr_str());
+            output.stdout_str().trim().to_string()
+        };
+        git(&["init", "--quiet"]);
+        let tree = git(&["hash-object", "-t", "tree", "-w", "--stdin"]);
+        let author = ["-c", "user.name=Test", "-c", "user.email=test@example.test"];
+        let commit = git(&[&author[..], &["commit-tree", "-m", "seed", &tree]].concat());
+        let workspace = workspace(root.path(), 1, 10);
+        std::fs::create_dir_all(workspace.parent().unwrap()).unwrap();
+        let path = workspace.to_string_lossy();
+        git(&["worktree", "add", "--quiet", "--detach", &path, &commit]);
+        std::fs::write(workspace.join("mounted"), "").unwrap();
+        // As a server that was killed in the middle of `worktree add` leaves it.
+        git(&["worktree", "lock", &path]);
+        let steps = of_repository(root.path(), 1).join("10.steps");
+        std::fs::create_dir(&steps).unwrap();
+
+        let refused = remove_by(
+            |_| Err(io::Error::other("a mount point")),
+            &repository,
+            &workspace,
+        );
+        assert!(workspace.join("mounted").exists());
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains("a mount point"), "{error}");
+        assert!(!steps.exists());
+
+        remove(&repository, &workspace).unwrap();
+        assert!(!workspace.exists());
+        let left = git(&["worktree", "list", "--porcelain"]);
+        assert_eq!(left.matches("worktree ").count(), 1, "{left}");
     }
 
     /// One panic must not leave every job after it without a workspace.

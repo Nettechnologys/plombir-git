@@ -163,7 +163,7 @@ impl Container {
                     container: &self.name,
                     path: self.path.clone(),
                 },
-                mask: &|log: &str| log.to_string(),
+                mask: &crate::log_mask::LogMask::new(&[]),
                 minute: Duration::from_secs(5),
                 needs: &BTreeMap::new(),
                 outputs: &BTreeMap::new(),

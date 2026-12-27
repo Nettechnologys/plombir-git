@@ -1409,7 +1409,10 @@ pub async fn cancel_pipeline(
     }
 
     match rg_db::ops::pipeline_ops::cancel_pipeline_chain(&state.db, id).await {
-        Ok(true) => Json(serde_json::json!({"id": id, "status": "canceled"})).into_response(),
+        Ok(true) => {
+            crate::live_job_log::forget_ended(&state).await;
+            Json(serde_json::json!({"id": id, "status": "canceled"})).into_response()
+        }
         // The pipeline finished on its own before the cancel landed. The
         // request was fine; the state moved.
         Ok(false) => AppError::conflict("pipeline is not active").into_response(),

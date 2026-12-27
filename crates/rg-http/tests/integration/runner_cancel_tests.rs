@@ -19,12 +19,12 @@ use sea_orm::{ConnectionTrait, EntityTrait, PaginatorTrait};
 use crate::common::{register_full, spawn_test_app_with_db};
 
 /// How long the test waits for a state the runner has to reach on its own.
-const SETTLE: std::time::Duration = std::time::Duration::from_secs(20);
+pub(crate) const SETTLE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Liveness period for the runner under test.
-const FAST: std::time::Duration = std::time::Duration::from_millis(200);
+pub(crate) const FAST: std::time::Duration = std::time::Duration::from_millis(200);
 
-async fn wait_for_job_status(db: &rg_db::DatabaseConnection, job_id: i64, status: &str) {
+pub(crate) async fn wait_for_job_status(db: &rg_db::DatabaseConnection, job_id: i64, status: &str) {
     let deadline = tokio::time::Instant::now() + SETTLE;
     loop {
         let job = rg_db::ops::pipeline_ops::get_job(db, job_id)
@@ -106,7 +106,7 @@ impl Drop for KillOnDrop {
 /// A repository with one real commit and a pipeline holding one pending job
 /// that declares a cache and an artifact over `out/`, so a run that publishes
 /// anything leaves a row behind in one of the two tables.
-async fn repo_with_a_publishing_job(
+pub(crate) async fn repo_with_a_publishing_job(
     base: &str,
     db: &rg_db::DatabaseConnection,
     owner: &str,
@@ -202,7 +202,7 @@ async fn assert_nothing_published(db: &rg_db::DatabaseConnection, pipeline_id: i
     );
 }
 
-async fn spawn_runner(
+pub(crate) async fn spawn_runner(
     base: &str,
     db: &rg_db::DatabaseConnection,
     repo_id: i64,

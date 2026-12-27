@@ -422,18 +422,69 @@ base64 of a longer value the secret is part of, such as `user:password` in an
 the job ends, the runner stores the whole log once more and the job page
 reads it from the start: that log is the one the job keeps.
 
+A job that runs as steps shows each step's output while the step runs, under a
+line that names the step, `▶ step 2/5: Tests`. What a step asks to be masked with
+`::add-mask::` is masked in the live text as well, from then on. A click on a
+step shows the step's own log, which is there once the step has ended; until
+then, and when the job was canceled in that step, it shows what the job's log
+has of the step.
+
+What a step asks to be masked is hidden in every log of the job in the same way,
+encoded forms included, wherever in its output it asked. `%0A`, `%0D` and `%25`
+in the value stand for a line feed, a carriage return and `%`, so
+`::add-mask::first line%0Asecond line` asks for two lines. Of a value of several
+lines, and of a secret of several lines, the whole and each line are masked, except
+a line that is blank or, without the white space around it, shorter than four
+bytes: a `}` of a JSON document would hide every `}` in the log. A value of one
+line is masked however short it is; one that is white space only is not. A job may
+ask for up to 1000 values of 32 KiB together. When it asks for more, it goes on, and neither the
+live log nor the logs of its steps show what is printed from there on; a line
+says why.
+
+A job's log keeps up to 2 MiB, 1 MiB of each output stream in a job without steps
+and 512 KiB of each in a step. Of a longer output the first and the last part are
+kept, and a line between them says how many bytes are left out. The cut is made
+where it goes through none of the job's secrets and of what it asked to be masked,
+in any of the forms above: a secret is whole there, and masked, or left out. An
+external runner does not know which of the job's variables are secrets, so there the
+cut goes through the value of none, except the built-in ones and one longer than
+64 KiB. Where there is no such place, or a job on an external runner has more than
+2 MiB of variables, nothing is shown on that side.
+
+An external runner knows only the values it was given as variables. A secret that a
+job reads elsewhere, from a file, a cache, an artifact or the output of another job,
+may be cut in two there, and what is left of it is not masked. Ask for it to be
+masked with `::add-mask::`.
+
+A job that runs out of time, or is stopped because its runner stops hearing
+from it or somebody cancels it, keeps what it had printed: the reason is added
+on a line of its own at the end of the log. So does a step that reaches its own
+`timeout-minutes`.
+
 The live view never holds a job back. A runner whose server is slow or out of
 reach stops showing the log live for the rest of the job; the whole log still
 arrives at the end. An external runner sends the live log as numbered pieces
 (`x-job-log-seq`), so a piece it sends again after a lost answer is written
-once.
+once. When its live log ends before the job does, the piece that says why has
+`x-job-log-cut: true` as well: it does not follow the text before it, and the server
+drops the end of that text where it may be the first half of a secret. A server of
+v0.4.6 or older does not know this header and shows that end.
+
+The live log of one attempt takes at most 8 MiB. It also ends when a piece comes to
+a server that did not take the one before it: after a restart or an upgrade in the
+middle of the job, or on another server of the same instance. That server cannot
+tell whether the piece begins in the middle of a secret, so it does not show it.
+It ends as well when a job prints faster than the server takes it, with more than
+2 MiB waiting. Each time the last line says why, the job goes on, and the whole log is there when
+it ends. With several servers, send all requests of one runner to the same one, and
+live logs do not end early.
 
 ### A job that is interrupted
 
 A job whose server is stopped or killed in the middle runs again from the
 start, on the same job page. What it had printed stays: the job's log keeps the
-text of the interrupted attempt where it was, followed by the logs of its steps
-and a line that says the attempt was interrupted, and the next attempt writes
+text of the interrupted attempt where it was, followed by the logs of those steps
+the text does not show whole, and a line that says the attempt was interrupted, and the next attempt writes
 after that. All interrupted attempts of one job keep at most 8 MiB together,
 headings included. A log that reaches the limit ends with a line that says so,
 and nothing of a later interrupted attempt is added to it.
@@ -460,18 +511,24 @@ written to `_ci_workspaces/<repository id>/<pipeline id>.containers` under the
 repository root before it starts; if that cannot be done, or the daemon does not
 say who it is, the container is not started and the job fails with the reason.
 The next server removes the containers it finds there before it touches the
-workspace. When it cannot show that they are gone, the pipeline waits and its
-first waiting job says so in its log. That is so when Docker does not answer, and
-when the containers were started by another daemon: a server on another host with
-the same storage, for one. A daemon is told by its ID; one that has none, such as
-Podman, by the address in the Docker context or `DOCKER_HOST`, the name of this
-machine, and its `/etc/machine-id`. Without that file, which a server in a
-container has only when its host's is mounted into it
-(`-v /etc/machine-id:/etc/machine-id:ro`), such a daemon is known until the next
-reboot. One without an ID and an address is never taken for the same. If the
-containers are gone for good, delete the `.containers` file and the pipeline
-goes on. The containers of a pipeline that was canceled in the meantime are
-removed as well, at the start of the server or within a minute or so.
+workspace. When it cannot show that they are gone, the pipeline waits: the interrupted job
+stays `running`, so that no other runner is given it, and its log says why below
+what it had printed. The server asks again every minute, and puts the job back in
+the queue once the containers are gone. The same is done where jobs have run on
+external runners since (`external_runners = true`), about ten minutes after the
+last word about the job. The reason in its log is such a word, so the second try
+follows ten minutes after the first, and only then one every minute. That is so
+when Docker does not answer, and when the containers were started by another
+daemon: a server on another host with the same storage, for one. A daemon is
+told by its ID; one that has none, such as Podman, by the address in the Docker
+context or `DOCKER_HOST`, the name of this machine, and its `/etc/machine-id`.
+Without that file, which a server in a container has only when its host's is
+mounted into it (`-v /etc/machine-id:/etc/machine-id:ro`), such a daemon is
+known until the next reboot. One without an ID and an address is never taken for
+the same. If the containers are gone for good, delete the `.containers` file and
+the pipeline goes on. The containers of a pipeline that was canceled in the
+meantime are removed as well, at the start of the server or within a minute or
+so.
 
 The workspace of a pipeline that has finished, `_ci_workspaces/<repository
 id>/<pipeline id>`, goes at the next start of the server if the one before was
@@ -489,7 +546,10 @@ log and is not run again by itself: see
 
 Upgrade the server before its runners. A server of v0.4.6 or older puts the job of
 a runner it no longer hears of back in the queue after about two minutes, whatever
-the version of the runner, so a deploy may run twice there.
+the version of the runner, so a deploy may run twice there. Upgrade the runners
+right after the server: one of v0.4.6 or older cuts a long log itself, wherever the
+limit falls, and a part of a secret may stay beside the cut, which a newer server
+cannot tell from other text.
 
 ## Secrets and workload identity
 

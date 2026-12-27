@@ -3011,6 +3011,18 @@ impl Ran {
     }
 }
 
+/// Secrets named as the variables `matrix.db`, `matrix.none` and the input `note`
+/// are read from.
+const LIKE_A_VALUE: [(&str, &str); 4] = [
+    ("MATRIX_DB", "s3cr3t-db"),
+    ("MATRIX_NONE", "s3cr3t-none"),
+    ("INPUT_NOTE", "s3cr3t-note"),
+    ("EVENT_INPUT_NOTE", "s3cr3t-event"),
+];
+
+/// The repository's variable `PRICE`: a text that spells references.
+const LIKE_A_REFERENCE: &str = "5$ ${MATRIX_DB} ${CI_REF_NAME} ${OTHER}";
+
 /// What starts the pipeline of a [`Ran`].
 #[derive(Clone, Copy, PartialEq)]
 enum Started<'a> {
@@ -3026,8 +3038,19 @@ async fn run_on(runner: &str, workflow: &str) -> Ran {
     run_started_by(runner, workflow, Started::Push).await
 }
 
-/// [`run_on`] for any event. The repository has the variable `REGION`.
+/// [`run_on`] for any event. The repository has the variables `REGION` and
+/// `PRICE` ([`LIKE_A_REFERENCE`]), and the secrets [`LIKE_A_VALUE`].
 async fn run_started_by(runner: &str, workflow: &str, started: Started<'_>) -> Ran {
+    run_beside_files(runner, &[], workflow, started).await
+}
+
+/// [`run_started_by`] in a repository that has `files` as well.
+async fn run_beside_files(
+    runner: &str,
+    files: &[(&str, &str)],
+    workflow: &str,
+    started: Started<'_>,
+) -> Ran {
     use sea_orm::ConnectionTrait;
 
     let external = runner == "external";
@@ -3079,10 +3102,31 @@ async fn run_started_by(runner: &str, workflow: &str, started: Started<'_>) -> R
     )
     .await
     .unwrap();
-    let mut requests = vec![(
-        "/ran/ci/contents/.gitea/workflows/ci.yml",
-        serde_json::json!({ "branch": "main", "content": workflow, "message": "ci" }),
-    )];
+    rg_db::ops::ci_variable_ops::upsert(
+        &db,
+        rg_db::ops::ci_variable_ops::Owner::Repository(repo_id),
+        "PRICE",
+        LIKE_A_REFERENCE,
+        user_id,
+    )
+    .await
+    .unwrap();
+    for (name, value) in LIKE_A_VALUE {
+        let stored = reqwest::Client::new()
+            .put(format!("{base}/api/v1/repos/ran/ci/actions/secrets/{name}"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "value": value }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stored.status(), StatusCode::CREATED, "{name}");
+    }
+    let file = |content: &str| serde_json::json!({ "branch": "main", "content": content, "message": "ci" });
+    let mut requests = files
+        .iter()
+        .map(|(path, content)| (*path, file(content)))
+        .collect::<Vec<_>>();
+    requests.push(("/ran/ci/contents/.gitea/workflows/ci.yml", file(workflow)));
     match started {
         Started::Push => {}
         Started::Dispatch(inputs) => requests.push((
@@ -3916,6 +3960,261 @@ jobs:
         }
         if ran.pipeline.status != "success" {
             wrong.push(format!("{runner}: {}\n{log}", ran.pipeline.status));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// W19CS-R3: what a job leaves for the next one is the text of its `outputs:`,
+/// with nothing filled in but the expressions — in an output that reads a
+/// variable, in one that does not, and in one that has both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_in_the_text_of_an_output_is_text_on_both_runners() {
+    const WORKFLOW: &str = r#"on: push
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { db: [postgres] } }
+    env: { OTHER: "ok ${{ matrix.db }}", SET: "${{ vars.PRICE }}" }
+    outputs:
+      reads: "${{ env.OTHER }}"
+      through: "${{ env.SET }}"
+      plain: "${{ vars.PRICE }}"
+      literal: "$1 ${CI_REF_NAME}"
+      mixed: "${{ env.OTHER }}|${{ vars.PRICE }}|${MATRIX_DB}"
+    steps:
+      - run: echo ran
+  read:
+    needs: probe
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          READS: ${{ needs.probe.outputs.reads }}
+          THROUGH: ${{ needs.probe.outputs.through }}
+          PLAIN: ${{ needs.probe.outputs.plain }}
+          LITERAL: ${{ needs.probe.outputs.literal }}
+          MIXED: ${{ needs.probe.outputs.mixed }}
+        run: |
+          echo "reads [$READS]"
+          echo "through [$THROUGH]"
+          echo "plain [$PLAIN]"
+          echo "literal [$LITERAL]"
+          echo "mixed [$MIXED]"
+"#;
+    let mut wrong = Vec::new();
+    for runner in RUNNERS {
+        let ran = run_on(runner, WORKFLOW).await;
+        let log = ran.log("read");
+        for line in [
+            "reads [ok postgres]".to_owned(),
+            format!("through [{LIKE_A_REFERENCE}]"),
+            format!("plain [{LIKE_A_REFERENCE}]"),
+            "literal [$1 ${CI_REF_NAME}]".to_owned(),
+            format!("mixed [ok postgres|{LIKE_A_REFERENCE}|${{MATRIX_DB}}]"),
+        ] {
+            if !log.lines().any(|printed| printed == line) {
+                wrong.push(format!("{runner}: no `{line}`\n{log}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// card_256e2892440a: `matrix.db` and `secrets.MATRIX_DB` are two values, also in
+/// a job that names both, wherever one of its steps reads them; so are an input
+/// and a secret of its name. A matrix a needed job makes is no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_is_read_beside_a_secret_of_its_name_on_both_runners() {
+    const WORKFLOW: &str = r#"on:
+  workflow_dispatch:
+    inputs:
+      note: { type: string }
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    outputs: { dbs: "${{ steps.make.outputs.dbs }}" }
+    steps:
+      - id: make
+        run: echo 'dbs=["made"]' >> "$GITHUB_OUTPUT"
+  now:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { db: [known], gone: [here] } }
+    env: &env
+      JOB: ${{ matrix.db }} ${{ inputs.note }}
+    steps: &steps
+      - env:
+          DB: ${{ secrets.MATRIX_DB }}
+          NONE: ${{ secrets.MATRIX_NONE }}
+          NOTE: ${{ secrets.INPUT_NOTE }}
+          EVENT: ${{ secrets.EVENT_INPUT_NOTE }}
+          BOTH: ${{ matrix.db }}+${{ secrets.MATRIX_DB }}
+          GONE: ${{ secrets.MATRIX_GONE }}
+        run: |
+          echo "a secret nobody set [$GONE] [${{ secrets.MATRIX_GONE }}] [${{ matrix.gone }}]"
+          [ "$DB $NONE $NOTE $EVENT" = 's3cr3t-db s3cr3t-none s3cr3t-note s3cr3t-event' ] && echo the secrets
+          [ "${{ secrets.MATRIX_DB }}" = s3cr3t-db ] && echo a secret in the script
+          [ "$BOTH" = '${{ matrix.db }}+s3cr3t-db' ] && echo both in one
+          echo 'named [${{ matrix.db }}] [${{ matrix.none }}] [${{ inputs.note }}] [${{ github.event.inputs.note }}]'
+          mkdir -p '${{ matrix.db }}'
+      - run: |
+          echo 'unnamed [${{ matrix.db }}] [${{ matrix.none }}] [${{ inputs.note }}] [${{ github.event.inputs.note }}]'
+          echo "job [$JOB] [${{ env.JOB }}]"
+      - env:
+          DB: ${{ matrix.db }}
+          NONE: ${{ matrix.none }}
+          NOTE: ${{ inputs.note }}
+          EVENT: ${{ github.event.inputs.note }}
+        run: echo "env [$DB] [$NONE] [$NOTE] [$EVENT]"
+      - env:
+          MATRIX_DB: own ${{ matrix.db }}
+        run: |
+          echo "covered [$MATRIX_DB] [${{ matrix.db }}]"
+      - env:
+          MATRIX_DB: own ${{ matrix.db }}
+          KEY: ${{ secrets.MATRIX_DB }}
+        run: |
+          [ "${{ secrets.MATRIX_DB }}" = s3cr3t-db ] && echo 'both covered [${{ matrix.db }}]'
+      - uses: ./.gitea/actions/say
+        with: { db: "${{ matrix.db }}", key: "${{ secrets.MATRIX_DB }}" }
+      - working-directory: ${{ matrix.db }}
+        run: echo "in [$(basename "$PWD")]"
+      - shell: python3 {0}
+        run: print("python [${{ matrix.db }}] [${{ matrix.none }}]")
+      - run: |
+          echo OTHER=written >> "$GITHUB_ENV"
+          mkdir -p kept && echo 1 > kept/one
+      - env:
+          AFTER: ${{ env.JOB }} ${{ env.OTHER }}
+        run: |
+          echo "after [$AFTER] [${{ env.JOB }}] [${{ matrix.db }}]"
+          test -e pwned || echo nothing in a value ran
+      - uses: actions/cache@v4
+        with: { path: kept, key: "kept-${{ matrix.db }}-${{ matrix.none }}" }
+  after:
+    needs: list
+    runs-on: ubuntu-latest
+    strategy: { matrix: { db: "${{ fromJSON(needs.list.outputs.dbs) }}", gone: [here] } }
+    env: *env
+    steps: *steps
+  call:
+    uses: ./.gitea/workflows/called.yml
+    with: { note: "${{ inputs.note }}" }
+    secrets: inherit
+  shapes:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { db: ['', '  ', '${INPUT_NOTE} $(touch pwned)'] } }
+    env: { JOB: "${{ matrix.db }}" }
+    steps:
+      - env:
+          KEY: ${{ secrets.MATRIX_DB }}
+          VALUE: ${{ matrix.db }}
+          THROUGH: ${{ env.JOB }}
+        run: |
+          [ "$KEY" = s3cr3t-db ] && echo "shape [$VALUE] [$THROUGH] [$JOB]"
+          echo 'shape in a script [${{ matrix.db }}] [${{ env.JOB }}]'
+  late:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { db: [known] } }
+    steps:
+      - env: { DB: "${{ secrets.MATRIX_DB }}" }
+        run: |
+          mkdir -p kept && echo 1 > kept/one
+          echo OTHER=written >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        env: { DB: "${{ matrix.db }}" }
+        with: { path: kept, key: "late-${{ env.OTHER }}-${{ env.DB }}-${{ matrix.db }}" }
+"#;
+    const SAY: &str = r#"name: Say
+inputs: { db: {}, key: {} }
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env: { KEY: "${{ inputs.key }}" }
+      run: |
+        [ "$KEY" = s3cr3t-db ] && echo 'an action [${{ inputs.db }}]'
+"#;
+    // `INPUT_DB` holds an expression, `INPUT_NOTE` a text.
+    const CALLED: &str = r#"on:
+  workflow_call:
+    inputs:
+      note: { type: string }
+      db: { type: string, default: "on ${{ github.ref_name }}" }
+jobs:
+  inner:
+    runs-on: ubuntu-latest
+    env: { JOB: "${{ inputs.db }}" }
+    steps:
+      - env:
+          NOTE: ${{ secrets.INPUT_NOTE }}
+          DB: ${{ secrets.INPUT_DB }}
+          VALUE: ${{ inputs.db }}
+        run: |
+          [ "$NOTE" = s3cr3t-note ] && echo "called [$DB] [$VALUE] [$JOB]"
+          echo 'called with [${{ inputs.note }}] [${{ inputs.db }}] [${{ env.JOB }}]'
+"#;
+    const NOTE: &str = r#"a "note" $(touch pwned) ${MATRIX_DB}"#;
+    let files = [
+        ("/ran/ci/contents/.gitea/actions/say/action.yml", SAY),
+        ("/ran/ci/contents/.gitea/workflows/called.yml", CALLED),
+    ];
+    let mut wrong = Vec::new();
+    for runner in RUNNERS {
+        let started = Started::Dispatch(&[("note", NOTE)]);
+        let ran = run_beside_files(runner, &files, WORKFLOW, started).await;
+        let called = ran.log("call/inner");
+        for line in [
+            "called [] [on main] [on main]".to_owned(),
+            format!("called with [{NOTE}] [on main] [on main]"),
+        ] {
+            if !called.lines().any(|printed| printed == line) {
+                wrong.push(format!("{runner}: no `{line}`\n{called}"));
+            }
+        }
+        for db in ["", "  ", "${INPUT_NOTE} $(touch pwned)"] {
+            let log = ran.log(&format!("shapes [db={db}]"));
+            for line in [
+                format!("shape [{db}] [{db}] [{db}]"),
+                format!("shape in a script [{db}] [{db}]"),
+            ] {
+                if !log.lines().any(|printed| printed == line) {
+                    wrong.push(format!("{runner}: no `{line}`\n{log}"));
+                }
+            }
+        }
+        for (job, db) in [("now", "known"), ("after", "made")] {
+            let log = ran.log(&format!("{job} [db={db}, gone=here]"));
+            for line in [
+                "the secrets".to_owned(),
+                "a secret in the script".to_owned(),
+                "both in one".to_owned(),
+                "a secret nobody set [] [] [here]".to_owned(),
+                format!("both covered [{db}]"),
+                format!("an action [{db}]"),
+                format!("named [{db}] [] [{NOTE}] [{NOTE}]"),
+                format!("unnamed [{db}] [] [{NOTE}] [{NOTE}]"),
+                format!("job [{db} {NOTE}] [{db} {NOTE}]"),
+                format!("env [{db}] [] [{NOTE}] [{NOTE}]"),
+                format!("covered [own {db}] [{db}]"),
+                format!("in [{db}]"),
+                format!("python [{db}] []"),
+                format!("after [{db} {NOTE} written] [{db} {NOTE}] [{db}]"),
+                "nothing in a value ran".to_owned(),
+            ] {
+                if !log.lines().any(|printed| printed == line) {
+                    wrong.push(format!("{runner}: {job}: no `{line}`"));
+                }
+            }
+            if !ran.cached(&format!("kept-{db}-")).await {
+                wrong.push(format!("{runner}: {job}: no cache\n{log}"));
+            }
+        }
+        if !ran.cached("late-written-known-known").await {
+            let log = ran.log("late [db=known]");
+            wrong.push(format!("{runner}: late: no cache\n{log}"));
+        }
+        if ran.pipeline.status != "success" {
+            wrong.push(format!("{runner}: {}", ran.pipeline.status));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

@@ -110,6 +110,306 @@ async fn fixture() -> Fixture {
     }
 }
 
+/// W18L-R3: which piece of a live log is written the database decides, for every
+/// server on it. Each is written once, and none after the job has its whole log or
+/// has ended, whichever way it did. The attempt after that begins with its own.
+#[tokio::test]
+async fn a_live_log_takes_each_piece_once_while_its_attempt_runs_on_every_backend() {
+    use rg_db::ops::pipeline_ops::LiveLogPiece::{Refused, Written, WrittenBefore};
+
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let whole = |id: i64| async move {
+        let slice = pipeline_ops::get_job_log_slice(db, id, 0, 10_000)
+            .await
+            .expect("read the log")
+            .expect("the job exists");
+        assert_eq!(
+            slice.content.as_deref().unwrap_or_default().chars().count() as i64,
+            slice.total_length.unwrap_or_default()
+        );
+        slice.content.unwrap_or_default()
+    };
+    let piece = |id: i64, attempt: i64, number: i64, text: &'static str| async move {
+        pipeline_ops::stream_job_log(db, id, attempt, number, text)
+            .await
+            .unwrap_or_else(|error| panic!("write piece {number}: {error:#}"))
+    };
+
+    for ending in ["whole log", "canceled", "out of time", "handed back", "cut"] {
+        let pipeline = pipeline_ops::create_pipeline(
+            db,
+            fixture.repo_id,
+            "1111111111111111111111111111111111111111",
+            "refs/heads/main",
+            "push",
+            None,
+        )
+        .await
+        .expect("create a pipeline");
+        let stage = pipeline_ops::create_stage(db, pipeline.id, "build", 0)
+            .await
+            .expect("create a stage");
+        let id = pipeline_ops::create_job(
+            db, stage.id, "build", "true", None, None, None, None, None, None, false, None, None,
+            None,
+        )
+        .await
+        .expect("create a job")
+        .id;
+        assert_eq!(
+            piece(id, 0, 0, "early").await,
+            Refused,
+            "it does not run yet"
+        );
+        assert!(pipeline_ops::start_job_if_active(db, id, None)
+            .await
+            .expect("start the job"));
+        assert_eq!(pipeline_ops::attempt_of_job(db, id).await.expect("ask"), 1);
+
+        assert_eq!(piece(id, 1, 0, "wörld ").await, Written);
+        assert_eq!(piece(id, 1, 0, "wörld ").await, WrittenBefore);
+        // All of it is held back: nothing to write, and it is taken.
+        assert_eq!(piece(id, 1, 1, "").await, Written);
+        assert_eq!(piece(id, 1, 0, "wörld ").await, Refused);
+        assert_eq!(piece(id, 1, 3, "after a gap").await, Refused);
+        assert_eq!(piece(id, 2, 2, "of another attempt").await, Refused);
+        // Two servers at once: one of them writes it.
+        let (one, other) = tokio::join!(piece(id, 1, 2, "終\n"), piece(id, 1, 2, "終\n"));
+        assert!(
+            matches!(
+                (one, other),
+                (Written, WrittenBefore) | (WrittenBefore, Written)
+            ),
+            "{one:?} and {other:?}"
+        );
+        assert_eq!(whole(id).await, "wörld 終\n");
+
+        match ending {
+            "whole log" => pipeline_ops::update_job_log(db, id, "all of it")
+                .await
+                .expect("store the whole log"),
+            "canceled" => assert!(pipeline_ops::cancel_pipeline_chain(db, pipeline.id)
+                .await
+                .expect("cancel")),
+            "out of time" => {
+                let ended = pipeline_ops::finish_embedded_job(
+                    db,
+                    pipeline.id,
+                    stage.id,
+                    id,
+                    "failed",
+                    Some(-1),
+                    Some("all of it"),
+                    None,
+                )
+                .await
+                .expect("finish");
+                assert!(ended.job_settled);
+            }
+            "handed back" => assert!(pipeline_ops::hand_back_active_job(db, id)
+                .await
+                .expect("hand back")),
+            _ => {
+                let said = pipeline_ops::end_live_job_log(db, id, 1, "no more")
+                    .await
+                    .expect("end it");
+                assert_eq!(said.as_deref(), Some("\n[plombir-git] no more\n"));
+            }
+        }
+        let after = whole(id).await;
+        assert_eq!(piece(id, 1, 3, "late").await, Refused, "{ending}");
+        assert_eq!(piece(id, 1, 2, "終\n").await, Refused, "{ending}");
+        let again = pipeline_ops::end_live_job_log(db, id, 1, "no more")
+            .await
+            .expect("end it again");
+        assert_eq!(again, None, "{ending}");
+        assert_eq!(whole(id).await, after, "{ending}");
+
+        if ending == "handed back" {
+            assert!(pipeline_ops::start_job_if_active(db, id, None)
+                .await
+                .expect("start it again"));
+            assert_eq!(piece(id, 1, 3, "late").await, Refused);
+            assert_eq!(piece(id, 2, 0, "again\n").await, Written);
+            assert_eq!(whole(id).await, format!("{after}again\n"));
+            // The whole log of an attempt after the first is stored in pieces too.
+            pipeline_ops::update_job_log(db, id, "again\n")
+                .await
+                .expect("store the whole log");
+            assert_eq!(piece(id, 2, 1, "late").await, Refused);
+            assert_eq!(whole(id).await, format!("{after}again\n"));
+        }
+    }
+}
+
+/// W18E-N8: a variant that is canceled because another one failed keeps what it
+/// has shown, with the reason after it, and shows no more. One that has printed
+/// nothing has the reason alone.
+#[tokio::test]
+async fn a_variant_canceled_by_fail_fast_keeps_its_live_log_on_every_backend() {
+    use rg_db::ops::pipeline_ops::LiveLogPiece;
+
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let pipeline = pipeline_ops::create_pipeline(
+        db,
+        fixture.repo_id,
+        "1111111111111111111111111111111111111111",
+        "refs/heads/main",
+        "push",
+        None,
+    )
+    .await
+    .expect("create a pipeline");
+    let stage = pipeline_ops::create_stage(db, pipeline.id, "test", 0)
+        .await
+        .expect("create a stage");
+    let mut variants = Vec::new();
+    for name in ["fails", "prints", "again", "waits"] {
+        let id = pipeline_ops::create_job(
+            db, stage.id, name, "true", None, None, None, None, None, None, false, None, None, None,
+        )
+        .await
+        .expect("create a variant")
+        .id;
+        pipeline_matrix_ops::set_matrix_membership(db, id, "test", true, None)
+            .await
+            .expect("make it a variant");
+        if name != "waits" {
+            assert!(pipeline_ops::start_job_if_active(db, id, None)
+                .await
+                .expect("start it"));
+        }
+        variants.push(id);
+    }
+    let [fails, prints, again, waits] = variants[..] else {
+        unreachable!()
+    };
+    for id in [prints, again] {
+        let written = pipeline_ops::stream_job_log(db, id, 1, 0, "wörld\n")
+            .await
+            .expect("show a line");
+        assert_eq!(written, LiveLogPiece::Written);
+    }
+    // Its second attempt has shown nothing yet.
+    assert!(pipeline_ops::hand_back_active_job(db, again)
+        .await
+        .expect("hand it back"));
+    assert!(pipeline_ops::start_job_if_active(db, again, None)
+        .await
+        .expect("start it again"));
+    let log = |id: i64| async move {
+        pipeline_ops::get_job_log_slice(db, id, 0, 1000)
+            .await
+            .expect("read the log")
+            .expect("the job exists")
+            .content
+            .unwrap_or_default()
+    };
+    let kept = log(again).await;
+    assert!(kept.starts_with("wörld\n"), "{kept}");
+
+    let ended = pipeline_ops::finish_embedded_job(
+        db,
+        pipeline.id,
+        stage.id,
+        fails,
+        "failed",
+        Some(1),
+        Some("no\n"),
+        None,
+    )
+    .await
+    .expect("finish");
+    assert!(ended.job_settled);
+
+    let reason = "Canceled: `fails` failed, and the matrix job's strategy.fail-fast is on.\n";
+    assert_eq!(log(prints).await, format!("wörld\n\n{reason}"));
+    assert_eq!(log(again).await, format!("{kept}{reason}"));
+    assert_eq!(log(waits).await, reason);
+    for (id, attempt) in [(prints, 1), (again, 2)] {
+        let job = pipeline_ops::get_job(db, id)
+            .await
+            .expect("read it")
+            .expect("the job exists");
+        assert_eq!(
+            (job.status.as_str(), job.live_log_next),
+            ("canceled", pipeline_ops::LIVE_LOG_IS_OVER)
+        );
+        let before = log(id).await;
+        for number in 0..2 {
+            let late = pipeline_ops::stream_job_log(db, id, attempt, number, "late\n")
+                .await
+                .expect("send a late piece");
+            assert_eq!(late, LiveLogPiece::Refused);
+        }
+        assert_eq!(log(id).await, before);
+    }
+}
+
+/// The upgrade to that number, with a job running: it has sent pieces, and has 0
+/// for the next one, so its live log ends and its whole log is stored as ever.
+#[tokio::test]
+async fn a_job_that_runs_during_the_upgrade_ends_its_live_log_on_every_backend() {
+    use rg_db::ops::pipeline_ops::LiveLogPiece;
+
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let pipeline = pipeline_ops::create_pipeline(
+        db,
+        fixture.repo_id,
+        "1111111111111111111111111111111111111111",
+        "refs/heads/main",
+        "push",
+        None,
+    )
+    .await
+    .expect("create a pipeline");
+    let stage = pipeline_ops::create_stage(db, pipeline.id, "build", 0)
+        .await
+        .expect("create a stage");
+    let id = pipeline_ops::create_job(
+        db, stage.id, "build", "true", None, None, None, None, None, None, false, None, None, None,
+    )
+    .await
+    .expect("create a job")
+    .id;
+    assert!(pipeline_ops::start_job_if_active(db, id, None)
+        .await
+        .expect("start the job"));
+    // As the release before wrote its pieces: 0, 1 and 2, without a number.
+    pipeline_ops::append_job_log(db, id, "sent before\n")
+        .await
+        .expect("store what was sent");
+    // The upgrade runs once more over a column that is there.
+    upgrade_again(db, "m20261226_000022_live_log_next").await;
+
+    assert_eq!(
+        pipeline_ops::stream_job_log(db, id, 1, 3, "half of a secret")
+            .await
+            .expect("send the next one"),
+        LiveLogPiece::Refused
+    );
+    assert!(pipeline_ops::end_live_job_log(db, id, 1, "no more")
+        .await
+        .expect("end it")
+        .is_some());
+    let log = |id: i64| async move {
+        pipeline_ops::get_job_log_slice(db, id, 0, 1000)
+            .await
+            .expect("read the log")
+            .expect("the job exists")
+            .content
+            .unwrap_or_default()
+    };
+    assert_eq!(log(id).await, "sent before\n\n[plombir-git] no more\n");
+    pipeline_ops::update_job_log(db, id, "sent before\nand all the rest\n")
+        .await
+        .expect("store the whole log");
+    assert_eq!(log(id).await, "sent before\nand all the rest\n");
+}
+
 /// A job's log is cut by the database: `substr` over the stored base, then the
 /// appended chunks. PostgreSQL refused the statement outright, so every read
 /// of a log answered 500 there (card_077b1aab471d).

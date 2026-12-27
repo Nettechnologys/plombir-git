@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    PaginatorTrait, QueryFilter, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 
 use crate::entities::pipeline_stage;
@@ -318,6 +318,8 @@ pub(crate) async fn cancel_fail_fast_siblings(
         ))
         .filter(pipeline_job::Column::Id.ne(failed.id))
         .filter(pipeline_job::Column::Status.is_in(pipeline_ops::ACTIVE_WORK_STATUSES))
+        // They are written in the order every transition locks jobs in.
+        .order_by_asc(pipeline_job::Column::Id)
         .all(db)
         .await
         .context("db: find the unfinished variants of a failed matrix job")?;
@@ -342,16 +344,9 @@ pub(crate) async fn cancel_fail_fast_siblings(
         pipeline_concurrency_ops::await_stop(db, &pipeline, &to_stop).await?;
     }
     for sibling in &siblings {
-        pipeline_ops::update_job_result(
-            db,
-            sibling.id,
-            "canceled",
-            None,
-            sibling.log.is_none().then_some(reason.as_str()),
-            None,
-            Some(now),
-        )
-        .await?;
+        pipeline_ops::update_job_result(db, sibling.id, "canceled", None, None, None, Some(now))
+            .await?;
+        pipeline_ops::log_reason_of_end(db, sibling, &reason).await?;
     }
     Ok(siblings.len() as u64)
 }

@@ -1766,8 +1766,14 @@ async fn keep_pull_request_commits(state: &AppState) {
 /// The concurrency groups that waited for a runner to stop its job, longer than
 /// they do, are forgotten on the way.
 ///
+/// A job the embedded runner had begun may have a container that is still at
+/// work, so it is a runner that puts it back, once there is none
+/// ([`recover_one_pipeline`]). Where jobs run on the embedded runner,
+/// [`recover_abandoned_pipelines`] asks for that anyway.
+///
 /// Ten minutes in which something could be `heard` of the job, that is.
 pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
+    live_job_log::forget_ended(state).await;
     if let Err(e) = rg_db::ops::pipeline_concurrency_ops::forget_overdue_stops(&state.db).await {
         tracing::warn!(error = %format!("{e:#}"), "Runner watchdog: overdue holds of concurrency groups stay for the next tick");
     }
@@ -1784,9 +1790,14 @@ pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
             }
         }
     }
+    let mut left_by_an_embedded_runner = std::collections::BTreeSet::new();
     for job in &stuck {
         let job_id = job.id;
-        if job.status == "running" && job.runner_id.is_some() {
+        if rg_db::ops::pipeline_ops::is_of_the_embedded_runner(job) {
+            left_by_an_embedded_runner.insert(job.stage_id);
+            continue;
+        }
+        if job.status == "running" {
             crate::api::runners::end_stuck_runner_job(state, job).await;
             continue;
         }
@@ -1806,30 +1817,45 @@ pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
         };
         if let Err(e) = reset {
             tracing::error!(job_id, error = %format!("{e:#}"), "Failed to reset stuck job");
-        } else if job.status == "running" {
-            // Count the attempt's outcome. The job goes back to
-            // `pending` and will be attempted again, so this is one
-            // attempt that ended in a timeout, not one job that
-            // ended — which is what `ci_jobs_total` counts.
-            //
-            // It used to also decrement the running gauge, which
-            // was wrong in both directions: the embedded runner
-            // never incremented, so this walked the gauge below
-            // zero, and the jobs handed back with their runner are
-            // not itemised, so they were never settled
-            // at all. The gauge is sampled from the rows now
-            // (card_e309fbb5a3fd), so neither asymmetry can reach
-            // it.
-            crate::metrics::recorder::ci_job_finished("timeout", None);
         }
     }
     if !stuck.is_empty() {
         tracing::info!(
             count = stuck.len(),
-            "Runner watchdog: reset {} stuck jobs",
+            "Runner watchdog: dealt with {} stuck jobs",
             stuck.len()
         );
     }
+    if state.external_runners {
+        for stage_id in left_by_an_embedded_runner {
+            if let Err(error) = take_back_jobs_of_an_embedded_runner(state, stage_id).await {
+                tracing::error!(
+                    stage_id,
+                    error = %format!("{error:#}"),
+                    "Runner watchdog: could not put the jobs of an embedded runner that is gone \
+                     back in the queue; they stay as they are"
+                );
+            }
+        }
+    }
+}
+
+/// Have the jobs of the pipeline of `stage_id` that an embedded runner began and
+/// left put back in the queue, for the external runners this server hands its
+/// jobs to now.
+async fn take_back_jobs_of_an_embedded_runner(state: &AppState, stage_id: i64) -> Result<()> {
+    let Some(stage) = rg_db::ops::pipeline_ops::get_stage_by_id(&state.db, stage_id).await? else {
+        return Ok(());
+    };
+    let Some(pipeline) =
+        rg_db::ops::pipeline_ops::get_pipeline(&state.db, stage.pipeline_id).await?
+    else {
+        return Ok(());
+    };
+    if !rg_core::ci::embedded_runners::has_embedded_runner(pipeline.id) {
+        recover_one_pipeline(state, &pipeline).await?;
+    }
+    Ok(())
 }
 
 /// Take the runners without a heartbeat for 90 seconds out of rotation: what they
@@ -2341,6 +2367,11 @@ async fn remove_workspace_of(state: &AppState, repo_id: i64, pipeline_id: i64) -
 /// server on the same database, or of a job whose shell outlived the server that
 /// started it. The pipeline's file lock does: whoever is at work holds it, and
 /// nothing of theirs is touched. The minute tick asks again.
+///
+/// The jobs that were interrupted stay as they are: a container is no process of
+/// anybody's here and holds no lock, and a job in the queue may be taken by a
+/// registered runner at once. The runner that is started puts them back when it
+/// has shown that their containers are gone, or says in the log of one why not.
 async fn recover_one_pipeline(
     state: &AppState,
     pipeline: &rg_db::entities::pipeline::Model,
@@ -2364,20 +2395,19 @@ async fn recover_one_pipeline(
     if !unfinished {
         return Ok(false);
     }
-    let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&state.db, pipeline.id)
-        .await
-        .context("list the jobs of an interrupted pipeline")?;
-    for job in &jobs {
-        if matches!(job.status.as_str(), "assigned" | "running") {
-            rg_db::ops::pipeline_ops::hand_back_active_job(&state.db, job.id)
-                .await
-                .with_context(|| {
-                    format!(
-                        "hand job {} back after the process that held it stopped",
-                        job.id
-                    )
-                })?;
-        }
+    // A registered runner may ask this server for work too, and what it has is its
+    // own: the watchdog ends it, or puts it back, when the runner is silent. An
+    // embedded runner cannot go past such a job, and is started after it.
+    let held_by_a_registered_runner = !state.external_runners
+        && rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&state.db, pipeline.id)
+            .await
+            .context("list the jobs of an interrupted pipeline")?
+            .iter()
+            .any(|job| {
+                job.runner_id.is_some() && matches!(job.status.as_str(), "assigned" | "running")
+            });
+    if held_by_a_registered_runner {
+        return Ok(false);
     }
     // The runner takes it again for itself.
     drop(lock);

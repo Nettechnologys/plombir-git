@@ -209,6 +209,10 @@ upgrade it together with the server:
 - Below protocol 8, which v0.4.6 is, it is not handed a job that puts
   `steps.*.outputs.*` or `needs.*.outputs.*` into `env:` or `working-directory`.
   The job's log names the runner to upgrade.
+- One of v0.4.6 or older may leave a part of a secret beside the place where it cut
+  a long log ([The job log](ci.md#the-job-log)). The server cannot put that right.
+  Upgrade the runners right after the server, and not before it: a server of v0.4.6
+  may show a part of a secret where a newer runner ends a live log early.
 - Below protocol 10 it runs the jobs it ran before as it did. The job's log says
   what differs from a current runner.
 

@@ -208,7 +208,7 @@
   .display-name { color: var(--text-secondary); }
   .owner { color: var(--text-secondary); }
   .owner-name { color: var(--text-primary); }
-  .user-id { font-family: monospace; }
+  .user-id { font-family: var(--font-mono); }
   .date { color: var(--text-secondary); white-space: nowrap; }
   .actions { text-align: right; }
 

@@ -776,21 +776,34 @@ mod engine_ci_config_gate_tests {
     }
 }
 
-/// Resume an already-created pipeline. External runners only need the job to
-/// be moved back to `pending`; an internal runner is recreated from persisted
-/// pipeline state and skips terminal jobs.
+/// Resume an already-created pipeline. External runners take what is `pending`,
+/// so all they may need is that the jobs an embedded runner was interrupted in
+/// are put back there; an internal runner is recreated from persisted pipeline
+/// state and skips terminal jobs.
 async fn resume_pipeline_with_engine(
     params: ResumePipelineParams<'_>,
     engine: &CiEngine,
 ) -> Result<()> {
+    let mut work = RunnerWork::Everything;
     if params.external_runners {
-        tracing::info!(
-            pipeline_id = params.pipeline_id,
-            "manual pipeline released for external runners"
-        );
-        return Ok(());
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(params.db, params.pipeline_id);
+        // Whoever released the pipeline has done so, and an error here undoes
+        // nothing of it. The runner reads the jobs again.
+        let interrupted = jobs.await.map_or(true, |jobs| {
+            jobs.iter()
+                .any(rg_db::ops::pipeline_ops::is_of_the_embedded_runner)
+        });
+        if !interrupted {
+            tracing::info!(
+                pipeline_id = params.pipeline_id,
+                "manual pipeline released for external runners"
+            );
+            return Ok(());
+        }
+        work = RunnerWork::TakeBack;
     }
     spawn_internal_runner(
+        work,
         params.db,
         params.repo_root,
         params.repo_path,
@@ -1266,6 +1279,7 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
     // 6. Spawn pipeline runner in background (only if not using external runners)
     if !external_runners {
         spawn_internal_runner(
+            RunnerWork::Everything,
             db,
             repo_root,
             repo_path,
@@ -1590,37 +1604,90 @@ fn reads_needs(spec: &matrix::MatrixSpec) -> bool {
 
 /// Write an empty text for each input and matrix value a service reads that this
 /// variant does not have: a runner leaves the name of a variable it does not
-/// find in place. A secret of such a name is the runner's to fill in. A service whose image comes out empty is not started, as on
+/// find in place. A service whose image comes out empty is not started, as on
 /// GitHub, whose documentation makes a service conditional that way.
+///
+/// A secret of such a name is the runner's to fill in. The value of the run has
+/// been filled in by then ([`JobData`]).
 fn read_unset_as_empty(context: &mut rg_process::ci_steps::JobContext, variant: &MatrixVariant) {
     let secrets = context.secrets.as_ref();
     let secret = |name: &str| secrets.is_some_and(|secrets| secrets.contains(name));
-    let services = &mut context.services;
-    let read = |text: &str, value: &dyn Fn(&str) -> Option<String>| {
+    let unset = |name: &str| {
+        named_as_a_value(name) && variant.variables.get(name).is_none_or(String::is_empty)
+    };
+    let read = |text: &str| {
         rg_process::ci_steps::replace_placeholders(text, |name| {
-            let of_the_run = ["INPUT_", "EVENT_INPUT_", "MATRIX_"]
-                .iter()
-                .any(|context| name.starts_with(context));
-            let empty = variant.variables.get(name).is_none_or(String::is_empty);
-            if of_the_run && empty && !secret(name) {
+            if unset(name) && !secret(name) {
                 return String::new();
             }
-            value(name).unwrap_or_else(|| format!("${{{name}}}"))
+            format!("${{{name}}}")
         })
     };
-    for service in services.iter_mut() {
+    for service in &mut context.services {
         let credentials = service.credentials.iter_mut();
         let fields = std::iter::once(&mut service.image)
             .chain(service.env.values_mut())
             .chain(credentials.flat_map(|login| [&mut login.username, &mut login.password]));
         for field in fields {
-            *field = read(field, &|_| None);
+            *field = read(field);
         }
     }
-    services.retain(|service| {
-        let image = read(&service.image, &|name| variant.text(name));
+    context.services.retain(|service| {
+        let image = rg_process::ci_steps::replace_placeholders(&service.image, |name| {
+            let value = variant.text(name).filter(|_| !secret(name));
+            value.unwrap_or_else(|| format!("${{{name}}}"))
+        });
         !image.trim().is_empty()
     });
+}
+
+/// Write the values the server knows into the job's outputs that read a variable
+/// ([`rg_process::ci_steps::JobContext::env_outputs`]). A runner that reads none
+/// there takes a `${NAME}` for the text of the output. A value the run does not
+/// have is empty; a secret is not known here, and its name stays.
+///
+/// Every other output is the same for all runners, and is left as it is.
+fn fill_outputs(
+    context: &mut rg_process::ci_steps::JobContext,
+    rows: &JobRowContext<'_>,
+    job_config: &config::JobConfig,
+    variant: &MatrixVariant,
+) -> Result<()> {
+    if context.env_outputs.is_empty() {
+        return Ok(());
+    }
+    let mut values = variable_values(rows, job_config, variant)?;
+    let secrets = context.secrets.as_ref();
+    let unset = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let filled = std::cell::Cell::new(0usize);
+    for name in context.env_outputs.keys() {
+        let Some(output) = context.outputs.get_mut(name) else {
+            continue;
+        };
+        let template = output.replace(SEALED_PERCENT, "%");
+        rg_process::ci_steps::replace_placeholders(&template, |name| {
+            let is_secret = secrets.is_some_and(|secrets| secrets.contains(name));
+            if named_as_a_value(name) && !is_secret {
+                unset.borrow_mut().insert(name.to_owned());
+            }
+            String::new()
+        });
+        for name in unset.take() {
+            values.entry(name).or_default();
+        }
+        *output = rg_process::ci_steps::fill_placeholders(&template, &values, |bytes| {
+            filled.set(filled.get().saturating_add(bytes));
+            variant.budget.has_room(filled.get())
+        });
+    }
+    Ok(())
+}
+
+/// Whether an input or a value of the matrix may be read from a variable `name`.
+fn named_as_a_value(name: &str) -> bool {
+    ["INPUT_", "EVENT_INPUT_", "MATRIX_"]
+        .iter()
+        .any(|context| name.starts_with(context))
 }
 
 /// What every job row of one pipeline is written against.
@@ -1714,7 +1781,7 @@ async fn create_variant_jobs(
         }
         // The workflow is refused for its `env:` when it is read; a key of a
         // matrix is a variable too, and may be one a job left.
-        let mut names = variant.variables.keys();
+        let mut names = variant.coordinates.keys();
         let mark = names.find(|name| rg_process::ci_steps::is_a_mark(name));
         if let Some(name) = mark.filter(|_| job_config.steps.is_some()) {
             return Err(rg_core::error::invalid_request(format!(
@@ -1763,6 +1830,7 @@ async fn create_variant_jobs(
         let context = match &job_config.job_context {
             Some(context) => {
                 let mut context = data.context(context);
+                fill_outputs(&mut context, rows, job_config, &variant)?;
                 read_unset_as_empty(&mut context, &variant);
                 let refused =
                     built_in_actions.store_in(&mut context, rows, job_config, &variant)?;
@@ -2027,7 +2095,7 @@ fn with_texts_filled_in(
     job: &str,
     variables: &std::collections::BTreeMap<&str, &str>,
     mut texts: std::collections::BTreeMap<String, String>,
-    carries: impl Fn(&str) -> bool,
+    carries: impl Fn(&str, &str) -> bool,
 ) -> Result<std::collections::BTreeMap<String, String>> {
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, BTreeSet};
@@ -2100,7 +2168,7 @@ fn with_texts_filled_in(
                  than {MAX_FILLED_TEXT} bytes"
             )));
         }
-        if carries(&value) {
+        if carries(name, &value) {
             texts.insert(name.to_owned(), value);
         }
     }
@@ -2143,16 +2211,13 @@ impl JobData {
         let mut texts = std::collections::BTreeMap::new();
         let mut variables = std::collections::BTreeMap::new();
         if job_config.steps.is_some() {
-            for name in &job_config.input_variables {
+            for name in &variant.data {
                 if let Some(value) = variant.variables.get(name) {
                     texts.insert(name.clone(), value.clone());
                 }
             }
-            for (key, value) in &variant.coordinates {
-                texts.insert(matrix_variable_name(key), value.clone());
-                if rg_process::job_environment::valid_environment_name(key) {
-                    texts.insert(key.clone(), value.clone());
-                }
+            for name in unset_beside_secrets(job_config, variant) {
+                texts.insert(name, String::new());
             }
             // A `$` is a `$` whatever a workflow calls its variables: the job
             // was refused for the name, and here it would change every text.
@@ -2169,6 +2234,8 @@ impl JobData {
             );
         }
         let dollar = rg_process::ci_steps::seal_placeholders("$");
+        // No runner has such a variable: whatever it holds is filled in here.
+        let beside = |name: &str| gitea_actions::read_beside(name).is_some();
         // A variable that took a sealed text — `${{ vars.NAME }}`, or another
         // variable — is filled in once where a field reads it by `${NAME}`,
         // and would leave the sealed spelling there: the field is given the
@@ -2176,12 +2243,13 @@ impl JobData {
         let sealed = if job_config.steps.is_some() {
             let spelling = texts
                 .iter()
-                .filter(|(_, value)| value.contains("${"))
+                .filter(|(name, value)| beside(name) || value.contains("${"))
                 .map(|(name, value)| (name.clone(), rg_process::ci_steps::seal_placeholders(value)))
                 .collect();
-            let mut sealed = with_texts_filled_in(&variant.name, &variables, spelling, |value| {
-                value.contains(&dollar)
-            })?;
+            let mut sealed =
+                with_texts_filled_in(&variant.name, &variables, spelling, |name, value| {
+                    beside(name) || value.contains(&dollar)
+                })?;
             for value in sealed.values_mut() {
                 *value = value.replace(SEALED_PERCENT, "%");
             }
@@ -2202,12 +2270,13 @@ impl JobData {
             }
             let marked = texts
                 .into_iter()
-                .filter(|(_, value)| value.contains(['$', '%']))
+                .filter(|(name, value)| beside(name) || value.contains(['$', '%']))
                 .map(|(name, value)| (name, seal_text(&value)))
                 .collect();
-            in_cache_key = with_texts_filled_in(&variant.name, &variables, marked, |value| {
-                value.contains(&dollar) || value.contains(SEALED_PERCENT)
-            })?;
+            in_cache_key =
+                with_texts_filled_in(&variant.name, &variables, marked, |name, value| {
+                    beside(name) || value.contains(&dollar) || value.contains(SEALED_PERCENT)
+                })?;
             in_cache_key.insert(rg_process::ci_steps::DOLLAR_PLACEHOLDER.to_owned(), dollar);
             for value in in_cache_key.values_mut() {
                 *value = marks_in_cache_key(value);
@@ -2252,6 +2321,9 @@ impl JobData {
         declared: &std::collections::BTreeMap<String, String>,
     ) -> std::collections::BTreeMap<String, String> {
         let mut variables = declared.clone();
+        if self.sealed.is_some() {
+            variables.retain(|name, _| gitea_actions::read_beside(name).is_none());
+        }
         for (name, value) in &mut variables {
             *value = match self.sealed.as_ref().and_then(|sealed| sealed.get(name)) {
                 Some(sealed) => sealed.clone(),
@@ -3188,8 +3260,19 @@ fn nested_engine(engine: &CiEngine) -> std::sync::Arc<CiEngine> {
     std::sync::Arc::new(engine.clone())
 }
 
+/// What a runner is started for.
+#[derive(Clone, Copy)]
+enum RunnerWork {
+    /// The jobs of the pipeline: [`PipelineRunner::run`].
+    Everything,
+    /// Those an earlier runner was interrupted in, to be put back in the queue:
+    /// [`PipelineRunner::take_back`].
+    TakeBack,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_internal_runner(
+    work: RunnerWork,
     db: &sea_orm::DatabaseConnection,
     repo_root: &std::path::Path,
     repo_path: &std::path::Path,
@@ -3242,7 +3325,11 @@ fn spawn_internal_runner(
                 oidc_token_url,
                 &engine,
             );
-            if let Err(error) = runner.run().await {
+            let ended = match work {
+                RunnerWork::Everything => runner.run().await,
+                RunnerWork::TakeBack => runner.take_back().await,
+            };
+            if let Err(error) = ended {
                 tracing::error!(pipeline_id, error = %format!("{error:#}"), "pipeline runner error");
             }
         },
@@ -3676,18 +3763,56 @@ fn condition_variables(
     if job_config.steps.is_none() || !read {
         return Ok(variant.texts());
     }
-    let mut read = variable_values(rows, variant)?;
+    let mut read = variable_values(rows, job_config, variant)?;
     read.retain(|name, _| variant.variables.contains_key(name));
-    Ok(read)
+    Ok(by_their_own_names(read))
+}
+
+/// The variables of the values this variant does not have that the job names a
+/// secret like: each is empty, and not the secret.
+fn unset_beside_secrets<'a>(
+    job_config: &'a config::JobConfig,
+    variant: &'a MatrixVariant,
+) -> impl Iterator<Item = String> + 'a {
+    let context = job_config.job_context.as_ref();
+    let secrets = context.and_then(|context| context.secrets.as_ref());
+    let named = secrets.into_iter().flatten();
+    named
+        .filter(|name| named_as_a_value(name))
+        .map(|name| gitea_actions::beside_a_secret(name))
+        .filter(|variable| !variant.variables.contains_key(variable))
+}
+
+/// `variables` as a condition reads them: a value that stands beside a secret of
+/// its name has that name there, where no secret is read.
+fn by_their_own_names(
+    mut variables: std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let beside = variables
+        .keys()
+        .filter(|name| gitea_actions::read_beside(name).is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    for variable in beside {
+        let value = variables.remove(&variable);
+        if let (Some(name), Some(value)) = (gitea_actions::read_beside(&variable), value) {
+            variables.entry(name.to_owned()).or_insert(value);
+        }
+    }
+    variables
 }
 
 /// Every variable of a variant and of its run by its value, none left as the
 /// `${NAME}` the runner would fill in.
 fn variable_values(
     rows: &JobRowContext<'_>,
+    job_config: &config::JobConfig,
     variant: &MatrixVariant,
 ) -> Result<std::collections::BTreeMap<String, String>> {
     let mut known = run_variables(rows);
+    for name in unset_beside_secrets(job_config, variant) {
+        known.insert(name, String::new());
+    }
     for name in &variant.data {
         if let Some(value) = variant.variables.get(name) {
             known.insert(name.clone(), value.clone());
@@ -3703,7 +3828,7 @@ fn variable_values(
         .iter()
         .map(|(name, value)| (*name, value.as_str()))
         .collect();
-    with_texts_filled_in(&variant.name, &written, known, |_| true)
+    with_texts_filled_in(&variant.name, &written, known, |_, _| true)
 }
 
 /// The key and the paths of the job's cache for this variant. A path that was
@@ -3970,7 +4095,7 @@ fn with_actions_of_variant(
         return Ok((None, of_the_runner));
     }
     let at_run_time = &mut of_the_runner.at_run_time;
-    let values = variable_values(rows, variant)?;
+    let values = variable_values(rows, job_config, variant)?;
     let mut chosen = job_config.clone();
     let mut before = job_config.clone();
     for action in actions {
@@ -4134,6 +4259,7 @@ fn expression_values<'a>(
     let run_values = job_condition_context(rows, &Default::default(), &Default::default());
     let variables = run_variables(rows);
     let input = move |name: &str| {
+        let name = &variant.variable(name);
         let value = variant.variables.get(name).map(String::as_str);
         let value = value.unwrap_or_default();
         if variant.data.contains(name) {
@@ -4385,10 +4511,22 @@ impl MatrixVariant {
         self.coordinates.clone().into_iter().chain(types).collect()
     }
 
+    /// The variable that holds what an expression reads from `name`: another one
+    /// in a job that names a secret `name`.
+    fn variable(&self, name: &str) -> String {
+        let beside = gitea_actions::beside_a_secret(name);
+        if self.variables.contains_key(&beside) {
+            beside
+        } else {
+            name.to_owned()
+        }
+    }
+
     /// The variable `name` as text, for a field no runner fills in.
     fn text(&self, name: &str) -> Option<String> {
-        let value = self.variables.get(name)?;
-        Some(if self.data.contains(name) {
+        let name = self.variable(name);
+        let value = self.variables.get(&name)?;
+        Some(if self.data.contains(&name) {
             value.clone()
         } else {
             open_text(value)
@@ -4396,10 +4534,12 @@ impl MatrixVariant {
     }
 
     fn texts(&self) -> std::collections::BTreeMap<String, String> {
-        self.variables
-            .keys()
-            .filter_map(|name| Some((name.clone(), self.text(name)?)))
-            .collect()
+        by_their_own_names(
+            self.variables
+                .keys()
+                .filter_map(|name| Some((name.clone(), self.text(name)?)))
+                .collect(),
+        )
     }
 }
 
@@ -4777,6 +4917,9 @@ fn matrix_variants(
         .unwrap_or_default()
         .into_iter()
         .collect();
+    let context = config.job_context.as_ref();
+    let secrets = context.and_then(|context| context.secrets.as_ref());
+    let is_secret = |name: &str| secrets.is_some_and(|secrets| secrets.contains(name));
     let Some(combinations) = combinations else {
         return Ok(vec![MatrixVariant {
             name: job_name.to_owned(),
@@ -4814,12 +4957,19 @@ fn matrix_variants(
                      the key)"
                 )));
             }
-            if rg_process::job_environment::valid_environment_name(key) {
+            // Nothing but a script's own `$KEY` reads the variable of the key, and
+            // that is the secret in a job that names one.
+            if rg_process::job_environment::valid_environment_name(key) && !is_secret(key) {
                 variables.insert(key.clone(), value.clone());
                 data.insert(key.clone());
             }
-            variables.insert(derived.clone(), value.clone());
-            data.insert(derived);
+            let variable = if is_secret(&derived) {
+                gitea_actions::beside_a_secret(&derived)
+            } else {
+                derived
+            };
+            variables.insert(variable.clone(), value.clone());
+            data.insert(variable);
         }
         let name = format!(
             "{job_name} [{}]",
@@ -6258,6 +6408,7 @@ mod notification_wiring_tests {
         );
 
         spawn_internal_runner(
+            RunnerWork::Everything,
             &db,
             std::path::Path::new("/nonexistent"),
             std::path::Path::new("/nonexistent/owner/repo.git"),
@@ -19973,6 +20124,236 @@ jobs:
         }
     }
 
+    /// W18E-N9: a variable nobody set excuses the credential it was to be, and
+    /// not the other one, written empty in the file.
+    #[tokio::test]
+    async fn an_unset_credential_does_not_excuse_one_written_empty() {
+        let unset = "${{ vars.NOBODY_SET }}";
+        for (username, password, refused) in [
+            (unset, "''", true),
+            ("' '", unset, true),
+            (unset, unset, false),
+            (unset, "secret", false),
+        ] {
+            let workflow = format!("on: push\njobs:\n  a:\n    services:\n      db:\n        image: postgres:16\n        credentials:\n          username: {username}\n          password: {password}\n    steps:\n      - run: echo ran\n");
+            let published = publish_pipeline_for(&workflow, &[], TestEvent::on("push", None)).await;
+            let error = published
+                .map(|_| ())
+                .err()
+                .map_or(String::new(), |error| format!("{error:#}"));
+            assert_eq!(
+                error.contains("services.db.credentials needs both a username and a password"),
+                refused,
+                "{workflow}: {error}"
+            );
+            assert_eq!(error.is_empty(), !refused, "{workflow}: {error}");
+        }
+    }
+
+    /// W18E-N10, W19CS-R1, W19CS-R2: a secret may have the name of the variable an
+    /// input or a matrix value is read from. A service reads the value, straight
+    /// or through an `env:`, as the text it is; what it is decides whether the
+    /// service is started. The secret stays where the workflow names it, and
+    /// nothing of the value is under its name.
+    #[tokio::test]
+    async fn a_service_reads_a_value_beside_a_secret_of_its_name() {
+        let mut wrong = Vec::new();
+        // What the value is, and what a runner makes of it once it has filled in
+        // the `$` of a sealed text.
+        for value in ["", "  ", "redis:7", "${MATRIX_IMAGE}", "a$b ${KEY}"] {
+            for (expression, secret, called) in [
+                ("matrix.image", "MATRIX_IMAGE", false),
+                ("inputs.x", "INPUT_X", false),
+                ("github.event.inputs.x", "EVENT_INPUT_X", false),
+                ("inputs.x", "INPUT_X", true),
+            ] {
+                for read in [expression, "env.THROUGH"] {
+                    let job = "on:\n  workflow_dispatch:\n    inputs:\n      x: { type: string }\n  workflow_call:\n    inputs:\n      x: { type: string }\njobs:\n  probe:\n    strategy:\n      matrix:\n        image: ['VALUE']\n    env:\n      THROUGH: ${{ EXPR }}\n    services:\n      db: ${{ READ }}\n      own: ${{ secrets.NAME }}\n      zcache:\n        image: redis:7\n        env:\n          VALUE: a[${{ READ }}]\n          KEY: ${{ secrets.NAME }}\n        credentials:\n          username: b[${{ READ }}]\n          password: ${{ secrets.NAME }}\n    steps:\n      - run: echo ran\n"
+                        .replace("'VALUE'", &format!("'{value}'"))
+                        .replace("READ", read)
+                        .replace("EXPR", expression)
+                        .replace("secrets.NAME", &format!("secrets.{secret}"));
+                    // The matrix value of the caller is no text of the called one.
+                    let caller = format!("on: push\njobs:\n  call:\n    uses: ./.gitea/workflows/called.yml\n    with:\n      x: '{value}'\n    secrets: inherit\n");
+                    let inputs = [("x", value)];
+                    let (files, event) = if called {
+                        (
+                            vec![("build.yml", caller.as_str()), ("called.yml", job.as_str())],
+                            TestEvent::on("push", None),
+                        )
+                    } else {
+                        (
+                            vec![("build.yml", job.as_str())],
+                            TestEvent::on(rg_core::ci::WORKFLOW_DISPATCH_EVENT, Some(&inputs)),
+                        )
+                    };
+                    let case = format!("{read} of {expression}, {value:?}, called: {called}");
+                    let (db, pipeline_id, _, _temp) =
+                        match publish_workflows_for(&files, &[], event).await {
+                            Ok(published) => published,
+                            Err(error) => {
+                                wrong.push(format!("{case}: {error:#}"));
+                                continue;
+                            }
+                        };
+                    let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                        .await
+                        .unwrap();
+                    let probe = jobs.iter().find(|job| job.name.contains("probe")).unwrap();
+                    let context: serde_json::Value =
+                        serde_json::from_str(probe.job_context.as_deref().unwrap()).unwrap();
+                    let opened = |text: &serde_json::Value| {
+                        rg_process::ci_steps::open_placeholders(text.as_str().unwrap())
+                    };
+                    let mut found = Vec::new();
+                    for service in context["services"].as_array().unwrap() {
+                        found.push(format!("{}={}", service["key"], opened(&service["image"])));
+                        if service["key"] == "zcache" {
+                            for field in [
+                                &service["env"]["VALUE"],
+                                &service["env"]["KEY"],
+                                &service["credentials"]["username"],
+                                &service["credentials"]["password"],
+                            ] {
+                                // A `${NAME}` of the value is sealed, one of the
+                                // workflow is not.
+                                let text = field.as_str().unwrap();
+                                assert_eq!(
+                                    text.contains(&format!("${{{secret}}}")),
+                                    text == format!("${{{secret}}}"),
+                                    "{case}: {text}"
+                                );
+                                found.push(opened(field));
+                            }
+                        }
+                    }
+                    let mut expected = vec![
+                        format!("\"own\"=${{{secret}}}"),
+                        "\"zcache\"=redis:7".to_owned(),
+                        format!("a[{value}]"),
+                        format!("${{{secret}}}"),
+                        format!("b[{value}]"),
+                        format!("${{{secret}}}"),
+                    ];
+                    if !value.trim().is_empty() {
+                        expected.insert(0, format!("\"db\"={value}"));
+                    }
+                    let variables = probe.variables.as_deref().unwrap_or("{}");
+                    let variables: std::collections::BTreeMap<String, String> =
+                        serde_json::from_str(variables).unwrap();
+                    let under = variables
+                        .keys()
+                        .find(|name| *name == secret || name.starts_with("PLOMBIR_GIT_GIVEN_"));
+                    if found != expected || under.is_some() {
+                        wrong.push(format!("{case}: {found:?}, a variable {under:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// W19CS-N2, W19CS-N3: a runner that reads no `env.*` in the job's outputs
+    /// takes the template for their text, so every value the server knows is in
+    /// it, as the text it is. Neither there nor in the script the API shows does
+    /// a name of the engine's own stand.
+    #[tokio::test]
+    async fn outputs_and_the_shown_script_have_no_name_of_the_engine() {
+        for secret in ["MATRIX_DB", "OTHER"] {
+            let job = "    strategy:\n      matrix:\n        db: ['a$b ${KEY}']\n    env:\n      TARGET: ${{ matrix.db }}\n      SET: ${{ vars.PRICE }}\n      ON: ${{ github.ref_name }}\n      NONE: ${{ inputs.x }}\n    outputs:\n      chosen: ${{ env.TARGET }}|${{ env.SET }}|${{ env.ON }}|${{ env.NONE }}|${{ steps.s.outputs.o }}\n    steps:\n      - id: s\n        working-directory: ${{ vars.PRICE }}\n        env:\n          OUT: ${{ matrix.db }}\n          KEY: ${{ secrets.NAME }}\n        run: echo \"${{ matrix.db }}\"\n"
+                .replace("NAME", secret);
+            let workflow = format!("on:\n  push:\n  workflow_dispatch:\n    inputs:\n      x: {{ type: string }}\njobs:\n  probe:\n{job}");
+            let event = TestEvent {
+                vars: &[("PRICE", "5$ ${MATRIX_DB} 10%")],
+                ..TestEvent::on("push", None)
+            };
+            let (db, pipeline_id, _, _temp) =
+                publish_workflows_for(&[("build.yml", &workflow)], &[], event)
+                    .await
+                    .unwrap();
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                .await
+                .unwrap();
+            let context: serde_json::Value =
+                serde_json::from_str(jobs[0].job_context.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                context["outputs"]["chosen"],
+                "a$b ${KEY}|5$ ${MATRIX_DB} 10%|main||${{ steps.s.outputs.o }}",
+                "{secret}"
+            );
+            let script = &jobs[0].script;
+            for mark in ["PLOMBIR_GIT_GIVEN_", "PLOMBIR_GIT_DOLLAR"] {
+                assert!(!script.contains(mark), "{secret}: {script}");
+            }
+            assert!(script.contains("export OUT=\"${MATRIX_DB}\""), "{script}");
+        }
+    }
+
+    /// W19CS-R3: only the variables an output reads are filled in for the runner
+    /// that cannot read them. A `${NAME}` in the workflow's own text, or in a
+    /// `vars.*` beside them, is text for every runner, and an output that reads no
+    /// variable is the same whatever else the job leaves.
+    #[tokio::test]
+    async fn only_the_variables_of_an_output_are_filled_in_for_an_old_runner() {
+        const PRICE: &str = "5$ ${MATRIX_DB} ${CI_REF_NAME} ${INPUT_X} ${OTHER} 10%";
+        const STEP: &str = "${{ steps.s.outputs.o }}";
+        // The output, what a runner before protocol 10 takes, what any other does.
+        let table = [
+            ("${{ env.OTHER }}", "ok a$b".to_owned(), "${{ env.OTHER }}".to_owned()),
+            ("${{ env.SET }}", PRICE.to_owned(), "${{ env.SET }}".to_owned()),
+            ("${{ vars.PRICE }}", PRICE.to_owned(), PRICE.to_owned()),
+            (
+                "$1 ${CI_REF_NAME} ${{ steps.s.outputs.o }}",
+                format!("$1 ${{CI_REF_NAME}} {STEP}"),
+                format!("$1 ${{CI_REF_NAME}} {STEP}"),
+            ),
+            (
+                "${{ env.OTHER }}|${{ vars.PRICE }}|$1 ${MATRIX_DB} ${KEY}|${{ env.SET }}|${{ steps.s.outputs.o }}",
+                format!("ok a$b|{PRICE}|$1 ${{MATRIX_DB}} ${{KEY}}|{PRICE}|{STEP}"),
+                format!(
+                    "${{{{ env.OTHER }}}}|{PRICE}|$1 ${{MATRIX_DB}} ${{KEY}}|${{{{ env.SET }}}}|{STEP}"
+                ),
+            ),
+        ];
+        for secret in ["MATRIX_DB", "KEY"] {
+            let outputs = table
+                .iter()
+                .enumerate()
+                .map(|(at, (value, ..))| format!("      o{at}: '{value}'\n"))
+                .collect::<String>();
+            let workflow = format!("on:\n  push:\n  workflow_dispatch:\n    inputs:\n      x: {{ type: string }}\njobs:\n  probe:\n    strategy:\n      matrix:\n        db: ['a$b']\n    env:\n      OTHER: ok ${{{{ matrix.db }}}}\n      SET: ${{{{ vars.PRICE }}}}\n    outputs:\n{outputs}    steps:\n      - id: s\n        env:\n          KEY: ${{{{ secrets.{secret} }}}}\n        run: echo ran\n");
+            let event = TestEvent {
+                vars: &[("PRICE", PRICE)],
+                ..TestEvent::on("push", None)
+            };
+            let (db, pipeline_id, _, _temp) =
+                publish_workflows_for(&[("build.yml", &workflow)], &[], event)
+                    .await
+                    .unwrap();
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                .await
+                .unwrap();
+            let context = jobs[0].job_context.as_deref().unwrap();
+            let context: rg_process::ci_steps::JobContext = serde_json::from_str(context).unwrap();
+            let with_env = context.outputs_with_env();
+            let mut wrong = Vec::new();
+            for (at, (value, old, new)) in table.iter().enumerate() {
+                let output = format!("o{at}");
+                for (runner, given, expected) in [
+                    ("old", &context.outputs[&output], old),
+                    ("new", &with_env[&output], new),
+                ] {
+                    if given != expected {
+                        wrong.push(format!(
+                            "{secret}: {runner}: {value}\n  given {given}\n  not   {expected}"
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+    }
+
     /// The other fields of a service read a value the run does not have as empty
     /// too, and what is left of its image is for its own job to fail for.
     #[tokio::test]
@@ -21904,6 +22285,7 @@ jobs:
                 input_variables: _,
                 // "the outputs of a call" below.
                 needed_calls: _,
+                installed_inputs: _,
             } = job;
             let gitea_actions::GiteaStep {
                 name: _,
@@ -22973,7 +23355,7 @@ mod javascript_action_tests {
             let archives = runner::ServerActionArchives {
                 root: repo_root.join(actions::ACTION_ARCHIVES_DIR),
             };
-            let mask = |log: &str| log.to_string();
+            let mask = rg_core::auth::log_mask::LogMask::new(&[]);
             let run = rg_process::ci_steps::run_job_steps(
                 &steps,
                 &env,
@@ -22995,6 +23377,8 @@ mod javascript_action_tests {
                     caches: None,
                     cache_was_there: false,
                     tool_cache: Some(&tool_cache),
+                    live: None,
+                    uncut: None,
                 },
                 &mut rg_process::ci_steps::Silent,
             )

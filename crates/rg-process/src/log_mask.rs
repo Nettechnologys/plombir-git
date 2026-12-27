@@ -47,13 +47,18 @@ pub const MASK: &str = "***";
 
 /// Fragments of a secret shorter than this are not masked: replacing them
 /// would corrupt ordinary output without keeping anything secret.
-const MIN_FRAGMENT_BYTES: usize = 4;
+pub(crate) const MIN_FRAGMENT_BYTES: usize = 4;
+
+/// The longest secret a repository may store. A longer value a job was given is
+/// none, and a cut in its log does not have to keep off it ([`crate::log_cut`]).
+pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 
 /// GNU `base64` wraps its output at 76 columns by default.
-const BASE64_WRAP_COLUMNS: usize = 76;
+pub(crate) const BASE64_WRAP_COLUMNS: usize = 76;
 
 /// Every form of `secrets` a job log might show: each secret, each line of a
-/// multiline one, the padded, unpadded and URL-safe base64 of each of those
+/// multiline one, unless it is blank or short without the white space around it
+/// (a bracket of a JSON document), the padded, unpadded and URL-safe base64 of each of those
 /// (with and without the newline `echo` adds, and wrapped at 76 columns), what
 /// each of them looks like inside the base64 of a longer value
 /// ([`inside_base64`]), and their percent encodings in both hex cases. Forms
@@ -61,7 +66,10 @@ const BASE64_WRAP_COLUMNS: usize = 76;
 pub fn masked_forms(secrets: &[String]) -> Vec<String> {
     let mut forms = std::collections::BTreeSet::new();
     for secret in secrets {
-        for value in std::iter::once(secret.as_str()).chain(secret.lines()) {
+        let lines = secret
+            .split(['\r', '\n'])
+            .filter(|line| line.trim().len() >= MIN_FRAGMENT_BYTES);
+        for value in std::iter::once(secret.as_str()).chain(lines) {
             if value.len() < MIN_FRAGMENT_BYTES {
                 continue;
             }
@@ -146,7 +154,7 @@ enum Matcher {
 }
 
 impl Matcher {
-    fn occurrences(&self, haystack: &str, mut found: impl FnMut(usize, usize)) {
+    fn occurrences(&self, haystack: &[u8], mut found: impl FnMut(usize, usize)) {
         match self {
             Matcher::Automaton(automaton) => {
                 for occurrence in automaton.find_overlapping_iter(haystack) {
@@ -154,14 +162,10 @@ impl Matcher {
                 }
             }
             Matcher::Naive(forms) => {
-                for form in forms {
-                    let mut from = 0;
-                    while let Some(at) = haystack[from..].find(form.as_str()) {
-                        let start = from + at;
-                        found(start, start + form.len());
-                        from = next_char_boundary(haystack, start + 1);
-                        if from >= haystack.len() {
-                            break;
+                for form in forms.iter().map(String::as_bytes) {
+                    for (start, text) in haystack.windows(form.len()).enumerate() {
+                        if text == form {
+                            found(start, start + form.len());
                         }
                     }
                 }
@@ -184,7 +188,20 @@ pub struct LogMask {
 impl LogMask {
     /// The mask for `secrets`, in every form [`masked_forms`] lists.
     pub fn new(secrets: &[String]) -> Self {
-        let forms = masked_forms(secrets);
+        Self::of_forms(masked_forms(secrets))
+    }
+
+    /// This mask, and `asked` with it: what a job asked to be masked is, however
+    /// short.
+    pub(crate) fn with(&self, asked: &[String]) -> Self {
+        let mut forms: std::collections::BTreeSet<String> = self.forms.iter().cloned().collect();
+        forms.extend(masked_forms(asked));
+        forms.extend(asked.iter().filter(|value| !value.is_empty()).cloned());
+        Self::of_forms(forms.into_iter().collect())
+    }
+
+    /// `forms` are sorted.
+    fn of_forms(forms: Vec<String>) -> Self {
         let longest = forms.iter().map(String::len).max().unwrap_or(0);
         if forms.is_empty() {
             return Self {
@@ -195,6 +212,9 @@ impl LogMask {
         }
         let matcher = match aho_corasick::AhoCorasick::builder()
             .match_kind(aho_corasick::MatchKind::Standard)
+            // The forms of a few long secrets are few, for which the default is a
+            // table of some hundred bytes for every byte of them.
+            .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
             .build(&forms)
         {
             Ok(automaton) => Matcher::Automaton(automaton),
@@ -216,27 +236,27 @@ impl LogMask {
 
     /// Whether `text` is the beginning of some form that is longer than it:
     /// an occurrence that may still be completed by what arrives next.
-    fn may_grow_into_a_form(&self, text: &str) -> bool {
+    fn may_grow_into_a_form(&self, text: &[u8]) -> bool {
         // The forms that begin with `text` sort right after everything below
         // it, together.
-        let first = self.forms.partition_point(|form| form.as_str() < text);
+        let first = self.forms.partition_point(|form| form.as_bytes() < text);
         self.forms[first..]
             .iter()
-            .take_while(|form| form.starts_with(text))
+            .take_while(|form| form.as_bytes().starts_with(text))
             .any(|form| form.len() > text.len())
     }
 
     /// The first byte of `text` at or after `from` that an occurrence still
     /// to come could cover: where the earliest tail that may grow into a form
-    /// begins, or the end of `text` when no tail may.
-    fn undecided_from(&self, text: &str, from: usize) -> usize {
+    /// begins, or the end of `text` when no tail may. No form begins inside a
+    /// character, so neither does that tail.
+    fn undecided_from(&self, text: &[u8], from: usize) -> usize {
         if self.forms.is_empty() {
             return text.len();
         }
         // A tail longer than the longest form is no form's beginning.
-        let earliest = floor_char_boundary(text, text.len().saturating_sub(self.longest)).max(from);
+        let earliest = text.len().saturating_sub(self.longest).max(from);
         (earliest..text.len())
-            .filter(|start| text.is_char_boundary(*start))
             .find(|start| self.may_grow_into_a_form(&text[*start..]))
             .unwrap_or(text.len())
     }
@@ -287,8 +307,17 @@ impl MaskStream {
     /// emitted, masked. The rest waits for the next piece or [`Self::finish`].
     pub fn push(&mut self, piece: &str) -> String {
         self.buffer.push_str(piece);
-        let cut = self.mask.undecided_from(&self.buffer, self.unemitted);
+        let cut = self
+            .mask
+            .undecided_from(self.buffer.as_bytes(), self.unemitted);
         self.emit_until(cut)
+    }
+
+    /// Mask `values` too, in everything not emitted yet.
+    pub fn also_mask(&mut self, values: &[String]) {
+        if !values.is_empty() {
+            self.mask = self.mask.with(values);
+        }
     }
 
     /// The end of the log: emit everything still held.
@@ -298,6 +327,14 @@ impl MaskStream {
         self.unemitted = 0;
         self.masking = false;
         masked
+    }
+
+    /// The log goes on with something else than what followed what it was fed:
+    /// what is still held may be a part of a secret, and is never emitted.
+    pub fn cut(&mut self) {
+        self.buffer.clear();
+        self.unemitted = 0;
+        self.masking = false;
     }
 
     /// A new stream with this one's mask, holding nothing: for text that does
@@ -316,7 +353,7 @@ impl MaskStream {
         let mut masked = String::with_capacity(cut - start);
         let mut covered = Vec::new();
         if let Some(matcher) = &self.mask.matcher {
-            matcher.occurrences(&self.buffer, |from, to| {
+            matcher.occurrences(self.buffer.as_bytes(), |from, to| {
                 if to > start && from < cut {
                     covered.push((from.max(start), to.min(cut)));
                 }
@@ -358,13 +395,6 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     index = index.min(text.len());
     while !text.is_char_boundary(index) {
         index -= 1;
-    }
-    index
-}
-
-fn next_char_boundary(text: &str, mut index: usize) -> usize {
-    while index < text.len() && !text.is_char_boundary(index) {
-        index += 1;
     }
     index
 }
@@ -420,6 +450,29 @@ impl Utf8Stream {
         self.pending.clear();
         text
     }
+}
+
+/// What the tests of the cuts look for in a log: whether, masked as the
+/// server does it, it still has a part of `secret`.
+#[cfg(test)]
+pub(crate) fn shows_a_part_of(secret: &str, log: &str) -> bool {
+    const PART: usize = 12;
+    let parts: std::collections::HashSet<&[u8]> = secret.as_bytes().windows(PART).collect();
+    let masked = LogMask::new(&[secret.to_owned()]).mask(log);
+    assert!(masked.contains(MASK), "the secret is nowhere in the log");
+    let shows = masked
+        .as_bytes()
+        .windows(PART)
+        .any(|part| parts.contains(part));
+    shows
+}
+
+/// A value without a repetition in it.
+#[cfg(test)]
+pub(crate) fn long_secret(length: usize) -> String {
+    let mut secret: String = (0..length).map(|n| format!("{n:x}/")).collect();
+    secret.truncate(length);
+    secret
 }
 
 #[cfg(test)]
@@ -581,7 +634,7 @@ mod tests {
         let haystack = "aaaaaabcdabcd ü aaaa";
         let collect = |matcher: &Matcher| {
             let mut found = Vec::new();
-            matcher.occurrences(haystack, |from, to| found.push((from, to)));
+            matcher.occurrences(haystack.as_bytes(), |from, to| found.push((from, to)));
             found.sort_unstable();
             found
         };

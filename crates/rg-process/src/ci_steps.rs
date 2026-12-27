@@ -33,6 +33,11 @@ use std::time::SystemTime;
 
 use crate::ci_condition::{evaluate_step_condition, StepStatus};
 use crate::job_directory::Directory;
+use crate::job_masks::{mask_log, mask_value};
+use crate::live_log::LiveOutput;
+use crate::log_cut::Uncut;
+use crate::log_mask::LogMask;
+use crate::printed::Printed;
 use crate::step_text::{self, EnvReads, TextPiece, Values};
 
 /// Where a containerised job sees the runner's per-job directory of step
@@ -341,6 +346,12 @@ pub struct JobSupport<'a> {
     /// [`CONTAINER_TOOL_CACHE`]. `None` for a job that keeps nothing:
     /// [`run_job_steps`] gives it an empty one that goes with the job.
     pub tool_cache: Option<&'a Path>,
+    /// Where what the steps print is shown while they run, and kept for whoever
+    /// stops the job.
+    pub live: Option<&'a LiveOutput>,
+    /// What no cut in the job's log may go through. `None` when the runner does not
+    /// know the secrets among the job's variables: then none of those.
+    pub uncut: Option<&'a Uncut>,
 }
 
 /// Where a containerised job sees the runner's tool cache.
@@ -1172,8 +1183,9 @@ pub struct StepRun<'a> {
     /// does not see it.
     pub fetched: &'a Path,
     pub backend: StepBackend<'a>,
-    /// Applied to every step log before it leaves this module.
-    pub mask: &'a (dyn Fn(&str) -> String + Sync),
+    /// The job's secrets. With what the steps ask to be masked (`::add-mask::`)
+    /// it is applied to every step log before it leaves this module.
+    pub mask: &'a LogMask,
     /// How long one minute of `timeout-minutes` is: [`MINUTE`], except in a
     /// test that cannot wait for one.
     pub minute: std::time::Duration,
@@ -1482,13 +1494,16 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
     // What each use of a JavaScript action left in `$GITHUB_STATE`, for its
     // later steps (`ActionStep::state`).
     let mut action_states: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    // Values a step asked to be masked (`::add-mask::`), hidden from that
-    // step's log on, beside the secrets `run.mask` already hides.
-    let mut added: Vec<String> = Vec::new();
     // The actions whose files the job has been given. What is in their
     // directory does not tell: the job writes there too.
     let mut in_place: BTreeSet<String> = BTreeSet::new();
     let mut built_in = BuiltInRun::default();
+    let live = run.support.live.cloned();
+    let live = live.unwrap_or_else(|| LiveOutput::channel().0);
+    let printed = live.printed();
+    let uncut = run.support.uncut.cloned();
+    let uncut = uncut.unwrap_or_else(|| Uncut::of_variables(run.job_env));
+    printed.steps_begin(run.mask.clone(), uncut);
     if let Err(error) = Directory::open(run.temp).and_then(|temp| temp.create(EVENT_FILE, b"{}")) {
         tracing::warn!(%error, "could not write the job's event file");
     }
@@ -1547,12 +1562,14 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
                     number,
                     &states,
                     &carried_env,
-                    &added,
+                    &printed,
                     exit_code,
                     reporter,
                 );
                 reporter.finished(&result).await;
+                live.say(&under_its_heading(&result, run.steps.len()));
                 results.push(result);
+                printed.step_ended(combined_log(&results, run.steps.len(), &printed));
                 continue;
             }
         };
@@ -1568,21 +1585,24 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
                 finished_at: None,
                 outputs: BTreeMap::new(),
             };
+            live.say(&under_its_heading(&result, run.steps.len()));
             remember(&mut states, step, &result);
             tell_if_last(
                 run,
                 number,
                 &states,
                 &carried_env,
-                &added,
+                &printed,
                 exit_code,
                 reporter,
             );
             reporter.finished(&result).await;
             results.push(result);
+            printed.step_ended(combined_log(&results, run.steps.len(), &printed));
             continue;
         }
 
+        live.step_begins(number, step_heading(number, run.steps.len(), &step.name));
         reporter.started(number).await;
         let started_at = SystemTime::now();
         let prepared = match &step.action {
@@ -1595,7 +1615,7 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
                 format!("[plombir-git-runner] {}\n", refused.unwrap_or_default()),
                 FileCommands::default(),
             ),
-            Ok(()) => execute_step(run, step, number, &environment).await,
+            Ok(()) => execute_step(run, step, number, &environment, &live).await,
             Err(reason) => (
                 None,
                 format!("[plombir-git-runner] the action's files are not here: {reason}\n"),
@@ -1603,7 +1623,9 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             ),
         };
         let finished_at = SystemTime::now();
-        added.extend(added_masks(&log));
+        // What this step asked to be masked is hidden in all of its log, and in
+        // the logs of the steps after it.
+        let mask = printed.mask();
 
         let mut log = log;
         let mut failed = code != Some(0);
@@ -1680,13 +1702,23 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
                 exit_code = code.filter(|code| *code != 0).unwrap_or(-1);
             }
         }
+        // What the process printed is in the live view; the rest goes after it.
+        let added_by_runner = log
+            .strip_prefix(&printed.of_the_process())
+            .map(|rest| mask_log(mask.as_ref(), rest))
+            .unwrap_or_default();
+        live.say(&cap_log(
+            added_by_runner,
+            crate::live_log::MAX_BATCH_BYTES,
+            &printed.uncut(),
+        ));
         let result = StepResult {
             number,
             name: step.name.clone(),
             outcome,
             conclusion,
             exit_code: code,
-            log: mask_values(&(run.mask)(&log), &added),
+            log: mask_log(mask.as_ref(), &log),
             started_at: Some(started_at),
             finished_at: Some(finished_at),
             outputs,
@@ -1697,12 +1729,15 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             number,
             &states,
             &carried_env,
-            &added,
+            &printed,
             exit_code,
             reporter,
         );
-        reporter.finished(&result).await;
         results.push(result);
+        printed.step_ended(combined_log(&results, run.steps.len(), &printed));
+        if let Some(result) = results.last() {
+            reporter.finished(result).await;
+        }
     }
 
     built_in
@@ -1715,11 +1750,12 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             status,
         )
         .await;
-    let mut log = combined_log(&results, run.steps.len());
+    let mut log = combined_log(&results, run.steps.len(), &printed);
+    let mask = printed.mask();
     for notice in &built_in.notices {
-        push_line(&mut log, &mask_values(&(run.mask)(notice), &added));
+        push_line(&mut log, &mask_value(mask.as_ref(), notice));
     }
-    let end = steps_end(run, &states, &carried_env, &added, exit_code);
+    let end = steps_end(run, &states, &carried_env, &printed, exit_code);
     if let Some(notice) = &end.notice {
         push_line(&mut log, notice);
     }
@@ -1986,7 +2022,7 @@ fn steps_end(
     run: &StepRun<'_>,
     states: &HashMap<String, StepState>,
     carried_env: &[(String, String)],
-    added: &[String],
+    printed: &Printed,
     exit_code: i32,
 ) -> StepsEnd {
     let room = Room::new();
@@ -2014,6 +2050,7 @@ fn steps_end(
     let env = environment.env.into_iter().collect::<BTreeMap<_, _>>();
     let mut outputs = BTreeMap::new();
     let mut total = 0usize;
+    let mask = printed.mask();
     for (name, template) in run.outputs {
         let resolved = replace_expressions(template, |key| {
             let value = match RuntimeKey::parse(key) {
@@ -2025,7 +2062,7 @@ fn steps_end(
             };
             Some(room.admit(key, value))
         });
-        let value = mask_values(&(run.mask)(&resolved), added);
+        let value = mask_value(mask.as_ref(), &resolved);
         total += name.len() + value.len();
         if total > MAX_JOB_OUTPUT_BYTES || room.refusal().or(environment.refused.clone()).is_some()
         {
@@ -2053,12 +2090,12 @@ fn tell_if_last(
     number: usize,
     states: &HashMap<String, StepState>,
     carried_env: &[(String, String)],
-    added: &[String],
+    printed: &Printed,
     exit_code: i32,
     reporter: &mut impl StepReporter,
 ) {
     if number == run.steps.len() {
-        let end = steps_end(run, states, carried_env, added, exit_code);
+        let end = steps_end(run, states, carried_env, printed, exit_code);
         reporter.job_ended(end.exit_code, &end.outputs);
     }
 }
@@ -2097,7 +2134,7 @@ fn within_output_budget(
     Ok(())
 }
 
-fn push_line(log: &mut String, line: &str) {
+pub(crate) fn push_line(log: &mut String, line: &str) {
     if !log.is_empty() && !log.ends_with('\n') {
         log.push('\n');
     }
@@ -2451,6 +2488,7 @@ async fn execute_step(
     step: &StepSpec,
     number: usize,
     environment: &StepEnvironment,
+    live: &LiveOutput,
 ) -> (Option<i32>, String, FileCommands) {
     let env = &environment.env;
     let shell = match Shell::parse(step.shell.as_deref()) {
@@ -2539,13 +2577,13 @@ async fn execute_step(
             for (name, value) in env {
                 command.env(name, value);
             }
-            let output = crate::output_ci_step_in_process_tree(&mut command);
+            let output = crate::output_ci_step_in_process_tree(&mut command, live);
             match timeout {
                 // Dropping the output future kills the step's whole process
                 // group, which is the timeout.
                 Some(limit) => match tokio::time::timeout(limit, output).await {
                     Ok(output) => step_output(output),
-                    Err(_) => (None, timed_out(step)),
+                    Err(_) => (None, timed_out(step, live)),
                 },
                 None => step_output(output.await),
             }
@@ -2577,7 +2615,7 @@ async fn execute_step(
             };
             let mut command =
                 crate::docker_job::exec_command(program, container, &workdir, env, &command);
-            let output = crate::output_ci_step_in_process_tree(&mut command);
+            let output = crate::output_ci_step_in_process_tree(&mut command, live);
             match timeout {
                 Some(limit) => match tokio::time::timeout(limit, output).await {
                     Ok(output) => step_output(output),
@@ -2588,7 +2626,7 @@ async fn execute_step(
                         } else {
                             crate::docker_job::kill_exec_group(program, container, &pid_file).await;
                         }
-                        (None, timed_out(step))
+                        (None, timed_out(step, live))
                     }
                 },
                 None => step_output(output.await),
@@ -2735,26 +2773,14 @@ fn valid_relative_path(path: &str) -> bool {
             .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
-/// `text` with every value in `masks` replaced by `***`, longest first so a
-/// value inside another is not left half-shown.
-fn mask_values(text: &str, masks: &[String]) -> String {
-    let mut sorted: Vec<&String> = masks.iter().filter(|value| !value.is_empty()).collect();
-    sorted.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    let mut masked = text.to_string();
-    for value in sorted {
-        masked = masked.replace(value.as_str(), "***");
-    }
-    masked
-}
+/// The workflow command a step asks with for a value to be masked.
+pub(crate) const ADD_MASK: &str = "::add-mask::";
 
-/// The values a step asked to be masked with the `::add-mask::` workflow
-/// command, from its raw output.
-fn added_masks(log: &str) -> Vec<String> {
-    log.lines()
-        .filter_map(|line| line.trim_start().strip_prefix("::add-mask::"))
-        .map(|value| value.trim_end_matches('\r').to_string())
-        .filter(|value| !value.is_empty())
-        .collect()
+/// Whether `line` asks for a value to be masked, or may turn out to when the rest
+/// of it is there.
+pub(crate) fn adds_a_mask(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with(ADD_MASK) || ADD_MASK.starts_with(line)
 }
 
 fn step_output(output: std::io::Result<crate::CappedJobOutput>) -> (Option<i32>, String) {
@@ -2767,11 +2793,22 @@ fn step_output(output: std::io::Result<crate::CappedJobOutput>) -> (Option<i32>,
     }
 }
 
-fn timed_out(step: &StepSpec) -> String {
-    format!(
-        "[plombir-git-runner] the step ran out of its timeout-minutes: {} and was stopped\n",
-        step.timeout_minutes.unwrap_or_default()
-    )
+/// The log of a step that was stopped at its `timeout-minutes`: what it had
+/// printed, and why it ends there.
+fn timed_out(step: &StepSpec, live: &LiveOutput) -> String {
+    let mut log = live.printed().of_the_process();
+    push_line(
+        &mut log,
+        &format!(
+            "[plombir-git-runner] the step ran out of its timeout-minutes: {} and was stopped",
+            step.timeout_minutes.unwrap_or_default()
+        ),
+    );
+    log
+}
+
+fn step_heading(number: usize, total: usize, name: &str) -> String {
+    format!("▶ step {number}/{total}: {name}")
 }
 
 /// The job log: every step's log under a header naming it, so the log of a
@@ -2780,37 +2817,41 @@ fn timed_out(step: &StepSpec) -> String {
 /// Capped to [`crate::MAX_JOB_LOG_BYTES`] the way one stream is — the first
 /// part and the last part kept, the middle marked — because each step's own
 /// log is already kept whole beside it.
-fn combined_log(results: &[StepResult], total: usize) -> String {
+fn combined_log(results: &[StepResult], total: usize, printed: &Printed) -> String {
     let mut log = String::new();
     for result in results {
-        let verdict = match (result.outcome, result.conclusion) {
-            (StepOutcome::Skipped, _) => "skipped".to_string(),
-            (StepOutcome::Failure, StepOutcome::Success) => {
-                "failed, continued on error".to_string()
-            }
-            (outcome, _) => match result.exit_code {
-                Some(code) if outcome == StepOutcome::Failure => format!("failure (exit {code})"),
-                _ => outcome.as_str().to_string(),
-            },
-        };
-        push_line(
-            &mut log,
-            &format!(
-                "▶ step {}/{total}: {} — {verdict}",
-                result.number, result.name
-            ),
-        );
-        log.push_str(&result.log);
+        let text = under_its_heading(result, total);
+        if !log.is_empty() && !log.ends_with('\n') {
+            log.push('\n');
+        }
+        log.push_str(&text);
     }
-    cap_log(log, crate::MAX_JOB_LOG_BYTES)
+    cap_log(log, crate::MAX_JOB_LOG_BYTES, &printed.uncut())
 }
 
-fn cap_log(log: String, cap: usize) -> String {
+/// The log of one step under the line that names it and says how it went.
+fn under_its_heading(result: &StepResult, total: usize) -> String {
+    let verdict = match (result.outcome, result.conclusion) {
+        (StepOutcome::Skipped, _) => "skipped".to_string(),
+        (StepOutcome::Failure, StepOutcome::Success) => "failed, continued on error".to_string(),
+        (outcome, _) => match result.exit_code {
+            Some(code) if outcome == StepOutcome::Failure => format!("failure (exit {code})"),
+            _ => outcome.as_str().to_string(),
+        },
+    };
+    let heading = step_heading(result.number, total, &result.name);
+    format!("{heading} — {verdict}\n{}", result.log)
+}
+
+/// `log` without its middle, if it has more than `cap` bytes. The cut goes through
+/// nothing of `uncut`: what is masked in the log later has to be whole there.
+pub(crate) fn cap_log(log: String, cap: usize, uncut: &Uncut) -> String {
     if log.len() <= cap {
         return log;
     }
-    let head_end = floor_char_boundary(&log, cap / 4);
+    let head_end = uncut.end_at(log.as_bytes(), floor_char_boundary(&log, cap / 4));
     let tail_start = ceil_char_boundary(&log, log.len() - (cap - cap / 4));
+    let tail_start = uncut.start_at(log.as_bytes(), tail_start);
     format!(
         "{}\n[plombir-git-runner] {} bytes of the job log omitted here; each step keeps its own log whole\n{}",
         &log[..head_end],
@@ -2987,7 +3028,7 @@ pub async fn run_job_steps(
     workspace: &Path,
     image: Option<StepsImage<'_>>,
     services: Option<crate::ci_services::ServicesRun<'_>>,
-    mask: &(dyn Fn(&str) -> String + Sync),
+    mask: &LogMask,
     needs: &BTreeMap<String, NeededJob>,
     outputs: &BTreeMap<String, String>,
     secrets: Option<&BTreeSet<String>>,
@@ -3032,7 +3073,7 @@ pub async fn run_job_steps(
         Some(services) => {
             match crate::ci_services::start_services(&services, job_env, &directory.own.0).await {
                 Ok(started) => Some(started),
-                Err(failed) => return failed_job(failed.exit_code, mask(&failed.log)),
+                Err(failed) => return failed_job(failed.exit_code, mask.mask(&failed.log)),
             }
         }
     };
@@ -3045,6 +3086,9 @@ pub async fn run_job_steps(
         .unwrap_or_default();
 
     let Some(image) = image else {
+        if let Some(live) = support.live {
+            live.before_the_steps(&mask.mask(&services_log));
+        }
         let result = run_steps(
             &StepRun {
                 steps,
@@ -3069,7 +3113,7 @@ pub async fn run_job_steps(
         }
         return JobRun {
             exit_code: result.exit_code,
-            log: format!("{}{}", mask(&services_log), result.log),
+            log: format!("{}{}", mask.mask(&services_log), result.log),
             outputs: result.outputs,
             taken: result.taken,
         };
@@ -3104,12 +3148,24 @@ pub async fn run_job_steps(
             }
             return JobRun {
                 exit_code: failed.exit_code,
-                log: mask(&format!("{services_log}{user_notice}{}", failed.log)),
+                log: mask.mask(&format!("{services_log}{user_notice}{}", failed.log)),
                 outputs: BTreeMap::new(),
                 taken: TakenActions::default(),
             };
         }
     };
+    let mut log = mask.mask(&services_log);
+    log.push_str(&user_notice);
+    log.push_str(&container.pull_log);
+    if !log.is_empty() && !log.ends_with('\n') {
+        log.push('\n');
+    }
+    if let Some(notice) = crate::docker_job::left_out_variables_notice(job_env) {
+        push_line(&mut log, &format!("[plombir-git-runner] {notice}"));
+    }
+    if let Some(live) = support.live {
+        live.before_the_steps(&log);
+    }
     let result = run_steps(
         &StepRun {
             steps,
@@ -3136,15 +3192,6 @@ pub async fn run_job_steps(
     remove_container(image.program, image.name).await;
     if let Some(services) = services {
         services.stop().await;
-    }
-    let mut log = mask(&services_log);
-    log.push_str(&user_notice);
-    log.push_str(&container.pull_log);
-    if !log.is_empty() && !log.ends_with('\n') {
-        log.push('\n');
-    }
-    if let Some(notice) = crate::docker_job::left_out_variables_notice(job_env) {
-        push_line(&mut log, &format!("[plombir-git-runner] {notice}"));
     }
     log.push_str(&result.log);
     JobRun {
@@ -3299,7 +3346,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(&temp).unwrap();
         let env = job_env();
-        let mask = |log: &str| log.replace("hunter2", "***");
+        let mask = LogMask::new(&["hunter2".to_string()]);
         let mut recorder = Recorder::default();
         let result = run_steps(
             &StepRun {
@@ -3509,7 +3556,7 @@ mod tests {
             "echo \"read=${{ steps.greet.outputs.said }} s3cr3t-value\"",
         );
         let env = job_env();
-        let mask = |log: &str| log.to_string();
+        let mask = LogMask::new(&[]);
         let result = run_steps(
             &StepRun {
                 steps: &[main, reader, local, post],
@@ -3584,7 +3631,7 @@ mod tests {
                 actions: &temp,
                 fetched: &temp,
                 backend: StepBackend::Local,
-                mask: &|log: &str| log.to_string(),
+                mask: &LogMask::new(&[]),
                 minute: MINUTE,
                 needs: &BTreeMap::new(),
                 outputs: &BTreeMap::new(),
@@ -3677,7 +3724,7 @@ mod tests {
         not_an_action.continue_on_error = true;
 
         let env = job_env();
-        let mask = |log: &str| log.to_string();
+        let mask = LogMask::new(&[]);
         let result = run_steps(
             &StepRun {
                 steps: &[hello, from_env, inside, local, climbing, not_an_action],
@@ -3743,7 +3790,7 @@ mod tests {
                 }
             })
             .collect();
-        let mask = |log: &str| log.to_string();
+        let mask = LogMask::new(&[]);
         let result = run_steps(
             &StepRun {
                 steps: &[js_step(
@@ -3808,7 +3855,7 @@ mod tests {
             .insert("TOKEN".into(), "pre-${ALPHA}-${lower}-$ALPHA".into());
         let mut action = step("Action / Run", print);
         action.secrets = BTreeSet::from(["SHARED".into()]);
-        let mask = |log: &str| log.to_string();
+        let mask = LogMask::new(&[]);
         let result = run_steps(
             &StepRun {
                 steps: &[workflow, action],
@@ -3850,7 +3897,7 @@ mod tests {
     #[test]
     fn a_job_without_a_secret_list_hides_nothing() {
         let env = vec![("ALPHA".to_string(), "${KEPT}".to_string())];
-        let mask = |log: &str| log.to_string();
+        let mask = LogMask::new(&[]);
         let root = tempfile::tempdir().unwrap();
         let run = StepRun {
             steps: &[],
@@ -3885,7 +3932,7 @@ mod tests {
                 ]),
             },
         )]);
-        let mask = |log: &str| log.to_string();
+        let mask = LogMask::new(&[]);
         let root = tempfile::tempdir().unwrap();
         for (count, output, refused) in [
             (16, "big", None),
@@ -4138,6 +4185,454 @@ mod tests {
         assert!(read.log.contains("[kept]"), "{}", read.log);
     }
 
+    /// card_5d7e93c6948a: what a step printed before its time ran out is what
+    /// tells why it hung.
+    #[tokio::test]
+    async fn a_step_that_ran_out_of_time_keeps_what_it_printed() {
+        let mut slow = step(
+            "Slow",
+            "echo 'waiting for hunter2'\necho loud >&2\nsleep 600",
+        );
+        slow.timeout_minutes = Some(1);
+        let (result, _, _root) = run_with_minute(&[slow], std::time::Duration::from_secs(2)).await;
+        let log = &result.steps[0].log;
+        let [printed, loud, why] =
+            ["waiting for ***\n", "loud\n", "timeout-minutes: 1"].map(|text| {
+                log.find(text)
+                    .unwrap_or_else(|| panic!("no {text:?} in {log:?}"))
+            });
+        assert!(printed < loud && loud < why, "{log}");
+        assert!(result.log.contains("waiting for ***"), "{}", result.log);
+    }
+
+    /// W18L-R7: what a step asks to be masked in a last line without an end counts
+    /// where its output is cut, also when its time runs out. And the live view gets
+    /// the line that says why the step ended.
+    #[tokio::test]
+    async fn the_last_order_of_a_step_that_ran_out_of_time_counts() {
+        use crate::log_mask::{long_secret, shows_a_part_of};
+
+        let asked = long_secret(1511).replace('/', "+");
+        let mut slow = step(
+            "Slow",
+            &format!("yes '{asked}' | head -n 700; printf '::add-mask::%s' '{asked}'; sleep 600"),
+        );
+        slow.timeout_minutes = Some(1);
+        let root = tempfile::tempdir().unwrap();
+        let (live, receiver) = LiveOutput::channel();
+        struct Shown(String);
+        impl crate::live_log::LiveSink for Shown {
+            async fn send(&mut self, text: String) -> bool {
+                self.0.push_str(&text);
+                true
+            }
+            async fn end(&mut self, why: String) {
+                self.send(why).await;
+            }
+        }
+        let mut shown = Shown(String::new());
+        let mask = LogMask::new(&[]);
+        let (steps, env) = ([slow], job_env());
+        let (needs, outputs) = (BTreeMap::new(), BTreeMap::new());
+        let run = async {
+            let live = live;
+            let run = StepRun {
+                steps: &steps,
+                job_env: &env,
+                workspace: root.path(),
+                temp: root.path(),
+                actions: root.path(),
+                fetched: root.path(),
+                backend: StepBackend::Local,
+                mask: &mask,
+                minute: std::time::Duration::from_secs(4),
+                needs: &needs,
+                outputs: &outputs,
+                secrets: None,
+                support: JobSupport {
+                    live: Some(&live),
+                    ..JobSupport::default()
+                },
+            };
+            run_steps(&run, &mut Silent).await
+        };
+        let (result, ()) = tokio::join!(run, crate::live_log::forward(receiver, &mask, &mut shown));
+        for log in [&result.steps[0].log, &result.log] {
+            assert!(log.contains(" omitted here"));
+            assert!(
+                log.contains("::add-mask::***\n"),
+                "{}",
+                &log[log.len() - 200..]
+            );
+            assert!(!shows_a_part_of(&asked, log), "a part is shown");
+        }
+        assert!(shown.0.contains("timeout-minutes: 1"));
+    }
+
+    /// A job stopped from outside has the logs of the steps that ended and what
+    /// the one it was stopped in had printed, all of it masked.
+    #[tokio::test]
+    async fn a_job_that_is_stopped_leaves_what_its_steps_printed() {
+        let root = tempfile::tempdir().unwrap();
+        let env = job_env();
+        let live = LiveOutput::channel().0;
+        let printed = live.printed();
+        let steps = [
+            step("First", "echo '::add-mask::flamingo'\necho one hunter2"),
+            step("Second", "echo two flamingo\nsleep 600"),
+        ];
+        let mask = LogMask::new(&["hunter2".to_string()]);
+        let run = run_steps(
+            &StepRun {
+                steps: &steps,
+                job_env: &env,
+                workspace: root.path(),
+                temp: root.path(),
+                actions: root.path(),
+                fetched: root.path(),
+                backend: StepBackend::Local,
+                mask: &mask,
+                minute: MINUTE,
+                needs: &BTreeMap::new(),
+                outputs: &BTreeMap::new(),
+                secrets: None,
+                support: JobSupport {
+                    live: Some(&live),
+                    ..JobSupport::default()
+                },
+            },
+            &mut Silent,
+        )
+        .await_until(|| {
+            printed
+                .open_step()
+                .is_some_and(|step| step.number == 2 && step.log.contains("two"))
+        })
+        .await;
+        assert!(run, "the second step never printed anything");
+        let log = printed.log_of_stopped("Job timed out after 5 seconds");
+        assert_eq!(
+            log,
+            "▶ step 1/2: First — success\n::add-mask::***\none ***\n\
+             ▶ step 2/2: Second — cancelled\ntwo ***\nJob timed out after 5 seconds\n"
+        );
+        assert_eq!(printed.open_step().unwrap().log, "two ***\n");
+    }
+
+    /// W18L-R2: an order that stands in what is left out of a long output counts
+    /// in that step and in those after it, and hides every form of its value, the
+    /// way the live view does.
+    #[tokio::test]
+    async fn an_order_in_the_middle_of_a_long_output_is_obeyed_everywhere() {
+        let filler = "head -c 600000 /dev/zero | tr '\\0' .; echo";
+        let encoded = "ZHluLXNlY3JldC0xMjM0NTY="; // of the value itself
+        let show = format!("echo dyn-secret-123456 {encoded} dyn%2Dsecret; echo abcdefghi");
+        let steps = [
+            step(
+                "Long",
+                &format!(
+                    "{filler}\necho '::add-mask::dyn-secret-123456'\n\
+                     echo '::add-mask::abcdef'; echo '::add-mask::defghi'\n{filler}\n{show}"
+                ),
+            ),
+            step("Next", &show),
+        ];
+        let (result, _, _root) = run(&steps).await;
+        assert!(result.steps[0].log.contains("omitted here"));
+        assert!(!result.steps[0].log.contains("::add-mask::"));
+        for log in [&result.steps[0].log, &result.steps[1].log, &result.log] {
+            assert!(
+                log.ends_with("*** *** dyn%2Dsecret\n***\n"),
+                "{}",
+                &log[log.len() - 80..]
+            );
+            for shown in ["dyn-secret-123456", encoded, "ghi"] {
+                assert!(!log.contains(shown), "{shown} is shown");
+            }
+        }
+    }
+
+    /// W18L-R6: an external runner does not know which of the job's variables are
+    /// secrets. Wherever it leaves something out — in a step's output, in its
+    /// summary, in the log of the job, and in that of one that was stopped — the
+    /// server finds whole what it has to mask, and so does the runner what a step
+    /// asked for after the beginning had been cut off.
+    #[tokio::test]
+    async fn no_cut_in_a_log_leaves_a_part_of_a_secret() {
+        use crate::log_mask::{long_secret, shows_a_part_of};
+
+        let [secret, asked] = [1009, 1511].map(long_secret);
+        let asked = asked.replace('/', "+");
+        let mut env = job_env();
+        env.push(("SECRET".into(), secret.clone()));
+        let flood = "yes \"$SECRET\" | head -n 700";
+        let steps = [
+            step("Flood", flood),
+            step(
+                "Summary",
+                "yes \"$SECRET\" | head -n 900 >> \"$GITHUB_STEP_SUMMARY\"",
+            ),
+            step(
+                "Asks",
+                &format!("yes '{asked}' | head -n 500; echo '::add-mask::{asked}'"),
+            ),
+            step("Again", flood),
+            step("Stopped", &format!("{flood}; echo printed; sleep 600")),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let (live, receiver) = LiveOutput::channel();
+        let printed = live.printed();
+        #[derive(Default)]
+        struct Kept(Vec<StepResult>);
+        impl StepReporter for Kept {
+            async fn started(&mut self, _number: usize) {}
+            async fn finished(&mut self, result: &StepResult) {
+                self.0.push(result.clone());
+            }
+            fn job_ended(&mut self, _exit_code: i32, _outputs: &BTreeMap<String, String>) {}
+        }
+        // The server masks what it is sent.
+        struct Shown(
+            crate::log_mask::MaskStream,
+            std::sync::Arc<std::sync::Mutex<String>>,
+        );
+        impl crate::live_log::LiveSink for Shown {
+            async fn send(&mut self, text: String) -> bool {
+                let text = self.0.push(&text);
+                self.1.lock().unwrap().push_str(&text);
+                true
+            }
+            async fn end(&mut self, why: String) {
+                self.0.cut();
+                self.send(why).await;
+            }
+        }
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let forwarding = tokio::spawn({
+            let server = LogMask::new(std::slice::from_ref(&secret));
+            let mut sink = Shown(server.stream(), shown.clone());
+            async move { crate::live_log::forward(receiver, &LogMask::new(&[]), &mut sink).await }
+        });
+        let mut kept = Kept::default();
+        let mask = LogMask::new(&[]);
+        let stopped = run_steps(
+            &StepRun {
+                steps: &steps,
+                job_env: &env,
+                workspace: root.path(),
+                temp: root.path(),
+                actions: root.path(),
+                fetched: root.path(),
+                backend: StepBackend::Local,
+                mask: &mask,
+                minute: MINUTE,
+                needs: &BTreeMap::new(),
+                outputs: &BTreeMap::new(),
+                secrets: None,
+                support: JobSupport {
+                    live: Some(&live),
+                    ..JobSupport::default()
+                },
+            },
+            &mut kept,
+        )
+        .await_until(|| {
+            printed
+                .open_step()
+                .is_some_and(|step| step.number == 5 && step.log.ends_with("printed\n"))
+        })
+        .await;
+        assert!(stopped, "the last step did not print all it had to");
+        let mut logs: Vec<_> = kept.0.iter().map(|step| step.log.clone()).collect();
+        logs.push(printed.open_step().unwrap().log);
+        logs.push(printed.log_of_stopped("Job timed out after 5 seconds"));
+        drop((live, printed));
+        forwarding.await.unwrap();
+        logs.push(shown.lock().unwrap().clone());
+
+        for (n, log) in logs.iter().enumerate() {
+            let left_out = log.matches(" omitted here").count();
+            // The third has what it asked for hidden, and none of the other.
+            let of = if n == 2 { &asked } else { &secret };
+            assert_eq!(left_out > 0, n != 1, "log {n} has {left_out} cuts");
+            if n == 2 {
+                assert!(!log.contains(&asked[..12]) && !log.contains(&asked[asked.len() - 12..]));
+                let parts = (0..asked.len() - 12).step_by(100);
+                assert!(!parts.into_iter().any(|at| log.contains(&of[at..at + 12])));
+            } else {
+                assert!(!shows_a_part_of(of, log), "log {n} shows a part");
+            }
+        }
+    }
+
+    /// card_41cbe5002618: a value of several lines, as an action asks for it, is
+    /// hidden line by line in the live view, in the log of each step and in that
+    /// of the job. A bracket on a line of its own is not.
+    #[tokio::test]
+    async fn each_line_of_a_masked_value_is_hidden_everywhere() {
+        let show = "printf '{\\n  \"key\": \"abcd1234\"\\n}\\n'; echo 'key: abcd1234 {}'";
+        let steps = [
+            step(
+                "Asks",
+                &format!(
+                    "echo '::add-mask::{{%0A  \"key\": \"abcd1234\"%0A}}'\n\
+                     echo '::add-mask::abcd1234%0D%0Aefgh%255678'\n{show}"
+                ),
+            ),
+            step("Next", &format!("{show}; echo 'efgh%5678'")),
+        ];
+        let (result, _, _root) = run(&steps).await;
+        assert_eq!(
+            result.steps[0].log,
+            "::add-mask::***\n::add-mask::***\n***\nkey: *** {}\n"
+        );
+        assert_eq!(result.steps[1].log, "***\nkey: *** {}\n***\n");
+
+        let (live, receiver) = LiveOutput::channel();
+        live.step_begins(1, "▶".into());
+        for piece in [
+            "::add-mask::{%0A  \"key\": \"abcd1234\"%",
+            "0A}\n",
+            "{\n  \"key\": \"abcd1234\"\n",
+            "} {}\n",
+        ] {
+            live.offer(crate::live_log::Stream::Stdout, piece.as_bytes());
+        }
+        drop(live);
+        struct Shown(String);
+        impl crate::live_log::LiveSink for Shown {
+            async fn send(&mut self, text: String) -> bool {
+                self.0.push_str(&text);
+                true
+            }
+            async fn end(&mut self, why: String) {
+                self.send(why).await;
+            }
+        }
+        let mut shown = Shown(String::new());
+        crate::live_log::forward(receiver, &LogMask::new(&[]), &mut shown).await;
+        assert_eq!(shown.0, "▶\n::add-mask::***\n*** {}\n");
+    }
+
+    /// W18L-R5: a job that asks for more than can be masked goes on, and nothing
+    /// more of what it prints is shown.
+    #[tokio::test]
+    async fn a_job_that_asks_for_too_many_masks_is_not_shown() {
+        let mut talks = step("Talks", "echo later; echo out=later >> \"$GITHUB_OUTPUT\"");
+        talks.id = Some("talks".into());
+        let steps = [
+            step("Quiet", "echo before"),
+            step(
+                "Asks",
+                "i=0; while [ $i -le 1000 ]; do echo \"::add-mask::value-$i\"; i=$((i+1)); done",
+            ),
+            talks,
+        ];
+        let (result, _, _root) = run(&steps).await;
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.steps[0].log, "before\n");
+        for step in &result.steps[1..] {
+            assert_eq!(
+                step.log,
+                format!(
+                    "[plombir-git-runner] {}\n",
+                    crate::job_masks::TOO_MUCH_TO_MASK
+                )
+            );
+        }
+        assert!(
+            !result.log.contains("later") && !result.log.contains("value-"),
+            "{}",
+            result.log
+        );
+    }
+
+    /// card_55ccc94b2628: what a step prints is in the live view before it ends,
+    /// under its heading, with what the runner says about the steps between them.
+    #[tokio::test]
+    async fn a_steps_output_is_live_while_it_runs() {
+        struct Shown(std::sync::Arc<std::sync::Mutex<String>>);
+        impl crate::live_log::LiveSink for Shown {
+            async fn send(&mut self, text: String) -> bool {
+                self.0.lock().unwrap().push_str(&text);
+                true
+            }
+            async fn end(&mut self, why: String) {
+                self.send(why).await;
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let env = job_env();
+        let (live, receiver) = LiveOutput::channel();
+        let mut skipped = step("Skipped", "echo never");
+        skipped.condition = Some("failure()".into());
+        let mut tolerated = step(
+            "Tolerated",
+            "echo '::add-mask::flamingo'; echo one flamingo; exit 3",
+        );
+        tolerated.continue_on_error = true;
+        let steps = [
+            tolerated,
+            skipped,
+            step("Hangs", "echo 'two flamingo hunter2'\nsleep 600"),
+        ];
+        let mask = LogMask::new(&["hunter2".to_string()]);
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let live_mask = crate::log_mask::LogMask::new(&["hunter2".to_string()]);
+        let mut sink = Shown(shown.clone());
+        let run = StepRun {
+            steps: &steps,
+            job_env: &env,
+            workspace: root.path(),
+            temp: root.path(),
+            actions: root.path(),
+            fetched: root.path(),
+            backend: StepBackend::Local,
+            mask: &mask,
+            minute: MINUTE,
+            needs: &BTreeMap::new(),
+            outputs: &BTreeMap::new(),
+            secrets: None,
+            support: JobSupport {
+                live: Some(&live),
+                ..JobSupport::default()
+            },
+        };
+        let mut reports = Silent;
+        let seen = async {
+            tokio::join!(
+                run_steps(&run, &mut reports),
+                crate::live_log::forward(receiver, &live_mask, &mut sink)
+            )
+        }
+        .await_until(|| shown.lock().unwrap().contains("two"))
+        .await;
+        assert!(seen, "the hanging step showed nothing");
+        assert_eq!(
+            *shown.lock().unwrap(),
+            "▶ step 1/3: Tolerated\n::add-mask::***\none ***\n\
+             [plombir-git-runner] the step failed; continue-on-error lets the job go on\n\
+             ▶ step 2/3: Skipped — skipped\n\
+             ▶ step 3/3: Hangs\ntwo *** ***\n"
+        );
+    }
+
+    /// Polls a run until something is seen of it, then drops it: whether it was.
+    trait AwaitUntil: std::future::Future + Sized {
+        async fn await_until(self, seen: impl Fn() -> bool) -> bool {
+            tokio::select! {
+                _ = self => false,
+                () = async {
+                    while !seen() {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                } => true,
+                () = tokio::time::sleep(std::time::Duration::from_secs(20)) => false,
+            }
+        }
+    }
+    impl<F: std::future::Future> AwaitUntil for F {}
+
     /// A step's `env:` overrides what an earlier step wrote to `$GITHUB_ENV`,
     /// and a `$GITHUB_ENV` line naming a runner variable fails the step.
     #[tokio::test]
@@ -4249,7 +4744,7 @@ mod tests {
     #[tokio::test]
     async fn the_end_of_the_job_is_told_ahead_of_its_last_report() {
         let env = job_env();
-        let mask = |log: &str| log.replace("hunter2", "***");
+        let mask = LogMask::new(&["hunter2".to_string()]);
         let mut deploy = step("Deploy", "echo url=hunter2.example >> \"$GITHUB_OUTPUT\"");
         deploy.id = Some("deploy".into());
         let mut skipped = step("On failure", "exit 1");
@@ -4331,7 +4826,7 @@ mod tests {
         let name = format!("plombir-git-workspace-test-{}", std::process::id());
         let limits = crate::docker_job::JobLimits::default();
         let env = vec![("CI".to_string(), "true".to_string())];
-        let mask = |log: &str| log.to_string();
+        let mask = LogMask::new(&[]);
         let run = run_job_steps(
             &[step(
                 "Write",
@@ -4422,7 +4917,7 @@ mod tests {
             slow,
             after,
         ];
-        let mask = |log: &str| log.to_string();
+        let mask = LogMask::new(&[]);
         let mut recorder = Recorder::default();
         let begun = std::time::Instant::now();
         let result = run_steps(
@@ -4501,7 +4996,7 @@ mod tests {
         let temp = root.path().join("temp");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(&temp).unwrap();
-        let mask = |log: &str| log.replace("hunter2", "***");
+        let mask = LogMask::new(&["hunter2".to_string()]);
         let result = run_steps(
             &StepRun {
                 steps,
@@ -5115,7 +5610,7 @@ mod services_docker_tests {
         specs: &[ServiceSpec],
         reporter: &mut impl StepReporter,
     ) -> JobRun {
-        let mask = |log: &str| log.replace("hunter2", "***");
+        let mask = LogMask::new(&["hunter2".to_string()]);
         run_job_steps(
             steps,
             &job.env,

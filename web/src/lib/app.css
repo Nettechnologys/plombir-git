@@ -67,6 +67,9 @@
   --qr-text: #111;
   --overlay: rgba(0, 0, 0, 0.6);
 
+  /* `Navbar` says how high it is; this is one row of it. */
+  --nav-height: 63px;
+
   /* Dark is the default; the saved light palette overrides native controls. */
   color-scheme: dark;
 
@@ -172,6 +175,11 @@ html, body {
   color: var(--text-primary);
   background: var(--bg-primary);
   -webkit-font-smoothing: antialiased;
+}
+
+/* The navigation covers the top of the window. */
+html {
+  scroll-padding-top: calc(var(--nav-height) + 8px);
 }
 
 /* The only focus ring (`focusRing.test.ts`). A component whose container would
@@ -286,7 +294,7 @@ button {
   background: var(--bg-hover);
 }
 
-:where(.btn-secondary):where(:disabled) {
+:where(.btn-primary, .btn-secondary, .btn-outline, .btn-danger):where(:disabled) {
   opacity: 0.6;
   cursor: not-allowed;
 }

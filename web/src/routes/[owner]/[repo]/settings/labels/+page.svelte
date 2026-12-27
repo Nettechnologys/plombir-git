@@ -548,7 +548,7 @@
     border-radius: 6px;
     color: var(--text-primary);
     font-size: 0.9rem;
-    font-family: monospace;
+    font-family: var(--font-mono);
   }
   
   .form-actions {
