@@ -3141,7 +3141,8 @@ async fn destroy(storage: &dyn BlobStorage, entry: &DeletionJournalEntry) -> boo
     let mut finished = true;
     for representation in &entry.staged {
         match representation {
-            StagedBytes::BlobPrefix { staged, .. } => {
+            StagedBytes::BlobPrefix { live, staged } => {
+                finished &= destroy_added_meanwhile(storage, entry, live).await;
                 let Ok(staged_key) = BlobKey::new(staged) else {
                     tracing::warn!(
                         deletion_id = entry.deletion_id,
@@ -3204,6 +3205,47 @@ async fn destroy(storage: &dyn BlobStorage, entry: &DeletionJournalEntry) -> boo
         }
     }
     finished
+}
+
+/// Delete what an upload put at `live` while the deletion of a release was under
+/// way. Its row went with the release.
+///
+/// Only there is the name made of the id of the deleted row, which nobody gets
+/// again. A repository or a package version of the same name can be back.
+async fn destroy_added_meanwhile(
+    storage: &dyn BlobStorage,
+    entry: &DeletionJournalEntry,
+    live: &str,
+) -> bool {
+    let is_named_by_its_row = matches!(
+        entry.row,
+        Some(DeletedRow::Release(_) | DeletedRow::ReleaseAsset(_))
+    );
+    // One that cannot be parsed is reported with the staged name beside it.
+    let (true, Ok(live)) = (is_named_by_its_row, BlobKey::new(live)) else {
+        return true;
+    };
+    match storage.delete_prefix(&live).await {
+        Ok(true) => tracing::info!(
+            deletion_id = entry.deletion_id,
+            what = entry.what,
+            live_prefix = %live,
+            "deleted the files that were added while their release was being deleted"
+        ),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                deletion_id = entry.deletion_id,
+                what = entry.what,
+                live_prefix = %live,
+                %error,
+                "failed to delete the files that were added while their release was being deleted; \
+                 they still occupy space no metadata accounts for"
+            );
+            return false;
+        }
+    }
+    true
 }
 
 /// Remove the directory behind `key` if nothing is left in it.
