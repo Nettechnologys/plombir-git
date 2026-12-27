@@ -799,6 +799,15 @@ fn resolve_reusable_input_expression(
         value
     };
     let typed_as_number = declares.dispatched_numbers.contains(given);
+    if let (true, GiteaInputValue::String(text), Some(GiteaInputType::Number)) =
+        (typed_as_number, value, declared)
+    {
+        if text.is_empty() {
+            return Ok(HandedOn::Unusable(format!(
+                "is a `number`, and `{key}` is empty in this run"
+            )));
+        }
+    }
     let number = match (value, declared) {
         (GiteaInputValue::String(text), Some(number @ GiteaInputType::Number))
             if typed_as_number =>
@@ -3078,6 +3087,10 @@ impl GiteaWorkflow {
                 let input_type = definition.input_type.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("workflow_dispatch.inputs.{name}.type is required")
                 })?;
+                // The field of the form left as it was.
+                if value.is_empty() && *input_type == GiteaInputType::Number {
+                    continue;
+                }
                 let value = input_type.parses_manual_value(value).ok_or_else(|| {
                     anyhow::anyhow!(
                         "workflow_dispatch input '{name}' must have type {}",
@@ -3089,14 +3102,20 @@ impl GiteaWorkflow {
         }
         let mut resolved = resolve_declared_inputs("workflow_dispatch", definitions, &typed, true)?;
         // GitHub: "Inputs declared as `number` for `workflow_dispatch` are
-        // strings in this context" — the text as it was typed.
+        // strings in this context" — the text as it was typed, and the empty one
+        // when nobody typed any. The 0 its documentation gives a `number` is that
+        // of `workflow_call`.
+        let mut numbers = BTreeSet::new();
         for (name, value) in &mut resolved {
             if let GiteaInputValue::Number(number) = value {
-                self.dispatched_numbers.insert(name.clone());
-                let typed = provided.get(name).cloned();
-                *value = GiteaInputValue::String(typed.unwrap_or_else(|| number.to_string()));
+                let default = definitions.and_then(|inputs| inputs[name].default.as_ref());
+                let default = default.map(|_| number.to_string());
+                let typed = provided.get(name).cloned().or(default);
+                *value = GiteaInputValue::String(typed.unwrap_or_default());
+                numbers.insert(name.clone());
             }
         }
+        self.dispatched_numbers = numbers;
         self.install_inputs(resolved).map_err(anyhow::Error::msg)
     }
 
@@ -6923,6 +6942,22 @@ impl GiteaWorkflow {
             let at = |error: String| format!("jobs.{job_name}: {error}");
             if let Some(condition) = &mut job.condition {
                 *condition = context_in_condition(condition, "inputs.", literal).map_err(at)?;
+            }
+            // A number or a boolean of the call is one in the matrix too, where a
+            // variable of the job would make it a text.
+            for matrix in job
+                .strategy
+                .iter_mut()
+                .filter_map(|strategy| strategy.matrix.as_mut())
+            {
+                matrix.type_values(|text| {
+                    let name = context_member(whole_expression(text)?, "inputs")?;
+                    match input_given(values, &find(name)?)?.1 {
+                        GiteaInputValue::Boolean(value) => Some((*value).into()),
+                        GiteaInputValue::Number(value) => Some(value.clone().into()),
+                        GiteaInputValue::String(_) => None,
+                    }
+                });
             }
             for expression in matrix_expressions(job) {
                 *expression = context_in_expression(expression, "inputs.", &mut { literal })

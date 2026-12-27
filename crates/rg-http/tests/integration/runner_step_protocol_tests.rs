@@ -5556,3 +5556,75 @@ jobs:
         "a group with a value is kept"
     );
 }
+
+/// card_beeb1aba6c7d: a `number` nobody typed into the form is empty, and it was 0;
+/// a `number` and a `boolean` of a call are of their type in a matrix, and they
+/// were texts, which no `exclude` matched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blank_number_is_empty_and_a_number_in_a_matrix_is_one_on_both_runners() {
+    const CALLED: &str = r#"
+on:
+  workflow_call:
+    inputs:
+      count: { type: number }
+      flag: { type: boolean }
+jobs:
+  show:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        count: ["${{ inputs.count }}", 7]
+        flag: ["${{ inputs.flag }}"]
+        exclude:
+          - count: 7
+            flag: true
+    steps:
+      - if: matrix.count == '3.0' && matrix.flag == true
+        run: echo "a number and a boolean"
+"#;
+    const WORKFLOW: &str = r#"
+on:
+  workflow_dispatch:
+    inputs:
+      blank: { type: number }
+      sent: { type: number }
+      given: { type: number, default: 5 }
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "[${{ inputs.blank }}|${{ github.event.inputs.blank }}|${{ inputs.sent }}|${{ inputs.given }}]"
+      - if: inputs.blank
+        run: echo count""ed
+      - if: inputs.given == 5
+        run: echo five
+  call:
+    uses: ./.gitea/workflows/called.yml
+    with: { count: 3, flag: true }
+  hand-on:
+    uses: ./.gitea/workflows/called.yml
+    with:
+      count: ${{ inputs.blank }}
+"#;
+    let files = [("/ran/ci/contents/.gitea/workflows/called.yml", CALLED)];
+    for runner in RUNNERS {
+        let started = Started::Dispatch(&[("sent", "")]);
+        let ran = run_beside_files(runner, &files, WORKFLOW, started).await;
+        let log = ran.log("read");
+        assert!(log.contains("[|||5]"), "{runner}: {log}");
+        assert!(!log.contains("counted"), "{runner}: {log}");
+        assert!(log.contains("five"), "{runner}: {log}");
+        let log = ran.log("call/show [count=3, flag=true]");
+        assert!(log.contains("a number and a boolean"), "{runner}: {log}");
+        let shown = ran.jobs.keys().filter(|name| name.starts_with("call/"));
+        assert_eq!(shown.count(), 1, "{runner}: the 7 is excluded");
+        let refused = ran.jobs.keys().find(|name| name.starts_with("hand-on/"));
+        let log = ran.log(refused.expect("the call is refused, not the file"));
+        assert!(
+            log.contains(
+                "its input `count` is a `number`, and `inputs.blank` is empty in this run"
+            ),
+            "{runner}: {log}"
+        );
+    }
+}

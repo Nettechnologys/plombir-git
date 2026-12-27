@@ -711,7 +711,8 @@ inputs.deploy` is false for an unticked box, and `inputs.deploy == true` reads
 as written. A `number` of `workflow_call` is a number, so `if: inputs.count` is
 false for `0`, and for one the caller left out. A `number` of `workflow_dispatch`
 is a text there and here, the one that was typed, and a text is false only when it
-is empty: write `if: inputs.count > 0`. A `string`, a `choice` and an
+is empty: write `if: inputs.count > 0`. One left blank, without a `default`, is
+empty. A `string`, a `choice` and an
 `environment` are texts too, `'0'` and `'false'` among them.
 `github.event.inputs.NAME` is the
 `workflow_dispatch` input as the event carries it — always text, so a boolean
@@ -1910,7 +1911,9 @@ variant's coordinate in `runs-on`, `container.image`, `environment` and the
 job's `if:`, also for a key such as `node-version` that is no variable name.
 
 A value may read `github.*`, `inputs.*`, `github.event.inputs.*` and `vars.*`:
-`ref: ["${{ github.ref_name }}", dev]`. Any other expression — `secrets.*`,
+`ref: ["${{ github.ref_name }}", dev]`. An input with nothing around it keeps its
+type, so a `number` or a `boolean` of `workflow_call` is one in `matrix.NAME`,
+and `exclude` matches it with the number in the file. Any other expression — `secrets.*`,
 `env.*`, `needs.*` outside `fromJSON` — has no value when the variants are made
 and is refused by name.
 
@@ -2191,7 +2194,7 @@ The rules:
   against `with:` — an undeclared input, a missing required one and a wrong type
   are all refusals. A `workflow_dispatch` input of type `number` may be passed on
   to a `number` as well as to a `string`; GitHub, for which it is a text, refuses
-  the first. An input of any other type is a text here too, whatever it spells.
+  the first. One left blank is no number, and fails the call. An input of any other type is a text here too, whatever it spells.
 - A `with:` reads `inputs.*`, `github.event.inputs.*`, `vars.*` and `github.*`,
   alone or inside a text: `tag: ${{ vars.CHANNEL }}-${{ github.ref_name }}`. Any
   other expression, `needs.*` and `secrets.*` among them, is refused by name. An

@@ -231,6 +231,31 @@ impl MatrixSpec {
         texts
     }
 
+    /// Put the value `typed` has for a string of the file in its place.
+    pub(crate) fn type_values(&mut self, typed: impl Fn(&str) -> Option<Value>) {
+        fn walk(value: &mut Value, typed: &impl Fn(&str) -> Option<Value>) {
+            match value {
+                Value::String(text) => {
+                    if let Some(found) = typed(text) {
+                        *value = found;
+                    }
+                }
+                Value::Array(items) => items.iter_mut().for_each(|item| walk(item, typed)),
+                Value::Object(fields) => {
+                    fields.values_mut().for_each(|field| walk(field, typed));
+                }
+                _ => {}
+            }
+        }
+        if let Self::Entries(entries) = self {
+            for entry in entries.values_mut() {
+                if let MatrixEntry::Value(value) = entry {
+                    walk(value, &typed);
+                }
+            }
+        }
+    }
+
     /// Every string written in the file, where an expression may stand. The
     /// keys are names, and an entry read from an output is not in the file.
     pub(crate) fn texts_mut(&mut self) -> Vec<&mut String> {
