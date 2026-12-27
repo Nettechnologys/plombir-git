@@ -3,6 +3,7 @@
   import { repos, type CommitDiff, type CommitSignature } from '#lib/api/client.svelte';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import DiffFileList from '#lib/components/DiffFileList.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { isUnavailable, optionalSection } from '#lib/optionalSection';
   import { createT, formatDate as formatCalendarDate } from '#lib/i18n';
@@ -192,7 +193,7 @@
     </div>
   {:else if error}
     <div class="error-container">
-      <p class="error-message">{t('commit_detail.error', { error })}</p>
+      <ErrorBanner message={t('commit_detail.error', { error })} />
       <button onclick={retryLoad}>{t('common.retry')}</button>
     </div>
   {:else}
@@ -363,11 +364,6 @@
     text-align: center;
     padding: 3rem;
     color: var(--text-secondary);
-  }
-
-  .error-message {
-    color: var(--red);
-    margin-bottom: 1rem;
   }
 
   .commit-info-state {
@@ -561,11 +557,9 @@
     font-size: 0.875rem;
     color: var(--accent);
     text-decoration: none;
-    transition: opacity 0.2s;
   }
 
   .status-details-link:hover {
-    opacity: 0.8;
     text-decoration: underline;
   }
 
@@ -606,19 +600,19 @@
     white-space: nowrap;
   }
   .gpg-badge.verified {
-    background: rgba(63, 185, 80, 0.12);
-    color: var(--green, #3fb950);
-    border: 1px solid rgba(63, 185, 80, 0.25);
+    background: var(--success-bg);
+    color: var(--success-text);
+    border: 1px solid var(--success-border);
   }
   .gpg-badge.unverified {
-    background: rgba(248, 81, 73, 0.1);
-    color: var(--red, #f85149);
-    border: 1px solid rgba(248, 81, 73, 0.2);
+    background: var(--danger-bg);
+    color: var(--danger-text);
+    border: 1px solid var(--error-border);
   }
   /* Neutral on purpose: an unchecked signature is not a warning. */
   .gpg-badge.unchecked {
     background: var(--bg-tertiary);
-    color: var(--text-secondary, var(--text-muted));
+    color: var(--text-secondary);
     border: 1px solid var(--border-light);
   }
   .gpg-badge.no-sig {
@@ -627,5 +621,5 @@
     border: 1px solid var(--border-light);
   }
   .gpg-icon { font-size: 12px; }
-  .gpg-signer { font-weight: 400; opacity: 0.85; }
+  .gpg-signer { font-weight: 400; }
 </style>

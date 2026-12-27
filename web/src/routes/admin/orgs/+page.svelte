@@ -6,6 +6,7 @@
   import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import { untrack } from 'svelte';
   import Modal from '#lib/components/Modal.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
 
@@ -103,7 +104,7 @@
   </div>
 
   {#if error}
-    <div class="error">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -176,7 +177,7 @@
         {t('admin.orgs.delete_warning', { name: deleteTarget.name })}
       </p>
       {#if error}
-        <div class="error">{error}</div>
+        <ErrorBanner message={error} />
       {/if}
       <div class="modal-actions">
         <button class="btn-danger" onclick={handleDelete} disabled={deleting}>
@@ -194,7 +195,6 @@
   .back:hover { color: var(--accent); text-decoration: none; }
   h1 { margin: 0.5rem 0 0; }
   .meta { color: var(--text-secondary); margin: 0; }
-  .error { color: #f85149; background: rgba(248, 81, 73, 0.1); padding: 0.5rem 0.75rem; border-radius: 6px; margin-bottom: 1rem; }
   .loading { color: var(--text-secondary); }
   .empty { color: var(--text-secondary); font-style: italic; }
 
@@ -212,17 +212,16 @@
   .date { color: var(--text-secondary); white-space: nowrap; }
   .actions { text-align: right; }
 
-  .badge { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 8px; font-size: 0.8rem; background: rgba(63, 185, 80, 0.15); color: #3fb950; border: 1px solid #3fb950; }
-  .badge.unmanaged { background: rgba(210, 153, 34, 0.15); color: #d29922; border-color: #d29922; }
-  .badge.private { background: rgba(248, 81, 73, 0.15); color: #f85149; border-color: #f85149; }
+  .badge { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 8px; font-size: 0.8rem; background: var(--success-bg); color: var(--success-text); border: 1px solid var(--green); }
+  .badge.unmanaged { background: var(--warning-bg); color: var(--warning-text); border-color: var(--yellow); }
+  .badge.private { background: var(--danger-bg); color: var(--danger-text); border-color: var(--red); }
 
   .pagination { display: flex; align-items: center; gap: 1rem; margin-top: 1rem; }
   .pagination button { background: var(--bg-secondary); border: 1px solid var(--border); color: var(--text-primary); border-radius: 6px; padding: 0.4rem 0.8rem; cursor: pointer; }
   .pagination button:disabled { opacity: 0.5; cursor: not-allowed; }
   .pagination span { color: var(--text-secondary); font-size: 0.9rem; }
 
-  .btn-danger { background: rgba(248, 81, 73, 0.15); border: 1px solid #f85149; color: #f85149; border-radius: 4px; padding: 0.25rem 0.6rem; font-size: 0.8rem; cursor: pointer; }
-  .btn-danger:hover { background: rgba(248, 81, 73, 0.25); }
+  .btn-danger { background: var(--danger-bg); border: 1px solid var(--red); color: var(--danger-text); border-radius: 4px; padding: 0.25rem 0.6rem; font-size: 0.8rem; cursor: pointer; }
   .btn-danger:disabled { opacity: 0.6; cursor: not-allowed; }
 
   /* Modal */

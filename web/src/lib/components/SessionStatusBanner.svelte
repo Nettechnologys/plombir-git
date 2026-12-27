@@ -36,9 +36,9 @@
     align-items: center;
     gap: 8px;
     padding: 8px 16px;
-    color: var(--red, #f85149);
-    background: rgba(248, 81, 73, 0.15);
-    border-bottom: 1px solid rgba(248, 81, 73, 0.45);
+    color: var(--danger-text);
+    background: var(--danger-bg);
+    border-bottom: 1px solid var(--error-border);
     font-size: 13px;
     font-weight: 500;
     z-index: 50;

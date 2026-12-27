@@ -1218,3 +1218,85 @@ async fn the_audit_log_does_not_depend_on_the_client_staying() {
     assert_eq!(written.len(), 1);
     assert_eq!(written[0].username.as_deref(), Some("cutter"));
 }
+
+/// An upload that stops half way leaves nothing: neither the part that arrived
+/// nor a record of the file.
+#[tokio::test]
+async fn a_file_whose_upload_was_cut_leaves_nothing_behind() {
+    use rg_core::staging::StagingArea;
+    use tokio::io::AsyncWriteExt as _;
+
+    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    let (token, _) = register_full(&base, "cutter", "cutter@example.com").await;
+    crate::common::create_initialised_repo(&base, &token, "work").await;
+    let (_, issue) = crate::common::create_issue(&base, &token, "cutter", "work", "An issue").await;
+    let release: serde_json::Value = reqwest::Client::new()
+        .post(format!("{base}/api/v1/repos/cutter/work/releases"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "tag_name": "v1", "title": "First" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let release = release["id"].as_i64().expect("release id");
+    let form = "--cut\r\nContent-Disposition: form-data; name=\"attachment\"; \
+                filename=\"notes.txt\"\r\n\r\n";
+
+    for (area, path, headers, before) in [
+        (
+            StagingArea::ReleaseUploads,
+            format!("releases/{release}/assets"),
+            "Content-Type: application/octet-stream\r\nX-Asset-Filename: tool.bin",
+            "",
+        ),
+        (
+            StagingArea::Attachments,
+            format!("issues/{issue}/assets"),
+            "Content-Type: multipart/form-data; boundary=cut",
+            form,
+        ),
+    ] {
+        let staging = area.path_in(&repo_root);
+        let staged = || -> Vec<u64> {
+            std::fs::read_dir(&staging).map_or_else(
+                |_| Vec::new(),
+                |files| {
+                    files
+                        .map(|file| file.unwrap().metadata().map_or(0, |file| file.len()))
+                        .collect()
+                },
+            )
+        };
+        let until = async |what: &str, reached: &dyn Fn(&[u64]) -> bool| {
+            let started = std::time::Instant::now();
+            while !reached(&staged()) {
+                assert!(started.elapsed() < STEP, "{path}: {what}: {:?}", staged());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let mut client = tokio::net::TcpStream::connect(base.trim_start_matches("http://"))
+            .await
+            .unwrap();
+        let head = format!(
+            "POST /api/v1/repos/cutter/work/{path} HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: Bearer {token}\r\n{headers}\r\nContent-Length: 1000000\r\n\r\n\
+             {before}"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&[b'x'; 100_000]).await.unwrap();
+        until("nothing of it was kept", &|files| {
+            files.iter().any(|length| *length > 0)
+        })
+        .await;
+        drop(client);
+        until("the part that arrived stayed", &<[u64]>::is_empty).await;
+    }
+    assert_eq!(
+        rg_db::ops::release_ops::count_assets(&db, release)
+            .await
+            .unwrap(),
+        0
+    );
+}

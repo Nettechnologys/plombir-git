@@ -5,6 +5,7 @@
   import { createT } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -106,7 +107,7 @@
 <svelte:head><title>{t('settings.environments.title')} · {owner}/{repo}</title></svelte:head>
 <div class="settings-page">
   <header><h1>{t('settings.environments.heading')}</h1><p>{t('settings.environments.desc')}</p></header>
-  {#if error}<div class="message" role="alert">{error}</div>{/if}
+  {#if error}<ErrorBanner message={error} />{/if}
   <section><h2>{editingId === null ? t('settings.environments.create') : t('settings.environments.edit_title')}</h2><form onsubmit={save}>
     <label for="environment-name">{t('settings.environments.name')}</label><input id="environment-name" bind:value={name} maxlength="255" disabled={saving} required />
     <label class="check"><input type="checkbox" bind:checked={isProtected} disabled={saving} /> {t('settings.environments.require_approval')}</label>
@@ -119,4 +120,4 @@
 
 <ConfirmModal {confirmer} />
 
-<style>.settings-page{max-width:880px}header,section{margin-bottom:28px}header p,article p,label span{color:var(--text-secondary)}form{display:grid;gap:9px}input{padding:8px 10px}.check,.actions{display:flex;align-items:center;gap:8px}.check input{width:auto}.message{color:var(--red);padding:12px;border:1px solid var(--border);border-radius:var(--radius)}.list{display:grid;gap:10px}article{display:flex;align-items:center;justify-content:space-between;padding:14px;border:1px solid var(--border);border-radius:var(--radius)}article p{margin:4px 0 0;font-size:13px}</style>
+<style>.settings-page{max-width:880px}header,section{margin-bottom:28px}header p,article p,label span{color:var(--text-secondary)}form{display:grid;gap:9px}input{padding:8px 10px}.check,.actions{display:flex;align-items:center;gap:8px}.check input{width:auto}.list{display:grid;gap:10px}article{display:flex;align-items:center;justify-content:space-between;padding:14px;border:1px solid var(--border);border-radius:var(--radius)}article p{margin:4px 0 0;font-size:13px}</style>

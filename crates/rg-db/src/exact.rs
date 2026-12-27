@@ -12,13 +12,16 @@
 //! which only drops rows. `exact-name-comparison-contract-check.mjs` knows the
 //! columns and refuses a comparison that goes past this module.
 //!
-//! The unique indexes still compare by the collation, so on MySQL the second of
-//! two such names is refused; [`taken_for`] finds the row that stands in its way.
+//! That a name is the only one of its kind is held by its bytes as well: the
+//! unique indexes on MySQL go over a generated `<column>_exact`
+//! (`m20261226_000018_names_unique_by_their_bytes_mysql`).
 
 use sea_orm::sea_query::{Alias, Expr, Func, SimpleExpr};
 use sea_orm::{ColumnTrait, Condition, DatabaseBackend};
 
-fn bytes(value: impl Into<SimpleExpr>) -> SimpleExpr {
+/// `value` as MySQL compares it byte for byte. Selected beside a column, it
+/// keeps `DISTINCT` from folding two names into one.
+pub fn bytes(value: impl Into<SimpleExpr>) -> SimpleExpr {
     value.into().cast_as(Alias::new("BINARY"))
 }
 

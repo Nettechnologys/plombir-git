@@ -1,6 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
+  import { untrack } from 'svelte';
   import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import {
     buildOrganizationUpdatePayload,
@@ -20,6 +21,9 @@
   import { getUser } from '#lib/stores/auth.svelte';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Pagination from '#lib/components/Pagination.svelte';
+  import { leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
   import { askingAboutLeftAccess, stillStopping } from '#lib/leftAccess';
   import { pathSegment } from '#lib/api/repoPath';
 
@@ -31,6 +35,11 @@
   let teams = $state<OrganizationTeam[]>([]);
   let members = $state<OrganizationMember[]>([]);
   let orgRepos = $state<any[]>([]);
+  let currentPage = $derived(pageNumber(page.url));
+  let totalPages = $state<number | null>(null);
+  let repoTotal = $state(0);
+  /** The page of repositories the last load asked for. */
+  let requestedPage = 1;
   let loading = $state(true);
   let error = $state('');
   // Of the last removal: an agent run that rested on it is still going.
@@ -89,14 +98,39 @@
     const expectedName = name;
     routeGeneration += 1;
     resetRouteState();
+    requestedPage = untrack(() => currentPage);
     void load(expectedName, routeGeneration);
   });
+
+  $effect(() => {
+    const expectedPage = currentPage;
+    if (expectedPage === requestedPage) return;
+    requestedPage = expectedPage;
+    untrack(() => {
+      const expectedName = name;
+      const expectedRoute = routeGeneration;
+      refreshRepositories(expectedName, expectedRoute).catch((cause: unknown) =>
+        actionError(cause, t('errors.load_failed'), expectedName, expectedRoute));
+    });
+  });
+
+  function pageHref(number: number): string {
+    return listHref(`/orgs/${name}`, number);
+  }
+
+  function showRepositories(answer: Awaited<ReturnType<typeof repos.list>>): void {
+    orgRepos = answer.data;
+    totalPages = answer.pagination?.total_pages ?? 1;
+    repoTotal = answer.pagination?.total ?? answer.data.length;
+  }
 
   function resetRouteState(): void {
     org = null;
     teams = [];
     members = [];
     orgRepos = [];
+    totalPages = null;
+    repoTotal = 0;
     loading = true;
     error = '';
     runsStopping = '';
@@ -211,12 +245,15 @@
     if (!isCurrentRoute(expectedName, expectedRoute)) return;
     const claim = repositoryRequests.begin(expectedName);
     try {
-      const nextRepositories = (await repos.list(expectedName)).data;
+      const expectedPage = requestedPage;
+      const answer = await repos.list(expectedName, expectedPage);
       if (repositoryRequests.owns(claim, name) && isCurrentRoute(expectedName, expectedRoute)) {
-        orgRepos = nextRepositories;
+        if (await leftForLastPage(expectedPage, answer, pageHref)) return;
+        showRepositories(answer);
       }
     } catch (cause: unknown) {
       if (repositoryRequests.owns(claim, name) && isCurrentRoute(expectedName, expectedRoute)) {
+        totalPages = null;
         throw cause;
       }
     }
@@ -228,6 +265,7 @@
     const memberClaim = memberRequests.begin(expectedName);
     const teamClaim = teamRequests.begin(expectedName);
     const repositoryClaim = repositoryRequests.begin(expectedName);
+    const expectedPage = requestedPage;
     const ownsLoad = () =>
       isCurrentRoute(expectedName, expectedRoute) &&
       organizationRequests.owns(organizationClaim, name) &&
@@ -239,13 +277,13 @@
         orgs.get(expectedName),
         orgs.listMembers(expectedName),
         orgs.listTeams(expectedName),
-        repos.list(expectedName),
+        repos.list(expectedName, expectedPage),
       ]);
       if (ownsLoad()) {
         org = loadedOrg;
         members = loadedMembers;
         teams = loadedTeams;
-        orgRepos = loadedRepos.data;
+        if (!(await leftForLastPage(expectedPage, loadedRepos, pageHref))) showRepositories(loadedRepos);
       }
     } catch (cause: unknown) {
       if (ownsLoad()) actionError(cause, t('errors.load_failed'), expectedName, expectedRoute);
@@ -593,7 +631,9 @@
       if (!isCurrentRoute(expectedName, expectedRoute)) return;
       newRepoName = '';
       newRepoPrivate = false;
-      await refreshRepositories(expectedName, expectedRoute);
+      // The list is by name, so the new one may be on any page: start over.
+      if (currentPage > 1) await goto(pageHref(1), { reset: false });
+      else await refreshRepositories(expectedName, expectedRoute);
     } catch (cause: unknown) {
       actionError(cause, t('errors.create_failed'), expectedName, expectedRoute);
     } finally {
@@ -610,7 +650,7 @@
   {#if loading}
     <p>{t('common.loading')}</p>
   {:else if error && !org}
-    <div class="error">{error}</div>
+    <ErrorBanner message={error} />
   {:else if org}
     <div class="org-header">
       <div class="org-heading">
@@ -683,7 +723,7 @@
     {/if}
 
     {#if error}
-      <div class="error page-error" role="alert">{error}</div>
+      <ErrorBanner class="page-error" message={error} />
     {/if}
     {#if runsStopping}
       <p role="status">{runsStopping}</p>
@@ -691,7 +731,7 @@
 
     <!-- Organization Repositories -->
     <div class="section repositories-section">
-      <h2>{t('orgs.repositories', { count: String(orgRepos.length) })}</h2>
+      <h2>{t('orgs.repositories', { count: String(repoTotal) })}</h2>
       {#if canCreateRepo}
         <div class="create-form">
           <input
@@ -733,6 +773,7 @@
           {/each}
         </div>
       {/if}
+      <Pagination page={currentPage} {totalPages} href={pageHref} label={t('common.repositories')} />
     </div>
 
     <div class="grid">
@@ -936,8 +977,8 @@
     width: 64px;
     height: 64px;
     border-radius: 50%;
-    background: var(--accent);
-    color: white;
+    background: var(--fill-accent);
+    color: var(--on-fill);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -976,8 +1017,7 @@
   }
 
   .repositories-section,
-  .edit-organization,
-  .page-error {
+  .edit-organization{
     margin-bottom: 1.5rem;
   }
 
@@ -1039,7 +1079,7 @@
   textarea {
     background: var(--bg-primary);
     color: var(--text-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 4px;
     padding: 0.45rem 0.6rem;
     font: inherit;
@@ -1083,9 +1123,9 @@
   }
 
   .btn-sm {
-    background: var(--accent);
-    color: white;
-    border: 1px solid var(--accent);
+    background: var(--fill-accent);
+    color: var(--on-fill);
+    border: 1px solid var(--fill-accent);
   }
 
   .btn-secondary {
@@ -1095,9 +1135,9 @@
   }
 
   .btn-danger {
-    background: rgba(248, 81, 73, 0.12);
-    border: 1px solid #f85149;
-    color: #f85149;
+    background: var(--danger-bg);
+    border: 1px solid var(--red);
+    color: var(--danger-text);
   }
 
   .btn-link {
@@ -1182,12 +1222,6 @@
     color: var(--text-secondary);
   }
 
-  .error {
-    color: #f85149;
-    background: rgba(248, 81, 73, 0.1);
-    padding: 0.5rem 0.75rem;
-    border-radius: 6px;
-  }
 
   .repo-list {
     display: flex;

@@ -11,11 +11,11 @@
 use anyhow::{Context, Result};
 use sea_orm::sea_query::{Expr, LockType, Query};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QuerySelect, Set,
 };
 
-use crate::entities::{pipeline_job, pipeline_job_step};
+use crate::entities::{pipeline_job, pipeline_job_step, pipeline_stage};
 
 /// The statuses a step row can carry. `pending` and `running` are the
 /// runner's progress; the rest are outcomes.
@@ -101,6 +101,53 @@ pub async fn record_runner_job_outputs(
     record_outputs(db, attempt, outputs_json).await
 }
 
+/// The most the jobs of one run may leave together, as on GitHub: a job that
+/// needs them all is handed all of it.
+const MAX_RUN_OUTPUTS: i64 = 50 * 1024 * 1024;
+
+/// Why the outputs of `job`, `bytes` of them as they are stored, are not to be
+/// kept; `None` when the run has room for them. Jobs that end at the same
+/// moment may pass the limit by what they leave.
+pub async fn run_outputs_refusal(
+    db: &impl ConnectionTrait,
+    job: &pipeline_job::Model,
+    bytes: usize,
+) -> Result<Option<String>> {
+    let Some(stage) = pipeline_stage::Entity::find_by_id(job.stage_id)
+        .one(db)
+        .await
+        .context("db: find the stage of a job that left outputs")?
+    else {
+        return Ok(None);
+    };
+    let backend = db.get_database_backend();
+    let left = Expr::col((pipeline_job::Entity, pipeline_job::Column::Outputs));
+    let left = super::aggregate::bytes_of(backend, left);
+    let kept = pipeline_job::Entity::find()
+        .inner_join(pipeline_stage::Entity)
+        .filter(pipeline_stage::Column::PipelineId.eq(stage.pipeline_id))
+        .filter(pipeline_job::Column::Id.ne(job.id))
+        .select_only()
+        .column_as(super::aggregate::sum_i64_of(backend, left), "kept")
+        .into_tuple::<Option<i64>>()
+        .one(db)
+        .await
+        .context("db: sum the outputs of a run")?
+        .flatten()
+        .unwrap_or_default();
+    let total = kept.saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX));
+    Ok((total > MAX_RUN_OUTPUTS).then(|| {
+        const MIB: i64 = 1024 * 1024;
+        format!(
+            "[plombir-git-runner] the outputs of the jobs of this run come to {}.{} MiB with those \
+             of this job, and may have at most {} MiB; this job's are not kept",
+            total / MIB,
+            total % MIB * 10 / MIB,
+            MAX_RUN_OUTPUTS / MIB
+        )
+    }))
+}
+
 fn this_job(job_id: i64) -> Condition {
     Condition::all().add(pipeline_job::Column::Id.eq(job_id))
 }
@@ -149,15 +196,23 @@ pub async fn needs_context(
     let mut context = std::collections::BTreeMap::new();
     for (alias, name) in needs {
         let mut variants = job_rows(&jobs, name);
+        // What a call left is not what one of its jobs did: whoever knows what
+        // the called workflow says of its outputs puts them in.
+        let is_a_call = variants
+            .iter()
+            .any(|job| job.name.as_bytes().get(name.len()) == Some(&b'/'));
+        let left = outputs_of(db, if is_a_call { &[] } else { &variants }).await?;
         variants.sort_by_key(|job| job.finished_at);
         let result = job_result(&variants);
         let outputs = variants
             .iter()
             .rev()
             .find(|job| job.status == "success")
-            .or_else(|| variants.iter().rev().find(|job| job.outputs.is_some()))
-            .and_then(|job| job.outputs.as_deref())
-            .map(serde_json::from_str::<std::collections::BTreeMap<String, String>>)
+            .or_else(|| variants.iter().rev().find(|job| left.contains_key(&job.id)))
+            .and_then(|job| left.get(&job.id))
+            .map(|outputs| {
+                serde_json::from_str::<std::collections::BTreeMap<String, String>>(outputs)
+            })
             .transpose()
             .context("a needed job's stored outputs are not a JSON object")?
             .unwrap_or_default();
@@ -219,12 +274,39 @@ pub async fn ancestor_results(
     Ok(results)
 }
 
-/// Every job row of one pipeline.
-async fn pipeline_jobs(
+/// What the jobs after a job read of its row. The log, the steps and the outputs
+/// are not here: a pipeline has a thousand jobs, and each may have megabytes.
+#[derive(Debug, FromQueryResult)]
+struct JobRow {
+    id: i64,
+    name: String,
+    status: String,
+    allow_failure: bool,
+    finished_at: Option<chrono::NaiveDateTime>,
+    job_context: Option<String>,
+}
+
+/// The stored outputs of `rows`, by the job that left them.
+async fn outputs_of(
     db: &impl ConnectionTrait,
-    pipeline_id: i64,
-) -> Result<Vec<pipeline_job::Model>> {
-    use crate::entities::pipeline_stage;
+    rows: &[&JobRow],
+) -> Result<std::collections::HashMap<i64, String>> {
+    Ok(pipeline_job::Entity::find()
+        .filter(pipeline_job::Column::Id.is_in(rows.iter().map(|job| job.id)))
+        .filter(pipeline_job::Column::Outputs.is_not_null())
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .column(pipeline_job::Column::Outputs)
+        .into_tuple::<(i64, String)>()
+        .all(db)
+        .await
+        .context("db: read the outputs of a needed job")?
+        .into_iter()
+        .collect())
+}
+
+/// Every job row of one pipeline.
+async fn pipeline_jobs(db: &impl ConnectionTrait, pipeline_id: i64) -> Result<Vec<JobRow>> {
     let stage_ids = pipeline_stage::Entity::find()
         .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
         .all(db)
@@ -235,17 +317,36 @@ async fn pipeline_jobs(
         .collect::<Vec<_>>();
     pipeline_job::Entity::find()
         .filter(pipeline_job::Column::StageId.is_in(stage_ids))
+        .select_only()
+        .columns([
+            pipeline_job::Column::Id,
+            pipeline_job::Column::Name,
+            pipeline_job::Column::Status,
+            pipeline_job::Column::AllowFailure,
+            pipeline_job::Column::FinishedAt,
+            pipeline_job::Column::JobContext,
+        ])
+        .into_model::<JobRow>()
         .all(db)
         .await
         .context("db: list the pipeline's jobs")
 }
 
-/// The rows of the job `name`: itself, or every variant `<name> [<coordinates>]`
-/// of a matrix job.
-fn job_rows<'a>(jobs: &'a [pipeline_job::Model], name: &str) -> Vec<&'a pipeline_job::Model> {
+/// The rows of the job `name`: itself, every variant `<name> [<coordinates>]` of
+/// a matrix job, or every job `<name>/…` that a call of a reusable workflow
+/// brought: the calling job has no row of its own.
+fn job_rows<'a>(jobs: &'a [JobRow], name: &str) -> Vec<&'a JobRow> {
     let variant_prefix = format!("{name} [");
-    jobs.iter()
+    let rows = jobs
+        .iter()
         .filter(|job| job.name == name || job.name.starts_with(&variant_prefix))
+        .collect::<Vec<_>>();
+    if !rows.is_empty() {
+        return rows;
+    }
+    let brought = format!("{name}/");
+    jobs.iter()
+        .filter(|job| job.name.starts_with(&brought))
         .collect()
 }
 
@@ -254,8 +355,8 @@ fn job_rows<'a>(jobs: &'a [pipeline_job::Model], name: &str) -> Vec<&'a pipeline
 /// A variant that failed under `continue-on-error: true` did not fail the job:
 /// its result is `success`, as on GitHub — it failed nothing else either, so a
 /// `failure()` after it would announce a failure on a green pipeline.
-fn job_result(rows: &[&pipeline_job::Model]) -> &'static str {
-    let failed = |job: &pipeline_job::Model| {
+fn job_result(rows: &[&JobRow]) -> &'static str {
+    let failed = |job: &JobRow| {
         matches!(job.status.as_str(), "failed" | "failure" | "error") && !job.allow_failure
     };
     if rows.iter().any(|job| failed(job)) {

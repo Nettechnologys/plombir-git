@@ -133,7 +133,12 @@ pub enum PasswordResetOutcome {
     /// else's hands — so the holder of the reset link is left where
     /// `POST /users/login` would leave them: first factor proved, second one
     /// still owed.
-    SecondFactorRequired { user_id: i64, username: String },
+    SecondFactorRequired {
+        user_id: i64,
+        username: String,
+        /// The generation the reset left the account at.
+        session_version: i64,
+    },
 }
 
 /// What a username is allowed to *look* like.
@@ -462,11 +467,7 @@ async fn find_login_user(
     db: &DatabaseConnection,
     username_or_email: &str,
 ) -> Result<Option<rg_db::entities::user::Model>> {
-    if username_or_email.contains('@') {
-        user_ops::find_by_email(db, username_or_email).await
-    } else {
-        user_ops::find_by_username(db, username_or_email).await
-    }
+    user_ops::find_by_sign_in_name(db, username_or_email).await
 }
 
 /// Authenticate against the enabled LDAP sources.
@@ -875,8 +876,14 @@ async fn resolve_ldap_identity(
     validate_username_shape(username).context("LDAP username is not valid for Plombir Git")?;
 
     if let Some(user) = existing {
+        // The directory may write the name in another case than the account has
+        // it. That is still its entry, unless another account is meant by it.
+        let is_its_entry = user.username == username
+            || user_ops::find_ldap_account_in_any_case(db, username)
+                .await?
+                .is_some_and(|only| only.id == user.id);
         if user.auth_provider != "ldap"
-            || user.username != username
+            || !is_its_entry
             || user
                 .ldap_provider_id
                 .is_some_and(|provider_id| provider_id != ldap_provider_id)
@@ -1293,7 +1300,7 @@ async fn finish_claimed_user_deletion(
     when_busy: WhenBusy,
 ) -> Result<()> {
     if let Err(error) =
-        retire_account_repositories(db, repo_root, blob_storage, oci_storage, user_id).await
+        retire_account_repositories(db, repo_root, blob_storage, oci_storage, user_id, audit).await
     {
         if when_busy == WhenBusy::KeepTheClaim && operation_lock::is_busy(&error) {
             return Err(error);
@@ -1484,13 +1491,20 @@ const MAX_ACCOUNT_RETIREMENT_PASSES: usize = 8;
 /// every pass for the same reason: an organization or an organization-scoped
 /// repository that commits after a single check would be reached by the same
 /// cascade, which is exactly the outcome the check exists to prevent.
+///
+/// Each repository has a line of its own in the audit log, as a part of what
+/// `audit` says: a later one can be refused, and the account stays without it.
 async fn retire_account_repositories(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
     blob_storage: &dyn crate::blob_storage::BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     user_id: i64,
+    audit: &AuditEvent,
 ) -> Result<()> {
+    let owner = user_ops::find_by_id(db, user_id)
+        .await?
+        .map_or_else(|| user_id.to_string(), |account| account.username);
     for pass in 0..MAX_ACCOUNT_RETIREMENT_PASSES {
         refuse_ownerships_this_deletion_may_not_cascade(db, user_id).await?;
 
@@ -1518,9 +1532,16 @@ async fn retire_account_repositories(
         }
 
         for repo in &owned {
-            if let Err(error) =
-                crate::repo::service::delete_repo(db, repo_root, blob_storage, oci_storage, repo)
-                    .await
+            let audit = audit.deleting_repository(repo.id, &owner, &repo.name);
+            if let Err(error) = crate::repo::service::delete_repo_with_audit(
+                db,
+                repo_root,
+                blob_storage,
+                oci_storage,
+                repo,
+                &audit,
+            )
+            .await
             {
                 tracing::error!(
                     user_id,
@@ -1917,6 +1938,7 @@ pub async fn reset_password(
         return Ok(PasswordResetOutcome::SecondFactorRequired {
             user_id: user.id,
             username: user.username,
+            session_version: user.session_version,
         });
     }
 
@@ -2328,6 +2350,132 @@ mod tests {
                 .is_none(),
             "the race must not create a second user"
         );
+    }
+
+    /// A directory entry called `name`, whose mailbox is `mailbox`.
+    fn entry(name: &str, mailbox: &str) -> crate::auth::ldap::LdapUser {
+        crate::auth::ldap::LdapUser {
+            username: name.into(),
+            email: Some(format!("{mailbox}@example.com")),
+            display_name: Some(name.into()),
+            dn: format!("uid={name},dc=example,dc=com"),
+            uid: Some(name.into()),
+        }
+    }
+
+    /// RFC 4519 compares a `uid` whatever its case, so a directory answers
+    /// `ALICE` with the entry of `alice` and may change how it writes the name.
+    /// The account is the same one.
+    #[tokio::test]
+    async fn a_directory_account_is_one_whatever_the_case_of_its_uid() {
+        let db = crate::test_support::migrated_memory_database().await;
+        let provider = ldap_provider("jwt-secret");
+        let created = resolve_ldap_identity(&db, None, &provider, entry("alice", "alice"))
+            .await
+            .expect("the first sign-in");
+
+        let typed = find_login_user(&db, "ALICE").await.expect("look a name up");
+        assert_eq!(typed.map(|user| user.id), Some(created.id));
+
+        let again =
+            resolve_ldap_identity(&db, Some(&created), &provider, entry("Alice", "alice")).await;
+        let again = again.expect("the directory writes the name with a capital now");
+        assert_eq!((again.id, again.username.as_str()), (created.id, "alice"));
+
+        // The first sign-in of the same person, twice at once.
+        let raced = create_or_resolve_ldap_identity(
+            &db,
+            1,
+            "aLice",
+            "alice@example.com",
+            None,
+            Some("aLice"),
+        )
+        .await;
+        assert_eq!(raced.expect("the winner's account").id, created.id);
+
+        // Only a directory says so: a local name is found as it is spelled.
+        user_ops::create_user(&db, "bob", "bob@example.com", "hash", "Bob")
+            .await
+            .expect("create a local account");
+        let typed = find_login_user(&db, "BOB").await.expect("look a name up");
+        assert!(typed.is_none());
+    }
+
+    /// Two accounts of one directory from before a name was one in any case.
+    /// Nobody merges them: each is signed in to under its very name, a third
+    /// spelling is neither of them, and startup names the pair.
+    #[tokio::test]
+    async fn two_directory_accounts_that_differ_in_case_stay_two() {
+        use sea_orm::ConnectionTrait;
+        let db = crate::test_support::migrated_memory_database().await;
+        let provider = ldap_provider("jwt-secret");
+        let mut pair = Vec::new();
+        for name in ["alice", "Alice"] {
+            // What the upgrade does to the later one of a pair.
+            db.execute_unprepared("UPDATE owner_names SET name_key = NULL")
+                .await
+                .expect("take the key off");
+            pair.push(
+                user_ops::create_ldap_user(
+                    &db,
+                    1,
+                    name,
+                    &format!("{name}.{}@example.com", pair.len()),
+                    Some(name),
+                    Some(name),
+                )
+                .await
+                .expect("create an account"),
+            );
+        }
+        rg_db::run_migrations(&db).await.expect("start again");
+
+        for account in &pair {
+            let name = account.username.as_str();
+            let found = find_login_user(&db, name).await.expect("look a name up");
+            assert_eq!(found.map(|user| user.id), Some(account.id), "{name}");
+            let signed_in =
+                resolve_ldap_identity(&db, Some(account), &provider, entry(name, name)).await;
+            assert_eq!(signed_in.expect(name).id, account.id);
+            let by_uid = user_ops::find_by_ldap_provider_and_uid(&db, 1, name).await;
+            let by_uid = by_uid.expect("look a uid up");
+            assert_eq!(by_uid.map(|user| user.id), Some(account.id), "{name}");
+        }
+
+        let typed = find_login_user(&db, "ALICE").await.expect("look a name up");
+        assert!(typed.is_none(), "{typed:?}");
+        let by_uid = user_ops::find_by_ldap_provider_and_uid(&db, 1, "ALICE").await;
+        assert!(by_uid.expect("look a uid up").is_none());
+        // The entry of the one, or one of neither, is not the other.
+        for (account, name) in [(0, "Alice"), (1, "alice"), (0, "ALICE"), (1, "ALICE")] {
+            let error =
+                resolve_ldap_identity(&db, Some(&pair[account]), &provider, entry(name, "a"))
+                    .await
+                    .expect_err(name);
+            assert_eq!(error.to_string(), LDAP_IDENTITY_CONFLICT);
+        }
+
+        for account in &pair {
+            let left = user_ops::find_by_id(&db, account.id).await.unwrap();
+            let left = left.expect("both accounts are left");
+            assert_eq!(left.username, account.username);
+            assert_eq!(left.ldap_uid, account.ldap_uid);
+        }
+        let named = rg_db::ops::owner_name_ops::list_names_held_only_in_another_case(&db)
+            .await
+            .expect("list the pairs startup names");
+        assert_eq!(named, [("alice".to_string(), "Alice".to_string())]);
+
+        // With the other one gone the name is `alice`'s in any case, although
+        // its row was left without a key (W13C-N1).
+        db.execute_unprepared("DELETE FROM users WHERE username = 'Alice'")
+            .await
+            .expect("delete the later account");
+        let typed = find_login_user(&db, "ALICE").await.expect("look a name up");
+        assert_eq!(typed.map(|user| user.id), Some(pair[0].id));
+        let taken = crate::namespace::owner_name_is_taken(&db, "Alice").await;
+        assert!(taken.expect("ask for the name"), "a new pair can be made");
     }
 
     #[tokio::test]

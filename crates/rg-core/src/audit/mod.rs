@@ -24,5 +24,5 @@ pub mod archiver;
 mod audit_impl;
 
 pub use audit_impl::{
-    clipped, extract_ip_and_ua, record, AuditActor, AuditEvent, CLIENT_IP_HEADER,
+    clipped, extract_ip_and_ua, record, record_event, AuditActor, AuditEvent, CLIENT_IP_HEADER,
 };

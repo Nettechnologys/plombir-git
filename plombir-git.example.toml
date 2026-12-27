@@ -50,6 +50,8 @@ hsts_preload = false
 # deliveries and the CI jobs handed back. Raise it if a slow clone is being cut
 # off by restarts, and with it the time your supervisor waits before it kills:
 # `stop_grace_period` in the compose files, 45s there, and only 10s without it.
+# An import or a mirror pass is not waited for: it ends with the signal. The next
+# start goes on with the mirror and shows the import as interrupted.
 # shutdown_grace_secs = 30
 # HTTP connections kept open at once, WebSockets included; one over it waits
 # until another closes. Each takes a file descriptor: if `ulimit -n` is lower,
@@ -200,6 +202,14 @@ allow_host_runner = false
 # Ceiling of the upstream action cache, in MiB: one fetch may not write more,
 # and the actions used least recently are evicted past it. 0 removes it.
 # actions_cache_max_mb = 1024
+# How large the commit a job works on may be, on this server's own runner and on
+# an external one: files and directories, and the bytes of the files together in
+# MiB. A few kilobytes of git can name one file millions of times, and the disk
+# is shared by all repositories. The size is taken before anything is written; a
+# commit past it fails the job with the number and the name of the setting. 0
+# removes a limit.
+# workspace_max_files = 2000000
+# workspace_max_mb = 20480
 
 [releases]
 # Serve the release-asset attestation endpoints: a user with write access signs
@@ -265,8 +275,9 @@ max_keys = 0
 auth_max = 10
 auth_window_secs = 60
 # Per-account limit for bot accounts (AI agents): every token of one bot shares
-# this budget, whatever address it calls from, and the MCP endpoint counts one
-# request per tool call. Independent of `max`; on by default. 0 disables it.
+# this budget, whatever address it calls from, over REST, MCP, git and registry
+# logins alike; the MCP endpoint counts one request per tool call. Independent
+# of `max`; on by default. 0 disables it.
 agent_max = 600
 agent_window_secs = 60
 # Per-client limit on global search (/api/v1/search) for requests that carry no
@@ -335,6 +346,7 @@ enabled = true
 archive_dir = "./data/audit-archive"
 archive_after_days = 90
 interval_minutes = 60
+# Rows per archive file (1-10000); a pass writes files until none are left.
 batch_size = 1000
 
 [retention]
@@ -465,7 +477,9 @@ batch_size = 10
 # CI job wall-clock budget. A job still running after this is failed.
 # job_secs = 3600
 # Metadata `git` commands (rev-parse, cat-file, log, ...). Short on purpose:
-# these are expected to answer immediately.
+# these are expected to answer immediately. An import and a mirror pass are not
+# held to it while they clone, fetch or push: that may take up to 5 hours as long
+# as it moves, and is stopped once it has not moved for 5 minutes.
 # git_cmd_secs = 120
 # The streaming git transport — upload-pack (clone/fetch) and receive-pack
 # (push). More generous than git_cmd_secs because generating a pack for a large

@@ -490,7 +490,11 @@ async fn test_password_failures_are_logged_and_lock_known_accounts() {
         .unwrap();
     assert_eq!(blocked.status(), 401);
 
-    rg_db::ops::user_ops::reset_login_failures_if_open(&db, user_id)
+    let locked = rg_db::ops::user_ops::find_by_id(&db, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    rg_db::ops::user_ops::reset_login_failures_if_open(&db, &locked)
         .await
         .unwrap()
         .expect("locked user remains open");

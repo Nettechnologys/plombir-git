@@ -227,6 +227,56 @@ async fn deactivating_an_account_rejects_its_ssh_key() {
     h.server.abort();
 }
 
+/// A bot answers to a person, so its key stops with that person
+/// (card_9a450a31eb2d).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_key_of_a_bot_stops_with_its_owner() {
+    let h = harness("ssh_bot_key").await;
+    let keeper = rg_db::ops::user_ops::create_user(
+        &h.db,
+        "bot-keeper",
+        "bot-keeper@example.test",
+        "unused",
+        "Bot Keeper",
+    )
+    .await
+    .expect("create the person behind the bot");
+    h.db.execute(Statement::from_string(
+        h.db.get_database_backend(),
+        format!(
+            "UPDATE users SET bot_owner_id = {} WHERE id = {}",
+            keeper.id, h.user_id
+        ),
+    ))
+    .await
+    .expect("make the key's account a bot");
+    let key = || PrivateKeyWithHashAlg::new(h.client_key.clone(), None);
+
+    let mut before = h.server.connect().await;
+    assert!(
+        before
+            .authenticate_publickey("git", key())
+            .await
+            .unwrap()
+            .success(),
+        "baseline: the key of a bot authenticates while its owner stands"
+    );
+
+    deactivate(&h.db, keeper.id).await;
+
+    let mut after = h.server.connect().await;
+    assert!(
+        !after
+            .authenticate_publickey("git", key())
+            .await
+            .unwrap()
+            .success(),
+        "the key of a bot whose owner is disabled still authenticates"
+    );
+
+    h.server.abort();
+}
+
 /// A matching key is not yet an authenticated identity. The fingerprint lookup
 /// does not read the owner; retirement or physical deletion committed since
 /// the key last worked is caught by the owner finalizer that follows it, and
@@ -442,6 +492,91 @@ async fn deleting_the_ssh_key_stops_execs_on_the_connection_it_opened() {
     assert!(
         !upload_pack_allowed(&session, &h.username).await,
         "a deleted SSH key kept serving git over the connection it had opened"
+    );
+
+    h.server.abort();
+}
+
+/// A deploy key opens a repository, and a personal one belongs to somebody:
+/// while they are disabled the key opens nothing, and it does again after
+/// (card_82e3cceb8c8e). One of an organization's repository goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deploy_key_of_a_personal_repository_stops_with_its_owner() {
+    let h = harness("ssh_deploy_owner").await;
+
+    let repo = rg_core::repo::service::find_repo_by_owner_name(&h.db, &h.username, REPO)
+        .await
+        .unwrap()
+        .expect("the fixture repository");
+    let deploy_private = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let openssh = deploy_private.public_key().to_openssh().unwrap();
+    let fingerprint = rg_core::auth::ssh_key::fingerprint_from_openssh(&openssh).unwrap();
+    rg_db::ops::deploy_key_ops::create(
+        &h.db,
+        rg_db::entities::deploy_key::ActiveModel {
+            id: sea_orm::NotSet,
+            repo_id: Set(repo.id),
+            created_by_id: Set(Some(h.user_id)),
+            title: Set("integration test".to_string()),
+            public_key: Set(openssh),
+            fingerprint: Set(fingerprint),
+            read_only: Set(true),
+            created_at: Set(chrono::Utc::now()),
+            last_used_at: Set(None),
+        },
+    )
+    .await
+    .unwrap();
+
+    let deploy_private = Arc::new(deploy_private);
+    let mut session = h.server.connect().await;
+    assert!(
+        session
+            .authenticate_publickey("git", PrivateKeyWithHashAlg::new(deploy_private, None))
+            .await
+            .unwrap()
+            .success(),
+        "baseline: a registered deploy key authenticates"
+    );
+    assert!(
+        upload_pack_allowed(&session, &h.username).await,
+        "baseline: a read-only deploy key may fetch its repository"
+    );
+
+    let org = rg_db::ops::org_ops::create_org(&h.db, "guild", None, None, h.user_id, "public")
+        .await
+        .expect("create an organization");
+    let owner_is = |active: bool| {
+        rg_db::ops::user_ops::update_by_id(&h.db, h.user_id, None, None, None, Some(active))
+    };
+
+    owner_is(false).await.expect("disable the owner");
+    assert!(
+        !upload_pack_allowed(&session, &h.username).await,
+        "a deploy key opened the personal repository of a disabled account"
+    );
+    owner_is(true).await.expect("enable the owner");
+    assert!(
+        upload_pack_allowed(&session, &h.username).await,
+        "the deploy key did not come back with the owner"
+    );
+
+    h.db.execute(Statement::from_string(
+        h.db.get_database_backend(),
+        format!(
+            "UPDATE repositories SET org_id = {} WHERE id = {}",
+            org.id, repo.id
+        ),
+    ))
+    .await
+    .expect("give the repository to the organization");
+    let repositories = h._dir.path().join("repos");
+    std::fs::rename(repositories.join(&h.username), repositories.join("guild"))
+        .expect("move it on disk");
+    owner_is(false).await.expect("disable the owner again");
+    assert!(
+        upload_pack_allowed(&session, "guild").await,
+        "a deploy key of an organization's repository stopped with one of its members"
     );
 
     h.server.abort();

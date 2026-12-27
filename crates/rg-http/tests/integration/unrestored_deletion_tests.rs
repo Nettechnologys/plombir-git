@@ -198,7 +198,7 @@ async fn expired_cache(db: &rg_db::DatabaseConnection, root: &Path) -> PathBuf {
     .expect("publish the cache");
     let archive = PathBuf::from(&entry.file_path);
     let mut expired: rg_db::entities::ci_cache_entry::ActiveModel = entry.into();
-    expired.expires_at = Set(chrono::Utc::now() - chrono::Duration::days(1));
+    expired.expires_at = Set((chrono::Utc::now() - chrono::Duration::days(1)).into());
     expired.update(db).await.expect("expire the cache");
     archive
 }

@@ -13,6 +13,7 @@
   } from '#lib/asyncStateOwnership';
   import { createT } from '#lib/i18n';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { renderMarkdown } from '#lib/utils/markdown';
   import type { RepositoryLinkTargets } from '#lib/repoReadme';
   import { formatLineHash, parseLineHash, selectLine, type LineRange } from '#lib/lineAnchors';
@@ -541,7 +542,7 @@
   <RepoHeader {owner} {repo} activeTab="code" />
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -622,10 +623,10 @@
       <div class="copy-status">{copyStatus}</div>
     {/if}
     {#if downloadError}
-      <div class="delete-error download-error">{downloadError}</div>
+      <ErrorBanner message={downloadError} />
     {/if}
     {#if blameLoading}<div class="warning-banner">{t('common.loading')}</div>{/if}
-    {#if blameError}<div class="delete-error download-error">{blameError}</div>{/if}
+    {#if blameError}<ErrorBanner message={blameError} />{/if}
 
     {#if lfs}
       <div class="lfs-banner">{t('repo.blob.lfs_stored')}</div>
@@ -644,7 +645,7 @@
           <p>{filePath}</p>
         </div>
         {#if deleteError}
-          <div class="delete-error">{deleteError}</div>
+          <ErrorBanner message={deleteError} />
         {/if}
         {#if viewsBranch}
           <label for="delete-message">{t('repo.blob.delete_message')}</label>
@@ -854,13 +855,13 @@
   }
 
   .btn-outline.danger {
-    color: #cf222e;
+    color: var(--red);
   }
 
   .btn-danger {
-    border: 1px solid #cf222e;
-    background: #cf222e;
-    color: white;
+    border: 1px solid var(--fill-red);
+    background: var(--fill-red);
+    color: var(--on-fill);
   }
 
   .btn-danger:disabled {
@@ -891,8 +892,8 @@
   .delete-panel {
     display: grid;
     gap: 10px;
-    border-color: color-mix(in srgb, #cf222e 30%, transparent);
-    background: color-mix(in srgb, #cf222e 7%, var(--bg-primary));
+    border-color: var(--error-border);
+    background: var(--danger-bg);
   }
 
   .delete-panel p {
@@ -909,7 +910,7 @@
   .delete-panel input {
     min-height: 36px;
     padding: 7px 10px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     background: var(--bg-primary);
     color: var(--text-primary);
@@ -919,11 +920,6 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
-  }
-
-  .delete-error {
-    color: #cf222e;
-    font-size: 13px;
   }
 
   .file-content {
@@ -945,7 +941,7 @@
   }
 
   .code-table tr:hover {
-    background: rgba(128, 128, 128, 0.05);
+    background: var(--neutral-bg);
   }
 
   .line-number {
@@ -976,7 +972,7 @@
   }
 
   tr.selected td {
-    background: rgba(187, 128, 9, 0.15);
+    background: var(--warning-bg);
   }
 
   tr.selected .line-number a {
@@ -1042,12 +1038,6 @@
     padding: 10px 16px;
     font-size: 13px;
     color: var(--text-secondary);
-  }
-
-  .download-error {
-    border: 1px solid var(--border);
-    border-bottom: none;
-    padding: 10px 16px;
   }
 
   .image-view {

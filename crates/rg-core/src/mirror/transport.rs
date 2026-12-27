@@ -91,6 +91,10 @@ impl MirrorTransportPolicy {
     /// Resolve and bind a sync-time destination immediately before git.
     pub(crate) async fn destination(self, raw: &str) -> Result<crate::net::GuardedGitRemote> {
         self.require_confidential_transport(raw)?;
+        #[cfg(test)]
+        if crate::test_support::is_unhurried_git_remote(raw) {
+            return Ok(crate::net::GuardedGitRemote::unbound_for_test(raw));
+        }
         crate::net::guard_git_url(raw).await
     }
 }
@@ -102,6 +106,10 @@ impl MirrorTransportPolicy {
 impl crate::lfs::fetch::LfsSourceGuard for MirrorTransportPolicy {
     fn client_for(&self, url: &str) -> Result<reqwest::ClientBuilder> {
         self.require_confidential_transport(url)?;
+        #[cfg(test)]
+        if crate::test_support::is_unhurried_git_remote(url) {
+            return Ok(crate::net::outbound_client_builder());
+        }
         crate::net::check_url_static(url).context("invalid mirror LFS URL")?;
         Ok(crate::net::ssrf_bound_outbound_client_builder())
     }

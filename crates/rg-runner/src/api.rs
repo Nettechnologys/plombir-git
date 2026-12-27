@@ -147,6 +147,19 @@ pub struct PollJobResponse {
     /// steps.
     #[serde(default)]
     pub(crate) actions: Vec<rg_process::ci_steps::BuiltInAction>,
+    /// The ref whose tool cache the job uses, `Some(None)` when it keeps none;
+    /// `None` from a server that does not say.
+    #[serde(default, deserialize_with = "said")]
+    pub(crate) tool_cache_ref: Option<Option<String>>,
+}
+
+/// A field that is there, `null` or not.
+fn said<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 impl PollJobResponse {
@@ -200,8 +213,8 @@ const HEARTBEAT_REPORT: Report = Report {
 
 const DEREGISTER_REPORT: Report = Report {
     call: "runner deregistration",
-    consequence: "the runner stays in the pool until its heartbeat expires, and the job it was \
-                  holding stays 'running' until the stuck-job sweep reclaims it minutes later",
+    consequence: "the runner stays in the pool until its heartbeat expires, and a job it had not \
+                  begun goes back to the queue only then",
 };
 
 const START_JOB_REPORT: Report = Report {
@@ -212,6 +225,11 @@ const START_JOB_REPORT: Report = Report {
 const UPLOAD_LOG_REPORT: Report = Report {
     call: "job log upload",
     consequence: "the job output is lost — the job page will show no log at all",
+};
+
+const INTERRUPTION_REPORT: Report = Report {
+    call: "reason of the interruption",
+    consequence: "the job's log does not say that the job failed because its runner was stopped",
 };
 
 const LIVE_LOG_REPORT: Report = Report {
@@ -408,16 +426,16 @@ pub async fn send_heartbeat(
     send_report(request, HEARTBEAT_REPORT, runner_id, None).await;
 }
 
-/// Announce that this runner is stopping: the server hands the job it was
-/// holding back to the pool and marks it `offline`, as one transaction
-/// (`runner_ops::stop_runner`). The registration survives — the same token in
+/// Announce that this runner is stopping: the server hands `held`, the job it had
+/// not begun, back to the pool and marks the runner `offline`, as one transaction
+/// (`runner_ops::stop_runner_holding`). The registration survives — the same token in
 /// the same config is accepted when the process comes back; only an
 /// administrator's `DELETE /admin/runners/{id}` revokes it.
 ///
 /// Fire-and-forget like the other reports, and for the stronger of the usual
 /// reasons: the process is already on its way out, so there is nothing left for
 /// an error to abort. What the operator loses when it does not land is the whole
-/// point of the call — the jobs wait out the stuck-job sweep and the runner
+/// point of the call — the job waits out the stuck-job sweep and the runner
 /// waits out its heartbeat, which is exactly the state a planned restart used to
 /// leave behind.
 pub async fn deregister_runner(
@@ -443,8 +461,8 @@ pub async fn deregister_runner(
 /// `409` is the server settling it (canceled, or finished by somebody else);
 /// `404` is a job no longer assigned here — reclaimed and handed to another
 /// runner, or gone with its repository; `401` / `403` / `410` are a runner the
-/// server no longer recognises, whose jobs an admin deletion already handed
-/// back. In every one of them carrying on executes work whose result the
+/// server no longer recognises, whose begun job an admin deletion has ended.
+/// In every one of them carrying on executes work whose result the
 /// server will refuse, while somebody else may already be running it.
 fn disowns_the_job(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 401 | 403 | 404 | 409 | 410)
@@ -723,6 +741,27 @@ async fn upload_log_within(
     }
 }
 
+/// Add `text` to what the server has of a job's log, asked once, for a process
+/// that is stopping: see [`DEREGISTER_TIMEOUT`].
+pub(crate) async fn append_log_before_exit(
+    client: &reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    job: ClaimedJob,
+    token: &str,
+    text: &'static str,
+) {
+    let job_id = job.id;
+    let request = client
+        .post(format!(
+            "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/log"
+        ))
+        .about(job, token)
+        .timeout(DEREGISTER_TIMEOUT)
+        .body(text);
+    send_report(request, INTERRUPTION_REPORT, runner_id, Some(job_id)).await;
+}
+
 /// Where a job's live log goes (card_e925c7cedd46): numbered pieces to
 /// `/runners/{id}/jobs/{job}/log`, one at a time, each retried until it is
 /// answered. The number is what makes a retry safe: the server writes a piece
@@ -986,11 +1025,8 @@ fn unpack_archive_from_file(
     unpack_path: &std::path::Path,
     what: &str,
 ) -> Result<()> {
-    if unpack_path.exists() {
-        std::fs::remove_dir_all(unpack_path).with_context(|| {
-            format!("failed to remove stale {what} `{}`", unpack_path.display())
-        })?;
-    }
+    rg_process::job_directory::remove(unpack_path)
+        .with_context(|| format!("failed to remove stale {what} `{}`", unpack_path.display()))?;
     std::fs::create_dir_all(unpack_path).with_context(|| {
         format!(
             "failed to create {what} `{}` (set TMPDIR to a writable directory)",
@@ -1461,7 +1497,7 @@ pub async fn finish_job(
     report_end(client, server, runner_id, job.into(), token, &end).await;
 }
 
-/// [`finish_job`] for a [`JobEnd`].
+/// [`finish_job`] for a [`JobEnd`]. Whether the job is over for the server too.
 pub(crate) async fn report_end(
     client: &reqwest::Client,
     server: &str,
@@ -1469,7 +1505,7 @@ pub(crate) async fn report_end(
     job: ClaimedJob,
     token: &str,
     end: &JobEnd,
-) {
+) -> bool {
     let request = finish_request(
         client,
         server,
@@ -1479,7 +1515,7 @@ pub(crate) async fn report_end(
         end,
         FINISH_JOB_TIMEOUT,
     );
-    report_end_within(runner_id, job, FINISH_JOB_PATIENCE, request).await;
+    report_end_within(runner_id, job, FINISH_JOB_PATIENCE, request).await
 }
 
 /// [`report_end`] once, for a process that is stopping: see [`DEREGISTER_TIMEOUT`].
@@ -1490,7 +1526,7 @@ pub(crate) async fn report_end_before_exit(
     job: ClaimedJob,
     token: &str,
     end: &JobEnd,
-) {
+) -> bool {
     let request = finish_request(
         client,
         server,
@@ -1500,7 +1536,7 @@ pub(crate) async fn report_end_before_exit(
         end,
         DEREGISTER_TIMEOUT,
     );
-    report_end_within(runner_id, job, std::time::Duration::ZERO, request).await;
+    report_end_within(runner_id, job, std::time::Duration::ZERO, request).await
 }
 
 fn finish_request<'a>(
@@ -1537,10 +1573,10 @@ async fn report_end_within(
     job: ClaimedJob,
     patience: std::time::Duration,
     request: impl Fn() -> reqwest::RequestBuilder,
-) {
+) -> bool {
     let job_id = job.id;
     match deliver(FINISH_JOB_REPORT, runner_id, job_id, patience, request).await {
-        Ok(()) => {}
+        Ok(()) => true,
         // The server had already settled the job — canceled while it ran, most
         // often. The report still landed where it matters: the same transaction
         // put this runner back to `online`.
@@ -1550,8 +1586,13 @@ async fn report_end_within(
                 job_id,
                 "the server had already settled this job; its result was not applied"
             );
+            true
         }
-        Err(failure) => warn_report_lost(FINISH_JOB_REPORT, runner_id, Some(job_id), &failure),
+        Err(failure) => {
+            warn_report_lost(FINISH_JOB_REPORT, runner_id, Some(job_id), &failure);
+            // Not this runner's any more: nothing of it is left to give back.
+            failure.status == Some(reqwest::StatusCode::NOT_FOUND)
+        }
     }
 }
 

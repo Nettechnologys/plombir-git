@@ -15,6 +15,7 @@
   import { createT } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { stillStopping } from '#lib/leftAccess';
 
   let { username }: { username: string } = $props();
@@ -184,10 +185,10 @@
       <div class="notice agents-off" role="status">{t('agents.profile.instance_off')}</div>
     {/if}
     {#if error}
-      <div class="error-box">{error}</div>
+      <ErrorBanner message={error} />
     {/if}
     {#if success}
-      <div class="success-box">{success}</div>
+      <div class="success-banner" role="status">{success}</div>
     {/if}
 
     {#if loading}
@@ -289,7 +290,6 @@
     padding-top: 12px;
   }
   summary { cursor: pointer; padding: 8px 0; }
-  summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: var(--radius); }
   .profile-title { font-weight: 600; }
   .profile-state, .runs-off { display: block; margin-top: 4px; color: var(--text-secondary); font-size: 12px; }
   .runs-off { color: var(--warning-text); }

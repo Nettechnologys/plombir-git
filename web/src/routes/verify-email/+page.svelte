@@ -1,6 +1,7 @@
 <script lang="ts">
   import { auth } from '#lib/api/client.svelte';
   import { adoptConfirmedSession } from '#lib/stores/auth.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { createT } from '#lib/i18n';
 
   const t = createT();
@@ -45,7 +46,7 @@
     <h1>{t('auth.verify_email.title', 'Confirm your email address')}</h1>
 
     {#if error}
-      <div class="error-banner" role="alert">{error}</div>
+      <ErrorBanner message={error} />
     {/if}
 
     {#if !token}
@@ -89,8 +90,8 @@
 
   .btn-primary {
     padding: 8px 16px;
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
     border: none;
     border-radius: var(--radius);
     font-size: 14px;

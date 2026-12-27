@@ -48,6 +48,7 @@ mod html_url;
 mod http_server;
 mod http_stream;
 mod instants;
+mod issued_to;
 mod log_redaction;
 mod npm_errors;
 mod nul;
@@ -178,6 +179,9 @@ pub struct AppState {
     pub webhook_transport_policy: rg_core::webhook::transport::WebhookTransportPolicy,
     /// Per-process cancellation edge for imports started by this server.
     pub import_workers: rg_core::import::service::ImportWorkerRegistry,
+    /// Cancelled when the server is told to stop, for what a request began and
+    /// would not end by itself in time ([`rg_core::blocking::stopped_by`]).
+    pub stopping: tokio_util::sync::CancellationToken,
     pub notification_hub: ws::NotificationHub,
     pub smtp_config: Option<rg_core::email::SmtpConfig>,
     /// Backend-neutral durable object storage.
@@ -706,6 +710,67 @@ impl AppState {
         }
     }
 
+    /// Attempt every auto-merge that waits, for an attempt that failed in the
+    /// server is not woken again by what it waited for.
+    ///
+    /// `refused` is what the pass before learned: a pull request that cannot be
+    /// merged as it is — a conflict, a head that moved — is left alone until its
+    /// row changes. Each attempt writes to that row, and would put the pull
+    /// request on top of every list each time.
+    pub async fn run_auto_merges(&self, refused: &mut RefusedAutoMerges) {
+        let waiting = match rg_db::ops::pull_request_ops::list_waiting_auto_merges(&self.db).await {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                tracing::error!(error = %format!("{error:#}"), "could not look for auto-merges that wait");
+                return;
+            }
+        };
+        let before = std::mem::take(refused);
+        for (pr_id, updated_at) in waiting {
+            if before.get(&pr_id) == Some(&updated_at) {
+                refused.insert(pr_id, updated_at);
+                continue;
+            }
+            let state = self.clone();
+            // A task of its own, as for the merge queues below.
+            let attempt = self.tracked_ref_operation(async move {
+                let outcome = rg_core::pull_request::try_waiting_auto_merge(
+                    &state.db_pools(),
+                    &state.repo_root,
+                    pr_id,
+                    &state.storage_limits,
+                )
+                .await?;
+                let moved = outcome.merge.and_then(|merge| merge.base_ref_update);
+                state.spawn_merge_push_hooks(None, moved.into_iter().collect());
+                Ok(())
+            });
+            let Err(error) = attempt.await else {
+                continue;
+            };
+            if rg_core::error::client_facing_message(&error).is_none() {
+                tracing::warn!(
+                    pr_id,
+                    error = %format!("{error:#}"),
+                    "an auto-merge failed; the next regular pass tries it again"
+                );
+                continue;
+            }
+            tracing::info!(pr_id, reason = %format!("{error:#}"), "an auto-merge was refused");
+            match rg_db::ops::pull_request_ops::find_by_id(&self.db, pr_id).await {
+                Ok(Some(pr)) => {
+                    refused.insert(pr_id, pr.updated_at);
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    pr_id,
+                    error = %format!("{error:#}"),
+                    "could not read a pull request whose auto-merge was refused"
+                ),
+            }
+        }
+    }
+
     /// Evaluate the merges a commit that just became a head unblocks, and run
     /// the hooks for whatever branches they moved.
     ///
@@ -1153,6 +1218,7 @@ async fn run_with_listener(
         mirror_transport_policy: config.mirror_transport_policy,
         webhook_transport_policy: config.webhook_transport_policy,
         import_workers: Default::default(),
+        stopping: Default::default(),
         package_upload_max_bytes: config.package_upload_max_bytes,
         storage_limits: config.storage_limits,
         notification_hub: notification_hub.clone(),
@@ -1202,6 +1268,19 @@ async fn run_with_listener(
         state.clone(),
         shutdown_rx.clone(),
     ));
+
+    // What may be at a remote for hours is told to stop by the signal itself: a
+    // wait for it would use up the grace window, and the database would close
+    // under it.
+    let long_work = {
+        let (stopping, workers) = (state.stopping.clone(), state.import_workers.clone());
+        let asked = shutdown_signal(shutdown_rx.clone());
+        tokio::spawn(async move {
+            asked.await;
+            stopping.cancel();
+            workers.stop().await;
+        })
+    };
 
     // Spawn runner watchdog background task
     {
@@ -1294,6 +1373,13 @@ async fn run_with_listener(
         Ok(Ok(())) => tracing::info!("CI-log queue drained on shutdown"),
         Ok(Err(join_err)) => tracing::warn!(%join_err, "CI-log queue consumer join failed"),
         Err(_) => tracing::warn!("CI-log queue did not drain before the shutdown deadline"),
+    }
+
+    // ── Wait for the imports to be over ────────────────────────────────
+    match tokio::time::timeout_at(stop_by, long_work).await {
+        Ok(Ok(())) => {}
+        Ok(Err(join_error)) => tracing::warn!(%join_error, "could not stop the running imports"),
+        Err(_) => tracing::warn!("a running import did not stop before the shutdown deadline"),
     }
 
     // ── Drain detached delivery tasks ──────────────────────────────────
@@ -1571,14 +1657,19 @@ const FIRST_PULL_REQUEST_PASS: std::time::Duration = std::time::Duration::from_s
 /// Repositories read from the database at a time.
 const PULL_REQUEST_PASS_PAGE: u64 = 200;
 
+/// Pull requests whose auto-merge was refused, by their id, with the
+/// `updated_at` they had then.
+pub type RefusedAutoMerges = std::collections::HashMap<i64, chrono::DateTime<chrono::Utc>>;
+
 /// Finish what a pull request's own operations could not: every few minutes the
-/// interrupted merges and the merge queues, and once a day the commits that are
+/// interrupted merges, the auto-merges and the merge queues, and once a day the commits that are
 /// on no ref of their pull request and the heads that lag behind their branch.
 async fn run_pull_request_upkeep(
     state: AppState,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut next_pass = tokio::time::Instant::now() + FIRST_PULL_REQUEST_PASS;
+    let mut refused_auto_merges = RefusedAutoMerges::new();
     loop {
         match rg_core::pull_request::settle_stale_merges(
             &state.db_pools(),
@@ -1593,6 +1684,10 @@ async fn run_pull_request_upkeep(
             }
         }
         tokio::select! {
+            _ = state.run_auto_merges(&mut refused_auto_merges) => {}
+            _ = shutdown_rx.changed() => return,
+        }
+        tokio::select! {
             _ = state.run_merge_queues() => {}
             _ = shutdown_rx.changed() => return,
         }
@@ -1601,6 +1696,9 @@ async fn run_pull_request_upkeep(
                 _ = keep_pull_request_commits(&state) => {}
                 _ = shutdown_rx.changed() => return,
             }
+            // What refused a merge may have been elsewhere: a protected branch,
+            // or the rights of whoever asked for it.
+            refused_auto_merges.clear();
             next_pass = tokio::time::Instant::now() + PULL_REQUEST_PASS_INTERVAL;
         }
         tokio::select! {
@@ -1662,7 +1760,13 @@ async fn keep_pull_request_commits(state: &AppState) {
 /// This converges on its own: a job whose reset fails keeps both the status and
 /// the stale `updated_at` that `find_stuck_jobs` selects on, so the next tick
 /// picks it up again sixty seconds later.
+///
+/// The concurrency groups that waited for a runner to stop its job, longer than
+/// they do, are forgotten on the way.
 pub async fn sweep_stuck_jobs(state: &AppState) {
+    if let Err(e) = rg_db::ops::pipeline_concurrency_ops::forget_overdue_stops(&state.db).await {
+        tracing::warn!(error = %format!("{e:#}"), "Runner watchdog: overdue holds of concurrency groups stay for the next tick");
+    }
     match rg_db::ops::pipeline_ops::find_stuck_jobs(&state.db, 600).await {
         Ok(stuck) => {
             for job in &stuck {
@@ -1696,8 +1800,8 @@ pub async fn sweep_stuck_jobs(state: &AppState) {
                     // It used to also decrement the running gauge, which
                     // was wrong in both directions: the embedded runner
                     // never incremented, so this walked the gauge below
-                    // zero, and the bulk reset in `reset_runner_jobs` is
-                    // not itemised, so its running jobs were never settled
+                    // zero, and the jobs handed back with their runner are
+                    // not itemised, so they were never settled
                     // at all. The gauge is sampled from the rows now
                     // (card_e309fbb5a3fd), so neither asymmetry can reach
                     // it.
@@ -1778,14 +1882,8 @@ pub async fn retire_silent_runners(state: &AppState) {
 ///    when an external runner had started them ([`sweep_stuck_jobs`])
 /// 2. Offline runners (no heartbeat) → mark as offline ([`retire_silent_runners`])
 async fn run_runner_watchdog(state: AppState, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
-    let db = state.db.clone();
-    // Startup one-shot: recover import tasks orphaned by the *previous* process.
-    // Background imports run as detached `tokio::spawn`s, so a restart/crash
-    // leaves any in-flight import stuck in a running status forever (its
-    // mark_completed/mark_failed never fires). A short grace (30s) skips any
-    // import this fresh process might have just started, so we only touch
-    // genuine leftovers from the prior run.
-    recover_stuck_imports(&db, 30).await;
+    // What the server before this one was importing when it stopped.
+    recover_abandoned_imports(&state).await;
 
     // Wait for server to fully start (abort early if shutdown fires first)
     tokio::select! {
@@ -1793,6 +1891,7 @@ async fn run_runner_watchdog(state: AppState, mut shutdown_rx: tokio::sync::watc
         _ = shutdown_rx.changed() => return,
     }
 
+    let mut unsettled = api::runners::UnsettledJobs::new();
     loop {
         // Check every 60 seconds
         tokio::select! {
@@ -1812,6 +1911,15 @@ async fn run_runner_watchdog(state: AppState, mut shutdown_rx: tokio::sync::watc
         // (card_4e61d764c20c).
         crate::api::runners::settle_lost_agent_runs(&state).await;
 
+        // 2c. Jobs the server itself is to run or skip, which only the polls and
+        // finishes of external runners did.
+        api::runners::settle_jobs_without_a_poll(
+            &state,
+            &mut unsettled,
+            api::runners::UNSETTLED_JOB_DEADLINE,
+        )
+        .await;
+
         // 3. Restart the pipelines whose embedded runner died in this process.
         //
         // The reset in step 1 only renames the row: `pending` means "waiting for an
@@ -1824,61 +1932,21 @@ async fn run_runner_watchdog(state: AppState, mut shutdown_rx: tokio::sync::watc
         )
         .await;
 
-        // 4. Recover stuck import tasks (running but no update > 10 min).
-        // Catches imports orphaned by an in-process spawn death (e.g. a panic
-        // inside run_import that never reaches the mark_failed arm) as well as
-        // any restart-leftover the startup sweep missed.
-        recover_stuck_imports(&db, 600).await;
+        // 4. Imports whose worker is gone: one that panicked here, or another
+        // server's that has stopped since.
+        recover_abandoned_imports(&state).await;
     }
 }
 
-/// Fail every import task stuck in a running status with no update within
-/// `older_than_secs`. The DB write is guarded (`fail_stuck` re-checks status +
-/// cutoff atomically), so a task that legitimately completes in the meantime is
-/// never clobbered. Mirrors the CI stuck-job recovery, but marks imports
-/// `failed` rather than resetting them: an import (clone + full-repo metadata)
-/// is far too long to safely retry from a grace window, so we surface the
-/// interruption to the user instead.
-async fn recover_stuck_imports(db: &DatabaseConnection, older_than_secs: i64) {
-    let stuck = match rg_db::ops::import_task_ops::find_stuck(db, older_than_secs).await {
-        Ok(stuck) => stuck,
-        Err(e) => {
-            tracing::error!(error = %format!("{e:#}"), "Import watchdog: failed to find stuck import tasks");
-            return;
-        }
-    };
-
-    let mut failed = 0usize;
-    for task in &stuck {
-        tracing::warn!(
-            import_task_id = task.id,
-            status = %task.status,
-            "Import watchdog: failing stuck import task (interrupted by restart)"
-        );
-        match rg_db::ops::import_task_ops::fail_stuck(
-            db,
-            task.id,
-            older_than_secs,
-            "import interrupted by server restart",
-        )
-        .await
-        {
-            Ok(true) => failed += 1,
-            Ok(false) => {} // task advanced/completed between find and fail — leave it
-            Err(e) => {
-                tracing::error!(
-                    import_task_id = task.id,
-                    error = %format!("{e:#}"),
-                    "Failed to fail stuck import task"
-                );
-            }
-        }
-    }
-
-    if failed > 0 {
-        tracing::info!(
-            count = failed,
-            "Import watchdog: failed {failed} stuck import tasks"
+/// Declare the imports failed that nobody is working on any more
+/// ([`rg_core::import::abandoned`]). They are not started again: the token for
+/// the source went with the worker, so that is for whoever asked for the import.
+pub async fn recover_abandoned_imports(state: &AppState) {
+    let abandoned = rg_core::import::abandoned::fail_abandoned(&state.db, &state.repo_root);
+    if let Err(error) = abandoned.await {
+        tracing::error!(
+            error = %format!("{error:#}"),
+            "could not look for abandoned imports"
         );
     }
 }
@@ -1892,7 +1960,7 @@ async fn recover_stuck_imports(db: &DatabaseConnection, older_than_secs: i64) {
 /// back to that pipeline. So a stop mid-build — planned or not — left the
 /// pipeline `running` and its job `pending` forever: the UI showed "building",
 /// with no success, no failure and no deadline (card_706418977f45). Imports
-/// already had this recovery ([`recover_stuck_imports`]); pipelines did not.
+/// already had this recovery ([`recover_abandoned_imports`]); pipelines did not.
 ///
 /// Two things make re-spawning safe rather than a second execution:
 ///
@@ -2489,7 +2557,7 @@ mod ci_jobs_running_gauge_tests {
 
         // The asymmetry that walked an `IntGauge` negative: outcomes settled
         // for jobs nothing ever counted — every embedded one, and every job of
-        // the un-itemised bulk reset in `reset_runner_jobs`.
+        // the un-itemised hand-back of a runner's jobs.
         crate::metrics::recorder::ci_job_finished("timeout", None);
         crate::metrics::recorder::ci_job_finished("timeout", None);
         assert_eq!(

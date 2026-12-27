@@ -3,11 +3,16 @@
   import { goto } from '$app/navigation';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import { wiki } from '#lib/api/client.svelte';
+  import { isWikiAddress } from '#lib/api/wiki';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
 
   const t = createT();
+  const confirmer = createConfirmer();
 
   let owner = $derived(page.params.owner!);
   let repo = $derived(page.params.repo!);
@@ -18,6 +23,7 @@
   let newTitle = $state('');
   let newContent = $state('');
   let createBusy = $state(false);
+  let deleteBusy = $state(false);
   // Creating a page is behind `RepoWrite` (card_3625a7b89abb).
   const permission = viewerPermission(() => owner, () => repo);
   let canWrite = $derived(permission.canWrite);
@@ -36,6 +42,7 @@
     newTitle = '';
     newContent = '';
     createBusy = false;
+    deleteBusy = false;
     void loadPages(expectedOwner, expectedRepo, routeGeneration);
   });
 
@@ -92,6 +99,35 @@
       }
     }
   }
+
+  /** A title of spaces and characters that show nothing is not seen. */
+  function shownTitle(title: string): string {
+    return /[^\s\p{C}]/u.test(title) ? title : t('wiki.untitled');
+  }
+
+  async function handleDelete(title: string) {
+    const expectedOwner = owner;
+    const expectedRepo = repo;
+    const expectedRoute = routeGeneration;
+    if (!(await confirmer.ask({
+      title: t('wiki.delete'),
+      message: t('wiki.delete_confirm'),
+      confirmLabel: t('wiki.delete'),
+    }))) return;
+    if (deleteBusy || !isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
+    deleteBusy = true;
+    error = '';
+    try {
+      await wiki.removeByTitle(expectedOwner, expectedRepo, title);
+      if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
+        pageList = pageList.filter((page) => page.title !== title);
+      }
+    } catch (e: any) {
+      if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) error = e.message;
+    } finally {
+      if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) deleteBusy = false;
+    }
+  }
 </script>
 
 <svelte:head>
@@ -128,7 +164,7 @@
   {/if}
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -138,21 +174,40 @@
   {:else}
     <div class="page-list">
       {#each pageList as p}
-        <a href={`/${owner}/${repo}/wiki/${encodeURIComponent(p.title)}`} class="wiki-item">
-          📄 {p.title}
-          <span class="text-secondary text-sm">{formatDate(p.updated_at)}</span>
-        </a>
+        {#if p.addressable !== false}
+          <a href={`/${owner}/${repo}/wiki/${encodeURIComponent(p.title)}`} class="wiki-item">
+            📄 {p.title}
+            <span class="text-secondary text-sm">{formatDate(p.updated_at)}</span>
+          </a>
+        {:else}
+          <div class="wiki-item unreachable">
+            <span>
+              📄
+              {#if isWikiAddress(p.title)}
+                <a href={`/${owner}/${repo}/wiki/${encodeURIComponent(p.title)}`}>{shownTitle(p.title)}</a>
+              {:else}
+                {shownTitle(p.title)}
+              {/if}
+              <span class="text-secondary text-sm">{t('wiki.unreachable')}</span>
+            </span>
+            {#if canWrite}
+              <button class="btn-secondary" onclick={() => handleDelete(p.title)} disabled={deleteBusy}>{t('wiki.delete')}</button>
+            {/if}
+          </div>
+        {/if}
       {/each}
     </div>
   {/if}
 </div>
 
+<ConfirmModal {confirmer} />
+
 <style>
   .toolbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
   h2 { font-size: 18px; }
 
-  .btn-primary { padding: 6px 16px; background: var(--green-dim); color: #fff; border: none; border-radius: var(--radius); font-size: 14px; font-weight: 600; cursor: pointer; }
-  .btn-primary:hover { background: var(--green); }
+  .btn-primary { padding: 6px 16px; background: var(--fill-green); color: var(--on-fill); border: none; border-radius: var(--radius); font-size: 14px; font-weight: 600; cursor: pointer; }
+  .btn-primary:hover { background: var(--fill-green-hover); }
   .btn-secondary { padding: 6px 16px; background: none; color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius); font-size: 14px; cursor: pointer; }
 
   .create-form { background: var(--bg-secondary); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 24px; margin-bottom: 24px; }

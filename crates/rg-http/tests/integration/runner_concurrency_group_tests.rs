@@ -9,13 +9,14 @@
 //! The runner here is what one sends over HTTP, one request at a time.
 
 use axum::http::StatusCode;
-use sea_orm::ConnectionTrait;
+use rg_db::entities::runner_job_stop;
+use sea_orm::{ConnectionTrait, EntityTrait};
 
 use super::runner_lost_job_tests::{seed, Seeded};
 use crate::common::spawn_test_app_with_db;
 
 /// The pipelines of `jobs` are of one group, in this order.
-async fn in_one_group(db: &rg_db::DatabaseConnection, jobs: &[&Seeded]) {
+pub(crate) async fn in_one_group(db: &rg_db::DatabaseConnection, jobs: &[&Seeded]) {
     for job in jobs {
         db.execute_unprepared(&format!(
             "UPDATE pipelines SET concurrency_group = 'deploy', concurrency_key = 'deploy' \
@@ -28,7 +29,7 @@ async fn in_one_group(db: &rg_db::DatabaseConnection, jobs: &[&Seeded]) {
 }
 
 /// The pipeline the one of `job` waits for, as its page says.
-async fn waits_for(db: &rg_db::DatabaseConnection, job: &Seeded) -> Option<i64> {
+pub(crate) async fn waits_for(db: &rg_db::DatabaseConnection, job: &Seeded) -> Option<i64> {
     let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, job.pipeline_id)
         .await
         .unwrap()
@@ -40,7 +41,11 @@ async fn waits_for(db: &rg_db::DatabaseConnection, job: &Seeded) -> Option<i64> 
 }
 
 /// Another runner of the same repository.
-async fn another_runner(db: &rg_db::DatabaseConnection, job: &Seeded, name: &str) -> Seeded {
+pub(crate) async fn another_runner(
+    db: &rg_db::DatabaseConnection,
+    job: &Seeded,
+    name: &str,
+) -> Seeded {
     let repo_id = rg_db::ops::pipeline_ops::get_pipeline(db, job.pipeline_id)
         .await
         .unwrap()
@@ -58,7 +63,7 @@ async fn another_runner(db: &rg_db::DatabaseConnection, job: &Seeded, name: &str
     }
 }
 
-fn handed_out(polled: Option<serde_json::Value>) -> Option<i64> {
+pub(crate) fn handed_out(polled: Option<serde_json::Value>) -> Option<i64> {
     polled.map(|job| job["job_id"].as_i64().expect("the id of a job"))
 }
 
@@ -133,6 +138,33 @@ async fn a_group_does_not_wait_for_ever_for_a_runner_that_says_nothing() {
         handed_out(idle.poll(&base, "none").await),
         Some(next.job_id)
     );
+}
+
+/// W11B-N2: what a runner never reported stayed in the table for as long as its
+/// job did.
+#[tokio::test]
+async fn a_hold_that_is_over_leaves_no_row() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let scratch = tempfile::tempdir().unwrap();
+    let state = crate::common::build_test_app_state(db.clone(), scratch.path().to_path_buf());
+    let (_canceled, next, _attempt) = canceled_mid_job(&base, &db, "group-overdue").await;
+    let holds = || async {
+        runner_job_stop::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .len()
+    };
+
+    rg_http::sweep_stuck_jobs(&state).await;
+    assert_eq!(holds().await, 1, "a hold that is not over was forgotten");
+    assert!(waits_for(&db, &next).await.is_some());
+
+    db.execute_unprepared("UPDATE runner_job_stops SET held_until = '2026-01-01T00:00:00+00:00'")
+        .await
+        .unwrap();
+    rg_http::sweep_stuck_jobs(&state).await;
+    assert_eq!(holds().await, 0, "a hold that is over was kept");
 }
 
 /// `strategy.fail-fast` cancels the variants that run beside the one that

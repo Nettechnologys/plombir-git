@@ -10,6 +10,7 @@
   import RepoAbout from '#lib/components/RepoAbout.svelte';
   import { ApiError, buildHttpCloneUrl, buildSshCloneUrl } from '#lib/api/_base';
   import { repos, type RepoTreeEntry } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import type { RepoCommitSummary } from '#lib/api/repos';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate, formatRelativeTime, pluralForm } from '#lib/i18n';
@@ -360,7 +361,7 @@
   <RepoHeader {owner} {repo} activeTab="code" starsCount={repoInfo?.stars_count || 0} defaultBranch={repoInfo?.default_branch} />
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -733,8 +734,8 @@ git push -u origin {repoInfo?.default_branch || 'main'}</code></pre>
     width: 24px;
     height: 24px;
     border-radius: 50%;
-    background: var(--accent);
-    color: #fff;
+    background: var(--fill-accent);
+    color: var(--on-fill);
     font-size: 12px;
     font-weight: 700;
     flex-shrink: 0;

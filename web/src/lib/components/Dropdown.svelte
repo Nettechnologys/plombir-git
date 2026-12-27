@@ -246,6 +246,7 @@
     text-align: left;
     cursor: pointer;
     text-decoration: none;
+    --focus-offset: -2px;
   }
   .dropdown-menu :global(a:hover),
   .dropdown-menu :global(button:hover),
@@ -253,7 +254,6 @@
   .dropdown-menu :global(button:focus-visible) {
     background: var(--bg-hover);
     text-decoration: none;
-    outline: none;
   }
   .dropdown-menu :global(a.active),
   .dropdown-menu :global(button.active) {

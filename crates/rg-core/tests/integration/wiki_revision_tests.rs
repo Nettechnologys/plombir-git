@@ -54,7 +54,7 @@ async fn every_edit_files_its_snapshot_under_the_next_free_version() {
     let (db, repo) = wiki_fixture(dir.path(), "wikiversions").await;
 
     for content in ["second", "third", "fourth"] {
-        rg_core::wiki::service::update_page(&db, repo.id, "Home", content, None, None)
+        rg_core::wiki::service::update_page(&db, repo.id, "Home", content, None, None, None)
             .await
             .unwrap_or_else(|error| panic!("update to {content}: {error:#}"));
     }
@@ -96,6 +96,7 @@ async fn concurrent_edits_file_one_uniquely_numbered_revision_each() {
                 &format!("concurrent edit {i}"),
                 None,
                 None,
+                None,
             )
             .await
         }));
@@ -129,7 +130,7 @@ async fn an_unreadable_revision_table_fails_the_edit_instead_of_reusing_a_versio
     let dir = tempfile::tempdir().expect("tempdir");
     let (db, repo) = wiki_fixture(dir.path(), "wikibrokenhistory").await;
 
-    rg_core::wiki::service::update_page(&db, repo.id, "Home", "second", None, None)
+    rg_core::wiki::service::update_page(&db, repo.id, "Home", "second", None, None, None)
         .await
         .expect("first edit");
 
@@ -139,9 +140,10 @@ async fn an_unreadable_revision_table_fails_the_edit_instead_of_reusing_a_versio
         .await
         .expect("take the revision table away");
 
-    let error = rg_core::wiki::service::update_page(&db, repo.id, "Home", "third", None, None)
-        .await
-        .expect_err("an unanswerable revision lookup is a failed edit, not version 1 again");
+    let error =
+        rg_core::wiki::service::update_page(&db, repo.id, "Home", "third", None, None, None)
+            .await
+            .expect_err("an unanswerable revision lookup is a failed edit, not version 1 again");
     let chain = format!("{error:#}");
     assert!(
         chain.contains("snapshot wiki page before update"),

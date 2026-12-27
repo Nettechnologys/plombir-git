@@ -28,6 +28,7 @@ const COPIED = [
   'scripts/check-reverse-proxy-examples.sh',
   'scripts/gitea-import-live.sh',
   'Dockerfile',
+  'rust-toolchain.toml',
   '.github/dependabot.yml',
   'ci/images/Dockerfile',
   '.github/workflows',
@@ -209,6 +210,28 @@ fixture(
   'scripts/gitea-import-live.sh',
   (source) => source.replace('forgejo) PINNED="$(ci_image forgejo)" ;;', 'forgejo) PINNED="$(ci_image gitea)" ;;'),
   'no longer reads the `forgejo` pin',
+);
+
+// card_d7ce7958f733: a Dependabot bump of the builder image moved it alone.
+fixture(
+  'a builder image of another Rust than the toolchain is red',
+  'Dockerfile',
+  (source) => source.replace(/^FROM rust:\d+\.\d+\.\d+/m, 'FROM rust:1.0.0'),
+  'builds on Rust 1.0.0',
+);
+
+fixture(
+  'a toolchain that moved without the builder image is red',
+  'rust-toolchain.toml',
+  (source) => source.replace(/^channel = ".*"/m, 'channel = "1.0.0"'),
+  'rust-toolchain.toml names 1.0.0',
+);
+
+fixture(
+  'a commented-out builder image of another Rust changes nothing',
+  'Dockerfile',
+  (source) => source.replace(/^FROM rust:/m, '# FROM rust:1.0.0-slim AS builder\nFROM rust:'),
+  null,
 );
 
 if (failures > 0) {

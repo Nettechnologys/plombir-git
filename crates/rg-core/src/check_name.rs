@@ -1,13 +1,12 @@
 //! The name of a check: what a commit status reports on, and what a branch
 //! protection rule waits for.
 //!
-//! A commit has one status of a name, and it is the database that says whether
-//! two names are one. A MySQL collation takes no notice of an invisible
-//! character, of how an accent is composed, or (MariaDB) of a space at the end,
-//! so a report on such a double would take the row of the check it looks like.
-//! Rather than guess what a collation equates, a name that has a double of this
-//! kind is refused where it comes in ([`validate`]), and where names are
-//! compared, doubles are one check ([`canonical`]).
+//! Whoever sets up a rule or reads a pull request goes by what the name looks
+//! like. A report on a check that only looks like the one a rule waits for would
+//! pass for it, so a name that differs from another by an invisible character, by
+//! how an accent is composed or by a space at the end is refused where it comes
+//! in ([`validate`]), and where names are compared, such doubles are one check
+//! ([`canonical`]).
 
 use anyhow::Result;
 use unicode_normalization::UnicodeNormalization;

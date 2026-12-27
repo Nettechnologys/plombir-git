@@ -190,7 +190,7 @@ export const admin = {
   resetUserMfa: (id: number) =>
     request<AdminUser>(`/admin/users/${id}/mfa/reset`, { method: 'POST' }),
   deleteUser: (id: number) =>
-    request<{ deleted: boolean }>(`/admin/users/${id}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
+    request<{ deleted: boolean } & RunsStopping>(`/admin/users/${id}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
   listOrgs: (page?: number, perPage?: number) =>
     request<PaginatedResponse<AdminOrg>>(`/admin/orgs${qs({ page, per_page: perPage })}`),
   getOrg: (name: string) =>

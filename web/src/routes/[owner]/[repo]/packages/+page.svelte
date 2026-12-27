@@ -7,6 +7,7 @@
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import {
     PACKAGE_FORMATS,
     packageFormatLabel,
@@ -212,12 +213,12 @@
   </div>
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   <section class="oci-images" aria-label={t('packages.oci_images', 'Container images')}>
     <h2>{t('packages.oci_images', 'Container images')}</h2>
-    {#if ociError}<div class="error-banner">{ociError}</div>{/if}
+    {#if ociError}<ErrorBanner message={ociError} />{/if}
     {#if ociLoading}
       <p class="loading-text">{t('common.loading')}</p>
     {:else if ociImages.length === 0}
@@ -375,8 +376,8 @@
 
   .btn-primary {
     padding: 6px 16px;
-    background: var(--orange);
-    color: #fff;
+    background: var(--fill-orange);
+    color: var(--on-fill);
     border: none;
     border-radius: var(--radius);
     font-size: 14px;
@@ -385,7 +386,7 @@
     text-decoration: none;
   }
   .btn-primary:hover {
-    background: #e09a1e;
+    background: var(--fill-orange-hover);
     text-decoration: none;
   }
 .filters {
@@ -402,7 +403,7 @@
     flex-wrap: wrap;
     margin-bottom: 16px;
     padding: 10px 12px;
-    border: 1px solid var(--yellow, var(--border));
+    border: 1px solid var(--yellow);
     border-radius: var(--radius);
     background: var(--bg-secondary);
     font-size: 13px;
@@ -421,7 +422,7 @@
 
   .filter-group select {
     padding: 6px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     background: var(--bg-secondary);
     color: var(--text-primary);
@@ -438,7 +439,7 @@
   .search-group input {
     flex: 1;
     padding: 6px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     background: var(--bg-secondary);
     color: var(--text-primary);

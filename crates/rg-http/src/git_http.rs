@@ -9,6 +9,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sea_orm::DatabaseConnection;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::pat_auth::{extract_git_credential, GitCredential};
 use crate::{git_v2, AppState};
@@ -472,7 +473,7 @@ async fn authorize_staged_git_request(
     initial_credential: Option<&GitCredential>,
     require_write: bool,
 ) -> Result<(Option<GitCredential>, rg_db::entities::repository::Model), Response> {
-    let credential = extract_git_credential(&state.db, &state.db_write, headers, &state.jwt_secret)
+    let credential = extract_git_credential(state, headers)
         .await
         .map_err(|error| git_credential_failure(&error).into_response())?;
     if credential_identity(credential.as_ref()) != credential_identity(initial_credential) {
@@ -880,6 +881,10 @@ enum UploadPackOutcome {
 /// mid-pack ones, and those are reported the way the git protocol reports them:
 /// a band-3 error from rg-git plus a broken body here, never a tidy short
 /// response that reads as a complete clone (`card_2bfc8c1d8648`).
+///
+/// **When the client goes away** the handler goes with it, whether it has begun
+/// to answer or not: nobody else can use what it computes. Its `git` is killed
+/// and its place is free again. A push is not served here, and runs to its end.
 #[allow(clippy::too_many_arguments)]
 async fn stream_upload_pack_response(
     protocol: UploadPackProtocol,
@@ -894,7 +899,9 @@ async fn stream_upload_pack_response(
     let (mut buf_reader, mut buf_writer) = tokio::io::duplex(UPLOAD_PACK_WINDOW_BYTES);
     let operation = protocol.operation();
 
-    let handler = tokio::spawn(async move {
+    // Aborted when it is dropped: with this future until the answer begins, and
+    // with the body of the response from then on.
+    let handler = AbortOnDropHandle::new(tokio::spawn(async move {
         // The place in the git-session limiter lives exactly as long as the
         // task that owns the `git` child, however the response ends.
         let _session = session;
@@ -951,13 +958,12 @@ async fn stream_upload_pack_response(
             Ok(Err(error)) => UploadPackOutcome::Failed(error),
             Err(_elapsed) => UploadPackOutcome::TimedOut,
         }
-    });
+    }));
 
     let mut head = vec![0u8; UPLOAD_PACK_WINDOW_BYTES];
     let first = match buf_reader.read(&mut head).await {
         Ok(read) => read,
         Err(error) => {
-            handler.abort();
             let error = anyhow::Error::from(error).context("read git upload-pack response");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1111,6 +1117,24 @@ fn git_credential_failure(
     )
 }
 
+/// The refusal of a bot which has spent its request budget, `None` for anybody
+/// else.
+///
+/// Counts one request, so each handler asks once, when it first reads the
+/// credential. Reading it again, after a body has arrived or for a repository
+/// that moved, is the same request.
+fn agent_budget_refusal(state: &AppState, credential: Option<&GitCredential>) -> Option<Response> {
+    let grant = credential?.grant.as_ref()?;
+    let wait = crate::pat_auth::spend_agent_request(state, grant.owner()).err()?;
+    let refusal = (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::CONTENT_TYPE, "text/plain")],
+        crate::pat_auth::AGENT_BUDGET_SPENT,
+    )
+        .into_response();
+    Some(crate::rate_limit::blocked(refusal, wait))
+}
+
 fn git_db_status(e: &anyhow::Error) -> StatusCode {
     match e.downcast_ref::<sea_orm::DbErr>() {
         Some(db_err) if crate::error::AppError::is_db_retryable(db_err) => {
@@ -1175,8 +1199,7 @@ pub(crate) async fn handle_info_refs_following_renames(
         axum::extract::Path((owner.clone(), repo.clone())),
         query,
     )
-    .await
-    .into_response();
+    .await;
     if !matches!(
         response.status(),
         StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED
@@ -1196,12 +1219,10 @@ pub(crate) async fn handle_info_refs_following_renames(
             return response;
         }
     };
-    let credential =
-        match extract_git_credential(&state.db, &state.db_write, &headers, &state.jwt_secret).await
-        {
-            Ok(credential) => credential,
-            Err(_) => return response,
-        };
+    let credential = match extract_git_credential(&state, &headers).await {
+        Ok(credential) => credential,
+        Err(_) => return response,
+    };
     let actor_id = credential.as_ref().map(|credential| credential.user_id);
     if let Err(refusal) = git_grant_refusal(
         &state,
@@ -1252,7 +1273,7 @@ pub(crate) async fn handle_info_refs(
     headers: axum::http::HeaderMap,
     axum::extract::Path((owner, repo)): axum::extract::Path<(String, String)>,
     Query(params): Query<std::collections::HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Response {
     // Strip .git suffix so both `owner/repo.git` and `owner/repo` work
     let repo = strip_git_suffix(&repo);
     let service = params.get("service").map(|s| s.as_str()).unwrap_or("");
@@ -1263,35 +1284,38 @@ pub(crate) async fn handle_info_refs(
             StatusCode::BAD_REQUEST,
             [(header::CONTENT_TYPE, "text/plain")],
             e.to_string(),
-        );
+        )
+            .into_response();
     }
     if let Err(e) = rg_core::platform::validate_repo_path(&repo) {
         return (
             StatusCode::BAD_REQUEST,
             [(header::CONTENT_TYPE, "text/plain")],
             e.to_string(),
-        );
+        )
+            .into_response();
     }
 
     let repo_path = state.repo_root.join(format!("{}/{}.git", owner, repo));
 
     // Extract actor from auth header
-    let credential =
-        match extract_git_credential(&state.db, &state.db_write, &headers, &state.jwt_secret).await
-        {
-            Ok(credential) => credential,
-            Err(e) => return git_credential_failure(&e),
-        };
+    let credential = match extract_git_credential(&state, &headers).await {
+        Ok(credential) => credential,
+        Err(e) => return git_credential_failure(&e).into_response(),
+    };
+    if let Some(refusal) = agent_budget_refusal(&state, credential.as_ref()) {
+        return refusal;
+    }
     let require_write = service == "git-receive-pack";
     let actor_id = credential.as_ref().map(|credential| credential.user_id);
     if let Err(resp) = git_grant_refusal(&state, credential.as_ref(), &owner, &repo, &headers).await
     {
-        return resp;
+        return resp.into_response();
     }
 
     // Check access
     if let Err(resp) = check_git_access(&state.db, &owner, &repo, actor_id, require_write).await {
-        return resp;
+        return resp.into_response();
     }
 
     if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
@@ -1299,7 +1323,8 @@ pub(crate) async fn handle_info_refs(
             StatusCode::INTERNAL_SERVER_ERROR,
             [(header::CONTENT_TYPE, "text/plain")],
             git_failure_body("open repository", &e),
-        );
+        )
+            .into_response();
     }
 
     // Check if client wants Protocol V2
@@ -1323,7 +1348,8 @@ pub(crate) async fn handle_info_refs(
                         [(header::CONTENT_TYPE, "text/plain")],
                         git_failure_body("v2 capability advertisement", &e),
                     ),
-                };
+                }
+                .into_response();
             }
 
             // Protocol V1: send full ref advertisement
@@ -1356,6 +1382,7 @@ pub(crate) async fn handle_info_refs(
             "invalid or missing service parameter".to_string(),
         ),
     }
+    .into_response()
 }
 
 fn build_info_refs(repo_path: &std::path::Path, service: &str) -> Result<String> {
@@ -1473,12 +1500,13 @@ pub(crate) async fn handle_git_upload_pack(
     let repo_path = state.repo_root.join(format!("{}/{}.git", owner, repo));
 
     // Check read access
-    let credential =
-        match extract_git_credential(&state.db, &state.db_write, &headers, &state.jwt_secret).await
-        {
-            Ok(credential) => credential,
-            Err(e) => return git_credential_failure(&e).into_response(),
-        };
+    let credential = match extract_git_credential(&state, &headers).await {
+        Ok(credential) => credential,
+        Err(e) => return git_credential_failure(&e).into_response(),
+    };
+    if let Some(refusal) = agent_budget_refusal(&state, credential.as_ref()) {
+        return refusal;
+    }
     let actor_id = credential.as_ref().map(|credential| credential.user_id);
     if let Err(resp) = git_grant_refusal(&state, credential.as_ref(), &owner, &repo, &headers).await
     {
@@ -1584,7 +1612,7 @@ pub(crate) async fn handle_git_upload_pack(
 /// spawned, so a refusal starts nothing. No place is a `503` with
 /// `Retry-After`: the server is busy, which is neither the client's fault nor
 /// a lasting state.
-fn acquire_git_session(
+pub(crate) fn acquire_git_session(
     limiter: &rg_core::git_sessions::GitSessionLimiter,
     actor_id: Option<i64>,
     headers: &axum::http::HeaderMap,
@@ -1613,7 +1641,7 @@ fn git_busy_response(saturated: rg_core::git_sessions::GitSessionsSaturated) -> 
 }
 
 /// How long a refused git client is told to wait — about one fetch.
-const GIT_SESSION_RETRY_AFTER_SECS: &str = "5";
+pub(crate) const GIT_SESSION_RETRY_AFTER_SECS: &str = "5";
 
 pub(crate) async fn handle_git_receive_pack(
     State(state): State<AppState>,
@@ -1644,12 +1672,13 @@ pub(crate) async fn handle_git_receive_pack(
     let repo_path = state.repo_root.join(format!("{}/{}.git", owner, repo));
 
     // Check write access
-    let credential =
-        match extract_git_credential(&state.db, &state.db_write, &headers, &state.jwt_secret).await
-        {
-            Ok(credential) => credential,
-            Err(e) => return git_credential_failure(&e).into_response(),
-        };
+    let credential = match extract_git_credential(&state, &headers).await {
+        Ok(credential) => credential,
+        Err(e) => return git_credential_failure(&e).into_response(),
+    };
+    if let Some(refusal) = agent_budget_refusal(&state, credential.as_ref()) {
+        return refusal;
+    }
     let actor_id = credential.as_ref().map(|credential| credential.user_id);
     if let Err(resp) = git_grant_refusal(&state, credential.as_ref(), &owner, &repo, &headers).await
     {

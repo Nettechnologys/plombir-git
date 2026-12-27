@@ -29,9 +29,10 @@
 use anyhow::Result;
 use sea_orm::DatabaseConnection;
 
-/// The `[limits]` ceilings, resolved once at startup. `None` is no ceiling,
-/// and [`Default`] — every one `None` — is what an instance gets without a
-/// `[limits]` table.
+/// The `[limits]` ceilings and the two of `[ci]` on a job's workspace, resolved
+/// once at startup. `None` is no ceiling, and [`Default`] is every one `None`:
+/// what an instance gets without a `[limits]` table, but for the workspace,
+/// whose ceilings are on until the operator takes them off.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct StorageLimits {
     /// Total bytes one repository may hold across LFS, releases, attachments,
@@ -47,6 +48,11 @@ pub struct StorageLimits {
     pub ci_cache_max_entries_per_repo: Option<u64>,
     /// Release assets one release may hold — the same unbounded-keys axis.
     pub release_assets_max_per_release: Option<u64>,
+    /// `[ci] workspace_max_files`: files and directories of the commit a job
+    /// works on ([`crate::ci::workspaces::refuse_too_large`]).
+    pub ci_workspace_max_files: Option<u64>,
+    /// `[ci] workspace_max_mb`: the bytes of those files together.
+    pub ci_workspace_max_bytes: Option<u64>,
 }
 
 /// What one repository currently holds, per store.
@@ -271,6 +277,8 @@ mod tests {
                 oci_blob_max_bytes: None,
                 ci_cache_max_entries_per_repo: None,
                 release_assets_max_per_release: None,
+                ci_workspace_max_files: None,
+                ci_workspace_max_bytes: None,
             }
         );
     }

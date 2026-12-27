@@ -125,7 +125,7 @@ async fn fixture() -> Fixture {
     let repo_root = dir.path().join("repos");
     std::fs::create_dir_all(&repo_root).unwrap();
     let ci = Arc::new(RecordingCiEngine::default());
-    let state = build_test_app_state_with(
+    let mut state = build_test_app_state_with(
         db.clone(),
         repo_root.clone(),
         StateOverrides {
@@ -133,6 +133,8 @@ async fn fixture() -> Fixture {
             ..StateOverrides::default()
         },
     );
+    // The token of an agent run opens nothing on a server without agents.
+    state.agents_enabled = true;
     let app = rg_http::create_router_for_test(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -386,6 +388,7 @@ impl Fixture {
             &pr,
             None,
             &self.state.pipeline_ci(),
+            None,
         )
         .await
         .expect("the gate answers")
@@ -2700,9 +2703,9 @@ async fn an_agents_branch_is_built_again_only_while_its_commit_is_approved() {
     )
     .await
     .unwrap();
-    pipeline_ops::update_pipeline_status(&f.db, gated, "manual", None, None)
+    assert!(pipeline_ops::try_pause_stage_at_manual(&f.db, stage.id)
         .await
-        .unwrap();
+        .unwrap());
 
     let post = async |token: &str, path: &str, body: serde_json::Value| {
         f.api(token, reqwest::Method::POST, path, body).await

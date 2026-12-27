@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use sea_orm::{ActiveValue::Set, DatabaseConnection};
+use sea_orm::{ActiveValue::Set, DatabaseConnection, TransactionTrait as _};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
@@ -12,6 +12,7 @@ use rg_db::{
     entities::release_asset::{self, ActiveModel as AssetActiveModel, Model as Asset},
 };
 
+use crate::audit::AuditEvent;
 use crate::blob_storage::{BlobKey, BlobStorage};
 use crate::db::DbPools;
 use crate::deletion_recovery::{self, row_deletion, RowDeletion};
@@ -143,8 +144,15 @@ pub(crate) fn tag_already_released(tag_name: &str) -> anyhow::Error {
     crate::error::conflict(format!("release with tag '{tag_name}' already exists"))
 }
 
-/// Tell the repository's webhooks about a release that was just created.
+/// Tell the repository's webhooks about a release that has just become public.
+///
+/// A draft is shown to those who may write to the repository, and a webhook
+/// carries it to whoever listens. So one is announced when it is published and
+/// not when it is saved, wherever it comes from (card_dc822f3f0575).
 pub(crate) async fn announce_created(pools: &crate::db::Db, release: &Release) {
+    if release.is_draft {
+        return;
+    }
     let payload = serde_json::json!({
         "id": release.id,
         "repo_id": release.repo_id,
@@ -394,10 +402,10 @@ pub async fn get_release(db: &DatabaseConnection, id: i64) -> Result<Release> {
         .ok_or_else(|| crate::error::not_found("release"))
 }
 
-/// Update a release.
+/// Update a release, and announce it if this makes a draft public.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_release(
-    db: &DatabaseConnection,
+    db: &impl crate::db::DbPools,
     id: i64,
     title: Option<&str>,
     body: Option<&str>,
@@ -406,10 +414,21 @@ pub async fn update_release(
 ) -> Result<Release> {
     crate::text_limits::check_optional("title", title, crate::text_limits::MAX_LINE_CHARS)?;
     crate::text_limits::check_optional("body", body, crate::text_limits::MAX_BODY_CHARS)?;
-    update_release_after_read(db, id, title, body, is_draft, is_prerelease, || {
-        std::future::ready(Ok(()))
-    })
-    .await
+    let pools = db.owned();
+    let (release, published) = update_release_after_read(
+        pools.read(),
+        id,
+        title,
+        body,
+        is_draft,
+        is_prerelease,
+        || std::future::ready(Ok(())),
+    )
+    .await?;
+    if published {
+        announce_created(&pools, &release).await;
+    }
+    Ok(release)
 }
 
 /// Testable boundary between the identity read and the conditional write.
@@ -422,7 +441,7 @@ async fn update_release_after_read<F, Fut>(
     is_draft: Option<bool>,
     is_prerelease: Option<bool>,
     after_read: F,
-) -> Result<Release>
+) -> Result<(Release, bool)>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
@@ -432,7 +451,7 @@ where
         .ok_or_else(|| crate::error::not_found("release"))?;
     after_read().await?;
 
-    rg_db::ops::release_ops::update(
+    let updated = rg_db::ops::release_ops::update(
         db,
         existing.id,
         title.map(str::to_string),
@@ -441,8 +460,25 @@ where
         is_prerelease,
         Utc::now(),
     )
-    .await?
-    .ok_or_else(|| crate::error::not_found("release"))
+    .await;
+    match updated {
+        // As in `publish_release`: the draft is public if the row says so. That
+        // can be the work of another request that publishes it at the same
+        // moment, and then both announce it. Which of the two it was the row does
+        // not say, and hearing of a release twice is better than not at all. One
+        // that was not asked to publish has nothing to announce.
+        Err(error)
+            if existing.is_draft
+                && is_draft == Some(false)
+                && error.is::<rg_db::CommitOutcomeUnknown>() =>
+        {
+            match rg_db::read_decided::<release::Entity>(db, existing.id).await {
+                Ok(Some(row)) if !row.is_draft => Ok((row, true)),
+                _ => Err(error),
+            }
+        }
+        answer => answer?.ok_or_else(|| crate::error::not_found("release")),
+    }
 }
 
 #[derive(Debug)]
@@ -761,11 +797,16 @@ fn legacy_asset_staging(
 ///
 /// The repository stays where it is meanwhile, and a move or deletion of it under
 /// way refuses this one as a conflict ([`keep_storage_in_place`]).
+///
+/// `audit` is the line about it in the audit log, to which the assets that go with
+/// the release are added. It is written with the end of the row, so it is there
+/// also when removing the bytes fails after that.
 pub async fn delete_release(
     db: &impl crate::db::DbPools,
     id: i64,
     storage: &dyn BlobStorage,
     repo_root: &Path,
+    audit: &AuditEvent,
 ) -> Result<()> {
     let pools = db.owned();
     let db = pools.read();
@@ -796,7 +837,7 @@ pub async fn delete_release(
         )
         .await?;
 
-        let deleted = rg_db::ops::release_ops::delete_by_id(db, id).await;
+        let deleted = delete_release_metadata(db, id, audit).await;
         match row_deletion::<release::Entity>(db, id, deleted).await {
             RowDeletion::Deleted(true) => {}
             // The lookup and this statement are separate, so a concurrent delete can
@@ -816,22 +857,51 @@ pub async fn delete_release(
             RowDeletion::Undecided(error) => return Err(error),
         }
 
-        // Trigger release.deleted webhook
-        let payload = serde_json::json!({
-            "id": release.id,
-            "repo_id": release.repo_id,
-            "tag_name": release.tag_name,
-            "title": release.title,
-        });
-        if let Err(e) =
-            crate::webhook::service::trigger_release_deleted(&pools, repo_id, &payload).await
-        {
-            tracing::warn!(error = %format!("{e:#}"), "failed to trigger release.deleted webhook");
+        // A draft goes the way it came, see `announce_created`.
+        if !release.is_draft {
+            let payload = serde_json::json!({
+                "id": release.id,
+                "repo_id": release.repo_id,
+                "tag_name": release.tag_name,
+                "title": release.title,
+            });
+            if let Err(e) =
+                crate::webhook::service::trigger_release_deleted(&pools, repo_id, &payload).await
+            {
+                tracing::warn!(error = %format!("{e:#}"), "failed to trigger release.deleted webhook");
+            }
         }
 
         staging.retire(storage, "release", release.id).await
     });
     place.lock.scope(deletion).await
+}
+
+/// Remove the row of a release, and the rows of its assets with it, and write
+/// `audit` with the name of each, as one transaction. Returns whether the release
+/// was still there.
+///
+/// The assets are read here and not where their bytes are set aside: one may be
+/// added in between, and it goes as well.
+async fn delete_release_metadata(
+    db: &DatabaseConnection,
+    id: i64,
+    audit: &AuditEvent,
+) -> Result<bool> {
+    let transaction = db.begin().await.context("db: begin release delete")?;
+    rg_db::ops::release_ops::lock(&transaction, id).await?;
+    let assets: Vec<_> = rg_db::ops::release_ops::list_assets(&transaction, id)
+        .await?
+        .iter()
+        .map(|asset| serde_json::json!({ "filename": asset.filename, "sha256": asset.sha256 }))
+        .collect();
+    let deleted = rg_db::ops::release_ops::delete_by_id(&transaction, id).await?;
+    if deleted {
+        let audit = audit.with_details([("assets", assets.into())]);
+        rg_db::ops::audit_log_ops::insert_with(&transaction, Some(&audit.entry())).await?;
+    }
+    rg_db::commit_transaction(transaction, "db: commit release delete").await?;
+    Ok(deleted)
 }
 
 /// Upload a release asset from a bounded staging file without materialising
@@ -1341,11 +1411,13 @@ pub async fn list_assets(db: &DatabaseConnection, release_id: i64) -> Result<Vec
 }
 
 /// Delete a release asset from both backend-neutral/legacy storage and the DB.
+/// `audit` is its line in the audit log, as for [`delete_release`].
 pub async fn delete_asset(
     db: &DatabaseConnection,
     asset_id: i64,
     storage: &dyn crate::blob_storage::BlobStorage,
     repo_root: &Path,
+    audit: &AuditEvent,
 ) -> Result<()> {
     let asset = get_asset(db, asset_id).await?;
     let repo_id = get_release(db, asset.release_id).await?.repo_id;
@@ -1375,7 +1447,8 @@ pub async fn delete_asset(
         )
         .await?;
 
-        let deleted = rg_db::ops::release_ops::delete_asset_by_id(db, asset_id).await;
+        let deleted =
+            rg_db::ops::release_ops::delete_asset_by_id(db, asset_id, Some(&audit.entry())).await;
         match row_deletion::<release_asset::Entity>(db, asset_id, deleted).await {
             RowDeletion::Deleted(true) => {}
             // Same split as `delete_release`: a concurrent delete that took the row
@@ -1585,6 +1658,61 @@ mod update_delete_tests {
             .downcast_ref::<crate::error::NotFound>()
             .expect("the lost race must stay classifiable as HTTP 404");
         assert_eq!(typed.resource, "release");
+    }
+
+    /// A request that publishes nothing announces nothing, also when the answer
+    /// to its `COMMIT` is lost and the row says that somebody else has published
+    /// the draft meanwhile.
+    #[tokio::test]
+    async fn a_lost_answer_announces_a_release_only_for_who_publishes_it() {
+        use sea_orm::ConnectionTrait as _;
+
+        for (is_draft, announces) in [(None, false), (Some(true), false), (Some(false), true)] {
+            let (_dir, db, release_id) = fixture().await;
+            let write = async |is_draft| {
+                let now = Utc::now();
+                rg_db::ops::release_ops::update(
+                    &db,
+                    release_id,
+                    None,
+                    None,
+                    Some(is_draft),
+                    None,
+                    now,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            };
+            write(true).await;
+            let (title, body) = (Some("Two"), None);
+            let answer =
+                update_release_after_read(&db, release_id, title, body, is_draft, None, || async {
+                    let (_, published) = write(false).await;
+                    assert!(published, "somebody else has published it");
+                    // From here on no change of a release can be committed.
+                    db.execute_unprepared(
+                        "CREATE TABLE outage_parent (id INTEGER PRIMARY KEY); \
+                         CREATE TABLE outage (parent_id INTEGER REFERENCES outage_parent (id) \
+                             DEFERRABLE INITIALLY DEFERRED); \
+                         CREATE TRIGGER outage_of_releases AFTER UPDATE ON releases \
+                         BEGIN INSERT INTO outage VALUES (1); END;",
+                    )
+                    .await?;
+                    Ok(())
+                })
+                .await;
+            match answer {
+                Ok((release, published)) => {
+                    assert!(announces && published, "{is_draft:?} was announced again");
+                    assert!(!release.is_draft);
+                }
+                Err(error) => {
+                    assert!(!announces, "{is_draft:?}: {error:#}");
+                    assert!(error.is::<rg_db::CommitOutcomeUnknown>(), "{error:#}");
+                }
+            }
+        }
     }
 }
 

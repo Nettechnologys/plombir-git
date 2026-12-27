@@ -28,7 +28,8 @@ git push origin main
 
 A repository with a pull mirror (**Settings → Mirror**, or
 `POST /api/v1/repos/<owner>/<repo>/mirror`) fetches its upstream on the
-interval it is given, or on **Sync now**, and every pass that succeeds
+interval it is given, or on **Sync now** (which begins a pass and does not wait
+for it: reload the page to see how it went), and every pass that succeeds
 publishes the upstream's branches and tags to the repository clients clone.
 The first pass also points the repository's default branch at the upstream's
 when the repository has no branch of that name yet.
@@ -94,8 +95,12 @@ and the locking commands (`git lfs lock`, `locks`, `unlock`) on the same
 channel. Deploy keys work too, read-only ones for downloads only, and hold no
 locks.
 
+One batch names at most 1000 objects, over SSH and over HTTPS (`413` for more;
+git-lfs asks for 100 at a time).
+
 Older clients ask instead with `git-lfs-authenticate`, which sends them to the
-instance's public URL with a short-lived credential for that one repository.
+instance's public URL with a short-lived credential for that one repository. A
+clone that still has the address from before a rename is sent to the present one.
 That answer can only name the public URL if the server knows it: set
 `[server].external_url`. Without it, `git-lfs-authenticate` refuses with a
 message saying so, and such a clone needs
@@ -186,15 +191,39 @@ object was never uploaded is reported as such and the raw route answers `404`.
 **Download ZIP** and **tar.gz** (`GET /api/v1/repos/<owner>/<repo>/archive/<ref>.zip`)
 carry LFS files as their content too, streamed from the LFS store. A pointer
 whose object the server does not have stays a pointer, and the archive then
-ends with `LFS-OBJECTS-MISSING.txt` naming each such path and oid.
+ends with `LFS-OBJECTS-MISSING.txt` naming each such path and oid, 1 MiB of them
+at most and then how many more there are. An archive takes one of the places for
+clones and fetches until it is read; when none is free the answer is
+`503 SERVER_BUSY` with `Retry-After`. A commit with more than 1,000,000 files and
+directories, or with more than 128 MiB of their paths, answers `413`: clone it.
+
+A file that `.gitattributes` marks `export-subst` has its `$Format:…$`
+placeholders (`$Format:%H$`, `$Format:%(describe)$`) filled in, as by
+`git archive`. `$Format:%D$` and `$Format:%d$` list the branches and tags at the
+commit, as in a clone, and none of the refs the server keeps for itself. The server first estimates how much text that makes, and answers
+`413` past 64 MiB in one archive: a message of a megabyte in place of each of a
+hundred `$Format:%B$` is past it. So is an archive in which a marked file is
+larger than 64 MiB, or also has a `working-tree-encoding`. The estimate is on
+the high side, and each `%G?` counts as 1 MiB, because git runs a program for it.
 
 File locking works with the stock client from either clone URL:
 `git lfs lock <path>`, `git lfs locks`, `git lfs unlock <path>`. The server
 enforces a lock itself: a push whose new commits change a path someone else
 has locked is refused for that branch (`path '<path>' is locked by <owner>`),
-over HTTPS and SSH alike, and so is an edit made inside a merge commit. The
+over HTTPS and SSH alike, and so is an edit made inside a merge commit. New are
+the commits that no branch or tag of the repository has yet. So merging `main`,
+with the lock holder's work in it, into your own branch is not refused, and
+neither is merging a change that somebody pushed to a branch before the file was
+locked: a lock does not look back. Every new commit counts by itself, so an edit
+that a later commit takes back is refused too, and so is renaming a directory
+with the locked file in it. A lock names one file, never a pattern, and a lock
+with the name of a directory holds nothing inside it. The check has two minutes;
+a push it does not finish in that time is refused with the advice to bring fewer
+commits at once. A repository has 20,000 locks at most, and one person 10,000 of them; a refused
+lock says whose they are. The
 same lock answers `409` to a web edit or applied suggestion that changes the
-path, and to merging a fork's pull request whose commits change it; the lock
+path, and to merging a fork's pull request whose commits change it, also when
+the two minutes did not suffice to tell; the lock
 holder does all of these as usual. Setting `git config lfs.locksverify true` (or
 `--global`) still helps — git-lfs then stops the push before uploading
 anything instead of the server refusing it afterwards. Unlocking someone

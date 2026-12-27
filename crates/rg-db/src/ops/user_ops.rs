@@ -1,7 +1,7 @@
 //! Database operations for users.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::*;
 
 use crate::entities::user::{self, ActiveModel, Entity as UserEntity, Model as User};
@@ -151,6 +151,49 @@ pub async fn find_by_username(db: &DatabaseConnection, username: &str) -> Result
         .one(db)
         .await
         .context("db: find user by username")
+}
+
+/// The account a person signs in to by what they typed: its address, or its
+/// username as it is spelled. An account of a directory is found by its username
+/// in any case, as the directory itself would find it.
+pub async fn find_by_sign_in_name(db: &DatabaseConnection, typed: &str) -> Result<Option<User>> {
+    if typed.contains('@') {
+        return find_by_email(db, typed).await;
+    }
+    match find_by_username(db, typed).await? {
+        Some(user) => Ok(Some(user)),
+        None => find_ldap_account_in_any_case(db, typed).await,
+    }
+}
+
+/// The directory account whose username is `name` in any case. `None` as well
+/// when another account has that name in another case: such pairs predate the
+/// rule that forbids them (`m20261014_000001_owner_names_fold_case`), and only
+/// the very name says which of the two is meant.
+pub async fn find_ldap_account_in_any_case(
+    db: &DatabaseConnection,
+    name: &str,
+) -> Result<Option<User>> {
+    // Through an index, so that a name nobody has costs no walk over the accounts.
+    if !super::owner_name_ops::is_held_in_any_case(db, name).await? {
+        return Ok(None);
+    }
+    let mut found = UserEntity::find()
+        .filter(exact::may_be_in_any_case(
+            user::Column::Username,
+            &name.to_ascii_lowercase(),
+        ))
+        .all(db)
+        .await
+        .context("db: find a directory account in any case")?;
+    found.retain(|user| user.username.eq_ignore_ascii_case(name));
+    Ok(only(found).filter(|user| user.auth_provider == "ldap"))
+}
+
+/// The one of `found`, or none when there are several.
+fn only(mut found: Vec<User>) -> Option<User> {
+    let last = found.pop();
+    last.filter(|_| found.is_empty())
 }
 
 /// Find a user by username, ignoring one already claimed for retirement.
@@ -386,7 +429,9 @@ pub async fn find_only_by_email_in_any_case(
     Ok(if found.len() == 1 { found.pop() } else { None })
 }
 
-/// Find a directory identity by the provider and stable LDAP uid that own it.
+/// Find a directory identity by the provider and stable LDAP uid that own it. A
+/// directory compares a `uid` without its case (RFC 4519). Of two accounts from
+/// before that was heeded here, only the very uid tells which one is meant.
 ///
 /// The caller must not substitute a username for this pair: usernames are
 /// account-local labels and can legitimately belong to an unrelated user.
@@ -395,13 +440,22 @@ pub async fn find_by_ldap_provider_and_uid(
     ldap_provider_id: i64,
     ldap_uid: &str,
 ) -> Result<Option<User>> {
-    UserEntity::find()
+    let mut found = UserEntity::find()
         .filter(user::Column::AuthProvider.eq("ldap"))
         .filter(user::Column::LdapProviderId.eq(ldap_provider_id))
-        .filter(user::Column::LdapUid.eq(ldap_uid))
-        .one(db)
+        .filter(exact::may_be_in_any_case(
+            user::Column::LdapUid,
+            &ldap_uid.to_ascii_lowercase(),
+        ))
+        .all(db)
         .await
-        .context("db: find user by LDAP provider and uid")
+        .context("db: find user by LDAP provider and uid")?;
+    let uid = |user: &User| user.ldap_uid.clone().unwrap_or_default();
+    if let Some(exact) = found.iter().position(|user| uid(user) == ldap_uid) {
+        return Ok(Some(found.swap_remove(exact)));
+    }
+    found.retain(|user| uid(user).eq_ignore_ascii_case(ldap_uid));
+    Ok(only(found))
 }
 
 /// Find a user by id.
@@ -538,10 +592,18 @@ pub async fn list_users(
 }
 
 /// Create a new user and return the persisted model.
+///
+/// MySQL answers one of two creates of one name with a deadlock. Begun again,
+/// it hears that the name is taken (card_fbe18cb6878a).
 pub async fn create(db: &DatabaseConnection, mut model: ActiveModel) -> Result<User> {
     if let ActiveValue::Set(email) = &model.email {
         model.email = Set(stored_email(email));
     }
+    crate::contention::retry_transaction("create an account", || create_once(db, model.clone()))
+        .await
+}
+
+async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<User> {
     let txn = db.begin().await?;
     let user = model.insert(&txn).await.context("db: create user")?;
     // A new administrator is an instance trust change like a promotion: the
@@ -1576,21 +1638,43 @@ where
 
 #[derive(Clone, Copy)]
 enum AuthenticationFinalization<'a> {
-    /// The password or directory bind succeeded. Whether that completes login
-    /// is decided from the row in the UPDATE itself: an account that currently
-    /// carries MFA retains the shared failure counter until full proof.
-    PrimaryFactor,
+    /// The first factor succeeded. Whether that completes login is decided
+    /// from the row in the UPDATE itself: an account that currently carries MFA
+    /// retains the shared failure counter until full proof. A password is proof
+    /// only for the account as it was read for the check: `Some` of that row.
+    PrimaryFactor(Option<&'a User>),
     /// A factor which completes authentication succeeded.
     Completed,
     /// Complete a passkey login only for the account snapshot proved before
     /// the assertion. A reset committed in flight must invalidate that proof.
     CompletedFor(&'a User),
     /// A password was proved without completing an interactive login. Preserve
-    /// the shared failure counter while a second factor remains required.
-    FailuresOnly,
+    /// the shared failure counter while a second factor remains required. Only
+    /// for the account as it was read for the check.
+    FailuresOnly(&'a User),
     /// All required factors were proved against this account snapshot. Reset
     /// failures without recording a new login or accepting a changed identity.
     Reauthentication(&'a User),
+}
+
+impl<'a> AuthenticationFinalization<'a> {
+    /// The row a password was checked against, when that is all that was proved.
+    /// The factors are not part of it: whether a second one is owed is asked of
+    /// the account as it is now.
+    fn checked_password(self) -> Option<&'a User> {
+        match self {
+            Self::PrimaryFactor(checked) => checked,
+            Self::FailuresOnly(checked) => Some(checked),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `current` still has the password, and the session generation, that
+/// `checked` had.
+fn password_still_stands(current: &User, checked: &User) -> bool {
+    current.session_version == checked.session_version
+        && current.password_hash == checked.password_hash
 }
 
 async fn finalize_authentication_state_if_open(
@@ -1599,10 +1683,10 @@ async fn finalize_authentication_state_if_open(
     finalization: AuthenticationFinalization<'_>,
 ) -> Result<Option<User>> {
     let operation = match finalization {
-        AuthenticationFinalization::PrimaryFactor => "primary login",
+        AuthenticationFinalization::PrimaryFactor(_) => "primary login",
         AuthenticationFinalization::Completed => "completed login",
         AuthenticationFinalization::CompletedFor(_) => "proved completed login",
-        AuthenticationFinalization::FailuresOnly => "login-failure reset",
+        AuthenticationFinalization::FailuresOnly(_) => "login-failure reset",
         AuthenticationFinalization::Reauthentication(_) => "reauthentication",
     };
     crate::contention::retry_transaction(operation, || async move {
@@ -1619,7 +1703,7 @@ async fn finalize_authentication_state_if_open(
                 // the fifth never locks the account. The same statement still
                 // clears password failures and records completion when MFA is
                 // currently off.
-                AuthenticationFinalization::PrimaryFactor => UserEntity::update_many()
+                AuthenticationFinalization::PrimaryFactor(_) => UserEntity::update_many()
                     .col_expr(user::Column::UpdatedAt, Expr::value(now))
                     .col_expr(
                         user::Column::LoginAttempts,
@@ -1657,7 +1741,7 @@ async fn finalize_authentication_state_if_open(
                         Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
                     )
                     .col_expr(user::Column::LastLoginAt, Expr::value(Some(now))),
-                AuthenticationFinalization::FailuresOnly => UserEntity::update_many()
+                AuthenticationFinalization::FailuresOnly(_) => UserEntity::update_many()
                     .col_expr(user::Column::UpdatedAt, Expr::value(now))
                     .col_expr(
                         user::Column::LoginAttempts,
@@ -1705,6 +1789,10 @@ async fn finalize_authentication_state_if_open(
                     Some(secret) => update.filter(user::Column::TotpSecret.eq(secret.clone())),
                     None => update.filter(user::Column::TotpSecret.is_null()),
                 }
+            } else if let Some(checked) = finalization.checked_password() {
+                update
+                    .filter(user::Column::SessionVersion.eq(checked.session_version))
+                    .filter(user::Column::PasswordHash.eq(checked.password_hash.clone()))
             } else {
                 update
             };
@@ -1724,12 +1812,13 @@ async fn finalize_authentication_state_if_open(
                 | AuthenticationFinalization::CompletedFor(proved) => {
                     current.is_usable()
                         && current.locked_until.is_none_or(|until| until <= now)
-                        && current.session_version == proved.session_version
-                        && current.password_hash == proved.password_hash
+                        && password_still_stands(current, proved)
                         && current.mfa_enabled == proved.mfa_enabled
                         && current.totp_secret == proved.totp_secret
                 }
-                _ => true,
+                _ => finalization
+                    .checked_password()
+                    .is_none_or(|checked| password_still_stands(current, checked)),
             }))
         }
         .await;
@@ -1753,15 +1842,36 @@ async fn finalize_authentication_state_if_open(
     .await
 }
 
-/// Finalize a password or LDAP first factor while the account remains open.
+/// Finalize the first factor an identity provider vouched for, while the account
+/// remains open. For a password see [`finalize_password_login`].
 ///
 /// The MFA flag is read by the same conditional UPDATE which resets the
 /// failures. A non-MFA account records a completed login; an MFA account does
 /// not advance `last_login_at` until its second factor succeeds. The returned
 /// row is the fresh source of both that decision and the session generation.
 pub async fn finalize_primary_login(db: &DatabaseConnection, user_id: i64) -> Result<Option<User>> {
-    finalize_authentication_state_if_open(db, user_id, AuthenticationFinalization::PrimaryFactor)
-        .await
+    finalize_authentication_state_if_open(
+        db,
+        user_id,
+        AuthenticationFinalization::PrimaryFactor(None),
+    )
+    .await
+}
+
+/// [`finalize_primary_login`] for a password that was checked against `checked`.
+///
+/// `None` is also an account whose password or session generation is another one
+/// by now: the session would be born after the change that was to end it.
+pub async fn finalize_password_login(
+    db: &DatabaseConnection,
+    checked: &User,
+) -> Result<Option<User>> {
+    finalize_authentication_state_if_open(
+        db,
+        checked.id,
+        AuthenticationFinalization::PrimaryFactor(Some(checked)),
+    )
+    .await
 }
 
 /// Record a completed login only while the account remains open.
@@ -1793,16 +1903,22 @@ pub async fn record_successful_login_for_proved_account(
 /// Finalize password proof while the account remains open. Reset failures only
 /// when MFA is off; a correct password must not erase second-factor failures.
 ///
-/// `None` covers both a retirement claim and a physical DELETE. The update and
+/// `checked` is the row the password was checked against. `None` covers a
+/// retirement claim, a physical DELETE, and an account whose password or session
+/// generation has changed since `checked` was read. The update and
 /// its verification read share one retryable transaction so a successful reset
 /// cannot be reported absent merely because retirement started immediately
 /// after it, while a MySQL unchanged-update result still re-reads as success.
 pub async fn reset_login_failures_if_open(
     db: &DatabaseConnection,
-    user_id: i64,
+    checked: &User,
 ) -> Result<Option<User>> {
-    finalize_authentication_state_if_open(db, user_id, AuthenticationFinalization::FailuresOnly)
-        .await
+    finalize_authentication_state_if_open(
+        db,
+        checked.id,
+        AuthenticationFinalization::FailuresOnly(checked),
+    )
+    .await
 }
 
 /// Clear failures after full reauthentication, only for the account and factor
@@ -1829,6 +1945,10 @@ pub async fn reset_login_failures_after_reauthentication(
 /// `None` is retirement or physical deletion, a database failure is still
 /// `Err`, and nothing about the account changes.
 ///
+/// `None` is also a bot whose owner cannot act ([`bot_owner_is_usable`]). The
+/// question is asked here so that every door which reads an account through
+/// this function stops the bot with its owner (card_9a450a31eb2d).
+///
 /// It is a read on purpose (card_b83b9bc36e3a). It used to be a no-op
 /// `UPDATE … SET session_version = session_version` so it would take the row
 /// lock `begin_user_retirement` takes — which made every `git clone`, LFS
@@ -1844,11 +1964,81 @@ pub async fn finalize_standing_credential_owner(
     db: &DatabaseConnection,
     user_id: i64,
 ) -> Result<Option<User>> {
-    UserEntity::find_by_id(user_id)
+    let account = UserEntity::find_by_id(user_id)
         .filter(user::Column::DeletedAt.is_null())
         .one(db)
         .await
-        .context("db: read standing credential owner")
+        .context("db: read standing credential owner")?;
+    let Some(account) = account else {
+        return Ok(None);
+    };
+    if !bot_owner_is_usable(db, &account).await? {
+        tracing::warn!(
+            user_id = account.id,
+            "refusing a standing credential: the bot's owner is disabled or gone"
+        );
+        return Ok(None);
+    }
+    Ok(Some(account))
+}
+
+/// Whether the owner of the bot `account` can still act — a bot answers for
+/// nothing on its own, so it stops the moment its owner does.
+///
+/// `Ok(true)` for a human account, which has no owner to consult.
+pub async fn bot_owner_is_usable(db: &DatabaseConnection, account: &User) -> Result<bool> {
+    let Some(owner_id) = account.bot_owner_id else {
+        return Ok(true);
+    };
+    Ok(find_by_id(db, owner_id)
+        .await?
+        .is_some_and(|owner| owner.is_usable()))
+}
+
+/// `SELECT id` of the accounts that can act: the rule of [`User::is_usable`]
+/// and [`bot_owner_is_usable`], for a statement about many of them.
+pub(crate) fn accounts_that_can_act() -> SelectStatement {
+    let usable = || {
+        Condition::all()
+            .add(user::Column::IsActive.eq(true))
+            .add(user::Column::DeletedAt.is_null())
+    };
+    let people = Query::select()
+        .column((user::Entity, user::Column::Id))
+        .from(user::Entity)
+        .cond_where(usable())
+        .to_owned();
+    Query::select()
+        .column((user::Entity, user::Column::Id))
+        .from(user::Entity)
+        .cond_where(
+            usable().add(
+                Condition::any()
+                    .add(user::Column::BotOwnerId.is_null())
+                    .add(user::Column::BotOwnerId.in_subquery(people)),
+            ),
+        )
+        .to_owned()
+}
+
+/// Which of `user_ids` can act ([`accounts_that_can_act`]).
+pub async fn can_act_among(
+    db: &DatabaseConnection,
+    user_ids: &[i64],
+) -> Result<std::collections::HashSet<i64>> {
+    if user_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let ids: Vec<i64> = UserEntity::find()
+        .select_only()
+        .column(user::Column::Id)
+        .filter(user::Column::Id.is_in(user_ids.iter().copied()))
+        .filter(user::Column::Id.in_subquery(accounts_that_can_act()))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: read which accounts can act")?;
+    Ok(ids.into_iter().collect())
 }
 
 /// Increment failed login attempts and lock account if threshold exceeded.

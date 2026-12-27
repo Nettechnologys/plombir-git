@@ -53,6 +53,25 @@ export interface PipelineSummary {
   html_url?: string;
 }
 
+/** Why the caller may not let a job go on (`JobGateResponse.reason`). */
+export type JobGateReason =
+  | 'not_reached'
+  | 'group_over'
+  | 'sign_in'
+  | 'no_write_access'
+  | 'not_an_approver'
+  | 'needs_person'
+  | 'already_approved'
+  | 'held_code'
+  | 'no_environment';
+
+/** The person a job of `GET /pipelines/{id}` waits for, and whether the caller is one. */
+export interface JobGate {
+  action: 'play' | 'approve';
+  allowed: boolean;
+  reason: JobGateReason | null;
+}
+
 export const pipelines = {
   list: (owner: string, repo: string, page?: number, perPage?: number) =>
     request<PaginatedResponse<PipelineSummary>>(`${repoPath(owner, repo)}/pipelines${qs({ page, per_page: perPage })}`),

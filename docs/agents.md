@@ -212,6 +212,13 @@ docker = true                              # or an external runner that runs Doc
 enabled = true
 ```
 
+Switching it off again takes a restart, and the restart stops every run: one
+that was waiting is not queued, the job of one at work is cancelled, and the bot
+says on the issue that agent runs are switched off on this server. No runner is
+handed an agent's job after that, nor the model key, and the tokens of runs open
+nothing from the first request on. A bot's own access tokens are ordinary ones
+and stay as they are.
+
 A run only ever starts in a Docker container, behind its egress proxy. An
 instance with neither Docker for CI nor an external runner refuses, and the bot
 says so on the issue. The runner pulls the proxy image,
@@ -225,6 +232,12 @@ resolver is a loopback address, as on a stock Ubuntu host (CVE-2024-29018), so
 a name like `<data>.attacker.example` would leave the host past the proxy. A
 run on such a daemon fails before the agent starts, and its log names the
 version it found.
+
+When the agent's job ends, its token stops working at once. If the server cannot
+read what the job did, such as its branch, it tries again every minute. If that
+fails for 15 minutes, counted from the first try and not from the end of the job,
+the run ends as failed and says so, the bot is free for the next one, and the
+server's log has the error.
 
 ### Give the bot a profile
 
@@ -285,8 +298,9 @@ so a required check of either kind gets its answer. The `on: push` ones start on
 for a commit, however many people approve it. If the server stops between the
 approval and the start, approve the head once more: *Reapprove CI for this
 commit* on the page, or
-`POST /api/v1/repos/{owner}/{name}/pulls/{number}/ci-approval`. The page approves
-the head it showed you:
+`POST /api/v1/repos/{owner}/{name}/pulls/{number}/ci-approval` with
+`{"head_sha": "<the commit you looked at>"}`. The page approves the head it
+showed you:
 when the bot pushed after you loaded it, the approval is refused and the page asks
 you to look again. A person merges it; the bot's approval never counts.
 
@@ -339,10 +353,12 @@ so while the bot is at work the same people may do it and anybody else is
 refused with `403`. The rest of the issue stays open to every writer, and so is
 the assignee once the run has ended.
 
-A run also stops by itself when what let it start is gone: the bot's profile is
-switched off or no longer lists the repository, or the bot or the person who
-started the run can no longer write to it. Removing either of them, lowering
-what they may do or deactivating the account ends the run right away; whatever
+A run also stops by itself when what let it start is gone: agents are switched
+off for the whole instance and the server restarted, the bot's profile is
+switched off or no longer lists the repository, the account of the bot's owner
+is deactivated, or the bot or the person who started the run can no longer write
+to the repository. Removing either of them, lowering what they may do, or
+deactivating or deleting any of these accounts ends the run right away; whatever
 else takes the access away does within a minute. When the run cannot be ended
 together with the change, the answer is `202` with `agent_runs_stopping: true`:
 the access is gone, and the run ends within a minute. The bot says which on the

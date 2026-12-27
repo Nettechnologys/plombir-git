@@ -1129,3 +1129,392 @@ async fn a_database_outage_under_a_scoped_token_is_503_not_401() {
         "the outage must keep the OCI error-envelope: {body}"
     );
 }
+
+// ── What a registry token was issued for ───────────────────────────────────
+//
+// A registry token stands for the credential that was shown to get it, and
+// ends with it: the same rule, and the same check, as a signed LFS address
+// (`lfs_signed_url_tests`).
+
+const PASSWORD: &str = "Qz7$wRtm";
+const NEXT_PASSWORD: &str = "Nw9#pLqz";
+
+/// An owner with a private repository, and an administrator beside them.
+struct Registry {
+    base: String,
+    db: rg_db::DatabaseConnection,
+    admin: String,
+    owner: String,
+    owner_id: i64,
+}
+
+impl Registry {
+    async fn start() -> Self {
+        let (base, db) = spawn_test_app_with_db().await;
+        let (admin, admin_id) = register_full(&base, "ociadmin", "ociadmin@example.com").await;
+        rg_db::ops::user_ops::update_by_id(&db, admin_id, None, None, Some(true), None)
+            .await
+            .unwrap()
+            .expect("the administrator exists");
+        let (owner, owner_id) = register_full(&base, "ociowner", "ociowner@example.com").await;
+        create_repo(&base, &owner, "image", true).await;
+        Self {
+            base,
+            db,
+            admin,
+            owner,
+            owner_id,
+        }
+    }
+
+    /// What `docker login` gets for this secret.
+    async fn token_for(&self, secret: &str) -> String {
+        request_oci_token_raw(
+            &self.base,
+            "repository:ociowner/image:pull,push",
+            Some(basic_auth("ociowner", secret)),
+        )
+        .await
+    }
+
+    /// The answers to the first request of a push and to one of a pull, which
+    /// lists the tags: none, once a push has begun.
+    async fn answers(&self, token: &str) -> (u16, u16) {
+        let push = start_upload_with(&self.base, "ociowner", "image", token).await;
+        let pull = list_tags_with(&self.base, "ociowner", "image", token).await;
+        (push.status().as_u16(), pull.status().as_u16())
+    }
+
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        session: Option<&str>,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut request = reqwest::Client::new()
+            .request(method.clone(), format!("{}/api/v1{path}", self.base))
+            .json(&body);
+        if let Some(session) = session {
+            request = request.bearer_auth(session);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let answer = response.json().await.unwrap_or_default();
+        assert!(status.is_success(), "{method} {path}: {status} {answer}");
+        answer
+    }
+
+    /// A personal access token: its id and its secret.
+    async fn access_token(&self) -> (i64, String) {
+        let created = self
+            .send(
+                reqwest::Method::POST,
+                "/users/tokens",
+                Some(&self.owner),
+                serde_json::json!({ "name": "build-host", "scopes": "repo" }),
+            )
+            .await;
+        (
+            created["id"].as_i64().expect("token id"),
+            created["token"].as_str().expect("token").to_string(),
+        )
+    }
+}
+
+const ADMITTED: (u16, u16) = (202, 200);
+const REFUSED: (u16, u16) = (401, 401);
+
+#[tokio::test]
+async fn a_registry_token_ends_with_the_access_token_it_was_issued_for() {
+    let registry = Registry::start().await;
+    let (revoked_id, revoked) = registry.access_token().await;
+    let (_, kept) = registry.access_token().await;
+    let of_revoked = registry.token_for(&revoked).await;
+    let of_kept = registry.token_for(&kept).await;
+    let of_password = registry.token_for(PASSWORD).await;
+    for token in [&of_revoked, &of_kept, &of_password] {
+        assert_eq!(registry.answers(token).await, ADMITTED);
+    }
+
+    registry
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/users/tokens/{revoked_id}"),
+            Some(&registry.owner),
+            serde_json::Value::Null,
+        )
+        .await;
+
+    assert_eq!(
+        registry.answers(&of_revoked).await,
+        REFUSED,
+        "the registry token outlived the access token it was issued for"
+    );
+    for token in [&of_kept, &of_password] {
+        assert_eq!(
+            registry.answers(token).await,
+            ADMITTED,
+            "a registry token ended with an access token it has nothing to do with"
+        );
+    }
+}
+
+/// An access token that runs out takes the registry token with it, although
+/// its row is still there.
+#[tokio::test]
+async fn a_registry_token_ends_when_the_access_token_expires() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
+    let registry = Registry::start().await;
+    let (id, secret) = registry.access_token().await;
+    let token = registry.token_for(&secret).await;
+    assert_eq!(registry.answers(&token).await, ADMITTED);
+
+    let row = rg_db::entities::access_token::Entity::find_by_id(id)
+        .one(&registry.db)
+        .await
+        .unwrap()
+        .expect("the access token's row");
+    let mut row: rg_db::entities::access_token::ActiveModel = row.into();
+    row.expires_at = Set(Some(
+        (chrono::Utc::now() - chrono::Duration::seconds(1)).into(),
+    ));
+    row.update(&registry.db).await.unwrap();
+
+    assert_eq!(registry.answers(&token).await, REFUSED);
+}
+
+/// Everything that ends the sessions of an account ends the registry tokens
+/// its password got. An access token is another credential and stays, and so
+/// does what it got; the password that is right from then on gets a new one.
+#[tokio::test]
+async fn a_registry_token_for_a_password_ends_with_the_sessions_of_the_account() {
+    use reqwest::Method;
+    use serde_json::json;
+
+    for act in [
+        "sign out",
+        "change",
+        "reset by link",
+        "reset by administrator",
+    ] {
+        let registry = Registry::start().await;
+        let (_, access_token) = registry.access_token().await;
+        let of_password = registry.token_for(PASSWORD).await;
+        let of_access_token = registry.token_for(&access_token).await;
+        for token in [&of_password, &of_access_token] {
+            assert_eq!(registry.answers(token).await, ADMITTED, "before: {act}");
+        }
+
+        let owner = Some(registry.owner.as_str());
+        let password_now = match act {
+            "sign out" => {
+                registry
+                    .send(Method::POST, "/users/logout", owner, json!({}))
+                    .await;
+                Some(PASSWORD)
+            }
+            "change" => {
+                let body = json!({
+                    "current_password": PASSWORD,
+                    "new_password": NEXT_PASSWORD,
+                });
+                registry
+                    .send(Method::PUT, "/users/me/password", owner, body)
+                    .await;
+                Some(NEXT_PASSWORD)
+            }
+            "reset by link" => {
+                let link = "registry-reset-link";
+                rg_db::ops::password_reset_token_ops::create(
+                    &registry.db,
+                    registry.owner_id,
+                    &hex::encode(sha2::Sha256::digest(link.as_bytes())),
+                    chrono::Utc::now() + chrono::Duration::minutes(15),
+                )
+                .await
+                .expect("a reset link");
+                let body = json!({ "token": link, "new_password": NEXT_PASSWORD });
+                registry
+                    .send(Method::POST, "/users/reset-password", None, body)
+                    .await;
+                Some(NEXT_PASSWORD)
+            }
+            _ => {
+                let path = format!("/admin/users/{}/password-reset", registry.owner_id);
+                registry
+                    .send(Method::POST, &path, Some(&registry.admin), json!({}))
+                    .await;
+                // The new one opens the web login only, until it is changed.
+                None
+            }
+        };
+
+        assert_eq!(
+            registry.answers(&of_password).await,
+            REFUSED,
+            "the registry token outlived this: {act}"
+        );
+        assert_eq!(
+            registry.answers(&of_access_token).await,
+            ADMITTED,
+            "an access token stays after this, and what it got does too: {act}"
+        );
+        if let Some(password) = password_now {
+            let next = registry.token_for(password).await;
+            assert_eq!(registry.answers(&next).await, ADMITTED, "after: {act}");
+        }
+    }
+}
+
+/// A second factor signs nobody out: the sessions the account has stay, and
+/// what they opened does too — a registry token and a signed LFS address
+/// alike. The password itself gets no new registry token from then on.
+#[tokio::test]
+async fn a_second_factor_leaves_what_the_password_already_opened() {
+    let registry = Registry::start().await;
+    let token = registry.token_for(PASSWORD).await;
+    let content = b"stored under a session older than the second factor";
+    let oid = hex::encode(sha2::Sha256::digest(content));
+    let batch = registry
+        .send(
+            reqwest::Method::POST,
+            "/repos/ociowner/image/lfs/objects/batch",
+            Some(&registry.owner),
+            serde_json::json!({
+                "operation": "upload",
+                "objects": [{ "oid": oid, "size": content.len() }],
+            }),
+        )
+        .await;
+    let href = batch["objects"][0]["actions"]["upload"]["href"]
+        .as_str()
+        .expect("an upload address")
+        .to_string();
+
+    rg_db::ops::user_ops::enable_mfa(&registry.db, registry.owner_id)
+        .await
+        .expect("enable the second factor");
+
+    assert_eq!(registry.answers(&token).await, ADMITTED);
+    let stored = reqwest::Client::new()
+        .put(href)
+        .body(content.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stored.status(), 200);
+    let refused = reqwest::Client::new()
+        .get(format!("{}/v2/auth/token", registry.base))
+        .header("authorization", basic_auth("ociowner", PASSWORD))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 401);
+}
+
+/// A token from before the server recorded what it was issued for works until
+/// it expires, while its account does: an upgrade interrupts no push.
+#[tokio::test]
+async fn a_registry_token_from_before_an_upgrade_works_while_its_account_does() {
+    let registry = Registry::start().await;
+    let now = chrono::Utc::now().timestamp();
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &serde_json::json!({
+            "iss": "plombir-git",
+            "sub": "ociowner",
+            "aud": "plombir-git-registry",
+            "iat": now,
+            "exp": now + 300,
+            "scope": "repository:ociowner/image:pull,push",
+        }),
+        &jsonwebtoken::EncodingKey::from_secret(b"test-secret-key"),
+    )
+    .unwrap();
+    assert_eq!(registry.answers(&token).await, ADMITTED);
+
+    rg_db::ops::user_ops::update_by_id(
+        &registry.db,
+        registry.owner_id,
+        None,
+        None,
+        None,
+        Some(false),
+    )
+    .await
+    .unwrap()
+    .expect("the owner exists");
+    assert_eq!(registry.answers(&token).await, REFUSED);
+}
+
+/// Reading a public image takes no credential, and showing one that no longer
+/// stands is still refused, as it is over git and for LFS: the client learns
+/// that it has to sign in again instead of reading on as nobody.
+#[tokio::test]
+async fn a_registry_token_that_ended_is_refused_on_a_public_repository() {
+    let registry = Registry::start().await;
+    for name in ["open", "beside"] {
+        create_repo(&registry.base, &registry.owner, name, false).await;
+    }
+    let (id, secret) = registry.access_token().await;
+    let token = request_oci_token_raw(
+        &registry.base,
+        "repository:ociowner/open:pull",
+        Some(basic_auth("ociowner", &secret)),
+    )
+    .await;
+    // The repositories hold no image yet, so an admitted pull is a `404`.
+    let pull = |repo: &'static str| list_tags_with(&registry.base, "ociowner", repo, &token);
+    for repo in ["open", "beside"] {
+        assert_eq!(pull(repo).await.status(), 404, "{repo}");
+    }
+
+    registry
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/users/tokens/{id}"),
+            Some(&registry.owner),
+            serde_json::Value::Null,
+        )
+        .await;
+
+    for repo in ["open", "beside"] {
+        let refused = pull(repo).await;
+        assert_eq!(refused.status(), 401, "{repo}");
+        assert!(refused
+            .headers()
+            .contains_key(reqwest::header::WWW_AUTHENTICATE));
+    }
+    let nobody = reqwest::get(format!("{}/v2/ociowner/open/tags/list", registry.base))
+        .await
+        .unwrap();
+    assert_eq!(nobody.status(), 404, "a pull without a credential");
+}
+
+/// `anonymous` is what a token issued to nobody names, and also a name an
+/// account may have. What the token was issued for tells the two apart.
+#[tokio::test]
+async fn an_account_named_anonymous_uses_the_registry_as_itself() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (owner, _) = register_full(&base, "anonymous", "anonymous@example.com").await;
+    create_repo(&base, &owner, "image", true).await;
+    let scope = "repository:anonymous/image:pull,push";
+    let own = request_oci_token_raw(&base, scope, Some(basic_auth("anonymous", PASSWORD))).await;
+    let nobodys = request_oci_token_raw(&base, scope, None).await;
+
+    for (token, version, push, pull) in [(&own, 200, 202, 200), (&nobodys, 401, 401, 401)] {
+        let check = reqwest::Client::new()
+            .get(format!("{base}/v2/"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(check.status(), version);
+        let started = start_upload_with(&base, "anonymous", "image", token).await;
+        assert_eq!(started.status(), push);
+        let listed = list_tags_with(&base, "anonymous", "image", token).await;
+        assert_eq!(listed.status(), pull);
+    }
+}

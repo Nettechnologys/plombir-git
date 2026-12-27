@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { untrack } from 'svelte';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
@@ -7,6 +8,9 @@
   import { pulls, repos } from '#lib/api/client.svelte';
   import type { RepositoryFork } from '#lib/api/repos';
   import { getUser } from '#lib/stores/auth.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Pagination from '#lib/components/Pagination.svelte';
+  import { filterValue, leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
   import { compareHref, parseHeadRef } from '#lib/pullHeadRef';
   import {
     LatestRepositoryRequestFence,
@@ -15,13 +19,18 @@
   import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
 
   const t = createT();
+  const FILTERS = ['open', 'closed', 'merged'];
 
   let owner = $derived(page.params.owner!);
   let repo = $derived(page.params.repo!);
   let prList = $state<any[]>([]);
   let loading = $state(true);
   let error = $state('');
-  let filterState = $state('open');
+  let filterState = $derived(filterValue(page.url, 'state', FILTERS));
+  let currentPage = $derived(pageNumber(page.url));
+  let totalPages = $state<number | null>(null);
+  // What the list shows: an answer for another filter or page is a late one.
+  let shown = $derived(`${filterState}:${currentPage}`);
   let showCreate = $state(false);
   let newTitle = $state('');
   let newBody = $state('');
@@ -85,8 +94,8 @@
     const expectedOwner = owner;
     const expectedRepo = repo;
     routeGeneration += 1;
-    filterState = 'open';
     prList = [];
+    totalPages = null;
     branches = [];
     branchesLoading = false;
     branchesError = '';
@@ -107,13 +116,17 @@
     headBranchesLoading = false;
     headBranchesError = '';
     headBranchRequests.begin(expectedOwner, expectedRepo, '');
-    void loadPRs(expectedOwner, expectedRepo, 'open', routeGeneration);
     void loadBranches(expectedOwner, expectedRepo, routeGeneration);
     void loadForks(expectedOwner, expectedRepo, routeGeneration);
     // `?new=1&base=…&head=…` — the compare page's "Create pull request" lands
     // here with the form to open. Read once per route, not tracked: the query
     // is an instruction, not state this page mirrors.
     untrack(() => applyCreatePrefill(expectedOwner, expectedRepo, routeGeneration));
+  });
+
+  $effect(() => {
+    const expected = [owner, repo, filterState, currentPage] as const;
+    untrack(() => void loadPRs(...expected));
   });
 
   function applyCreatePrefill(expectedOwner: string, expectedRepo: string, expectedRoute: number) {
@@ -204,40 +217,47 @@
     return routeGeneration === expectedRoute && owner === expectedOwner && repo === expectedRepo;
   }
 
+  function pageHref(number: number, filter = filterState): string {
+    return listHref(`/${owner}/${repo}/pulls`, number, { state: filter === FILTERS[0] ? undefined : filter });
+  }
+
   function selectFilter(nextFilter: string) {
     if (filterState === nextFilter) return;
-    filterState = nextFilter;
-    void loadPRs(owner, repo, nextFilter, routeGeneration);
+    void goto(pageHref(1, nextFilter), { reset: false });
   }
 
   async function loadPRs(
     expectedOwner = owner,
     expectedRepo = repo,
     expectedFilter = filterState,
+    expectedPage = currentPage,
     expectedRoute = routeGeneration,
   ) {
     if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
-    const claim = pullListRequests.begin(expectedOwner, expectedRepo, expectedFilter);
+    const claim = pullListRequests.begin(expectedOwner, expectedRepo, `${expectedFilter}:${expectedPage}`);
     try {
       loading = true;
       error = '';
-      const nextPulls = (await pulls.list(expectedOwner, expectedRepo, expectedFilter)).data;
+      const nextPulls = await pulls.list(expectedOwner, expectedRepo, expectedFilter, expectedPage);
       if (
-        pullListRequests.owns(claim, owner, repo, filterState) &&
+        pullListRequests.owns(claim, owner, repo, shown) &&
         isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)
       ) {
-        prList = nextPulls;
+        if (await leftForLastPage(expectedPage, nextPulls, pageHref)) return;
+        prList = nextPulls.data;
+        totalPages = nextPulls.pagination?.total_pages ?? 1;
       }
     } catch (e: any) {
       if (
-        pullListRequests.owns(claim, owner, repo, filterState) &&
+        pullListRequests.owns(claim, owner, repo, shown) &&
         isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)
       ) {
         error = e.message;
+        totalPages = null;
       }
     } finally {
       if (
-        pullListRequests.owns(claim, owner, repo, filterState) &&
+        pullListRequests.owns(claim, owner, repo, shown) &&
         isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)
       ) {
         loading = false;
@@ -291,7 +311,7 @@
     const expectedOwner = owner;
     const expectedRepo = repo;
     const expectedRoute = routeGeneration;
-    pullListRequests.begin(expectedOwner, expectedRepo, filterState);
+    pullListRequests.begin(expectedOwner, expectedRepo, shown);
     try {
       creating = true;
       error = '';
@@ -308,7 +328,9 @@
       newTitle = '';
       newBody = '';
       newDraft = false;
-      await loadPRs(expectedOwner, expectedRepo, filterState, expectedRoute);
+      // The new one is at the top of the first page.
+      if (currentPage > 1) await goto(pageHref(1), { reset: false });
+      else await loadPRs(expectedOwner, expectedRepo, filterState, 1, expectedRoute);
     } catch (e: any) {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) error = e.message;
     } finally {
@@ -378,17 +400,17 @@
     <div class="create-form gh-card">
       <h2>{t('pulls.create_form.title')}</h2>
       {#if branchesError}
-        <div class="error-banner branch-load-error" role="alert">
+        <ErrorBanner class="branch-load-error">
           <span>{t('pulls.create_form.branches_unavailable')}</span>
           <button
             type="button"
-            class="btn-secondary"
+            class="btn btn-sm btn-outline"
             onclick={() => loadBranches(owner, repo, routeGeneration)}
             disabled={branchesLoading}
           >
             {t('common.retry')}
           </button>
-        </div>
+        </ErrorBanner>
       {/if}
       <form onsubmit={handleCreate}>
         <div class="head-repo-row">
@@ -413,17 +435,17 @@
           {/if}
         </div>
         {#if headIsFork && headBranchesError}
-          <div class="error-banner branch-load-error head-branch-error" role="alert">
+          <ErrorBanner class="branch-load-error head-branch-error">
             <span>{t('pulls.create_form.fork_branches_unavailable')}</span>
             <button
               type="button"
-              class="btn-secondary"
+              class="btn btn-sm btn-outline"
               onclick={() => loadHeadBranches(headRepoOwner, owner, repo, routeGeneration)}
               disabled={headBranchesLoading}
             >
               {t('common.retry')}
             </button>
-          </div>
+          </ErrorBanner>
         {/if}
         <div class="branch-row">
           <label>
@@ -477,7 +499,7 @@
   {/if}
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -505,6 +527,8 @@
       {/each}
     </div>
   {/if}
+
+  <Pagination page={currentPage} {totalPages} href={pageHref} label={t('pulls.title')} />
 </div>
 
 <style>
@@ -528,15 +552,15 @@
 
   .btn-primary {
     padding: 6px 16px;
-    background: var(--accent);
-    color: #fff;
-    border: 1px solid var(--accent);
+    background: var(--fill-accent);
+    color: var(--on-fill);
+    border: 1px solid var(--fill-accent);
     border-radius: var(--radius);
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
   }
-  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-primary:hover { background: var(--fill-accent-hover); }
   .btn-primary:disabled { opacity: 0.5; }
 
   .btn-secondary {
@@ -552,13 +576,6 @@
   .create-form {
     padding: 20px;
     margin-bottom: 24px;
-  }
-  .branch-load-error {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 14px;
   }
   h2 { font-size: 18px; margin-bottom: 16px; }
   form { display: flex; flex-direction: column; gap: 14px; }

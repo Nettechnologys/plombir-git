@@ -28,6 +28,7 @@
   } from '#lib/api/client.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { getUser } from '#lib/stores/auth.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { canModifyComment, isEdited } from '#lib/commentState';
   import { canWriteRepo, isRepoAdmin } from '#lib/repoPermission';
   import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
@@ -467,7 +468,7 @@
   <RepoHeader {owner} {repo} activeTab="issues" starsCount={0} />
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -533,7 +534,7 @@
         <section class="agent-runs" aria-label={t('agent_runs.title')}>
           <h2>{t('agent_runs.title')}</h2>
           {#if runError}
-            <div class="error-banner agent-run-error" role="alert">{runError}</div>
+            <ErrorBanner class="agent-run-error" message={runError} />
           {/if}
           <ul>
             {#each runList as run (run.id)}
@@ -613,7 +614,7 @@
             <div class="comment-edit">
               <textarea class="comment-edit-input" bind:value={editDraft} rows="4" disabled={editBusy} aria-label={t('comments.edit_label')}></textarea>
               {#if editError}
-                <div class="error-banner comment-edit-error" role="alert">{editError}</div>
+                <ErrorBanner class="comment-edit-error" message={editError} />
               {/if}
               <div class="form-actions">
                 <button type="button" class="btn-primary save-comment-edit" onclick={() => saveEdit(comment)} disabled={editBusy || !editDraft.trim()}>
@@ -664,7 +665,7 @@
     <h2 id="delete-comment-title">{t('comments.delete_title')}</h2>
     <p>{t('comments.delete_confirm')}</p>
     {#if commentDeleteError}
-      <div class="error-banner comment-delete-error" role="alert">{commentDeleteError}</div>
+      <ErrorBanner class="comment-delete-error" message={commentDeleteError} />
     {/if}
     <div class="form-actions">
       <button type="button" class="btn-danger confirm-delete-comment" onclick={confirmDeleteComment} disabled={commentDeleteBusy}>
@@ -680,7 +681,7 @@
     <h2 id="delete-issue-title">{t('issues.delete.confirm_title', { number: issue.number })}</h2>
     <p>{t('issues.delete.confirm_body')}</p>
     {#if issueDeleteError}
-      <div class="error-banner issue-delete-error" role="alert">{issueDeleteError}</div>
+      <ErrorBanner class="issue-delete-error" message={issueDeleteError} />
     {/if}
     <div class="form-actions">
       <button type="button" class="btn-danger confirm-delete-issue" onclick={confirmDeleteIssue} disabled={issueDeleteBusy}>
@@ -718,8 +719,8 @@
     font-size: 12px;
     font-weight: 600;
   }
-  .state-badge.open { background: rgba(63, 185, 80, 0.15); color: var(--green); }
-  .state-badge.closed { background: rgba(248, 81, 73, 0.15); color: var(--red); }
+  .state-badge.open { background: var(--success-bg); color: var(--success-text); }
+  .state-badge.closed { background: var(--danger-bg); color: var(--danger-text); }
 
   .issue-links {
     border: 1px solid var(--border);
@@ -754,7 +755,7 @@
   .issue-links label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text-secondary); }
   .issue-links select {
     min-width: 0;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     background: var(--bg-primary);
     color: var(--text-primary);
@@ -828,15 +829,15 @@
 
   .btn-primary {
     padding: 6px 16px;
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
     border: none;
     border-radius: var(--radius);
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
   }
-  .btn-primary:hover { background: var(--green); }
+  .btn-primary:hover { background: var(--fill-green-hover); }
   .btn-primary:disabled { opacity: 0.5; }
 
   .btn-close {
@@ -874,7 +875,7 @@
     width: 100%;
     box-sizing: border-box;
     padding: 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     background: var(--bg-primary);
     color: var(--text-primary);

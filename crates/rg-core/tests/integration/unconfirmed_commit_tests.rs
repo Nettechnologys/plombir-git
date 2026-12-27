@@ -19,6 +19,12 @@ use rg_core::storage_quota::StorageLimits;
 use rg_db::entities::{attachment, ci_cache_entry, issue, release_asset, repository};
 use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, DatabaseConnection, NotSet, Set};
 
+/// The line of an operation whose audit log no test here looks at.
+fn unlogged() -> rg_core::audit::AuditEvent {
+    let nobody = rg_core::audit::AuditActor::none();
+    rg_core::audit::AuditEvent::new(&nobody, "test", None, None, None, None, None)
+}
+
 const OWNER: &str = "publisher";
 const REPO: &str = "assets";
 const BYTES: &[u8] = b"published before anybody could name them";
@@ -181,10 +187,16 @@ impl Instance {
 
     /// Have the row of that key name `archive`.
     async fn name_archive(&self, archive: &str) {
-        rg_db::ops::ci_retention_ops::upsert_cache_entry(
+        let before =
+            rg_db::ops::ci_retention_ops::find_cache_entry(&self.db, self.repo_id, REPLACED_KEY)
+                .await
+                .expect("read the row of the cache")
+                .map(|entry| entry.file_path);
+        rg_db::ops::ci_retention_ops::replace_cache_entry(
             &self.db,
             self.repo_id,
             REPLACED_KEY,
+            before.as_deref(),
             archive,
             BYTES.len() as i64,
             Some("digest"),
@@ -352,10 +364,11 @@ async fn a_cache_keeps_its_archive_until_its_commit_is_known() {
         );
         instance.mend("ci_cache_entries").await;
         if row_is_there {
-            rg_db::ops::ci_retention_ops::upsert_cache_entry(
+            rg_db::ops::ci_retention_ops::replace_cache_entry(
                 &instance.db,
                 instance.repo_id,
                 KEY,
+                None,
                 &archive,
                 BYTES.len() as i64,
                 Some("digest"),
@@ -728,8 +741,14 @@ async fn a_deletion_that_did_not_commit_puts_the_bytes_back() {
                 instance.mend(table).await;
             }
         }
-        let release =
-            delete_release(&instance.db, release.id, &instance.storage, &instance.root).await;
+        let release = delete_release(
+            &instance.db,
+            release.id,
+            &instance.storage,
+            &instance.root,
+            &unlogged(),
+        )
+        .await;
         let package = delete_version(
             &instance.db,
             &packages,
@@ -738,6 +757,7 @@ async fn a_deletion_that_did_not_commit_puts_the_bytes_back() {
             "generic",
             "tool",
             "1.0.0".into(),
+            &unlogged(),
         )
         .await;
 

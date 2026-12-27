@@ -3,6 +3,7 @@
 //! Supports importing repositories and their metadata (issues, PRs,
 //! labels, milestones, releases, wiki) from external platforms.
 
+pub mod abandoned;
 mod answers;
 pub mod github_client;
 pub mod gitlab_client;

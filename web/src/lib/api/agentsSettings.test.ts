@@ -171,6 +171,14 @@ describe('agents settings', () => {
 		expect(bots.list).toHaveBeenCalledTimes(2);
 	});
 
+	it('says that a run of the deleted agent is still going', async () => {
+		bots.delete.mockResolvedValue({ agent_runs_stopping: true });
+		rendered = await renderComponent(AgentsPage);
+		await click(element(rendered.container, '.delete-bot'));
+		await answerConfirm();
+		expect(element(rendered.container, '.success-banner').textContent).toContain('is still going');
+	});
+
 	it('keeps an agent when deletion is not confirmed', async () => {
 		rendered = await renderComponent(AgentsPage);
 		await click(element(rendered.container, '.delete-bot'));

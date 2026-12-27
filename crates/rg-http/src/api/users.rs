@@ -261,17 +261,7 @@ pub async fn register(
 
     match outcome {
         Ok(resp) => {
-            if let Err(error) = super::browser_notifications::completed_token(
-                &state,
-                &headers,
-                &resp.token,
-                "registration",
-            )
-            .await
-            {
-                return error.into_response();
-            }
-            // Record audit log
+            // Before anything below can fail: the account is there from here on.
             let details = serde_json::json!({
                 "email": body.email,
                 "username": body.username
@@ -294,6 +284,16 @@ pub async fn register(
                 Some(details),
             )
             .await;
+            if let Err(error) = super::browser_notifications::completed_token(
+                &state,
+                &headers,
+                &resp.token,
+                "registration",
+            )
+            .await
+            {
+                return error.into_response();
+            }
 
             // An open instance takes the typed address as is; where it can
             // mail, it offers the new account the proof straight away. Best
@@ -336,7 +336,8 @@ pub async fn register(
 ///
 /// `Some` is a fresh row read in the same transaction as the conditional
 /// update. It is the only source for the MFA decision and session generation.
-/// `None` means retirement or physical deletion won after credential proof;
+/// `None` means retirement, physical deletion or a password change won after
+/// credential proof;
 /// `Err` means the server could not establish either outcome. Neither may be
 /// collapsed into a session.
 pub(crate) fn finalized_login_user(
@@ -348,7 +349,7 @@ pub(crate) fn finalized_login_user(
         Ok(None) => {
             tracing::warn!(
                 user_id,
-                "login: the account retired between credential verification and login completion"
+                "login: the account retired, or changed its password or sessions, between credential verification and login completion"
             );
             Err(AppError::unauthorized("invalid credentials"))
         }
@@ -405,7 +406,7 @@ pub async fn login(
             let verified_user = outcome.user;
             let finalized = match finalized_login_user(
                 verified_user.id,
-                rg_db::ops::user_ops::finalize_primary_login(&state.db, verified_user.id).await,
+                rg_db::ops::user_ops::finalize_password_login(&state.db, &verified_user).await,
             ) {
                 Ok(user) => user,
                 Err(error) => {
@@ -519,6 +520,7 @@ pub async fn login(
                 let challenge = match rg_core::auth::jwt::generate_mfa_challenge_with_remember(
                     resp.user_id,
                     &resp.username,
+                    finalized.session_version,
                     login_method,
                     &state.jwt_secret,
                     body.remember_me,
@@ -638,11 +640,7 @@ pub async fn login(
             // user", which skips the brute-force counter below and files the
             // attempt with no user id — silently, for as long as the outage
             // lasts. Keep the anonymous fallback, but never lose the reason.
-            let lookup = if body.login.contains('@') {
-                rg_db::ops::user_ops::find_by_email(&state.db, &body.login).await
-            } else {
-                rg_db::ops::user_ops::find_by_username(&state.db, &body.login).await
-            };
+            let lookup = rg_db::ops::user_ops::find_by_sign_in_name(&state.db, &body.login).await;
             let user = match lookup {
                 Ok(user) => user,
                 Err(error) => {
@@ -747,6 +745,7 @@ pub async fn logout(
     if let Err(error) = rg_db::ops::user_ops::invalidate_sessions(&state.db, user_id).await {
         return AppError::from(error).into_response();
     }
+    state.notification_hub.sessions_changed(user_id);
     let is_https = crate::public_url::request_is_https(&state, &headers);
     let cookie = build_clear_cookie(is_https);
     (
@@ -942,7 +941,7 @@ pub async fn list_tokens(
                         id: token.id,
                         name: token.name,
                         scopes: token.scopes,
-                        expires_at: token.expires_at,
+                        expires_at: token.expires_at.map(Into::into),
                         last_used_at: token.last_used_at,
                         created_at: token.created_at,
                         narrowing,
@@ -1328,6 +1327,9 @@ pub async fn reset_password(
     .await
     {
         Ok(PasswordResetOutcome::Session(resp)) => {
+            state.notification_hub.sessions_changed(resp.user_id);
+            // Before anything below can fail: the old password is gone from here on.
+            journal_password_reset(&state, &headers, resp.user_id, &resp.username, false).await;
             if let Err(error) = super::browser_notifications::completed_token(
                 &state,
                 &headers,
@@ -1339,7 +1341,6 @@ pub async fn reset_password(
                 return error.into_response();
             }
             tracing::info!(user_id = resp.user_id, "password reset successful");
-            journal_password_reset(&state, &headers, resp.user_id, &resp.username, false).await;
             // M-4: Set HttpOnly cookie so the user stays logged in after reset
             let is_https = crate::public_url::request_is_https(&state, &headers);
             let cookie = build_auth_cookie(&resp.token, is_https, &state.jwt_secret);
@@ -1355,7 +1356,12 @@ pub async fn reset_password(
         // an empty token, `mfa_required`, and the five-minute challenge cookie
         // that `POST /users/mfa/verify` trades for the real session — so the
         // browser lands on the same second-factor form by the same path.
-        Ok(PasswordResetOutcome::SecondFactorRequired { user_id, username }) => {
+        Ok(PasswordResetOutcome::SecondFactorRequired {
+            user_id,
+            username,
+            session_version,
+        }) => {
+            state.notification_hub.sessions_changed(user_id);
             tracing::info!(
                 user_id,
                 "password reset successful; issuing an MFA challenge instead of a session"
@@ -1364,6 +1370,7 @@ pub async fn reset_password(
             let challenge = match rg_core::auth::jwt::generate_mfa_challenge(
                 user_id,
                 &username,
+                session_version,
                 "password_reset",
                 &state.jwt_secret,
             ) {

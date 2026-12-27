@@ -88,6 +88,17 @@ pub(crate) async fn has_stopped(db: &impl ConnectionTrait, job_id: i64) -> Resul
     Ok(())
 }
 
+/// Remove the holds that are over. They keep no group busy any more: their runner
+/// never reported.
+pub async fn forget_overdue_stops(db: &impl ConnectionTrait) -> Result<()> {
+    runner_job_stop::Entity::delete_many()
+        .filter(runner_job_stop::Column::HeldUntil.lte(chrono::Utc::now()))
+        .exec(db)
+        .await
+        .context("db: remove the holds of concurrency groups that are over")?;
+    Ok(())
+}
+
 /// The condition, on a row of `pipelines`, that no earlier pipeline of its
 /// group is active or has a job left to stop. A pipeline without a group always
 /// meets it.

@@ -52,13 +52,12 @@
 
 <style>
   .copyable-value { min-width: 0; width: 100%; }
-  .value-field { display: flex; min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-primary); }
+  .value-field { --focus-offset: -2px; display: flex; min-width: 0; border: 1px solid var(--control-border); border-radius: var(--radius); background: var(--bg-primary); }
   .value { flex: 1; min-width: 0; width: 0; padding: 8px 10px; border: 0; border-radius: var(--radius) 0 0 var(--radius); background: transparent; color: var(--text-primary); font-family: monospace; }
   .copy-button { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 40px; min-height: 40px; padding: 8px; border: 0; border-left: 1px solid var(--border); border-radius: 0 var(--radius) var(--radius) 0; background: var(--bg-secondary); color: var(--text-secondary); cursor: pointer; }
   .copy-button:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
-  .copy-button.copied { color: var(--green); }
+  .copy-button.copied { color: var(--success-text); }
   .copy-button:disabled, .copy-button[aria-disabled='true'] { cursor: default; opacity: 0.65; }
-  .value:focus-visible, .copy-button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   .feedback { margin: 8px 0 0; color: var(--red); font-size: 13px; overflow-wrap: anywhere; }
   .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>

@@ -6,6 +6,7 @@
   import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import { untrack } from 'svelte';
   import Modal from '#lib/components/Modal.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
 
@@ -195,7 +196,7 @@
   </div>
 
   {#if error}
-    <div class="error">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -343,7 +344,7 @@
   .filters select {
     background: var(--bg-secondary);
     color: var(--text-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     padding: 0.4rem 0.75rem;
     font-size: 0.85rem;
@@ -360,7 +361,6 @@
   }
   .filters .btn-sm:hover { color: var(--text-primary); background: var(--bg-hover); }
 
-  .error { color: #f85149; background: rgba(248, 81, 73, 0.1); padding: 0.5rem 0.75rem; border-radius: 6px; margin-bottom: 1rem; }
   .loading { color: var(--text-secondary); }
   .empty { color: var(--text-secondary); text-align: center; padding: 2rem 0; }
 
@@ -386,7 +386,7 @@
     white-space: nowrap;
     color: var(--text-secondary);
     font-size: 0.8rem;
-    font-family: var(--font-mono, monospace);
+    font-family: var(--font-mono);
   }
   .user-cell .username-text { font-weight: 500; }
   .user-cell .user-id { color: var(--text-secondary); }
@@ -395,7 +395,7 @@
   .resource-link { color: var(--accent); }
   .text-muted { color: var(--text-secondary); }
   .ip-cell {
-    font-family: var(--font-mono, monospace);
+    font-family: var(--font-mono);
     font-size: 0.8rem;
     color: var(--text-secondary);
     white-space: nowrap;
@@ -412,12 +412,12 @@
     background: var(--bg-secondary);
     border: 1px solid var(--border);
     white-space: nowrap;
-    font-family: var(--font-mono, monospace);
+    font-family: var(--font-mono);
   }
-  .action-badge[data-action^="user."] { border-color: #58a6ff; color: #58a6ff; background: rgba(88, 166, 255, 0.1); }
-  .action-badge[data-action^="repo."] { border-color: #3fb950; color: #3fb950; background: rgba(63, 185, 80, 0.1); }
-  .action-badge[data-action^="org."] { border-color: #d2a8ff; color: #d2a8ff; background: rgba(210, 168, 255, 0.1); }
-  .action-badge[data-action^="admin."] { border-color: #f85149; color: #f85149; background: rgba(248, 81, 73, 0.1); }
+  .action-badge[data-action^="user."] { border-color: var(--accent); color: var(--accent-weak-text); background: var(--accent-weak); }
+  .action-badge[data-action^="repo."] { border-color: var(--green); color: var(--success-text); background: var(--success-bg); }
+  .action-badge[data-action^="org."] { border-color: var(--purple); color: var(--purple-text); background: var(--purple-bg); }
+  .action-badge[data-action^="admin."] { border-color: var(--red); color: var(--danger-text); background: var(--danger-bg); }
 
   /* Pagination */
   .pagination { display: flex; align-items: center; gap: 1rem; margin-top: 1rem; }

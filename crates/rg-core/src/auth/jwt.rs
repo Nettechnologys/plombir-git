@@ -68,6 +68,9 @@ pub struct Claims {
 pub struct MfaChallengeClaims {
     pub sub: String,
     pub username: String,
+    /// The account's session generation when the first factor was proved. What
+    /// ends its sessions since, ends this sign-in too.
+    pub session_version: i64,
     pub auth_provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember_me: Option<bool>,
@@ -369,21 +372,38 @@ pub fn is_expired_session_token(token: &str, secret: &str) -> bool {
 pub fn generate_mfa_challenge(
     user_id: i64,
     username: &str,
+    session_version: i64,
     auth_provider: &str,
     secret: &str,
 ) -> Result<String> {
-    generate_mfa_challenge_with_remember(user_id, username, auth_provider, secret, None)
+    generate_mfa_challenge_with_remember(
+        user_id,
+        username,
+        session_version,
+        auth_provider,
+        secret,
+        None,
+    )
 }
 
 /// Carry the login's persistence choice through the signed second-factor proof.
 pub fn generate_mfa_challenge_with_remember(
     user_id: i64,
     username: &str,
+    session_version: i64,
     auth_provider: &str,
     secret: &str,
     remember_me: Option<bool>,
 ) -> Result<String> {
-    mfa_challenge_with_purpose(user_id, username, auth_provider, secret, remember_me, false)
+    mfa_challenge_with_purpose(
+        user_id,
+        username,
+        session_version,
+        auth_provider,
+        secret,
+        remember_me,
+        false,
+    )
 }
 
 /// Same second-factor challenge/proof policy, with an explicit step-up purpose
@@ -391,16 +411,26 @@ pub fn generate_mfa_challenge_with_remember(
 pub fn generate_mfa_reauthentication_challenge(
     user_id: i64,
     username: &str,
+    session_version: i64,
     auth_provider: &str,
     secret: &str,
     remember_me: Option<bool>,
 ) -> Result<String> {
-    mfa_challenge_with_purpose(user_id, username, auth_provider, secret, remember_me, true)
+    mfa_challenge_with_purpose(
+        user_id,
+        username,
+        session_version,
+        auth_provider,
+        secret,
+        remember_me,
+        true,
+    )
 }
 
 fn mfa_challenge_with_purpose(
     user_id: i64,
     username: &str,
+    session_version: i64,
     auth_provider: &str,
     secret: &str,
     remember_me: Option<bool>,
@@ -410,6 +440,7 @@ fn mfa_challenge_with_purpose(
     let claims = MfaChallengeClaims {
         sub: user_id.to_string(),
         username: username.to_string(),
+        session_version,
         auth_provider: auth_provider.to_string(),
         remember_me,
         reauthentication,
@@ -630,11 +661,12 @@ mod tests {
 
     #[test]
     fn mfa_challenge_is_short_lived_and_cannot_be_used_as_a_session() {
-        let challenge = generate_mfa_challenge(42, "alice", "ldap", "secret").unwrap();
+        let challenge = generate_mfa_challenge(42, "alice", 3, "ldap", "secret").unwrap();
         assert!(validate_token(&challenge, "secret").is_none());
         let claims = validate_mfa_challenge(&challenge, "secret").unwrap();
         assert_eq!(claims.sub, "42");
         assert_eq!(claims.username, "alice");
+        assert_eq!(claims.session_version, 3);
         assert_eq!(claims.auth_provider, "ldap");
         assert!(claims.exp - claims.iat <= 300);
 

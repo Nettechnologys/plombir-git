@@ -8,9 +8,9 @@ use sea_orm::*;
 use crate::entities::import_task::{self, ActiveModel, Entity as ImportTaskEntity, Model};
 
 /// Statuses in which an import task is still considered "in progress".
-/// A task in one of these states is expected to keep advancing; if it stops
-/// updating it has almost certainly been orphaned (e.g. its background
-/// `tokio::spawn` died with a server restart / crash).
+/// Whether somebody is still working on one is not in the row: a clone says
+/// nothing for as long as it takes. The import's file lock says it
+/// (`rg_core::import::abandoned`).
 pub const RUNNING_STATUSES: [&str; 3] = ["pending", "cloning", "importing"];
 
 /// Create a new import task.
@@ -37,78 +37,80 @@ pub async fn find_by_user(db: &DatabaseConnection, user_id: i64, limit: u64) -> 
         .context("db: find import tasks by user")
 }
 
-/// Update an import task.
-pub async fn update(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
-    model.update(db).await.context("db: update import task")
+/// Write `change` to an import that is still in progress. `Ok(false)` means it
+/// is over, or gone, and nothing was written: whoever declared it over has
+/// given its repository free, and what it ended with is not taken back.
+async fn write_running(
+    db: &DatabaseConnection,
+    id: i64,
+    what: &'static str,
+    change: ActiveModel,
+) -> Result<bool> {
+    let written = ImportTaskEntity::update_many()
+        .set(ActiveModel {
+            updated_at: Set(Utc::now()),
+            ..change
+        })
+        .filter(import_task::Column::Id.eq(id))
+        .filter(import_task::Column::Status.is_in(RUNNING_STATUSES))
+        .exec(db)
+        .await
+        .context(what)?;
+    Ok(written.rows_affected > 0)
 }
 
-/// Update status and progress atomically.
+/// Update status and progress of an import in progress; see [`write_running`].
 pub async fn update_progress(
     db: &DatabaseConnection,
     id: i64,
     status: &str,
     progress: i32,
     stage: Option<&str>,
-) -> Result<Model> {
-    let task = find_by_id(db, id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("import task not found: {id}"))?;
-
-    let mut model: ActiveModel = task.into();
-    model.status = Set(status.to_string());
-    model.progress = Set(progress);
-    model.stage = Set(stage.map(|s| s.to_string()));
-    model.updated_at = Set(Utc::now());
-
-    update(db, model).await
+) -> Result<bool> {
+    let change = ActiveModel {
+        status: Set(status.to_string()),
+        progress: Set(progress),
+        stage: Set(stage.map(|s| s.to_string())),
+        ..Default::default()
+    };
+    write_running(db, id, "db: update import progress", change).await
 }
 
-/// Mark import as failed with error message.
-pub async fn mark_failed(db: &DatabaseConnection, id: i64, error: &str) -> Result<Model> {
-    let task = find_by_id(db, id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("import task not found: {id}"))?;
-
-    let mut model: ActiveModel = task.into();
-    model.status = Set("failed".to_string());
-    model.error = Set(Some(error.to_string()));
-    model.updated_at = Set(Utc::now());
-
-    update(db, model).await
+/// End an import in progress as failed with `error`; see [`write_running`].
+pub async fn mark_failed(db: &DatabaseConnection, id: i64, error: &str) -> Result<bool> {
+    let change = ActiveModel {
+        status: Set("failed".to_string()),
+        error: Set(Some(error.to_string())),
+        ..Default::default()
+    };
+    write_running(db, id, "db: mark import failed", change).await
 }
 
-/// Mark import as completed with final stats and the `stage` line it ends on.
+/// End an import in progress as completed, with its final stats and the `stage`
+/// line it ends on; see [`write_running`].
 pub async fn mark_completed(
     db: &DatabaseConnection,
     id: i64,
     stats_json: &str,
     stage: &str,
-) -> Result<Model> {
-    let task = find_by_id(db, id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("import task not found: {id}"))?;
-
-    let mut model: ActiveModel = task.into();
-    model.status = Set("completed".to_string());
-    model.progress = Set(100);
-    model.stage = Set(Some(stage.to_string()));
-    model.stats = Set(Some(stats_json.to_string()));
-    model.updated_at = Set(Utc::now());
-
-    update(db, model).await
+) -> Result<bool> {
+    let change = ActiveModel {
+        status: Set("completed".to_string()),
+        progress: Set(100),
+        stage: Set(Some(stage.to_string())),
+        stats: Set(Some(stats_json.to_string())),
+        ..Default::default()
+    };
+    write_running(db, id, "db: mark import completed", change).await
 }
 
-/// Set repo_id after repository is created.
-pub async fn set_repo_id(db: &DatabaseConnection, id: i64, repo_id: i64) -> Result<Model> {
-    let task = find_by_id(db, id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("import task not found: {id}"))?;
-
-    let mut model: ActiveModel = task.into();
-    model.repo_id = Set(Some(repo_id));
-    model.updated_at = Set(Utc::now());
-
-    update(db, model).await
+/// Name the repository an import in progress goes into; see [`write_running`].
+pub async fn set_repo_id(db: &DatabaseConnection, id: i64, repo_id: i64) -> Result<bool> {
+    let change = ActiveModel {
+        repo_id: Set(Some(repo_id)),
+        ..Default::default()
+    };
+    write_running(db, id, "db: set the repository of an import", change).await
 }
 
 /// Delete an import task by ID. `Ok(false)` means no such row.
@@ -159,13 +161,10 @@ pub async fn count_active_for_target(
     Ok(count)
 }
 
-/// Find import tasks that appear stuck: still in a running status but not
-/// updated within `older_than_secs`. The background import runs as a detached
-/// `tokio::spawn`, so a server restart/crash orphans any in-flight import —
-/// `mark_completed`/`mark_failed` never fire and the task hangs in
-/// `pending`/`cloning`/`importing` forever, making status polling spin
-/// endlessly. This is the import-side twin of `pipeline_ops::find_stuck_jobs`
-/// for CI jobs; recovery is handled by the runner watchdog.
+/// Import tasks in progress that nothing was written to for `older_than_secs`:
+/// the ones worth asking after. An import runs as a detached task and ends with
+/// its server, and its row then stays in progress for good. The row does not
+/// tell that from a long clone, so the answer is `rg_core::import::abandoned`'s.
 pub async fn find_stuck(db: &DatabaseConnection, older_than_secs: i64) -> Result<Vec<Model>> {
     let cutoff = Utc::now() - chrono::Duration::seconds(older_than_secs);
     ImportTaskEntity::find()
@@ -302,5 +301,35 @@ mod tests {
         assert!(!fail_stuck(&db, task.id, 600, "interrupted").await.unwrap());
         let after = find_by_id(&db, task.id).await.unwrap().unwrap();
         assert_eq!(after.status, "importing");
+    }
+
+    /// B7: what an import that was declared over writes afterwards. It ended
+    /// `completed` with the reason it had failed for still beside it, and a step
+    /// of its progress brought it back to life.
+    #[tokio::test]
+    async fn an_import_that_is_over_stays_as_it_ended() {
+        let db = setup_test_db().await;
+        let old = Utc::now() - Duration::seconds(3600);
+        let failed = insert_task(&db, "importing", old).await;
+        assert!(fail_stuck(&db, failed.id, 600, "interrupted")
+            .await
+            .unwrap());
+        let completed = insert_task(&db, "importing", old).await;
+        mark_completed(&db, completed.id, "{}", "done")
+            .await
+            .unwrap();
+
+        for id in [failed.id, completed.id] {
+            let before = find_by_id(&db, id).await.unwrap().unwrap();
+            for written in [
+                update_progress(&db, id, "importing", 40, Some("late")).await,
+                mark_completed(&db, id, "{\"late\":1}", "late").await,
+                mark_failed(&db, id, "late").await,
+                set_repo_id(&db, id, 1).await,
+            ] {
+                assert!(!written.unwrap(), "the worker is told that it is over");
+            }
+            assert_eq!(find_by_id(&db, id).await.unwrap().unwrap(), before);
+        }
     }
 }

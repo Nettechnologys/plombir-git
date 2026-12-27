@@ -111,6 +111,7 @@ fn second_factor_response(
     let challenge = match rg_core::auth::jwt::generate_mfa_challenge_with_remember(
         user.id,
         &user.username,
+        user.session_version,
         "password",
         &state.jwt_secret,
         remember_me,
@@ -202,6 +203,7 @@ pub async fn change_password(
     }
     match rg_core::user::account::change_password(&state.db, &user, &body.new_password).await {
         Ok(updated) => {
+            state.notification_hub.sessions_changed(user_id);
             record_credential(
                 &state,
                 &actor,
@@ -336,6 +338,7 @@ pub async fn set_initial_password(
     };
     match rg_core::user::account::change_password(&state.db, &user, &body.new_password).await {
         Ok(updated) => {
+            state.notification_hub.sessions_changed(updated.id);
             let actor =
                 rg_core::audit::AuditActor::resolve_after_the_fact(&state.db, updated.id).await;
             record_credential(
@@ -579,17 +582,6 @@ pub async fn confirm_email(
     match rg_core::user::account::confirm(&state.db, directories(&state), permit, &body.token).await
     {
         Ok(Confirmed::Registered(user)) => {
-            if let Err(error) = super::browser_notifications::completed(
-                &state,
-                &headers,
-                user.id,
-                user.session_version,
-                "registration",
-            )
-            .await
-            {
-                return error.into_response();
-            }
             let actor =
                 rg_core::audit::AuditActor::resolve_after_the_fact(&state.db, user.id).await;
             rg_core::audit::record(
@@ -603,6 +595,17 @@ pub async fn confirm_email(
                 Some(serde_json::json!({ "email_confirmed": true })),
             )
             .await;
+            if let Err(error) = super::browser_notifications::completed(
+                &state,
+                &headers,
+                user.id,
+                user.session_version,
+                "registration",
+            )
+            .await
+            {
+                return error.into_response();
+            }
             crate::metrics::recorder::user_registered();
             crate::metrics::recorder::auth_event("register", "success");
             session_response(&state, &headers, StatusCode::CREATED, &user, None)
@@ -680,6 +683,8 @@ pub struct DeleteAccountRequest {
     request_body = DeleteAccountRequest,
     responses(
         (status = 200, description = "The account is deleted and the session cookie cleared", body = serde_json::Value),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 400, description = "The confirmation is missing or does not match", body = serde_json::Value),
         (status = 403, description = "A login session and recent proof of the enrolled factor are required (`reason: sudo_required`)", body = serde_json::Value),
         (status = 401, description = "The password is wrong, or the account is locked", body = serde_json::Value),
@@ -755,7 +760,7 @@ pub async fn delete_account(
     let operation = state.clone();
     let deleted = state
         .tracked_ref_operation(async move {
-            rg_core::user::service::delete_user(
+            let deleted = rg_core::user::service::delete_user(
                 &operation.db,
                 &operation.repo_root,
                 operation.blob_storage.as_ref(),
@@ -763,14 +768,23 @@ pub async fn delete_account(
                 user_id,
                 &audit,
             )
-            .await
+            .await;
+            // Its repositories go with it. And one whose deletion broke off
+            // half way is closed all the same.
+            operation.notification_hub.sessions_changed(user_id);
+            operation.notification_hub.access_changed();
+            deleted?;
+            // With the deletion and not after the answer: a browser that hung
+            // up must not leave an agent at work.
+            anyhow::Ok(
+                rg_core::left_access::end_runs(&operation.db_pools(), &[user_id], user_id).await,
+            )
         })
         .await;
     match deleted {
-        Ok(()) => (
-            StatusCode::OK,
+        Ok(runs) => (
             [(header::SET_COOKIE, build_clear_cookie(is_https))],
-            Json(serde_json::json!({ "deleted": true })),
+            super::agent_runs::withdrawn_answer(runs, serde_json::json!({ "deleted": true })),
         )
             .into_response(),
         Err(error) => AppError::from(error).into_response(),

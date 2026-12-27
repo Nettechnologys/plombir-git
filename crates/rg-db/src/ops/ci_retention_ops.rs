@@ -1,7 +1,8 @@
 use crate::entities::{ci_cache_entry, ci_retention_policy};
+use crate::far_date::FarDate;
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
 pub const DEFAULT_ARTIFACT_RETENTION_DAYS: i32 = 30;
@@ -128,91 +129,122 @@ pub fn expires_after(days: i32) -> chrono::DateTime<Utc> {
     Utc::now() + Duration::days(days as i64)
 }
 
-/// Register the cache blob stored under `key_hash`, creating the row on first
-/// use.
+/// Register the archive at `file_path` under `key_hash`, in the place of the one
+/// at `replaces`, and answer with the row as it is then.
 ///
-/// `(repo_id, key_hash)` is UNIQUE (`uq_ci_cache_entries_repo_key`). The
-/// conflict-targeted statement makes a first insert and a replacement one
-/// database arbitration point: a retention eviction cannot land between a
-/// separate read and a stale `ActiveModel::update` and turn an ordinary cache
-/// publication into `RecordNotUpdated`.
+/// The row is changed only while it still names `replaces`, or while there is
+/// none. So of several publications that read the same row one takes its place,
+/// and the caller knows for certain which archive it has replaced. The others
+/// are answered with the row of the one that did, and their own archive is in no
+/// use: had they been a moment earlier, it would have been replaced by now
+/// (card_b54639cac659).
 ///
-/// Last writer wins, and it wins *whole*: `file_path`, `size` and `sha256`
-/// describe one uploaded blob. Digest-less legacy callers keep the previously
-/// stored digest for compatibility; both production publication paths always
-/// supply the digest of the archive they are registering.
+/// A row that is gone altogether, as retention or a caller with nothing to
+/// replace leaves it, is written anew. `(repo_id, key_hash)` is UNIQUE
+/// (`uq_ci_cache_entries_repo_key`), which decides between two that do so.
 ///
-/// A bounded second statement covers the one unusual interleaving in which an
-/// eviction removes the conflicting row from inside the database's UPDATE
-/// path. A foreign key failure (no such repository) or a broken connection is
-/// never retried into success: nothing was registered, and the caller must roll
-/// back its request-private archive.
-pub async fn upsert_cache_entry(
+/// Each statement has a transaction of its own. On MySQL an `UPDATE` that finds
+/// no row keeps others from inserting it, and two publications that both held
+/// that lock while inserting would wait for each other.
+///
+/// `sha256` is `None` only for a caller that has no digest; the row then keeps
+/// the one it had. A foreign key failure (no such repository) or a broken
+/// connection is an error: nothing was registered, and the caller must roll back
+/// its archive.
+#[allow(clippy::too_many_arguments)]
+pub async fn replace_cache_entry(
     db: &DatabaseConnection,
     repo_id: i64,
     key_hash: &str,
+    replaces: Option<&str>,
     file_path: &str,
     size: i64,
     sha256: Option<&str>,
     retention_days: i32,
 ) -> Result<ci_cache_entry::Model> {
     let now = Utc::now();
-    let expires_at = now + Duration::days(retention_days as i64);
-    for attempt in 0..2 {
-        let mut conflict = OnConflict::columns([
-            ci_cache_entry::Column::RepoId,
-            ci_cache_entry::Column::KeyHash,
-        ]);
-        conflict.update_columns([
-            ci_cache_entry::Column::FilePath,
-            ci_cache_entry::Column::Size,
-            ci_cache_entry::Column::ExpiresAt,
-        ]);
-        if sha256.is_some() {
-            conflict.update_column(ci_cache_entry::Column::Sha256);
+    let expires_at = FarDate::from(now + Duration::days(retention_days as i64));
+    // Another turn takes a row that came and went between two statements.
+    for _ in 0..3 {
+        let mut registered = false;
+        if let Some(replaces) = replaces {
+            registered =
+                crate::contention::retry_transaction("replace a CI cache entry", || async {
+                    let transaction = db.begin().await.context("db: begin CI cache entry")?;
+                    let mut change = ci_cache_entry::Entity::update_many()
+                        .col_expr(ci_cache_entry::Column::FilePath, Expr::value(file_path))
+                        .col_expr(ci_cache_entry::Column::Size, Expr::value(size))
+                        .col_expr(ci_cache_entry::Column::ExpiresAt, Expr::value(expires_at));
+                    if let Some(sha256) = sha256 {
+                        change =
+                            change.col_expr(ci_cache_entry::Column::Sha256, Expr::value(sha256));
+                    }
+                    let changed = change
+                        .filter(ci_cache_entry::Column::RepoId.eq(repo_id))
+                        .filter(ci_cache_entry::Column::KeyHash.eq(key_hash))
+                        .filter(ci_cache_entry::Column::FilePath.eq(replaces))
+                        .exec(&transaction)
+                        .await
+                        .context("db: replace CI cache entry")?;
+                    crate::commit_transaction(transaction, "db: commit CI cache entry").await?;
+                    Ok(changed.rows_affected > 0)
+                })
+                .await?;
+        }
+        if !registered {
+            registered = crate::contention::retry_transaction("add a CI cache entry", || async {
+                let transaction = db.begin().await.context("db: begin CI cache entry")?;
+                let added = ci_cache_entry::Entity::insert(ci_cache_entry::ActiveModel {
+                    repo_id: Set(repo_id),
+                    key_hash: Set(key_hash.to_string()),
+                    file_path: Set(file_path.to_string()),
+                    size: Set(size),
+                    sha256: Set(sha256.map(str::to_string)),
+                    created_at: Set(now),
+                    expires_at: Set(expires_at),
+                    ..Default::default()
+                })
+                .exec_without_returning(&transaction)
+                .await;
+                match added {
+                    Ok(_) => {
+                        crate::commit_transaction(transaction, "db: commit CI cache entry").await?;
+                        Ok(true)
+                    }
+                    Err(error) if crate::is_unique_violation(&error) => {
+                        transaction
+                            .rollback()
+                            .await
+                            .context("db: roll back a CI cache entry that is there already")?;
+                        Ok(false)
+                    }
+                    Err(error) => Err(error).context("db: add CI cache entry"),
+                }
+            })
+            .await?;
         }
 
-        let transaction = db
-            .begin()
-            .await
-            .context("db: begin upsert CI cache entry")?;
-        ci_cache_entry::Entity::insert(ci_cache_entry::ActiveModel {
-            repo_id: Set(repo_id),
-            key_hash: Set(key_hash.to_string()),
-            file_path: Set(file_path.to_string()),
-            size: Set(size),
-            sha256: Set(sha256.map(str::to_string)),
-            created_at: Set(now),
-            expires_at: Set(expires_at),
-            ..Default::default()
-        })
-        .on_conflict(conflict.to_owned())
-        .exec_without_returning(&transaction)
-        .await
-        .context("db: upsert CI cache entry")?;
-        crate::commit_transaction(transaction, "db: commit CI cache entry").await?;
-
-        // The entry is there by now, whether or not it can be read back.
-        if let Some(entry) = find_cache_entry(db, repo_id, key_hash)
-            .await
-            .context(crate::CommitOutcomeUnknown)?
-        {
+        let entry = find_cache_entry(db, repo_id, key_hash).await;
+        if registered {
+            // It is there by now, whether or not it can be read back.
+            return entry
+                .context(crate::CommitOutcomeUnknown)?
+                .with_context(|| {
+                    format!("db: the CI cache entry of repo {repo_id} is gone again")
+                });
+        }
+        if let Some(entry) = entry? {
             return Ok(entry);
-        }
-        if attempt == 0 {
-            continue;
         }
     }
 
-    anyhow::bail!(
-        "db: CI cache entry remained absent after converging repo {repo_id}, key {key_hash}"
-    )
+    anyhow::bail!("db: the CI cache entry of repo {repo_id}, key {key_hash} keeps coming and going")
 }
 
 /// Extend the lifetime of the exact publication a reader observed.
 ///
-/// A download or restore must not call [`upsert_cache_entry`]: if a new upload
-/// lands after the read, a whole-publication upsert would point the row back at
+/// A download or restore must not call [`replace_cache_entry`]: if a new upload
+/// lands after the read, writing the whole publication would point the row back at
 /// the old archive and could resurrect bytes the successful upload is retiring.
 /// `false` means that exact publication was replaced or deleted meanwhile.
 pub async fn refresh_cache_entry(
@@ -223,7 +255,7 @@ pub async fn refresh_cache_entry(
     let result = ci_cache_entry::Entity::update_many()
         .col_expr(
             ci_cache_entry::Column::ExpiresAt,
-            Expr::value(expires_after(retention_days)),
+            Expr::value(FarDate::from(expires_after(retention_days))),
         )
         .filter(ci_cache_entry::Column::Id.eq(observed.id))
         .filter(ci_cache_entry::Column::RepoId.eq(observed.repo_id))

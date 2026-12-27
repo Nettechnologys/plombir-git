@@ -2,6 +2,7 @@
   import { organizationWebhooks, systemWebhooks, type RepositoryWebhook, type WebhookDelivery, type WebhookPayload } from '#lib/api/client.svelte';
   import { createT } from '#lib/i18n';
   import Modal from '#lib/components/Modal.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
 
@@ -179,8 +180,8 @@
 <section class="scoped-webhooks">
   <h1>{scope === 'org' ? t('settings.webhooks.org_title', { name }) : t('settings.webhooks.system_title')}</h1>
   <p>{scope === 'org' ? t('settings.webhooks.org_desc', { name }) : t('settings.webhooks.system_desc')}</p>
-  {#if error}<p role="alert" class="error">{error}</p>{/if}
-  {#if success}<p role="status">{success}</p>{/if}
+  {#if error}<ErrorBanner message={error} />{/if}
+  {#if success}<div class="success-banner" role="status">{success}</div>{/if}
 
   <form onsubmit={create}>
     <h2>{t('settings.webhooks.create_title')}</h2>
@@ -243,11 +244,10 @@
 
 <style>
   .scoped-webhooks { max-width: 70rem; margin: 2rem auto; padding: 0 1rem; }
-  form, article { border: 1px solid var(--border-color, #888); border-radius: .5rem; padding: 1rem; margin: 1rem 0; }
+  form, article { border: 1px solid var(--border-color); border-radius: .5rem; padding: 1rem; margin: 1rem 0; }
   form > label { display: block; margin: .75rem 0; }
   input[type="url"] { width: min(100%, 35rem); }
   fieldset { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin: 1rem 0; }
   fieldset label { white-space: nowrap; }
   button { margin: .25rem; }
-  .error { color: #b00; }
 </style>

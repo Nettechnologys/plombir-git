@@ -318,6 +318,88 @@ async fn lfs_upload_rejects_a_body_whose_size_disagrees_with_batch() {
     assert_eq!(download["objects"][0]["error"]["code"], 404);
 }
 
+/// The size of a batch whose upload never finished is not the object's for good:
+/// the next batch says what it is about to send.
+#[tokio::test]
+async fn an_upload_after_a_batch_with_a_wrong_size_goes_through() {
+    let (base, _) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "lfs_resize", "lfs_resize@example.com").await;
+    create_repo(&base, &token, "resize", true).await;
+    let content = b"the bytes a first batch was wrong about";
+    let oid = hex::encode(Sha256::digest(content));
+    let ask = |operation: &'static str, size: usize| {
+        batch(
+            &base,
+            "lfs_resize",
+            "resize",
+            Some(&token),
+            operation,
+            &oid,
+            size,
+        )
+    };
+    assert_eq!(ask("upload", content.len() + 1).await.status(), 200);
+
+    let upload = ask("upload", content.len()).await;
+    let upload = upload.json::<serde_json::Value>().await.unwrap();
+    let href = upload["objects"][0]["actions"]["upload"]["href"]
+        .as_str()
+        .unwrap();
+    let stored = reqwest::Client::new()
+        .put(href)
+        .body(content.to_vec())
+        .send()
+        .await
+        .unwrap();
+    let status = stored.status();
+    assert_eq!(status, 200, "{}", stored.text().await.unwrap());
+
+    let download = ask("download", content.len()).await;
+    let download = download.json::<serde_json::Value>().await.unwrap();
+    assert!(
+        download["objects"][0]["actions"]["download"].is_object(),
+        "{download}"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_of_more_objects_than_the_server_takes_is_refused_whole() {
+    let (base, _) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "lfs_many", "lfs_many@example.com").await;
+    create_repo(&base, &token, "many", true).await;
+    let objects = |count: usize| {
+        (0..count)
+            .map(|n| serde_json::json!({"oid": format!("{n:064x}"), "size": 1}))
+            .collect::<serde_json::Value>()
+    };
+    let ask = |operation: &'static str, count: usize| {
+        batch_objects(
+            &base,
+            "lfs_many",
+            "many",
+            Some(&token),
+            operation,
+            objects(count),
+        )
+    };
+
+    for operation in ["upload", "download"] {
+        let refused = ask(operation, 1_001).await;
+        assert_eq!(refused.status(), 413, "{operation}");
+        let refused = refused.text().await.unwrap();
+        assert!(refused.contains("1000"), "{refused}");
+    }
+
+    let taken = ask("download", 1_000).await;
+    assert_eq!(taken.status(), 200);
+    let taken = taken.json::<serde_json::Value>().await.unwrap();
+    let answers = taken["objects"].as_array().unwrap();
+    assert_eq!(answers.len(), 1_000);
+    for (n, answer) in answers.iter().enumerate() {
+        assert_eq!(answer["oid"], format!("{n:064x}"), "out of order");
+    }
+}
+
 #[tokio::test]
 async fn lfs_upload_batch_always_requires_write_access() {
     let (base, _) = spawn_test_app_with_db().await;
@@ -1389,5 +1471,59 @@ async fn an_anonymous_download_url_stops_working_when_the_repository_turns_priva
         "an anonymous URL minted while the repository was public still serves it after it \
          turned private ({})",
         after.status()
+    );
+}
+
+/// An object belongs to the repository it was sent to. Whoever knows its oid is
+/// answered in their own repository as if the server had never seen it.
+#[tokio::test]
+async fn an_lfs_object_of_another_repository_is_not_there() {
+    let (base, _) = spawn_test_app_with_db().await;
+    let (alice, _) = register_full(&base, "lfs_first", "lfs_first@example.com").await;
+    let (bob, _) = register_full(&base, "lfs_second", "lfs_second@example.com").await;
+    create_repo(&base, &alice, "stored", true).await;
+    create_repo(&base, &bob, "other", true).await;
+    let content = b"an object of the first repository";
+    let oid = hex::encode(Sha256::digest(content));
+    let http = reqwest::Client::new();
+    let ask = async |owner: &str, repo: &str, token: &str, operation: &str| {
+        let answer = batch(
+            &base,
+            owner,
+            repo,
+            Some(token),
+            operation,
+            &oid,
+            content.len(),
+        )
+        .await;
+        assert_eq!(answer.status(), 200);
+        answer.json::<serde_json::Value>().await.unwrap()["objects"][0].take()
+    };
+    let get = |owner: &str, repo: &str, token: &str| {
+        http.get(format!(
+            "{base}/api/v1/repos/{owner}/{repo}/lfs/objects/{oid}"
+        ))
+        .bearer_auth(token)
+        .send()
+    };
+
+    let offered = ask("lfs_first", "stored", &alice, "upload").await;
+    let href = offered["actions"]["upload"]["href"].as_str().unwrap();
+    let stored = http.put(href).body(content.to_vec()).send().await.unwrap();
+    assert_eq!(stored.status(), 200);
+    let own = get("lfs_first", "stored", &alice).await.unwrap();
+    assert_eq!(own.status(), 200);
+    assert_eq!(own.bytes().await.unwrap().as_ref(), content);
+
+    let absent = ask("lfs_second", "other", &bob, "download").await;
+    assert_eq!(absent["error"]["code"], 404, "{absent}");
+    let direct = get("lfs_second", "other", &bob).await.unwrap();
+    assert_eq!(direct.status(), 404);
+    // Taken as stored already, it would become theirs without being sent.
+    let to_send = ask("lfs_second", "other", &bob, "upload").await;
+    assert!(
+        to_send["actions"]["upload"]["href"].is_string(),
+        "{to_send}"
     );
 }

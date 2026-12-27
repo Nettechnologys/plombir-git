@@ -81,6 +81,13 @@ line in the server log. The limit, in bytes:
 1048576
 ```
 
+**There is a time limit too.** Checking the expressions of a `.gitea/` or
+`.forgejo/` file takes at most 5 seconds, and so does matching the rules of any file
+against the changed paths. A pull request that is too much for that, or that
+changes more paths than the server looks at (see
+[Large changes](features.md#large-changes)), asks **every** owner the file names, 1000 of
+them at most, and the server log says so.
+
 ## The format
 
 One rule per line: a path pattern, then the owners it assigns, separated by

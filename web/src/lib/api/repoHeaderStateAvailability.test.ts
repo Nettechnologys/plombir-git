@@ -188,4 +188,18 @@ describe('RepoHeader on a renamed repository', () => {
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(navigation.goto).not.toHaveBeenCalled();
 	});
+
+	// The button went back to where it was and nothing said why
+	// (card_896cba52136d).
+	it.each([
+		['star', '.star-icon', () => repos.star],
+		['watch', '.watch-icon', () => repos.watch],
+	] as const)('says why a %s was refused', async (_, marker, method) => {
+		method().mockRejectedValue(new Error('The repository is archived'));
+
+		await renderHeader();
+		await click(actionButton(marker));
+
+		expect(element(rendered!.container, '[role="alert"]').textContent).toContain('The repository is archived');
+	});
 });

@@ -86,9 +86,9 @@
     font-size: 12px;
     line-height: 20px;
   }
-  .diff-line.addition { background: rgba(63, 185, 80, 0.12); }
-  .diff-line.deletion { background: rgba(248, 81, 73, 0.12); }
-  .diff-line.meta { background: rgba(88, 166, 255, 0.09); color: var(--text-secondary); }
+  .diff-line.addition { background: var(--success-bg); }
+  .diff-line.deletion { background: var(--danger-bg); }
+  .diff-line.meta { background: var(--accent-weak); color: var(--text-secondary); }
   .diff-line > code { padding: 0 10px; white-space: pre; border-left: 1px solid var(--border); }
   .line-number { padding: 0 6px; color: var(--text-secondary); text-align: right; user-select: none; border-left: 1px solid var(--border); }
 </style>

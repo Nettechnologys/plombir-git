@@ -4,6 +4,14 @@
 //! An upload answered `503` for 15 minutes and a mirror `409` for 6 hours,
 //! because the request had taken a lease in the database and was dropped before
 //! it gave it back.
+//!
+//! Two things keep that from happening, and either is enough for the next
+//! attempt. Here it is the first: such a request is carried out without its
+//! client (`carried_out`, and a sync as a task of its own besides), so it does its
+//! work and gives the lease back as ever. An attempt that succeeds does not tell which of them it was, so the
+//! tests wait for the end of the first one before they make it
+//! (card_16ea96ee6b29). The second, a lease that goes back with work that is
+//! dropped, is for `abandoned_lease_tests` of `rg-core`: no client reaches it.
 
 use std::future::Future;
 use std::time::Duration;
@@ -20,12 +28,11 @@ const OWNER: &str = "lease_client";
 /// How often a test tries to cut a request that may be over sooner.
 const ATTEMPTS: usize = 50;
 
-/// Send `request` and hang up once `begun` says so. The request stands still
-/// while `begun` looks, so what it saw is where the request was cut.
+/// Send `request` and hang up once `begun` says so.
 ///
-/// `false` when it was answered first: its work goes on without it, or took and
-/// gave back its lease within one poll. That says nothing about a request that
-/// is cut, so a test sends another one.
+/// `false` when it was answered first: its work, which does not wait for anybody
+/// to look, was quicker. That says nothing about a client that hangs up, so a
+/// test sends another one.
 async fn cut_short<B, F>(state: &rg_http::AppState, request: Request<Body>, begun: B) -> bool
 where
     B: Fn() -> F,
@@ -47,13 +54,28 @@ where
     .expect("the request neither took its lease nor was answered")
 }
 
+/// Wait for `ended`, with nobody asking the server for anything.
+async fn ends_by_itself<E, F>(what: &str, ended: E)
+where
+    E: Fn() -> F,
+    F: Future<Output = bool>,
+{
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !ended().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} stopped when its client hung up"));
+}
+
 #[tokio::test]
-async fn an_lfs_upload_works_right_after_one_that_hung_up() {
+async fn an_lfs_upload_ends_without_its_client() {
     let (base, db, state) = spawn_test_app_with_state().await;
     let (token, _) = register_full(&base, OWNER, "lease-client@example.com").await;
     let repo_id = create_repo(&base, &token, "assets").await;
     let mut attempts = 0..ATTEMPTS;
-    let (payload, path) = loop {
+    let (payload, oid, path) = loop {
         let attempt = attempts
             .next()
             .expect("every upload was answered before it could be cut short");
@@ -73,9 +95,17 @@ async fn an_lfs_upload_works_right_after_one_that_hung_up() {
         })
         .await;
         if cut {
-            break (payload, path);
+            break (payload, oid, path);
         }
     };
+
+    ends_by_itself("the upload", || async {
+        rg_db::ops::lfs_object_ops::find_by_repo_and_oid(&db, repo_id, &oid)
+            .await
+            .unwrap()
+            .is_some_and(|object| object.uploaded && object.publisher_token.is_none())
+    })
+    .await;
 
     let client = reqwest::Client::new();
     let again = client
@@ -85,7 +115,7 @@ async fn an_lfs_upload_works_right_after_one_that_hung_up() {
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .expect("the next upload waits for the one that hung up");
+        .expect("the next upload is answered");
     assert_eq!(again.status(), 200, "{}", again.text().await.unwrap());
     let stored = client
         .get(format!("{base}{path}"))
@@ -98,7 +128,7 @@ async fn an_lfs_upload_works_right_after_one_that_hung_up() {
 }
 
 #[tokio::test]
-async fn sync_now_works_again_after_a_client_that_hung_up() {
+async fn sync_now_ends_without_its_client() {
     let (base, db, state) = spawn_test_app_with_state().await;
     let (token, _) = register_full(&base, OWNER, "lease-client@example.com").await;
     let repo_id = create_repo(&base, &token, "mirrored").await;
@@ -143,6 +173,13 @@ async fn sync_now_works_again_after_a_client_that_hung_up() {
         .await
         .unwrap()
         .is_some()
+    })
+    .await;
+    ends_by_itself("the pass", || async {
+        rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id)
+            .await
+            .unwrap()
+            .is_some_and(|mirror| mirror.last_sync_error.is_some())
     })
     .await;
 

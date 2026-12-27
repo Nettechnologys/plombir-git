@@ -1,5 +1,6 @@
 //! What a runner killed with `kill -9` leaves behind, and the runner that comes
-//! back in its place (card_16c81d80c763).
+//! back in its place (card_16c81d80c763). And what a runner says of a job while
+//! Docker does not remove its container (W11B-N1).
 //!
 //! Nothing of a killed process runs, so the processes of its job went on, and so
 //! did the container of a job with an `image:`. The next runner asked for work
@@ -15,11 +16,13 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DOCKER: &str = r##"#!/bin/sh
-# One container, kept in files. Listings by label answer nothing.
+# One container, kept in files. Listings by label answer nothing. While there is a
+# file `stuck` it is not removed.
 state="$(dirname "$0")/../docker-state"
 id=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 command="$1"
@@ -48,6 +51,11 @@ ps)
     done ;;
 rm)
     [ -f "$state/name" ] || exit 0
+    if [ -f "$state/stuck" ]; then
+        : > "$state/refused"
+        echo "removal is already in progress" >&2
+        exit 1
+    fi
     for argument; do
         if [ "$argument" = "$id" ] || [ "$argument" = "$(cat "$state/name")" ]; then
             rm -f "$state/running" "$state/name"
@@ -71,10 +79,32 @@ struct Host {
     /// What was at work each time a runner asked for a job, the first time
     /// excepted: that one got the job.
     asked: Arc<Mutex<Vec<Vec<String>>>>,
+    /// The server has ended the job, and says so when the runner asks.
+    canceled: Arc<AtomicBool>,
+    /// What was at work each time a runner said that the job has ended.
+    finished: Arc<Mutex<Vec<Vec<String>>>>,
+    /// The server is down for whoever reports the end of the job.
+    refuses_the_end: Arc<AtomicBool>,
+    /// The jobs each runner that stopped gave back.
+    given_back: Arc<Mutex<Vec<String>>>,
 }
 
 impl Host {
     fn new(image: Option<&str>) -> Self {
+        Self::with_timeout(image, 600)
+    }
+
+    fn with_timeout(image: Option<&str>, timeout: u64) -> Self {
+        Self::of_a_server(image, timeout, Some(1))
+    }
+
+    /// Whose server is of v0.4.6: it counts no attempts and does not read which
+    /// jobs a runner names, so a runner that stops gives back all it has there.
+    fn of_an_old_server(image: Option<&str>) -> Self {
+        Self::of_a_server(image, 600, None)
+    }
+
+    fn of_a_server(image: Option<&str>, timeout: u64, attempt: Option<i64>) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
 
         let root = tempfile::tempdir().unwrap();
@@ -87,6 +117,7 @@ impl Host {
 
         let job = serde_json::json!({
             "job_id": 41,
+            "attempt": attempt,
             "name": "long",
             "script": [SCRIPT],
             "image": image,
@@ -95,15 +126,23 @@ impl Host {
             "cache_paths": null,
             "artifact_name": null,
             "artifact_paths": null,
-            "timeout": 600
+            "timeout": timeout
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let server = format!("http://{}", listener.local_addr().unwrap());
         let asked = Arc::new(Mutex::new(Vec::new()));
+        let canceled = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(Mutex::new(Vec::new()));
+        let refuses_the_end = Arc::new(AtomicBool::new(false));
+        let given_back = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(ServerState {
             job: Mutex::new(Some(job.to_string())),
             root: root.path().to_path_buf(),
             asked: asked.clone(),
+            canceled: canceled.clone(),
+            finished: finished.clone(),
+            refuses_the_end: refuses_the_end.clone(),
+            given_back: given_back.clone(),
         });
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -115,6 +154,10 @@ impl Host {
             root,
             server,
             asked,
+            canceled,
+            finished,
+            refuses_the_end,
+            given_back,
         }
     }
 
@@ -186,6 +229,18 @@ impl Runner {
     }
 }
 
+impl Runner {
+    /// As systemd and `docker stop` do it.
+    fn stop(&mut self) {
+        let told = Command::new("kill")
+            .args(["-TERM", &self.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(told.success());
+        self.0.wait().unwrap();
+    }
+}
+
 impl Drop for Runner {
     fn drop(&mut self) {
         drop(self.0.kill());
@@ -197,6 +252,10 @@ struct ServerState {
     job: Mutex<Option<String>>,
     root: PathBuf,
     asked: Arc<Mutex<Vec<Vec<String>>>>,
+    canceled: Arc<AtomicBool>,
+    finished: Arc<Mutex<Vec<Vec<String>>>>,
+    refuses_the_end: Arc<AtomicBool>,
+    given_back: Arc<Mutex<Vec<String>>>,
 }
 
 impl ServerState {
@@ -234,7 +293,25 @@ impl ServerState {
             let archive = tar::Builder::new(Vec::new()).into_inner().unwrap();
             ("200 OK", archive)
         } else if path.ends_with("/status") {
-            ("200 OK", br#"{"active":true}"#.to_vec())
+            let active = !self.canceled.load(Ordering::SeqCst);
+            ("200 OK", format!(r#"{{"active":{active}}}"#).into_bytes())
+        } else if path.ends_with("/finish") {
+            self.finished.lock().unwrap().push(at_work(&self.root));
+            if self.refuses_the_end.load(Ordering::SeqCst) {
+                ("503 Service Unavailable", Vec::new())
+            } else {
+                ("200 OK", b"{}".to_vec())
+            }
+        } else if path.ends_with("/deregister") {
+            let held = head
+                .lines()
+                .find_map(|line| line.strip_prefix("x-plombir-git-runner-jobs:"))
+                .unwrap_or_default();
+            self.given_back
+                .lock()
+                .unwrap()
+                .push(held.trim().to_string());
+            ("200 OK", b"{}".to_vec())
         } else {
             ("200 OK", b"{}".to_vec())
         };
@@ -330,4 +407,132 @@ fn a_runner_that_starts_leaves_the_job_of_another_one_alone() {
     let mut kept = host.job_files();
     kept.retain(|file| files.contains(file));
     assert_eq!(kept, files);
+}
+
+/// The end of a job frees its concurrency group, so a runner that says it while
+/// the container is at work lets the next deploy begin beside this one.
+fn the_end_is_told_once_the_container_is_gone(host: &Host, stop: impl FnOnce()) {
+    let state = host.root.path().join("docker-state");
+    std::fs::write(state.join("stuck"), "").unwrap();
+    let _runner = host.start_runner();
+    host.wait_until("the start of the container", || {
+        at_work(host.root.path()) == ["docker-state/client", "container"]
+    });
+    stop();
+    host.wait_until("an attempt to remove the container", || {
+        state.join("refused").exists()
+    });
+    std::fs::remove_file(state.join("stuck")).unwrap();
+
+    host.wait_until("the end of the job", || {
+        !host.finished.lock().unwrap().is_empty()
+    });
+    assert_eq!(
+        host.finished.lock().unwrap()[0],
+        Vec::<String>::new(),
+        "the runner said that the job has ended while this was at work"
+    );
+}
+
+#[test]
+fn a_canceled_job_has_ended_once_its_container_is_gone() {
+    let host = Host::new(Some("alpine:3.20"));
+    the_end_is_told_once_the_container_is_gone(&host, || {
+        host.canceled.store(true, Ordering::SeqCst);
+    });
+}
+
+#[test]
+fn a_job_out_of_time_has_ended_once_its_container_is_gone() {
+    let host = Host::with_timeout(Some("alpine:3.20"), 3);
+    the_end_is_told_once_the_container_is_gone(&host, || {});
+}
+
+/// Nor does a runner say it that is told to stop meanwhile. The next one here
+/// still finds the container, and removes it before it asks for work.
+#[test]
+fn a_runner_that_stops_beside_a_container_leaves_it_to_the_next_one() {
+    let host = Host::new(Some("alpine:3.20"));
+    let state = host.root.path().join("docker-state");
+    std::fs::write(state.join("stuck"), "").unwrap();
+    let mut runner = host.start_runner();
+    host.wait_until("the start of the container", || {
+        at_work(host.root.path()) == ["docker-state/client", "container"]
+    });
+    host.canceled.store(true, Ordering::SeqCst);
+    host.wait_until("an attempt to remove the container", || {
+        state.join("refused").exists()
+    });
+    runner.stop();
+    assert_eq!(
+        *host.finished.lock().unwrap(),
+        Vec::<Vec<String>>::new(),
+        "the runner said that the job has ended while this was at work"
+    );
+
+    std::fs::remove_file(state.join("stuck")).unwrap();
+    let _next = host.start_runner();
+    assert_eq!(host.at_work_when_asked(), Vec::<String>::new());
+}
+
+/// Stops a runner beside the container of its job; what it gave back.
+fn given_back_beside_a_container(host: &Host) -> Vec<String> {
+    std::fs::write(host.root.path().join("docker-state/stuck"), "").unwrap();
+    let mut runner = host.start_runner();
+    host.wait_until("the start of the container", || {
+        at_work(host.root.path()) == ["docker-state/client", "container"]
+    });
+    runner.stop();
+    assert_eq!(*host.finished.lock().unwrap(), Vec::<Vec<String>>::new());
+    let given_back = host.given_back.lock().unwrap().clone();
+    given_back
+}
+
+/// card_a1952ba0d806: another runner would start the job a second time beside
+/// the container of the first.
+#[test]
+fn a_job_whose_container_is_at_work_is_not_given_back_by_a_stop() {
+    let host = Host::new(Some("alpine:3.20"));
+    assert_eq!(given_back_beside_a_container(&host), ["none"]);
+}
+
+/// W13B-R3: to a server of v0.4.6 "none" means all of them.
+#[test]
+fn a_job_whose_container_is_at_work_is_not_given_back_to_an_old_server() {
+    let host = Host::of_an_old_server(Some("alpine:3.20"));
+    assert_eq!(given_back_beside_a_container(&host), Vec::<String>::new());
+}
+
+/// Stops a runner in the middle of its script; what it gave back.
+fn given_back_in_the_middle_of_a_script(host: &Host) -> Vec<String> {
+    let mut runner = host.start_runner();
+    host.wait_until("the start of the script", || {
+        at_work(host.root.path()) == ["shell", "child"]
+    });
+    runner.stop();
+    assert_eq!(host.finished.lock().unwrap().len(), 1);
+    let given_back = host.given_back.lock().unwrap().clone();
+    given_back
+}
+
+#[test]
+fn a_job_whose_end_the_server_did_not_take_is_not_given_back_by_a_stop() {
+    let host = Host::new(None);
+    host.refuses_the_end.store(true, Ordering::SeqCst);
+    assert_eq!(given_back_in_the_middle_of_a_script(&host), ["none"]);
+
+    let host = Host::of_an_old_server(None);
+    host.refuses_the_end.store(true, Ordering::SeqCst);
+    assert_eq!(
+        given_back_in_the_middle_of_a_script(&host),
+        Vec::<String>::new(),
+        "an old server puts the job back in the queue"
+    );
+}
+
+/// It has the end of the job, so nothing is left to give back.
+#[test]
+fn a_runner_that_told_an_old_server_the_end_leaves_the_pool() {
+    let host = Host::of_an_old_server(None);
+    assert_eq!(given_back_in_the_middle_of_a_script(&host), ["none"]);
 }

@@ -379,7 +379,8 @@ pub async fn delete_mirror(
 
 /// POST /api/v1/repos/{owner}/{name}/mirror/sync
 ///
-/// Manually trigger a mirror sync.
+/// Begin a mirror sync and answer at once: it can take hours. `last_sync_at` and
+/// `last_sync_error` of the mirror say how it went once it is over.
 #[utoipa::path(
     post,
     path = "/repos/{owner}/{name}/mirror/sync",
@@ -389,11 +390,12 @@ pub async fn delete_mirror(
         ("name" = String, Path, description = "name"),
     ),
     responses(
-        (status = 200, description = "Sync triggered", body = serde_json::Value),
+        (status = 200, description = "Sync begun; it goes on after the answer", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Administration access denied", body = serde_json::Value),
         (status = 404, description = "No mirror configured", body = serde_json::Value),
         (status = 409, description = "The mirror is switched off, or is being synced already", body = serde_json::Value),
+        (status = 503, description = "The server is being stopped", body = serde_json::Value),
     ),
 )]
 pub async fn trigger_mirror_sync(
@@ -401,24 +403,21 @@ pub async fn trigger_mirror_sync(
     Path((_, _)): Path<(String, String)>,
     RepoAdmin { repo, .. }: RepoAdmin,
 ) -> impl IntoResponse {
-    // Tracked: a pass that has published refs owes the hooks of every branch it
-    // moved, and must not lose them to a client that hangs up.
-    let owned_state = state.clone();
-    let synced = state
-        .tracked_ref_operation(async move {
-            rg_core::mirror::service::trigger_sync(
-                &owned_state.db,
-                repo.id,
-                &owned_state.repo_root,
-                owned_state.mirror_transport_policy,
-                &owned_state.encryption_key,
-                &owned_state.storage_limits,
-                Some(&owned_state.post_push_context()),
-            )
-            .await
-        })
-        .await;
-    match synced {
+    let hooks = state.post_push_context();
+    let begun = rg_core::blocking::stopped_by(
+        state.stopping.clone(),
+        rg_core::mirror::service::trigger_sync(
+            &state.db,
+            repo.id,
+            &state.repo_root,
+            state.mirror_transport_policy,
+            &state.encryption_key,
+            &state.storage_limits,
+            Some(&hooks),
+        ),
+    )
+    .await;
+    match begun {
         Ok(()) => (
             StatusCode::OK,
             Json(serde_json::json!({"status": "sync_triggered"})),

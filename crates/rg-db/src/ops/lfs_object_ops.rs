@@ -26,6 +26,19 @@ pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<LfsOb
     model.insert(db).await.context("db: create LFS object")
 }
 
+/// Record that the object of row `id` is `size` bytes long, as long as its bytes
+/// are not stored: a stored object is as long as it is.
+pub async fn set_pending_size(db: &DatabaseConnection, id: i64, size: i64) -> Result<()> {
+    LfsEntity::update_many()
+        .col_expr(lfs_object::Column::Size, Expr::value(size))
+        .filter(lfs_object::Column::Id.eq(id))
+        .filter(lfs_object::Column::Uploaded.eq(false))
+        .exec(db)
+        .await
+        .context("db: set the size of an LFS object that is not stored yet")?;
+    Ok(())
+}
+
 /// Whether `repo_id` stores the bytes of any LFS object at all — the cheap
 /// question an archive download asks before it decides to look for pointers.
 pub async fn has_uploaded(db: &DatabaseConnection, repo_id: i64) -> Result<bool> {

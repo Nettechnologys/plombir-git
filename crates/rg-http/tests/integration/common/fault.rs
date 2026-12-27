@@ -841,6 +841,8 @@ pub async fn spawn_test_app_for_fault_sweep() -> FaultSweepApp {
     let base = format!("http://{}", addr);
     tokio::spawn(async move {
         let _dir = dir;
+        // With the address of its client, which the audit log records.
+        let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
         axum::serve(listener, app).await.unwrap();
     });
     super::wait_for_listener(&addr.to_string()).await;

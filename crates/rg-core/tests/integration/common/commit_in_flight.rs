@@ -642,7 +642,7 @@ impl Published {
             file_path: Set(self.cache_archive(instance, repo_id).display().to_string()),
             size: Set(7),
             created_at: Set(now),
-            expires_at: Set(now + chrono::Duration::days(1)),
+            expires_at: Set((now + chrono::Duration::days(1)).into()),
             ..Default::default()
         }
         .insert(&in_flight)

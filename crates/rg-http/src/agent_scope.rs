@@ -302,7 +302,7 @@ pub(crate) async fn confine_pull_request_head(
 }
 
 /// Write one `agent.scope_denied` row for a token that asked for more than it
-/// was given.
+/// was given, whether or not its client stays to hear so.
 pub(crate) async fn record_scope_denial(
     db: &DatabaseConnection,
     owner: &rg_db::entities::user::Model,
@@ -310,7 +310,6 @@ pub(crate) async fn record_scope_denial(
     headers: &axum::http::HeaderMap,
     details: serde_json::Value,
 ) {
-    let actor = rg_core::audit::AuditActor::resolve_after_the_fact(db, owner.id).await;
     let mut details = match details {
         serde_json::Value::Object(object) => object,
         other => {
@@ -320,16 +319,21 @@ pub(crate) async fn record_scope_denial(
         }
     };
     details.insert("token_id".to_string(), token_id.into());
-    rg_core::audit::record(
-        db,
-        &actor,
-        rg_core::auth::credential_context::SCOPE_DENIED_ACTION,
-        Some("token"),
-        Some(token_id),
-        actor.name(),
-        Some(headers),
-        Some(serde_json::Value::Object(details)),
-    )
+    let (db, owner_id, headers) = (db.clone(), owner.id, headers.clone());
+    crate::carried_out::to_its_end(async move {
+        let actor = rg_core::audit::AuditActor::resolve_after_the_fact(&db, owner_id).await;
+        rg_core::audit::record(
+            &db,
+            &actor,
+            rg_core::auth::credential_context::SCOPE_DENIED_ACTION,
+            Some("token"),
+            Some(token_id),
+            actor.name(),
+            Some(&headers),
+            Some(serde_json::Value::Object(details)),
+        )
+        .await;
+    })
     .await;
 }
 
@@ -464,4 +468,45 @@ pub(crate) async fn enforce(
         )
         .await;
     AppError::not_found("repository not found").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rg_core::task_tracker::{while_the_client_stays, TaskTracker};
+    use sea_orm::{ConnectOptions, Database, EntityTrait as _, TransactionTrait as _};
+
+    /// Hanging up at once is no way to try what a token may do without a trace.
+    #[tokio::test]
+    async fn a_refusal_is_in_the_audit_log_whether_or_not_its_client_stays() {
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1);
+        let db = Database::connect(options).await.expect("open the database");
+        rg_db::run_migrations(&db).await.expect("migrate");
+        let owner = rg_db::ops::user_ops::create_user(&db, "bot", "bot@example.test", "", "")
+            .await
+            .expect("create the owner of the token");
+        let tracker = TaskTracker::new();
+        let headers = axum::http::HeaderMap::new();
+
+        // The refusal needs the connection there is, so that is where the client
+        // leaves it.
+        let elsewhere = db.begin().await.expect("take the connection");
+        let mut request = Box::pin(while_the_client_stays(
+            tracker.clone(),
+            record_scope_denial(&db, &owner, 7, &headers, serde_json::json!({})),
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+        drop(request);
+        elsewhere.rollback().await.expect("give it back");
+
+        tracker.close();
+        tracker.wait().await;
+        let lines = rg_db::entities::audit_log::Entity::find()
+            .all(&db)
+            .await
+            .expect("read the audit log");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].username.as_deref(), Some("bot"));
+    }
 }

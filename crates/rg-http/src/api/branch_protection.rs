@@ -77,6 +77,9 @@ struct ProtectionResponse {
     #[serde(flatten)]
     rule: rg_db::entities::protected_branch::Model,
     allowed_push_users: Vec<AllowedUser>,
+    /// The rule asks for approvals or status checks and a direct push needs
+    /// neither. Only a rule saved by an earlier version can say so.
+    direct_push_bypasses: bool,
 }
 
 /// Name the allow-list of one rule.
@@ -98,6 +101,7 @@ async fn named_response(
     .await?;
     let allowed_push_users = name_allow_list(db, &user_ids).await?;
     Ok(ProtectionResponse {
+        direct_push_bypasses: rg_core::branch_protection::service::direct_push_bypasses(&rule),
         rule,
         allowed_push_users,
     })
@@ -136,7 +140,9 @@ fn protection_details(response: &ProtectionResponse) -> serde_json::Value {
     responses(
         (status = 200, description = "Success. `allowed_push_users` and \
                                      `allowed_push_user_ids` only for a caller who may write to \
-                                     the repository", body = serde_json::Value),
+                                     the repository. `direct_push_bypasses` marks a rule of an \
+                                     earlier version that asks for approvals or status checks \
+                                     without `require_pr`", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]

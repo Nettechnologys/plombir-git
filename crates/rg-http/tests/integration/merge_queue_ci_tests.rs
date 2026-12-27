@@ -208,6 +208,8 @@ struct QueueFixture {
     pr_id: i64,
     bare: std::path::PathBuf,
     worktree: tempfile::TempDir,
+    /// The state the server runs with, for what it does by itself.
+    state: rg_http::AppState,
 }
 
 impl QueueFixture {
@@ -220,12 +222,23 @@ impl QueueFixture {
         repo: &str,
         ci_engine: Arc<dyn rg_core::ci::CiTrigger>,
     ) -> Self {
+        Self::build_on(owner, repo, &[], |state| state.ci_engine = ci_engine).await
+    }
+
+    /// The fixture with `files` on both branches, on a server that is set up
+    /// some other way.
+    async fn build_on(
+        owner: &str,
+        repo: &str,
+        files: &[(&str, &str)],
+        configure: impl FnOnce(&mut rg_http::AppState),
+    ) -> Self {
         let (db, app_dir) = setup_test_db().await;
         let repo_root = app_dir.path().join("repos");
         std::fs::create_dir_all(&repo_root).unwrap();
         let mut state = build_test_app_state(db.clone(), repo_root.clone());
-        state.ci_engine = ci_engine;
-        let app = rg_http::create_router_for_test(state);
+        configure(&mut state);
+        let app = rg_http::create_router_for_test(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let base = format!("http://{addr}");
@@ -260,6 +273,11 @@ impl QueueFixture {
             .unwrap();
         let bare_arg = bare.to_string_lossy().into_owned();
         std::fs::write(worktree_path.join("value.txt"), "base\n").unwrap();
+        for (path, content) in files {
+            let path = worktree_path.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
         for args in [
             vec!["config", "user.name", "Queue Fixture"],
             vec!["config", "user.email", &format!("{owner}@example.com")],
@@ -323,6 +341,7 @@ impl QueueFixture {
             pr_id,
             bare,
             worktree,
+            state,
         }
     }
 
@@ -1774,4 +1793,529 @@ async fn a_queue_nobody_wakes_is_looked_at_all_the_same() {
     state.run_merge_queues().await;
 
     assert!(fixture.entry().await.merge_group_pipeline_id.is_some());
+}
+
+/// The fixture's pull request with auto-merge on, and a server state for the
+/// regular pass.
+async fn waiting_auto_merge(owner: &str) -> (QueueFixture, rg_http::AppState) {
+    let fixture = QueueFixture::build(owner, "auto").await;
+    let account = rg_db::ops::user_ops::find_by_username(&fixture.db, owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let head = fixture.pull_request().await.head_sha;
+    rg_core::pull_request::enable_auto_merge(
+        &fixture.db,
+        owner,
+        "auto",
+        1,
+        rg_core::pull_request::MergeStrategy::Merge,
+        account.id,
+        head.as_deref(),
+    )
+    .await
+    .expect("enable auto-merge");
+    let repo_root = fixture.bare.parent().unwrap().parent().unwrap();
+    let state = build_test_app_state(fixture.db.clone(), repo_root.to_path_buf());
+    (fixture, state)
+}
+
+impl QueueFixture {
+    async fn pull_request(&self) -> rg_db::entities::pull_request::Model {
+        rg_db::ops::pull_request_ops::find_by_id(&self.db, self.pr_id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+/// card_c018b3dcdc44: the check that turned green wakes an auto-merge once. An
+/// attempt that failed in the server is made again by the regular pass.
+#[tokio::test]
+async fn an_auto_merge_that_failed_in_the_server_is_tried_again() {
+    use sea_orm::ConnectionTrait;
+
+    let (fixture, state) = waiting_auto_merge("auto-again-owner").await;
+    fixture
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER no_merge BEFORE UPDATE OF state ON pull_requests \
+             WHEN NEW.state = 'merging' \
+             BEGIN SELECT RAISE(ABORT, 'the database is out of order'); END",
+        )
+        .await
+        .unwrap();
+    let head = fixture.pull_request().await.head_sha.unwrap();
+    state
+        .evaluate_merges_and_spawn_hooks(fixture.repo_id, &head, None)
+        .await;
+    let failed = fixture.pull_request().await;
+    assert_eq!(failed.state, "open", "the attempt had to fail");
+    assert!(failed.auto_merge_enabled, "it is still wanted");
+
+    let mut refused = Default::default();
+    state.run_auto_merges(&mut refused).await;
+    assert_eq!(fixture.pull_request().await.state, "open");
+    assert!(refused.is_empty(), "a failure of the server is no refusal");
+
+    fixture
+        .db
+        .execute_unprepared("DROP TRIGGER no_merge")
+        .await
+        .unwrap();
+    state.run_auto_merges(&mut refused).await;
+    assert_eq!(fixture.pull_request().await.state, "merged");
+}
+
+/// A pull request that cannot be merged as it is stays where it is in the lists:
+/// the regular pass leaves it alone until something about it changes.
+#[tokio::test]
+async fn a_refused_auto_merge_is_left_alone_until_the_pull_request_changes() {
+    let (fixture, state) = waiting_auto_merge("auto-refused-owner").await;
+    let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+    let run = |args: &[&str]| {
+        git.run(args, Some(fixture.worktree.path()))
+            .unwrap()
+            .ensure_success()
+            .unwrap();
+    };
+    run(&["checkout", "main"]);
+    std::fs::write(fixture.worktree.path().join("value.txt"), "another\n").unwrap();
+    run(&["commit", "-am", "another"]);
+    run(&["push", "origin", "main"]);
+
+    let mut refused = Default::default();
+    state.run_auto_merges(&mut refused).await;
+    let first = fixture.pull_request().await;
+    assert_eq!(first.state, "open", "a conflict cannot be merged");
+    assert!(first.auto_merge_enabled);
+    assert_eq!(refused.get(&first.id), Some(&first.updated_at));
+
+    state.run_auto_merges(&mut refused).await;
+    assert_eq!(
+        fixture.pull_request().await.updated_at,
+        first.updated_at,
+        "nothing changed, so nothing was tried"
+    );
+
+    // The branch that was in the way is put back, and the row is touched.
+    run(&["push", "--force", "origin", "main~1:main"]);
+    let mut touched: rg_db::entities::pull_request::ActiveModel = first.into();
+    touched.updated_at = sea_orm::Set(chrono::Utc::now());
+    sea_orm::ActiveModelTrait::update(touched, &fixture.db)
+        .await
+        .unwrap();
+    state.run_auto_merges(&mut refused).await;
+    assert_eq!(fixture.pull_request().await.state, "merged");
+    assert!(refused.is_empty());
+}
+
+/// Two jobs that do not depend on each other, so they are in one stage: `test`,
+/// and `deploy`, which waits for an approval.
+const INDEPENDENT_DEPLOY: &str = "on: merge_group\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 1\n  deploy:\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n      - run: echo deployed\n";
+
+/// The same with a `deploy` that waits for Play.
+const INDEPENDENT_MANUAL: &str = "stages: [build]\ntest:\n  stage: build\n  script:\n    - exit 1\ndeploy:\n  stage: build\n  script:\n    - echo deployed\n  when: manual\n";
+
+/// A pull request in the queue of a server with the real engine, and what its
+/// merge group's pipeline is made of.
+struct GroupRun {
+    fixture: QueueFixture,
+    owner: String,
+    pipeline_id: i64,
+}
+
+impl GroupRun {
+    /// `workflow` is of the native format when it names its `stages`. On a server
+    /// of external runners nothing runs unless the test does it.
+    async fn start(owner: &str, workflow: &str, external: bool) -> Self {
+        use sea_orm::ConnectionTrait;
+
+        let file = if workflow.starts_with("stages:") {
+            ".plombir-git-ci.yml"
+        } else {
+            ".gitea/workflows/ci.yml"
+        };
+        let fixture = QueueFixture::build_on(owner, "group", &[(file, workflow)], |state| {
+            state.ci_engine = Arc::new(rg_ci::CiEngine::new());
+            state.external_runners = external;
+            state.allow_host_runner = !external;
+        })
+        .await;
+        // A runner lays its workspaces out by job id, and every test database
+        // starts at 1: these ids are no other test's.
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                "UPDATE sqlite_sequence SET seq = {0} WHERE name = 'pipeline_jobs'; \
+                 INSERT INTO sqlite_sequence (name, seq) SELECT 'pipeline_jobs', {0} \
+                 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'pipeline_jobs')",
+                70_000_000 + i64::from(std::process::id()) * 100
+            ))
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        rg_db::ops::ci_environment_ops::create_with_approvers(
+            &fixture.db,
+            rg_db::entities::ci_environment::ActiveModel {
+                repo_id: sea_orm::Set(fixture.repo_id),
+                name: sea_orm::Set("production".into()),
+                protected: sea_orm::Set(true),
+                required_approvals: sea_orm::Set(1),
+                allowed_approver_ids: sea_orm::Set(None),
+                created_at: sea_orm::Set(now),
+                updated_at: sea_orm::Set(now),
+                ..Default::default()
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let queue_url = fixture.queue_url(owner, "group");
+        let queued = reqwest::Client::new()
+            .put(&queue_url)
+            .bearer_auth(&fixture.token)
+            .json(&merge_of(&queue_url, &fixture.token).await)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(queued.status(), 200, "{}", queued.text().await.unwrap());
+        let pipeline_id = fixture
+            .entry()
+            .await
+            .merge_group_pipeline_id
+            .expect("the queued entry has a pipeline");
+        Self {
+            fixture,
+            owner: owner.to_owned(),
+            pipeline_id,
+        }
+    }
+
+    async fn job(&self, name: &str) -> rg_db::entities::pipeline_job::Model {
+        rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&self.fixture.db, self.pipeline_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|job| job.name.rsplit('/').next() == Some(name))
+            .unwrap_or_else(|| panic!("the pipeline has a job {name}"))
+    }
+
+    async fn status(&self) -> String {
+        self.fixture.pipeline_status(self.pipeline_id).await
+    }
+
+    /// Give the job to a registered runner of its own.
+    async fn assign(&self, name: &str) -> (rg_db::entities::pipeline_job::Model, i64, String) {
+        let job = self.job(name).await;
+        let (runner, token) = rg_db::ops::runner_ops::register_runner(
+            &self.fixture.db,
+            self.fixture.repo_id,
+            &format!("runner-of-{name}"),
+            "[]",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            rg_db::ops::pipeline_ops::assign_job(&self.fixture.db, job.id, runner.id)
+                .await
+                .unwrap()
+        );
+        (self.job(name).await, runner.id, token)
+    }
+
+    /// End the job without a word to the server, as if it had stopped right
+    /// after the write.
+    async fn end_unheard(&self, name: &str, status: &str) {
+        let (job, runner_id, _) = self.assign(name).await;
+        let now = chrono::Utc::now().naive_utc();
+        let db = &self.fixture.db;
+        assert!(rg_db::ops::pipeline_ops::start_runner_job(db, &job, now)
+            .await
+            .unwrap());
+        assert!(
+            rg_db::ops::pipeline_ops::finish_runner_job(
+                db,
+                runner_id,
+                &job,
+                status,
+                None,
+                None,
+                Some(now)
+            )
+            .await
+            .unwrap()
+            .job_settled
+        );
+    }
+
+    /// End the job as its runner does.
+    async fn end(&self, name: &str, status: &str) {
+        let (job, runner_id, token) = self.assign(name).await;
+        for (path, body) in [
+            ("start", serde_json::json!({})),
+            (
+                "finish",
+                serde_json::json!({ "status": status, "exit_code": i32::from(status != "success") }),
+            ),
+        ] {
+            let answered = reqwest::Client::new()
+                .post(format!(
+                    "{}/api/v1/runners/{runner_id}/jobs/{}/{path}",
+                    self.fixture.base, job.id
+                ))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let code = answered.status();
+            let body = answered.text().await.unwrap();
+            assert!(code.is_success(), "{name}: {path}: {code} {body}");
+        }
+    }
+
+    /// What the server says of the gate `deploy` waits at, and what it answers
+    /// to the request that would let it go.
+    async fn ask(&self, action: &str) -> (serde_json::Value, u16, String) {
+        let url = format!(
+            "{}/api/v1/repos/{}/group/pipelines/{}/jobs/{}",
+            self.fixture.base,
+            self.owner,
+            self.pipeline_id,
+            self.job("deploy").await.id
+        );
+        let client = reqwest::Client::new();
+        let shown = client
+            .get(&url)
+            .bearer_auth(&self.fixture.token)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let answered = client
+            .post(format!("{url}/{action}"))
+            .bearer_auth(&self.fixture.token)
+            .send()
+            .await
+            .unwrap();
+        let status = answered.status().as_u16();
+        (
+            shown["gate"].clone(),
+            status,
+            answered.text().await.unwrap(),
+        )
+    }
+
+    /// `deploy` is refused, by the page, by the request and by the transaction
+    /// that would release it, and waits as before.
+    async fn assert_shut(&self, action: &str) {
+        let before = self.job("deploy").await;
+        let (gate, status, body) = self.ask(action).await;
+        assert_eq!(
+            gate,
+            serde_json::json!({ "action": action, "allowed": false, "reason": "group_over" })
+        );
+        assert_eq!(status, 409, "{action}: {body}");
+        assert!(body.contains("merge group"), "{action}: {body}");
+
+        use rg_db::ops::pipeline_ops;
+        let db = &self.fixture.db;
+        let released = if action == "play" {
+            pipeline_ops::play_manual_job_and_resume_pipeline_chain(
+                db,
+                self.pipeline_id,
+                before.stage_id,
+                before.id,
+            )
+            .await
+            .map(|_| ())
+        } else {
+            pipeline_ops::release_approved_job_and_resume_approval_chain(
+                db,
+                self.pipeline_id,
+                before.stage_id,
+                before.id,
+            )
+            .await
+            .map(|_| ())
+        };
+        let refused = released.expect_err("the transaction asks too");
+        assert!(refused.is::<pipeline_ops::MergeGroupOver>(), "{refused:#}");
+        assert_eq!(self.job("deploy").await.status, before.status);
+        assert_eq!(
+            rg_db::ops::ci_environment_ops::live_approver_ids(db, before.id)
+                .await
+                .unwrap(),
+            Vec::<i64>::new(),
+            "no vote was kept"
+        );
+    }
+}
+
+const GATES: [(&str, &str, &str); 2] = [
+    ("approve", "waiting_approval", INDEPENDENT_DEPLOY),
+    ("play", "manual", INDEPENDENT_MANUAL),
+];
+
+/// W15S-R1 and W15S-R2: `test` has failed, and `deploy` of the same stage waits
+/// for a person. The stage says only that it waits. Nobody lets `deploy` go on
+/// before the queue has looked, and the queue ends the entry. It cancels the
+/// pipeline first, and comes back while it cannot.
+#[tokio::test]
+async fn a_failed_merge_group_lets_no_waiting_job_go() {
+    use sea_orm::ConnectionTrait;
+
+    for (action, waits, workflow) in GATES {
+        let run = GroupRun::start(&format!("group-failed-{action}"), workflow, true).await;
+        assert_eq!(
+            run.job("test").await.stage_id,
+            run.job("deploy").await.stage_id,
+            "{action}: the engine puts both in one stage"
+        );
+        run.end_unheard("test", "failed").await;
+        assert_eq!(run.status().await, waits);
+
+        run.assert_shut(action).await;
+
+        run.fixture
+            .db
+            .execute_unprepared(
+                "CREATE TRIGGER no_cancel BEFORE UPDATE OF status ON pipelines \
+                 WHEN NEW.status = 'canceled' \
+                 BEGIN SELECT RAISE(ABORT, 'the database is out of order'); END",
+            )
+            .await
+            .unwrap();
+        run.fixture.state.run_merge_queues().await;
+        assert_eq!(
+            run.fixture.entry().await.status,
+            "queued",
+            "{action}: the next pass has to find the pipeline"
+        );
+        assert_eq!(run.status().await, waits);
+        run.fixture
+            .db
+            .execute_unprepared("DROP TRIGGER no_cancel")
+            .await
+            .unwrap();
+
+        run.fixture.state.run_merge_queues().await;
+        let entry = run.fixture.entry().await;
+        assert_eq!(entry.status, "failed", "{action}");
+        let reason = entry.failure_reason.unwrap_or_default();
+        assert!(reason.contains("has failed"), "{action}: {reason}");
+        assert_eq!(run.status().await, "canceled", "{action}");
+        assert_eq!(run.job("deploy").await.status, "canceled", "{action}");
+    }
+}
+
+/// A job that may fail does not end its group: the queue waits for the person,
+/// and `deploy` goes on at their word.
+#[tokio::test]
+async fn a_merge_group_passes_with_a_job_that_may_fail() {
+    for (action, waits, workflow) in GATES {
+        let workflow = workflow
+            .replace(
+                "  test:\n    runs-on",
+                "  test:\n    continue-on-error: true\n    runs-on",
+            )
+            .replace(
+                "test:\n  stage: build\n",
+                "test:\n  stage: build\n  allow_failure: true\n",
+            );
+        let run = GroupRun::start(&format!("group-allowed-{action}"), &workflow, true).await;
+        assert!(run.job("test").await.allow_failure, "{action}");
+        run.end("test", "failed").await;
+        run.fixture.state.run_merge_queues().await;
+        assert_eq!(run.fixture.entry().await.status, "queued", "{action}");
+        assert_eq!(run.status().await, waits);
+
+        let (gate, status, body) = run.ask(action).await;
+        assert_eq!(gate["allowed"], true, "{action}: {gate}");
+        assert_eq!(status, 200, "{action}: {body}");
+        assert_eq!(run.job("deploy").await.status, "pending", "{action}");
+    }
+}
+
+/// W15S-R2: the entry has left the queue and its pipeline still waits, as after a
+/// cancellation that did not take place.
+#[tokio::test]
+async fn nobody_answers_for_a_merge_group_that_has_left_the_queue() {
+    for (action, waits, workflow) in GATES {
+        let run = GroupRun::start(&format!("group-left-{action}"), workflow, true).await;
+        run.end_unheard("test", "success").await;
+        assert_eq!(run.status().await, waits);
+        let entry = run.fixture.entry().await;
+        assert!(rg_db::ops::merge_queue_ops::finish(
+            &run.fixture.db,
+            entry.id,
+            entry.attempt_number,
+            "failed",
+            None
+        )
+        .await
+        .unwrap());
+
+        run.assert_shut(action).await;
+    }
+}
+
+/// W15S-R2: the queue learns at once that a group has failed, whether that ends
+/// its pipeline or leaves it waiting for a person, and whoever runs its jobs.
+/// Nothing else looks at the queue in this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_merge_group_wakes_its_queue() {
+    let alone = "on: merge_group\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 1\n";
+    // `deploy` is a stage later, and is asked about only once `test` has failed.
+    let later = "on: merge_group\njobs:\n  fine:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo fine\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 1\n  deploy:\n    needs: fine\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n      - run: echo deployed\n";
+    for (name, workflow) in [
+        ("alone", alone),
+        ("beside", INDEPENDENT_DEPLOY),
+        ("manual", INDEPENDENT_MANUAL),
+        ("later", later),
+    ] {
+        for external in [true, false] {
+            let kind = if external { "external" } else { "embedded" };
+            let run = GroupRun::start(&format!("wake-{name}-{kind}"), workflow, external).await;
+            if external {
+                if name == "later" {
+                    run.end("fine", "success").await;
+                }
+                run.end("test", "failed").await;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            let entry = loop {
+                let entry = run.fixture.entry().await;
+                if entry.status != "queued" || tokio::time::Instant::now() > deadline {
+                    break entry;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            let jobs =
+                rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&run.fixture.db, run.pipeline_id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|job| (job.name, job.status, job.log))
+                    .collect::<Vec<_>>();
+            assert_eq!(entry.status, "failed", "{name}, {kind}: {jobs:?}");
+            assert_eq!(
+                run.job("test").await.status,
+                "failed",
+                "{name}, {kind}: {jobs:?}"
+            );
+            let over = if name == "alone" {
+                "failed"
+            } else {
+                "canceled"
+            };
+            assert_eq!(run.status().await, over, "{name}, {kind}: {jobs:?}");
+        }
+    }
 }

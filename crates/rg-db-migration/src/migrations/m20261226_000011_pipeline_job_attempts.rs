@@ -17,7 +17,7 @@
 
 use sea_orm_migration::prelude::*;
 
-use super::resumable::add_column_if_absent;
+use super::resumable::{add_column_if_absent, has_this_column};
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;
@@ -25,17 +25,25 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        for column in [
+        let mut columns = [
             PipelineJobs::Attempt,
             PipelineJobs::LogKept,
             PipelineJobs::LogKeptBytes,
-        ] {
-            add_column_if_absent(
-                manager,
-                PipelineJobs::Table,
-                ColumnDef::new(column).big_integer().not_null().default(0),
-            )
-            .await?;
+        ]
+        .map(|column| {
+            ColumnDef::new(column)
+                .big_integer()
+                .not_null()
+                .default(0)
+                .to_owned()
+        });
+        // All of them are looked for before the first one is added: a refusal
+        // leaves the database as it was.
+        for column in &columns {
+            has_this_column(manager, "pipeline_jobs", column, None).await?;
+        }
+        for column in &mut columns {
+            add_column_if_absent(manager, PipelineJobs::Table, column).await?;
         }
         manager
             .get_connection()

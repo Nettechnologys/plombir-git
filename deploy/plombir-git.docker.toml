@@ -30,6 +30,8 @@ host_key = "/data/ssh_host_key"
 # (omitted while this is unset) — and the Git LFS endpoint for clones made
 # from the SSH URL. Set it to whatever your reverse proxy serves.
 # external_url = "https://git.example.com"
+# Connections open over HTTP at once; 0 = no limit.
+# max_http_connections = 4096
 
 [database]
 url = "sqlite:///data/plombir-git.db?mode=rwc"
@@ -182,6 +184,14 @@ oci_blob_max_mb = 0
 ci_cache_max_entries_per_repo = 0
 # Files one release may hold.
 release_assets_max_per_release = 0
+
+[timeouts]
+# Seconds a client may take over the head of a request, and an unused connection
+# stays open. 0 disables it.
+# http_header_secs = 75
+# Seconds without a byte in either direction before a request is ended. Clone,
+# fetch and push over HTTP have git_idle_secs instead. 0 disables it.
+# http_idle_secs = 60
 
 [mirror]
 # The sweep that refreshes repository mirrors on the interval each mirror was

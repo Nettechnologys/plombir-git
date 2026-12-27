@@ -7,6 +7,7 @@ pub mod credential_context;
 pub mod encrypted_columns;
 pub mod encryption;
 pub mod instance_key;
+pub mod issued_to;
 pub mod jwt;
 pub mod key_check;
 pub mod ldap;

@@ -103,6 +103,11 @@ pub const RUN_MCP_TOOLS: &[&str] = &[
 /// had every chance to queue it itself.
 pub const UNQUEUED_RUN_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Why no run may go on where `[agents] enabled` is off: what [`recover`] ends
+/// one for, and what a runner that asks for its job is told
+/// ([`super::job::job_credentials`]).
+pub(super) const SWITCHED_OFF: &str = "agent runs are switched off on this server";
+
 /// The refs every run of `bot` may write under: `refs/heads/agent/<bot>/`.
 pub fn branch_prefix(bot: &str) -> String {
     format!("refs/heads/agent/{bot}/")
@@ -895,6 +900,21 @@ pub(super) async fn check_launch(
         )));
     }
 
+    // A bot works for its owner, on the owner's key, whoever asks it to.
+    match bot_standing(db, bot).await? {
+        BotStanding::Stands => {}
+        BotStanding::Disabled => {
+            return Ok(Err(Refusal::new(
+                "bot_disabled",
+                "I cannot start: my account is disabled.",
+            )))
+        }
+        BotStanding::OwnerDisabled => return Ok(Err(Refusal::new(
+            "owner_disabled",
+            "I cannot start: my owner's account is disabled, and I work only while it is active.",
+        ))),
+    }
+
     // 4. A profile, switched on.
     let Some(saved) = saved else {
         return Ok(Err(Refusal::new(
@@ -1215,6 +1235,42 @@ fn withdrawn_by_profile(saved: Option<&SavedProfile>, repository_id: i64) -> Opt
     }
 }
 
+/// Whether a bot may work at all, whatever it may write to: neither access nor
+/// a profile says so of an account that was disabled.
+pub(super) enum BotStanding {
+    Stands,
+    Disabled,
+    /// A bot stops with the person it answers to.
+    OwnerDisabled,
+}
+
+impl BotStanding {
+    /// Why a run of the bot ends, and its job is handed nothing.
+    pub(super) fn refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::Stands => None,
+            Self::Disabled => Some("the bot's account is disabled"),
+            Self::OwnerDisabled => Some("the account of the bot's owner is disabled"),
+        }
+    }
+}
+
+pub(super) async fn bot_standing(
+    db: &DatabaseConnection,
+    bot: &user::Model,
+) -> Result<BotStanding> {
+    if !bot.is_usable() {
+        return Ok(BotStanding::Disabled);
+    }
+    Ok(
+        if rg_db::ops::user_ops::bot_owner_is_usable(db, bot).await? {
+            BotStanding::Stands
+        } else {
+            BotStanding::OwnerDisabled
+        },
+    )
+}
+
 /// Why `run` may not go on, if it may not: what let it start is gone. The one
 /// place that says so, for [`recover`] and for whoever takes the profile or the
 /// access away.
@@ -1222,7 +1278,7 @@ fn withdrawn_by_profile(saved: Option<&SavedProfile>, repository_id: i64) -> Opt
 /// Besides its bot's profile, a run rests on two people's word (the checks of
 /// [`check_launch`]): it works because the person who started it may write to
 /// the repository, and pushes with the bot's own access. Neither outlives the
-/// access.
+/// access. And the bot itself stops with its owner, whose key it spends.
 async fn withdrawn(
     db: &DatabaseConnection,
     run: &agent_run::Model,
@@ -1231,6 +1287,11 @@ async fn withdrawn(
 ) -> Result<Option<String>> {
     if let Some(reason) = withdrawn_by_profile(saved, run.repository_id) {
         return Ok(Some(reason.to_string()));
+    }
+    if let Some(bot) = bot {
+        if let Some(reason) = bot_standing(db, bot).await?.refusal() {
+            return Ok(Some(reason.to_string()));
+        }
     }
     let Some(repository) = rg_db::ops::repo_ops::find_by_id(db, run.repository_id).await? else {
         return Ok(None);
@@ -1285,10 +1346,10 @@ async fn stop_withdrawn(
     Ok(true)
 }
 
-/// End every active run that `user_id` started, or whose bot it is, and that
-/// may not go on without the access they had. For whoever takes access away, `by`,
-/// once that has committed; [`recover`] asks the same question, so a run is
-/// stopped even if this call never ran.
+/// End every active run that `user_id` started, or whose bot they are or own,
+/// and that may not go on without the access they had. For whoever takes access
+/// away, `by`, once that has committed; [`recover`] asks the same question, so
+/// a run is stopped even if this call never ran.
 ///
 /// A run that could not be stopped does not keep the others going, and is an
 /// error once all have been tried: whoever asks must not say that they ended.
@@ -1298,9 +1359,15 @@ pub async fn end_runs_without_access(
     by: Option<i64>,
 ) -> Result<()> {
     let pools = db.owned();
+    let their_bots: Vec<i64> = rg_db::ops::user_ops::list_bots_by_owner(pools.read(), user_id)
+        .await?
+        .into_iter()
+        .map(|bot| bot.id)
+        .collect();
     let mut failed = None;
     for run in rg_db::ops::agent_run_ops::active_runs(pools.read()).await? {
-        if run.triggered_by != user_id && run.bot_id != user_id {
+        if run.triggered_by != user_id && run.bot_id != user_id && !their_bots.contains(&run.bot_id)
+        {
             continue;
         }
         if let Err(error) = end_without_access(&pools, &run, by).await {
@@ -1497,13 +1564,28 @@ pub enum Outcome {
 /// - The job failed → `failed` with the tail of its log; the pipeline was
 ///   cancelled → `cancelled`.
 ///
+/// The token goes first: nothing works for the run any more, whatever it did. An
+/// error is for the caller's log. The run stays active, and [`recover`] asks
+/// again every minute. Only an outcome that stays unreadable for
+/// [`OUTCOME_WAIT_LIMIT`] ends the run without one, and only there.
+///
 /// `repo_root` is where the instance keeps its repositories.
 pub async fn pipeline_settled(
     db: &impl crate::db::DbPools,
     repo_root: &Path,
     pipeline_id: i64,
 ) -> Result<bool> {
-    let pools = db.owned();
+    settle(&db.owned(), repo_root, pipeline_id, false).await
+}
+
+/// [`pipeline_settled`], which with `may_give_up` ends a run whose outcome could
+/// not be read for [`OUTCOME_WAIT_LIMIT`].
+async fn settle(
+    pools: &crate::db::Db,
+    repo_root: &Path,
+    pipeline_id: i64,
+    may_give_up: bool,
+) -> Result<bool> {
     let read = pools.read();
     let Some((run, attempt)) =
         rg_db::ops::agent_run_ops::attempt_of_pipeline(read, pipeline_id).await?
@@ -1524,8 +1606,31 @@ pub async fn pipeline_settled(
     let Some(pipeline) = rg_db::ops::pipeline_ops::get_pipeline(read, pipeline_id).await? else {
         return Ok(false);
     };
-    let Some(outcome) = outcome_of(read, repo_root, &run, &pipeline).await? else {
-        return Ok(false);
+    if rg_db::ops::pipeline_ops::is_finished_pipeline_work(&pipeline.status) {
+        rg_db::contention::retry_transaction("revoke the token of an agent run", || {
+            crate::auth::access_token::revoke_for_agent_run_attempt(pools.write(), attempt.id)
+        })
+        .await?;
+    }
+    let outcome = match outcome_of(read, repo_root, &run, &pipeline).await {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return Ok(false),
+        Err(error) => {
+            let since = unreadable_since(pools, &attempt)
+                .await
+                .with_context(|| format!("after failing to read what a run did: {error:#}"))?;
+            let limit = chrono::Duration::from_std(OUTCOME_WAIT_LIMIT).unwrap_or_default();
+            if !may_give_up || Utc::now() - since < limit {
+                return Err(error.context("read what an agent run did"));
+            }
+            tracing::error!(
+                run_id = run.id,
+                pipeline_id,
+                error = %format!("{error:#}"),
+                "what an agent run did could not be read for too long; the run ends as failed"
+            );
+            never_read()
+        }
     };
     let (status, reason, message) = match outcome {
         Outcome::Succeeded { message } => ("succeeded", "finished".to_string(), message),
@@ -1541,13 +1646,61 @@ pub async fn pipeline_settled(
             "I stopped working on this: my run was cancelled.".to_string(),
         ),
     };
-    match end_run(&pools, run.id, status, &reason).await? {
+    match end_run(pools, run.id, status, &reason).await? {
         Some(ended) => {
-            after_end(&pools, ended, message).await;
+            after_end(pools, ended, message).await;
             Ok(true)
         }
         None => Ok(false),
     }
+}
+
+/// How long the server tries to find out what a run whose job is over did,
+/// counted from its first failure to, before the run ends `failed`
+/// (card_b81cd22a000b).
+pub const OUTCOME_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// When the outcome of `attempt`, whose job is over, could not be read for the
+/// first time: now, unless it is written down already. The attempt's own end is
+/// where it is kept, which a restart does not move; the end of the job says
+/// nothing, the server may have been down since.
+async fn unreadable_since(
+    pools: &crate::db::Db,
+    attempt: &agent_run_attempt::Model,
+) -> Result<chrono::DateTime<Utc>> {
+    if let Some(since) = attempt.finished_at {
+        return Ok(since);
+    }
+    let now = Utc::now();
+    rg_db::contention::retry_transaction("end an agent run's attempt", || async move {
+        agent_run_attempt::Entity::update_many()
+            .col_expr(
+                agent_run_attempt::Column::FinishedAt,
+                sea_orm::sea_query::Expr::value(now),
+            )
+            .filter(agent_run_attempt::Column::Id.eq(attempt.id))
+            .filter(agent_run_attempt::Column::FinishedAt.is_null())
+            .exec(pools.write())
+            .await
+            .context("db: end an agent run's attempt")
+    })
+    .await?;
+    Ok(now)
+}
+
+/// The outcome of a run that could not be read for [`OUTCOME_WAIT_LIMIT`]. The
+/// error stays in the server's log: everybody who may read the repository reads
+/// the reason, and the error can name a path on the server.
+fn never_read() -> Outcome {
+    let reason = format!(
+        "the job ended, and for {} minutes the server could not find out what it did; the \
+         server's log says why",
+        OUTCOME_WAIT_LIMIT.as_secs() / 60
+    );
+    let message = format!(
+        "I cannot tell how my run went: {reason}. Look at my branch before you start me again."
+    );
+    Outcome::Failed { reason, message }
 }
 
 /// [`pipeline_settled`]'s reading of `pipeline`; `None` while it is active.
@@ -1740,7 +1893,8 @@ fn no_runner_reason(labels: &[String]) -> String {
 /// End every active run whose pipeline settled without telling it — a job
 /// failed because its runner was lost (`rg_db::ops::pipeline_ops::fail_agent_run_jobs`),
 /// a pipeline cancelled behind the run's back — so its token goes now rather
-/// than at the next [`recover`] tick. Returns how many it ended.
+/// than at the next [`recover`] tick. Returns how many it ended; one that could
+/// not be ended does not hold up the others.
 pub async fn settle_runs_of_settled_pipelines(
     db: &impl crate::db::DbPools,
     repo_root: &Path,
@@ -1753,8 +1907,15 @@ pub async fn settle_runs_of_settled_pipelines(
             .into_iter()
             .last();
         if let Some(pipeline_id) = latest.and_then(|attempt| attempt.pipeline_id) {
-            if pipeline_settled(&pools, repo_root, pipeline_id).await? {
-                ended += 1;
+            match pipeline_settled(&pools, repo_root, pipeline_id).await {
+                Ok(true) => ended += 1,
+                Ok(false) => {}
+                Err(error) => tracing::error!(
+                    run_id = run.id,
+                    pipeline_id,
+                    error = %format!("{error:#}"),
+                    "an agent run's outcome could not be recorded; recovery will retry"
+                ),
             }
         }
     }
@@ -1772,14 +1933,19 @@ pub struct Recovered {
 
 /// Bring every agent run back to what its row says (card_b391e92474a0).
 ///
-/// - An active run that may not go on ends `cancelled`: its bot's profile no
-///   longer allows it, or its bot or the person who started it may no longer
+/// - An active run that may not go on ends `cancelled`: agents are switched
+///   off on this server, its bot's profile no longer allows it, its bot's
+///   owner is disabled, or its bot or the person who started it may no longer
 ///   write to the repository.
 /// - An active `queued` run, older than `min_age`, whose latest attempt no
 ///   pipeline carries is queued now: its assignment committed, and the request
 ///   that should have queued it did not get that far (a crash, a dropped
 ///   connection). A run already `running` that lost its pipeline ends
 ///   `failed`: restarting an agent halfway is not this pass's call.
+/// - An active run whose job is over is told its outcome, and ends `failed` once
+///   that could not be read for [`OUTCOME_WAIT_LIMIT`]. The first pass of a
+///   server, which is the one with a `min_age` of zero, gives up on none: what it
+///   needs may not be there yet.
 ///
 /// Safe to run beside live requests: queueing is conditional on the attempt
 /// naming no pipeline, in the pipeline's own transaction, and ending on the
@@ -1793,15 +1959,17 @@ pub async fn recover(
     let mut recovered = Recovered::default();
     let cutoff = Utc::now() - chrono::Duration::from_std(min_age).unwrap_or_default();
     for run in rg_db::ops::agent_run_ops::active_runs(pools.read()).await? {
-        match recover_run(&pools, launcher, &run, cutoff).await {
+        match recover_run(&pools, launcher, &run, cutoff, min_age.is_zero()).await {
             Ok(RunRecovery::Queued) => recovered.queued += 1,
             Ok(RunRecovery::Ended) => recovered.ended += 1,
             Ok(RunRecovery::Untouched) => {}
-            Err(error) => tracing::error!(
-                run_id = run.id,
-                error = %format!("{error:#}"),
-                "an agent run could not be recovered; the next tick tries again"
-            ),
+            Err(error) => {
+                tracing::error!(
+                    run_id = run.id,
+                    error = %format!("{error:#}"),
+                    "an agent run could not be recovered; the next tick tries again"
+                );
+            }
         }
     }
     Ok(recovered)
@@ -1818,6 +1986,7 @@ async fn recover_run(
     launcher: &AgentRunLauncher<'_>,
     run: &agent_run::Model,
     cutoff: chrono::DateTime<Utc>,
+    first_pass: bool,
 ) -> Result<RunRecovery> {
     let read = pools.read();
     let bot = rg_db::ops::user_ops::find_by_id(read, run.bot_id).await?;
@@ -1825,7 +1994,14 @@ async fn recover_run(
         Some(bot) => profile::get(read, bot).await?,
         None => None,
     };
-    if let Some(reason) = withdrawn(read, run, bot.as_ref(), saved.as_ref()).await? {
+    // The setting changes only with a restart, so the first pass of the new
+    // process is what stops the runs the old one left, waiting or at work.
+    let reason = if launcher.enabled {
+        withdrawn(read, run, bot.as_ref(), saved.as_ref()).await?
+    } else {
+        Some(SWITCHED_OFF.to_string())
+    };
+    if let Some(reason) = reason {
         return Ok(if stop_withdrawn(pools, run.id, &reason, None).await? {
             RunRecovery::Ended
         } else {
@@ -1845,7 +2021,7 @@ async fn recover_run(
     if let Some(pipeline_id) = attempt.pipeline_id {
         // Settled while nobody told the run (a cancel through the CI page, a
         // hook a restart cut off, a runner lost): its outcome is read now.
-        if pipeline_settled(pools, launcher.repo_root, pipeline_id).await? {
+        if settle(pools, launcher.repo_root, pipeline_id, !first_pass).await? {
             return Ok(RunRecovery::Ended);
         }
         // Queued, and no runner took its job (card_4e61d764c20c).

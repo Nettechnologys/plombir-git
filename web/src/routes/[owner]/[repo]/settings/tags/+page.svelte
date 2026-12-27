@@ -5,6 +5,7 @@
   import { createT } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -118,7 +119,7 @@
 <svelte:head><title>{t('settings.tag_protection.title')} · {owner}/{repo}</title></svelte:head>
 <div class="settings-page">
   <header><h1>{t('settings.tag_protection.title')}</h1><p>{t('settings.tag_protection.desc')} {#each withCode(t('settings.tag_protection.only_wildcard'), { wildcard: '*' }) as part}{#if part.code !== undefined}<code>{part.code}</code>{:else}{part.text}{/if}{/each}</p></header>
-  {#if error}<div class="message" role="alert">{error}</div>{/if}
+  {#if error}<ErrorBanner message={error} />{/if}
   <section><h2>{editingId === null ? t('settings.tag_protection.create_title') : t('settings.tag_protection.edit_title')}</h2><form onsubmit={save}>
     <label for="tag-pattern">{t('settings.tag_protection.pattern')} <span>{#each withCode(t('settings.tag_protection.pattern_hint'), { star: '*', question: '?', plus: '+' }) as part}{#if part.code !== undefined}<code>{part.code}</code>{:else}{part.text}{/if}{/each}</span></label>
     <input id="tag-pattern" bind:value={form.pattern} maxlength="255" placeholder="v*" readonly={editingId !== null} disabled={saving} required />
@@ -131,4 +132,4 @@
 
 <ConfirmModal {confirmer} />
 
-<style>.settings-page{max-width:880px}header,section{margin-bottom:28px}header p,article p,label span{color:var(--text-secondary)}form{display:grid;gap:9px}input{padding:8px 10px}.actions{display:flex;align-items:center;gap:8px}.message{color:var(--red);padding:12px;border:1px solid var(--border);border-radius:var(--radius)}.list{display:grid;gap:10px}article{display:flex;align-items:center;justify-content:space-between;padding:14px;border:1px solid var(--border);border-radius:var(--radius)}article p{margin:4px 0 0;font-size:13px}</style>
+<style>.settings-page{max-width:880px}header,section{margin-bottom:28px}header p,article p,label span{color:var(--text-secondary)}form{display:grid;gap:9px}input{padding:8px 10px}.actions{display:flex;align-items:center;gap:8px}.list{display:grid;gap:10px}article{display:flex;align-items:center;justify-content:space-between;padding:14px;border:1px solid var(--border);border-radius:var(--radius)}article p{margin:4px 0 0;font-size:13px}</style>

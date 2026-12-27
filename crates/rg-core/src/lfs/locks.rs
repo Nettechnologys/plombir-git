@@ -108,6 +108,16 @@ pub fn normalize_path(path: &str) -> Result<String> {
     Ok(path.to_string())
 }
 
+/// The most locks one repository has. Every push, web edit and merge compares
+/// its commits with all those of other people.
+pub const MAX_LOCKS_PER_REPOSITORY: i64 = 20_000;
+
+/// The most of them one person has, so that nobody takes the places of all.
+pub const MAX_LOCKS_PER_OWNER: i64 = 10_000;
+
+/// How many people a refusal names as those who hold the locks.
+const HOLDERS_NAMED: usize = 3;
+
 /// Refuse a `ref.name` longer than the column that records it.
 fn check_ref_name(ref_name: Option<&str>) -> Result<()> {
     crate::text_limits::check_optional("`ref.name`", ref_name, MAX_LOCK_REF_CHARS)
@@ -141,11 +151,54 @@ pub async fn create_lock(
 ) -> Result<CreateOutcome> {
     let path = normalize_path(path)?;
     check_ref_name(ref_name)?;
+    // Not in one transaction with the insert: that would not stop two at once from
+    // both taking the last place without a lock on the repository, and a few locks
+    // past the limit do no harm. The next one is refused.
+    if let Some(refusal) = no_place_for_a_lock(db, repo_id, owner_id).await? {
+        return match lfs_lock_ops::find_by_path(db, repo_id, &path).await? {
+            Some(held) => Ok(CreateOutcome::AlreadyLocked(view_one(db, held).await?)),
+            None => Err(crate::error::invalid_request(refusal)),
+        };
+    }
     let attempt = lfs_lock_ops::create(db, repo_id, &path, ref_name, owner_id, Utc::now()).await?;
     Ok(match attempt {
         LockAttempt::Created(lock) => CreateOutcome::Created(view_one(db, lock).await?),
         LockAttempt::Held(lock) => CreateOutcome::AlreadyLocked(view_one(db, lock).await?),
     })
+}
+
+/// Why `owner_id` gets no more locks in `repo_id`, if there is a reason, and whose
+/// the locks are.
+async fn no_place_for_a_lock(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    owner_id: i64,
+) -> Result<Option<String>> {
+    let mut held = lfs_lock_ops::count_by_owner(db, repo_id).await?;
+    let all: i64 = held.iter().map(|(_, locks)| locks).sum();
+    let own = held.iter().find(|(owner, _)| *owner == owner_id);
+    if own.is_some_and(|(_, locks)| *locks >= MAX_LOCKS_PER_OWNER) {
+        return Ok(Some(format!(
+            "you have {MAX_LOCKS_PER_OWNER} LFS locks in this repository, and one person has no \
+             more; unlock the files you are not editing"
+        )));
+    }
+    if all < MAX_LOCKS_PER_REPOSITORY {
+        return Ok(None);
+    }
+    held.sort_by_key(|(owner, locks)| (std::cmp::Reverse(*locks), *owner));
+    held.truncate(HOLDERS_NAMED);
+    let owners: Vec<i64> = held.iter().map(|(owner, _)| *owner).collect();
+    let names = owner_names(db, &owners).await?;
+    let holders: Vec<String> = held
+        .iter()
+        .filter_map(|(owner, locks)| Some(format!("{} ({locks})", names.get(owner)?)))
+        .collect();
+    Ok(Some(format!(
+        "this repository has {MAX_LOCKS_PER_REPOSITORY} LFS locks, and no more fit; most of them \
+         are held by {}. They or an administrator can unlock the files nobody is editing",
+        holders.join(", ")
+    )))
 }
 
 /// Which locks `GET /locks` asks for.
@@ -234,6 +287,26 @@ pub async fn held_by_others(
         .collect())
 }
 
+/// What a check of new commits against [`held_by_others`] means to the person
+/// who brings them: `409` for a path somebody else has locked, and the same when
+/// there were too many commits to know. `what` goes to the log with any other
+/// failure.
+pub(crate) fn refuse_changed_lock(
+    checked: Result<Option<rg_git::protocol::receive_pack::ForeignLock>>,
+    what: impl FnOnce() -> String,
+) -> Result<()> {
+    match checked {
+        Ok(None) => Ok(()),
+        Ok(Some(lock)) => Err(crate::error::conflict(lock.refusal())),
+        Err(error) => {
+            match error.downcast_ref::<rg_git::protocol::receive_pack::LockCheckTooLong>() {
+                Some(too_long) => Err(crate::error::conflict(too_long.to_string())),
+                None => Err(error.context(what())),
+            }
+        }
+    }
+}
+
 /// What `POST /locks/{id}/unlock` found.
 pub enum UnlockOutcome {
     Unlocked(LockView),
@@ -288,17 +361,22 @@ async fn view_one(db: &DatabaseConnection, lock: LfsLock) -> Result<LockView> {
         .expect("one lock in, one view out"))
 }
 
+async fn owner_names(db: &DatabaseConnection, owners: &[i64]) -> Result<HashMap<i64, String>> {
+    let owners = rg_db::ops::user_ops::find_by_ids(db, owners)
+        .await
+        .context("failed to read the owners of LFS locks")?;
+    Ok(owners
+        .into_iter()
+        .map(|user| (user.id, user.username))
+        .collect())
+}
+
 /// The API's view of `locks`, owner names read in one query.
 async fn view_all(db: &DatabaseConnection, locks: Vec<LfsLock>) -> Result<Vec<LockView>> {
     let mut owners: Vec<i64> = locks.iter().map(|lock| lock.owner_id).collect();
     owners.sort_unstable();
     owners.dedup();
-    let names: HashMap<i64, String> = rg_db::ops::user_ops::find_by_ids(db, &owners)
-        .await
-        .context("failed to read the owners of LFS locks")?
-        .into_iter()
-        .map(|user| (user.id, user.username))
-        .collect();
+    let names = owner_names(db, &owners).await?;
     Ok(locks
         .into_iter()
         .map(|lock| LockView {

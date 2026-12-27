@@ -18,9 +18,12 @@ use crate::AppState;
 /// account's rights, and deactivating the account has to revoke it. Resolving
 /// the owner here rather than at each call site is what makes that true for
 /// the REST middleware, git-over-HTTP and the registry's Basic auth at once.
+/// `agents_enabled` is the server's own setting: without it the token of an
+/// agent run resolves to nothing, like a revoked one.
 pub(crate) async fn resolve_pat(
     db: &DatabaseConnection,
     db_write: &DatabaseConnection,
+    agents_enabled: bool,
     token: &str,
 ) -> anyhow::Result<
     Option<(
@@ -40,6 +43,16 @@ pub(crate) async fn resolve_pat(
             return Ok(None); // expired
         }
     }
+    if rg_core::auth::access_token::is_switched_off(&tok, agents_enabled) {
+        tracing::warn!(
+            user_id = tok.user_id,
+            token_id = tok.id,
+            "rejecting the token of an agent run: agents are switched off on this server"
+        );
+        return Ok(None);
+    }
+    // `None` as well for a bot whose owner cannot act: it has no standing of
+    // its own (card_60a80311d512).
     let Some(owner) =
         rg_db::ops::user_ops::finalize_standing_credential_owner(db, tok.user_id).await?
     else {
@@ -50,17 +63,6 @@ pub(crate) async fn resolve_pat(
             user_id = tok.user_id,
             token_id = tok.id,
             "rejecting personal access token: account is disabled or gone"
-        );
-        return Ok(None);
-    }
-    // A bot answers to the person who owns it and has no standing of its own:
-    // disabling or retiring the owner has to stop the agent too, at every
-    // door this resolver serves (card_60a80311d512).
-    if !rg_core::user::bots::owner_is_usable(db, &owner).await? {
-        tracing::warn!(
-            user_id = tok.user_id,
-            token_id = tok.id,
-            "rejecting personal access token: the bot's owner is disabled or gone"
         );
         return Ok(None);
     }
@@ -261,15 +263,11 @@ pub(crate) async fn pat_auth_middleware(
             .into_response();
     }
 
-    // One budget per bot account, however many tokens or addresses it uses.
     // The MCP endpoint's own request is what counts for a tool call; the
     // in-process calls it makes on the agent's behalf are not counted again.
-    if grant.owner().is_bot() && mcp_call.is_none() {
-        let budget = format!("agent:{}", grant.owner().id);
-        if let Err(wait) = state.agent_rate_limiter.spend(&budget) {
-            let refusal = error::AppError::rate_limited(
-                "this agent account has exhausted its request budget; try again later",
-            );
+    if mcp_call.is_none() {
+        if let Err(wait) = spend_agent_request(&state, grant.owner()) {
+            let refusal = error::AppError::rate_limited(AGENT_BUDGET_SPENT);
             return crate::rate_limit::blocked(refusal.into_response(), wait);
         }
     }
@@ -277,6 +275,29 @@ pub(crate) async fn pat_auth_middleware(
     let context = grant.credential_context(mcp_call.map(|call| call.tool));
     req.extensions_mut().insert(grant);
     rg_core::auth::credential_context::scope(context, next.run(req)).await
+}
+
+/// What a bot is told, at whichever door, once its budget is spent.
+pub(crate) const AGENT_BUDGET_SPENT: &str =
+    "this agent account has exhausted its request budget; try again later";
+
+/// Count one request of `account` against the budget of a bot
+/// (`[rate_limit].agent_max`). `Err` is a refusal, and how long until the
+/// budget is whole again; a person has no such budget.
+///
+/// One budget per bot account, however many tokens, addresses or doors it uses,
+/// so whoever authenticates a request calls this once for it: the REST
+/// middleware, git-over-HTTP and the registry's token endpoint.
+pub(crate) fn spend_agent_request(
+    state: &AppState,
+    account: &rg_db::entities::user::Model,
+) -> Result<(), std::time::Duration> {
+    if !account.is_bot() {
+        return Ok(());
+    }
+    state
+        .agent_rate_limiter
+        .spend(&format!("agent:{}", account.id))
 }
 
 /// What [`pat_to_bearer_jwt`] hands the middleware: the JWT to put in front of
@@ -321,9 +342,10 @@ async fn pat_to_bearer_jwt(
                 grant: None,
             }));
         }
-        if let Some((pat, owner)) = resolve_pat(&state.db, &state.db_write, &cand)
-            .await
-            .map_err(error::AppError::from)?
+        if let Some((pat, owner)) =
+            resolve_pat(&state.db, &state.db_write, state.agents_enabled, &cand)
+                .await
+                .map_err(error::AppError::from)?
         {
             if let Some(scope) = required_scope
                 .filter(|scope| !rg_core::auth::pat_scope::has_scope(&pat.scopes, scope))
@@ -392,10 +414,8 @@ pub(crate) struct GitCredential {
 /// Git is not behind the REST PAT middleware, so a PAT's narrowing travels out
 /// of here with it and the git handlers apply it themselves.
 pub(crate) async fn extract_git_credential(
-    db: &DatabaseConnection,
-    db_write: &DatabaseConnection,
+    state: &AppState,
     headers: &axum::http::HeaderMap,
-    jwt_secret: &str,
 ) -> anyhow::Result<Option<GitCredential>> {
     let Some(auth_str) = headers
         .get(header::AUTHORIZATION)
@@ -425,10 +445,8 @@ pub(crate) async fn extract_git_credential(
         // Git clients carry the token in either the password (`user:token`) or
         // the username (`token:x-oauth-basic`) field — try both, JWT then PAT.
         return git_credential_from(
-            db,
-            db_write,
+            state,
             headers,
-            jwt_secret,
             [password, username]
                 .into_iter()
                 .filter(|candidate| !candidate.is_empty()),
@@ -437,7 +455,7 @@ pub(crate) async fn extract_git_credential(
     } else {
         Vec::new()
     };
-    git_credential_from(db, db_write, headers, jwt_secret, candidates.into_iter()).await
+    git_credential_from(state, headers, candidates.into_iter()).await
 }
 
 /// The first candidate that resolves, `None` when none was presented.
@@ -446,25 +464,25 @@ pub(crate) async fn extract_git_credential(
 /// git, and with [`DeadCredential`] when one of this server's own credentials
 /// was presented and resolved to nothing live.
 async fn git_credential_from<'a>(
-    db: &DatabaseConnection,
-    db_write: &DatabaseConnection,
+    state: &AppState,
     headers: &axum::http::HeaderMap,
-    jwt_secret: &str,
     candidates: impl Iterator<Item = &'a str>,
 ) -> anyhow::Result<Option<GitCredential>> {
     let mut dead = false;
     for candidate in candidates {
         // JWT session token first, then a PAT.
-        if let Some(claims) = rg_core::auth::jwt::validate_token(candidate, jwt_secret) {
+        if let Some(claims) = rg_core::auth::jwt::validate_token(candidate, &state.jwt_secret) {
             return Ok(claims.sub.parse().ok().map(|user_id| GitCredential {
                 user_id,
                 grant: None,
             }));
         }
-        if let Some((pat, owner)) = resolve_pat(db, db_write, candidate).await? {
+        if let Some((pat, owner)) =
+            resolve_pat(&state.db, &state.db_write, state.agents_enabled, candidate).await?
+        {
             if !rg_core::auth::pat_scope::has_scope(&pat.scopes, "repo") {
                 crate::agent_scope::record_scope_denial(
-                    db,
+                    &state.db,
                     &owner,
                     pat.id,
                     headers,
@@ -478,13 +496,13 @@ async fn git_credential_from<'a>(
                 return Err(anyhow::Error::new(RepoScopeMissing));
             }
             let user_id = pat.user_id;
-            let grant = crate::agent_scope::TokenGrant::load(db, pat, owner).await?;
+            let grant = crate::agent_scope::TokenGrant::load(&state.db, pat, owner).await?;
             return Ok(Some(GitCredential {
                 user_id,
                 grant: Some(grant),
             }));
         }
-        dead |= is_dead_own_credential(candidate, jwt_secret);
+        dead |= is_dead_own_credential(candidate, &state.jwt_secret);
     }
     if dead {
         return Err(anyhow::Error::new(DeadCredential));
@@ -607,7 +625,7 @@ mod tests {
         .await
         .expect("issue a token");
 
-        let (token, owner) = resolve_pat(&db, &db, &issued.raw)
+        let (token, owner) = resolve_pat(&db, &db, true, &issued.raw)
             .await
             .expect("resolve")
             .expect("the issued token authenticates");
@@ -616,7 +634,7 @@ mod tests {
         let mut altered = issued.raw.clone();
         let last = altered.pop().expect("a non-empty token");
         altered.push(if last == '0' { '1' } else { '0' });
-        assert!(resolve_pat(&db, &db, &altered)
+        assert!(resolve_pat(&db, &db, true, &altered)
             .await
             .expect("resolve")
             .is_none());
@@ -651,7 +669,7 @@ mod tests {
         let on_shared = record(&mut db);
         let on_write = record(&mut db_write);
 
-        resolve_pat(&db, &db_write, &raw)
+        resolve_pat(&db, &db_write, true, &raw)
             .await
             .expect("resolve")
             .expect("a valid PAT");
@@ -695,7 +713,7 @@ mod tests {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
 
-        let resolved = resolve_pat(&db, &db, &raw)
+        let resolved = resolve_pat(&db, &db, true, &raw)
             .await
             .expect("resolve valid PAT");
 
@@ -738,7 +756,7 @@ mod tests {
         .await
         .expect("arm PAT owner-finalization failure");
 
-        let error = resolve_pat(&db, &db, &raw)
+        let error = resolve_pat(&db, &db, true, &raw)
             .await
             .expect_err("owner-finalization failure became an invalid PAT");
         assert!(
@@ -773,7 +791,7 @@ mod tests {
             .expect("retire or delete the PAT owner");
 
             assert!(
-                resolve_pat(&db, &db, &raw)
+                resolve_pat(&db, &db, true, &raw)
                     .await
                     .expect("lifecycle loss is not a database failure")
                     .is_none(),
@@ -806,7 +824,7 @@ mod tests {
     #[tokio::test]
     async fn a_repeated_pat_request_writes_nothing() {
         let (db, raw, token_id) = pat_fixture().await;
-        resolve_pat(&db, &db, &raw)
+        resolve_pat(&db, &db, true, &raw)
             .await
             .expect("first use")
             .expect("first use resolves");
@@ -833,7 +851,7 @@ mod tests {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
 
-        let resolved = resolve_pat(&db, &db, &raw)
+        let resolved = resolve_pat(&db, &db, true, &raw)
             .await
             .expect("a repeated PAT request must not need a write");
         assert!(resolved.is_some(), "the repeated request was refused");

@@ -1,8 +1,13 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
+  import { page } from '$app/state';
+  import { untrack } from 'svelte';
   import { notifications, connectNotificationWebSocket, type NotificationRow } from '#lib/api/client.svelte';
   import { setUnreadCount } from '#lib/stores/unreadNotifications.svelte';
   import { getUser, isLoggedIn } from '#lib/stores/auth.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Pagination from '#lib/components/Pagination.svelte';
+  import { filterValue, leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
   import { createT, formatDateTime, formatTranslationFallback } from '#lib/i18n';
 
   const t = createT();
@@ -11,7 +16,11 @@
   let unreadCount = $state(0);
   let loading = $state(true);
   let loadError = $state('');
-  let filterUnread = $state(false);
+  // Marking failed: said above the list, which stays (card_896cba52136d).
+  let actionError = $state('');
+  let filterUnread = $derived(filterValue(page.url, 'unread', ['', '1']) === '1');
+  let currentPage = $derived(pageNumber(page.url));
+  let totalPages = $state<number | null>(null);
   let wsConnected = $state(false);
   let marking = $state(false);
   let loadGeneration = 0;
@@ -20,12 +29,18 @@
     generation: number;
     userId: number | undefined;
     unreadOnly: boolean;
+    page: number;
   }>;
 
   function ownsLoad(claim: LoadClaim): boolean {
     return claim.generation === loadGeneration
       && claim.userId === getUser()?.id
-      && claim.unreadOnly === filterUnread;
+      && claim.unreadOnly === filterUnread
+      && claim.page === currentPage;
+  }
+
+  function pageHref(number: number, unreadOnly = filterUnread): string {
+    return listHref('/notifications', number, { unread: unreadOnly ? '1' : undefined });
   }
 
   async function load() {
@@ -33,20 +48,24 @@
       generation: ++loadGeneration,
       userId: getUser()?.id,
       unreadOnly: filterUnread,
+      page: currentPage,
     };
     loading = true;
     loadError = '';
     try {
       const [listData, countData] = await Promise.all([
-        notifications.list(claim.userId, claim.unreadOnly),
+        notifications.list(claim.userId, claim.unreadOnly, claim.page),
         notifications.unreadCount(claim.userId),
       ]);
       if (!ownsLoad(claim)) return;
+      if (await leftForLastPage(claim.page, listData, pageHref)) return;
       notifs = listData.data;
+      totalPages = listData.pagination?.total_pages ?? 1;
       unreadCount = countData.unread_count || 0;
       setUnreadCount(unreadCount);
     } catch (e) {
       if (!ownsLoad(claim)) return;
+      totalPages = null;
       loadError = e instanceof Error ? e.message : t('errors.load_failed');
       console.error('Failed to load notifications:', e);
     } finally {
@@ -54,14 +73,20 @@
     }
   }
 
+  function markFailure(cause: unknown): string {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    return t('notifications.mark_failed', { reason });
+  }
+
   async function markRead(id: number) {
     if (marking) return;
     marking = true;
+    actionError = '';
     try {
       await notifications.markRead(id);
       await load();
     } catch (e) {
-      console.error('Failed to mark as read:', e);
+      actionError = markFailure(e);
     } finally {
       marking = false;
     }
@@ -70,12 +95,13 @@
   async function markAllRead() {
     if (marking) return;
     marking = true;
+    actionError = '';
     try {
       const userId = getUser()?.id;
       await notifications.markAllRead(userId);
       await load();
     } catch (e) {
-      console.error('Failed to mark all as read:', e);
+      actionError = markFailure(e);
     } finally {
       marking = false;
     }
@@ -104,7 +130,9 @@
         await notifications.markRead(notif.id);
         setUnreadCount(unreadCount - 1);
       } catch (e) {
-        console.error('Failed to mark as read:', e);
+        // The reader asked for the link; they still get it, and the row that
+        // stayed unread says why if they are still here.
+        actionError = markFailure(e);
       }
     }
     await goto(link);
@@ -143,7 +171,11 @@
     );
   }
 
-  void load();
+  $effect(() => {
+    void [filterUnread, currentPage];
+    untrack(() => void load());
+  });
+
   $effect(() => {
     if (!isLoggedIn()) {
       wsConnected = false;
@@ -171,7 +203,7 @@
         {wsConnected ? `🟢 ${t('nav.live')}` : `🔴 ${t('nav.offline')}`}
       </span>
       <label class="filter">
-        <input type="checkbox" bind:checked={filterUnread} onchange={load} />
+        <input type="checkbox" checked={filterUnread} onchange={(event) => goto(pageHref(1, event.currentTarget.checked), { reset: false })} />
         {t('notifications.unread_only')}
       </label>
       {#if unreadCount > 0}
@@ -182,10 +214,12 @@
     </div>
   </div>
 
+  {#if actionError}<ErrorBanner message={actionError} />{/if}
+
   {#if loading}
     <p>{t('common.loading')}</p>
   {:else if loadError}
-    <div class="error-banner" role="alert">{loadError}</div>
+    <ErrorBanner message={loadError} />
   {:else if notifs.length === 0}
     <div class="empty-state">
       <p>{t('notifications.empty')}</p>
@@ -231,6 +265,8 @@
       {/each}
     </div>
   {/if}
+
+  <Pagination page={currentPage} {totalPages} href={pageHref} label={t('notifications.title')} />
 </div>
 
 <style>
@@ -238,9 +274,9 @@
   h1 { color: var(--text-primary); margin: 0; }
   .actions { display: flex; align-items: center; gap: 1rem; }
   .ws-status { font-size: 0.8rem; color: var(--text-secondary); }
-  .ws-status.connected { color: #22c55e; }
+  .ws-status.connected { color: var(--green); }
   .filter { display: flex; align-items: center; gap: 0.3rem; color: var(--text-secondary); font-size: 0.9rem; cursor: pointer; }
-  .btn-sm { background: var(--accent); color: white; border: none; border-radius: 4px; padding: 0.4rem 0.8rem; cursor: pointer; font-size: 0.85rem; }
+  .btn-sm { background: var(--fill-accent); color: var(--on-fill); border: none; border-radius: 4px; padding: 0.4rem 0.8rem; cursor: pointer; font-size: 0.85rem; }
   .btn-xs { background: transparent; color: var(--accent); border: 1px solid var(--accent); border-radius: 4px; padding: 0.2rem 0.5rem; cursor: pointer; font-size: 0.75rem; }
   .empty-state { text-align: center; padding: 3rem; color: var(--text-secondary); }
   .hint { font-size: 0.85rem; color: var(--text-secondary); margin-top: 0.5rem; }

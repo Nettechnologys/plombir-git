@@ -90,8 +90,7 @@
     overflow-wrap: anywhere;
   }
   .state { color: var(--text-secondary); }
-  .state.success { color: var(--green); }
-  .state.failure, .state.error { color: var(--red); }
+  .state.failure{ color: var(--red); }
   .state.pending { color: var(--yellow); }
   .description, .unavailable { color: var(--text-secondary); }
   .unavailable { margin: 0; font-size: 13px; }

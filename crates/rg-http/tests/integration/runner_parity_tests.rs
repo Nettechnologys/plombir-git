@@ -381,8 +381,9 @@ impl Seeded {
     }
 }
 
-/// W5B-R2 over the runner's own routes: a runner that is stopped hands its job
-/// back, and the next run of the job shows what the first one had printed.
+/// W5B-R2 over the runner's own routes: a runner that is stopped hands the job
+/// it names back, and the next run of the job shows what the first one had
+/// printed.
 #[tokio::test]
 async fn a_job_an_external_runner_handed_back_keeps_the_log_it_had() {
     let (base, db) = spawn_test_app_with_db().await;
@@ -445,6 +446,7 @@ async fn a_job_an_external_runner_handed_back_keeps_the_log_it_had() {
             seeded.runner_id
         ))
         .bearer_auth(&seeded.runner_token)
+        .header("x-plombir-git-runner-jobs", format!("{job_id}/1"))
         .send()
         .await
         .unwrap();

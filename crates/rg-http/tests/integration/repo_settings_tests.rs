@@ -315,3 +315,189 @@ async fn repository_settings_are_editable_and_take_effect_where_they_are_read() 
     assert_eq!(status, 409, "{body}");
     assert!(repo_root.join("rs_owner/renamed.git").exists());
 }
+
+/// W12AA3-N3: what one request asks for is changed together or not at all. The
+/// description, the visibility and the branch used to be saved when the rename
+/// beside them was refused, and the branch when the rest was.
+#[tokio::test]
+async fn a_refused_change_of_settings_changes_none_of_them() {
+    use crate::common::fault::{fail_db_writes, spawn_test_app_for_fault_sweep, DbWrite};
+    use rg_db::entities::{audit_log, repository};
+    use sea_orm::EntityTrait as _;
+
+    let app = spawn_test_app_for_fault_sweep().await;
+    let (token, _) = register_full(&app.base, "together", "together@example.com").await;
+    let mut kept = Vec::new();
+    for (name, new_name) in [("called", Some("renamed")), ("unnamed", None)] {
+        let id = crate::common::create_initialised_repo(&app.base, &token, name).await;
+        let address = format!("{}/api/v1/repos/together/{name}", app.base);
+        let bare = app.repo_root.join(format!("together/{name}.git"));
+        git(&bare, &["branch", "dev", "HEAD"]);
+        let state = || async {
+            let row = repository::Entity::find_by_id(id)
+                .one(&app.db)
+                .await
+                .unwrap()
+                .unwrap();
+            let bare = app.repo_root.join(format!("together/{}.git", row.name));
+            let head = git(&bare, &["symbolic-ref", "--short", "HEAD"]);
+            (
+                row.name,
+                row.description,
+                row.is_private,
+                row.default_branch,
+                head,
+            )
+        };
+        let mut change = serde_json::json!({
+            "description": "changed", "is_private": true, "default_branch": "dev",
+        });
+        if let Some(new_name) = new_name {
+            change["name"] = new_name.into();
+        }
+        let before = state().await;
+        assert_ne!(before.3, "dev");
+
+        let refused = fail_db_writes(&app.db, "audit_log", DbWrite::Insert).await;
+        let (status, body) = api(
+            reqwest::Method::PATCH,
+            address.clone(),
+            Some(&token),
+            Some(change.clone()),
+        )
+        .await;
+        refused.clear().await;
+        if status != 500 || state().await != before {
+            kept.push(format!("{name}: {status}, {:?}", state().await));
+            continue;
+        }
+
+        let (status, body_now) =
+            api(reqwest::Method::PATCH, address, Some(&token), Some(change)).await;
+        assert_eq!(status, 200, "{body_now} after {body}");
+        assert_eq!(
+            state().await,
+            (
+                new_name.unwrap_or(name).to_string(),
+                Some("changed".to_string()),
+                true,
+                "dev".to_string(),
+                "dev".to_string()
+            )
+        );
+        assert_eq!(body_now["description"], "changed", "{body_now}");
+        assert_eq!(body_now["default_branch"], "dev", "{body_now}");
+    }
+    assert!(
+        kept.is_empty(),
+        "a refused change was made in part: {kept:?}"
+    );
+    let lines: Vec<_> = audit_log::Entity::find()
+        .all(&app.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|line| ["repo.visibility_change", "repo.rename"].contains(&line.action.as_str()))
+        .map(|line| (line.action, line.resource_name.unwrap()))
+        .collect();
+    let line = |action: &str, name: &str| (action.to_string(), name.to_string());
+    assert_eq!(
+        lines,
+        [
+            line("repo.visibility_change", "together/called"),
+            line("repo.rename", "together/renamed"),
+            line("repo.visibility_change", "together/unnamed"),
+        ]
+    );
+}
+
+/// The default branch is a name in the repository's directory and another in its
+/// row, so the directory has to stay where it is until both are written: whoever
+/// moves, deletes or imports into a repository is not joined by a change of it.
+#[tokio::test]
+async fn the_default_branch_is_not_changed_while_the_repository_is_moved() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (token, _) = register_full(&base, "stays", "stays@example.com").await;
+    let id = crate::common::create_initialised_repo(&base, &token, "work").await;
+    let bare = repo_root.join("stays/work.git");
+    git(&bare, &["branch", "dev", "HEAD"]);
+    let change = async |body: serde_json::Value| {
+        let address = format!("{base}/api/v1/repos/stays/work");
+        api(reqwest::Method::PATCH, address, Some(&token), Some(body)).await
+    };
+    let to_dev = serde_json::json!({ "default_branch": "dev" });
+
+    let moving = take(&repo_root, Subject::Repository(id)).await.unwrap();
+    let (status, body) = change(to_dev.clone()).await;
+    assert_eq!(status, 409, "{body}");
+    assert_ne!(git(&bare, &["symbolic-ref", "--short", "HEAD"]), "dev");
+    let (status, body) = change(serde_json::json!({ "description": "text" })).await;
+    assert_eq!(status, 200, "only the row is asked for that: {body}");
+    drop(moving);
+
+    let (status, body) = change(to_dev).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["default_branch"], "dev");
+    assert_eq!(git(&bare, &["symbolic-ref", "--short", "HEAD"]), "dev");
+}
+
+/// The same from the other side: a change of the default branch that has begun
+/// keeps a rename and a deletion out until it is done.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repository_whose_default_branch_changes_is_not_moved() {
+    let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (token, _) = register_full(&base, "changing", "changing@example.com").await;
+    let id = crate::common::create_initialised_repo(&base, &token, "work").await;
+    let bare = repo_root.join("changing/work.git");
+    git(&bare, &["branch", "dev", "HEAD"]);
+    let address = format!("{base}/api/v1/repos/changing/work");
+    let request = |method: reqwest::Method, body: Option<serde_json::Value>| {
+        let (address, token) = (address.clone(), token.clone());
+        async move { api(method, address, Some(&token), body).await }
+    };
+
+    // Another process that changes the default branch: the request waits for it.
+    let path = repo_root.join("changing/.work.git.default-branch.lock");
+    let other = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    other.lock().unwrap();
+    let path = path.canonicalize().unwrap();
+    let opened = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter(|file| {
+                let file = file.as_ref().unwrap().path();
+                std::fs::read_link(file).is_ok_and(|file| file == path)
+            })
+            .count()
+    };
+    let changing = tokio::spawn(request(
+        reqwest::Method::PATCH,
+        Some(serde_json::json!({ "default_branch": "dev" })),
+    ));
+    let started = std::time::Instant::now();
+    while opened() < 2 {
+        assert!(started.elapsed().as_secs() < 30, "the change has not begun");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let rename = serde_json::json!({ "name": "renamed" });
+    let (status, body) = request(reqwest::Method::PATCH, Some(rename)).await;
+    assert_eq!(status, 409, "a rename: {body}");
+    let (status, body) = request(reqwest::Method::DELETE, None).await;
+    assert_eq!(status, 409, "a deletion: {body}");
+
+    drop(other);
+    let (status, body) = changing.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(git(&bare, &["symbolic-ref", "--short", "HEAD"]), "dev");
+    let row = rg_db::ops::repo_ops::find_by_id(&db, id).await.unwrap();
+    assert_eq!(row.unwrap().default_branch, "dev");
+}

@@ -55,10 +55,6 @@
     text-decoration: none;
     transition: background-color 0.15s, border-color 0.15s;
   }
-  .btn:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
   .btn:disabled {
     opacity: 0.6;
     cursor: not-allowed;
@@ -69,11 +65,11 @@
   .btn-lg { padding: 8px 16px; font-size: 14px; }
 
   .btn-primary {
-    background: var(--green-dim);
-    border: 1px solid var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    border: 1px solid var(--fill-green);
+    color: var(--on-fill);
   }
-  .btn-primary:hover:not(:disabled) { background: var(--green); border-color: var(--green); }
+  .btn-primary:hover:not(:disabled) { background: var(--fill-green-hover); border-color: var(--fill-green-hover); }
 
   .btn-outline {
     background: var(--bg-secondary);
@@ -90,9 +86,9 @@
   .btn-ghost:hover:not(:disabled) { background: var(--bg-hover); }
 
   .btn-danger {
-    background: var(--red-dim);
-    border: 1px solid var(--red-dim);
-    color: #fff;
+    background: var(--fill-red);
+    border: 1px solid var(--fill-red);
+    color: var(--on-fill);
   }
-  .btn-danger:hover:not(:disabled) { background: var(--red); border-color: var(--red); }
+  .btn-danger:hover:not(:disabled) { background: var(--fill-red-hover); border-color: var(--fill-red-hover); }
 </style>

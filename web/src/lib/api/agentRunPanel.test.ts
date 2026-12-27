@@ -338,7 +338,7 @@ describe('the bot owner’s page of runs', () => {
 		const container = await openRuns();
 		await click(element(container, '[data-run="11"] .cancel-run'));
 		await settle();
-		expect(element(container, '.error-box').textContent).toContain('already ended');
+		expect(element(container, '.error-banner').textContent).toContain('already ended');
 		expect(element(container, '[data-run="11"]').textContent).toContain('Running');
 	});
 
@@ -351,7 +351,7 @@ describe('the bot owner’s page of runs', () => {
 	it('shows the error of a bot that is not the caller’s', async () => {
 		agentRuns.forBot.mockRejectedValue(new ApiError('bot not found', 404));
 		const container = await openRuns();
-		expect(element(container, '.error-box').textContent).toContain('bot not found');
+		expect(element(container, '.error-banner').textContent).toContain('bot not found');
 	});
 });
 

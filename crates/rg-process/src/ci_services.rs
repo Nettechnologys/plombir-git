@@ -39,11 +39,13 @@ use std::ffi::{OsStr, OsString};
 use std::time::Duration;
 
 /// Labels every service container and network carries: the job container they
-/// belong to, and the process that started them, with the boot and the PID
-/// namespace its number counts in — what `sweep_orphans` reads to tell a dead
-/// runner's leftovers from a live one's.
+/// belong to, and the process that started them, with the machine, its boot and
+/// the PID namespace its number counts in — what `sweep_orphans` reads to tell a
+/// dead runner's leftovers from a live one's.
 pub(crate) const OWNER_LABEL: &str = "plombir-git.service-of";
 const HOST_LABEL: &str = "plombir-git.service-host";
+/// The id of the machine, where it has one: a host name may be another's too.
+const MACHINE_LABEL: &str = "plombir-git.service-machine";
 const BOOT_LABEL: &str = "plombir-git.service-boot";
 const PID_LABEL: &str = "plombir-git.service-pid";
 const PID_NAMESPACE_LABEL: &str = "plombir-git.service-pid-namespace";
@@ -398,6 +400,11 @@ impl Drop for StartedServices {
     }
 }
 
+/// Removes the containers named after it, running or not, and the volumes
+/// without a name that Docker made for the `VOLUME`s of their images. A volume
+/// with a name stays.
+pub const REMOVE_CONTAINERS: [&str; 3] = ["rm", "-f", "-v"];
+
 /// Remove the services of the job whose container is `owner`, and their
 /// network, whatever state the job is in. Never fails: what it cannot remove is
 /// logged, and `sweep_orphans` takes it later.
@@ -409,7 +416,7 @@ pub async fn remove_services_of(program: &OsStr, owner: &str) {
         .unwrap_or_default();
     if !containers.is_empty() {
         let mut command = cli(program);
-        command.args(["rm", "-f"]).args(&containers);
+        command.args(REMOVE_CONTAINERS).args(&containers);
         if bounded(&mut command).await.is_none() {
             tracing::warn!(owner, "failed to remove a job's service containers");
         }
@@ -471,7 +478,7 @@ pub async fn remove_everything_of(
             }
             return Ok(());
         }
-        let mut remove = vec!["rm", "-f"];
+        let mut remove = REMOVE_CONTAINERS.to_vec();
         remove.extend(left.iter().map(String::as_str));
         // What it says is not the answer, the next listing is.
         if let Err(error) = run_docker(program, &remove).await {
@@ -489,18 +496,51 @@ pub async fn remove_everything_of(
 pub struct DaemonIdentity {
     /// The ID a Docker daemon keeps across restarts. Podman gives none.
     id: Option<String>,
-    /// Where one without an ID is reached, and from which machine: the same
-    /// socket path is another daemon on another host.
+    /// Where one without an ID is reached.
     address: Option<String>,
+    /// From which machine: the same socket path is another daemon on another one.
+    /// A record of an earlier version has none here.
+    #[serde(default)]
+    machine: Option<Machine>,
+}
+
+/// The machine a daemon without an ID is reached from.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Machine {
+    host: String,
+    /// `/etc/machine-id`, where there is one.
+    id: Option<String>,
+    boot: String,
+}
+
+impl Machine {
+    /// Whether `other` is shown to be this machine: a host name is no proof, for
+    /// two may have one. An ID is, and it outlives the boot. Where one of the two
+    /// has none, the boot shows it; containers of one host share that, so it does
+    /// not make two IDs one.
+    fn is_shown_to_be(&self, other: &Self) -> bool {
+        let same = match (&self.id, &other.id) {
+            (Some(id), Some(theirs)) => id == theirs,
+            _ => self.boot == other.boot,
+        };
+        same && self.host == other.host
+    }
 }
 
 impl DaemonIdentity {
     /// Whether `other` is shown to be the same daemon. One that gave neither an
-    /// ID nor an address is not shown to be any.
+    /// ID nor an address, or whose machine is not known, is not shown to be any.
     pub fn is_shown_to_be(&self, other: &Self) -> bool {
         match (&self.id, &other.id) {
             (Some(id), Some(theirs)) => id == theirs,
-            (None, None) => self.address.is_some() && self.address == other.address,
+            (None, None) => {
+                let same_machine = self
+                    .machine
+                    .as_ref()
+                    .zip(other.machine.as_ref())
+                    .is_some_and(|(ours, theirs)| ours.is_shown_to_be(theirs));
+                same_machine && self.address.is_some() && self.address == other.address
+            }
             _ => false,
         }
     }
@@ -508,10 +548,18 @@ impl DaemonIdentity {
 
 impl std::fmt::Display for DaemonIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match (&self.id, &self.address) {
-            (Some(id), _) => write!(f, "the Docker daemon {id}"),
-            (None, Some(address)) => write!(f, "the Docker daemon at {address}"),
-            (None, None) => f.write_str("a Docker daemon that gives no ID and no address"),
+        // The ID of the machine stays out: anyone who reads the job's log reads this.
+        match (&self.id, &self.address, &self.machine) {
+            (Some(id), ..) => write!(f, "the Docker daemon {id}"),
+            (None, Some(address), Some(machine)) => {
+                write!(f, "the Docker daemon at {address} on {}", machine.host)?;
+                if machine.id.is_none() {
+                    f.write_str(", a machine without /etc/machine-id")?;
+                }
+                Ok(())
+            }
+            (None, Some(address), None) => write!(f, "the Docker daemon at {address}"),
+            (None, None, _) => f.write_str("a Docker daemon that gives no ID and no address"),
         }
     }
 }
@@ -523,15 +571,28 @@ pub async fn identify_daemon(program: &OsStr) -> Result<DaemonIdentity, String> 
         // Either there is no daemon, or its `info` has no such field.
         Err(_) => run_docker(program, &["info"]).await.map(|_| None)?,
     };
-    let address = match id {
+    let reached = match id {
         Some(_) => None,
-        None => daemon_address(program).await,
+        None => daemon_address(program).await.zip(Starter::this_process()),
     };
-    Ok(DaemonIdentity { id, address })
+    let (address, machine) = reached
+        .map(|(address, starter)| {
+            let machine = Machine {
+                host: starter.host,
+                id: starter.machine,
+                boot: starter.boot,
+            };
+            (address, machine)
+        })
+        .unzip();
+    Ok(DaemonIdentity {
+        id,
+        address,
+        machine,
+    })
 }
 
-/// Where `program` reaches its daemon, as seen from this machine. Nothing when
-/// either of the two cannot be told.
+/// Where `program` reaches its daemon.
 async fn daemon_address(program: &OsStr) -> Option<String> {
     let usable = |address: &str| {
         let address = address.trim();
@@ -544,14 +605,12 @@ async fn daemon_address(program: &OsStr) -> Option<String> {
         "--format",
         "{{.Endpoints.docker.Host}}",
     ];
-    let address = match run_docker(program, &context).await {
+    match run_docker(program, &context).await {
         Ok(address) => usable(&address),
         Err(_) => std::env::var("DOCKER_HOST")
             .ok()
             .and_then(|address| usable(&address)),
-    }?;
-    let host = Starter::this_process()?.host;
-    Some(format!("{address} on {host}"))
+    }
 }
 
 async fn remove_network(program: &OsStr, owner: &str) {
@@ -600,7 +659,7 @@ fn remove_services_of_blocking(program: &OsStr, owner: &str) {
         .map(|stdout| stdout.split_whitespace().map(str::to_string).collect())
         .unwrap_or_default();
     if !containers.is_empty() {
-        let mut args = vec!["rm", "-f"];
+        let mut args = REMOVE_CONTAINERS.to_vec();
         args.extend(containers.iter().map(String::as_str));
         if run(&args).is_none() {
             tracing::warn!(owner, "failed to remove a dropped job's service containers");
@@ -738,6 +797,8 @@ pub(crate) async fn docker_text(program: &OsStr, args: &[&str]) -> String {
 /// Who is starting services: this machine, this boot, this process.
 struct Starter {
     host: String,
+    /// What tells this machine from another of its name, and outlives a reboot.
+    machine: Option<String>,
     boot: String,
     /// Where `pid` counts: another container has processes of the same numbers.
     pid_namespace: String,
@@ -756,6 +817,9 @@ impl Starter {
         };
         Some(Self {
             host: read("/proc/sys/kernel/hostname")?,
+            // A container has none of its own unless its host's is mounted in.
+            machine: read("/etc/machine-id")
+                .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())),
             boot: read("/proc/sys/kernel/random/boot_id")?,
             pid_namespace: std::fs::read_link("/proc/self/ns/pid")
                 .ok()?
@@ -770,14 +834,16 @@ impl Starter {
     /// machine, and either in an earlier boot or by a process of this PID
     /// namespace that no longer runs. A label naming another machine — a daemon
     /// several hosts share — is never this sweep's to judge, and neither is a
-    /// process of another namespace, which this one cannot see. A container an
-    /// older version started names no namespace, so until the next boot it stays.
+    /// process of another namespace, which this one cannot see. Another boot is an
+    /// earlier one only of the same machine; of a machine that is not named, on
+    /// either side, it may be a neighbour's of the same host name. So what an older
+    /// version started, naming no namespace and no machine, stays.
     fn is_gone(&self, labels: &StarterLabels<'_>) -> bool {
         if labels.host != self.host {
             return false;
         }
         if labels.boot != self.boot {
-            return true;
+            return self.machine.as_deref() == Some(labels.machine);
         }
         if labels.pid_namespace != self.pid_namespace {
             return false;
@@ -789,6 +855,7 @@ impl Starter {
     }
 
     fn labels(&self) -> Vec<String> {
+        let machine = self.machine.clone().map(|id| (MACHINE_LABEL, id));
         [
             (HOST_LABEL, self.host.clone()),
             (BOOT_LABEL, self.boot.clone()),
@@ -796,6 +863,7 @@ impl Starter {
             (PID_LABEL, self.pid.to_string()),
         ]
         .into_iter()
+        .chain(machine)
         .flat_map(|(label, value)| ["--label".to_string(), format!("{label}={value}")])
         .collect()
     }
@@ -804,6 +872,8 @@ impl Starter {
 /// What the labels of a container or a network say about who started it.
 struct StarterLabels<'a> {
     host: &'a str,
+    /// Empty where the container names none.
+    machine: &'a str,
     boot: &'a str,
     pid_namespace: &'a str,
     pid: &'a str,
@@ -820,7 +890,8 @@ struct Listed<'a> {
 impl<'a> Listed<'a> {
     fn read(line: &'a str) -> Option<Self> {
         let fields: Vec<&str> = line.split('\t').collect();
-        let [name, owner, steps, host, boot, pid_namespace, pid] = fields.as_slice() else {
+        let [name, owner, steps, host, machine, boot, pid_namespace, pid] = fields.as_slice()
+        else {
             return None;
         };
         Some(Self {
@@ -829,6 +900,7 @@ impl<'a> Listed<'a> {
             steps,
             starter: StarterLabels {
                 host,
+                machine,
                 boot,
                 pid_namespace,
                 pid,
@@ -870,13 +942,14 @@ struct Leftovers {
 }
 
 /// The `--format` of a sweep listing: name, then `OWNER_LABEL`, `STEPS_LABEL`,
-/// host, boot, PID namespace and pid, tab-separated. `name_field` is `.Names` for
-/// `docker ps` and `.Name` for `docker network ls`, which has no `.Names` and
-/// refuses a template that asks for it.
+/// host, machine, boot, PID namespace and pid, tab-separated. `name_field` is
+/// `.Names` for `docker ps` and `.Name` for `docker network ls`, which has no
+/// `.Names` and refuses a template that asks for it.
 fn sweep_format(name_field: &str) -> String {
     format!(
         "{{{{{name_field}}}}}\t{{{{.Label \"{OWNER_LABEL}\"}}}}\t{{{{.Label \"{STEPS_LABEL}\"}}}}\t\
-         {{{{.Label \"{HOST_LABEL}\"}}}}\t{{{{.Label \"{BOOT_LABEL}\"}}}}\t\
+         {{{{.Label \"{HOST_LABEL}\"}}}}\t{{{{.Label \"{MACHINE_LABEL}\"}}}}\t\
+         {{{{.Label \"{BOOT_LABEL}\"}}}}\t\
          {{{{.Label \"{PID_NAMESPACE_LABEL}\"}}}}\t{{{{.Label \"{PID_LABEL}\"}}}}"
     )
 }
@@ -966,7 +1039,7 @@ pub async fn sweep_orphans(program: &OsStr) {
             container = name,
             "removing the container of a job whose runner is gone"
         );
-        if bounded(cli(program).args(["rm", "-f", name]))
+        if bounded(cli(program).args(REMOVE_CONTAINERS).arg(name))
             .await
             .is_none()
         {
@@ -1525,6 +1598,7 @@ mod tests {
     fn a_leftover_is_judged_only_on_the_machine_that_started_it() {
         let starter = Starter {
             host: "runner-a".into(),
+            machine: Some("machine-a".into()),
             boot: "boot-1".into(),
             pid_namespace: "pid:[1]".into(),
             pid: std::process::id(),
@@ -1533,6 +1607,7 @@ mod tests {
         let is_gone = |host, boot, pid_namespace, pid| {
             starter.is_gone(&StarterLabels {
                 host,
+                machine: "machine-a",
                 boot,
                 pid_namespace,
                 pid,
@@ -1564,12 +1639,31 @@ mod tests {
             "an older version's, which names no namespace"
         );
         assert!(!is_gone("runner-a", "boot-1", here, "garbage"));
+
+        let unnamed = Starter {
+            machine: None,
+            ..starter
+        };
+        let of_an_earlier_boot = |machine| StarterLabels {
+            host: "runner-a",
+            machine,
+            boot: "boot-0",
+            pid_namespace: here,
+            pid: dead,
+        };
+        for machine in ["", "machine-a"] {
+            assert!(
+                !unnamed.is_gone(&of_an_earlier_boot(machine)),
+                "a machine without an id cannot tell whose boot {machine:?} had"
+            );
+        }
     }
 
     #[test]
     fn a_dead_runners_steps_container_is_swept_and_a_live_or_foreign_one_is_not() {
         let starter = Starter {
             host: "runner-a".into(),
+            machine: Some("machine-a".into()),
             boot: "boot-1".into(),
             pid_namespace: "pid:[1]".into(),
             pid: std::process::id(),
@@ -1577,15 +1671,16 @@ mod tests {
         let me = std::process::id().to_string();
         let dead = "4294967295";
         let ps = [
-            format!("job-dead\t\tjob-dead\trunner-a\tboot-1\tpid:[1]\t{dead}"),
-            format!("job-live\t\tjob-live\trunner-a\tboot-1\tpid:[1]\t{me}"),
-            format!("job-foreign\t\tjob-foreign\trunner-b\tboot-1\tpid:[1]\t{dead}"),
-            format!("job-rebooted\t\tjob-rebooted\trunner-a\tboot-0\tpid:[1]\t{me}"),
-            format!("job-dead-svc-db\tjob-dead\t\trunner-a\tboot-1\tpid:[1]\t{dead}"),
-            format!("job-live-svc-db\tjob-live\t\trunner-a\tboot-1\tpid:[1]\t{me}"),
+            format!("job-dead\t\tjob-dead\trunner-a\tmachine-a\tboot-1\tpid:[1]\t{dead}"),
+            format!("job-live\t\tjob-live\trunner-a\tmachine-a\tboot-1\tpid:[1]\t{me}"),
+            format!("job-foreign\t\tjob-foreign\trunner-b\tmachine-b\tboot-1\tpid:[1]\t{dead}"),
+            format!("job-rebooted\t\tjob-rebooted\trunner-a\tmachine-a\tboot-0\tpid:[1]\t{me}"),
+            format!("job-dead-svc-db\tjob-dead\t\trunner-a\tmachine-a\tboot-1\tpid:[1]\t{dead}"),
+            format!("job-live-svc-db\tjob-live\t\trunner-a\tmachine-a\tboot-1\tpid:[1]\t{me}"),
         ]
         .join("\n");
-        let networks = format!("job-gone-net\tjob-gone\t\trunner-a\tboot-0\tpid:[1]\t{me}");
+        let networks =
+            format!("job-gone-net\tjob-gone\t\trunner-a\tmachine-a\tboot-0\tpid:[1]\t{me}");
         let found = leftovers(&starter, &[ps, networks]);
         assert_eq!(
             found.steps.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1605,14 +1700,15 @@ mod tests {
     fn a_script_container_is_swept_only_by_whom_it_belongs_to() {
         let starter = Starter {
             host: "runner-a".into(),
+            machine: Some("machine-a".into()),
             boot: "boot-1".into(),
             pid_namespace: "pid:[1]".into(),
             pid: std::process::id(),
         };
         let listing = format!(
-            "job-dead\t\t\trunner-a\tboot-1\tpid:[1]\t4294967295\n\
-             job-live\t\t\trunner-a\tboot-1\tpid:[1]\t{}\n\
-             job-foreign\t\t\trunner-b\tboot-1\tpid:[1]\t4294967295\n",
+            "job-dead\t\t\trunner-a\tmachine-a\tboot-1\tpid:[1]\t4294967295\n\
+             job-live\t\t\trunner-a\tmachine-a\tboot-1\tpid:[1]\t{}\n\
+             job-foreign\t\t\trunner-b\tmachine-b\tboot-1\tpid:[1]\t4294967295\n",
             std::process::id()
         );
         assert_eq!(left_unstarted(&starter, &listing), ["job-dead"]);
@@ -1698,6 +1794,61 @@ esac
         );
     }
 
+    /// W10C-N2: two machines of one name on one daemon have two boot ids, and the
+    /// runner that started took the live job of the other for one that had not
+    /// outlived a reboot. Only its own machine's earlier boot says that.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_runner_on_another_machine_of_this_name_is_not_taken_for_rebooted() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("docker");
+        std::fs::write(&program, LABELLED_CONTAINERS).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let containers = root.path().join("containers");
+        std::fs::create_dir(&containers).unwrap();
+        // As this process starts it, but in another boot.
+        let start = |name: &str, machine: Option<&str>| {
+            let mut labels: Vec<String> = steps_container_labels(name)
+                .into_iter()
+                .filter(|argument| argument != "--label")
+                .map(|label| match label.split_once('=') {
+                    Some((BOOT_LABEL, _)) => format!("{BOOT_LABEL}=another-boot"),
+                    _ => label,
+                })
+                .collect();
+            if let Some(machine) = machine {
+                labels.retain(|label| !label.starts_with(MACHINE_LABEL));
+                labels.push(format!("{MACHINE_LABEL}={machine}"));
+            }
+            std::fs::write(containers.join(name), labels.join("\n")).unwrap();
+        };
+        start("job-rebooted", None);
+        start("job-neighbour", Some("0123456789abcdef0123456789abcdef"));
+        start("job-unnamed", Some(""));
+
+        sweep_orphans(program.as_os_str()).await;
+
+        for (name, whose) in [
+            ("job-neighbour", "of another machine"),
+            ("job-unnamed", "of a machine that is not named"),
+        ] {
+            assert!(
+                containers.join(name).exists(),
+                "the container {whose} was removed as one of an earlier boot"
+            );
+        }
+        // A machine without an id cannot tell its own earlier boot either.
+        let named =
+            std::fs::read_to_string("/etc/machine-id").is_ok_and(|id| id.trim().len() == 32);
+        assert_eq!(
+            containers.join("job-rebooted").exists(),
+            !named,
+            "this machine's own container of an earlier boot"
+        );
+    }
+
     /// W10C-N3: a runner killed between `docker network create` and its first
     /// container leaves the network alone, and so does one whose containers were
     /// gone before anybody looked.
@@ -1739,21 +1890,61 @@ exit 0
     /// W5B-RR3: what a daemon says decides whether it can answer for a
     /// container, and one that says nothing cannot.
     #[test]
-    fn a_daemon_without_an_id_is_known_by_its_address() {
-        let daemon = |id: Option<&str>, address: Option<&str>| DaemonIdentity {
-            id: id.map(str::to_string),
-            address: address.map(str::to_string),
+    fn a_daemon_without_an_id_is_known_by_its_address_and_machine() {
+        let docker = |id: &str| DaemonIdentity {
+            id: Some(id.to_string()),
+            address: None,
+            machine: None,
         };
-        let docker = daemon(Some("a"), None);
-        assert!(docker.is_shown_to_be(&docker));
-        assert!(!docker.is_shown_to_be(&daemon(Some("b"), None)));
-        let podman = daemon(None, Some("unix:///podman.sock on host-a"));
-        assert!(podman.is_shown_to_be(&podman));
-        assert!(!podman.is_shown_to_be(&daemon(None, Some("unix:///podman.sock on host-b"))));
-        assert!(!podman.is_shown_to_be(&docker));
-        let nameless = daemon(None, None);
+        let podman = |address: &str, machine: Option<(&str, Option<&str>, &str)>| DaemonIdentity {
+            id: None,
+            address: Some(address.to_string()),
+            machine: machine.map(|(host, id, boot)| Machine {
+                host: host.to_string(),
+                id: id.map(str::to_string),
+                boot: boot.to_string(),
+            }),
+        };
+        const SOCKET: &str = "unix:///podman.sock";
+        assert!(docker("a").is_shown_to_be(&docker("a")));
+        assert!(!docker("a").is_shown_to_be(&docker("b")));
+        let ours = podman(SOCKET, Some(("host", Some("m-1"), "boot-1")));
+        for (theirs, same, what) in [
+            (Some(("host", Some("m-1"), "boot-1")), true, "itself"),
+            (
+                Some(("host", Some("m-1"), "boot-2")),
+                true,
+                "after a reboot",
+            ),
+            (Some(("host", None, "boot-1")), true, "in one boot"),
+            (Some(("host", Some("m-2"), "boot-2")), false, "a neighbour"),
+            (
+                Some(("host", Some("m-2"), "boot-1")),
+                false,
+                "a container of the same host with an ID of its own",
+            ),
+            (Some(("host", None, "boot-2")), false, "one without an ID"),
+            (
+                Some(("other", Some("m-1"), "boot-1")),
+                false,
+                "another name",
+            ),
+            (None, false, "an earlier version"),
+        ] {
+            assert_eq!(podman(SOCKET, theirs).is_shown_to_be(&ours), same, "{what}");
+        }
+        let unnamed = |boot| podman(SOCKET, Some(("host", None, boot)));
+        assert!(!unnamed("boot-1").is_shown_to_be(&unnamed("boot-2")));
+        let elsewhere = podman("unix:///b.sock", Some(("host", Some("m-1"), "boot-1")));
+        assert!(!ours.is_shown_to_be(&elsewhere));
+        assert!(!ours.is_shown_to_be(&docker("a")));
+        let nameless = DaemonIdentity {
+            id: None,
+            address: None,
+            machine: None,
+        };
         assert!(!nameless.is_shown_to_be(&nameless));
-        assert!(!nameless.is_shown_to_be(&podman));
+        assert!(!nameless.is_shown_to_be(&ours));
     }
 
     #[test]
@@ -1762,7 +1953,7 @@ exit 0
         // `.Names`, which left every orphaned network unlisted.
         assert!(sweep_format(".Name").starts_with("{{.Name}}\t"));
         assert!(sweep_format(".Names").starts_with("{{.Names}}\t"));
-        assert_eq!(sweep_format(".Name").split('\t').count(), 7);
+        assert_eq!(sweep_format(".Name").split('\t').count(), 8);
     }
 
     /// The sweep on a real daemon: a dead process's steps container and its

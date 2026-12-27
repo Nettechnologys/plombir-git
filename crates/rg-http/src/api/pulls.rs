@@ -15,14 +15,14 @@ use crate::error::AppError;
 use crate::pagination::{PaginatedResponse, PaginationParams};
 use crate::AppState;
 
-/// Every path a pull request changes, those too that its diff does not list.
+/// The paths a pull request changes, those too that its diff does not list.
 async fn changed_paths_of(
     state: &AppState,
     repo_path: &std::path::Path,
     owner: &str,
     repo: &str,
     number: i64,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<rg_core::pull_request::ChangedPaths> {
     let diff =
         rg_core::pull_request::compute_diff(&state.db, &state.repo_root, owner, repo, number)
             .await?;
@@ -30,11 +30,14 @@ async fn changed_paths_of(
         return rg_core::pull_request::changed_paths(repo_path, &diff.base_sha, &diff.head_sha)
             .await;
     }
-    Ok(diff
-        .files_changed
-        .into_iter()
-        .map(|file| file.path)
-        .collect())
+    Ok(rg_core::pull_request::ChangedPaths {
+        paths: diff
+            .files_changed
+            .into_iter()
+            .map(|file| file.path)
+            .collect(),
+        complete: true,
+    })
 }
 
 /// Run the post-push hooks for the base-branch move a merge just made.

@@ -257,8 +257,9 @@ async fn staged_credentials_cannot_survive_revocation_or_switch_basic_identity()
                             if change == "scope" {
                                 row.scopes = Set("user".to_string());
                             } else if change == "expired" {
-                                row.expires_at =
-                                    Set(Some(chrono::Utc::now() - chrono::Duration::minutes(1)));
+                                row.expires_at = Set(Some(
+                                    (chrono::Utc::now() - chrono::Duration::minutes(1)).into(),
+                                ));
                             } else {
                                 row.repo_restricted = Set(true);
                             }
@@ -378,6 +379,28 @@ async fn staged_push_uses_the_branch_protection_installed_during_upload() {
             assert_ne!(fixture.refs(), before, "control push must actually land");
         }
     }
+}
+
+/// Over HTTP a push is received whole before anything of the repository is
+/// touched: a client that sends slowly, or stops, keeps nobody waiting.
+#[tokio::test]
+async fn a_push_that_is_still_arriving_holds_no_lock_on_the_objects() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let fixture = Fixture::new(true).await;
+    let (root, objects) = (
+        fixture.state.repo_root.clone(),
+        Subject::Objects(fixture.repo_id),
+    );
+    let authorization = Some(format!("Bearer {}", fixture.writer));
+    let still_arriving = root.clone();
+    let (status, _, body) = while_staging(&fixture, true, authorization, move || async move {
+        take(&still_arriving, objects).await.expect("nobody has it");
+    })
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("ok refs/heads/after-upload"), "{body}");
+    take(&root, objects).await.expect("nobody has it any more");
 }
 
 #[tokio::test]

@@ -74,6 +74,23 @@ afterEach(async () => {
 });
 
 describe('repository settings collection state ownership', () => {
+	it('stores a CI secret of several lines exactly as it was pasted', async () => {
+		const key = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n';
+		ciSecrets.list.mockResolvedValue([]);
+		ciSecrets.put.mockResolvedValueOnce(secret('DEPLOY_KEY'));
+		rendered = await renderComponent(CiSecretsPage);
+
+		await input(element(rendered.container, '#secret-name'), 'deploy_key');
+		const value = element<HTMLTextAreaElement>(rendered.container, '#secret-value');
+		await input(value, key);
+		// The browser must neither remember the value nor send it to a spelling service.
+		expect(value.getAttribute('autocomplete')).toBe('off');
+		expect(value.getAttribute('spellcheck')).toBe('false');
+		await submit(element<HTMLFormElement>(rendered.container, 'form'));
+
+		expect(ciSecrets.put).toHaveBeenCalledWith('alice', 'demo', 'DEPLOY_KEY', key, null);
+	});
+
 	it('keeps a refreshed CI-secret list and rejects a duplicate mutation when the initial list is late', async () => {
 		const initial = deferred<ReturnType<typeof secret>[]>();
 		const mutation = deferred<ReturnType<typeof secret>>();

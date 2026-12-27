@@ -128,6 +128,11 @@ treat an agent as a participant of its own rather than as its owner:
   to read the new changes first.
 - **Limits and audit.** Every token of one bot shares a request budget,
   `[rate_limit].agent_max` per `agent_window_secs` (600 a minute by default).
+  Requests to the REST API, to MCP and to git over HTTP count against it, and
+  so does each login to the container registry; what a client then sends to the
+  registry with the token of that login, and LFS objects sent to the addresses
+  a batch request returned, do not. Once it is spent, all of them answer `429`
+  with `Retry-After`.
   Every tool call is written to the audit log as `agent.mcp_tool_call`; a
   request outside a token's narrowing answers `403` and is written as
   `agent.scope_denied`; and every audit row made through a token carries

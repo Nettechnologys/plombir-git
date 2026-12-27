@@ -49,15 +49,13 @@ use crate::lfs::receive::{
 };
 use crate::lfs::service::{
     decide_object, is_valid_oid, lfs_root, read_object_source, LfsActionKind, LfsObjectSource,
-    ObjectDecision, LFS_OBJECT_MAX_BYTES,
+    ObjectDecision, LFS_OBJECT_MAX_BYTES, MAX_BATCH_OBJECTS,
 };
 
 /// The largest pkt-line payload: a 4-byte length header of at most `ffff`.
 const MAX_PAYLOAD: usize = 65_516;
 /// Bytes per data packet sent back to a client.
 const DATA_CHUNK: usize = 32 * 1024;
-/// Objects one `batch` may name. git-lfs sends 100 at a time.
-const MAX_BATCH_OBJECTS: usize = 1_000;
 /// Arguments one request may carry; the protocol defines a handful.
 const MAX_ARGUMENTS: usize = 64;
 
@@ -1804,5 +1802,55 @@ mod tests {
         };
         let (served, ()) = tokio::join!(serve(server, &ctx), script);
         assert!(is_idle_timeout(&served.unwrap_err()));
+    }
+
+    /// An object belongs to the repository it was sent to, on this transport too.
+    #[tokio::test]
+    async fn an_object_of_another_repository_is_not_there() {
+        let mut f = fixture().await;
+        let payload = b"an object of the first repository";
+        let oid = &oid_of(payload);
+        let size = payload.len();
+        session(
+            f.context(LfsActionKind::Upload, f.user()),
+            |mut c| async move {
+                c.handshake().await;
+                let sizes = &[&*format!("size={size}")];
+                let put = c
+                    .send_with(&format!("put-object {oid}"), sizes, &[payload])
+                    .await;
+                assert_eq!(put.status(), "status 200", "{put:?}");
+                c.quit().await;
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut other: rg_db::entities::repository::ActiveModel = f.repo.clone().into();
+        other.id = NotSet;
+        other.name = Set("other".to_string());
+        f.repo = rg_db::ops::repo_ops::create(&f.db, other).await.unwrap();
+        let object = &format!("{oid} {size}");
+        for (operation, answer) in [
+            (LfsActionKind::Download, "noop"),
+            (LfsActionKind::Upload, "upload"),
+        ] {
+            let mut context = f.context(operation, f.user());
+            context.repo_name = "other";
+            session(context, |mut c| async move {
+                c.handshake().await;
+                let batch = c.send_with("batch", &[], &[object.as_bytes()]).await;
+                assert_eq!(batch.body_text(), vec![format!("{object} {answer}")]);
+                let command = match operation {
+                    LfsActionKind::Download => format!("get-object {oid}"),
+                    LfsActionKind::Upload => format!("verify-object {oid}"),
+                };
+                let direct = c.send(&command, &[&format!("size={size}")]).await;
+                assert_eq!(direct.status(), "status 404", "{command}: {direct:?}");
+                c.quit().await;
+            })
+            .await
+            .unwrap();
+        }
     }
 }

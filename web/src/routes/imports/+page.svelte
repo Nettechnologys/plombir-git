@@ -7,6 +7,7 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import ImportReceipt from '#lib/components/ImportReceipt.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { isHttpUrl } from '#lib/utils/url';
 
   const t = createT();
@@ -224,10 +225,10 @@
   </div>
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
   {#if success}
-    <div class="success-banner">{success}</div>
+    <div class="success-banner" role="status">{success}</div>
   {/if}
 
   <section class="panel">
@@ -406,7 +407,7 @@
     padding: 8px 10px;
     background: var(--bg-primary);
     color: var(--text-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
   }
 
@@ -453,8 +454,8 @@
   }
 
   .btn-primary {
-    background: var(--accent);
-    color: white;
+    background: var(--fill-accent);
+    color: var(--on-fill);
   }
 
   .btn-secondary {
@@ -464,30 +465,13 @@
   }
 
   .btn-danger {
-    background: rgba(248, 81, 73, 0.12);
-    color: #f85149;
+    background: var(--danger-bg);
+    color: var(--danger-text);
   }
 
   button:disabled {
     opacity: 0.6;
     cursor: not-allowed;
-  }
-
-  .error-banner,
-  .success-banner {
-    margin-bottom: 16px;
-    padding: 10px 12px;
-    border-radius: 6px;
-  }
-
-  .error-banner {
-    color: #f85149;
-    background: rgba(248, 81, 73, 0.1);
-  }
-
-  .success-banner {
-    color: #3fb950;
-    background: rgba(63, 185, 80, 0.1);
   }
 
   .table-wrap {
@@ -532,7 +516,7 @@
 
   .task-error {
     margin-top: 6px;
-    color: #f85149;
+    color: var(--red);
   }
 
   .small {

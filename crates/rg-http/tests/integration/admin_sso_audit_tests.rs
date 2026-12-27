@@ -837,3 +837,87 @@ async fn admin_login_attempts_are_protected_paginated_and_filterable() {
         .unwrap();
     assert_eq!(oversized_provider.status(), 400);
 }
+
+/// A provider switched on for the first time by a client that says nothing of
+/// `auto_provision` creates no accounts: whatever the column held was put there
+/// by an upgrade, and nobody chose it (card_5b58b82bcb34). One that people have
+/// signed in through keeps its policy over an off and an on, and so does one
+/// whose request says what it wants.
+#[tokio::test]
+async fn a_first_switch_on_without_a_policy_creates_no_accounts() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let (admin_token, admin_id) = register_full(&base, "sso_first", "sso_first@example.com").await;
+    rg_db::ops::user_ops::update_by_id(&db, admin_id, None, None, Some(true), None)
+        .await
+        .unwrap()
+        .expect("registered user must exist");
+    let http = reqwest::Client::new();
+
+    for (slug, used, says, expected) in [
+        ("github", false, None, false),
+        ("gitlab", false, Some(true), true),
+        ("google", true, None, true),
+    ] {
+        // Keys entered under an earlier release, which put `true` in the column.
+        let provider = rg_db::ops::sso_provider_ops::find_by_slug(&db, slug)
+            .await
+            .unwrap()
+            .expect("a provider every instance is born with");
+        let id = provider.id;
+        let mut row: rg_db::entities::sso_provider::ActiveModel = provider.into();
+        row.client_id = Set(Some("client-id".to_string()));
+        row.auto_provision = Set(true);
+        sea_orm::ActiveModelTrait::update(row, &db).await.unwrap();
+        if used {
+            rg_db::ops::oauth_account_ops::link(
+                &db,
+                admin_id,
+                slug,
+                "provider-user-1",
+                "sso_first",
+                "sso_first@example.com",
+            )
+            .await
+            .unwrap()
+            .expect("the linked account");
+        }
+
+        let mut request = serde_json::json!({
+            "name": slug,
+            "slug": slug,
+            "provider_type": if slug == "google" { "oidc" } else { "oauth2" },
+            "enabled": true,
+            "client_id": "client-id",
+            "client_secret": "secret",
+            "discovery_url": "https://example.com/.well-known/openid-configuration",
+        });
+        if let Some(says) = says {
+            request["auto_provision"] = says.into();
+        }
+        let response = http
+            .patch(format!("{base}/api/v1/admin/sso/providers/{id}"))
+            .bearer_auth(&admin_token)
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let answer: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(status, 200, "{slug}: {answer}");
+        assert_eq!(answer["enabled"], true, "{slug}");
+        assert_eq!(answer["auto_provision"], expected, "{slug}: {answer}");
+        // On already: silence leaves the policy alone.
+        request.as_object_mut().unwrap().remove("auto_provision");
+        let again: serde_json::Value = http
+            .patch(format!("{base}/api/v1/admin/sso/providers/{id}"))
+            .bearer_auth(&admin_token)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(again["auto_provision"], expected, "{slug}: {again}");
+    }
+}

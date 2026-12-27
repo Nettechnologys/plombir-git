@@ -249,7 +249,7 @@ if (ADMIN_TOKEN) {
 
   await expectJson(
     'Backend /admin/audit/logs with admin token should allow',
-    `${API_BASE}/admin/audit/logs?page=0&page_size=1`,
+    `${API_BASE}/admin/audit/logs?page=1&per_page=1`,
     ADMIN_API_TOKEN_INIT,
     (body) => {
       return hasObject(body)

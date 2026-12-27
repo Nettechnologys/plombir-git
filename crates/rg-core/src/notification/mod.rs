@@ -186,6 +186,20 @@ pub fn spawn_notify_watchers(
     });
 }
 
+/// Which of `candidates` can act and may read `repo`.
+///
+/// Whoever is disabled would find the news of a private repository waiting on
+/// the day they are let in again, whatever happened to their access since.
+async fn watchers_to_tell(
+    db: &sea_orm::DatabaseConnection,
+    repo: &rg_db::entities::repository::Model,
+    candidates: &[i64],
+) -> Result<std::collections::HashSet<i64>> {
+    let active = rg_db::ops::user_ops::can_act_among(db, candidates).await?;
+    let active: Vec<i64> = active.into_iter().collect();
+    crate::repo::service::readers_among(db, repo, &active).await
+}
+
 /// Notify all watchers of a repository about an event.
 ///
 /// Every watcher is re-checked against the rules of
@@ -249,7 +263,7 @@ pub async fn notify_watchers(pools: &impl crate::db::DbPools, event: &WatchEvent
             })
             .collect();
         considered += page.len();
-        let readers = match crate::repo::service::readers_among(db, &repo, &candidates).await {
+        let readers = match watchers_to_tell(db, &repo, &candidates).await {
             Ok(readers) => readers,
             Err(e) => {
                 // Fail closed: an unreadable permission answer must not become
@@ -269,7 +283,7 @@ pub async fn notify_watchers(pools: &impl crate::db::DbPools, event: &WatchEvent
                 let readable = readers.contains(user_id);
                 if !readable {
                     tracing::debug!(
-                        "Skipping watcher {user_id} for {notification_type}: no read access to repo {repo_id}"
+                        "Skipping watcher {user_id} for {notification_type}: disabled, or no read access to repo {repo_id}"
                     );
                 }
                 readable
@@ -500,6 +514,43 @@ mod tests {
             rg_db::ops::repo_watch_ops::set_watch_state(&db, user.id, repo.id, "watching")
                 .await
                 .expect("watch");
+        }
+        // One who may, and is disabled, and a bot whose owner is: their
+        // notifications would pile up, and be there on the day they are let in
+        // again.
+        for (name, disabled) in [("fan-off", true), ("fan-bot", false)] {
+            let user =
+                rg_db::ops::user_ops::create_user(&db, name, &format!("{name}@x.test"), "", "")
+                    .await
+                    .expect("create a subscriber who cannot act");
+            rg_db::ops::repo_collaborator_ops::create(
+                &db,
+                rg_db::entities::repo_collaborator::ActiveModel {
+                    repo_id: Set(repo.id),
+                    user_id: Set(user.id),
+                    permission: Set("read".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("add collaborator");
+            rg_db::ops::repo_watch_ops::set_watch_state(&db, user.id, repo.id, "watching")
+                .await
+                .expect("watch");
+            let mut row: rg_db::entities::user::ActiveModel = user.into();
+            if disabled {
+                row.is_active = Set(false);
+            } else {
+                let off = rg_db::ops::user_ops::find_by_username(&db, "fan-off")
+                    .await
+                    .expect("read")
+                    .expect("the disabled subscriber");
+                row.bot_owner_id = Set(Some(off.id));
+            }
+            sea_orm::ActiveModelTrait::update(row, &db)
+                .await
+                .expect("take the account out");
         }
         // One subscriber who may not read the repository any more.
         let outsider = rg_db::ops::user_ops::create_user(&db, "fan-out", "fan-out@x.test", "", "")

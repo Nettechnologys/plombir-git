@@ -7,18 +7,27 @@
 //! raises.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::{Alias, Expr, Query};
+use sea_orm::sea_query::{Alias, Expr, Func, Query};
 use sea_orm::*;
 
 /// Whether an account or an organization holds `name` in any case.
 ///
 /// Owner names are ASCII, so folding here with `to_ascii_lowercase` matches the
-/// `LOWER()` the triggers fold the stored key with, on every backend.
+/// `LOWER()` the triggers fold the stored key with, on every backend. A name from
+/// before the rule may hold no key, and is left without one when the holder of
+/// the key goes; those few are compared by the name itself.
 pub async fn is_held_in_any_case(db: &DatabaseConnection, name: &str) -> Result<bool> {
+    let wanted = name.to_ascii_lowercase();
+    let key = || Expr::col(Alias::new("name_key"));
+    let folded = Expr::expr(Func::lower(Expr::col(Alias::new("name"))));
     let query = Query::select()
         .expr(Expr::val(1))
         .from(Alias::new("owner_names"))
-        .and_where(Expr::col(Alias::new("name_key")).eq(name.to_ascii_lowercase()))
+        .and_where(
+            key()
+                .eq(wanted.as_str())
+                .or(key().is_null().and(folded.eq(wanted.as_str()))),
+        )
         .limit(1)
         .to_owned();
     let found = db

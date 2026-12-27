@@ -8,6 +8,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use rg_git::protocol::receive_pack::{
+    unsigned_commit_for_required_signature_with_keys, RequiredSignatureError,
+};
 use sea_orm::DatabaseConnection;
 
 use super::push_record::PushRecord;
@@ -125,31 +128,34 @@ impl ServerSideCommitPolicy {
         old_sha: Option<&str>,
         new_sha: &str,
     ) -> Result<()> {
-        if let Some(lock) = rg_git::protocol::receive_pack::foreign_lock_changed_by_commit(
-            repo_path,
-            new_sha,
-            &self.foreign_locks,
-        )
-        .with_context(|| format!("failed to check LFS locks for {}", self.target_ref))?
-        {
-            return Err(crate::error::conflict(lock.refusal()));
-        }
+        crate::lfs::locks::refuse_changed_lock(
+            rg_git::protocol::receive_pack::foreign_lock_changed_by_commit(
+                repo_path,
+                new_sha,
+                &self.foreign_locks,
+            ),
+            || format!("failed to check LFS locks for {}", self.target_ref),
+        )?;
         let old_sha = old_sha.unwrap_or(ZERO_SHA);
-        match rg_git::protocol::receive_pack::unsigned_commit_for_required_signature_with_keys(
+        let unsigned = unsigned_commit_for_required_signature_with_keys(
             repo_path,
             old_sha,
             new_sha,
             &self.target_ref,
             &self.signed_commit_required_refs,
             &self.signing_keys,
-        )
-        .map_err(anyhow::Error::new)
-        .with_context(|| {
+        );
+        // As for the locks above: to bring fewer commits is up to the caller.
+        if let Err(too_long @ RequiredSignatureError::TooLong) = &unsigned {
+            return Err(crate::error::conflict(too_long.to_string()));
+        }
+        let unsigned = unsigned.map_err(anyhow::Error::new).with_context(|| {
             format!(
                 "failed to verify server-side commit signatures for {}",
                 self.target_ref
             )
-        })? {
+        })?;
+        match unsigned {
             Some(commit) => Err(crate::error::forbidden(format!(
                 "commit {commit} does not have a cryptographically valid signature"
             ))),

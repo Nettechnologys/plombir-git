@@ -1057,11 +1057,10 @@ mod redirect_tests {
             .expect("bind private rebound sink");
 
         let source_task = tokio::spawn(async move {
-            let (mut stream, _) =
-                tokio::time::timeout(std::time::Duration::from_secs(1), public_listener.accept())
-                    .await
-                    .expect("the checked public answer was not consumed")
-                    .expect("accept checked request");
+            let (mut stream, _) = public_listener
+                .accept()
+                .await
+                .expect("accept checked request");
             let request = read_headers(&mut stream).await;
             write_response(
                 &mut stream,
@@ -1095,7 +1094,11 @@ mod redirect_tests {
             .get_repo("team", "widgets")
             .await
             .expect_err("the rebound answer must fail before a second connect");
-        let source_request = source_task.await.expect("source task");
+        // The request is over by now, so this waits for nothing that is still to come.
+        let source_request = tokio::time::timeout(std::time::Duration::from_secs(30), source_task)
+            .await
+            .expect("the checked public answer was not consumed")
+            .expect("source task");
         assert!(
             source_request.contains("Authorization: Bearer private-import-token")
                 || source_request.contains("authorization: Bearer private-import-token"),

@@ -412,6 +412,90 @@ async fn repository_storage_failure_does_not_delete_the_organization() {
     );
 }
 
+/// card_6fc016d7aca1: a deletion that stops halfway leaves the organization or
+/// account, and with it no line about what is gone already. So each repository
+/// has its own, with whoever asked and what it was a part of.
+#[tokio::test]
+async fn a_deletion_that_stops_halfway_has_recorded_what_is_gone() {
+    use rg_core::operation_lock::{take, Subject};
+    use rg_db::entities::audit_log;
+    use sea_orm::{ColumnTrait as _, QueryFilter as _};
+
+    let (base, db, state) = spawn_test_app_with_state().await;
+    let (admin, _) = register_full(&base, "half-admin", "half-admin@example.com").await;
+    let (token, account) = register_full(&base, "half-gone", "half-gone@example.com").await;
+    let org = create_org(&base, &admin, "half-org").await;
+    let cases = [
+        (
+            "orgs/half-org".to_string(),
+            "half-org",
+            create_org_repo(&base, &admin, "half-org", "first").await,
+            create_org_repo(&base, &admin, "half-org", "second").await,
+            serde_json::json!({
+                "action": "org.delete", "type": "org", "id": org, "name": "half-org"
+            }),
+        ),
+        (
+            format!("admin/users/{account}"),
+            "half-gone",
+            crate::common::create_repo(&base, &token, "first").await,
+            crate::common::create_repo(&base, &token, "second").await,
+            serde_json::json!({
+                "action": "admin.delete_user", "type": "user", "id": account, "name": null
+            }),
+        ),
+    ];
+    for (address, owner, first, second, whole) in cases {
+        let delete = || async {
+            reqwest::Client::new()
+                .delete(format!("{base}/api/v1/{address}"))
+                .bearer_auth(&admin)
+                .header(reqwest::header::USER_AGENT, "half a deletion")
+                .send()
+                .await
+                .unwrap()
+                .status()
+        };
+        let lines = |repo_id: i64| {
+            audit_log::Entity::find()
+                .filter(audit_log::Column::Action.eq("repo.delete"))
+                .filter(audit_log::Column::ResourceId.eq(repo_id))
+                .all(&db)
+        };
+
+        // Somebody else is at work on the second one.
+        let busy = take(&state.repo_root, Subject::Repository(second))
+            .await
+            .unwrap();
+        assert_eq!(delete().await, 409, "{owner}");
+        assert_eq!(
+            lines(second).await.unwrap(),
+            [],
+            "{owner}: it is still there"
+        );
+        let written = lines(first).await.unwrap();
+        let [line] = written.as_slice() else {
+            panic!("{owner}: the deleted repository has {written:?}");
+        };
+        assert_eq!(line.username.as_deref(), Some("half-admin"));
+        assert_eq!(line.user_agent.as_deref(), Some("half a deletion"));
+        assert_eq!(line.resource_type.as_deref(), Some("repo"));
+        assert_eq!(line.resource_name, Some(format!("{owner}/first")));
+        let details: serde_json::Value =
+            serde_json::from_str(line.details.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            details,
+            serde_json::json!({ "owner": owner, "name": "first", "deleted_with": whole })
+        );
+
+        drop(busy);
+        assert_eq!(delete().await, 200, "{owner}");
+        for repo_id in [first, second] {
+            assert_eq!(lines(repo_id).await.unwrap().len(), 1, "{owner}");
+        }
+    }
+}
+
 /// A deleted organization or account leaves no directory of its name behind,
 /// and nothing that is not its own goes with it.
 #[tokio::test]

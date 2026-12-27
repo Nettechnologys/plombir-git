@@ -963,9 +963,16 @@ impl Fixture {
             external_url: None,
             storage_limits: Default::default(),
         };
-        rg_core::pull_request::trigger_pull_request_ci(&self.db, &self.repo_root, pr, None, &ci)
-            .await
-            .expect("the producer must not fail, it either runs or holds")
+        rg_core::pull_request::trigger_pull_request_ci(
+            &self.db,
+            &self.repo_root,
+            pr,
+            None,
+            &ci,
+            None,
+        )
+        .await
+        .expect("the producer must not fail, it either runs or holds")
     }
 }
 
@@ -1316,7 +1323,7 @@ async fn an_existing_run_of_an_imported_head_goes_on_only_while_it_is_approved()
         let stage = pipeline_ops::create_stage(&fixture.db, pipeline_id, "deploy", 0)
             .await
             .unwrap();
-        pipeline_ops::create_job(
+        let job = pipeline_ops::create_job(
             &fixture.db,
             stage.id,
             "deploy",
@@ -1333,8 +1340,15 @@ async fn an_existing_run_of_an_imported_head_goes_on_only_while_it_is_approved()
             None,
         )
         .await
-        .unwrap()
-        .id
+        .unwrap();
+        (stage.id, job.id)
+    };
+    let park = async |stage_id: i64| {
+        assert!(
+            pipeline_ops::try_pause_stage_at_manual(&fixture.db, stage_id)
+                .await
+                .unwrap()
+        );
     };
     let pull = "refs/pull/1/head";
 
@@ -1342,13 +1356,11 @@ async fn an_existing_run_of_an_imported_head_goes_on_only_while_it_is_approved()
     let of_another_commit = run(&"1".repeat(40), pull, "pull_request").await;
 
     let gated = run(&fixture.head_sha, pull, "pull_request").await;
-    let manual_job = waiting_job(gated, Some("manual")).await;
-    pipeline_ops::update_pipeline_status(&fixture.db, gated, "manual", None, None)
-        .await
-        .unwrap();
+    let (stage, manual_job) = waiting_job(gated, Some("manual")).await;
+    park(stage).await;
 
     let deployed = run(&fixture.head_sha, pull, "pull_request").await;
-    let protected_job = waiting_job(deployed, None).await;
+    let (stage, protected_job) = waiting_job(deployed, None).await;
     let now = chrono::Utc::now();
     let environment = ci_environment_ops::create_with_approvers(
         &fixture.db,
@@ -1369,9 +1381,7 @@ async fn an_existing_run_of_an_imported_head_goes_on_only_while_it_is_approved()
     ci_environment_ops::attach_job(&fixture.db, protected_job, Some(&environment), "production")
         .await
         .unwrap();
-    pipeline_ops::update_pipeline_status(&fixture.db, deployed, "waiting_approval", None, None)
-        .await
-        .unwrap();
+    park(stage).await;
 
     let entry = merge_queue_ops::enqueue(
         &fixture.db,

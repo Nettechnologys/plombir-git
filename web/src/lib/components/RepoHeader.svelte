@@ -11,6 +11,7 @@
   import { canWriteRepo } from '#lib/repoPermission';
   import type { RepoPermission } from '#lib/api/client.svelte';
   import OverflowTabs from './OverflowTabs.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
 
@@ -59,7 +60,10 @@
   let starsLocalCount = $state(0);
   let archiveRef = $state('main');
   let downloadingArchive = $state(false);
+  let downloadError = $state('');
   let forkError = $state('');
+  // A star or a watch the server refused: the button goes back, and this says why.
+  let reactionError = $state('');
   let forkSuccess = $state('');
   let currentUsername = $derived(getUser()?.username || '');
   let isOwnRepo = $derived(Boolean(currentUsername) && currentUsername === owner);
@@ -132,6 +136,7 @@
       starBusy = false;
       watchBusy = false;
       watchState = 'not_watching';
+      reactionError = '';
     }
   });
 
@@ -203,6 +208,7 @@
   }
 
   async function loadStates(expectedOwner: string, expectedRepo: string) {
+    reactionError = '';
     // Each slot claims its own state owner, synchronously, before either awaits.
     await Promise.all([
       loadStarState(expectedOwner, expectedRepo),
@@ -247,12 +253,15 @@
   }
 
   async function downloadArchive() {
+    downloadError = '';
     try {
       downloadingArchive = true;
       await downloadApiFile(
         `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/archive/${encodeURIComponent(archiveRef)}.zip`,
         `${repo}-${archiveRef || 'archive'}.zip`
       );
+    } catch (e) {
+      downloadError = e instanceof Error ? e.message : String(e);
     } finally {
       downloadingArchive = false;
     }
@@ -278,6 +287,7 @@
     starBusy = true;
 
     // Optimistic update
+    reactionError = '';
     starred = !prevStarred;
     starsLocalCount = prevCount + Number(!prevStarred) - Number(prevStarred);
 
@@ -285,13 +295,16 @@
       const res = await repos.star(expectedOwner, expectedRepo);
       if (starStateOwner === stateOwner && isCurrentRepo(expectedOwner, expectedRepo)) {
         starred = res.starred;
-        starsLocalCount = prevCount + Number(res.starred) - Number(prevStarred);
+        // The server turns over the star it has, which a click that came before
+        // the first answer did not know: one that is gone now was counted.
+        starsLocalCount = prevCount + (res.starred ? 1 : -1);
       }
-    } catch {
+    } catch (e) {
       // Revert on error
       if (starStateOwner === stateOwner && isCurrentRepo(expectedOwner, expectedRepo)) {
         starred = prevStarred;
         starsLocalCount = prevCount;
+        reactionError = e instanceof Error ? e.message : String(e);
       }
     } finally {
       if (starStateOwner === stateOwner && isCurrentRepo(expectedOwner, expectedRepo)) {
@@ -321,6 +334,7 @@
     watchBusy = true;
 
     // Optimistic update
+    reactionError = '';
     watchState = nextState;
 
     try {
@@ -329,10 +343,11 @@
       } else {
         await repos.watch(expectedOwner, expectedRepo, nextState);
       }
-    } catch {
+    } catch (e) {
       // Revert on error
       if (watchStateOwner === stateOwner && isCurrentRepo(expectedOwner, expectedRepo)) {
         watchState = prevState;
+        reactionError = e instanceof Error ? e.message : String(e);
       }
     } finally {
       if (watchStateOwner === stateOwner && isCurrentRepo(expectedOwner, expectedRepo)) {
@@ -578,10 +593,16 @@
     </div>
   </div>
 
+  {#if downloadError}
+    <ErrorBanner message={downloadError} />
+  {/if}
+  {#if reactionError}
+    <ErrorBanner message={reactionError} />
+  {/if}
   {#if forkError}
-    <div class="repo-action-message error" role="alert">{forkError}</div>
+    <ErrorBanner message={forkError} />
   {:else if forkSuccess}
-    <div class="repo-action-message success" role="status">{forkSuccess}</div>
+    <div class="success-banner" role="status">{forkSuccess}</div>
   {/if}
 
   <OverflowTabs
@@ -657,13 +678,13 @@
   .action-btn.starred {
     background: var(--accent-weak);
     border-color: var(--accent);
-    color: var(--accent);
+    color: var(--accent-weak-text);
   }
 
   .action-btn.watching {
     background: var(--accent-weak);
     border-color: var(--accent);
-    color: var(--accent);
+    color: var(--accent-weak-text);
   }
 
   .action-btn.ignoring {
@@ -683,25 +704,6 @@
   .fork-btn.loading {
     opacity: 0.8;
     cursor: wait;
-  }
-
-  .repo-action-message {
-    margin: 4px 0 12px;
-    padding: 8px 12px;
-    border-radius: var(--radius);
-    font-size: 13px;
-  }
-
-  .repo-action-message.error {
-    background: rgba(248, 81, 73, 0.12);
-    border: 1px solid var(--red-dim);
-    color: var(--red);
-  }
-
-  .repo-action-message.success {
-    background: rgba(63, 185, 80, 0.12);
-    border: 1px solid rgba(63, 185, 80, 0.25);
-    color: var(--green);
   }
 
   .star-icon,
@@ -727,15 +729,15 @@
   /* Same `btn-sm` box as Star, Watch and Fork beside it; only the colour and
      weight set it apart. */
   .btn-code {
-    background: var(--green-dim);
-    color: #fff;
-    border-color: rgba(27,31,36,0.15);
+    background: var(--fill-green);
+    color: var(--on-fill);
+    border-color: var(--fill-green);
     font-weight: 600;
     line-height: 1.2;
     cursor: pointer;
   }
   .btn-code:hover {
-    background: #1a7f37;
+    background: var(--fill-green-hover);
   }
 
   /* GitHub's `<>`: the only arrow on the button is the caret. */
@@ -751,7 +753,6 @@
   .caret {
     font-size: 10px;
     margin-left: 2px;
-    opacity: 0.7;
   }
 
   .clone-backdrop {
@@ -822,12 +823,11 @@
     font-size: 12px;
     font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
     line-height: 20px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-right: none;
     border-radius: 6px 0 0 6px;
     background: var(--bg-secondary);
     color: var(--text-primary);
-    outline: none;
   }
 
   .clone-copy-btn {
@@ -836,7 +836,7 @@
     justify-content: center;
     padding: 5px 8px;
     background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-left: none;
     border-radius: 0 6px 6px 0;
     cursor: pointer;

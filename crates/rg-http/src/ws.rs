@@ -68,6 +68,11 @@ const NOTIFICATION_CHANNEL_CAPACITY: usize = 256;
 /// questions, sampled, which bounds the window by an interval instead of by how
 /// long someone leaves a browser open. Cost is one primary-key read per socket per
 /// interval — the sockets are idle between pushes, so this is what they do.
+///
+/// What this server itself takes away it tells the sockets of at once
+/// ([`NotificationHub::sessions_changed`], [`NotificationHub::access_changed`]).
+/// The interval is for the rest: a change made by the command line or by
+/// another server on the same database.
 pub const DEFAULT_WS_SESSION_RECHECK_SECS: u64 = 30;
 
 /// Does the session behind an open socket still stand?
@@ -153,6 +158,21 @@ async fn job_log_access_still_stands(
                 "could not finalize account standing for an open job-log WebSocket"
             );
             false
+        }
+    }
+}
+
+/// Wait until the sessions of `user_id` may have ended.
+///
+/// A receiver that fell behind has lost names, and any of them may have been
+/// this one.
+async fn sessions_may_have_ended(accounts: &mut broadcast::Receiver<i64>, user_id: i64) {
+    loop {
+        match accounts.recv().await {
+            Ok(changed) if changed != user_id => {}
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => return,
+            // Needs the hub gone, and the task that waits holds it.
+            Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
         }
     }
 }
@@ -262,6 +282,10 @@ struct NotificationHubInner {
     /// Counts the times somebody's access was taken away, so that an open
     /// socket asks again at once instead of at its next interval.
     access: watch::Sender<u64>,
+    /// The accounts whose sessions may have ended, for the same reason. Named,
+    /// so that one person signing out sends only their own sockets to the
+    /// database.
+    accounts: broadcast::Sender<i64>,
 }
 
 /// Global notification hub with per-user isolation.
@@ -286,6 +310,7 @@ impl NotificationHub {
                 user_channels: RwLock::new(HashMap::new()),
                 job_channels: RwLock::new(HashMap::new()),
                 access: watch::channel(0).0,
+                accounts: broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY).0,
             }),
         }
     }
@@ -336,6 +361,14 @@ impl NotificationHub {
     /// on the strength of it looks again; everybody else is left alone.
     pub fn access_changed(&self) {
         self.inner.access.send_modify(|times| *times += 1);
+    }
+
+    /// The sessions of this account, or the account itself, may have ended.
+    /// Its open sockets look again; everybody else's are left alone.
+    pub fn sessions_changed(&self, user_id: i64) {
+        if self.inner.accounts.send(user_id).is_err() {
+            // Nobody has a socket open.
+        }
     }
 
     /// Subscribe to one job's log stream, creating its channel on demand.
@@ -435,9 +468,24 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, session: WsSes
         return;
     }
 
+    // A session that ended between the handshake's check and this subscription
+    // would otherwise go unnoticed until the first tick.
+    let mut accounts = hub.inner.accounts.subscribe();
+    let mut unasked = true;
+
     loop {
+        let recheck = &mut client.recheck;
+        let due = async {
+            if std::mem::take(&mut unasked) {
+                return false;
+            }
+            tokio::select! {
+                _ = recheck.tick() => true,
+                () = sessions_may_have_ended(&mut accounts, user_id) => false,
+            }
+        };
         tokio::select! {
-            _ = client.recheck.tick() => {
+            ticked = due => {
                 if !account_still_stands(&state.db, session).await {
                     tracing::warn!(
                         user_id,
@@ -446,7 +494,9 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, session: WsSes
                     client.dismiss("session revoked").await;
                     break;
                 }
-                if !client.ping().await {
+                // Only a tick asks the client again: it needs the time between
+                // two of them to answer.
+                if ticked && !client.ping().await {
                     tracing::info!(user_id, "closing a notification WebSocket: its client is gone");
                     break;
                 }
@@ -652,6 +702,7 @@ async fn handle_job_log_connection(
 
     // Access taken away between the handshake's check and this subscription
     // would otherwise go unnoticed until the first tick.
+    let mut accounts = hub.inner.accounts.subscribe();
     let mut access = hub.inner.access.subscribe();
     access.mark_changed();
 
@@ -662,6 +713,7 @@ async fn handle_job_log_connection(
                 _ = recheck.tick() => true,
                 // `Err` needs the hub gone, and this task holds it.
                 _ = access.changed() => false,
+                () = sessions_may_have_ended(&mut accounts, user_id) => false,
             }
         };
         tokio::select! {
@@ -776,6 +828,30 @@ mod tests {
         drop(job_two);
         hub.cleanup_job_channel(202).await;
         assert!(hub.inner.job_channels.read().await.is_empty());
+    }
+
+    /// Somebody else signing out is not a reason to look; a queue that
+    /// overflowed is, because the name may have been among the lost ones.
+    #[tokio::test]
+    async fn a_socket_looks_again_for_its_own_account_and_after_a_loss() {
+        let hub = NotificationHub::new();
+        let mut accounts = hub.inner.accounts.subscribe();
+        async fn looks(accounts: &mut broadcast::Receiver<i64>) -> bool {
+            let soon = Duration::from_millis(25);
+            timeout(soon, sessions_may_have_ended(accounts, 7))
+                .await
+                .is_ok()
+        }
+
+        hub.sessions_changed(8);
+        assert!(!looks(&mut accounts).await);
+        hub.sessions_changed(7);
+        assert!(looks(&mut accounts).await);
+
+        for _ in 0..=NOTIFICATION_CHANNEL_CAPACITY {
+            hub.sessions_changed(8);
+        }
+        assert!(looks(&mut accounts).await);
     }
 
     #[tokio::test]

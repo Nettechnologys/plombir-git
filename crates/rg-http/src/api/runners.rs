@@ -137,6 +137,10 @@ pub struct PollJobResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     egress: Option<rg_core::agent::egress::EgressPolicy>,
+    /// The ref whose `RUNNER_TOOL_CACHE` the job uses, kept by the runner from
+    /// one job of that ref to the next; `null` for a job that gets an empty one
+    /// of its own. A runner that does not read this keeps one for all its jobs.
+    tool_cache_ref: Option<String>,
     /// The caches and the artifact whose `if:` the runner answers between the
     /// steps — `{after, uses, condition, env, matrix, does}`. A runner below
     /// [`rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL`] does not read it, and runs
@@ -152,6 +156,8 @@ pub struct PollJobResponse {
 struct StoredJobContext {
     #[serde(default)]
     needs: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    needed_calls: rg_core::ci::NeededCalls,
     #[serde(default)]
     outputs: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -236,6 +242,21 @@ impl StoredJobContext {
         }
         if !self.outputs.is_empty() || !self.env_outputs.is_empty() {
             done.push("if the job failed, its outputs: are empty".to_owned());
+        }
+        // The first step has only what the workflow declares.
+        let read = steps
+            .iter()
+            .skip(1)
+            .filter(|step| !step["reads_env"].is_null());
+        let read = read
+            .map(|step| step["name"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        if !read.is_empty() {
+            done.push(format!(
+                "${{{{ env.* }}}} in the steps {} was the workflow's own env:, whatever a step \
+                 wrote to $GITHUB_ENV",
+                read.join(", ")
+            ));
         }
         for step in &steps {
             let condition = step["condition"].as_str().unwrap_or_default();
@@ -566,12 +587,14 @@ pub async fn heartbeat(
 }
 
 /// POST /api/v1/runners/:id/deregister
-/// A runner announces it is stopping: its in-flight jobs go back to the pool
-/// and it is marked `offline`. A runner that names the jobs it holds gives back
-/// those: a running one it does not name was an earlier process's, and is not
-/// run again. The registration and its token survive, so the same runner may
-/// come back with the same config — the path keeps its old name because every
-/// runner already in the field calls it on `SIGTERM`.
+/// A runner announces it is stopping, and is marked `offline`. A job it never
+/// started goes back to the queue. So does one it names, for it names none it
+/// has begun to run; a running one it does not name was an earlier process's,
+/// and is not run again. A runner that names nothing, below protocol 9, does not
+/// say how far its running jobs got: they end as `failed`. The registration and
+/// its token survive, so the same runner may come back with the same config —
+/// the path keeps its old name because every runner already in the field calls
+/// it on `SIGTERM`.
 /// Auth handled by `authenticate_runner` middleware.
 #[utoipa::path(
     post,
@@ -582,7 +605,7 @@ pub async fn heartbeat(
         ("x-plombir-git-runner-jobs" = Option<String>, Header, description = "The jobs the runner holds, `<id>/<attempt>` separated by commas, or `none` (runner protocol 9). A job it does not name ends as lost after 90 seconds without a word about it"),
     ),
     responses(
-        (status = 200, description = "Runner is offline; its jobs are back in the pool and its registration is kept"),
+        (status = 200, description = "Runner is offline and its registration is kept. The jobs it had not started are back in the queue; a running job of a runner that does not name its jobs has failed"),
         (status = 400, description = "`x-plombir-git-runner-jobs` is not a list of jobs", body = serde_json::Value),
         (status = 404, description = "Runner not found"),
     ),
@@ -606,13 +629,14 @@ pub async fn deregister(
         Ok(Some(held)) => {
             rg_db::ops::runner_ops::stop_runner_holding(&state.db, runner_id, &as_named(&held))
                 .await
+                .map(|stopped| stopped.then(Vec::new))
         }
         Ok(None) => rg_db::ops::runner_ops::stop_runner(&state.db, runner_id).await,
         Err(error) => return error.into_response(),
     };
     match stopped {
-        Ok(true) => {
-            settle_lost_agent_runs(&state).await;
+        Ok(Some(ended)) => {
+            settle_ended_jobs(&state, ended).await;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({"status": "offline"})),
@@ -621,12 +645,27 @@ pub async fn deregister(
         }
         // The API envelope, not a bare `{"error": "..."}`: that older shape
         // carries no `error.code` to branch on (card_7fe0684198fc sweep).
-        Ok(false) => AppError::not_found("runner not found").into_response(),
+        Ok(None) => AppError::not_found("runner not found").into_response(),
         Err(e) => {
             tracing::error!(runner_id, error = %format!("{e:#}"), "Failed to take a stopping runner offline");
             AppError::from(e).into_response()
         }
     }
+}
+
+/// What follows once a runner has stopped or been removed, and `ended` with it:
+/// the same as after a finish of those jobs.
+async fn settle_ended_jobs(state: &AppState, ended: Vec<rg_db::ops::pipeline_ops::EndedJob>) {
+    for rg_db::ops::pipeline_ops::EndedJob { job, transition } in ended {
+        tracing::warn!(
+            job_id = job.id,
+            runner_id = ?job.runner_id,
+            attempt = job.attempt,
+            "ended a job with its runner"
+        );
+        after_job_settled(state, &job, "failed", transition).await;
+    }
+    settle_lost_agent_runs(state).await;
 }
 
 /// End the agent runs whose job a runner took with it — failed by the job
@@ -806,6 +845,7 @@ async fn after_job_settled(
         // work again: the pipeline ends here, not with the next poll. Asked of a
         // repeated finish too, for the server may have gone down before it did.
         settle_reached_jobs(state, repo_id).await;
+        pipeline_may_wait(state, job.stage_id).await;
     }
 
     // Metrics: job left the running set — count its outcome and, if we know when
@@ -834,7 +874,7 @@ async fn after_job_settled(
     ),
     responses(
         (status = 200, description = "Job assigned", body = PollJobResponse),
-        (status = 204, description = "No job available (timeout)"),
+        (status = 204, description = "No job available: the time is up, or the runner was stopped meanwhile"),
         (status = 400, description = "`x-plombir-git-runner-jobs` is not a list of jobs", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 426, description = "The jobs waiting for this runner need a newer runner protocol than its header names: steps, services, scoped secrets, an action's files, an egress proxy, or outputs put into fields as text. The error names the first one and what it needs", body = serde_json::Value),
@@ -853,9 +893,12 @@ pub async fn poll_job(
 
     // Use tokio::time::timeout to wrap a polling loop
     let poll_future = async {
-        let (runner_repo_id, runner_labels, runner_name) = poll_scope(&state, runner_id).await?;
+        let names_its_jobs = headers.contains_key(rg_core::ci::HELD_JOBS_HEADER);
+        let (runner_repo_id, runner_labels, runner_name) =
+            poll_scope(&state, runner_id, names_its_jobs).await?;
 
         loop {
+            still_asks(&state, runner_id).await?;
             // A matrix that reads a needed job's outputs becomes its variants
             // once its stage may run, and a job that needs others is decided
             // then; only after that is there something to hand out.
@@ -887,6 +930,9 @@ pub async fn poll_job(
                         },
                     )
                     .await?;
+                    if fail_what_reads_too_much(&state, &job, protocol).await? {
+                        continue;
+                    }
                     let (resp, encrypted_mask, run_token) =
                         prepare_dispatch(&state, runner_id, protocol, job.clone()).await?;
                     // A runner that cannot hold an agent run's job to its
@@ -948,7 +994,7 @@ async fn pipeline_finished(
     pipeline: &rg_db::entities::pipeline::Model,
     completed_now: bool,
 ) {
-    if pipeline.status == "success" && rg_core::ci::checks_the_commit(&pipeline.trigger_type) {
+    if rg_core::ci::moves_waiting_merges(pipeline) {
         // The graph is committed before success follow-ups can move refs
         // or spawn new work. Re-running this hook remains guarded by the
         // merge/queue operations it evaluates.
@@ -982,52 +1028,241 @@ async fn pipeline_finished(
 
 /// Expand every matrix and decide every held job of `repo_id` whose stage was
 /// reached, and again while that reaches another stage: a job skipped here may
-/// be the last one the next stage waits for.
-async fn settle_reached_jobs(state: &AppState, repo_id: i64) {
-    let mut seen = std::collections::HashSet::new();
+/// be the last one the next stage waits for. Returns the jobs that could not be
+/// settled; they stay as they are, for the next poll or
+/// [`settle_jobs_without_a_poll`].
+async fn settle_reached_jobs(state: &AppState, repo_id: i64) -> SettleRound {
+    let mut round = SettleRound::default();
     loop {
-        let before = seen.len();
-        expand_ready_matrices(state, repo_id, &mut seen).await;
-        decide_ready_conditions(state, repo_id, &mut seen).await;
-        if seen.len() == before {
-            return;
+        let before = round.seen.len();
+        expand_ready_matrices(state, repo_id, &mut round).await;
+        decide_ready_conditions(state, repo_id, &mut round).await;
+        if round.seen.len() == before {
+            return round;
         }
     }
 }
 
-/// Expand every matrix of `repo_id` whose stage was reached, but those `seen`:
-/// one that could not be expanded is tried once a poll. Each is carried to its
+/// What came of settling the reached jobs of one repository.
+#[derive(Default)]
+struct SettleRound {
+    /// Every job that was tried, by its id. Each is tried once.
+    seen: std::collections::HashSet<i64>,
+    unsettled: Vec<UnsettledJob>,
+    /// The database did not say which jobs there are, so one that is not
+    /// `unsettled` may be so all the same.
+    unlisted: bool,
+}
+
+/// A job the server could neither run nor skip, and why not.
+struct UnsettledJob {
+    job: rg_db::entities::pipeline_job::Model,
+    error: anyhow::Error,
+}
+
+/// How long the server tries to settle one job before the job fails.
+pub const UNSETTLED_JOB_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// The jobs that could not be settled, by their id. Kept by the pass that asks,
+/// so the time starts anew with the server.
+pub type UnsettledJobs = std::collections::HashMap<i64, UnsettledFor>;
+
+/// How long one job could not be settled for a reason of its own.
+///
+/// Only the time between two passes that both found that reason counts. While
+/// the database fails nothing is known of the job, which may be a sound one.
+pub struct UnsettledFor {
+    repo_id: i64,
+    counted: std::time::Duration,
+    /// When the last pass found the reason. `None` if the database failed since.
+    found: Option<tokio::time::Instant>,
+}
+
+impl UnsettledFor {
+    /// Keep the time that has been counted, and count none until the next pass
+    /// that finds the reason.
+    fn pause(mut self) -> Self {
+        self.found = None;
+        self
+    }
+}
+
+/// Settle what runners' polls and finishes left, on a server whose jobs run on
+/// external runners: the last job of a pipeline may have ended while a job after
+/// it could not be decided, and no runner may ever ask for work again. A job
+/// that cannot be settled for `deadline` fails, with the reason in its log, so
+/// that its pipeline ends. An error of the database is no such reason, however
+/// long it lasts.
+pub async fn settle_jobs_without_a_poll(
+    state: &AppState,
+    known: &mut UnsettledJobs,
+    deadline: std::time::Duration,
+) {
+    if !state.external_runners {
+        // The embedded runner settles them as it walks its pipeline.
+        return;
+    }
+    let mut before = std::mem::take(known);
+    let repositories = match rg_db::ops::pipeline_condition_ops::repositories_with_deferred_jobs(
+        &state.db,
+    )
+    .await
+    {
+        Ok(repositories) => repositories,
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "Runner watchdog: failed to look for jobs that wait to be decided");
+            known.extend(before.into_iter().map(|(id, job)| (id, job.pause())));
+            return;
+        }
+    };
+    for repo_id in repositories {
+        let round = settle_reached_jobs(state, repo_id).await;
+        let mut failed_one = false;
+        for unsettled in round.unsettled {
+            let job_id = unsettled.job.id;
+            let earlier = before.remove(&job_id);
+            if rg_db::is_database_error(&unsettled.error) {
+                known.extend(earlier.map(|job| (job_id, job.pause())));
+                continue;
+            }
+            let now = tokio::time::Instant::now();
+            let Some(mut job) = earlier else {
+                known.insert(
+                    job_id,
+                    UnsettledFor {
+                        repo_id,
+                        counted: std::time::Duration::ZERO,
+                        found: Some(now),
+                    },
+                );
+                continue;
+            };
+            job.counted += job
+                .found
+                .map_or(std::time::Duration::ZERO, |last| now - last);
+            job.found = Some(now);
+            if job.counted >= deadline && fail_unsettled_job(state, unsettled, job.counted).await {
+                failed_one = true;
+            } else {
+                known.insert(job_id, job);
+            }
+        }
+        if round.unlisted {
+            known.extend(
+                before
+                    .extract_if(|_, job| job.repo_id == repo_id)
+                    .map(|(id, job)| (id, job.pause())),
+            );
+        }
+        if failed_one {
+            // The failure may have reached another stage, whose jobs are to be
+            // skipped, or to run after it.
+            settle_reached_jobs(state, repo_id).await;
+        }
+    }
+}
+
+/// Fail a job that could not be settled `for_long`. Whether it is over.
+async fn fail_unsettled_job(
+    state: &AppState,
+    unsettled: UnsettledJob,
+    for_long: std::time::Duration,
+) -> bool {
+    let UnsettledJob { job, error } = unsettled;
+    let job_id = job.id;
+    // The whole chain is in the server's log; it may name what is not for
+    // everybody who can read the job.
+    let log = format!(
+        "[plombir-git] This job was ended: for {} minutes the server could not decide whether it \
+         runs, or with which matrix. The last error was: {error}\n",
+        for_long.as_secs() / 60
+    );
+    let ending = state.clone();
+    let ended = state.tracked_ref_operation(async move {
+        let settled =
+            rg_db::ops::pipeline_condition_ops::settle_held_job(&ending.db, &job, "failed", &log)
+                .await?;
+        match settled {
+            Some(pipeline) => pipeline_finished(&ending, &pipeline, true).await,
+            None => pipeline_may_wait(&ending, job.stage_id).await,
+        }
+        Ok(())
+    });
+    match ended.await {
+        Ok(()) => {
+            tracing::warn!(job_id, "ended a job that could not be decided");
+            true
+        }
+        Err(error) => {
+            tracing::error!(job_id, error = %format!("{error:#}"), "a job that could not be decided could not be ended either");
+            false
+        }
+    }
+}
+
+/// Let the merge queue look at the pipeline of `stage_id`, if it is one of its
+/// own and waits for a person now. Asked after whatever may have been the last
+/// thing it had to do before that: nothing more happens to it by itself.
+async fn pipeline_may_wait(state: &AppState, stage_id: i64) {
+    use rg_db::ops::pipeline_ops;
+
+    let found = async {
+        let Some(stage) = pipeline_ops::get_stage_by_id(&state.db, stage_id).await? else {
+            return Ok(None);
+        };
+        pipeline_ops::get_pipeline(&state.db, stage.pipeline_id).await
+    };
+    match found.await {
+        Ok(Some(pipeline))
+            if pipeline_ops::is_active_pipeline_work(&pipeline.status)
+                && rg_core::ci::moves_waiting_merges(&pipeline) =>
+        {
+            state
+                .evaluate_merges_and_spawn_hooks(pipeline.repo_id, &pipeline.commit_sha, None)
+                .await;
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            stage_id,
+            error = %format!("{error:#}"),
+            "the merge queue was not told whether its pipeline waits; its next regular pass finds out"
+        ),
+    }
+}
+
+/// Expand every matrix of `repo_id` whose stage was reached, but those `round`
+/// has seen: one that could not be expanded is tried once a poll and added to
+/// the unsettled ones. Each is carried to its
 /// end, for the poll that found it may be over in the middle, with a pipeline
 /// settled and nobody told. A failure is the
 /// expansion's own to report — the placeholder fails with the reason, or the
 /// error is logged here — and never the poll's: the runner asked for work,
 /// and other jobs may still be there to give it.
-async fn expand_ready_matrices(
-    state: &AppState,
-    repo_id: i64,
-    seen: &mut std::collections::HashSet<i64>,
-) {
+async fn expand_ready_matrices(state: &AppState, repo_id: i64, round: &mut SettleRound) {
     let ready = match rg_db::ops::pipeline_matrix_ops::ready_deferred_jobs(&state.db, repo_id).await
     {
         Ok(ready) => ready,
         Err(error) => {
             tracing::error!(repo_id, error = %format!("{error:#}"), "poll_job: deferred matrices could not be listed");
+            round.unlisted = true;
             return;
         }
     };
     for placeholder in ready {
-        if !seen.insert(placeholder.id) {
+        if !round.seen.insert(placeholder.id) {
             continue;
         }
         let job_id = placeholder.id;
+        let job = placeholder.clone();
         let polled = state.clone();
         let expanded = state.tracked_ref_operation(async move {
             let settled = polled
                 .ci_engine
                 .expand_deferred_matrix(&polled.db, &placeholder)
                 .await?;
-            if let Some(pipeline) = settled {
-                pipeline_finished(&polled, &pipeline, true).await;
+            match settled {
+                Some(pipeline) => pipeline_finished(&polled, &pipeline, true).await,
+                None => pipeline_may_wait(&polled, placeholder.stage_id).await,
             }
             Ok(())
         });
@@ -1037,6 +1272,7 @@ async fn expand_ready_matrices(
                 error = %format!("{error:#}"),
                 "poll_job: a deferred matrix could not be expanded"
             );
+            round.unsettled.push(UnsettledJob { job, error });
         }
     }
 }
@@ -1044,11 +1280,7 @@ async fn expand_ready_matrices(
 /// Decide every job of `repo_id` that waits for the jobs it needs and whose
 /// stage was reached — run it or skip it. Like [`expand_ready_matrices`], a
 /// failure is the decision's own to report and never the poll's.
-async fn decide_ready_conditions(
-    state: &AppState,
-    repo_id: i64,
-    seen: &mut std::collections::HashSet<i64>,
-) {
+async fn decide_ready_conditions(state: &AppState, repo_id: i64, round: &mut SettleRound) {
     let ready = match rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(
         &state.db, repo_id,
     )
@@ -1057,22 +1289,25 @@ async fn decide_ready_conditions(
         Ok(ready) => ready,
         Err(error) => {
             tracing::error!(repo_id, error = %format!("{error:#}"), "poll_job: held jobs could not be listed");
+            round.unlisted = true;
             return;
         }
     };
     for held in ready {
-        if !seen.insert(held.id) {
+        if !round.seen.insert(held.id) {
             continue;
         }
         let job_id = held.id;
+        let job = held.clone();
         let polled = state.clone();
         let decided = state.tracked_ref_operation(async move {
             let settled = polled
                 .ci_engine
                 .decide_deferred_condition(&polled.db, &held)
                 .await?;
-            if let Some(pipeline) = settled {
-                pipeline_finished(&polled, &pipeline, true).await;
+            match settled {
+                Some(pipeline) => pipeline_finished(&polled, &pipeline, true).await,
+                None => pipeline_may_wait(&polled, held.stage_id).await,
             }
             Ok(())
         });
@@ -1082,6 +1317,7 @@ async fn decide_ready_conditions(
                 error = %format!("{error:#}"),
                 "poll_job: a held job could not be decided"
             );
+            round.unsettled.push(UnsettledJob { job, error });
         }
     }
 }
@@ -1121,6 +1357,7 @@ enum Lacking {
     JavascriptActions,
     CompositeFiles,
     TextOutputs,
+    Expressions,
 }
 
 impl Lacking {
@@ -1131,6 +1368,23 @@ impl Lacking {
             Self::JavascriptActions => javascript_protocol_refusal(runner_id, job),
             Self::CompositeFiles => composite_files_protocol_refusal(runner_id, job),
             Self::TextOutputs => text_outputs_protocol_refusal(runner_id, job),
+            Self::Expressions => expressions_protocol_refusal(runner_id, job),
+        }
+    }
+
+    /// What the log of a waiting job says of it, and the protocol it takes;
+    /// `None` for what only the runner's machine is told.
+    fn said_in_the_log(self) -> Option<(&'static str, u32)> {
+        match self {
+            Self::TextOutputs => Some((
+                "puts an output of a step or of a needed job into `env:` or `working-directory`",
+                rg_core::ci::TEXT_OUTPUTS_PROTOCOL,
+            )),
+            Self::Expressions => Some((
+                "has an `if:` of a step, or an expression, that older runners do not know",
+                rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL,
+            )),
+            _ => None,
         }
     }
 }
@@ -1139,12 +1393,13 @@ impl Lacking {
 /// so a job can be passed over before anything is prepared for it. A column
 /// that cannot be read lacks nothing: [`prepare_dispatch`] refuses the job.
 ///
-/// The last protocol a job waits for is [`rg_core::ci::TEXT_OUTPUTS_PROTOCOL`].
-/// What came with [`rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL`] older runners
-/// did in their own way in workflows that ran before it, and still do; the log
-/// of such a job names it ([`StoredJobContext::done_otherwise_by`]).
+/// Of what came with [`rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL`] a job waits
+/// only for expressions that no workflow could have before
+/// ([`asks_in_new_words`]). The rest older runners did in their own way in
+/// workflows that ran then, and still do; the log of such a job names it
+/// ([`StoredJobContext::done_otherwise_by`]).
 fn lacking(job: &rg_db::entities::pipeline_job::Model, protocol: u32) -> Option<Lacking> {
-    if protocol >= rg_core::ci::TEXT_OUTPUTS_PROTOCOL {
+    if protocol >= rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL {
         return None;
     }
     let steps: Vec<serde_json::Value> = stored(job.steps.as_deref());
@@ -1163,12 +1418,16 @@ fn lacking(job: &rg_db::entities::pipeline_job::Model, protocol: u32) -> Option<
     } else if protocol < rg_core::ci::COMPOSITE_FILES_PROTOCOL && runs_composite_with_files(&steps)
     {
         Some(Lacking::CompositeFiles)
-    } else if puts_an_output_into_a_field(
-        &steps,
-        context.secrets.as_ref(),
-        &stored(job.variables.as_deref()),
-    ) {
+    } else if protocol < rg_core::ci::TEXT_OUTPUTS_PROTOCOL
+        && puts_an_output_into_a_field(
+            &steps,
+            context.secrets.as_ref(),
+            &stored(job.variables.as_deref()),
+        )
+    {
         Some(Lacking::TextOutputs)
+    } else if asks_in_new_words(&steps, &context, &stored(job.variables.as_deref())) {
+        Some(Lacking::Expressions)
     } else {
         None
     }
@@ -1183,8 +1442,8 @@ fn stored<T: serde::de::DeserializeOwned + Default>(column: Option<&str>) -> T {
 
 /// `first`, the oldest job `runner` could be handed, or the next one behind it
 /// that the runner is new enough for. With none in reach, `426` naming `first`
-/// (card_201c1acaec2e). Every job passed over for its outputs says in its log
-/// why it waits.
+/// (card_201c1acaec2e). A job passed over says in its log why it waits, where
+/// [`Lacking::said_in_the_log`] has it.
 async fn runnable_from(
     state: &AppState,
     first: rg_db::entities::pipeline_job::Model,
@@ -1197,8 +1456,8 @@ async fn runnable_from(
     // jobs of a long queue the others are explained once their turn is near.
     const EXPLAINED_AT_ONCE: usize = 100;
     let mut to_explain = Vec::new();
-    if lack == Lacking::TextOutputs {
-        to_explain.push(first.id);
+    if let Some(why) = lack.said_in_the_log() {
+        to_explain.push((first.id, why));
     }
     let next = rg_db::ops::pipeline_ops::next_pending_job(
         &state.db,
@@ -1207,15 +1466,17 @@ async fn runnable_from(
         first.id,
         |job| {
             let lack = lacking(job, runner.protocol);
-            if lack == Some(Lacking::TextOutputs) && to_explain.len() < EXPLAINED_AT_ONCE {
-                to_explain.push(job.id);
+            if let Some(why) = lack.and_then(Lacking::said_in_the_log) {
+                if to_explain.len() < EXPLAINED_AT_ONCE {
+                    to_explain.push((job.id, why));
+                }
             }
             lack.is_none()
         },
     )
     .await;
-    for job_id in to_explain {
-        say_why_the_job_waits(state, job_id, runner).await;
+    for (job_id, why) in to_explain {
+        say_why_the_job_waits(state, job_id, why, runner).await;
     }
     match next {
         Ok(Some(job)) => Ok(job),
@@ -1381,11 +1642,95 @@ fn text_outputs_protocol_refusal(
         .into_response()
 }
 
+/// Whether a step says what no workflow could before
+/// [`rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL`], the workflow being refused:
+/// an `if:` in words that came with it, or the name of a step or of a needed job
+/// in another case than it is declared in, which reads as empty there.
+fn asks_in_new_words(
+    steps: &[serde_json::Value],
+    context: &StoredJobContext,
+    variables: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let declared = |ids: Vec<&str>, id: &str| {
+        ids.contains(&id) || !ids.iter().any(|known| rg_core::ci::same_name(known, id))
+    };
+    // `name` is a condition's, or what an expression of a text begins with.
+    let is_new = |name: &str| {
+        let mut parts = name.split('.');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("steps"), Some(id), Some(_)) => {
+                let steps = steps.iter().chain(&context.actions);
+                !declared(steps.filter_map(|step| step["id"].as_str()).collect(), id)
+            }
+            (Some("needs"), Some(id), Some(_)) => {
+                !declared(context.needs.keys().map(String::as_str).collect(), id)
+            }
+            _ => false,
+        }
+    };
+    let in_a_text = |text: &str| {
+        text.split("${{ ")
+            .skip(1)
+            .filter_map(|rest| rest.split_once(" }}"))
+            .any(|(name, _)| is_new(name))
+    };
+    steps.iter().any(|step| {
+        let condition = step["condition"].as_str().unwrap_or_default();
+        let fields = ["run", "working_directory"].map(|field| step[field].as_str());
+        let env = step["env"]
+            .as_object()
+            .into_iter()
+            .flat_map(|env| env.values());
+        !rg_core::ci::readable_before(condition)
+            || rg_core::ci::names_in_condition(condition)
+                .iter()
+                .any(|name| is_new(name))
+            || fields
+                .into_iter()
+                .chain(env.map(serde_json::Value::as_str))
+                .flatten()
+                .any(in_a_text)
+    }) || context.outputs.values().any(|text| in_a_text(text))
+        || variables
+            .values()
+            .filter_map(serde_json::Value::as_str)
+            .any(in_a_text)
+}
+
+/// [`steps_protocol_refusal`] for a runner that does not know the expressions
+/// of the job's steps: the step would fail, or read a name as empty.
+fn expressions_protocol_refusal(
+    runner_id: i64,
+    job: &rg_db::entities::pipeline_job::Model,
+) -> Response {
+    tracing::warn!(
+        runner_id,
+        job_id = job.id,
+        "poll_job: refused a job to a runner that does not know the expressions of its steps"
+    );
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        Json(serde_json::json!({
+            "error": format!(
+                "job #{} ({}) has an if: of a step, or an expression, that this runner does not \
+                 know. Upgrade plombir-git-runner; the job waits for a runner that can run it.",
+                job.id, job.name
+            ),
+        })),
+    )
+        .into_response()
+}
+
 /// Tell whoever opens a waiting job which runner was refused it and what to do
 /// about it: the refusal itself is read only on the runner's machine. Written
 /// into the job's log, which the run replaces, once per runner and protocol
 /// however often it polls. Never the poll's failure.
-async fn say_why_the_job_waits(state: &AppState, job_id: i64, runner: &PollingRunner<'_>) {
+async fn say_why_the_job_waits(
+    state: &AppState,
+    job_id: i64,
+    (why, takes): (&str, u32),
+    runner: &PollingRunner<'_>,
+) {
     /// More than every runner of a repository has to say here.
     const READ: i64 = 64 * 1024;
     let PollingRunner {
@@ -1396,10 +1741,8 @@ async fn say_why_the_job_waits(state: &AppState, job_id: i64, runner: &PollingRu
     } = *runner;
     let notice = format!(
         "[plombir-git] This job is waiting: runner `{runner_name}` (#{runner_id}) is too old for \
-         it. The job puts an output of a step or of a needed job into `env:` or \
-         `working-directory`, which takes runner protocol {}; this runner speaks {protocol}. \
-         Upgrade plombir-git-runner on that machine, or let a newer runner take the job.",
-        rg_core::ci::TEXT_OUTPUTS_PROTOCOL
+         it. The job {why}, which takes runner protocol {takes}; this runner speaks {protocol}. \
+         Upgrade plombir-git-runner on that machine, or let a newer runner take the job."
     );
     let said = rg_db::ops::pipeline_ops::get_job_log_slice(&state.db, job_id, 0, READ)
         .await
@@ -1507,6 +1850,7 @@ fn steps_protocol_refusal(runner_id: i64, job: &rg_db::entities::pipeline_job::M
 async fn poll_scope(
     state: &AppState,
     runner_id: i64,
+    names_its_jobs: bool,
 ) -> Result<(i64, Vec<String>, String), Response> {
     match rg_db::ops::runner_ops::find_by_id(&state.db, runner_id).await {
         Ok(Some(runner)) => {
@@ -1516,20 +1860,28 @@ async fn poll_scope(
                 )
                 .into_response());
             };
-            // The status is what an administrator reads, and the poll is what
-            // makes it true; the work this request is for does not wait on it,
-            // so a refused write is logged rather than refusing the poll.
-            if runner.status == "offline" {
-                if let Err(error) =
+            // The status is what an administrator reads, and what a claim goes
+            // by: a runner that is `offline` is given no job. So a poll that
+            // could not write it has nothing to answer with.
+            //
+            // One that does not name its jobs says by asking that it has none.
+            let marked = match runner.status.as_str() {
+                "offline" => {
                     rg_db::ops::runner_ops::mark_polling_runner_online(&state.db, runner_id).await
-                {
-                    tracing::warn!(
-                        runner_id,
-                        error = %format!("{error:#}"),
-                        "poll_job: could not mark the polling runner online"
-                    );
                 }
-            }
+                "busy" if !names_its_jobs => {
+                    rg_db::ops::runner_ops::mark_busy_runner_online(&state.db, runner_id).await
+                }
+                _ => Ok(()),
+            };
+            marked.map_err(|error| {
+                tracing::error!(
+                    runner_id,
+                    error = %format!("{error:#}"),
+                    "poll_job: could not mark the polling runner online"
+                );
+                AppError::from(error).into_response()
+            })?;
             match serde_json::from_str(&runner.labels) {
                 Ok(labels) => Ok((repo_id, labels, runner.name)),
                 Err(error) => {
@@ -1549,6 +1901,25 @@ async fn poll_scope(
                 error = %format!("{error:#}"),
                 "poll_job: runner lookup failed"
             );
+            Err(AppError::from(error).into_response())
+        }
+    }
+}
+
+/// End a poll whose runner was removed or stopped since it began: `401`, as its
+/// next request is answered, or `204`, after which one that is there after all
+/// asks again. The claim refuses such a runner too, and that decides; without this
+/// the poll would try the same job until its time is up, with the secrets of the
+/// repository opened for it each time.
+async fn still_asks(state: &AppState, runner_id: i64) -> Result<(), Response> {
+    match rg_db::ops::runner_ops::find_by_id(&state.db, runner_id).await {
+        Ok(Some(runner)) if runner.status == "offline" => {
+            Err((StatusCode::NO_CONTENT, Json(serde_json::json!({}))).into_response())
+        }
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(AppError::unauthorized("the runner was removed").into_response()),
+        Err(error) => {
+            tracing::error!(runner_id, error = %format!("{error:#}"), "poll_job: runner lookup failed");
             Err(AppError::from(error).into_response())
         }
     }
@@ -1850,6 +2221,7 @@ async fn agent_run_variables(
 ) -> Result<Option<AgentHandOut>, Response> {
     let credentials = rg_core::agent::job::job_credentials(
         &state.db,
+        state.agents_enabled,
         &state.encryption_key,
         state.external_url.as_deref(),
         pipeline,
@@ -1885,6 +2257,80 @@ async fn agent_run_variables(
             Err(AppError::conflict(log).into_response())
         }
     }
+}
+
+/// End `job` where a runner of `protocol` would put more of the outputs of other
+/// jobs into a step than [`rg_core::ci::reads_too_much_of_needs`] allows — a newer
+/// runner counts them itself, and those of the job's own steps with them — or where
+/// a call it needs left more than a job may. Whether the job is not to be handed
+/// out.
+async fn fail_what_reads_too_much(
+    state: &AppState,
+    job: &rg_db::entities::pipeline_job::Model,
+    protocol: u32,
+) -> Result<bool, Response> {
+    let context: StoredJobContext = stored(job.job_context.as_deref());
+    let counts_itself = protocol >= rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL;
+    if context.needs.is_empty() || (counts_itself && context.needed_calls.is_empty()) {
+        return Ok(false);
+    }
+    let read = async {
+        let pipeline_id = rg_db::ops::pipeline_ops::get_stage_by_id(&state.db, job.stage_id)
+            .await?
+            .map(|stage| stage.pipeline_id)
+            .unwrap_or_default();
+        rg_core::ci::needed_jobs(
+            &state.db,
+            pipeline_id,
+            &context.needs,
+            &context.needed_calls,
+        )
+        .await
+    };
+    let needs = read
+        .await
+        .map_err(|error| {
+            tracing::error!(job_id = job.id, error = %format!("{error:#}"), "poll_job: the outputs a job reads could not be measured");
+            AppError::from(error).into_response()
+        })?;
+    let steps: Vec<serde_json::Value> = stored(job.steps.as_deref());
+    let variables: std::collections::BTreeMap<String, serde_json::Value> =
+        stored(job.variables.as_deref());
+    let of_the_steps = steps.iter().map(|step| {
+        let env = step["env"].as_object().into_iter().flatten();
+        [&step["run"], &step["working_directory"]]
+            .into_iter()
+            .chain(env.map(|(_, value)| value))
+            .filter_map(|text| text.as_str())
+            .collect::<Vec<_>>()
+    });
+    let of_the_job = [
+        variables
+            .values()
+            .filter_map(|text| text.as_str())
+            .collect(),
+        context.outputs.values().map(String::as_str).collect(),
+    ];
+    let reason = match &needs {
+        Err(reason) => Some(reason.clone()),
+        Ok(_) if counts_itself => None,
+        Ok(needs) => of_the_steps
+            .chain(of_the_job)
+            .find_map(|texts| rg_core::ci::reads_too_much_of_needs(texts, needs)),
+    };
+    let Some(reason) = reason else {
+        return Ok(false);
+    };
+    let log = format!("[plombir-git] the job was not started: {reason}\n");
+    match rg_db::ops::pipeline_ops::fail_waiting_job(&state.db, job, &log).await {
+        Ok(Some(transition)) => after_job_settled(state, job, "failed", transition).await,
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(job_id = job.id, error = %format!("{error:#}"), "poll_job: a job that reads too much could not be ended");
+            return Err(AppError::from(error).into_response());
+        }
+    }
+    Ok(true)
 }
 
 /// Everything a runner is handed for `job`, and the sealed log mask the claim
@@ -1956,7 +2402,7 @@ async fn prepare_dispatch(
     // A job of steps whose stored steps this server cannot read is refused
     // before the claim, like every other undecodable runner-facing column: a
     // runner handed `steps: null` would run the flat script instead.
-    let steps = match job
+    let mut steps = match job
         .steps
         .as_deref()
         .map(serde_json::from_str::<Vec<serde_json::Value>>)
@@ -1975,12 +2421,14 @@ async fn prepare_dispatch(
     };
     // What the job reads of the jobs it needs, read now: they ran in earlier
     // stages, which is why this job is the one being handed out.
-    let needs = match rg_db::ops::pipeline_step_ops::needs_context(
+    let needs = match rg_core::ci::needed_jobs(
         &state.db,
         pipeline.id,
         &context.needs,
+        &context.needed_calls,
     )
     .await
+    .and_then(|needs| needs.map_err(anyhow::Error::msg))
     {
         Ok(needs) => needs
             .into_iter()
@@ -2005,11 +2453,28 @@ async fn prepare_dispatch(
             cache = settled.cache.unzip();
             artifact = settled.artifact.unzip();
         }
+    } else {
+        // Such a runner refuses a step with a field it does not know. Its script
+        // has the variables as the workflow declares them.
+        for step in steps.iter_mut().flatten() {
+            if let Some(step) = step.as_object_mut() {
+                step.remove("reads_env");
+            }
+        }
     }
     let (cache_key, cache_paths) = cache;
     let (artifact_name, artifact_paths) = artifact;
+    let tool_cache_ref = match rg_core::ci::tool_caches::ref_of_pipeline(&state.db, &pipeline).await
+    {
+        Ok(reference) => reference,
+        Err(error) => {
+            tracing::error!(job_id = job.id, runner_id, error = %format!("{error:#}"), "poll_job: tool cache lookup failed");
+            return Err(AppError::from(error).into_response());
+        }
+    };
     let resp = PollJobResponse {
         needs,
+        tool_cache_ref,
         outputs,
         services: context.services,
         secrets: context.secrets,
@@ -2036,13 +2501,14 @@ async fn prepare_dispatch(
     Ok((resp, encrypted_mask, agent.map(|agent| agent.token)))
 }
 
-/// Claim a prepared job for `runner_id`: `Ok(false)` when another poller or a
-/// cancellation got there first.
+/// Claim a prepared job for `runner_id`: `Ok(false)` when another poller, a
+/// cancellation or the end of the runner itself got there first.
 ///
 /// The candidate came from a snapshot, so `assign_job` re-asserts `pending AND
 /// runner_id IS NULL` and makes the database choose between a concurrent
 /// cancellation or poller. A refused claim needs no backoff: the candidate
-/// query can no longer return that row in the same state.
+/// query can no longer return that row in the same state, or the runner is gone
+/// and the poll ends ([`still_asks`]).
 async fn claim_dispatched_job(
     state: &AppState,
     runner_id: i64,
@@ -2067,7 +2533,7 @@ async fn claim_dispatched_job(
             tracing::info!(
                 job_id,
                 runner_id,
-                "poll_job: candidate was claimed or settled before this runner could take it"
+                "poll_job: candidate was claimed or settled, or the runner ended, before it could take it"
             );
             Ok(false)
         }
@@ -2096,7 +2562,9 @@ async fn claim_dispatched_job(
     ),
     responses(
         (status = 200, description = "Job started", body = serde_json::Value),
+        (status = 401, description = "The runner was removed", body = serde_json::Value),
         (status = 404, description = "Job not found", body = serde_json::Value),
+        (status = 409, description = "The job has ended, or the runner was stopped", body = serde_json::Value),
     ),
 )]
 pub async fn start_job(
@@ -2113,31 +2581,28 @@ pub async fn start_job(
     match rg_db::ops::pipeline_ops::start_runner_job(&state.db, &job, now).await {
         Ok(true) => {}
         // The job settled while this runner was picking it up — a cancellation,
-        // or the watchdog. Saying `200` here would tell the runner to go
-        // execute work the server has already answered `canceled` for.
+        // or the watchdog — or the runner itself was removed or stopped. Saying
+        // `200` here would tell the runner to go execute work the server has
+        // already answered `canceled` for.
         Ok(false) => {
             tracing::info!(
                 runner_id,
                 job_id,
-                "start_job: refused — the job settled before the runner started it"
+                "start_job: refused — the job settled, or the runner ended, before it started"
             );
-            return AppError::conflict("job is no longer active").into_response();
+            return match rg_db::ops::runner_ops::find_by_id(&state.db, runner_id).await {
+                Ok(None) => AppError::unauthorized("the runner was removed").into_response(),
+                Ok(Some(_)) => AppError::conflict("job is no longer active").into_response(),
+                Err(error) => {
+                    tracing::error!(runner_id, error = %format!("{error:#}"), "start_job: runner lookup failed");
+                    AppError::from(error).into_response()
+                }
+            };
         }
         Err(e) => {
             tracing::error!(error = %format!("{e:#}"), "start_job: the job could not be started");
             return AppError::from(e).into_response();
         }
-    }
-
-    // Mark runner as busy. This is not decoration: `busy` is what keeps the
-    // scheduler from handing this runner a second job while it executes this
-    // one, so a swallowed failure oversubscribes the runner — and answering
-    // `200` tells it the whole transition landed. Reporting the failure is
-    // retry-safe: the job stays assigned to this runner, so a repeated `start`
-    // passes the same gate and rewrites the same `running` row.
-    if let Err(e) = rg_db::ops::runner_ops::update_status(&state.db, runner_id, "busy").await {
-        tracing::error!(runner_id, error = %format!("{e:#}"), "Failed to mark runner as busy");
-        return AppError::from(e).into_response();
     }
 
     (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))).into_response()
@@ -2596,6 +3061,7 @@ pub async fn download_action(
     responses(
         (status = 200, description = "Tar archive of the commit assigned to the job", content_type = "application/x-tar"),
         (status = 404, description = "Job, stage, pipeline or repository not found", body = serde_json::Value),
+        (status = 413, description = "The commit is larger than `[ci]` `workspace_max_files` or `workspace_max_mb` allows", body = serde_json::Value),
     ),
 )]
 pub async fn download_workspace(
@@ -2643,6 +3109,22 @@ pub async fn download_workspace(
         .join(format!("{}.git", repository.name));
     let commit_sha = pipeline.commit_sha.clone();
 
+    // Before the first byte: past it, the only refusal is a tar that breaks off.
+    let measured = {
+        let (repo_path, commit_sha) = (repo_path.clone(), commit_sha.clone());
+        let limits = state.storage_limits;
+        tokio::task::spawn_blocking(move || {
+            rg_core::ci::workspaces::refuse_too_large(&repo_path, &commit_sha, &limits)?;
+            rg_git::whole_tree::WholeTree::of(&repo_path)
+        })
+        .await
+    };
+    let whole = match measured {
+        Ok(Ok(whole)) => whole,
+        Ok(Err(error)) => return AppError::from(error).into_response(),
+        Err(error) => return AppError::internal(format!("{error}")).into_response(),
+    };
+
     // Stream `git archive` stdout straight to the runner with an idle guard
     // instead of buffering the whole tar in memory (card_93d08fc4a67f). A large
     // repo's archive no longer sits in RAM, and a slow-drip runner that stops
@@ -2652,15 +3134,23 @@ pub async fn download_workspace(
         Ok(gateway) => gateway,
         Err(error) => return AppError::internal(format!("{error}")).into_response(),
     };
+    // The tree and not the commit: the job gets the files as they are committed,
+    // as from a checkout. For a commit, git fills in what is marked
+    // `export-subst`, and holds each such file in memory (card_74f1177fd892).
+    // What is marked `export-ignore` is in it (card_34b64025151b).
+    let tree = format!("{commit_sha}^{{tree}}");
     let child = match gateway
-        .spawn_async(&["archive", "--format=tar", &commit_sha], Some(&repo_path))
+        .spawn_async(&["archive", "--format=tar", &tree], Some(whole.path()))
         .await
     {
         Ok(child) => child,
         Err(error) => return AppError::internal(format!("{error}")).into_response(),
     };
     let stream = match crate::http_stream::split_git_child(child) {
-        Ok(stream) => stream,
+        Ok(stream) => crate::http_stream::GitChildStream {
+            whole_tree: Some(whole),
+            ..stream
+        },
         Err(error) => return AppError::internal(format!("{error}")).into_response(),
     };
     (
@@ -3035,6 +3525,9 @@ pub async fn upload_cache(
 /// The lookup's own failure stays a failure: `AppError::from` classifies a dead
 /// pool as a retryable `503`, so a check that could not run is never reported
 /// as a check that said no.
+///
+/// Every request about a job comes through here, and is a word about it
+/// ([`keep_alive`]).
 pub(crate) async fn assigned_job(
     state: &AppState,
     runner_id: i64,
@@ -3050,8 +3543,33 @@ pub(crate) async fn assigned_job(
         AppError::from(error)
     })?;
     match job {
-        Some(job) if job.runner_id == Some(runner_id) => Ok(job),
+        Some(job) if job.runner_id == Some(runner_id) => {
+            keep_alive(state, runner_id, &job).await;
+            Ok(job)
+        }
         _ => Err(AppError::not_found("job not found")),
+    }
+}
+
+/// Writes down that a running job was heard of, once its own last word is older
+/// than [`OPPORTUNISTIC_REFRESH_WINDOW`].
+///
+/// [`authenticate_runner`] does so only when the *runner* has been silent that
+/// long. Two processes with one registration keep each other from it: the poll
+/// and the heartbeat of one make the runner fresh and say nothing about the job
+/// of the other, which would be ended as lost while it runs.
+async fn keep_alive(state: &AppState, runner_id: i64, job: &rg_db::entities::pipeline_job::Model) {
+    let heard = job
+        .updated_at
+        .is_some_and(|at| !refresh_due(at.and_utc(), chrono::Utc::now()));
+    if job.status != "running" || heard {
+        return;
+    }
+    let held = [(job.id, Some(job.attempt))];
+    if let Err(error) =
+        rg_db::ops::pipeline_ops::touch_held_jobs(&state.db_write, runner_id, &held).await
+    {
+        tracing::warn!(runner_id, job_id = job.id, error = %format!("{error:#}"), "could not record that a job was heard of");
     }
 }
 
@@ -3282,10 +3800,12 @@ pub async fn finish_job(
     // read it as unfinished, so the stage and the pipeline stayed `running` for
     // good and the PR's required checks never unblocked — all behind a
     // `200 OK` (card_39bf6a755499).
-    let reported = match rg_core::ci::JobStatus::parse_runner_report(&req.status) {
+    let mut reported = match rg_core::ci::JobStatus::parse_runner_report(&req.status) {
         Ok(status) => status,
         Err(error) => return AppError::from(error).into_response(),
     };
+    let mut exit_code = req.exit_code;
+    let mut not_kept = None;
 
     let job = match reported_job(&state, runner_id, job_id, &headers).await {
         Ok(job) => job,
@@ -3322,7 +3842,19 @@ pub async fn finish_job(
             Ok(json) => json,
             Err(error) => return AppError::internal(error.to_string()).into_response(),
         };
-        if let Err(error) =
+        let left = json.len();
+        not_kept =
+            match rg_db::ops::pipeline_step_ops::run_outputs_refusal(&state.db, &job, left).await {
+                Ok(reason) => reason,
+                Err(error) => return AppError::from(error).into_response(),
+            };
+        if not_kept.is_some() {
+            // As a job whose own outputs pass the limit of a job.
+            if exit_code == 0 {
+                exit_code = -1;
+            }
+            reported = rg_core::ci::JobStatus::Failed;
+        } else if let Err(error) =
             rg_db::ops::pipeline_step_ops::record_runner_job_outputs(&state.db, &job, &json).await
         {
             return AppError::from(error).into_response();
@@ -3338,7 +3870,7 @@ pub async fn finish_job(
         runner_id,
         &job,
         reported.as_str(),
-        Some(req.exit_code),
+        Some(exit_code),
         None,
         Some(chrono::Utc::now().naive_utc()),
     )
@@ -3369,6 +3901,17 @@ pub async fn finish_job(
         .into_response();
     }
 
+    if let Some(reason) = not_kept.filter(|_| transition.job_completed_now) {
+        let line = format!("\n{reason}\n");
+        match state.log_write_queue.write(job.id, &line).await {
+            Ok(()) => crate::ws::push_job_log(&state.notification_hub, job.id, &line).await,
+            Err(error) => tracing::warn!(
+                job_id,
+                error = %format!("{error:#}"),
+                "failed to say in a job's log why its outputs were not kept"
+            ),
+        }
+    }
     name_what_was_done_otherwise(&state, &job, runner_protocol(&headers)).await;
     after_job_settled(&state, &job, reported.as_str(), transition).await;
 
@@ -3613,7 +4156,14 @@ fn heartbeat_write_due(
     if path.trim_end_matches('/').ends_with("/heartbeat") {
         return true;
     }
-    let age = now - last_seen_at;
+    refresh_due(last_seen_at, now)
+}
+
+fn refresh_due(
+    last_heard_of: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let age = now - last_heard_of;
     age < chrono::Duration::zero() || age >= OPPORTUNISTIC_REFRESH_WINDOW
 }
 
@@ -3689,7 +4239,7 @@ pub async fn authenticate_runner(
             let kept_alive = match (reported, &held) {
                 (Some(reported), _) => Some(as_named(&[reported])),
                 (None, Some(held)) => Some(as_named(held)),
-                (None, None) => None,
+                (None, None) => kept_alive_unnamed(request.uri().path(), &runner.status),
             };
             // Valid token — also update heartbeat, unless a recent one already
             // stands (see `OPPORTUNISTIC_REFRESH_WINDOW`). The outcome travels
@@ -3752,6 +4302,22 @@ pub async fn authenticate_runner(
     }
 }
 
+/// The jobs a request of a runner below protocol 9 keeps alive, which does not
+/// say what it holds; `None` for the one it started last.
+///
+/// Such a runner runs one job at a time and asks for work only between two, so a
+/// poll says that it has none ([`poll_scope`] takes it out of `busy`). From then
+/// on only a request about the job itself speaks for it. Otherwise the job whose
+/// end did not reach this server would be `running` for as long as the runner
+/// lives.
+fn kept_alive_unnamed(path: &str, runner_status: &str) -> Option<Vec<(i64, Option<i64>)>> {
+    if let Some(job_id) = extract_job_id_from_path(path) {
+        return Some(vec![(job_id, None)]);
+    }
+    let asks_for_work = path.trim_end_matches('/').ends_with("/jobs/poll");
+    (asks_for_work || runner_status != "busy").then(Vec::new)
+}
+
 /// The attempt a request about a job is for; `None` for a request about no job,
 /// and for a runner that does not count them.
 fn reported_attempt(request: &Request) -> Result<Option<rg_core::ci::ClaimedJob>, AppError> {
@@ -3799,7 +4365,8 @@ fn extract_runner_id_from_path(path: &str) -> Option<i64> {
 }
 
 /// DELETE /api/v1/admin/runners/:id
-/// Delete a runner (admin only).
+/// Delete a runner (admin only). A job it never started goes back to the queue;
+/// one it did start ends as `failed` and is not run again by itself.
 #[utoipa::path(
     delete,
     path = "/admin/runners/{id}",
@@ -3838,8 +4405,7 @@ pub async fn delete_runner_admin(
     };
 
     match rg_db::ops::runner_ops::deregister_runner(&state.db, runner_id).await {
-        Ok(true) => {
-            settle_lost_agent_runs(&state).await;
+        Ok(Some(ended)) => {
             record_instance_credential(
                 &state,
                 &actor,
@@ -3853,6 +4419,7 @@ pub async fn delete_runner_admin(
                 runner_details(&runner),
             )
             .await;
+            settle_ended_jobs(&state, ended).await;
             (
                 StatusCode::NO_CONTENT,
                 Json(serde_json::json!({"deleted": true})),
@@ -3862,7 +4429,7 @@ pub async fn delete_runner_admin(
         // The lookup above and this statement are separate, so a concurrent
         // delete can take the row in between. That request owns the revocation
         // and journalled it; this one must not record a second one.
-        Ok(false) => AppError::not_found("runner not found").into_response(),
+        Ok(None) => AppError::not_found("runner not found").into_response(),
         Err(e) => {
             tracing::error!(error = %format!("{e:#}"), "delete_runner_admin failed");
             AppError::from(e).into_response()

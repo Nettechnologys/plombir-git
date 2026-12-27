@@ -49,10 +49,16 @@ struct Fixture {
 /// `alice/app` with `main`; Mallory's fork `mallory/app` with `feature` one
 /// commit ahead, and the fork pull request `mallory:feature` → `main` as #1.
 async fn fixture() -> Fixture {
+    fixture_with(StateOverrides::default()).await
+}
+
+async fn fixture_with(overrides: StateOverrides) -> Fixture {
     let (db, dir) = setup_test_db().await;
     let repo_root = dir.path().join("repos");
     std::fs::create_dir_all(&repo_root).unwrap();
-    let state = build_test_app_state_with(db.clone(), repo_root.clone(), StateOverrides::default());
+    let mut state = build_test_app_state_with(db.clone(), repo_root.clone(), overrides);
+    // A job waits for a runner to ask for it; the server runs none itself.
+    state.external_runners = true;
     let app = rg_http::create_router_for_test(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -161,6 +167,11 @@ impl Fixture {
     /// Mallory pushes one new commit onto `feature` of her fork, starting
     /// from `from`, over smart HTTP; its sha.
     fn push_to_fork(&self, from: &str, file: &str) -> String {
+        self.push_files_to_fork(from, &[(file, &format!("{file}\n"))])
+    }
+
+    /// [`Self::push_to_fork`] with these files and what is in them.
+    fn push_files_to_fork(&self, from: &str, files: &[(&str, &str)]) -> String {
         let host = self.base.trim_start_matches("http://");
         let remote = format!("http://mallory:{}@{host}/mallory/app.git", self.mallory_pat);
         let dir = tempfile::tempdir().unwrap();
@@ -180,9 +191,13 @@ impl Fixture {
             &["config", "user.email", "mallory@example.test"],
             Some(&checkout),
         );
-        std::fs::write(checkout.join(file), format!("{file}\n")).unwrap();
+        for (file, content) in files {
+            let file = checkout.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        }
         git(&["add", "."], Some(&checkout));
-        git(&["commit", "-m", file], Some(&checkout));
+        git(&["commit", "-m", files[0].0], Some(&checkout));
         git(
             &["push", &remote, "HEAD:refs/heads/feature"],
             Some(&checkout),
@@ -679,4 +694,82 @@ async fn an_external_ci_report_releases_a_forks_pull_request() {
         "merged",
         "the report did not release the merge that waited for it"
     );
+}
+
+/// A workflow of a fork runs nothing in the base repository before a maintainer
+/// approves the head, also when it only calls another workflow file: there is no
+/// job to give a secret to, and none to publish an artifact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_called_workflow_of_a_fork_waits_for_approval() {
+    let f = fixture_with(StateOverrides {
+        ci_engine: Some(std::sync::Arc::new(rg_ci::CiEngine::new())),
+        ..StateOverrides::default()
+    })
+    .await;
+    let secret = f
+        .http
+        .put(format!(
+            "{}/api/v1/repos/alice/app/actions/secrets/DEPLOY_TOKEN",
+            f.base
+        ))
+        .bearer_auth(&f.alice)
+        .json(&serde_json::json!({ "value": "kept-by-alice" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(secret.status(), 201);
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        &f.db, f.repo_id, "waiting", "[]", None, None, None,
+    )
+    .await
+    .unwrap();
+    let poll = async || {
+        f.http
+            .get(format!(
+                "{}/api/v1/runners/{}/jobs/poll?timeout=1",
+                f.base, runner.id
+            ))
+            .bearer_auth(&runner_token)
+            .header(
+                rg_core::ci::RUNNER_PROTOCOL_HEADER,
+                rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL.to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    };
+    f.push_files_to_fork(
+        "feature",
+        &[
+            (
+                ".gitea/workflows/pr.yml",
+                "on: pull_request\njobs:\n  call:\n    uses: ./.gitea/workflows/shared.yml\n",
+            ),
+            (
+                ".gitea/workflows/shared.yml",
+                "on: workflow_call\njobs:\n  build:\n    steps:\n      - run: echo building\n        \
+                 env:\n          TOKEN: ${{ secrets.DEPLOY_TOKEN }}\n",
+            ),
+        ],
+    );
+    f.settle().await;
+
+    let jobs = async || {
+        rg_db::ops::pipeline_ops::list_job_ids_by_repo(&f.db, f.repo_id)
+            .await
+            .unwrap()
+    };
+    assert_eq!(jobs().await, Vec::<i64>::new());
+    let nothing = poll().await;
+    assert!(!nothing.contains("building"), "{nothing}");
+
+    f.approve_ci().await;
+    f.settle().await;
+    assert_eq!(jobs().await.len(), 1);
+    let job = poll().await;
+    assert!(job.contains("building"), "{job}");
+    assert!(job.contains("kept-by-alice"), "{job}");
 }

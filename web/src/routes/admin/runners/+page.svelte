@@ -8,6 +8,7 @@
   import { isAdmin, isAuthReady, isLoggedIn } from '#lib/stores/auth.svelte';
   import { untrack } from 'svelte';
   import Modal from '#lib/components/Modal.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
 
@@ -169,7 +170,7 @@
   </div>
 
   {#if error}
-    <div class="error">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if registeredRunner}
@@ -334,7 +335,6 @@
   h2 { margin: 0 0 1rem; font-size: 1rem; }
   .meta, .loading, .empty, .muted { color: var(--text-secondary); }
   .empty { font-style: italic; }
-  .error { color: #f85149; background: rgba(248, 81, 73, 0.1); padding: 0.5rem 0.75rem; border-radius: 6px; margin-bottom: 1rem; }
   .panel, .token-banner { background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
   .token-banner { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .token-banner p { color: var(--text-secondary); margin: 0.25rem 0 0.75rem; }
@@ -345,7 +345,7 @@
   .form-grid { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(220px, 1.5fr); gap: 0.75rem; align-items: end; }
   label { display: flex; flex-direction: column; gap: 0.35rem; }
   label span { color: var(--text-secondary); font-size: 0.85rem; font-weight: 600; }
-  input { padding: 0.5rem 0.65rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-primary); color: var(--text-primary); }
+  input { padding: 0.5rem 0.65rem; border: 1px solid var(--control-border); border-radius: 6px; background: var(--bg-primary); color: var(--text-primary); }
   .runner-label-field { display: flex; flex-direction: column; gap: 0.35rem; grid-column: 1 / -1; }
   .field-label { color: var(--text-secondary); font-size: 0.85rem; font-weight: 600; }
   .field-hint, .runner-labels-empty { color: var(--text-secondary); font-size: 0.85rem; }
@@ -365,14 +365,13 @@
   .labels { display: flex; flex-wrap: wrap; gap: 0.35rem; }
   .labels span { padding: 0.1rem 0.4rem; border: 1px solid var(--border); border-radius: 999px; color: var(--text-secondary); font-size: 0.8rem; }
   .actions { text-align: right; }
-  .badge { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 999px; font-size: 0.8rem; background: rgba(139, 148, 158, 0.15); color: var(--text-secondary); border: 1px solid var(--border); }
-  .badge.online { background: rgba(63, 185, 80, 0.15); color: #3fb950; border-color: #3fb950; }
+  .badge { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 999px; font-size: 0.8rem; background: var(--neutral-bg); color: var(--text-secondary); border: 1px solid var(--border); }
+  .badge.online { background: var(--success-bg); color: var(--success-text); border-color: var(--green); }
   .pagination { display: flex; align-items: center; gap: 1rem; margin-top: 1rem; }
   .pagination button, .btn-secondary { background: var(--bg-primary); border: 1px solid var(--border); color: var(--text-primary); border-radius: 6px; padding: 0.45rem 0.8rem; cursor: pointer; }
   .pagination button:disabled, .btn-primary:disabled, .btn-danger:disabled { opacity: 0.6; cursor: not-allowed; }
-  .btn-primary { background: var(--accent); border: 1px solid var(--accent); color: #fff; border-radius: 6px; padding: 0.5rem 0.9rem; cursor: pointer; font-weight: 600; }
-  .btn-danger { background: rgba(248, 81, 73, 0.15); border: 1px solid #f85149; color: #f85149; border-radius: 4px; padding: 0.25rem 0.6rem; font-size: 0.8rem; cursor: pointer; }
-  .btn-danger:hover { background: rgba(248, 81, 73, 0.25); }
+  .btn-primary { background: var(--fill-accent); border: 1px solid var(--fill-accent); color: var(--on-fill); border-radius: 6px; padding: 0.5rem 0.9rem; cursor: pointer; font-weight: 600; }
+  .btn-danger { background: var(--danger-bg); border: 1px solid var(--red); color: var(--danger-text); border-radius: 4px; padding: 0.25rem 0.6rem; font-size: 0.8rem; cursor: pointer; }
   /* The panel itself is lib/components/Modal.svelte; `.modal` scopes its content. */
   .modal p { color: var(--text-secondary); margin: 0 0 1rem; }
   .modal-actions { display: flex; gap: 0.75rem; justify-content: flex-end; margin-top: 1.25rem; }

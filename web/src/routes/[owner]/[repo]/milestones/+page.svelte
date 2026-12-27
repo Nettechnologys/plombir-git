@@ -17,6 +17,7 @@
   import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -233,7 +234,7 @@
   </div>
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if canWrite}
@@ -321,7 +322,7 @@
   .page-header h1 { margin: 0; font-size: 24px; }
   .page-header p { margin: 6px 0 0; color: var(--text-secondary); }
   select, input, textarea {
-    border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-primary);
+    border: 1px solid var(--control-border); border-radius: var(--radius); background: var(--bg-primary);
     color: var(--text-primary); padding: 7px 10px; box-sizing: border-box;
   }
   .editor { border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; margin-bottom: 20px; }
@@ -339,11 +340,11 @@
   .milestone h2 { margin: 0; font-size: 16px; }
   .milestone p { margin: 8px 0; color: var(--text-secondary); white-space: pre-wrap; }
   .milestone-meta { font-size: 12px; color: var(--text-muted); }
-  .state-badge { border-radius: 10px; padding: 2px 8px; font-size: 11px; background: rgba(63, 185, 80, 0.15); color: var(--green); }
-  .state-badge.closed { background: rgba(110, 118, 129, 0.18); color: var(--text-secondary); }
+  .state-badge { border-radius: 10px; padding: 2px 8px; font-size: 11px; background: var(--success-bg); color: var(--success-text); }
+  .state-badge.closed { background: var(--neutral-bg); color: var(--text-secondary); }
   .milestone-actions { align-items: flex-start; margin-top: 0; }
   button { border-radius: var(--radius); padding: 6px 12px; cursor: pointer; }
-  .btn-primary { background: var(--accent); border: 1px solid var(--accent); color: #fff; }
+  .btn-primary { background: var(--fill-accent); border: 1px solid var(--fill-accent); color: var(--on-fill); }
   .btn-outline { background: none; border: 1px solid var(--border); color: var(--text-primary); }
   .btn-danger { background: none; border: 1px solid var(--red); color: var(--red); }
   button:disabled { opacity: 0.5; cursor: not-allowed; }

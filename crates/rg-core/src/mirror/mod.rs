@@ -1,6 +1,8 @@
 //! Mirror service — sync and manage repository mirrors from remote sources.
 /// LFS objects a mirror pass fetches after the refs.
 pub(crate) mod lfs;
+/// What both schedulers have under way.
+mod passes;
 /// Push mirrors: the repository sends its branches and tags to another forge.
 pub mod push;
 /// The loop that sends due push mirrors out.

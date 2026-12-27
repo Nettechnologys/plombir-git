@@ -892,6 +892,33 @@ async fn retrying_a_pipeline_whose_ref_is_gone_is_a_conflict_without_a_graph() {
     );
 }
 
+/// The entry that names what a push did not start stands for no commit, so there is
+/// nothing to run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_record_of_refs_without_a_pipeline_is_not_retried() {
+    let h = harness("retry-limit").await;
+    let mut left_out = rg_core::ci::PushPipelines::default();
+    left_out.leave_out("refs/heads/main");
+    let record = rg_core::ci::publish_left_out(&h.db, None, None, h.repo_id, None, &left_out)
+        .await
+        .expect("record what was left out")
+        .expect("something was");
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/repos/{}/trg-repo/pipelines/{record}/retry",
+            h.base, h.owner
+        ))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("retry the record");
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let body = response.text().await.expect("conflict body");
+    assert!(body.contains("did not start"), "{body}");
+    assert!(h.engine.triggered.lock().unwrap().is_empty());
+}
+
 /// card_6860d4a03e16: automatic producers silently omit a valid native config
 /// that selects no work, but an operator explicitly pressing Run or Retry must
 /// get a precise refusal. Both handlers have to preserve the typed engine

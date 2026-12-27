@@ -241,3 +241,31 @@ async fn a_page_the_target_already_holds_is_kept() {
         "the import overwrote a page the target already held"
     );
 }
+
+/// A file can have a name no address of a page can hold. It is left out like the
+/// other files this wiki cannot hold; the rest of the wiki and of the import is
+/// not lost with it.
+#[tokio::test]
+async fn a_source_page_nobody_could_open_is_left_out_alone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = source_wiki(dir.path());
+    std::fs::write(source.join("...md"), "a page called `..`").unwrap();
+    std::fs::write(source.join("Line\nbreak.md"), "a page with a line break").unwrap();
+    git(&["add", "."], &source);
+    git(&["commit", "-m", "odd names"], &source);
+    let (db, owner, repo) = target(dir.path(), "wikiodd").await;
+
+    let imported = rg_core::import::service::import_wiki_pages_from_local_path(
+        &db,
+        repo.id,
+        &source,
+        dir.path()
+            .join("repos/wikiodd/.imported.wiki.git.importing-1"),
+        None,
+        Some(owner.id),
+    )
+    .await
+    .expect("import the rest of the source wiki");
+
+    assert_eq!(imported, 3);
+}

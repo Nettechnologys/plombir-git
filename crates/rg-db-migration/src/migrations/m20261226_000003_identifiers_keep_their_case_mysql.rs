@@ -95,6 +95,9 @@ pub(super) async fn keep_the_case_of(
     }
     let db = manager.get_connection();
     let collation = case_sensitive_collation(db).await?;
+    // Every table is read before the first one is changed: MySQL would keep the
+    // changes made before an error.
+    let mut statements = Vec::new();
     for (table, columns) in identifiers {
         // A table already rebuilt by an interrupted run is not rebuilt again.
         let folded = columns_in_another_collation(db, table, collation).await?;
@@ -114,8 +117,10 @@ pub(super) async fn keep_the_case_of(
                 Ok(format!("MODIFY COLUMN `{column}` {definition}"))
             })
             .collect::<Result<Vec<_>, DbErr>>()?;
-        db.execute_unprepared(&format!("ALTER TABLE `{table}` {}", changes.join(", ")))
-            .await?;
+        statements.push(format!("ALTER TABLE `{table}` {}", changes.join(", ")));
+    }
+    for statement in statements {
+        db.execute_unprepared(&statement).await?;
     }
     Ok(())
 }
@@ -126,7 +131,7 @@ pub(super) async fn keep_the_case_of(
 /// A server with neither is refused. Its pull requests would go on being
 /// changed by pushes to other branches, and a migration recorded as applied
 /// would never be tried again after the server is upgraded.
-pub(super) async fn case_sensitive_collation(
+pub(crate) async fn case_sensitive_collation(
     db: &SchemaManagerConnection<'_>,
 ) -> Result<&'static str, DbErr> {
     for (collation, query) in [

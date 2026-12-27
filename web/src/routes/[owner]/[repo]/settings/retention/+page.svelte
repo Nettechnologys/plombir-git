@@ -1,6 +1,7 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { ciRetention, type CiRetentionPolicy } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
   import { createT } from '#lib/i18n';
 
@@ -128,7 +129,7 @@
 <svelte:head><title>{t('settings.retention.title')} · {owner}/{repo}</title></svelte:head>
 <div class="settings-page">
   <header><h1>{t('settings.retention.title')}</h1><p>{t('settings.retention.desc')}</p></header>
-  {#if error}<div class="message error" role="alert">{error}</div>{/if}
+  {#if error}<ErrorBanner message={error} />{/if}
   {#if message}<div class="message" role="status">{message}</div>{/if}
   {#if loading}
     <p>{t('settings.retention.loading')}</p>
@@ -147,4 +148,4 @@
     </form>
   {/if}
 </div>
-<style>.settings-page{max-width:760px}header{margin-bottom:24px}header p{color:var(--text-secondary)}form{display:grid;gap:10px;max-width:520px}input{padding:8px 10px}.actions{display:flex;gap:8px;margin-top:8px}.message{padding:12px;margin-bottom:16px;border:1px solid var(--border);border-radius:var(--radius)}.error{color:var(--red)}</style>
+<style>.settings-page{max-width:760px}header{margin-bottom:24px}header p{color:var(--text-secondary)}form{display:grid;gap:10px;max-width:520px}input{padding:8px 10px}.actions{display:flex;gap:8px;margin-top:8px}.message{padding:12px;margin-bottom:16px;border:1px solid var(--border);border-radius:var(--radius)}</style>

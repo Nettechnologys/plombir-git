@@ -51,7 +51,7 @@ async fn a_gitea_repository_imports_with_its_history() {
             source_url: Set(format!("{base}/importer/moved")),
             target_owner: Set(importer.username.clone()),
             target_name: Set("moved".to_string()),
-            status: Set("running".to_string()),
+            status: Set("pending".to_string()),
             progress: Set(0),
             stage: Set(None),
             error: Set(None),

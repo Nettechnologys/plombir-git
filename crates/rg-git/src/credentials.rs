@@ -106,17 +106,14 @@ impl OutboundGitInvocation {
         args: &[&str],
         repo_path: Option<&Path>,
     ) -> Result<GitOutput> {
-        self.run_under_disk_budget(git, args, repo_path, None)
+        let (args, env, unset) = self.under_policy(args);
+        git.run_with_env_removed(&args, repo_path, &env, &unset)
     }
 
     /// [`Self::run`], killed once what it has written beneath
-    /// `disk_budget.path` passes `disk_budget.max_bytes`.
-    ///
-    /// For an operation that fills a directory with content the remote chose —
-    /// a clone, a fetch into a mirror. The caller names the directory the
-    /// operation is expected to fill, never one that holds other repositories.
-    /// `None` runs exactly as [`Self::run`], so a call site states its argument
-    /// list once whether or not the operator configured a ceiling.
+    /// `disk_budget.path` passes `disk_budget.max_bytes`: a fetch that somebody
+    /// waits for, and that is to be over as soon as any other command. The
+    /// directory is named as for [`Self::transfer`].
     pub fn run_under_disk_budget(
         &self,
         git: &GitCommandGateway,
@@ -124,27 +121,56 @@ impl OutboundGitInvocation {
         repo_path: Option<&Path>,
         disk_budget: Option<&rg_process::DiskBudget>,
     ) -> Result<GitOutput> {
+        let (args, env, unset) = self.under_policy(args);
+        match disk_budget {
+            Some(disk_budget) => git.run_with_env_removed_under_disk_budget(
+                &args,
+                repo_path,
+                &env,
+                &unset,
+                disk_budget,
+            ),
+            None => git.run_with_env_removed(&args, repo_path, &env, &unset),
+        }
+    }
+
+    /// Run an outbound clone, fetch or push. It may take as long as it keeps
+    /// moving ([`crate::cli_gateway::GitTimeouts`]), so `args` have to ask for
+    /// `--progress`.
+    ///
+    /// It is killed once what it has written beneath `disk_budget.path` passes
+    /// `disk_budget.max_bytes`. The caller names the directory the operation is
+    /// expected to fill, never one that holds other repositories. `None` is for
+    /// a push, and for an operator who configured no ceiling.
+    pub fn transfer(
+        &self,
+        git: &GitCommandGateway,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        disk_budget: Option<&rg_process::DiskBudget>,
+    ) -> Result<GitOutput> {
+        let (args, env, unset) = self.under_policy(args);
+        git.run_transfer_with_env_removed(&args, repo_path, &env, &unset, disk_budget)
+    }
+
+    /// `args` after the policy's own, the environment it sets, and what of the
+    /// inherited one it removes.
+    #[allow(clippy::type_complexity)]
+    fn under_policy<'a>(
+        &'a self,
+        args: &[&'a str],
+    ) -> (Vec<&'a str>, Vec<(&'a str, &'a str)>, Vec<OsString>) {
         let mut full_args: Vec<&str> = self.args.iter().map(String::as_str).collect();
         full_args.extend_from_slice(args);
-        let env: Vec<(&str, &str)> = self
+        let env = self
             .env
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        let inherited_env_to_remove: Vec<OsString> = std::env::vars_os()
+        let unset = std::env::vars_os()
             .filter_map(|(key, _)| is_ambient_transport_env(&key).then_some(key))
             .collect();
-
-        match disk_budget {
-            Some(disk_budget) => git.run_with_env_removed_under_disk_budget(
-                &full_args,
-                repo_path,
-                &env,
-                &inherited_env_to_remove,
-                disk_budget,
-            ),
-            None => git.run_with_env_removed(&full_args, repo_path, &env, &inherited_env_to_remove),
-        }
+        (full_args, env, unset)
     }
 }
 

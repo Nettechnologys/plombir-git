@@ -13,7 +13,7 @@ use rg_db::entities::wiki_revision;
 use rg_db::ops::wiki_page_ops;
 use rg_db::ops::wiki_revision_ops;
 
-/// Create a new wiki page.
+/// Create a new wiki page. A title it could not be opened by is refused.
 pub async fn create_page(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -22,11 +22,39 @@ pub async fn create_page(
     message: Option<&str>,
     author_id: Option<i64>,
 ) -> Result<wiki_page::Model> {
+    check_title(title)?;
     check_page_lengths(title, content, message)?;
     create_page_with_post_commit(db, repo_id, title, content, message, author_id, || {
         std::future::ready(())
     })
     .await
+}
+
+/// Refuse a title no page can be reached by.
+///
+/// The title is one segment of the page's address. An empty one is the address of
+/// the list, `.` and `..` are resolved before a request is sent, and `/` or a
+/// control character does not pass every proxy. A title nobody sees is none either.
+///
+/// Only a new page is asked: one that has such a title keeps it, and is deleted by it.
+pub fn check_title(title: &str) -> Result<()> {
+    let refuse = |reason: &str| Err(crate::error::invalid_request(format!("title {reason}")));
+    if title
+        .chars()
+        .all(|c| c.is_whitespace() || crate::agent::trust::is_hidden(c))
+    {
+        return refuse("must not be empty");
+    }
+    if matches!(title, "." | "..") {
+        return refuse("must not be `.` or `..`");
+    }
+    if title.contains('/') {
+        return refuse("must not contain `/`");
+    }
+    if title.chars().any(char::is_control) {
+        return refuse("must not contain a line break or another control character");
+    }
+    Ok(())
 }
 
 /// Refuse a page the database would not hold the same way on every backend.
@@ -116,7 +144,20 @@ pub async fn list_pages(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<wik
     wiki_page_ops::list_by_repo(db, repo_id).await
 }
 
+/// What an edit puts on a page.
+#[derive(Clone, Copy)]
+struct PageEdit<'a> {
+    content: &'a str,
+    message: Option<&'a str>,
+    author_id: Option<i64>,
+    /// The version the edit was made of; `None` edits whatever is there.
+    read_version: Option<i32>,
+}
+
 /// Update a wiki page.
+///
+/// `read_version` is the [`wiki_page::Model::edit_version`] the edit was made of.
+/// A page that is at another one by now is not overwritten: [`crate::error::Conflict`].
 pub async fn update_page(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -124,12 +165,16 @@ pub async fn update_page(
     content: &str,
     message: Option<&str>,
     author_id: Option<i64>,
+    read_version: Option<i32>,
 ) -> Result<wiki_page::Model> {
     check_page_lengths(title, content, message)?;
-    update_page_with_post_commit(db, repo_id, title, content, message, author_id, || {
-        std::future::ready(())
-    })
-    .await
+    let edit = PageEdit {
+        content,
+        message,
+        author_id,
+        read_version,
+    };
+    update_page_with_post_commit(db, repo_id, title, edit, || std::future::ready(())).await
 }
 
 /// Commit the source-row update before exposing the old explicit-index-writer
@@ -139,9 +184,7 @@ async fn update_page_with_post_commit<F, Fut>(
     db: &DatabaseConnection,
     repo_id: i64,
     title: &str,
-    content: &str,
-    message: Option<&str>,
-    author_id: Option<i64>,
+    edit: PageEdit<'_>,
     after_source_commit: F,
 ) -> Result<wiki_page::Model>
 where
@@ -149,10 +192,7 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let updated =
-        update_page_transactionally(db, repo_id, title, content, message, author_id, |_| {
-            std::future::ready(())
-        })
-        .await?;
+        update_page_transactionally(db, repo_id, title, edit, |_| std::future::ready(())).await?;
 
     after_source_commit().await;
 
@@ -182,9 +222,7 @@ async fn update_page_transactionally<F, Fut>(
     db: &DatabaseConnection,
     repo_id: i64,
     title: &str,
-    content: &str,
-    message: Option<&str>,
-    author_id: Option<i64>,
+    edit: PageEdit<'_>,
     after_read: F,
 ) -> Result<wiki_page::Model>
 where
@@ -212,6 +250,18 @@ where
                 .ok_or_else(|| crate::error::not_found("wiki page"))?;
             after_read(attempt).await;
 
+            // Asked of what this attempt read: an edit that lost the race below comes
+            // back here and finds the version of the one that won.
+            if let Some(read) = edit.read_version {
+                if read != existing.edit_version {
+                    return Err(crate::error::conflict(format!(
+                        "the wiki page was changed meanwhile: it is at version {}, \
+                         and the edit was made of version {read}",
+                        existing.edit_version
+                    )));
+                }
+            }
+
             let next_version = existing
                 .edit_version
                 .checked_add(1)
@@ -232,9 +282,9 @@ where
             wiki_page_ops::update_if_version(
                 &transaction,
                 &existing,
-                content,
-                message,
-                author_id.or(existing.author_id),
+                edit.content,
+                edit.message,
+                edit.author_id.or(existing.author_id),
                 next_version,
                 Utc::now(),
             )
@@ -393,6 +443,15 @@ mod tests {
         (dir, db, user.id, repo.id)
     }
 
+    fn edit_by(user_id: i64, content: &str) -> PageEdit<'_> {
+        PageEdit {
+            content,
+            message: None,
+            author_id: Some(user_id),
+            read_version: None,
+        }
+    }
+
     async fn wiki_fts_content(db: &DatabaseConnection, page_id: i64) -> Option<String> {
         db.query_one(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -420,9 +479,7 @@ mod tests {
             &db,
             repo_id,
             "Home",
-            "A",
-            None,
-            Some(user_id),
+            edit_by(user_id, "A"),
             move |attempt| {
                 let gate = first_gate.clone();
                 async move {
@@ -437,9 +494,7 @@ mod tests {
             &db,
             repo_id,
             "Home",
-            "B",
-            None,
-            Some(user_id),
+            edit_by(user_id, "B"),
             move |attempt| {
                 let gate = second_gate.clone();
                 async move {
@@ -501,9 +556,7 @@ mod tests {
                 &first_db,
                 repo_id,
                 "Home",
-                "stale alpha payload",
-                None,
-                Some(user_id),
+                edit_by(user_id, "stale alpha payload"),
                 move || async move {
                     committed_tx.send(()).expect("announce source commit");
                     release_rx.await.expect("release late update");
@@ -523,6 +576,7 @@ mod tests {
             "fresh beta payload",
             None,
             Some(user_id),
+            None,
         )
         .await;
         let indexed_before_release = wiki_fts_content(&db, page.id).await;
@@ -574,9 +628,7 @@ mod tests {
                 &first_db,
                 repo_id,
                 "Home",
-                "stale deleted payload",
-                None,
-                Some(user_id),
+                edit_by(user_id, "stale deleted payload"),
                 move || async move {
                     committed_tx.send(()).expect("announce source commit");
                     release_rx.await.expect("release late update");

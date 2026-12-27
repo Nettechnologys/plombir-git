@@ -10,6 +10,7 @@
     type RepoSettingsFormState,
     type RepositoryDetail,
   } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
   import { isRepoAdmin } from '#lib/repoPermission';
   import { createT } from '#lib/i18n';
@@ -334,7 +335,7 @@
   {#if loading}
     <div class="loading">{t('common.loading')}</div>
   {:else if error}
-    <div class="error">{error}</div>
+    <ErrorBanner message={error} />
   {:else if repository && isAdmin}
     <!-- General settings -->
     <section class="section">
@@ -361,10 +362,10 @@
           <p class="hint">{t('settings.general_form.default_branch_hint')}</p>
         </div>
         {#if saveError}
-          <div class="error-box save-error" role="alert">{saveError}</div>
+          <ErrorBanner class="save-error" message={saveError} />
         {/if}
         {#if saveNotice}
-          <div class="success-box" role="status">{saveNotice}</div>
+          <div class="success-banner" role="status">{saveNotice}</div>
         {/if}
         <button type="submit" class="btn btn-primary save-general" disabled={saving || !generalChanged}>
           {saving ? t('common.saving') : t('settings.general_form.save')}
@@ -442,11 +443,11 @@
       </div>
       
       {#if transferError}
-        <div class="error-box">{transferError}</div>
+        <ErrorBanner message={transferError} />
       {/if}
       
       {#if transferSuccess}
-        <div class="success-box">{transferSuccess}</div>
+        <div class="success-banner" role="status">{transferSuccess}</div>
       {/if}
       
       <div class="form-group">
@@ -479,7 +480,7 @@
         <p>{t('settings.delete.desc')}</p>
         
         {#if deleteError}
-          <div class="error-box">{deleteError}</div>
+          <ErrorBanner message={deleteError} />
         {/if}
         
         <div class="form-group">
@@ -540,7 +541,7 @@
     </h2>
     <p>{repository.is_private ? t('settings.visibility.confirm_public_body') : t('settings.visibility.confirm_private_body')}</p>
     {#if visibilityError}
-      <div class="error-box visibility-error" role="alert">{visibilityError}</div>
+      <ErrorBanner class="visibility-error" message={visibilityError} />
     {/if}
     <div class="modal-actions">
       <button class="btn btn-warning confirm-visibility" onclick={confirmVisibility} disabled={visibilityBusy}>
@@ -557,7 +558,7 @@
     <p>{t('settings.rename.confirm_body', { from: `${owner}/${repository.name}`, to: `${owner}/${renameTarget}` })}</p>
     <p class="rename-warning">{t('settings.rename.no_redirect')}</p>
     {#if renameError}
-      <div class="error-box rename-error" role="alert">{renameError}</div>
+      <ErrorBanner class="rename-error" message={renameError} />
     {/if}
     <div class="modal-actions">
       <button class="btn btn-warning confirm-rename" onclick={confirmRename} disabled={renaming}>
@@ -626,12 +627,12 @@
     border-radius: 12px;
     font-size: 0.8rem;
     font-weight: 600;
-    background: var(--green, #28a745);
-    color: white;
+    background: var(--fill-green);
+    color: var(--on-fill);
   }
   
   .badge.private {
-    background: var(--orange, #ff8800);
+    background: var(--orange);
   }
   
   .warning-box {
@@ -676,15 +677,10 @@
     flex: 1;
     padding: 0.6rem 0.75rem;
     background: var(--bg-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     color: var(--text-primary);
     font-size: 0.9rem;
-  }
-  
-  input[type="text"]:focus {
-    outline: none;
-    border-color: var(--accent);
   }
   
   .btn {
@@ -703,21 +699,21 @@
   }
   
   .btn-warning {
-    background: var(--orange, #ff8800);
-    color: white;
+    background: var(--fill-orange);
+    color: var(--on-fill);
   }
   
   .btn-warning:hover:not(:disabled) {
-    background: var(--orange-dark, #cc6600);
+    background: var(--fill-orange-hover);
   }
   
   .btn-danger {
-    background: var(--red, #ff4444);
-    color: white;
+    background: var(--fill-red);
+    color: var(--on-fill);
   }
   
   .btn-danger:hover:not(:disabled) {
-    background: var(--red-dark, #cc0000);
+    background: var(--fill-red-hover);
   }
   
   .danger-zone {
@@ -725,14 +721,14 @@
   }
   
   .danger-box {
-    border: 1px solid var(--red, #ff4444);
-    background: rgba(255, 0, 0, 0.05);
+    border: 1px solid var(--red);
+    background: var(--danger-bg);
     border-radius: 6px;
     padding: 1.5rem;
   }
   
   .danger-box h3 {
-    color: var(--red, #ff4444);
+    color: var(--red);
     margin-bottom: 0.5rem;
     font-size: 1.1rem;
   }
@@ -743,42 +739,19 @@
     margin-bottom: 1rem;
   }
   
-  .error-box {
-    padding: 0.75rem;
-    background: rgba(255, 0, 0, 0.1);
-    border: 1px solid var(--red, #ff4444);
-    border-radius: 6px;
-    color: var(--red, #ff4444);
-    font-size: 0.9rem;
-    margin-bottom: 1rem;
-  }
-  
-  .success-box {
-    padding: 0.75rem;
-    background: rgba(0, 255, 0, 0.1);
-    border: 1px solid var(--green, #28a745);
-    border-radius: 6px;
-    color: var(--green, #28a745);
-    font-size: 0.9rem;
-    margin-bottom: 1rem;
-  }
-  
-  .loading, .error {
+  .loading {
     padding: 2rem;
     text-align: center;
     color: var(--text-secondary);
   }
   
-  .error {
-    color: var(--red, #ff4444);
-  }
   textarea,
   select {
     width: 100%;
     box-sizing: border-box;
     padding: 0.6rem 0.75rem;
     background: var(--bg-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     color: var(--text-primary);
     font-size: 0.9rem;
@@ -800,8 +773,8 @@
   }
 
   .btn-primary {
-    background: var(--accent);
-    color: white;
+    background: var(--fill-accent);
+    color: var(--on-fill);
   }
 
   .btn-secondary {
@@ -820,7 +793,7 @@
   }
 
   .rename-warning {
-    color: var(--red, #ff4444);
+    color: var(--red);
     font-weight: 500;
   }
 

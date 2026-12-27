@@ -111,7 +111,9 @@ async fn expire(app: &FaultSweepApp, artifact_id: i64) {
         .unwrap()
         .expect("artifact row");
     let mut model: rg_db::entities::artifact::ActiveModel = row.into();
-    model.expires_at = Set(Some(chrono::Utc::now() - chrono::Duration::days(1)));
+    model.expires_at = Set(Some(
+        (chrono::Utc::now() - chrono::Duration::days(1)).into(),
+    ));
     model.update(&app.db).await.expect("expire artifact");
 }
 

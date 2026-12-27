@@ -1060,6 +1060,159 @@ async fn the_bot_stops_with_its_owner_and_holds_the_owner_back_from_deletion() {
     assert_eq!(f.get(&token, "/repos/alice/app").await, 401);
 }
 
+/// What a bot was handed before its owner was disabled stops with the owner
+/// too: an upload address signed for hours, a registry token good for minutes
+/// (card_9a450a31eb2d).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_bot_was_handed_stops_with_its_owner() {
+    use sha2::{Digest as _, Sha256};
+
+    let f = fixture(StateOverrides::default()).await;
+    let token = f.bot_token(serde_json::json!({ "name": "agent" })).await;
+
+    let signed_upload = |payload: &'static [u8]| {
+        f.http
+            .post(format!(
+                "{}/api/v1/repos/alice/app/lfs/objects/batch",
+                f.base
+            ))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "operation": "upload",
+                "objects": [{ "oid": hex::encode(Sha256::digest(payload)), "size": payload.len() }],
+                "transfers": ["basic"],
+            }))
+            .send()
+    };
+    let mut addresses = Vec::new();
+    for payload in [b"before".as_slice(), b"after".as_slice()] {
+        let batch = signed_upload(payload).await.unwrap();
+        assert_eq!(batch.status(), 200);
+        let batch: serde_json::Value = batch.json().await.unwrap();
+        let address = batch["objects"][0]["actions"]["upload"]["href"]
+            .as_str()
+            .expect("an address to upload to")
+            .to_string();
+        addresses.push((address, payload));
+    }
+    let upload = |(address, payload): (String, &'static [u8])| {
+        f.http.put(address).body(payload.to_vec()).send()
+    };
+
+    let login: serde_json::Value = f
+        .http
+        .get(format!(
+            "{}/v2/auth/token?service=plombir-git-registry&scope=repository:alice/app:pull",
+            f.base
+        ))
+        .basic_auth("alice-agent", Some(&token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let registry_token = login["token"].as_str().expect("a registry token");
+    let tags = || {
+        f.http
+            .get(format!("{}/v2/alice/app/tags/list", f.base))
+            .bearer_auth(registry_token)
+            .send()
+    };
+
+    let after = addresses.pop().unwrap();
+    let before = addresses.pop().unwrap();
+    assert_eq!(upload(before).await.unwrap().status(), 200);
+    assert_ne!(
+        tags().await.unwrap().status(),
+        401,
+        "the registry admits the bot while its owner stands"
+    );
+
+    rg_db::ops::user_ops::update_by_id(&f.db, f.alice_id, None, None, None, Some(false))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (
+            upload(after).await.unwrap().status().as_u16(),
+            tags().await.unwrap().status().as_u16(),
+        ),
+        (401, 401),
+        "(signed upload, registry token) of a bot whose owner is disabled"
+    );
+}
+
+/// The budget of a bot is one for the account, so git and the registry spend it
+/// as the REST API does, once for each request (card_9a450a31eb2d).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_spends_its_one_budget_over_git_and_the_registry_too() {
+    let f = fixture(StateOverrides {
+        agent_rate_limiter: Some(rg_http::rate_limit::RateLimiter::new(4, 60)),
+        ..Default::default()
+    })
+    .await;
+    let token = f.bot_token(serde_json::json!({ "name": "agent" })).await;
+    let info_refs = |repo: &str| {
+        f.http
+            .get(format!(
+                "{}/git/alice/{repo}/info/refs?service=git-upload-pack",
+                f.base
+            ))
+            .basic_auth("alice-agent", Some(&token))
+            .send()
+    };
+    let registry_login = || {
+        f.http
+            .get(format!(
+                "{}/v2/auth/token?service=plombir-git-registry&scope=repository:alice/app:pull",
+                f.base
+            ))
+            .basic_auth("alice-agent", Some(&token))
+            .send()
+    };
+
+    assert_eq!(info_refs("app").await.unwrap().status(), 200);
+    // A name that is not there is looked up a second time, as one that moved.
+    // It is still one request.
+    assert_eq!(info_refs("missing").await.unwrap().status(), 404);
+    assert_eq!(registry_login().await.unwrap().status(), 200);
+    assert_eq!(f.get(&token, "/repos/alice/app").await, 200);
+
+    let git = info_refs("app").await.unwrap();
+    let registry = registry_login().await.unwrap();
+    assert_eq!(
+        (
+            git.status().as_u16(),
+            registry.status().as_u16(),
+            f.get(&token, "/repos/alice/app").await.as_u16(),
+        ),
+        (429, 429, 429),
+        "(git, registry, REST) once the budget is spent"
+    );
+    for refused in [git, registry] {
+        let wait: u64 = refused.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .expect("the refusal says when to come back");
+        assert!((1..=60).contains(&wait), "{wait}");
+    }
+
+    // A person's requests are nobody's agent budget.
+    let person = f
+        .http
+        .get(format!(
+            "{}/git/alice/app/info/refs?service=git-upload-pack",
+            f.base
+        ))
+        .bearer_auth(&f.alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(person.status(), 200);
+}
+
 /// Every token of one bot spends one budget; people are not counted against it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_token_of_a_bot_spends_one_budget() {

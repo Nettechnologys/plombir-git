@@ -242,9 +242,27 @@ async fn failed_runner_retirement_rolls_back_repository_and_job() {
     )
     .await;
     let job_id = pending_job(&db, repo_id, "rollback").await;
-    assert!(rg_db::ops::pipeline_ops::assign_job(&db, job_id, runner_id)
-        .await
-        .unwrap());
+    let started_id = pending_job(&db, repo_id, "rollback-started").await;
+    for job_id in [job_id, started_id] {
+        assert!(rg_db::ops::pipeline_ops::assign_job(&db, job_id, runner_id)
+            .await
+            .unwrap());
+    }
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(&db, started_id, None)
+            .await
+            .unwrap()
+    );
+    let status_of = |job_id| {
+        let db = db.clone();
+        async move {
+            rg_db::ops::pipeline_ops::get_job(&db, job_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+        }
+    };
 
     // Fail after the repo UPDATE and job reset, just before the runner DELETE.
     db.execute(Statement::from_string(
@@ -277,6 +295,7 @@ async fn failed_runner_retirement_rolls_back_repository_and_job() {
         .unwrap();
     assert_eq!(job.status, "assigned");
     assert_eq!(job.runner_id, Some(runner_id));
+    assert_eq!(status_of(started_id).await, "running");
 
     db.execute_unprepared("DROP TRIGGER refuse_retirement")
         .await
@@ -297,6 +316,7 @@ async fn failed_runner_retirement_rolls_back_repository_and_job() {
         .unwrap();
     assert_eq!(released.status, "pending");
     assert_eq!(released.runner_id, None);
+    assert_eq!(status_of(started_id).await, "failed");
     assert!(rg_db::ops::runner_ops::find_by_id(&db, runner_id)
         .await
         .unwrap()

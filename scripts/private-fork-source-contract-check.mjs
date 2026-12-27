@@ -60,7 +60,7 @@ export function checkPrivateForkSources(production) {
   requireBefore(`${SERVICE}:create_pr`, 'fork_source::may_publish(', 'bring_from_fork(');
   requireBefore(`${HELD}:follow_with`, 'fork_source::resolve(', 'bring_from_fork(');
   requireBefore(`${HELD}:follow_with`, 'Source::Unavailable => Err(', 'bring_from_fork(');
-  requireBefore(`${SERVICE}:compute_diff`, 'fork_source::resolve(', 'run_blocking_git(');
+  requireBefore(`${SERVICE}:compute_diff`, 'fork_source::resolve(', 'change_repository(');
   requireBefore(`${SERVICE}:compute_diff`, 'if frozen', 'require_pull_request_branch(');
   requireBefore(`${SERVICE}:compute_diff`, 'recorded_diff_revs(', 'require_pull_request_branch(');
   requireBefore(`${SERVICE}:merge_under_lock`, 'fork_source::is_live(', 'ops::claim_merge(');

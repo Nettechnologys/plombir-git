@@ -214,9 +214,15 @@ async fn mfa_first_factor_and_failed_code_do_not_alert_but_completed_proof_does(
     assert_eq!(good.status(), 200, "{}", good.text().await.unwrap());
     assert_eq!(count(&db, id).await, initial + 1);
     // A signed SSO reauthentication challenge is a step-up, not a login.
+    let session_version = rg_db::ops::user_ops::find_by_id(&db, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .session_version;
     let challenge = rg_core::auth::jwt::generate_mfa_reauthentication_challenge(
         id,
         "browser_mfa",
+        session_version,
         "fixture-sso",
         "test-secret-key",
         None,

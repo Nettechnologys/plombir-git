@@ -23,7 +23,12 @@ export const navigation = {
 	afterNavigate: vi.fn(),
 	beforeNavigate: vi.fn(),
 	disableScrollHandling: vi.fn(),
-	goto: vi.fn(),
+	// Another query of the page that is open is a new address and nothing else, so
+	// the double can follow it. A page of its own takes a `setTestPage`.
+	goto: vi.fn(async (href: string | URL) => {
+		const next = new URL(href, pageState.url);
+		if (next.pathname === pageState.url.pathname) pageState.url = next;
+	}),
 	invalidate: vi.fn(),
 	invalidateAll: vi.fn(),
 	onNavigate: vi.fn(),

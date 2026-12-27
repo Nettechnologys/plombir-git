@@ -25,7 +25,10 @@
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, Statement, Value};
 
-use super::resumable::{add_column_if_absent, create_index_if_absent};
+use super::resumable::{
+    add_column_if_absent, create_index_if_absent, create_table_if_absent, has_this_column,
+    has_this_index,
+};
 use crate::concurrency_key::concurrency_key;
 
 pub struct Migration;
@@ -67,53 +70,63 @@ async fn write_keys(db: &SchemaManagerConnection<'_>) -> Result<(), DbErr> {
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .create_table(
-                Table::create()
-                    .table(WithheldPushes::Table)
-                    .if_not_exists()
-                    .col(
-                        ColumnDef::new(WithheldPushes::Id)
-                            .big_integer()
-                            .not_null()
-                            .auto_increment()
-                            .primary_key(),
-                    )
-                    .col(
-                        ColumnDef::new(WithheldPushes::RepositoryId)
-                            .big_integer()
-                            .not_null(),
-                    )
-                    .col(
-                        ColumnDef::new(WithheldPushes::CommitSha)
-                            .string_len(64)
-                            .not_null(),
-                    )
-                    .col(
-                        ColumnDef::new(WithheldPushes::RefKey)
-                            .string_len(64)
-                            .not_null(),
-                    )
-                    .col(
-                        ColumnDef::new(WithheldPushes::PipelineId)
-                            .big_integer()
-                            .null(),
-                    )
-                    .col(
-                        ColumnDef::new(WithheldPushes::CreatedAt)
-                            .timestamp_with_time_zone()
-                            .not_null(),
-                    )
-                    .foreign_key(
-                        ForeignKey::create()
-                            .name("fk_withheld_pushes_repository_id")
-                            .from(WithheldPushes::Table, WithheldPushes::RepositoryId)
-                            .to(Repositories::Table, Repositories::Id)
-                            .on_delete(ForeignKeyAction::Cascade),
-                    )
-                    .to_owned(),
-            )
-            .await?;
+        let mut key = ColumnDef::new(Pipelines::ConcurrencyKey)
+            .string_len(64)
+            .null()
+            .to_owned();
+        let by_key = Index::create()
+            .col(Pipelines::RepoId)
+            .col(Pipelines::ConcurrencyKey)
+            .to_owned();
+        // Asked first: MySQL would keep the table of a migration refused later.
+        has_this_column(manager, "pipelines", &key, None).await?;
+        has_this_index(manager, "pipelines", KEY_INDEX, &by_key).await?;
+        create_table_if_absent(
+            manager,
+            &Table::create()
+                .table(WithheldPushes::Table)
+                .col(
+                    ColumnDef::new(WithheldPushes::Id)
+                        .big_integer()
+                        .not_null()
+                        .auto_increment()
+                        .primary_key(),
+                )
+                .col(
+                    ColumnDef::new(WithheldPushes::RepositoryId)
+                        .big_integer()
+                        .not_null(),
+                )
+                .col(
+                    ColumnDef::new(WithheldPushes::CommitSha)
+                        .string_len(64)
+                        .not_null(),
+                )
+                .col(
+                    ColumnDef::new(WithheldPushes::RefKey)
+                        .string_len(64)
+                        .not_null(),
+                )
+                .col(
+                    ColumnDef::new(WithheldPushes::PipelineId)
+                        .big_integer()
+                        .null(),
+                )
+                .col(
+                    ColumnDef::new(WithheldPushes::CreatedAt)
+                        .timestamp_with_time_zone()
+                        .not_null(),
+                )
+                .foreign_key(
+                    ForeignKey::create()
+                        .name("fk_withheld_pushes_repository_id")
+                        .from(WithheldPushes::Table, WithheldPushes::RepositoryId)
+                        .to(Repositories::Table, Repositories::Id)
+                        .on_delete(ForeignKeyAction::Cascade),
+                )
+                .to_owned(),
+        )
+        .await?;
         create_index_if_absent(
             manager,
             WithheldPushes::Table,
@@ -127,24 +140,8 @@ impl MigrationTrait for Migration {
         )
         .await?;
 
-        add_column_if_absent(
-            manager,
-            Pipelines::Table,
-            ColumnDef::new(Pipelines::ConcurrencyKey)
-                .string_len(64)
-                .null(),
-        )
-        .await?;
-        create_index_if_absent(
-            manager,
-            Pipelines::Table,
-            KEY_INDEX,
-            Index::create()
-                .col(Pipelines::RepoId)
-                .col(Pipelines::ConcurrencyKey)
-                .to_owned(),
-        )
-        .await?;
+        add_column_if_absent(manager, Pipelines::Table, &mut key).await?;
+        create_index_if_absent(manager, Pipelines::Table, KEY_INDEX, by_key).await?;
         let db = manager.get_connection();
         write_keys(db).await?;
         db.execute_unprepared("DELETE FROM pipeline_concurrency_locks")

@@ -156,6 +156,11 @@ fn docker_cli_inherits_variable(name: &str) -> bool {
 /// of one of them would be the one it reads. What only a credential helper
 /// reads is not — that client starts no helper.
 pub fn is_host_sensitive_variable(name: &str) -> bool {
+    // A step's `NO_PROXY` under the name its script reads. Only as the runner
+    // spells it, which nobody else may: no host tool reads such a name.
+    if crate::ci_steps::is_a_mark(name) {
+        return false;
+    }
     let upper = name.to_ascii_uppercase();
     docker_run_inherits_variable(&upper)
         || GO_RUNTIME_VARIABLES.contains(&upper.as_str())
@@ -174,6 +179,22 @@ fn docker_run_inherits_variable(name: &str) -> bool {
 /// Can a job variable of this name be handed to a container?
 pub fn reaches_container(name: &str) -> bool {
     valid_environment_name(name) && !is_host_sensitive_variable(name)
+}
+
+/// Can a step's process in a container get a variable of this name? One a job
+/// variable may have, or one the runner makes of an action's own names, which may
+/// hold a `-`: `INPUT_NODE-VERSION`, `STATE_cache-hit`.
+pub fn reaches_step(name: &str) -> bool {
+    let of_an_action = ["INPUT_", "STATE_"]
+        .iter()
+        .filter_map(|prefix| name.strip_prefix(prefix))
+        .any(|rest| {
+            !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+        });
+    reaches_container(name) || of_an_action
 }
 
 /// The environment the host `docker` client that finds and pulls images starts
@@ -295,11 +316,60 @@ mod tests {
             "AWS_SESSION_TOKEN",
             "aws_default_region",
             "DOCKERFILE_PATH",
+            // What a step wrote to `$GITHUB_ENV` as `NO_PROXY` and `LD_LIBRARY_PATH`.
+            "PLOMBIR_GIT_WRITTEN_NO_PROXY",
+            "PLOMBIR_GIT_WRITTEN_LD_LIBRARY_PATH",
         ] {
             assert!(
                 reaches_container(name),
                 "{name} is an ordinary job variable"
             );
+        }
+    }
+
+    /// A step reads its variables under names of the runner's, and those reach it
+    /// whatever they end in. No host client reads one or passes one on.
+    #[test]
+    fn the_names_the_runner_makes_reach_a_step_and_nothing_of_the_host() {
+        use crate::step_text::{given_in, held_in};
+
+        for of in [
+            "INPUT_HTTP_PROXY",
+            "MATRIX_NO_PROXY",
+            "MY_PROXY",
+            "NO_PROXY",
+        ] {
+            for name in [given_in(of), held_in(of)] {
+                assert!(reaches_step(&name), "{name}");
+                assert!(reaches_container(&name), "{name}");
+                assert!(!docker_cli_inherits_variable(&name), "{name}");
+                // Another spelling is somebody else's variable.
+                for other in [
+                    name.to_lowercase(),
+                    format!("X{name}"),
+                    format!("{name}=A_PROXY"),
+                ] {
+                    assert!(!reaches_step(&other), "{other}");
+                    assert!(!docker_cli_inherits_variable(&other), "{other}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_gets_the_names_of_an_action_too() {
+        for name in ["CI", "INPUT_NODE-VERSION", "STATE_cache-hit", "INPUT_2ND"] {
+            assert!(reaches_step(name), "{name}");
+        }
+        for name in [
+            "node-version",
+            "INPUT_A=B",
+            "INPUT_A B",
+            "DOCKER_HOST",
+            "LD_PRELOAD",
+            "PATH",
+        ] {
+            assert!(!reaches_step(name), "{name:?}");
         }
     }
 

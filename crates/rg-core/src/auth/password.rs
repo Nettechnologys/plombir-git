@@ -1153,4 +1153,14 @@ mod tests {
         .await
         .expect("the slot is released once the abandoned pass ends");
     }
+
+    /// One panic must not close the door to every sign-in after it.
+    #[tokio::test]
+    async fn a_panic_under_the_lock_does_not_stop_the_checks_after_it() {
+        let limiter = PasswordWorkLimiter::new(1, 1, 1, Duration::from_secs(5));
+        crate::test_support::poison(&limiter.admitted);
+        for _ in 0..3 {
+            assert_eq!(limiter.run(None, || 7).await.unwrap(), 7);
+        }
+    }
 }

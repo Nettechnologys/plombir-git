@@ -265,6 +265,10 @@ pub struct JobContainer<'a> {
     /// [`crate::ci_steps::CONTAINER_TEMP`]. Only a steps container
     /// ([`steps_run_args`]) has one.
     pub temp: Option<&'a Path>,
+    /// The files of the actions the job uses, mounted at
+    /// [`crate::ci_steps::CONTAINER_ACTIONS`] in a steps container. An action may
+    /// write there, so the runner reads nothing from it.
+    pub actions: Option<&'a Path>,
     /// The Docker network of the job's `services:`, which the container joins
     /// so it reaches each service by its key (`crate::ci_services`). `None`:
     /// the daemon's default network, as before services existed.
@@ -349,6 +353,9 @@ fn container_args(
     let mut args: Vec<String> = ["create"]
         .into_iter()
         .chain((!steps).then_some("--rm"))
+        // Nobody asks how the container of the steps is, and what the image has
+        // for that would be one more process beside theirs.
+        .chain(steps.then_some("--no-healthcheck"))
         .chain([
             "--init",
             "--pull",
@@ -382,6 +389,15 @@ fn container_args(
             "-v".to_string(),
             format!("{temp}:{}", crate::ci_steps::CONTAINER_TEMP),
         ]);
+        if let Some(actions) = job.actions {
+            let actions = actions
+                .to_str()
+                .ok_or(JobContainerRefused::WorkspacePathNotUtf8)?;
+            args.extend([
+                "-v".to_string(),
+                format!("{actions}:{}", crate::ci_steps::CONTAINER_ACTIONS),
+            ]);
+        }
         if let Some(cache) = job.tool_cache {
             let cache = cache
                 .to_str()
@@ -465,12 +481,17 @@ fn is_image_id(id: &str) -> bool {
 /// `DOCKER_HOST`, …) is left out — see [`crate::job_environment`] and
 /// [`left_out_variables`]. What only a credential helper reads is neither
 /// inherited nor refused here: this client never pulls, so no helper runs.
-fn apply_run_environment(command: &mut tokio::process::Command, variables: &[(String, String)]) {
+/// `reaches` says which names are for the container.
+fn apply_run_environment(
+    command: &mut tokio::process::Command,
+    variables: &[(String, String)],
+    reaches: fn(&str) -> bool,
+) {
     command
         .env_clear()
         .envs(crate::job_environment::docker_run_environment());
     for (key, value) in variables {
-        if crate::job_environment::reaches_container(key) {
+        if reaches(key) {
             command.env(key, value);
         }
     }
@@ -524,6 +545,26 @@ async fn local_image_id(program: &std::ffi::OsStr, image: &str) -> Option<String
     let id = String::from_utf8(id).ok()?;
     let id = id.trim();
     (output.status.success() && is_image_id(id)).then(|| id.to_string())
+}
+
+/// Whether the image `id` is known to have no variable `name`.
+async fn image_lacks(program: &std::ffi::OsStr, id: &str, name: &str) -> bool {
+    let mut command = image_client(program);
+    let variables = "{{range .Config.Env}}{{println .}}{{end}}";
+    command.args(["image", "inspect", "--format", variables, "--", id]);
+    let Ok(output) = crate::output_ci_job_in_process_tree(&mut command).await else {
+        return false;
+    };
+    let variables = output
+        .stdout
+        .bytes()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    output.status.success()
+        && variables.is_some_and(|variables| {
+            !variables
+                .lines()
+                .any(|line| line.split_once('=').is_some_and(|(key, _)| key == name))
+        })
 }
 
 /// Find `image` in the local daemon, pulling it first if it is missing — or
@@ -666,15 +707,30 @@ async fn create(
     let image = resolve_image(program, job.image)
         .await
         .map_err(PrepareFailed::ImageUnavailable)?;
-    let args = if steps {
+    let mut args = if steps {
         steps_run_args(job, &image.id)
     } else {
         run_args(job, &image.id)
     }
     .map_err(PrepareFailed::Refused)?;
+    // GNU tar gives what root unpacks to the owner the archive names, and this root
+    // has no capability to. What the job says of it comes later and counts.
+    if steps
+        && job.user.as_deref() == Some(ROOTLESS_USER)
+        && image_lacks(program, &image.id, "TAR_OPTIONS").await
+    {
+        args.splice(
+            1..1,
+            ["-e".to_string(), "TAR_OPTIONS=--no-same-owner".to_string()],
+        );
+    }
     let mut command = client(program);
     command.args(&args);
-    apply_run_environment(&mut command, job.variables);
+    apply_run_environment(
+        &mut command,
+        job.variables,
+        crate::job_environment::reaches_container,
+    );
     let mut head = image.pull_log;
     match crate::container_start::create(program, &mut command).await {
         Ok(created) => {
@@ -786,12 +842,12 @@ pub fn exec_command(
     for (name, value) in env {
         if name == "PATH" {
             command.args(["-e".to_string(), format!("PATH={value}")]);
-        } else if crate::job_environment::reaches_container(name) {
+        } else if crate::job_environment::reaches_step(name) {
             command.args(["-e", name]);
         }
     }
     command.arg(container).args(argv);
-    apply_run_environment(&mut command, env);
+    apply_run_environment(&mut command, env, crate::job_environment::reaches_step);
     command
 }
 
@@ -807,17 +863,56 @@ pub async fn kill_exec_group(
     container: &str,
     pid_file: &str,
 ) {
+    // `kill -KILL -<pgid>`: the one spelling busybox ash and dash both read
+    // as a process group — `--` and `-s KILL` each break one of them.
+    let script =
+        "pid=$(cat \"$0\") && { kill -KILL -\"$pid\" 2>/dev/null || kill -KILL \"$pid\"; }";
+    kill_in_container(program, container, &[script, pid_file]).await;
+}
+
+/// [`kill_exec_group`] for a step whose program `docker exec` started itself, with
+/// nothing before it that could have written its process id down. `output` is the
+/// step's own `$GITHUB_OUTPUT`.
+///
+/// Two things tell the step's processes, and the process group of each goes:
+/// - The program's parent is outside the container, which reads as the process id 0
+///   in there. Besides the container's first process and this very look, that is
+///   the step's alone: steps run one after another, and the image's health is not
+///   checked. It holds whatever the program made of its name and environment.
+/// - When the program has ended before what it started, that has the first process
+///   for its parent, like what earlier steps left, but this step's environment.
+///
+/// It needs a shell and `cat`, as [`kill_exec_group`] does.
+pub async fn kill_exec_step(program: impl AsRef<std::ffi::OsStr>, container: &str, output: &str) {
+    // A shell drops the NUL between two variables, so the name of the next one
+    // follows the value: it does not begin with a digit, the rest of a longer
+    // step number does.
+    let script = "for process in /proc/[0-9]*; do \
+                    pid=${process#/proc/}; \
+                    { [ \"$pid\" = 1 ] || [ \"$pid\" = \"$$\" ]; } && continue; \
+                    parent=; group=; \
+                    while read -r key value rest; do \
+                      case \"$key\" in \
+                        PPid:) parent=$value;; \
+                        NSpgid:) group=$value;; \
+                      esac; \
+                    done 2>/dev/null < \"$process/status\"; \
+                    if [ \"$parent\" != 0 ]; then \
+                      case \"$(cat \"$process/environ\" 2>/dev/null)\" in \
+                        *\"GITHUB_OUTPUT=$0\"[!0-9]* | *\"GITHUB_OUTPUT=$0\") ;; \
+                        *) continue;; \
+                      esac; \
+                    fi; \
+                    [ \"${group:-0}\" -gt 1 ] && kill -KILL -\"$group\" 2>/dev/null; \
+                    kill -KILL \"$pid\" 2>/dev/null; \
+                  done; :";
+    kill_in_container(program, container, &[script, output]).await;
+}
+
+/// Run a script that kills, given with its arguments, in `container`.
+async fn kill_in_container(program: impl AsRef<std::ffi::OsStr>, container: &str, script: &[&str]) {
     let mut command = client(program);
-    command.args([
-        "exec",
-        container,
-        "sh",
-        "-c",
-        // `kill -KILL -<pgid>`: the one spelling busybox ash and dash both read
-        // as a process group — `--` and `-s KILL` each break one of them.
-        "pid=$(cat \"$0\") && { kill -KILL -\"$pid\" 2>/dev/null || kill -KILL \"$pid\"; }",
-        pid_file,
-    ]);
+    command.args(["exec", container, "sh", "-c"]).args(script);
     match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await {
         Ok(Ok(output)) if output.status.success() => {}
         Ok(Ok(output)) => tracing::warn!(
@@ -944,6 +1039,9 @@ pub async fn daemon_users(program: &std::ffi::OsStr) -> DaemonUsers {
     answer
 }
 
+/// The user of a job container on a rootless daemon.
+const ROOTLESS_USER: &str = "0:0";
+
 /// Who a job container runs as on `daemon`, and what the job log has to say
 /// about it.
 ///
@@ -956,7 +1054,7 @@ pub async fn daemon_users(program: &std::ffi::OsStr) -> DaemonUsers {
 pub fn job_user_for(daemon: &DaemonUsers) -> (Option<String>, Option<String>) {
     match daemon {
         DaemonUsers::Rootful => (crate::container_user(), None),
-        DaemonUsers::Rootless => (Some("0:0".to_string()), None),
+        DaemonUsers::Rootless => (Some(ROOTLESS_USER.to_string()), None),
         DaemonUsers::Unknown(reason) => {
             let user = crate::container_user();
             let notice = format!(
@@ -1003,6 +1101,7 @@ mod tests {
             variables,
             limits: &DEFAULT_LIMITS,
             temp: None,
+            actions: None,
             network: None,
             tool_cache: None,
             proxy: None,
@@ -1228,7 +1327,11 @@ mod tests {
             ),
         ];
         let mut command = client("env");
-        apply_run_environment(&mut command, &variables);
+        apply_run_environment(
+            &mut command,
+            &variables,
+            crate::job_environment::reaches_container,
+        );
         let output = command.output().await.expect("run env");
         let environment = String::from_utf8(output.stdout).expect("utf-8 env");
         let names: Vec<&str> = environment

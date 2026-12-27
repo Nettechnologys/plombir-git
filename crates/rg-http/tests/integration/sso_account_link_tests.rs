@@ -650,10 +650,13 @@ async fn the_last_way_into_an_sso_only_account_cannot_be_removed() {
     let session = issued_session(&first.headers).expect("the first sign-in issued a session");
     let user_id = app.link_of("solo-subject").await.unwrap().user_id;
 
+    // A normal SSO login does not prove recent user presence.
+    let claims = rg_core::auth::jwt::validate_token(&session, TEST_JWT_SECRET).unwrap();
+    let elevated = rg_core::auth::jwt::reissue_with_sudo(&claims, None, TEST_JWT_SECRET).unwrap();
     let unlink = || async {
         app.client
             .delete(format!("{}/api/v1/auth/sso/idp/unlink", app.base))
-            .bearer_auth(&session)
+            .bearer_auth(&elevated)
             .send()
             .await
             .unwrap()
@@ -693,10 +696,8 @@ async fn the_last_way_into_an_sso_only_account_cannot_be_removed() {
     let refusal: serde_json::Value = delete_passkey.json().await.unwrap();
     assert_eq!(refusal["error"]["reason"], "sudo_required");
 
-    // A normal SSO login does not prove recent user presence. Even after a
-    // successful step-up, the last remaining way into the account must stay.
-    let claims = rg_core::auth::jwt::validate_token(&session, TEST_JWT_SECRET).unwrap();
-    let elevated = rg_core::auth::jwt::reissue_with_sudo(&claims, None, TEST_JWT_SECRET).unwrap();
+    // Even after a successful step-up, the last remaining way into the account
+    // must stay.
     let delete_passkey = app
         .client
         .delete(format!("{}/api/v1/users/passkeys/{}", app.base, passkey.id))
@@ -713,6 +714,81 @@ async fn the_last_way_into_an_sso_only_account_cannot_be_removed() {
         1,
         "a refused delete removed the only way in"
     );
+}
+
+/// Taking a way into the account away asks for the same recent confirmation as
+/// adding one. An access token cannot give it.
+#[tokio::test]
+async fn unlinking_an_identity_requires_recent_confirmation() {
+    let app = Harness::start(victim(Some(true)), false).await;
+    let (fresh, alice_id) = register_full(&app.base, "alice", "alice@home.example").await;
+    rg_db::ops::oauth_account_ops::link(
+        &app.db,
+        alice_id,
+        "idp",
+        "alice-subject",
+        "alice",
+        "alice@corp.example",
+    )
+    .await
+    .unwrap()
+    .expect("alice holds an identity");
+    let created = app
+        .client
+        .post(format!("{}/api/v1/users/tokens", app.base))
+        .bearer_auth(&fresh)
+        .json(&serde_json::json!({ "name": "script", "scopes": "repo,user" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: serde_json::Value = created.json().await.unwrap();
+    let access_token = created["token"].as_str().unwrap().to_string();
+    let alice = rg_db::ops::user_ops::find_by_id(&app.db, alice_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let ordinary = rg_core::auth::jwt::generate_token(
+        alice.id,
+        &alice.username,
+        alice.session_version,
+        TEST_JWT_SECRET,
+        7,
+    )
+    .unwrap();
+    let unlink = |credential: String| {
+        app.client
+            .delete(format!("{}/api/v1/auth/sso/idp/unlink", app.base))
+            .bearer_auth(credential)
+            .send()
+    };
+
+    for (credential, reason) in [(&access_token, None), (&ordinary, Some("sudo_required"))] {
+        let refused = unlink(credential.clone()).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let refusal: serde_json::Value = refused.json().await.unwrap();
+        assert_eq!(refusal["error"]["reason"].as_str(), reason, "{refusal}");
+        assert!(
+            app.link_of("alice-subject").await.is_some(),
+            "a refused unlink removed the identity"
+        );
+    }
+
+    let confirmed = app
+        .client
+        .post(format!("{}/api/v1/users/me/sudo", app.base))
+        .bearer_auth(&ordinary)
+        .json(&serde_json::json!({ "password": "Qz7$wRtm" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirmed.status(), StatusCode::OK);
+    let confirmed: serde_json::Value = confirmed.json().await.unwrap();
+    let unlinked = unlink(confirmed["token"].as_str().unwrap().to_string())
+        .await
+        .unwrap();
+    assert_eq!(unlinked.status(), StatusCode::OK);
+    assert!(app.link_of("alice-subject").await.is_none());
 }
 
 /// One identity per provider per account: the links are addressed by provider

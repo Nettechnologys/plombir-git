@@ -83,6 +83,8 @@ const CLASSIFIED_MOVERS = new Map(
     ['crates/rg-git/src/kept_refs.rs', 'write_refs', 'gix:edit_references', 'kept_pull_request_commits'],
     ['crates/rg-core/src/pull_request/service.rs', 'bring_replay_home', 'git:fetch', 'object_transfer_only'],
     ['crates/rg-core/src/pull_request/service.rs', 'replay_rebase', 'git:clone', 'scratch_clone'],
+    // The clone's own HEAD, at the commit the replay ended on.
+    ['crates/rg-core/src/pull_request/service.rs', 'replay_rebase', 'git:update-ref', 'scratch_clone'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'ensure_merge_group_ci', 'git:fetch', 'object_transfer_only'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'cleanup_merge_group_ref', 'git:update-ref', 'internal_merge_queue_ref'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'retire_losing_merge_group_pipeline', 'git:update-ref', 'internal_merge_queue_ref'],
@@ -91,6 +93,7 @@ const CLASSIFIED_MOVERS = new Map(
     ['crates/rg-core/src/mirror/service.rs', 'publish_mirrored_refs', 'git:fetch', 'pull_mirror_publication'],
     ['crates/rg-core/src/mirror/service.rs', 'run_git_clone_mirror', 'git:clone', 'mirror_private_clone'],
     ['crates/rg-core/src/mirror/service.rs', 'run_git_remote_update', 'git:remote', 'mirror_private_clone'],
+    ['crates/rg-core/src/mirror/service.rs', 'run_git_remote_update', 'git:fetch', 'mirror_private_clone'],
     ['crates/rg-core/src/import/service.rs', 'clone_repo_with_pull_heads', 'git:clone', 'repository_creation'],
     // The source's pull request heads, fetched into the staging clone before
     // it is installed, or by a later import under a name of that source's own
@@ -111,6 +114,80 @@ const CLASSIFIED_MOVERS = new Map(
     { file, symbol, primitive, policy },
   ]),
 );
+
+// Whoever puts a ref on objects that may have been in the repository already
+// shares the lock on them (`rg_core::repo::objects`) from the first look until
+// the ref is written: deleted in between, they would leave the ref on a hole. So
+// every mover says who takes the lock around it: a function, the call in it that
+// takes the lock and one that has to come after. Or why nobody has to.
+const NOTHING_TO_KEEP = [
+  'creation', // Of a repository that has no row yet, so nobody deletes from it.
+  'deletion', // Takes a ref away.
+  'names_a_branch', // HEAD names a branch, not an object.
+  'other_repository', // Not one that is served.
+  'import', // Has the repository to itself (Subject::Repository).
+];
+
+const CORE = 'crates/rg-core/src';
+const RECEIVE_PACK = 'crates/rg-git/src/protocol/receive_pack.rs';
+const MERGE = [`${CORE}/pull_request/service.rs`, 'merge_under_lock', 'repo::objects::keep(', 'objects.scope(merge)'];
+const MERGE_GROUP = [`${CORE}/pull_request/merge_queue.rs`, 'merge_group_ci', 'repo::objects::keep(', 'objects.scope(group)'];
+const EDITORS = [
+  [`${CORE}/repo/service.rs`, 'create_or_update_file', 'super::objects::keep(', 'objects.scope(edit)'],
+  [`${CORE}/repo/service.rs`, 'delete_file', 'super::objects::keep(', 'objects.scope(edit)'],
+  [`${CORE}/review/service.rs`, 'apply_suggestions', 'repo::objects::keep(', 'objects.scope(commit)'],
+];
+
+const OBJECTS_KEPT_BY = new Map([
+  ['receive_pack.rs:update_ref', [
+    [RECEIVE_PACK, 'process_push_with_rejections', 'keep_objects(repo_path, &commands.updates, policy)', 'under(kept, receive)'],
+    [RECEIVE_PACK, 'receive_and_publish', 'index_pack_via_git(', 'check_and_write_refs(repo_path, updates, policy, incoming, Some(applied))'],
+    [RECEIVE_PACK, 'apply_server_ref_updates', 'keep_objects(repo_path, &updates, policy)', 'under(kept, publish)'],
+    [RECEIVE_PACK, 'check_and_write_refs', 'run_blocking(', 'enforce_connectivity('],
+    [`${CORE}/branch_protection/push_rules.rs`, 'load_receive_pack_policy', 'keep_objects: Some(', 'objects::ObjectsOf(repo_id)'],
+  ]],
+  ['receive_pack.rs:delete_ref', 'deletion'],
+  ['service.rs:auto_init_repo', 'creation'],
+  ['service.rs:push_branch_with_lease', EDITORS],
+  ['service.rs:set_bare_repo_head_to_branch', 'names_a_branch'],
+  ['service.rs:adopt_unborn_default_branch_with', 'names_a_branch'],
+  // The new repository is nobody's yet; it is the source that has to stay whole.
+  ['service.rs:fork_repo', [
+    [`${CORE}/repo/service.rs`, 'fork_repo', 'super::objects::keep(repo_root, source_repo.id)', 'source_objects.scope(clone)'],
+  ]],
+  ['service.rs:prepare_edit_worktree', EDITORS],
+  ['service.rs:git_rebase_merge', [MERGE]],
+  ['service.rs:advance_base_branch', [MERGE]],
+  ['service.rs:gix_delete_ref', 'deletion'],
+  ['service.rs:run_fork_fetch', [
+    MERGE,
+    [`${CORE}/pull_request/service.rs`, 'compute_diff', 'repo::objects::keep(', 'objects.scope(diff)'],
+    [`${CORE}/pull_request/service.rs`, 'compare_branches', 'repo::objects::keep(', 'objects.scope(comparison)'],
+  ]],
+  ['kept_refs.rs:write_refs', [
+    MERGE,
+    [`${CORE}/pull_request/service.rs`, 'create_pr', 'repo::objects::while_kept(', 'PendingCommit::local('],
+    [`${CORE}/pull_request/held_commits.rs`, 'follow_with', 'let follow = async {', 'objects::while_kept(repo_root, base.id, follow)'],
+    [`${CORE}/pull_request/held_commits.rs`, 'hold_rows_of', 'hold_rows_in_place(', 'objects::while_kept(repo_root, repository.id, hold)'],
+  ]],
+  ['service.rs:bring_replay_home', [MERGE]],
+  ['service.rs:replay_rebase', [MERGE]],
+  ['merge_queue.rs:ensure_merge_group_ci', [MERGE_GROUP]],
+  ['merge_queue.rs:cleanup_merge_group_ref', 'deletion'],
+  ['merge_queue.rs:retire_losing_merge_group_pipeline', [MERGE_GROUP]],
+  ['merge_queue.rs:publish', [MERGE_GROUP]],
+  ['merge_queue.rs:drop', 'deletion'],
+  ['service.rs:publish_mirrored_refs', [
+    [`${CORE}/mirror/service.rs`, 'publish_mirrored_refs', 'repo::objects::keep(', 'objects.scope(fetch)'],
+  ]],
+  ['service.rs:run_git_clone_mirror', 'other_repository'],
+  ['service.rs:run_git_remote_update', 'other_repository'],
+  ['service.rs:clone_repo_with_pull_heads', 'creation'],
+  ['service.rs:fetch_source_pull_heads', 'import'],
+  ['pull_heads.rs:change_own_branch', 'import'],
+  ['actions.rs:load_from_upstream', 'other_repository'],
+  ['service.rs:import_wiki_pages_from_destination', 'other_repository'],
+]);
 
 const SERVER_SIDE_POLICY_PRODUCERS = [
   ['crates/rg-core/src/repo/service.rs', 'create_or_update_file'],
@@ -212,7 +289,7 @@ function discoverMovers(file) {
 
   // The argument list is the first `&[...]` / `&vec![...]` argument: a plain
   // gateway call takes it first, an `Invocation` takes the gateway first.
-  const runCall = /\.(?:run\w*|spawn_async)\s*\(/g;
+  const runCall = /\.(?:run\w*|transfer|spawn_async)\s*\(/g;
   for (const match of code.matchAll(runCall)) {
     const open = code.indexOf('(', match.index);
     const args = callArguments(source, code, open);
@@ -333,6 +410,26 @@ for (const mover of movers) {
         !mover.body.includes('restore unborn repository HEAD')) {
       failures.push(`${where} does not keep row publication and HEAD compensation inside the lock.`);
     }
+  }
+}
+
+const lockTakers = new Map();
+for (const mover of CLASSIFIED_MOVERS.values()) {
+  const name = `${path.posix.basename(mover.file)}:${mover.symbol}`;
+  const kept = OBJECTS_KEPT_BY.get(name);
+  if (Array.isArray(kept)) {
+    for (const taker of kept) lockTakers.set(taker.join(' '), taker);
+  } else if (!NOTHING_TO_KEEP.includes(kept)) {
+    failures.push(`${name} moves a ref and does not say who keeps the objects it names (OBJECTS_KEPT_BY).`);
+  }
+}
+for (const [file, symbol, first, second] of lockTakers.values()) {
+  const body = functionBody(file, symbol) ?? '';
+  const taken = body.indexOf(first);
+  if (taken < 0 || body.indexOf(second, taken) < 0) {
+    failures.push(
+      `${file}:${symbol} no longer keeps the objects it puts a ref on: expected \`${first}\`, then \`${second}\`.`,
+    );
   }
 }
 

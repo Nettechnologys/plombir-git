@@ -98,6 +98,14 @@ pub enum StagingArea {
     /// An issue / pull-request / comment attachment, staged before it reaches
     /// the blob store.
     Attachments,
+    /// The list at the end of a zip that is written while it is sent. The files
+    /// have no name, so nothing of them is left for the sweep; the area is here
+    /// for them to be on the disk of the repositories and not in a `/tmp` that
+    /// may be memory.
+    ArchiveLists,
+    /// The git directories with only the branches and tags of a repository, in which
+    /// `git archive` fills in the files that ask for it. Each one is a directory.
+    ArchiveRefs,
 }
 
 impl StagingArea {
@@ -110,6 +118,8 @@ impl StagingArea {
         StagingArea::ReleaseUploads,
         StagingArea::GitRequests,
         StagingArea::Attachments,
+        StagingArea::ArchiveLists,
+        StagingArea::ArchiveRefs,
     ];
 
     /// The directory name under `<repo_root>/.tmp/`.
@@ -119,7 +129,14 @@ impl StagingArea {
             StagingArea::ReleaseUploads => "release-uploads",
             StagingArea::GitRequests => "git-requests",
             StagingArea::Attachments => "attachments",
+            StagingArea::ArchiveLists => "archive-lists",
+            StagingArea::ArchiveRefs => "archive-refs",
         }
+    }
+
+    /// Whether what is staged here is a directory and not a file.
+    const fn holds_trees(self) -> bool {
+        matches!(self, StagingArea::ArchiveRefs)
     }
 
     /// Where this area lives under `repo_root`.
@@ -190,6 +207,32 @@ pub fn audit_archive_spool_name(archive_id: uuid::Uuid) -> String {
     format!(".audit-{archive_id}.tmp")
 }
 
+/// The archive of an action's files while `git archive` writes it; `key` names
+/// the finished one, `<key>.tar`.
+pub fn action_archive_spool_name(key: &str, pack_id: uuid::Uuid) -> String {
+    format!("{key}.{}.partial", pack_id.simple())
+}
+
+/// The archive of an artifact in the directory of its job
+/// ([`crate::artifact::staging_directory`]), until the job publishes it. The runner
+/// inside the server adds the `artifact`'s name.
+pub fn artifact_archive_spool_name(id: uuid::Uuid, artifact: Option<&str>) -> String {
+    match artifact {
+        Some(artifact) => format!("{id}.{artifact}.tar"),
+        None => format!("{id}.tar"),
+    }
+}
+
+/// Whether `name` is one of [`artifact_archive_spool_name`].
+///
+/// Not a [`SiblingSpool`] either: a row of an old version can name a file there, so
+/// `artifact::discard_unpublished_archives` asks the database first.
+pub(crate) fn is_artifact_archive_spool(name: &str) -> bool {
+    name.strip_suffix(".tar")
+        .map(|rest| rest.split_once('.').map_or(rest, |(id, _)| id))
+        .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
+}
+
 /// Whether `name` is a copy that v0.4.6 and older made of an attachment's file
 /// while they deleted it, `.attachment-backup-<uuid>.tmp` beside the file.
 ///
@@ -232,6 +275,9 @@ pub enum SiblingSpool {
     BlobWrite,
     /// `.audit-<uuid>.tmp` in the audit archive directory.
     AuditArchive,
+    /// `<key>.<uuid>.partial` in `_ci_action_archives/`, up to
+    /// `ci.actions_cache_max_mb`. The eviction there goes by finished archives.
+    ActionArchive,
 }
 
 impl SiblingSpool {
@@ -243,6 +289,7 @@ impl SiblingSpool {
         SiblingSpool::CiCacheArchive,
         SiblingSpool::BlobWrite,
         SiblingSpool::AuditArchive,
+        SiblingSpool::ActionArchive,
     ];
 
     /// Whether `name` is a spool of this family.
@@ -297,6 +344,13 @@ impl SiblingSpool {
                 .strip_prefix(".audit-")
                 .and_then(|rest| rest.strip_suffix(".tmp"))
                 .is_some_and(|archive_id| uuid::Uuid::parse_str(archive_id).is_ok()),
+            // The key is a SHA-256 in hex, as the oid of an LFS object is.
+            SiblingSpool::ActionArchive => name
+                .strip_suffix(".partial")
+                .and_then(|rest| rest.split_once('.'))
+                .is_some_and(|(key, pack_id)| {
+                    crate::lfs::service::is_valid_oid(key) && is_simple_uuid(pack_id)
+                }),
         }
     }
 }
@@ -549,13 +603,13 @@ impl SweepReport {
 /// undeletable entry is counted and logged rather than allowed to hold up
 /// startup. Serving with an unswept spool is strictly better than not serving.
 ///
-/// Only regular files are touched. A symlink is never followed and never
+/// Only regular files are touched, and directories in the areas that stage them. A symlink is never followed and never
 /// removed — nothing in these directories creates one, so its presence means
 /// something the sweep does not understand put it there.
 pub async fn sweep_stale_spools(repo_root: &Path, older_than: Duration) -> SweepReport {
     let mut report = SweepReport::default();
     for area in StagingArea::ALL {
-        report.merge(sweep_one_area(&area.path_in(repo_root), older_than).await);
+        report.merge(sweep_one_area(*area, repo_root, older_than).await);
     }
     report.merge(sweep_stale_sibling_spools(repo_root, older_than).await);
     report
@@ -682,8 +736,9 @@ async fn is_skipped_directory(path: &Path) -> bool {
     name.ends_with(".git") && tokio::fs::symlink_metadata(path.join("HEAD")).await.is_ok()
 }
 
-async fn sweep_one_area(directory: &Path, older_than: Duration) -> SweepReport {
+async fn sweep_one_area(area: StagingArea, repo_root: &Path, older_than: Duration) -> SweepReport {
     let mut report = SweepReport::default();
+    let directory = &area.path_in(repo_root);
 
     let mut entries = match tokio::fs::read_dir(directory).await {
         Ok(entries) => entries,
@@ -725,11 +780,11 @@ async fn sweep_one_area(directory: &Path, older_than: Duration) -> SweepReport {
                 continue;
             }
         };
-        if !metadata.is_file() {
-            continue;
+        if metadata.is_dir() && area.holds_trees() {
+            retire_tree_if_stale(&path, &metadata, older_than, &mut report).await;
+        } else if metadata.is_file() {
+            retire_if_stale(&path, &metadata, older_than, &mut report).await;
         }
-
-        retire_if_stale(&path, &metadata, older_than, &mut report).await;
     }
 
     report
@@ -888,12 +943,13 @@ async fn staging_tree_age(path: &Path, metadata: &std::fs::Metadata) -> Option<D
 #[cfg(test)]
 mod tests {
     use super::{
-        audit_archive_spool_name, blob_write_spool_name, import_clone_staging_name,
-        import_wiki_clone_staging_name, is_attachment_deletion_copy, is_sibling_spool,
-        is_sibling_spool_tree, lfs_compressed_spool_name, lfs_object_fetch_spool_name,
-        lfs_object_spool_name, sweep_stale_spools, worktree_staging_name, worktree_staging_path,
-        SiblingSpool, SiblingSpoolTree, StagingArea, SweepReport, WorktreePurpose,
-        CI_CACHE_SPOOL_PREFIX, CI_CACHE_SPOOL_SUFFIX, STALE_SPOOL_AGE,
+        action_archive_spool_name, audit_archive_spool_name, blob_write_spool_name,
+        import_clone_staging_name, import_wiki_clone_staging_name, is_attachment_deletion_copy,
+        is_sibling_spool, is_sibling_spool_tree, lfs_compressed_spool_name,
+        lfs_object_fetch_spool_name, lfs_object_spool_name, sweep_stale_spools,
+        worktree_staging_name, worktree_staging_path, SiblingSpool, SiblingSpoolTree, StagingArea,
+        SweepReport, WorktreePurpose, CI_CACHE_SPOOL_PREFIX, CI_CACHE_SPOOL_SUFFIX,
+        STALE_SPOOL_AGE,
     };
     use std::time::{Duration, SystemTime};
 
@@ -1020,6 +1076,43 @@ mod tests {
                 directory.display()
             );
         }
+    }
+
+    /// An area whose spools are directories loses the stale ones whole, and only that
+    /// area does: in the others nothing makes a directory.
+    #[tokio::test]
+    async fn a_stale_directory_goes_from_the_area_that_stages_directories() {
+        let root = tempfile::tempdir().expect("repo root");
+        let refs = root.path().join("repository/info");
+        std::fs::create_dir_all(&refs).expect("a directory of a repository");
+        std::fs::write(refs.join("attributes"), b"kept").expect("a file of a repository");
+        for area in StagingArea::ALL {
+            let directory = area.path_in(root.path());
+            for name in ["abandoned", "in-flight"] {
+                let staged = directory.join(name);
+                std::fs::create_dir_all(staged.join("refs")).expect("a staged directory");
+                std::fs::write(staged.join("packed-refs"), b"").expect("a file in it");
+                std::os::unix::fs::symlink(&refs, staged.join("info")).expect("a link in it");
+            }
+            age_directory(
+                &directory.join("abandoned"),
+                STALE_SPOOL_AGE + Duration::from_secs(60),
+            );
+        }
+
+        let report = sweep_stale_spools(root.path(), STALE_SPOOL_AGE).await;
+
+        assert_eq!((report.removed, report.retained, report.failed), (1, 1, 0));
+        for area in StagingArea::ALL {
+            let directory = area.path_in(root.path());
+            assert_eq!(
+                directory.join("abandoned").exists(),
+                *area != StagingArea::ArchiveRefs,
+                "{area:?}"
+            );
+            assert!(directory.join("in-flight").exists(), "{area:?}");
+        }
+        assert!(refs.join("attributes").exists(), "the link was followed");
     }
 
     /// A first boot, and every boot on an instance that has never used one of
@@ -1199,6 +1292,10 @@ mod tests {
                 SiblingSpool::AuditArchive,
                 audit_archive_spool_name(write_id),
             ),
+            (
+                SiblingSpool::ActionArchive,
+                action_archive_spool_name(&oid, write_id),
+            ),
         ];
 
         for (family, name) in &named {
@@ -1369,6 +1466,14 @@ mod tests {
         let fresh_audit = archives.join(audit_archive_spool_name(uuid::Uuid::new_v4()));
         let live_audit = archives.join("audit-20260908T101500-x.ndjson.zst");
 
+        // Action archives: `<repo_root>/_ci_action_archives/`.
+        let actions = root.join(crate::ci::ACTION_ARCHIVES_DIR);
+        std::fs::create_dir_all(&actions).expect("action archive directory");
+        let key = "a".repeat(64);
+        let stale_action = actions.join(action_archive_spool_name(&key, uuid::Uuid::new_v4()));
+        let fresh_action = actions.join(action_archive_spool_name(&key, uuid::Uuid::new_v4()));
+        let live_action = actions.join(format!("{key}.tar"));
+
         // The copy an older version made of an attachment it was deleting may
         // be the last one, so it is not this sweep's however old it is.
         let attachments = root.join("attachments").join("7").join("evidence");
@@ -1386,6 +1491,7 @@ mod tests {
             &stale_cache,
             &stale_blob,
             &stale_audit,
+            &stale_action,
         ];
         let fresh = [
             &fresh_lfs,
@@ -1393,6 +1499,7 @@ mod tests {
             &fresh_cache,
             &fresh_blob,
             &fresh_audit,
+            &fresh_action,
         ];
         let live = [
             &live_object,
@@ -1400,6 +1507,7 @@ mod tests {
             &live_archive,
             &live_blob,
             &live_audit,
+            &live_action,
             &live_attachment,
             &deletion_copy,
         ];

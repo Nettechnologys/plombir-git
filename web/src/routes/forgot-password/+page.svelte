@@ -1,6 +1,7 @@
 <script lang="ts">
   import Logo from '#lib/components/Logo.svelte';
   import { auth } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { createT } from '#lib/i18n';
 
   const t = createT();
@@ -46,11 +47,11 @@
     </div>
 
     {#if localError}
-      <div class="error-banner">{localError}</div>
+      <ErrorBanner message={localError} />
     {/if}
 
     {#if success}
-      <div class="success-banner">{success}</div>
+      <div class="success-banner" role="status">{success}</div>
     {/if}
 
     <form onsubmit={handleSubmit}>
@@ -122,8 +123,8 @@
 
   .btn-primary {
     padding: 8px 16px;
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
     border: none;
     border-radius: var(--radius);
     font-size: 14px;
@@ -132,23 +133,12 @@
   }
 
   .btn-primary:hover {
-    background: var(--green);
+    background: var(--fill-green-hover);
   }
 
   .btn-primary:disabled {
     opacity: 0.6;
     cursor: not-allowed;
-  }
-
-  .success-banner {
-    background: #f0fdf4;
-    border: 1px solid #bbf7d0;
-    color: #166534;
-    padding: 12px 14px;
-    border-radius: var(--radius);
-    font-size: 14px;
-    line-height: 1.5;
-    margin-bottom: 16px;
   }
 
   .footer {

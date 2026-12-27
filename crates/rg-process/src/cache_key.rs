@@ -2,6 +2,9 @@
 
 use crate::job_environment::valid_environment_name;
 
+/// The longest key both runners and the server take.
+const MAX_KEY_BYTES: usize = 512;
+
 /// `template` with each `$NAME` and `${NAME}` that `variables` holds replaced
 /// by its value.
 ///
@@ -11,6 +14,9 @@ use crate::job_environment::valid_environment_name;
 /// has stays as written.
 ///
 /// Of two variables with one name the last is read, the one the job itself sees.
+///
+/// Past the 512 bytes a key may have nothing more is filled in: the caller
+/// refuses it whatever the rest is.
 pub fn fill_cache_key(template: &str, variables: &[(String, String)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -32,6 +38,9 @@ pub fn fill_cache_key(template: &str, variables: &[(String, String)]) -> String 
         let after = match value {
             Some(value) => {
                 out.push_str(value);
+                if out.len() > MAX_KEY_BYTES {
+                    return out;
+                }
                 if braced {
                     end + 1
                 } else {

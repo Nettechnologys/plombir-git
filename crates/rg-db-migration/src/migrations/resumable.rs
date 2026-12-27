@@ -41,6 +41,79 @@
 use sea_orm::{DatabaseBackend, Statement};
 use sea_orm_migration::prelude::*;
 
+/// Create `table`, unless it is already there.
+pub(super) async fn create_table_if_absent(
+    manager: &SchemaManager<'_>,
+    table: &TableCreateStatement,
+) -> Result<(), DbErr> {
+    if has_this_table(manager, table).await? {
+        return Ok(());
+    }
+    manager.create_table(table.clone()).await
+}
+
+/// Whether the database already has `table`: one of that name with every column
+/// of it, as defined here and with its reference. Anything else of that name is
+/// an error.
+pub(super) async fn has_this_table(
+    manager: &SchemaManager<'_>,
+    table: &TableCreateStatement,
+) -> Result<bool, DbErr> {
+    let Some(TableRef::Table(name)) = table.get_table_name() else {
+        return Err(DbErr::Migration("a table without a name".to_owned()));
+    };
+    let name = name.to_string();
+    if !manager.has_table(&name).await? {
+        return Ok(false);
+    }
+    for column in table.get_columns() {
+        let column_name = column.get_column_name();
+        // Every database has a way of its own to write a number it counts up.
+        let counted = column
+            .get_column_spec()
+            .iter()
+            .any(|spec| matches!(spec, ColumnSpec::AutoIncrement));
+        let found = if counted {
+            manager.has_column(&name, &column_name).await?
+        } else {
+            let reference = reference_in(table, &column_name);
+            has_column_with(manager, &name, column, reference.as_deref()).await?
+        };
+        if !found {
+            return Err(taken(
+                &format!("table `{name}`"),
+                &format!("a table without `{column_name}`"),
+                &format!("a table with `{column_name}`"),
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// What `table` makes `column` reference, in the words of [`references_of`].
+fn reference_in(table: &TableCreateStatement, column: &str) -> Option<String> {
+    let key = table
+        .get_foreign_key_create_stmts()
+        .iter()
+        .map(ForeignKeyCreateStatement::get_foreign_key)
+        .find(|key| key.get_columns() == [column])?;
+    let Some(TableRef::Table(parent)) = key.get_ref_table() else {
+        return None;
+    };
+    let action = match key.get_on_delete() {
+        Some(ForeignKeyAction::Cascade) => "CASCADE",
+        Some(ForeignKeyAction::SetNull) => "SET NULL",
+        Some(ForeignKeyAction::SetDefault) => "SET DEFAULT",
+        Some(ForeignKeyAction::Restrict) => "RESTRICT",
+        Some(ForeignKeyAction::NoAction) | None => "NO ACTION",
+    };
+    Some(format!(
+        "{}({}) ON DELETE {action}",
+        parent.to_string(),
+        key.get_ref_columns().join(", ")
+    ))
+}
+
 /// Create `index` as `name` on `table`, unless the table already has it.
 pub(super) async fn create_index_if_absent<T>(
     manager: &SchemaManager<'_>,
@@ -410,7 +483,7 @@ fn is_a_cast(sql: &str) -> bool {
 
 /// The statement that makes `table`'s index `name`, or `None` without one.
 /// SQLite and PostgreSQL keep it; on MySQL it is put together.
-async fn index_definition(
+pub(super) async fn index_definition(
     manager: &SchemaManager<'_>,
     table: &str,
     name: &str,
@@ -453,7 +526,7 @@ async fn index_definition(
 }
 
 /// What a `CREATE INDEX` makes, in one spelling: `UNIQUE (a, b DESC)`.
-fn index_shape(statement: &str) -> String {
+pub(super) fn index_shape(statement: &str) -> String {
     let statement = statement
         .replace(['"', '`', '[', ']', ';'], "")
         .split_whitespace()
@@ -488,7 +561,7 @@ fn index_shape(statement: &str) -> String {
 
 // ── The catalogue ───────────────────────────────────────────────────────────
 
-async fn read(
+pub(super) async fn read(
     manager: &SchemaManager<'_>,
     query: String,
 ) -> Result<Vec<sea_orm::QueryResult>, DbErr> {
@@ -502,7 +575,7 @@ async fn read(
 }
 
 /// A catalogue value as text. MySQL hands some of them over as bytes.
-fn text(row: &sea_orm::QueryResult, index: usize) -> Result<Option<String>, DbErr> {
+pub(super) fn text(row: &sea_orm::QueryResult, index: usize) -> Result<Option<String>, DbErr> {
     row.try_get_by_index::<Option<String>>(index).or_else(|_| {
         Ok(row
             .try_get_by_index::<Option<Vec<u8>>>(index)?

@@ -14,7 +14,7 @@ pub struct Model {
     pub token_hash: String,
     /// Comma-separated scopes: "repo,user,admin"
     pub scopes: String,
-    pub expires_at: Option<DateTimeUtc>,
+    pub expires_at: Option<crate::far_date::FarDate>,
     pub last_used_at: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
     /// Whether the token may reach only the repositories listed for it in

@@ -6,6 +6,7 @@
     type RepositoryFork,
     type Stargazer,
   } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { createT, formatDate } from '#lib/i18n';
 
   const t = createT();
@@ -95,12 +96,12 @@
       {#if stargazersLoading}
         <p class="state" aria-live="polite">{t('common.loading')}</p>
       {:else if stargazersError}
-        <div class="error-banner" role="alert">
+        <ErrorBanner>
           <span>{stargazersError}</span>
-          <button type="button" class="retry" onclick={() => loadStargazers(owner, repo, stargazersPage)}>
+          <button type="button" class="btn btn-sm btn-outline" onclick={() => loadStargazers(owner, repo, stargazersPage)}>
             {t('common.retry')}
           </button>
-        </div>
+        </ErrorBanner>
       {:else if stargazers.length === 0}
         <p class="state empty">{t('repo.social.stargazers_empty')}</p>
       {:else}
@@ -149,12 +150,12 @@
       {#if forksLoading}
         <p class="state" aria-live="polite">{t('common.loading')}</p>
       {:else if forksError}
-        <div class="error-banner" role="alert">
+        <ErrorBanner>
           <span>{forksError}</span>
-          <button type="button" class="retry" onclick={() => loadForks(owner, repo, forksPage)}>
+          <button type="button" class="btn btn-sm btn-outline" onclick={() => loadForks(owner, repo, forksPage)}>
             {t('common.retry')}
           </button>
-        </div>
+        </ErrorBanner>
       {:else if forks.length === 0}
         <p class="state empty">{t('repo.social.forks_empty')}</p>
       {:else}
@@ -218,15 +219,6 @@
   .state { margin: 0; padding: 40px 20px; text-align: center; color: var(--text-secondary); }
   .empty { color: var(--text-muted); }
 
-  .error-banner {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    margin: 16px;
-  }
-
-  .retry,
   .pagination button {
     flex-shrink: 0;
     padding: 5px 12px;
@@ -236,7 +228,6 @@
     color: var(--text-primary);
     cursor: pointer;
   }
-  .retry:hover,
   .pagination button:hover:not(:disabled) { background: var(--bg-hover); }
   .pagination button:disabled { cursor: not-allowed; opacity: 0.5; }
 
@@ -269,7 +260,7 @@
     display: grid;
     place-items: center;
     background: var(--accent-weak);
-    color: var(--accent);
+    color: var(--accent-weak-text);
     font-weight: 700;
   }
 
@@ -305,6 +296,5 @@
   @media (max-width: 600px) {
     .social-list > li { align-items: flex-start; flex-direction: column; }
     .social-list small { flex-shrink: 1; }
-    .error-banner { align-items: flex-start; flex-direction: column; }
   }
 </style>

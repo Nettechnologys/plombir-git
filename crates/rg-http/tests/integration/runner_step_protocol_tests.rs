@@ -771,8 +771,28 @@ async fn a_finished_job_leaves_its_outputs_masked_and_bounded() {
 }
 
 /// An engine that skips every held job it is asked about, as the real one does
-/// with a job that depends on a failed one.
-struct SkippingEngine;
+/// with a job that depends on a failed one, but fails this many times first.
+struct SkippingEngine {
+    left: std::sync::atomic::AtomicUsize,
+    /// It is the database that fails, and not the job.
+    database: std::sync::atomic::AtomicBool,
+}
+
+impl SkippingEngine {
+    fn failing(times: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            left: times.into(),
+            database: false.into(),
+        })
+    }
+
+    /// Fail this many more times from here on, for the job or for the database.
+    fn fail(&self, times: usize, database: bool) {
+        use std::sync::atomic::Ordering;
+        self.database.store(database, Ordering::SeqCst);
+        self.left.store(times, Ordering::SeqCst);
+    }
+}
 
 impl rg_core::ci::CiTrigger for SkippingEngine {
     fn has_ci_config(&self, _repo_path: &std::path::Path, _commit_sha: &str) -> bool {
@@ -795,12 +815,22 @@ impl rg_core::ci::CiTrigger for SkippingEngine {
                 + 'a,
         >,
     > {
-        Box::pin(rg_db::ops::pipeline_condition_ops::settle_held_job(
-            db,
-            job,
-            "skipped",
-            "Skipped\n",
-        ))
+        use std::sync::atomic::Ordering;
+        Box::pin(async move {
+            let left = self.left.load(Ordering::SeqCst);
+            if left > 0 {
+                self.left.store(left - 1, Ordering::SeqCst);
+                if self.database.load(Ordering::SeqCst) {
+                    let error = sea_orm::DbErr::Conn(sea_orm::RuntimeErr::Internal(
+                        "server at 10.0.0.7 has gone away".into(),
+                    ));
+                    return Err(anyhow::Error::from(error).context("db: get stage"));
+                }
+                anyhow::bail!("the condition cannot be read");
+            }
+            rg_db::ops::pipeline_condition_ops::settle_held_job(db, job, "skipped", "Skipped\n")
+                .await
+        })
     }
 
     fn trigger_pipeline<'a>(
@@ -818,20 +848,20 @@ impl rg_core::ci::CiTrigger for SkippingEngine {
     }
 }
 
-/// card_e023d09c6342: the end of the last job that could run ends the pipeline.
-/// What is left waits only to be skipped, one stage after another, and a runner
-/// that stops after its job never asks again. The page shows those stages as
-/// skipped, not as passed.
-#[tokio::test]
-async fn the_last_finish_skips_what_depended_on_the_failure() {
+/// A pipeline whose only runnable job has just failed, and the two held jobs of
+/// the two stages after it. No runner asks for work after that.
+async fn chain_after_a_failure(
+    suffix: &str,
+    engine: std::sync::Arc<SkippingEngine>,
+) -> (String, rg_db::DatabaseConnection, Seeded, Vec<i64>) {
     use rg_db::ops::{pipeline_condition_ops, pipeline_ops};
 
     let (base, db) = spawn_test_app_with_overrides(StateOverrides {
-        ci_engine: Some(std::sync::Arc::new(SkippingEngine)),
+        ci_engine: Some(engine),
         ..StateOverrides::default()
     })
     .await;
-    let seeded = seed(&base, &db, "chain").await;
+    let seeded = seed(&base, &db, suffix).await;
     let broken = job(&db, seeded.stage_id, "broken", &["Break"]).await;
     let mut waiting = Vec::new();
     for (order, name) in [(1, "after"), (2, "last")] {
@@ -885,12 +915,195 @@ async fn the_last_finish_skips_what_depended_on_the_failure() {
         .await
         .unwrap();
     assert_eq!(finished.status(), StatusCode::OK);
+    (base, db, seeded, waiting)
+}
 
-    for id in waiting {
-        let held = pipeline_ops::get_job(&db, id).await.unwrap().unwrap();
-        assert_eq!(held.status, "skipped", "{}: {:?}", held.name, held.log);
+async fn statuses(db: &rg_db::DatabaseConnection, jobs: &[i64]) -> Vec<String> {
+    let mut statuses = Vec::new();
+    for id in jobs {
+        let job = rg_db::ops::pipeline_ops::get_job(db, *id).await;
+        statuses.push(job.unwrap().unwrap().status);
     }
-    let shown = client
+    statuses
+}
+
+async fn pipeline_status(db: &rg_db::DatabaseConnection, seeded: &Seeded) -> String {
+    rg_db::ops::pipeline_ops::get_pipeline(db, seeded.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+}
+
+/// The state of a server whose jobs run on external runners, for its regular
+/// pass.
+fn external_runner_state(
+    db: &rg_db::DatabaseConnection,
+    scratch: &tempfile::TempDir,
+    engine: std::sync::Arc<SkippingEngine>,
+) -> rg_http::AppState {
+    let mut state = crate::common::build_test_app_state(db.clone(), scratch.path().to_path_buf());
+    state.external_runners = true;
+    state.ci_engine = engine;
+    state
+}
+
+/// card_5f0a65b5ef3e: what the last finish could not decide is decided by the
+/// server's regular pass, though no runner ever asks for work again.
+#[tokio::test]
+async fn a_pipeline_ends_without_a_poll_after_the_last_finish_failed_to_settle_it() {
+    use rg_http::api::runners::{
+        settle_jobs_without_a_poll, UnsettledJobs, UNSETTLED_JOB_DEADLINE,
+    };
+
+    let engine = SkippingEngine::failing(1);
+    let (_, db, seeded, waiting) = chain_after_a_failure("nopoll", engine.clone()).await;
+    assert_eq!(statuses(&db, &waiting).await, ["pending", "pending"]);
+    assert_eq!(pipeline_status(&db, &seeded).await, "running");
+
+    let scratch = tempfile::tempdir().unwrap();
+    let state = external_runner_state(&db, &scratch, engine);
+    settle_jobs_without_a_poll(&state, &mut UnsettledJobs::new(), UNSETTLED_JOB_DEADLINE).await;
+
+    assert_eq!(statuses(&db, &waiting).await, ["skipped", "skipped"]);
+    assert_eq!(pipeline_status(&db, &seeded).await, "failed");
+}
+
+/// The other half of card_5f0a65b5ef3e: a job that can never be decided fails
+/// with the reason once its time is over, and not before.
+#[tokio::test]
+async fn a_job_that_cannot_be_decided_fails_after_the_deadline() {
+    use rg_http::api::runners::{
+        settle_jobs_without_a_poll, UnsettledJobs, UNSETTLED_JOB_DEADLINE,
+    };
+
+    let engine = SkippingEngine::failing(usize::MAX);
+    let (_, db, seeded, waiting) = chain_after_a_failure("deadline", engine.clone()).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let state = external_runner_state(&db, &scratch, engine.clone());
+    let mut since = UnsettledJobs::new();
+    for _ in 0..3 {
+        settle_jobs_without_a_poll(&state, &mut since, UNSETTLED_JOB_DEADLINE).await;
+    }
+    assert_eq!(
+        statuses(&db, &waiting).await,
+        ["pending", "pending"],
+        "its time is not over"
+    );
+
+    // Once more for the first job; the one after it can be decided.
+    engine.fail(1, false);
+    settle_jobs_without_a_poll(&state, &mut since, std::time::Duration::ZERO).await;
+
+    assert_eq!(statuses(&db, &waiting).await, ["failed", "skipped"]);
+    assert_eq!(pipeline_status(&db, &seeded).await, "failed");
+    let log = crate::runner_lost_job_tests::job_log(&db, waiting[0]).await;
+    assert!(log.contains("the condition cannot be read"), "{log}");
+}
+
+/// W15S-R3: a database that is out of order says nothing about the job, however
+/// long it is so. The job is settled once the database answers.
+#[tokio::test]
+async fn an_error_of_the_database_never_fails_a_job() {
+    use rg_http::api::runners::{settle_jobs_without_a_poll, UnsettledJobs};
+    use std::time::Duration;
+
+    let engine = SkippingEngine::failing(1);
+    let (_, db, seeded, waiting) = chain_after_a_failure("dberror", engine.clone()).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let state = external_runner_state(&db, &scratch, engine.clone());
+    let mut known = UnsettledJobs::new();
+    engine.fail(usize::MAX, true);
+    for _ in 0..4 {
+        settle_jobs_without_a_poll(&state, &mut known, Duration::ZERO).await;
+    }
+    assert_eq!(statuses(&db, &waiting).await, ["pending", "pending"]);
+    assert_eq!(
+        crate::runner_lost_job_tests::job_log(&db, waiting[0]).await,
+        ""
+    );
+
+    engine.fail(0, false);
+    settle_jobs_without_a_poll(&state, &mut known, Duration::ZERO).await;
+    assert_eq!(statuses(&db, &waiting).await, ["skipped", "skipped"]);
+    assert_eq!(pipeline_status(&db, &seeded).await, "failed");
+}
+
+/// W15S-R3: the time a job has is made up of the time between passes that found
+/// the job itself at fault. The database fails in three places here: where the
+/// job is decided, where the jobs of its repository are listed, and where the
+/// repositories are. None of them counts, and none makes the time start anew.
+#[tokio::test]
+async fn the_time_of_a_job_stands_still_while_the_database_fails() {
+    use rg_http::api::runners::{
+        settle_jobs_without_a_poll, UnsettledJobs, UNSETTLED_JOB_DEADLINE,
+    };
+    use sea_orm::ConnectionTrait;
+    use std::time::Duration;
+
+    const COUNTED: Duration = Duration::from_millis(500);
+
+    for fault in ["the decision", "pipeline_stages", "pipeline_jobs"] {
+        let engine = SkippingEngine::failing(usize::MAX);
+        let suffix = format!("still-{}", fault.replace([' ', '_'], "-"));
+        let (_, db, _, waiting) = chain_after_a_failure(&suffix, engine.clone()).await;
+        let scratch = tempfile::tempdir().unwrap();
+        let state = external_runner_state(&db, &scratch, engine.clone());
+        let mut known = UnsettledJobs::new();
+        let table = fault.starts_with("pipeline_").then_some(fault);
+
+        let begun = tokio::time::Instant::now();
+        settle_jobs_without_a_poll(&state, &mut known, UNSETTLED_JOB_DEADLINE).await;
+        tokio::time::sleep(COUNTED).await;
+        settle_jobs_without_a_poll(&state, &mut known, UNSETTLED_JOB_DEADLINE).await;
+        // At least `COUNTED` has been counted, and at most this.
+        let at_most = begun.elapsed();
+
+        if let Some(table) = table {
+            db.execute_unprepared(&format!("ALTER TABLE {table} RENAME TO away"))
+                .await
+                .unwrap();
+        } else {
+            engine.fail(usize::MAX, true);
+        }
+        settle_jobs_without_a_poll(&state, &mut known, UNSETTLED_JOB_DEADLINE).await;
+        tokio::time::sleep(at_most).await;
+        if let Some(table) = table {
+            db.execute_unprepared(&format!("ALTER TABLE away RENAME TO {table}"))
+                .await
+                .unwrap();
+        }
+        engine.fail(usize::MAX, false);
+        settle_jobs_without_a_poll(&state, &mut known, at_most + Duration::from_millis(1)).await;
+        assert_eq!(
+            statuses(&db, &waiting).await,
+            ["pending", "pending"],
+            "{fault}: the outage was counted"
+        );
+
+        engine.fail(1, false);
+        settle_jobs_without_a_poll(&state, &mut known, COUNTED).await;
+        assert_eq!(
+            statuses(&db, &waiting).await,
+            ["failed", "skipped"],
+            "{fault}: what was counted before the outage is forgotten"
+        );
+        let log = crate::runner_lost_job_tests::job_log(&db, waiting[0]).await;
+        assert!(log.contains("the condition cannot be read"), "{log}");
+    }
+}
+
+/// card_e023d09c6342: the end of the last job that could run ends the pipeline.
+/// What is left waits only to be skipped, one stage after another, and a runner
+/// that stops after its job never asks again. The page shows those stages as
+/// skipped, not as passed.
+#[tokio::test]
+async fn the_last_finish_skips_what_depended_on_the_failure() {
+    let (base, db, seeded, waiting) =
+        chain_after_a_failure("chain", SkippingEngine::failing(0)).await;
+
+    assert_eq!(statuses(&db, &waiting).await, ["skipped", "skipped"]);
+    let shown = reqwest::Client::new()
         .get(format!(
             "{base}/api/v1/repos/{0}/{0}/pipelines/{1}",
             seeded.owner, seeded.pipeline_id
@@ -1743,6 +1956,202 @@ async fn an_output_put_into_a_field_needs_a_runner_that_keeps_it_text() {
     }
 }
 
+/// card_f0006aad6f01: the language of `if:` in a job and in a step, on both
+/// runners: a step or a job runs exactly when GitHub would run it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_condition_reads_as_on_github_on_both_runners() {
+    let of_a_step = [
+        ("steps.write.outputs.version > 9", true),
+        ("steps.write.outputs.VERSION == '18'", true),
+        ("steps.Write.outcome == 'success'", true),
+        ("steps.write.outputs.version < '9'", true),
+        ("steps.write.outputs.nobody == null", true),
+        ("github['ref_name'] == 'main'", true),
+        ("env['COUNT'] >= 3 == true", true),
+        ("contains(steps.*.outputs.version, '18')", true),
+        ("contains(steps.*.outcome, 'failure')", false),
+        ("contains(needs.*.result, 'success')", true),
+        (
+            "contains(fromJSON('[\"push\", \"tag\"]'), github.event_name)",
+            true,
+        ),
+        ("fromJSON(steps.write.outputs.list)[1] == 'b'", true),
+        ("format('{0}-{1}', github.ref_name, 5) == 'main-5'", true),
+        ("join(needs.*.outputs.version, '-') == '18'", true),
+        ("case(github.ref_name == 'dev', 1, 2) == 2", true),
+        ("0", false),
+        ("'x' < 1", false),
+    ];
+    let of_a_job = [
+        ("needs.first.outputs.version > 9", true),
+        ("needs.first.outputs.VERSION == '18'", true),
+        ("needs['first'].result == 'success'", true),
+        ("!contains(needs.*.result, 'failure')", true),
+        ("always() && contains(needs.*.result, 'failure')", false),
+        ("fromJSON(needs.first.outputs.list)[0] == 'a'", true),
+        ("fromJSON(needs.first.outputs.version) <= 17", false),
+    ];
+    let quoted = |condition: &str| serde_json::json!(condition).to_string();
+    let mut workflow = String::from(
+        r#"on: push
+jobs:
+  first:
+    outputs:
+      version: ${{ steps.write.outputs.version }}
+      list: ${{ steps.write.outputs.list }}
+    steps:
+      - id: write
+        run: |
+          echo version=18 >> "$GITHUB_OUTPUT"
+          echo 'list=["a", "b"]' >> "$GITHUB_OUTPUT"
+  steps:
+    needs: first
+    env: { COUNT: 3 }
+    steps:
+      - id: write
+        run: |
+          echo version=18 >> "$GITHUB_OUTPUT"
+          echo 'list=["a", "b"]' >> "$GITHUB_OUTPUT"
+"#,
+    );
+    for (n, (condition, _)) in of_a_step.iter().enumerate() {
+        let condition = quoted(condition);
+        workflow.push_str(&format!(
+            "      - if: {condition}\n        run: echo ran-{n}-\n"
+        ));
+    }
+    for (n, (condition, _)) in of_a_job.iter().enumerate() {
+        let condition = quoted(condition);
+        workflow.push_str(&format!(
+            "  job-{n}:\n    needs: first\n    if: {condition}\n    steps:\n      - run: echo\n"
+        ));
+    }
+    let mut wrong = Vec::new();
+    for runner in RUNNERS {
+        let ran = run_on(runner, &workflow).await;
+        let log = ran.log("steps");
+        for (n, (condition, runs)) in of_a_step.iter().enumerate() {
+            if log.lines().any(|line| line == format!("ran-{n}-")) != *runs {
+                wrong.push(format!("{runner}, a step: {condition} is not {runs}"));
+            }
+        }
+        for (n, (condition, runs)) in of_a_job.iter().enumerate() {
+            let status = ran.jobs[&format!("job-{n}")].status.as_str();
+            if status != if *runs { "success" } else { "skipped" } {
+                wrong.push(format!(
+                    "{runner}, a job: {condition} is not {runs}: {status}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// card_f0006aad6f01: a matrix value has the type the workflow gives it, in the
+/// `if:` of a job — answered with the graph or once the needed jobs ended — and
+/// in that of a built-in action. What it keeps from running for its type alone
+/// says so in the job's log, and how to write it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_matrix_value_keeps_its_type_in_a_condition_on_both_runners() {
+    let cases = [
+        ("true", "matrix.on", true, ""),
+        ("true", "matrix.on == true", true, ""),
+        (
+            "true",
+            "matrix.on == 'true'",
+            false,
+            "write `matrix.on` or `matrix.on == true`",
+        ),
+        ("false", "!matrix.on", true, ""),
+        (
+            "false",
+            "matrix.on == 'false'",
+            false,
+            "write `!matrix.on` or `matrix.on == false`",
+        ),
+        ("false", "matrix.on", false, ""),
+        ("'true'", "matrix.on == 'true'", true, ""),
+        (
+            "'true'",
+            "matrix.on == true",
+            false,
+            "write `matrix.on == 'true'`",
+        ),
+        ("'false'", "matrix.on", true, ""),
+        (
+            "0",
+            "matrix.on",
+            false,
+            "`matrix.on` is the number 0, which counts as false",
+        ),
+        ("18", "matrix.on == 18", true, ""),
+        ("18", "matrix.on == '18'", true, ""),
+        ("18", "matrix['ON'] > 9", true, ""),
+        ("linux", "matrix.on == 'mac'", false, ""),
+    ];
+    let mut workflow = String::from("on: push\njobs:\n  first:\n    steps:\n      - run: echo\n");
+    for (n, (value, condition, _, _)) in cases.iter().enumerate() {
+        let matrix = format!("    strategy: {{ matrix: {{ on: [{value}] }} }}\n");
+        let condition = serde_json::json!(condition);
+        for (job, needs) in [("now", ""), ("held", "    needs: first\n")] {
+            // The condition reads the status functions of a held job too.
+            let condition = match needs {
+                "" => condition.to_string(),
+                _ => serde_json::json!(format!(
+                    "always() && ({})",
+                    condition.as_str().unwrap_or_default()
+                ))
+                .to_string(),
+            };
+            workflow.push_str(&format!(
+                "  {job}-{n}:\n{needs}    if: {condition}\n{matrix}    steps:\n      - run: echo\n"
+            ));
+        }
+        for (job, before) in [("fixed", ""), ("late", " && steps.s.outcome == 'success'")] {
+            let condition = serde_json::json!(format!(
+                "({}){before}",
+                condition.as_str().unwrap_or_default()
+            ));
+            workflow.push_str(&format!(
+                r#"  {job}-{n}:
+{matrix}    steps:
+      - id: s
+        run: echo built > file
+      - if: {condition}
+        uses: actions/upload-artifact@v4
+        with: {{ name: {job}-{n}, path: file }}
+"#
+            ));
+        }
+    }
+    let mut wrong = Vec::new();
+    for runner in RUNNERS {
+        let ran = run_on(runner, &workflow).await;
+        let artifacts = ran.artifacts().await;
+        for (n, (value, condition, runs, hint)) in cases.iter().enumerate() {
+            for job in ["now", "held", "fixed", "late"] {
+                let at = format!("{runner}, {job}: [{value}] {condition}");
+                let name = format!("{job}-{n} [on={}]", value.trim_matches('\''));
+                let (did, log) = match ran.jobs.get(&name) {
+                    Some(row) if matches!(job, "now" | "held") => {
+                        (row.status == "success", row.log.clone().unwrap_or_default())
+                    }
+                    Some(_) => (artifacts.contains(&format!("{job}-{n}")), ran.log(&name)),
+                    None => panic!("no {name} in {:?}", ran.jobs.keys()),
+                };
+                if did != *runs {
+                    wrong.push(format!("{at}: ran {did}"));
+                }
+                let told = log.contains("A matrix value has the type the workflow gives it");
+                if told == hint.is_empty() || !log.contains(hint) {
+                    wrong.push(format!("{at}: its log says {log:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// W10E-R2: which job goes to a runner of which protocol, and what the job's log
 /// says of a run that was not the workflow's. A workflow that ran on such a
 /// runner before the server was upgraded runs on it still, and as it did; where
@@ -1783,6 +2192,16 @@ async fn an_older_runner_is_handed_what_it_ran_before_and_the_log_names_the_diff
     let asks = |case: &'static str, condition: &str, said: &'static str| {
         let steps = step(serde_json::json!({ "condition": condition }));
         (case, steps, serde_json::json!({ "secrets": [] }), 2, said)
+    };
+    // What no workflow could say before.
+    let waits = |case: &'static str, fields: serde_json::Value| {
+        (
+            case,
+            step(fields),
+            serde_json::json!({ "secrets": [] }),
+            10,
+            "",
+        )
     };
     let functions = "contains(), startsWith() and endsWith() tell upper case from lower case";
     let booleans = "true and false are compared with a text by their spelling";
@@ -1873,6 +2292,44 @@ async fn an_older_runner_is_handed_what_it_ran_before_and_the_log_names_the_diff
         asks("text-and-itself", "env.DEPLOY == 'x == true'", ""),
         asks("letters", "env.CITY == 'ÉVRY'", letters),
         asks("two-names", "env.A != env.B", letters),
+        (
+            "variable-in-a-script",
+            step(serde_json::json!({
+                "run": "echo 1",
+                "reads_env": { "run": [{ "env": { "name": "A", "declared": [] } }] },
+            })),
+            serde_json::json!({ "secrets": [] }),
+            2,
+            "${{ env.* }} in the steps Build was the workflow's own env:",
+        ),
+        waits(
+            "number",
+            serde_json::json!({ "condition": "env.COUNT > 9" }),
+        ),
+        waits(
+            "filter",
+            serde_json::json!({ "condition": "contains(needs.*.result, 'failure')" }),
+        ),
+        waits(
+            "step-in-another-case",
+            serde_json::json!({ "id": "made", "condition": "steps.Made.outcome == 'success'" }),
+        ),
+        waits(
+            "step-in-another-case-in-a-script",
+            serde_json::json!({ "id": "made", "run": "echo ${{ steps.MADE.outcome }}" }),
+        ),
+        asks("no-such-step", "steps.other.outcome == 'success'", ""),
+        (
+            "another-case-in-a-text",
+            step(serde_json::json!({
+                "id": "made",
+                "condition": "env.A == 'steps.MADE.outcome'",
+                "run": "echo steps.MADE.outcome",
+            })),
+            serde_json::json!({ "secrets": [] }),
+            2,
+            "",
+        ),
     ];
     let mut wrong = Vec::new();
     for (number, (case, steps, context, takes, said)) in cases.into_iter().enumerate() {
@@ -1939,6 +2396,38 @@ async fn an_older_runner_is_handed_what_it_ran_before_and_the_log_names_the_diff
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A variable of the job names a needed job in another case than it is declared
+/// in: an older runner would read it as empty, and the job waits for a newer one.
+#[tokio::test]
+async fn a_variable_that_names_a_job_in_another_case_waits_for_a_newer_runner() {
+    use sea_orm::ConnectionTrait;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    for (case, named, takes) in [("other", "Build", 10), ("same", "build", 9)] {
+        for protocol in [9, 10] {
+            let seeded = seed(&base, &db, &format!("needs-{case}-{protocol}")).await;
+            let job_id = job(&db, seeded.stage_id, case, &["Ship"]).await;
+            db.execute_unprepared(&format!(
+                "UPDATE pipeline_jobs SET variables = \
+                 '{{\"RES\":\"${{{{ needs.{named}.result }}}}\"}}' WHERE id = {job_id}"
+            ))
+            .await
+            .unwrap();
+            let context = r#"{"secrets":[],"needs":{"build":"build"}}"#;
+            rg_db::ops::pipeline_step_ops::set_job_context(&db, job_id, context)
+                .await
+                .unwrap();
+            let handed = poll(&base, &seeded, Some(&protocol.to_string())).await;
+            let expected = if protocol < takes {
+                StatusCode::UPGRADE_REQUIRED
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(handed.status(), expected, "{case} on {protocol}");
+        }
+    }
 }
 
 /// An older runner gives up on a log the server does not take, and ends the job
@@ -2845,6 +3334,635 @@ async fn a_built_in_action_reads_what_a_step_wrote_on_both_runners() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// card_1e91f4c5275c: an expression of twenty letters puts a megabyte into a
+/// step, as often as the step has it. What a step, an action and the job's
+/// outputs read together has a limit, on both runners and wherever it is put;
+/// past it the step fails and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_step_reads_of_other_steps_has_a_limit_on_both_runners() {
+    let times = |count: usize, text: &str| text.repeat(count);
+    let left = "${{ steps.make.outputs.big }}";
+    let needed = "${{ needs.first.outputs.big }}";
+    // An action reads what a step left in `$GITHUB_ENV`.
+    let written = "${{ env.SMALL }}";
+    // The job, what it has beside `runs-on:`, and its steps after the first.
+    let jobs = [
+        (
+            "script",
+            String::new(),
+            format!("      - run: \": {}\"\n", times(20, left)),
+        ),
+        (
+            "script-of-a-needed-job",
+            String::new(),
+            format!("      - run: \": {}\"\n", times(20, needed)),
+        ),
+        (
+            "script-that-reads-env",
+            "    env: { SMALL: s }\n".to_owned(),
+            format!(
+                "      - run: \": ${{{{ env.SMALL }}}} {}\"\n",
+                times(20, left)
+            ),
+        ),
+        (
+            "variable",
+            String::new(),
+            format!(
+                "      - run: \"true\"\n        env: {{ V: \"{}\" }}\n",
+                times(20, left)
+            ),
+        ),
+        (
+            "variable-of-variables",
+            "    env: { SMALL: s }\n".to_owned(),
+            format!(
+                "      - run: \"true\"\n        env: {{ V: \"{}\" }}\n",
+                times(200, "${{ env.SMALL }}")
+            ),
+        ),
+        (
+            "directory",
+            String::new(),
+            format!(
+                "      - run: \"true\"\n        working-directory: \"{}\"\n",
+                times(20, left)
+            ),
+        ),
+        (
+            "variable-of-the-job",
+            format!("    env: {{ V: \"{}\" }}\n", times(20, needed)),
+            "      - run: \"true\"\n".to_owned(),
+        ),
+        (
+            "artifact",
+            String::new(),
+            format!(
+                "      - uses: actions/upload-artifact@v4\n        with: {{ name: \"{}\", path: kept }}\n",
+                times(200, written)
+            ),
+        ),
+        (
+            "cache",
+            String::new(),
+            format!(
+                "      - uses: actions/cache@v4\n        with: {{ key: \"{}\", path: kept }}\n",
+                times(200, written)
+            ),
+        ),
+        (
+            "outputs",
+            format!("    outputs: {{ all: \"{}\" }}\n", times(20, left)),
+            "      - run: \"true\"\n".to_owned(),
+        ),
+    ];
+    let make = r#"      - id: make
+        run: |
+          mkdir -p kept && echo kept > kept/file
+          { printf 'big='; head -c 1000000 /dev/zero | tr '\0' x; echo; } >> "$GITHUB_OUTPUT"
+          file=ENV; eval "file=\$GITHUB_$file"
+          { printf 'SMALL='; head -c 100000 /dev/zero | tr '\0' x; echo; } >> "$file"
+"#;
+    let mut workflow = format!(
+        "on: push\njobs:\n  first:\n    runs-on: ubuntu-latest\n    outputs: {{ big: \"{left}\" }}\n    \
+         steps:\n{make}  within:\n    runs-on: ubuntu-latest\n    needs: first\n    steps:\n{make}      \
+         - run: \"echo {} | wc -c\"\n",
+        times(3, left)
+    );
+    for (job, keys, steps) in &jobs {
+        workflow.push_str(&format!(
+            "  {job}:\n    runs-on: ubuntu-latest\n    needs: first\n{keys}    steps:\n{make}{steps}"
+        ));
+    }
+    let mut wrong = Vec::new();
+    for runner in RUNNERS {
+        let ran = run_on(runner, &workflow).await;
+        let within = ran.log("within");
+        if !within.lines().any(|line| line.trim() == "3000001") {
+            wrong.push(format!("{runner}, within: {within}"));
+        }
+        for (job, ..) in &jobs {
+            let log = ran.log(job);
+            let limit = if *job == "outputs" {
+                "1048576 bytes"
+            } else {
+                "at most 16 MiB"
+            };
+            // What an action was to keep is not kept, and the job goes on.
+            let status = match *job {
+                "artifact" | "cache" => "success",
+                _ => "failed",
+            };
+            if ran.jobs[*job].status != status || !log.contains(limit) || log.len() > 100_000 {
+                wrong.push(format!(
+                    "{runner}, {job}: {} {} bytes: {}",
+                    ran.jobs[*job].status,
+                    log.len(),
+                    log.chars().take(300).collect::<String>()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Write to the row of job `id`, past every rule of the server.
+async fn change(
+    db: &rg_db::DatabaseConnection,
+    id: i64,
+    edit: impl FnOnce(&mut rg_db::entities::pipeline_job::ActiveModel),
+) {
+    use sea_orm::{ActiveModelTrait, IntoActiveModel};
+    let job = rg_db::ops::pipeline_ops::get_job(db, id).await.unwrap();
+    let mut row = job.unwrap().into_active_model();
+    edit(&mut row);
+    row.update(db).await.unwrap();
+}
+
+/// The log of a job that has ended, once it says anything: a line may still be on
+/// its way to the database.
+async fn log_of(db: &rg_db::DatabaseConnection, id: i64) -> String {
+    for _ in 0..100 {
+        let log = rg_db::ops::pipeline_ops::get_job_log_slice(db, id, 0, 10_000)
+            .await
+            .unwrap()
+            .and_then(|slice| slice.content)
+            .unwrap_or_default();
+        if !log.is_empty() {
+            return log;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    String::new()
+}
+
+/// card_1e91f4c5275c: a runner from before the limit puts in whatever the server
+/// hands it, so a job that reads too much of the jobs it needs does not go to
+/// one: it fails, and its log says why. A newer runner says it itself.
+#[tokio::test]
+async fn an_older_runner_is_not_handed_a_job_that_reads_too_much_of_others() {
+    use sea_orm::Set;
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "reads-too-much").await;
+    let first = job(&db, seeded.stage_id, "first", &["Make"]).await;
+    change(&db, first, |row| {
+        row.status = Set("success".into());
+        row.outputs = Set(Some(
+            serde_json::json!({ "big": "x".repeat(1_000_000) }).to_string(),
+        ));
+    })
+    .await;
+    let reads = |count: usize| {
+        serde_json::json!([{
+            "name": "Use",
+            "run": format!(": {}", "${{ needs.first.outputs.big }}".repeat(count)),
+        }])
+    };
+    for (name, count, protocol, handed) in [
+        ("within", 3, "9", true),
+        ("past-on-a-new-one", 20, "10", true),
+        // The last: it ends the run.
+        ("past", 20, "9", false),
+    ] {
+        let id = job(&db, seeded.stage_id, name, &["Use"]).await;
+        change(&db, id, |row| {
+            row.steps = Set(Some(reads(count).to_string()));
+            row.job_context = Set(Some(
+                serde_json::json!({ "secrets": [], "needs": { "first": "first" } }).to_string(),
+            ));
+        })
+        .await;
+        let polled = poll(&base, &seeded, Some(protocol)).await;
+        let status = polled.status();
+        let stored = rg_db::ops::pipeline_ops::get_job(&db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        if handed {
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(stored.status, "assigned", "{name}");
+        } else {
+            assert_eq!(status, StatusCode::NO_CONTENT, "{name}");
+            assert_eq!(stored.status, "failed", "{name}");
+            let log = log_of(&db, id).await;
+            assert!(log.contains("at most 16 MiB"), "{name}: {log}");
+        }
+        // Out of the way of the next one.
+        change(&db, id, |row| row.status = Set("canceled".into())).await;
+    }
+}
+
+/// card_93fe2ee7c26d: an external runner, an older one too, is handed a call
+/// among the jobs a job needs as one job, with what it left. A call that left more
+/// than a job may fails the job that needs it, on any runner.
+#[tokio::test]
+async fn an_external_runner_is_handed_what_a_call_left() {
+    use sea_orm::Set;
+    let (base, db) = spawn_test_app_with_db().await;
+    let ship = |name: &str| serde_json::json!({ "output": { "job": "deploy/ship", "name": name } });
+    // v0.4.6 speaks 7.
+    for protocol in ["7", "9", "10"] {
+        // A run of its own: the job that is refused ends it.
+        let seeded = seed(&base, &db, &format!("needs-a-call-{protocol}")).await;
+        for (name, status, outputs) in [
+            (
+                "deploy/ship",
+                "success",
+                serde_json::json!({ "host": "a.b", "big": "x".repeat(600_000) }),
+            ),
+            ("deploy/check", "failed", serde_json::json!({})),
+            ("deploy/never", "skipped", serde_json::json!({})),
+        ] {
+            let id = job(&db, seeded.stage_id, name, &["Make"]).await;
+            change(&db, id, |row| {
+                row.status = Set(status.into());
+                row.outputs = Set(Some(outputs.to_string()));
+            })
+            .await;
+        }
+        for (name, value, handed) in [
+            (
+                "reads",
+                vec![serde_json::json!({ "text": "https://" }), ship("host")],
+                true,
+            ),
+            ("past", vec![ship("big"), ship("big")], false),
+        ] {
+            let id = job(
+                &db,
+                seeded.stage_id,
+                &format!("{name}-{protocol}"),
+                &["Use"],
+            )
+            .await;
+            change(&db, id, |row| {
+                row.job_context = Set(Some(
+                    serde_json::json!({
+                        "secrets": [],
+                        "needs": { "deploy": "deploy" },
+                        "needed_calls": { "deploy": { "url": value } },
+                    })
+                    .to_string(),
+                ));
+            })
+            .await;
+            let polled = poll(&base, &seeded, Some(protocol)).await;
+            let status = polled.status();
+            if handed {
+                assert_eq!(status, StatusCode::OK, "{protocol}: {name}");
+                let body = polled.json::<serde_json::Value>().await.unwrap();
+                assert_eq!(
+                    body["needs"],
+                    serde_json::json!({
+                        "deploy": { "result": "failure", "outputs": { "url": "https://a.b" } }
+                    }),
+                    "{protocol}"
+                );
+            } else {
+                assert_eq!(status, StatusCode::NO_CONTENT, "{protocol}: {name}");
+                let stored = rg_db::ops::pipeline_ops::get_job(&db, id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.status, "failed", "{protocol}");
+                let log = log_of(&db, id).await;
+                assert!(log.contains("a call of a reusable workflow"), "{log}");
+            }
+            change(&db, id, |row| row.status = Set("canceled".into())).await;
+        }
+    }
+}
+
+/// card_1e91f4c5275c: every job of a run may leave 1 MiB, and all of them
+/// together 50, as on GitHub: whatever needs them all is handed them all. The
+/// job that passes it fails, and what it left is not kept.
+#[tokio::test]
+async fn what_the_jobs_of_a_run_leave_has_a_limit() {
+    use sea_orm::Set;
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "run-outputs").await;
+    // The limit is one of bytes: these are a quarter as many letters.
+    let big = "😀".repeat(240_000);
+    for n in 0..54 {
+        let id = job(&db, seeded.stage_id, &format!("j{n}"), &["Make"]).await;
+        change(&db, id, |row| {
+            row.status = Set("success".into());
+            row.outputs = Set(Some(serde_json::json!({ "big": big }).to_string()));
+        })
+        .await;
+    }
+    let last = job(&db, seeded.stage_id, "last", &["Make"]).await;
+    assert_eq!(
+        poll(&base, &seeded, Some("10")).await.status(),
+        StatusCode::OK
+    );
+    let send = |path: &str, body: serde_json::Value| {
+        reqwest::Client::new()
+            .post(format!(
+                "{base}/api/v1/runners/{}/jobs/{last}/{path}",
+                seeded.runner_id
+            ))
+            .bearer_auth(&seeded.runner_token)
+            .json(&body)
+            .send()
+    };
+    let started = send("start", serde_json::json!({})).await.unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+    let finished = send(
+        "finish",
+        serde_json::json!({ "status": "success", "exit_code": 0, "outputs": { "big": big } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(finished.status(), StatusCode::OK);
+    let stored = rg_db::ops::pipeline_ops::get_job(&db, last)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, "failed");
+    assert_eq!(stored.outputs, None);
+    let log = log_of(&db, last).await;
+    assert!(log.contains("at most 50 MiB"), "{log}");
+}
+
+/// card_40b391e21442: `${{ env.NAME }}` in a step's `run:`, `env:` and
+/// `working-directory` is what the steps before it made of the variable, as text,
+/// however the script quotes it. One no step wrote reads as the workflow has it,
+/// a piece of a command included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_reads_in_an_expression_what_a_step_wrote_on_both_runners() {
+    const WORKFLOW: &str = r#"on:
+  push:
+  workflow_dispatch:
+    inputs:
+      note: { type: string }
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { os: [linux] } }
+    env:
+      STAMP: before
+      PLACE: nowhere
+      SYSTEM: ${{ matrix.os }} on ${{ github.ref_name }}
+      COVERED: ${{ matrix.os }}
+      GIVEN: ${{ inputs.note }}
+      SHOUT: ${{ inputs.note }}
+      REF: on ${{ github.ref_name }}
+      SAY: printf '%s\n' "untouched command"
+      CALL: "true"
+    steps:
+      - run: |
+          echo "at first [${{ env.STAMP }}] [${{ env.NEW }}]"
+          mkdir -p nowhere kept
+      - id: write
+        run: |
+          file=ENV; eval "file=\$GITHUB_$file"
+          printf 'NEW=31\nSTAMP=after\nPLACE=kept\nlower=case\n' >> "$file"
+          printf 'COVERED=written\nGIVEN=given\n' >> "$file"
+          printf 'LOOKS=$%s\nCALL=echo "a  written" command\n' '{STAMP}' >> "$file"
+          cat >> "$file" <<'TEXT'
+          SHOUT=$(touch pwned); touch pwned 'one' "two" `touch pwned`
+          REF=$(touch pwned) && touch pwned
+          NAMELESS=$(touch pwned) || touch pwned
+          TEXT
+          printf 'EXPRESSION=$%s\n' '{{ steps.write.outputs.word }}' >> "$file"
+          printf '%s\n' "MARKS=it's \"\$HOME\" \`id\` \\" >> "$file"
+          echo word=output >> "$GITHUB_OUTPUT"
+      - run: |
+          echo bare ${{ env.NEW }} ${{ env.STAMP }} ${{ env.lower }} ${{ env.COVERED }} ${{ env.GIVEN }}
+          echo "double [${{ env.NEW }}] [${{ env.STAMP }}] [${{ env.COVERED }}] [${{ env.GIVEN }}]"
+          echo 'single [${{ env.NEW }}] [${{ env.STAMP }}] [${{ env.COVERED }}] [${{ env.GIVEN }}]'
+          echo 'as text [${{ env.LOOKS }}] [${{ env.EXPRESSION }}] [${{ steps.write.outputs.word }}]'
+          echo 'untouched [${{ env.SYSTEM }}] [${{ env.NOBODY }}]'
+          cat <<'TEXT'
+          document [${{ env.MARKS }}] [${{ env.LOOKS }}]
+          TEXT
+          cat <<'TEXT'
+          with a variable [${{ env.MARKS }}] [${{ env.SYSTEM }}] $HOME
+          TEXT
+          cat <<'TEXT'
+          with an output [${{ env.STAMP }}] [${{ env.SYSTEM }}] [${{ steps.write.outputs.word }}]
+          TEXT
+          cat <<TEXT
+          open [${{ env.STAMP }}] [${{ env.SYSTEM }}]
+          TEXT
+          ${{ env.SAY }}
+          ${{ env.CALL }} --flag
+      - env:
+          VALUE: ${{ env.NEW }} ${{ env.STAMP }} on ${{ env.SYSTEM }}
+          TEXT: ${{ env.LOOKS }} ${{ env.EXPRESSION }} ${{ env.MARKS }}
+          GIVING: ${{ env.GIVEN }} ${{ env.COVERED }}
+        run: |
+          echo "env [$VALUE] [$GIVING]"
+          echo "env as text [$TEXT]"
+          echo 'through its env [${{ env.VALUE }}]'
+      - env: { STAMP: its own, NEW: "own ${{ env.NEW }}" }
+        run: echo 'covered [${{ env.STAMP }}] [${{ env.NEW }}]'
+      - env: { GIVEN: "own ${{ env.GIVEN }}", PREV: "${{ env.GIVEN }}" }
+        run: |
+          echo 'given covered [${{ env.GIVEN }}] [${{ env.PREV }}]'
+      - env: { SHOUT: covered, THROUGH: "${{ env.SHOUT }}" }
+        run: |
+          echo shout ${{ env.PLACE }} ${{ env.REF }}
+          echo "shout double [${{ env.THROUGH }}] [${{ env.REF }}]"
+          echo 'shout single [${{ env.THROUGH }}] [${{ env.REF }}]'
+          cat <<'TEXT'
+          shout document [${{ env.THROUGH }}] [${{ env.REF }}]
+          TEXT
+      - run: |
+          echo bare shout ${{ env.SHOUT }}
+          echo nameless ${{ env.NAMELESS }} "[${{ env.NAMELESS }}]"
+          test -e pwned || echo "nothing in a value ran"
+      - working-directory: ${{ env.PLACE }}
+        run: echo "in $(basename "$PWD")"
+      - shell: python3 {0}
+        run: print("python [${{ env.NEW }}] [${{ env.STAMP }}] [${{ env.GIVEN }}] [${{ env.SYSTEM }}]")
+      - run: echo STAMP=again >> "$GITHUB_ENV"
+      - run: echo 'the last one [${{ env.STAMP }}]'
+"#;
+    const MARKS: &str = r#"it's "$HOME" `id` \"#;
+    const SHOUT: &str = r#"$(touch pwned); touch pwned 'one' "two" `touch pwned`"#;
+    const REF: &str = "$(touch pwned) && touch pwned";
+    let expected = [
+        "at first [before] []".to_owned(),
+        "bare 31 after case written given".to_owned(),
+        "double [31] [after] [written] [given]".to_owned(),
+        "single [31] [after] [written] [given]".to_owned(),
+        "as text [${STAMP}] [${{ steps.write.outputs.word }}] [output]".to_owned(),
+        "untouched [linux on main] []".to_owned(),
+        format!("document [{MARKS}] [${{STAMP}}]"),
+        format!("with a variable [{MARKS}] [linux on main] $HOME"),
+        "with an output [after] [linux on main] [output]".to_owned(),
+        "open [after] [linux on main]".to_owned(),
+        "untouched command".to_owned(),
+        r#""a written" command --flag"#.to_owned(),
+        "env [31 after on linux on main] [given written]".to_owned(),
+        format!("env as text [${{STAMP}} ${{{{ steps.write.outputs.word }}}} {MARKS}]"),
+        "through its env [31 after on linux on main]".to_owned(),
+        "covered [its own] [own 31]".to_owned(),
+        "given covered [own given] [given]".to_owned(),
+        format!("shout kept {REF}"),
+        format!("shout double [{SHOUT}] [{REF}]"),
+        format!("shout single [{SHOUT}] [{REF}]"),
+        format!("shout document [{SHOUT}] [{REF}]"),
+        format!("bare shout {SHOUT}"),
+        "nameless $(touch pwned) || touch pwned [$(touch pwned) || touch pwned]".to_owned(),
+        "nothing in a value ran".to_owned(),
+        "in kept".to_owned(),
+        "python [31] [after] [given] [linux on main]".to_owned(),
+        "the last one [again]".to_owned(),
+    ];
+    let mut wrong = Vec::new();
+    for runner in RUNNERS {
+        let ran = run_on(runner, WORKFLOW).await;
+        let log = ran.log("read [os=linux]");
+        for line in &expected {
+            if !log.lines().any(|printed| printed == line) {
+                wrong.push(format!("{runner}: no `{line}`"));
+            }
+        }
+        if ran.pipeline.status != "success" {
+            wrong.push(format!("{runner}: {}\n{log}", ran.pipeline.status));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// No variable is read in a program that is no shell, nor in a document that
+/// stays quoted: what a step wrote and could be code there is not written in,
+/// and the step says so.
+#[tokio::test]
+async fn a_written_value_is_no_code_where_no_variable_is_read_on_both_runners() {
+    const WORKFLOW: &str = r#"on:
+  push:
+  workflow_dispatch:
+    inputs:
+      note: { type: string }
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    env: { GIVEN: "${{ inputs.note }}" }
+    steps:
+      - id: write
+        run: |
+          echo word=output >> "$GITHUB_OUTPUT"
+          cat >> "$GITHUB_ENV" <<'TEXT'
+          GIVEN="); print("ran as " + "code
+          PLAIN=v1.2-rc
+          LINES<<END
+          a line
+          DOC
+          echo ran as code
+          END
+          TEXT
+      - name: left out
+        if: env.GIVEN == ''
+        shell: python3 {0}
+        run: print("${{ env.GIVEN }}")
+      - name: a program
+        continue-on-error: true
+        shell: python3 {0}
+        run: print("${{ env.GIVEN }}")
+      - name: a program in a document
+        continue-on-error: true
+        run: |
+          python3 - <<'DOC'
+          print("${{ env.GIVEN }}", "${{ steps.write.outputs.word }}")
+          DOC
+      - name: a delimiter that is no word
+        continue-on-error: true
+        run: |
+          python3 - <<'DOC!'
+          print("${{ env.GIVEN }}")
+          DOC!
+      - name: in backticks
+        continue-on-error: true
+        run: |
+          echo `python3 - <<'DOC'
+          print("${{ env.GIVEN }}")
+          DOC
+          `
+      - name: a plain value
+        run: |
+          python3 - <<'DOC'
+          print("${{ env.PLAIN }}", "${{ steps.write.outputs.word }}")
+          DOC
+      - name: a document
+        continue-on-error: true
+        run: |
+          cat <<'DOC'
+          ${{ env.LINES }} ${{ steps.write.outputs.word }}
+          DOC
+      - run: echo 'and then [${{ env.GIVEN }}]'
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, WORKFLOW).await;
+        let log = ran.log("read");
+        assert!(!log.contains("ran as code"), "{runner}: {log}");
+        for (name, times) in [("GIVEN", 4), ("LINES", 1)] {
+            let refused = format!("`${{{{ env.{name} }}}}` is not written into this script");
+            assert_eq!(log.matches(&refused).count(), times, "{runner}: {log}");
+        }
+        assert!(log.contains("v1.2-rc output"), "{runner}: {log}");
+        assert!(
+            log.contains(r#"and then ["); print("ran as " + "code]"#),
+            "{runner}: {log}"
+        );
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+    }
+}
+
+/// A runner that does not read `env.*` between the steps refuses a step with a
+/// field it does not know: it is handed the script as the workflow has it, and
+/// nothing else.
+#[tokio::test]
+async fn an_old_runner_is_handed_a_script_with_the_declared_variables() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "reads-env").await;
+    let steps = serde_json::json!([{
+        "name": "Read",
+        "run": "echo before",
+        "env": { "VALUE": "before" },
+        "reads_env": {
+            "run": [
+                { "text": "echo " },
+                { "env": { "name": "STAMP", "declared": [{ "text": "before" }] } },
+            ],
+        },
+    }]);
+    let mut without = steps.clone();
+    without[0].as_object_mut().unwrap().remove("reads_env");
+    // Both of one stage, so that the end of the first does not end the pipeline.
+    let mut jobs = Vec::new();
+    for name in ["first", "second"] {
+        let job_id = job(&db, seeded.stage_id, name, &[]).await;
+        let names = ["Read".to_owned()];
+        rg_db::ops::pipeline_step_ops::create_job_steps(&db, job_id, &steps.to_string(), &names)
+            .await
+            .unwrap();
+        jobs.push(job_id);
+    }
+    for (job_id, protocol, expected) in [(jobs[0], "9", without), (jobs[1], "10", steps)] {
+        let handed = poll(&base, &seeded, Some(protocol)).await;
+        assert_eq!(handed.status(), StatusCode::OK, "protocol {protocol}");
+        let handed = handed.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(handed["job_id"], job_id);
+        assert_eq!(handed["steps"], expected, "protocol {protocol}");
+        // The runner takes its next job.
+        let finished = reqwest::Client::new()
+            .post(format!(
+                "{base}/api/v1/runners/{}/jobs/{job_id}/finish",
+                seeded.runner_id
+            ))
+            .bearer_auth(&seeded.runner_token)
+            .json(&serde_json::json!({ "status": "success", "exit_code": 0 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(finished.status(), StatusCode::OK);
+    }
+}
+
 /// A runner that does not know of such actions is still handed the job, and the
 /// job's log says what it left out.
 #[tokio::test]
@@ -3278,6 +4396,189 @@ jobs:
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// card_f06ad17a8169: the `if:` of a step reads the matrix, of one written down and
+/// of one a needed job leaves. A value is a value there, whatever quotes it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_if_of_a_step_reads_the_matrix_on_both_runners() {
+    // The condition, whether it holds for `linux`, and for the other value.
+    let cases = [
+        ("matrix.os == 'linux'", true, false),
+        ("matrix.os != 'linux'", false, true),
+        ("${{ matrix.os == 'linux' }}", true, false),
+        ("matrix['OS'] == 'linux'", true, false),
+        ("matrix.os == 'x'' || ''y'", false, true),
+        ("contains(matrix.os, 'nux') && success()", true, false),
+        ("failure() && matrix.os == 'linux'", false, false),
+        ("matrix.on != \"it's\" && matrix.os == 'linux'", true, false),
+        ("'matrix.os' == 'linux'", false, false),
+        ("matrix.on", true, true),
+        ("matrix.on == true", true, true),
+        ("matrix.on == 'true'", false, false),
+        ("matrix.count > 9", true, true),
+        ("matrix.count == '18'", true, true),
+        ("matrix.missing", false, false),
+        ("matrix.missing == ''", true, true),
+        ("github.ref_name == 'main' && matrix.on", true, true),
+    ];
+    let steps = a_step_for_each_condition(&cases.map(|(condition, holds, _)| (condition, holds)));
+    let workflow = format!(
+        r#"on: push
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{{{ steps.s.outputs.matrix }}}}
+    steps:
+      - id: s
+        run: |
+          cat >> "$GITHUB_OUTPUT" <<'TEXT'
+          matrix={{"os":["linux","x' || 'y"],"on":[true],"count":[18]}}
+          TEXT
+  fixed:
+    runs-on: ubuntu-latest
+    strategy: {{ matrix: {{ os: [linux, "x' || 'y"], on: [true], count: [18] }} }}
+    steps:
+{steps}  late:
+    runs-on: ubuntu-latest
+    needs: list
+    strategy: {{ matrix: "${{{{ fromJSON(needs.list.outputs.matrix) }}}}" }}
+    steps:
+{steps}"#
+    );
+    let mut wrong = Vec::new();
+    for runner in RUNNERS {
+        let ran = run_on(runner, &workflow).await;
+        for job in ["fixed", "late"] {
+            let variants = ran.jobs.keys().filter(|name| name.starts_with(job));
+            let variants = variants.collect::<Vec<_>>();
+            assert_eq!(variants.len(), 2, "{runner}, {job}: {:?}", ran.jobs.keys());
+            for variant in variants {
+                let expected = cases.map(|(condition, linux, other)| {
+                    (
+                        condition,
+                        if variant.contains("linux") {
+                            linux
+                        } else {
+                            other
+                        },
+                    )
+                });
+                let found = wrong_in(&ran, variant, &[], &expected).await;
+                wrong.extend(
+                    found
+                        .into_iter()
+                        .map(|found| format!("{runner}, {variant}: {found}")),
+                );
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// card_14a03ae43d35: an expression in a script is its own value, and not what the
+/// step's `env:` calls by the name it is read from. A script whose here-document
+/// has a delimiter that a step wrote has the values too, or does not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_script_reads_an_expression_the_steps_env_covers_on_both_runners() {
+    const WORKFLOW: &str = r#"on:
+  workflow_dispatch:
+    inputs:
+      note: { type: string }
+      body: { type: string }
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { os: [linux], odd: ["it's"] } }
+    env: { DELIM: TEXT, STAMP: declared, RUN: ": #" }
+    steps:
+      - id: write
+        run: |
+          echo 'DELIM=TEXT+' >> "$GITHUB_ENV"
+          echo STAMP=written >> "$GITHUB_ENV"
+          echo RUN=env >> "$GITHUB_ENV"
+      - env:
+          INPUT_NOTE: own ${{ inputs.note }}
+          MATRIX_OS: covered
+        run: |
+          echo "double [${{ inputs.note }}] [${{ matrix.os }}]"
+          echo 'single [${{ inputs.note }}] [${{ matrix.os }}]'
+          echo 'through [${{ env.INPUT_NOTE }}] [${{ env.MATRIX_OS }}]'
+          echo "variable [$INPUT_NOTE] [$MATRIX_OS]"
+          cat <<'TEXT'
+          document [${{ inputs.note }}] [${{ matrix.os }}]
+          TEXT
+      - env: { INPUT_NOTE: own }
+        run: echo 'beside [${{ inputs.note }}] [${{ env.STAMP }}]'
+      - run: |
+          cat <<'${{ env.DELIM }}'
+          plain [${{ matrix.os }}]
+          ${{ env.DELIM }}
+      - run: |
+          ${{ env.RUN }} cat <<'TEXT!'
+          a document by now [${{ matrix.os }}]
+          TEXT!
+      - name: an odd value
+        continue-on-error: true
+        run: |
+          cat <<'${{ env.DELIM }}'
+          odd [${{ matrix.odd }}]
+          ${{ env.DELIM }}
+      - name: an odd value in a document by now
+        continue-on-error: true
+        run: |
+          ${{ env.RUN }} cat <<'TEXT!'
+          odd [${{ matrix.odd }}]
+          TEXT!
+      - name: a value that ends its document
+        continue-on-error: true
+        run: |
+          ${{ env.RUN }} cat <<'TEXT+'
+          ${{ inputs.body }}
+          echo beyond the document
+          TEXT+
+"#;
+    const NOTE: &str = r#"it's ${STAMP} "here""#;
+    let expected = [
+        format!("double [{NOTE}] [linux]"),
+        format!("single [{NOTE}] [linux]"),
+        format!("through [own {NOTE}] [covered]"),
+        format!("variable [own {NOTE}] [covered]"),
+        format!("document [{NOTE}] [linux]"),
+        format!("beside [{NOTE}] [written]"),
+        "plain [linux]".to_owned(),
+        "a document by now [linux]".to_owned(),
+    ];
+    let mut wrong = Vec::new();
+    for runner in RUNNERS {
+        let inputs = [("note", NOTE), ("body", "TEXT+")];
+        let ran = run_started_by(runner, WORKFLOW, Started::Dispatch(&inputs)).await;
+        let (_, job) = ran.jobs.first_key_value().unwrap();
+        let log = job.log.clone().unwrap_or_default();
+        if log.contains("beyond the document")
+            || !log.contains("`${{ inputs.body }}` is not written into this script")
+        {
+            wrong.push(format!("{runner}: a value ended its document"));
+        }
+        for line in &expected {
+            if !log.lines().any(|printed| printed == line) {
+                wrong.push(format!("{runner}: no `{line}`"));
+            }
+        }
+        if log.lines().any(|line| line.starts_with("odd [$"))
+            || log
+                .matches("`${{ matrix.odd }}` is not written into this script")
+                .count()
+                != 2
+        {
+            wrong.push(format!("{runner}: an expression was left in a script"));
+        }
+        if ran.pipeline.status != "success" || !wrong.is_empty() {
+            wrong.push(format!("{runner}: {}\n{log}", ran.pipeline.status));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The files a step leaves for the next ones, and the fields besides `run:`,
 /// `env:` and `if:` that read an expression.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3308,6 +4609,13 @@ jobs:
           printf 'SEVERAL<<END\nthird\nfourth\nEND\n' >> "$GITHUB_ENV"
           echo LATER=later >> "$GITHUB_ENV"
           echo "in the summary" >> "$GITHUB_STEP_SUMMARY"
+      - id: broken
+        continue-on-error: true
+        run: |
+          echo word=broken >> "$GITHUB_OUTPUT"
+          echo "failed in the summary" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+      - run: echo "left ${{ steps.broken.outputs.word }}"
       - run: echo "default $(basename "$PWD")"
       - working-directory: ${{ steps.where.outputs.dir }}
         run: echo "from an output $(basename "$PWD")"
@@ -3347,6 +4655,8 @@ jobs:
         );
         for said in [
             "in the summary",
+            "failed in the summary",
+            "left broken",
             "default one",
             "from an output two",
             "tool ran",

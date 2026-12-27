@@ -126,6 +126,20 @@ describe('RepoHeader async state ownership', () => {
 		);
 	});
 
+	it('says why an archive was not downloaded', async () => {
+		vi.mocked(downloadApiFile).mockRejectedValueOnce(new Error('the server is busy; try again shortly'));
+
+		await renderRouteHeader();
+		await settle();
+		await click(element(rendered!.container, '.btn-code'));
+		await click(element(rendered!.container, '.clone-footer-link'));
+		await settle();
+
+		expect(element(rendered!.container, '[role="alert"]').textContent).toBe(
+			'the server is busy; try again shortly',
+		);
+	});
+
 	it('keeps the third visit archive ref when the first A response fails late', async () => {
 		const firstA = deferred<{ default_branch: string }>();
 		repos.get
@@ -175,6 +189,28 @@ describe('RepoHeader async state ownership', () => {
 		expect(star.textContent).toContain('⭐');
 		expect(element(rendered!.container, '.count').textContent).toBe('4');
 		expect(watch.textContent).toContain('Watching');
+	});
+
+	it('counts a star that was there before the first answer said so', async () => {
+		repos.starred.mockReturnValueOnce(deferred<{ starred: boolean }>().promise);
+		repos.star.mockResolvedValue({ starred: false });
+
+		await renderHeader();
+		await click(actionButton('.star-icon'));
+
+		expect(actionButton('.star-icon').textContent).toContain('☆');
+		expect(element(rendered!.container, '.count').textContent).toBe('2');
+	});
+
+	it('takes the failure of a star away with the one who signs out', async () => {
+		repos.star.mockRejectedValueOnce(new Error('the repository is archived'));
+		await renderHeader();
+		await click(actionButton('.star-icon'));
+		expect(rendered!.container.textContent).toContain('the repository is archived');
+
+		await logout();
+		await settle();
+		expect(rendered!.container.textContent).not.toContain('the repository is archived');
 	});
 
 	it('keeps the Watch -> Watching -> Ignoring -> Watch cycle aligned with the API', async () => {

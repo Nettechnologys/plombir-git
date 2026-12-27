@@ -11,6 +11,7 @@
   import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '#lib/passwordPolicy';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -227,12 +228,12 @@
   </div>
 
   {#if loadError}
-    <div class="error-banner" role="alert">
+    <ErrorBanner>
       {loadError}
       <button type="button" class="btn btn-sm btn-outline" onclick={load}>
         {t('settings.profile.retry', 'Retry')}
       </button>
-    </div>
+    </ErrorBanner>
   {:else if me}
     <section class="section">
       <h2>{t('settings.profile.profile', 'Profile')}</h2>
@@ -245,7 +246,7 @@
           {t('settings.profile.bio', 'Bio')}
           <textarea bind:value={bio} maxlength={2000} rows="4"></textarea>
         </label>
-        {#if profileError}<p class="error" role="alert">{profileError}</p>{/if}
+        {#if profileError}<ErrorBanner message={profileError} />{/if}
         {#if profileMessage}<p class="success" role="status">{profileMessage}</p>{/if}
         <button type="submit" class="btn btn-primary" disabled={profileBusy}>
           {t('settings.profile.save', 'Save profile')}
@@ -276,7 +277,7 @@
         {/if}
       </div>
       <p class="muted">{t('settings.profile.avatar_hint', 'PNG, JPEG, GIF or WebP, at most 512 KiB.')}</p>
-      {#if avatarError}<p class="error" role="alert">{avatarError}</p>{/if}
+      {#if avatarError}<ErrorBanner message={avatarError} />{/if}
     </section>
 
     {#if local}
@@ -304,7 +305,7 @@
             {t('settings.profile.confirm_password', 'Repeat the new password')}
             <input type="password" bind:value={confirmPassword} required autocomplete="new-password" />
           </label>
-          {#if passwordError}<p class="error" role="alert">{passwordError}</p>{/if}
+          {#if passwordError}<ErrorBanner message={passwordError} />{/if}
           {#if passwordMessage}<p class="success" role="status">{passwordMessage}</p>{/if}
           <button type="submit" class="btn btn-primary" disabled={passwordBusy}>
             {t('settings.profile.change_password', 'Change password')}
@@ -324,7 +325,7 @@
               {t('settings.profile.confirm_current_email', 'Mail me a confirmation link')}
             </button>
           </div>
-          {#if verifyError}<p class="error" role="alert">{verifyError}</p>{/if}
+          {#if verifyError}<ErrorBanner message={verifyError} />{/if}
           {#if verifyMessage}<p class="success" role="status">{verifyMessage}</p>{/if}
         {:else}
           <p class="email-status unverified muted">
@@ -343,7 +344,7 @@
             {t('settings.profile.password_to_confirm', 'Your password')}
             <input type="password" bind:value={emailPassword} required autocomplete="current-password" />
           </label>
-          {#if emailError}<p class="error" role="alert">{emailError}</p>{/if}
+          {#if emailError}<ErrorBanner message={emailError} />{/if}
           {#if emailMessage}<p class="success" role="status">{emailMessage}</p>{/if}
           <button type="submit" class="btn btn-primary" disabled={emailBusy}>
             {t('settings.profile.send_confirmation', 'Send confirmation link')}
@@ -381,7 +382,7 @@
             autocomplete={local ? 'current-password' : 'off'}
           />
         </label>
-        {#if deleteError}<p class="error" role="alert">{deleteError}</p>{/if}
+        {#if deleteError}<ErrorBanner message={deleteError} />{/if}
         <button type="submit" class="btn btn-danger" disabled={deleteBusy}>
           {t('settings.profile.delete_button', 'Delete my account')}
         </button>
@@ -424,7 +425,7 @@
     background: var(--bg-secondary);
   }
 
-  .danger { border-color: var(--red, #da3633); }
+  .danger { border-color: var(--red); }
 
   form {
     display: flex;
@@ -457,9 +458,7 @@
 
   .avatar-input { display: none; }
 
-  .error { color: var(--red, #da3633); }
-
-  .success { color: var(--green, #3fb950); }
+  .success { color: var(--green); }
   .email-status {
     display: flex;
     align-items: center;

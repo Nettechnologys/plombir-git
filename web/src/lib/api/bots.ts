@@ -80,7 +80,7 @@ export const bots = {
       body: JSON.stringify({ username, display_name }),
     }),
   delete: (bot: string) =>
-    request<void>(`/users/bots/${encodeURIComponent(bot)}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
+    request<RunsStopping | undefined>(`/users/bots/${encodeURIComponent(bot)}`, { method: 'DELETE', timeoutMs: NO_TIMEOUT }),
   listTokens: (bot: string) => request<BotToken[]>(`/users/bots/${encodeURIComponent(bot)}/tokens`),
   createToken: (bot: string, name: string, expires_at?: string, narrowing: TokenNarrowing = {}) =>
     request<BotToken & { token: string }>(`/users/bots/${encodeURIComponent(bot)}/tokens`, {

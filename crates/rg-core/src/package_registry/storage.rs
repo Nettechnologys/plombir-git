@@ -157,6 +157,7 @@ impl PackageStorage {
                     PackageArtifact::Spooled { path, .. } => {
                         self.backend.put_file(&key, path).await
                     }
+                    PackageArtifact::Stored { path, .. } => self.backend.put_file(&key, path).await,
                 }
             })
             .await;

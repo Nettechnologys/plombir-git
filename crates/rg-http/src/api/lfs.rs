@@ -65,128 +65,27 @@ fn lfs_path_error(what: &str, path: &std::path::Path, error: &std::io::Error) ->
     ))
 }
 
-/// Does the session a signed URL was issued under still stand?
+/// Does the credential a signed URL was issued for still stand?
 ///
-/// This is [`crate::api::auth::session_standing_middleware`]'s question — both
-/// halves of it — asked again here because the middleware cannot ask it: a
-/// presigned URL carries no session for it to read. That is the entire point of
-/// the shape, and the price is that the capability answers for itself for as
-/// long as it lives. Deactivating an account therefore left up to six hours of
-/// write access to a private repository standing, which is the same distance
-/// between "revoked" and "revoked, eventually" that the middleware was built to
-/// close.
-///
-/// Both halves, because the account outliving its session is the *normal* case
-/// for the two acts a user performs on purpose: a password reset and a
-/// `POST /users/logout` leave `is_usable()` true and bump
-/// `users.session_version` instead. A check reading only the first was blind to
-/// exactly the scenario the reset exists for — the owner changes their password
-/// *because* the session was stolen, the thief's JWT dies at once, and the
-/// upload URL that session already minted stayed write access to the private
-/// repository for the rest of its six hours (card_c742da1794e4).
-///
-/// Fails closed and keeps the two answers apart: `401` for an account that is
-/// gone or disabled or a session that has been revoked, `503` for a database
-/// that could not be asked — a client is right to retry the second and wrong to
-/// retry the first. The final owner read is the fresh one
-/// [`finalize_standing_credential_owner`](rg_db::ops::user_ops::finalize_standing_credential_owner)
-/// makes, after the credential's own check, so a retirement or DELETE committed
-/// since the URL was signed is what it sees.
+/// This is [`crate::api::auth::session_standing_middleware`]'s question, asked
+/// again here because the middleware cannot ask it: a presigned URL carries no
+/// session for it to read. That is the entire point of the shape, and the price
+/// is that the capability answers for itself for as long as it lives, which for
+/// an upload is six hours. The question itself is shared with the container
+/// registry's tokens ([`crate::issued_to`]).
 async fn signer_still_stands(
     db: &sea_orm::DatabaseConnection,
+    agents_enabled: bool,
     user_id: i64,
     credential: rg_core::lfs::service::LfsCredential,
 ) -> Result<(), AppError> {
-    use rg_core::lfs::service::LfsCredential;
-
-    // The credential's own question, and only that one. Asking a PAT-issued URL
-    // about the owner's session generation revokes it on an event the token is
-    // explicitly meant to survive, and leaves it standing through the one event
-    // that means the token *was* revoked. An SSH key is the same kind of
-    // standing credential as a PAT: deleting it is what revokes it.
-    let token_stands = match credential {
-        LfsCredential::Session { .. } => true,
-        LfsCredential::SshKey { id } => match rg_db::ops::ssh_key_ops::find_by_id(db, id).await {
-            Ok(key) => key.is_some_and(|key| key.user_id == user_id),
-            Err(error) => {
-                tracing::error!(
-                    user_id,
-                    ssh_key_id = id,
-                    error = %format!("{error:#}"),
-                    "could not verify SSH key standing for an LFS credential"
-                );
-                return Err(AppError::service_unavailable(
-                    "could not verify account standing",
-                ));
-            }
-        },
-        LfsCredential::Token { id } => match rg_db::ops::token_ops::find_by_id(db, id).await {
-            Ok(Some(token)) => {
-                token.user_id == user_id
-                    && token.expires_at.is_none_or(|at| at > chrono::Utc::now())
-            }
-            Ok(None) => false,
-            Err(error) => {
-                tracing::error!(
-                    user_id,
-                    token_id = id,
-                    error = %format!("{error:#}"),
-                    "could not verify token standing for a signed LFS action URL"
-                );
-                return Err(AppError::service_unavailable(
-                    "could not verify account standing",
-                ));
-            }
-        },
+    let issued_to = rg_core::auth::issued_to::IssuedTo {
+        user_id,
+        credential,
     };
-
-    if !token_stands {
-        tracing::warn!(
-            user_id,
-            "rejecting signed LFS action URL: the credential that issued it was revoked"
-        );
-        return Err(AppError::unauthorized(
-            "LFS action URL belongs to a disabled account or a revoked credential",
-        ));
-    }
-
-    let account_stands =
-        match rg_db::ops::user_ops::finalize_standing_credential_owner(db, user_id).await {
-            Ok(Some(user)) => user,
-            Ok(None) => {
-                tracing::warn!(
-                user_id,
-                "rejecting signed LFS action URL: the account it was issued to is retiring or gone"
-            );
-                return Err(AppError::unauthorized(
-                    "LFS action URL belongs to a disabled account or a revoked credential",
-                ));
-            }
-            Err(error) => {
-                tracing::error!(
-                    user_id,
-                    error = %format!("{error:#}"),
-                    "could not finalize account standing for a signed LFS action URL"
-                );
-                return Err(AppError::service_unavailable(
-                    "could not verify account standing",
-                ));
-            }
-        };
-
-    let credential_stands = match credential {
-        LfsCredential::Session { version } => account_stands.session_version == version,
-        LfsCredential::Token { .. } | LfsCredential::SshKey { .. } => true,
-    };
-
-    if account_stands.is_usable() && credential_stands {
+    if crate::issued_to::still_stands(db, agents_enabled, issued_to).await? {
         return Ok(());
     }
-    tracing::warn!(
-        user_id,
-        "rejecting signed LFS action URL: account is disabled, or the credential that issued it \
-         was revoked"
-    );
     Err(AppError::unauthorized(
         "LFS action URL belongs to a disabled account or a revoked credential",
     ))
@@ -293,7 +192,7 @@ async fn actor_still_may(
             user_id,
             credential,
         }) => {
-            signer_still_stands(&state.db, user_id, credential).await?;
+            signer_still_stands(&state.db, state.agents_enabled, user_id, credential).await?;
             Some(user_id)
         }
         None => None,
@@ -416,7 +315,7 @@ pub(crate) async fn resolve_repository(
                 user_id,
                 credential,
             } => {
-                signer_still_stands(&state.db, user_id, credential).await?;
+                signer_still_stands(&state.db, state.agents_enabled, user_id, credential).await?;
             }
             LfsActor::DeployKey { key_id } => {
                 let key = rg_db::ops::deploy_key_ops::find_by_id(&state.db, key_id)
@@ -526,6 +425,7 @@ fn signed_actor(
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 413, description = "More than 1000 objects in one batch", body = serde_json::Value),
     ),
 )]
 pub async fn batch(
@@ -1306,12 +1206,12 @@ mod owner_finalization_tests {
         let credential = LfsCredential::Session {
             version: owner.session_version,
         };
-        signer_still_stands(&db, owner.id, credential)
+        signer_still_stands(&db, true, owner.id, credential)
             .await
             .expect("the healthy signer stands");
 
         break_owner_reads(&db).await;
-        let error = signer_still_stands(&db, owner.id, credential)
+        let error = signer_still_stands(&db, true, owner.id, credential)
             .await
             .expect_err("an owner that could not be read was accepted");
         assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1324,7 +1224,7 @@ mod owner_finalization_tests {
             version: owner.session_version,
         };
         retire(&db, owner.id).await;
-        let error = signer_still_stands(&db, owner.id, credential)
+        let error = signer_still_stands(&db, true, owner.id, credential)
             .await
             .expect_err("a retired owner's capability was accepted");
         assert_eq!(error.status(), StatusCode::UNAUTHORIZED);

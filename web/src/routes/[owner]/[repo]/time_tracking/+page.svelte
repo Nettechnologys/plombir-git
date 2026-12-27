@@ -1,5 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
+  import { untrack } from 'svelte';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import { issues, timeTracking } from '#lib/api/client.svelte';
   import {
@@ -10,6 +11,9 @@
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Pagination from '#lib/components/Pagination.svelte';
+  import { leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -22,6 +26,8 @@
 
   // Issue selector
   let issueList = $state<any[]>([]);
+  let issuePage = $derived(pageNumber(page.url));
+  let issuePages = $state<number | null>(null);
   let selectedIssue = $state<any | null>(null);
   let issueLoading = $state(true);
 
@@ -53,6 +59,7 @@
     routeGeneration += 1;
     selectionGeneration += 1;
     issueList = [];
+    issuePages = null;
     selectedIssue = null;
     entries = [];
     totalFormatted = '';
@@ -67,8 +74,16 @@
     error = '';
     issueLoading = true;
     entriesLoading = false;
-    void loadIssues(expectedOwner, expectedRepo, routeGeneration);
   });
+
+  $effect(() => {
+    const expected = [owner, repo, issuePage] as const;
+    untrack(() => void loadIssues(...expected));
+  });
+
+  function issuePageHref(number: number): string {
+    return listHref(`/${owner}/${repo}/time_tracking`, number);
+  }
 
   type TimeRoute = Readonly<{ owner: string; repo: string; generation: number }>;
   type TimeSelection = Readonly<TimeRoute & { issueNumber: number; selection: number }>;
@@ -92,6 +107,7 @@
   async function loadIssues(
     expectedOwner = owner,
     expectedRepo = repo,
+    expectedPage = issuePage,
     expectedRoute = routeGeneration,
   ) {
     const route = { owner: expectedOwner, repo: expectedRepo, generation: expectedRoute };
@@ -100,13 +116,16 @@
     issueLoading = true;
     error = '';
     try {
-      const res = await issues.list(expectedOwner, expectedRepo, 'open', 1, 100);
+      const res = await issues.list(expectedOwner, expectedRepo, 'open', expectedPage, 100);
       if (issueListRequests.owns(claim, owner, repo) && isCurrentRoute(route)) {
+        if (await leftForLastPage(expectedPage, res, issuePageHref)) return;
         issueList = res.data || [];
+        issuePages = res.pagination?.total_pages ?? 1;
       }
     } catch (e: any) {
       if (issueListRequests.owns(claim, owner, repo) && isCurrentRoute(route)) {
         error = e.message;
+        issuePages = null;
       }
     } finally {
       if (issueListRequests.owns(claim, owner, repo) && isCurrentRoute(route)) {
@@ -290,7 +309,7 @@
   </div>
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   <div class="layout">
@@ -318,6 +337,7 @@
           {/each}
         </nav>
       {/if}
+      <Pagination page={issuePage} totalPages={issuePages} href={issuePageHref} label={t('time_tracking.issues')} />
     </aside>
 
     <!-- Main panel -->
@@ -447,7 +467,7 @@
     background: none; text-align: left; cursor: pointer;
   }
   .issue-item:hover { background: var(--bg-hover); }
-  .issue-item.active { background: rgba(var(--accent-rgb, 88,166,255), 0.12); }
+  .issue-item.active { background: var(--accent-weak); }
   .issue-num { font-size: 11px; color: var(--text-muted); font-weight: 600; }
   .issue-title { font-size: 13px; color: var(--text-primary); line-height: 1.3; }
 
@@ -483,7 +503,7 @@
   .form-group { display: flex; flex-direction: column; gap: 4px; }
   .form-group label { font-size: 11px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; }
   .form-group input {
-    padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 6px 10px; border: 1px solid var(--control-border); border-radius: var(--radius);
     background: var(--bg-primary); color: var(--text-primary); font-size: 14px;
   }
   .form-group input[type="number"] { width: 90px; }
@@ -510,7 +530,7 @@
 
   /* ── Buttons ── */
   .btn-primary {
-    padding: 6px 14px; background: var(--accent); color: #fff; border: none;
+    padding: 6px 14px; background: var(--fill-accent); color: var(--on-fill); border: none;
     border-radius: var(--radius); font-size: 13px; font-weight: 600; cursor: pointer;
   }
   .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -520,10 +540,10 @@
   }
   .btn-outline:disabled { opacity: 0.5; cursor: not-allowed; }
   .btn-danger {
-    padding: 4px 10px; background: var(--red-dim); border: 1px solid var(--red);
-    border-radius: var(--radius); color: #fff; font-size: 12px; cursor: pointer;
+    padding: 4px 10px; background: var(--fill-red); border: 1px solid var(--fill-red);
+    border-radius: var(--radius); color: var(--on-fill); font-size: 12px; cursor: pointer;
   }
-  .btn-danger:hover { background: var(--red); }
+  .btn-danger:hover { background: var(--fill-red-hover); }
   .btn-sm { padding: 4px 10px; font-size: 12px; }
 
   .pagination { display: flex; align-items: center; justify-content: center; gap: 16px; margin-top: 20px; }

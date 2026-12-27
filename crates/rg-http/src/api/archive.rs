@@ -13,6 +13,8 @@ use axum::{
 
 use crate::api::repo_access::{CiRead, RepoContents};
 use crate::error::AppError;
+use rg_git::archive_refs::ClientRefs;
+use rg_git::tree_walk::ArchiveVerdict;
 
 /// The one 4xx message this endpoint has for a tree-ish it could not resolve.
 ///
@@ -55,7 +57,9 @@ fn is_bad_tree_ish(stderr: &str) -> bool {
         (status = 200, description = "Archive binary stream", content_type = "application/zip"),
         (status = 400, description = "Unsupported archive format, or invalid ref/SHA"),
         (status = 404, description = "Repository not found"),
+        (status = 413, description = "The commit has more files and directories than an archive is made of; clone the repository instead"),
         (status = 500, description = "The archive could not be produced"),
+        (status = 503, description = "`SERVER_BUSY`: the server, or this client, runs as many git operations as it may; retry after `Retry-After` seconds"),
     ),
 )]
 pub async fn download_archive(
@@ -67,6 +71,7 @@ pub async fn download_archive(
     CiRead::<RepoContents> {
         repo: repo_model, ..
     }: CiRead<RepoContents>,
+    headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
     // axum 0.8 allows only one parameter per path segment, so the filename
     // (`<sha>.<ext>`) arrives as a single `{archive}` segment that we split
@@ -115,6 +120,19 @@ pub async fn download_archive(
         return AppError::bad_request(BAD_TREE_ISH).into_response();
     }
 
+    // An archive costs what a clone does, a git process and a core that
+    // compresses, so it takes one of the same places (card_a0ecc78d44d1). Held
+    // until the client has read it.
+    let session = match crate::git_http::acquire_git_session(
+        state.git_sessions,
+        crate::api::auth::extract_user_id(&headers, &state.jwt_secret),
+        &headers,
+        "archive",
+    ) {
+        Ok(session) => session,
+        Err(saturated) => return AppError::Busy(saturated.to_string()).into_response(),
+    };
+
     // `git archive` resolves any revision expression against every ref the
     // repository holds: `refs/merge-queue/7`, a fork pull request's head
     // fetched into this repository by id, `:/<text>` searching the server's
@@ -123,17 +141,31 @@ pub async fn download_archive(
     // ref outside the server's namespaces, a commit the refs reach — and git
     // is handed the commit it resolved to (card_7443e2b0ba2c). A name the
     // resolver refuses keeps this endpoint's `400`.
-    let tree_ish = {
+    let (tree_ish, refs) = {
         let repo_path = repo_path.clone();
         let name = sha.clone();
-        let resolved = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let scratch = rg_core::staging::StagingArea::ArchiveRefs.path_in(&state.repo_root);
+        let resolved = tokio::task::spawn_blocking(move || {
             let repo = rg_git::repository::open(&repo_path)
                 .map_err(|error| crate::error::repository_storage_open_error(&repo_path, error))?;
-            Ok(rg_core::repo::refs::resolve_client_ref(&repo, &name, &repo_path)?.to_string())
+            let id = rg_core::repo::refs::resolve_client_ref(&repo, &name, &repo_path)?;
+            // A few objects make a tree of millions of files (card_a4db13fd644c),
+            // and a few bytes any amount of text (card_74f1177fd892).
+            // Where git fills files in it may list the refs at the commit, and is
+            // not to name those the server keeps for itself (card_efd3f9accb8f).
+            let refs = match rg_git::tree_walk::judge_archive(&repo, id.detach())? {
+                ArchiveVerdict::AsCommitted => None,
+                ArchiveVerdict::FilledIn => Some(ClientRefs::of(&repo, &scratch)?),
+                ArchiveVerdict::Refused(refusal) => return Ok(Err(refusal)),
+            };
+            anyhow::Ok(Ok((id.to_string(), refs)))
         })
         .await;
         match resolved {
-            Ok(Ok(id)) => id,
+            Ok(Ok(Ok(archived))) => archived,
+            Ok(Ok(Err(refusal))) => {
+                return AppError::payload_too_large(refusal.to_string()).into_response()
+            }
             Ok(Err(error)) if rg_core::error::client_facing_message(&error).is_some() => {
                 return AppError::bad_request(BAD_TREE_ISH).into_response()
             }
@@ -164,9 +196,13 @@ pub async fn download_archive(
     // `git_cmd_secs` while it did (card_fbdae59573ca). Neither figure was chosen
     // by any configured limit; both were chosen by whoever clicked the button.
     let child = match git
-        .spawn_async(
+        .spawn_async_with_env(
             &["archive", &format!("--format={git_format}"), &tree_ish],
             Some(&repo_path),
+            refs.as_ref()
+                .map(ClientRefs::env)
+                .as_ref()
+                .map_or(&[], |env| env),
         )
         .await
     {
@@ -180,6 +216,8 @@ pub async fn download_archive(
                 .into_response()
         }
     };
+    stream.session = Some(session);
+    stream.refs = refs;
 
     // Read the first chunk before answering. Streaming and honest status codes
     // pull in opposite directions — once a byte of body is on the wire the
@@ -293,6 +331,7 @@ pub async fn download_archive(
                 owner: owner.clone(),
                 name: name.clone(),
             },
+            rg_core::staging::StagingArea::ArchiveLists.path_in(&state.repo_root),
         );
     }
     let body = crate::http_stream::git_child_body_with_idle(

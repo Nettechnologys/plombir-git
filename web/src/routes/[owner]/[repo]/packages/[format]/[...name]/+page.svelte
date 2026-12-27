@@ -8,6 +8,7 @@
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { packageFormatLabel } from '#lib/packageFormats';
   import {
     packageInstallSnippet,
@@ -251,7 +252,7 @@
   <RepoHeader owner={owner!} repo={repo!} activeTab="packages" />
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -382,8 +383,8 @@
     border-radius: 10px;
     font-size: 12px;
     font-weight: 600;
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
   }
 
   .package-desc {
@@ -450,7 +451,10 @@
   }
 
   .version-card.yanked {
-    opacity: 0.72;
+    background: var(--bg-primary);
+  }
+  .version-card.yanked .version-name {
+    color: var(--text-secondary);
   }
 
   .version-actions {
@@ -502,14 +506,14 @@
 
   .danger-btn {
     padding: 4px 10px;
-    background: var(--red-dim);
-    border: 1px solid var(--red);
+    background: var(--fill-red);
+    border: 1px solid var(--fill-red);
     border-radius: var(--radius);
     font-size: 12px;
     cursor: pointer;
-    color: #fff;
+    color: var(--on-fill);
   }
-  .danger-btn:hover { background: var(--red); }
+  .danger-btn:hover { background: var(--fill-red-hover); }
 
   .secondary-btn {
     padding: 4px 10px;
@@ -530,7 +534,7 @@
     font-size: 13px;
     margin-top: 12px;
     padding: 8px 12px;
-    background: rgba(248, 81, 73, 0.05);
+    background: var(--danger-bg);
     border: 1px solid var(--red-dim);
     border-radius: var(--radius);
   }

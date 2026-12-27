@@ -3,6 +3,7 @@
   import { goto } from '$app/navigation';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import { releases, repos, type RepoPermission } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { canWriteRepo, loadViewerPermission } from '#lib/repoPermission';
   import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
   import { createT } from '#lib/i18n';
@@ -144,7 +145,7 @@
   </div>
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -318,16 +319,9 @@
     font-size: 14px;
     color: var(--text-primary);
     background: var(--bg-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     box-sizing: border-box;
-  }
-
-  .input:focus,
-  .textarea:focus,
-  .select:focus {
-    outline: none;
-    border-color: var(--accent);
   }
 
   .textarea {
@@ -372,9 +366,9 @@
   }
 
   .toggle-btn.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
+    background: var(--fill-accent);
+    border-color: var(--fill-accent);
+    color: var(--on-fill);
   }
 
   .tag-hints {
@@ -440,8 +434,8 @@
 
   .btn-primary {
     padding: 8px 20px;
-    background: var(--orange);
-    color: #fff;
+    background: var(--fill-orange);
+    color: var(--on-fill);
     border: none;
     border-radius: var(--radius);
     font-size: 14px;
@@ -451,7 +445,7 @@
   }
 
   .btn-primary:hover:not(:disabled) {
-    background: #e09a1e;
+    background: var(--fill-orange-hover);
   }
 
   .btn-primary:disabled {

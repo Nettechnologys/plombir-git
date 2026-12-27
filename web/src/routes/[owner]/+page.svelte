@@ -1,13 +1,21 @@
 <script lang="ts">
   import { page } from '$app/state';
+  import { untrack } from 'svelte';
   import { orgs, repos, type Organization } from '#lib/api/client.svelte';
   import { getUser, isLoggedIn } from '#lib/stores/auth.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Pagination from '#lib/components/Pagination.svelte';
+  import { leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
+  import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
 
   const t = createT();
 
   let owner = $derived(page.params.owner!);
   let repoList = $state<any[]>([]);
+  let currentPage = $derived(pageNumber(page.url));
+  let totalPages = $state<number | null>(null);
+  const repoRequests = new LatestRequestFence<string>();
   // Set once the owner turns out to be an organization rather than an account.
   let org = $state<Organization | null>(null);
   // Whether this viewer may create a repository in this namespace.
@@ -20,28 +28,44 @@
     const expectedOwner = owner;
     routeGeneration += 1;
     repoList = [];
+    totalPages = null;
     org = null;
     canCreate = false;
     loading = true;
     error = '';
-    void loadOwner(expectedOwner, routeGeneration);
+    void resolveNamespace(expectedOwner, routeGeneration);
   });
+
+  $effect(() => {
+    const expected = [owner, currentPage] as const;
+    untrack(() => void loadRepos(...expected));
+  });
+
+  function pageHref(number: number): string {
+    return listHref(`/${owner}`, number);
+  }
 
   function isCurrentRoute(expectedOwner: string, expectedRoute: number): boolean {
     return routeGeneration === expectedRoute && owner === expectedOwner;
   }
 
-  async function loadOwner(expectedOwner: string, expectedRoute: number) {
-    if (!isCurrentRoute(expectedOwner, expectedRoute)) return;
+  async function loadRepos(expectedOwner: string, expectedPage: number) {
+    const claim = repoRequests.begin(expectedOwner);
+    loading = true;
+    error = '';
     try {
-      const result = await repos.list(expectedOwner);
-      if (isCurrentRoute(expectedOwner, expectedRoute)) repoList = result.data;
+      const result = await repos.list(expectedOwner, expectedPage);
+      if (!repoRequests.owns(claim, owner)) return;
+      if (await leftForLastPage(expectedPage, result, pageHref)) return;
+      repoList = result.data;
+      totalPages = result.pagination?.total_pages ?? 1;
     } catch (e: any) {
-      if (isCurrentRoute(expectedOwner, expectedRoute)) error = e.message;
+      if (!repoRequests.owns(claim, owner)) return;
+      error = e.message;
+      totalPages = null;
     } finally {
-      if (isCurrentRoute(expectedOwner, expectedRoute)) loading = false;
+      if (repoRequests.owns(claim, owner)) loading = false;
     }
-    await resolveNamespace(expectedOwner, expectedRoute);
   }
 
   /**
@@ -114,7 +138,7 @@
   </div>
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -151,6 +175,8 @@
       {/each}
     </div>
   {/if}
+
+  <Pagination page={currentPage} {totalPages} href={pageHref} label={t('common.repositories')} />
 </div>
 
 <style>

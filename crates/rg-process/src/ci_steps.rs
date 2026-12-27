@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::ci_condition::{evaluate_step_condition, StepStatus};
+use crate::job_directory::Directory;
+use crate::step_text::{self, EnvReads, TextPiece, Values};
 
 /// Where a containerised job sees the runner's per-job directory of step
 /// scripts and file commands.
@@ -40,6 +42,8 @@ use crate::ci_condition::{evaluate_step_condition, StepStatus};
 /// file the runner writes into the checkout would show up in every `git
 /// status`, every artifact glob and every cache a job packs.
 pub const CONTAINER_TEMP: &str = "/plombir-git/temp";
+/// Where the files of the job's actions are in its container.
+pub const CONTAINER_ACTIONS: &str = "/plombir-git/actions";
 
 /// The header a runner sends with every poll to say which protocol it speaks.
 pub const RUNNER_PROTOCOL_HEADER: &str = "x-plombir-git-runner-protocol";
@@ -95,11 +99,13 @@ pub const HELD_JOBS_PROTOCOL: u32 = 9;
 
 /// The protocol in which a runner decides the `if:` of a job's
 /// [`BuiltInAction`]s, tells the steps after one how it ended, reads `env.*` in
-/// the job's `outputs:`, leaves them of a job that failed, and compares a boolean
-/// with a text as GitHub does. It decides nothing about which jobs a runner is
-/// handed, either: every workflow that asks for this ran on one below it before,
-/// and runs there as it did. The server names in the job's log what was not as
-/// the workflow says. The runner sends its protocol with that log.
+/// a step ([`StepSpec::reads_env`]) and in the job's `outputs:` as the steps
+/// before left the variable, leaves the outputs of a job that failed, and
+/// compares a boolean with a text as GitHub does. It decides nothing about which
+/// jobs a runner is handed, either: every workflow that asks for this ran on one
+/// below it before, and runs there as it did. The server names in the job's log
+/// what was not as the workflow says. The runner sends its protocol with that
+/// log.
 pub const BUILT_IN_CONDITIONS_PROTOCOL: u32 = 10;
 
 /// What this build's runner speaks, and sends with every poll.
@@ -115,9 +121,10 @@ pub const MAX_FILE_COMMAND_BYTES: u64 = 1024 * 1024;
 
 /// One step of a job, as the translation hands it to a runner.
 ///
-/// Every value is final: `${{ }}` expressions that have a value before the job
-/// starts were substituted when the workflow was read. The `if:` is the one
-/// field read at run time, because it can ask how the earlier steps went.
+/// `${{ }}` expressions that have a value before the job starts were
+/// substituted when the workflow was read. What the earlier steps decide is
+/// read at run time: the `if:`, `steps.*` and `needs.*`, and the variables they
+/// wrote ([`Self::reads_env`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepSpec {
@@ -161,6 +168,12 @@ pub struct StepSpec {
     /// Absent from every other step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionStep>,
+    /// The fields above that read `env.*`, for a runner to read again once an
+    /// earlier step wrote the variable to `$GITHUB_ENV`. A runner below
+    /// [`BUILT_IN_CONDITIONS_PROTOCOL`] refuses a step with a field it does not
+    /// know, so it is not handed this one and goes by the fields as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads_env: Option<EnvReads>,
 }
 
 /// A step that runs one file of a JavaScript action (`runs.using: node*`)
@@ -246,7 +259,8 @@ pub struct BuiltInAction {
     /// step's are written.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// The coordinates of the job's matrix variant, for `matrix.*`.
+    /// The coordinates of the job's matrix variant, for `matrix.*`, and the
+    /// type of each ([`crate::ci_condition::matrix_type_entry`]).
     #[serde(default)]
     pub matrix: BTreeMap<String, String>,
     pub does: BuiltIn,
@@ -270,7 +284,13 @@ pub enum BuiltIn {
     /// Nothing: whether it is `taken` was known before the job started. `cache`
     /// when it is the one the job was handed with
     /// ([`JobSupport::cache_was_there`]).
-    Decided { taken: bool, cache: bool },
+    /// `note` is what the job's log says of it.
+    Decided {
+        taken: bool,
+        cache: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
 }
 
 /// Where a runner restores the cache of a [`BuiltInAction`] from.
@@ -316,8 +336,10 @@ pub struct JobSupport<'a> {
     /// Whether the cache the job was handed with was found under its key.
     pub cache_was_there: bool,
     /// `RUNNER_TOOL_CACHE`: a directory that outlives the job, on this runner,
-    /// so `setup-node` and its kind download a toolchain once. Mounted into a
-    /// container job at [`CONTAINER_TOOL_CACHE`].
+    /// so `setup-node` and its kind download a toolchain once
+    /// ([`crate::tool_cache`]). Mounted into a container job at
+    /// [`CONTAINER_TOOL_CACHE`]. `None` for a job that keeps nothing:
+    /// [`run_job_steps`] gives it an empty one that goes with the job.
     pub tool_cache: Option<&'a Path>,
 }
 
@@ -525,6 +547,182 @@ pub struct NeededJob {
     pub outputs: BTreeMap<String, String>,
 }
 
+impl NeededJob {
+    /// The output `name`; one the job did not leave is empty.
+    fn output(&self, name: &str) -> &str {
+        named(&self.outputs, name).map_or("", String::as_str)
+    }
+
+    fn was_skipped(&self) -> bool {
+        self.result == "skipped"
+    }
+}
+
+/// A piece of what `on.workflow_call.outputs` says an output of a call is.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallText {
+    Text(String),
+    /// `jobs.<job>.outputs.<name>`, the job by its name in the pipeline.
+    Output {
+        job: String,
+        name: String,
+    },
+    /// `jobs.<job>.result`.
+    Result(String),
+    /// `jobs.<call>.outputs.<name>` of a call that workflow makes itself: what its
+    /// own file says of it, and nothing where that call was skipped.
+    Call {
+        call: String,
+        pieces: Vec<CallText>,
+    },
+}
+
+/// The outputs of one call of a reusable workflow, by name.
+pub type CallOutputs = BTreeMap<String, Vec<CallText>>;
+
+/// The calls of reusable workflows among the jobs a job needs, by the alias its
+/// expressions name them with. No row of the pipeline is a call: what one left is
+/// made of what the jobs it brought left, once they have ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct NeededCalls(pub BTreeMap<String, CallOutputs>);
+
+/// What [`NeededCalls::reads`] puts before the name of a job; no alias has it.
+const OF_A_CALL: char = '\0';
+
+impl CallText {
+    /// Every one of `pieces`, and what the calls among them are made of.
+    pub fn all_of(pieces: &[Self]) -> Vec<&Self> {
+        let mut all = pieces.iter().collect::<Vec<_>>();
+        let mut next = 0;
+        while let Some(piece) = all.get(next) {
+            if let Self::Call { pieces, .. } = piece {
+                all.extend(pieces);
+            }
+            next += 1;
+        }
+        all
+    }
+
+    /// The job, or the call, this piece reads.
+    pub fn job(&self) -> Option<&str> {
+        match self {
+            Self::Text(_) => None,
+            Self::Output { job, .. } | Self::Result(job) | Self::Call { call: job, .. } => {
+                Some(job)
+            }
+        }
+    }
+
+    fn rename_jobs(&mut self, rename: &dyn Fn(&str) -> String) {
+        match self {
+            Self::Text(_) => {}
+            Self::Output { job, .. } | Self::Result(job) => *job = rename(job),
+            Self::Call { call, pieces } => {
+                *call = rename(call);
+                for piece in pieces {
+                    piece.rename_jobs(rename);
+                }
+            }
+        }
+    }
+
+    /// Put what the piece came to after `out`, up to `room` bytes in all; `None`
+    /// where there is no room.
+    fn write<'a>(
+        &'a self,
+        of: &dyn Fn(&str) -> Option<&'a NeededJob>,
+        room: usize,
+        out: &mut String,
+    ) -> Option<()> {
+        let text = match self {
+            Self::Text(text) => text.as_str(),
+            Self::Output { job, name } => of(job).map_or("", |job| job.output(name)),
+            Self::Result(job) => of(job).map_or("", |job| job.result.as_str()),
+            Self::Call { call, pieces } => {
+                if of(call).is_some_and(NeededJob::was_skipped) {
+                    return Some(());
+                }
+                return pieces
+                    .iter()
+                    .try_for_each(|piece| piece.write(of, room, out));
+            }
+        };
+        (out.len() + text.len() <= room).then(|| out.push_str(text))
+    }
+}
+
+impl NeededCalls {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Give every job the name `rename` makes of its own.
+    pub fn rename_jobs(&mut self, rename: impl Fn(&str) -> String) {
+        for piece in self.0.values_mut().flat_map(BTreeMap::values_mut).flatten() {
+            piece.rename_jobs(&rename);
+        }
+    }
+
+    /// `needs`, and with them every job [`Self::fill`] reads.
+    pub fn reads(&self, needs: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut read = needs.clone();
+        for pieces in self.0.values().flat_map(BTreeMap::values) {
+            for job in CallText::all_of(pieces)
+                .into_iter()
+                .filter_map(CallText::job)
+            {
+                read.insert(format!("{OF_A_CALL}{job}"), job.to_owned());
+            }
+        }
+        read
+    }
+
+    /// Put the outputs of each call into `needed`, what the jobs of
+    /// [`Self::reads`] left, and leave only the jobs the job needs in it. A call
+    /// that was skipped left nothing, as a job that was. `Err` when those of a call
+    /// are more than a job may leave.
+    pub fn fill(
+        &self,
+        mut needed: BTreeMap<String, NeededJob>,
+    ) -> Result<BTreeMap<String, NeededJob>, String> {
+        let of = |job: &str| needed.get(&format!("{OF_A_CALL}{job}"));
+        let mut left = BTreeMap::new();
+        for (alias, outputs) in &self.0 {
+            if needed.get(alias).is_some_and(NeededJob::was_skipped) {
+                continue;
+            }
+            let mut room = MAX_JOB_OUTPUT_BYTES;
+            let mut filled = BTreeMap::new();
+            for (output, pieces) in outputs {
+                let mut value = String::new();
+                // The name counts, as it does for an output of a job.
+                let rest = room.checked_sub(output.len()).and_then(|room| {
+                    let mut pieces = pieces.iter();
+                    pieces.try_for_each(|piece| piece.write(&of, room, &mut value))?;
+                    Some(room - value.len())
+                });
+                room = rest.ok_or_else(|| {
+                    format!(
+                        "the outputs of `{alias}`, a call of a reusable workflow, pass \
+                         {MAX_JOB_OUTPUT_BYTES} bytes at `{output}`, the most a job may leave"
+                    )
+                })?;
+                filled.insert(output.clone(), value);
+            }
+            left.insert(alias, filled);
+        }
+        for (alias, outputs) in left {
+            if let Some(call) = needed.get_mut(alias) {
+                call.outputs = outputs;
+            }
+        }
+        needed.retain(|alias, _| !alias.starts_with(OF_A_CALL));
+        Ok(needed)
+    }
+}
+
 /// The largest total of `$GITHUB_OUTPUT` values one job may write, and of its
 /// own `outputs:` — GitHub's 1 MiB.
 pub const MAX_JOB_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -610,6 +808,105 @@ struct StepState {
     outputs: BTreeMap<String, String>,
 }
 
+/// The most text the expressions of one step may put into its script and its
+/// fields, and the most they may into the variables it is given.
+pub const MAX_READ_INTO_STEP: usize = 16 * 1024 * 1024;
+
+/// What is left of [`MAX_READ_INTO_STEP`]. An output has up to a megabyte and
+/// its expression twenty letters, so a value is counted before it is written.
+/// Past the limit nothing more is, and [`Room::refusal`] says why.
+#[derive(Debug)]
+struct Room {
+    left: std::sync::atomic::AtomicUsize,
+    refused: std::sync::OnceLock<String>,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self {
+            left: std::sync::atomic::AtomicUsize::new(MAX_READ_INTO_STEP),
+            refused: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Whether the `bytes` that `expression` read may be written; they are
+    /// counted then.
+    fn takes(&self, expression: &str, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.refused.get().is_some() {
+            return false;
+        }
+        // One step is prepared by one task.
+        let left = self.left.load(Relaxed);
+        if let Some(rest) = left.checked_sub(bytes) {
+            self.left.store(rest, Relaxed);
+            return true;
+        }
+        let read = MAX_READ_INTO_STEP - left + bytes;
+        self.refused
+            .get_or_init(|| read_too_much(&format!("at `{expression}`"), read));
+        false
+    }
+
+    /// `value`, that `expression` read, unless there is no room for it.
+    fn admit(&self, expression: &str, value: String) -> String {
+        if self.takes(expression, value.len()) {
+            value
+        } else {
+            String::new()
+        }
+    }
+
+    fn refusal(&self) -> Option<String> {
+        self.refused.get().cloned()
+    }
+}
+
+/// Why no runner may be handed `texts`, the ones of one step, with the outputs of
+/// the jobs it `needs` in them; `None` when they read no more than
+/// [`MAX_READ_INTO_STEP`]. For a runner from before that limit, which puts in
+/// whatever it is handed.
+pub fn reads_too_much_of_needs<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    needs: &BTreeMap<String, NeededJob>,
+) -> Option<String> {
+    let room = Room::new();
+    let runtime = RuntimeContext {
+        steps: &HashMap::new(),
+        needs,
+        room: &room,
+    };
+    for text in texts {
+        let mut rest = text;
+        while let Some(open) = rest.find("${{") {
+            let Some(close) = rest[open..].find("}}") else {
+                break;
+            };
+            let expression = rest[open + 3..open + close].trim();
+            if let Some(key) = RuntimeKey::parse(expression) {
+                if !room.takes(expression, runtime.value(&key).len()) {
+                    return room.refusal();
+                }
+            }
+            rest = &rest[open + close + 2..];
+        }
+    }
+    None
+}
+
+/// What the log says of a step whose expressions read `bytes` by `place`.
+fn read_too_much(place: &str, bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    format!(
+        "the values its expressions read come to {}.{} MiB {place}, and may have at most {} MiB: \
+         every use of an output or a variable counts. Read a long one once, into a variable of \
+         the step's `env:`, or leave it in a file",
+        bytes / MIB,
+        bytes % MIB * 10 / MIB,
+        MAX_READ_INTO_STEP / MIB
+    )
+}
+
 /// `text` with each `${{ … }}` that has a `value` replaced by it, once: what it
 /// became is not read again. Every other one stays as it is written.
 fn replace_expressions(text: &str, value: impl Fn(&str) -> Option<String>) -> String {
@@ -641,43 +938,49 @@ fn fill_in(
     out
 }
 
+/// The entry of `entries` called `name`: the one spelled so, or the one that
+/// differs in case alone, as GitHub finds the outputs, the steps and the jobs.
+pub fn named<'a, V: 'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a V)>,
+    name: &str,
+) -> Option<&'a V> {
+    let mut alike = None;
+    for (key, value) in entries {
+        if key == name {
+            return Some(value);
+        }
+        if crate::ci_condition::same_name(key, name) {
+            alike = Some(value);
+        }
+    }
+    alike
+}
+
 /// What the runtime contexts answer at one moment of a job.
 struct RuntimeContext<'a> {
     steps: &'a HashMap<String, StepState>,
     needs: &'a BTreeMap<String, NeededJob>,
+    room: &'a Room,
 }
 
 impl RuntimeContext<'_> {
     fn value(&self, key: &RuntimeKey) -> String {
+        let step = |id: &str| named(self.steps, id);
+        let needed = |job: &str| named(self.needs, job);
         match key {
-            RuntimeKey::StepOutput { step, name } => self
-                .steps
-                .get(step)
-                .and_then(|state| state.outputs.get(name))
-                .cloned()
-                .unwrap_or_default(),
-            RuntimeKey::StepOutcome(step) => self
-                .steps
-                .get(step)
-                .map(|state| state.outcome.as_str().to_string())
-                .unwrap_or_default(),
-            RuntimeKey::StepConclusion(step) => self
-                .steps
-                .get(step)
-                .map(|state| state.conclusion.as_str().to_string())
-                .unwrap_or_default(),
-            RuntimeKey::NeedsOutput { job, name } => self
-                .needs
-                .get(job)
-                .and_then(|needed| needed.outputs.get(name))
-                .cloned()
-                .unwrap_or_default(),
-            RuntimeKey::NeedsResult(job) => self
-                .needs
-                .get(job)
-                .map(|needed| needed.result.clone())
-                .unwrap_or_default(),
+            RuntimeKey::StepOutput { step: id, name } => step(id)
+                .and_then(|state| named(&state.outputs, name))
+                .cloned(),
+            RuntimeKey::StepOutcome(id) => step(id).map(|state| state.outcome.as_str().to_string()),
+            RuntimeKey::StepConclusion(id) => {
+                step(id).map(|state| state.conclusion.as_str().to_string())
+            }
+            RuntimeKey::NeedsOutput { job, name } => needed(job)
+                .and_then(|needed| named(&needed.outputs, name))
+                .cloned(),
+            RuntimeKey::NeedsResult(job) => needed(job).map(|needed| needed.result.clone()),
         }
+        .unwrap_or_default()
     }
 
     /// Replace every `${{ <runtime key> }}` in `text`, as GitHub does: the
@@ -696,7 +999,9 @@ impl RuntimeContext<'_> {
 
     fn resolve_as(&self, text: &str, shown: impl Fn(String) -> String) -> String {
         replace_expressions(text, |key| {
-            RuntimeKey::parse(key).map(|key| shown(self.value(&key)))
+            let value = self.value(&RuntimeKey::parse(key)?);
+            // Counted as long as it is, and not as what stands for a `$` in it.
+            Some(shown(self.room.admit(key, value)))
         })
     }
 
@@ -722,20 +1027,94 @@ impl RuntimeContext<'_> {
         entries
     }
 
-    /// `step` with every runtime expression in what it runs resolved.
-    fn resolve_step(&self, step: &StepSpec) -> StepSpec {
-        let mut resolved = step.clone();
-        resolved.run = self.resolve(&step.run);
-        resolved.working_directory = step
-            .working_directory
-            .as_deref()
-            .map(|directory| self.resolve_sealed(directory));
-        resolved.env = step
-            .env
-            .iter()
-            .map(|(name, value)| (name.clone(), self.resolve_sealed(value)))
-            .collect();
-        resolved
+    /// `step` with every runtime expression in what it runs resolved. `written`
+    /// are the variables the steps before it wrote, the last one last. Beside it
+    /// is why it cannot run, if it cannot.
+    fn resolve_step(
+        &self,
+        step: &StepSpec,
+        written: &[(String, String)],
+    ) -> (StepSpec, Option<String>) {
+        let mut refused = None;
+        let values = StepValues {
+            runtime: self,
+            written,
+        };
+        let nothing = step_text::EnvReads::default();
+        let reads = step.reads_env.as_ref().unwrap_or(&nothing);
+        let changed = |pieces: &[TextPiece]| {
+            step_text::reads_env(pieces, &|name| values.written(name).is_some())
+        };
+        let field = |text: &str, pieces: Option<&Vec<TextPiece>>| match pieces {
+            Some(pieces) if changed(pieces) => step_text::field(pieces, &values),
+            _ => self.resolve_sealed(text),
+        };
+        let run_is_changed = changed(&reads.run);
+        let mut resolved = StepSpec {
+            run: if run_is_changed {
+                String::new()
+            } else {
+                self.resolve(&step.run)
+            },
+            working_directory: step
+                .working_directory
+                .as_ref()
+                .map(|directory| field(directory, Some(&reads.working_directory))),
+            env: step
+                .env
+                .iter()
+                .map(|(name, value)| (name.clone(), field(value, reads.env.get(name))))
+                .collect(),
+            ..step.clone()
+        };
+        // After its own `env:`, which must not cover them.
+        if run_is_changed {
+            // A shell that cannot be read is refused where the step is started.
+            let reads_variables =
+                Shell::parse(step.shell.as_deref()).is_ok_and(|shell| shell.reads_variables());
+            let mut pieces = reads.run.clone();
+            let expressions = step_text::leave_out_unknown(&mut pieces);
+            let (run, held) = step_text::script(&pieces, reads_variables, &values);
+            let not_written = |expression: &str| {
+                format!(
+                    "`${{{{ {expression} }}}}` is not written into this script: no variable is \
+                     read there, and the value could be code or end the here-document it stands \
+                     in. Hand it over in the step's `env:` and read that variable"
+                )
+            };
+            let left_out = expressions.iter().find(|(mark, _)| run.contains(*mark));
+            refused = left_out.map(|(_, expression)| not_written(expression));
+            for (name, value) in held {
+                if run.contains(&step_text::left_out(&step_text::held_in(&name))) {
+                    refused = Some(not_written(&format!("env.{name}")));
+                }
+                let value = seal_placeholders(&value);
+                resolved.env.insert(step_text::held_in(&name), value);
+            }
+            resolved.run = run;
+        }
+        (resolved, refused)
+    }
+}
+
+/// What the expressions of a step read once the steps before it ran.
+struct StepValues<'a> {
+    runtime: &'a RuntimeContext<'a>,
+    written: &'a [(String, String)],
+}
+
+impl step_text::Values for StepValues<'_> {
+    fn written(&self, name: &str) -> Option<String> {
+        let last = self.written.iter().rev().find(|(key, _)| key == name)?;
+        Some(last.1.clone())
+    }
+
+    fn runtime(&self, expression: &str) -> Option<String> {
+        Some(self.runtime.value(&RuntimeKey::parse(expression)?))
+    }
+
+    fn has_room(&self, expression: &str, bytes: usize) -> bool {
+        self.runtime.room.takes(expression, bytes)
     }
 }
 
@@ -786,6 +1165,12 @@ pub struct StepRun<'a> {
     /// A directory on this machine for this job's step scripts and file
     /// commands; created by the caller, emptied and removed by it.
     pub temp: &'a Path,
+    /// Another one for the files of the actions the job uses, by key. They are
+    /// the job's from then on, and an action may write beside them.
+    pub actions: &'a Path,
+    /// Where those files are fetched and unpacked first. The job's container
+    /// does not see it.
+    pub fetched: &'a Path,
     pub backend: StepBackend<'a>,
     /// Applied to every step log before it leaves this module.
     pub mask: &'a (dyn Fn(&str) -> String + Sync),
@@ -814,10 +1199,21 @@ const FILE_COMMANDS: [&str; 4] = [
     "GITHUB_OUTPUT",
 ];
 
+/// Whether `name` is one of the runner's own marks, which no workflow sets or
+/// reads: the `$` of a sealed text ([`DOLLAR_PLACEHOLDER`]), what a step wrote
+/// to `$GITHUB_ENV`, for a script ([`step_text::held_in`]), and what the step's
+/// own `env:` covers ([`step_text::given_in`]).
+pub fn is_a_mark(name: &str) -> bool {
+    name == DOLLAR_PLACEHOLDER
+        || name.starts_with(step_text::HELD)
+        || name.starts_with(step_text::GIVEN)
+}
+
 /// Variables a `$GITHUB_ENV` line may not set: the runner's own, and the two
 /// that `$GITHUB_PATH` and the runner answer for.
 fn reserved_for_the_runner(name: &str) -> bool {
     crate::job_environment::RUNNER_OWNED_VARIABLES.contains(&name)
+        || is_a_mark(name)
         || FILE_COMMANDS.contains(&name)
         || matches!(
             name,
@@ -957,22 +1353,28 @@ pub fn step_condition_context(env: &[(String, String)]) -> HashMap<String, Strin
     context
 }
 
-/// Read a file command a step wrote, refusing one over the size cap.
-fn read_file_command(path: &Path, name: &str) -> Result<String, String> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(error) => return Err(format!("${name} could not be read: {error}")),
-    };
-    if metadata.len() > MAX_FILE_COMMAND_BYTES {
-        return Err(format!(
-            "${name} is {} bytes, more than the {MAX_FILE_COMMAND_BYTES} a step may write",
-            metadata.len()
-        ));
-    }
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("${name} could not be read: {error}"))?;
+/// Read a file command a step wrote: a regular file no larger than a step may
+/// write, or nothing when the step removed it.
+fn read_file_command(temp: &Directory, file: &str, name: &str) -> Result<String, String> {
+    let bytes = temp
+        .read(file, MAX_FILE_COMMAND_BYTES)
+        .map_err(|error| format!("${name} could not be read from `{file}`: {error}"))?
+        .unwrap_or_default();
     String::from_utf8(bytes).map_err(|_| format!("${name} is not UTF-8"))
+}
+
+/// Make a file of the step in the job's directory, which none of its earlier
+/// steps may have put there.
+fn make_step_file(temp: &Directory, file: &str, contents: &[u8]) -> Result<(), String> {
+    temp.create(file, contents).map_err(|error| {
+        let error = match error.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                "the job has left something by that name in $RUNNER_TEMP".to_string()
+            }
+            _ => error.to_string(),
+        };
+        format!("[plombir-git-runner] the step's file `{file}` could not be made: {error}\n")
+    })
 }
 
 /// Paths a step's process sees: the host path for a local step, the mount
@@ -986,13 +1388,14 @@ struct StepPaths {
     state: String,
     workspace: String,
     temp: String,
+    actions: String,
 }
 
 /// Where a step runs: `(in the action's directory, relative path)`, refused
 /// when it would leave the workspace. A composite action's step may start its
 /// `working-directory` with [`ACTION_PATH_PLACEHOLDER`] —
 /// `${{ github.action_path }}` — and then runs in the action's files; any
-/// other one is inside the workspace.
+/// other one is inside the `workspace`, relative to it or by its whole path.
 ///
 /// No shell reads this field: the directory goes to the process as it is. So
 /// each `${NAME}` the translation wrote in it — `${{ matrix.dir }}`,
@@ -1002,13 +1405,24 @@ struct StepPaths {
 fn step_working_directory(
     step: &StepSpec,
     placeholders: &BTreeMap<String, String>,
+    workspace: &str,
 ) -> Result<(bool, Option<String>), String> {
     let Some(declared) = step.working_directory.as_deref() else {
         return Ok((false, None));
     };
+    let room = Room::new();
+    let expand = |text: &str| {
+        let expanded = expand_placeholders(text, placeholders, &room);
+        room.refusal().map_or(Ok(expanded), Err)
+    };
     let Some(rest) = declared.strip_prefix(ACTION_PATH_PLACEHOLDER) else {
-        let expanded = expand_placeholders(declared, placeholders);
-        return working_directory(&expanded).map(|()| (false, Some(expanded)));
+        let expanded = expand(declared)?;
+        // `$GITHUB_WORKSPACE/dist`, as a step writes a directory down.
+        let inside = Path::new(&expanded)
+            .strip_prefix(workspace)
+            .map(|inside| inside.to_string_lossy().into_owned())
+            .unwrap_or(expanded);
+        return working_directory(&inside).map(|()| (false, Some(inside)));
     };
     if step.action.is_none() {
         return Err(format!(
@@ -1016,7 +1430,7 @@ fn step_working_directory(
              an action's"
         ));
     }
-    let expanded = expand_placeholders(rest, placeholders);
+    let expanded = expand(rest)?;
     let rest = expanded.trim_start_matches('/');
     if rest.is_empty() {
         return Ok((true, None));
@@ -1071,8 +1485,11 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
     // Values a step asked to be masked (`::add-mask::`), hidden from that
     // step's log on, beside the secrets `run.mask` already hides.
     let mut added: Vec<String> = Vec::new();
+    // The actions whose files the job has been given. What is in their
+    // directory does not tell: the job writes there too.
+    let mut in_place: BTreeSet<String> = BTreeSet::new();
     let mut built_in = BuiltInRun::default();
-    if let Err(error) = std::fs::write(run.temp.join(EVENT_FILE), b"{}") {
+    if let Err(error) = Directory::open(run.temp).and_then(|temp| temp.create(EVENT_FILE, b"{}")) {
         tracing::warn!(%error, "could not write the job's event file");
     }
 
@@ -1081,11 +1498,13 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         built_in
             .reach(run, index, &mut states, &carried_env, &carried_path, status)
             .await;
+        let room = Room::new();
         let runtime = RuntimeContext {
             steps: &states,
             needs: run.needs,
+            room: &room,
         };
-        let resolved = runtime.resolve_step(declared);
+        let (resolved, refused) = runtime.resolve_step(declared, &carried_env);
         let step = &resolved;
         let state = step
             .action
@@ -1094,11 +1513,16 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             .cloned()
             .unwrap_or_default();
         let environment = step_environment(run, step, &carried_env, &carried_path, number, &state);
+        // It fails where it would have run: an `if:` may say it does not.
+        let refused = refused
+            .or_else(|| room.refusal())
+            .or_else(|| environment.refused.clone());
         let condition = step.condition.as_deref().unwrap_or("success()");
         let mut context = step_condition_context(&environment.env);
         context.extend(runtime.condition_entries());
         let runs = match evaluate_step_condition(condition, &context, status) {
-            Ok(runs) => runs,
+            // An `if:` that read a variable that was left out has no answer.
+            Ok(runs) => runs || environment.refused.is_some() && condition.contains("env."),
             Err(error) => {
                 let result = StepResult {
                     number,
@@ -1162,15 +1586,20 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         reporter.started(number).await;
         let started_at = SystemTime::now();
         let prepared = match &step.action {
-            Some(action) => materialize_action(run, action).await,
+            Some(action) => materialize_action(run, action, &mut in_place).await,
             None => Ok(()),
         };
-        let (code, log, file_commands) = match prepared {
+        let (code, log, commands) = match prepared {
+            _ if refused.is_some() => (
+                None,
+                format!("[plombir-git-runner] {}\n", refused.unwrap_or_default()),
+                FileCommands::default(),
+            ),
             Ok(()) => execute_step(run, step, number, &environment).await,
             Err(reason) => (
                 None,
                 format!("[plombir-git-runner] the action's files are not here: {reason}\n"),
-                Err(String::new()),
+                FileCommands::default(),
             ),
         };
         let finished_at = SystemTime::now();
@@ -1178,7 +1607,6 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
 
         let mut log = log;
         let mut failed = code != Some(0);
-        let mut outputs = BTreeMap::new();
         if let Some(line) = log
             .lines()
             .find(|line| line.trim_start().starts_with("::set-output "))
@@ -1194,46 +1622,43 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             );
             failed = true;
         }
-        if !failed {
-            match file_commands.and_then(|commands| {
-                within_output_budget(&commands.outputs, &mut output_bytes).map(|()| commands)
-            }) {
-                Ok(FileCommands {
-                    env: written,
-                    path,
-                    summary,
-                    outputs: written_outputs,
-                    state: written_state,
-                }) => {
-                    outputs = written_outputs;
-                    if let Some(action) = &step.action {
-                        action_states
-                            .entry(action.state.clone())
-                            .or_default()
-                            .extend(written_state);
-                    }
-                    carried_env.extend(written);
-                    for directory in path.into_iter().rev() {
-                        carried_path.insert(0, directory);
-                    }
-                    if !summary.trim().is_empty() {
-                        push_line(&mut log, "[plombir-git-runner] step summary:");
-                        log.push_str(&summary);
-                        if !log.ends_with('\n') {
-                            log.push('\n');
-                        }
-                    }
-                }
-                Err(reason) => {
-                    push_line(
-                        &mut log,
-                        &format!(
-                            "[plombir-git-runner] the step's file commands were refused: {reason}"
-                        ),
-                    );
-                    failed = true;
-                }
+        // What a step wrote counts however it ended, as on GitHub: a report of
+        // the tests that failed is an output of the step that ran them.
+        let FileCommands {
+            env: written,
+            path,
+            summary,
+            mut outputs,
+            mut state,
+            mut refused,
+        } = commands;
+        if let Some(action) = &step.action {
+            action_states
+                .entry(action.state.clone())
+                .or_default()
+                .append(&mut state);
+        }
+        carried_env.extend(written);
+        for directory in path.into_iter().rev() {
+            carried_path.insert(0, directory);
+        }
+        if !summary.trim().is_empty() {
+            push_line(&mut log, "[plombir-git-runner] step summary:");
+            log.push_str(&summary);
+            if !log.ends_with('\n') {
+                log.push('\n');
             }
+        }
+        if let Err(reason) = within_output_budget(&outputs, &mut output_bytes) {
+            outputs.clear();
+            refused.push(reason);
+        }
+        for reason in refused {
+            push_line(
+                &mut log,
+                &format!("[plombir-git-runner] the step's file commands were refused: {reason}"),
+            );
+            failed = true;
         }
         let outcome = if failed {
             StepOutcome::Failure
@@ -1335,12 +1760,16 @@ impl BuiltInRun {
             .filter(|action| action.after == done);
         for action in here {
             let mut outputs = BTreeMap::new();
+            let room = Room::new();
             let runtime = RuntimeContext {
                 steps: states,
                 needs: run.needs,
+                room: &room,
             };
             let environment = action_environment(run, action, &runtime, carried_env, carried_path);
             let taken = match &action.does {
+                // Its `if:` would read the variables that were left out.
+                _ if environment.refused.is_some() => false,
                 BuiltIn::Decided { taken, .. } => *taken && !status.failed,
                 _ => self.takes(action, &runtime, &environment.env, status),
             };
@@ -1354,17 +1783,20 @@ impl BuiltInRun {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let value = |key: &str| match RuntimeKey::parse(key) {
-                Some(key) => Some(runtime.value(&key)),
-                None => {
-                    let name = key.strip_prefix("env.")?;
-                    let found = known.iter().find(|(known, _)| known == name);
-                    Some(found.map(|(_, value)| value.clone()).unwrap_or_default())
-                }
+            let value = |key: &str| {
+                let value = match RuntimeKey::parse(key) {
+                    Some(key) => runtime.value(&key),
+                    None => {
+                        let name = key.strip_prefix("env.")?;
+                        let found = known.iter().find(|(known, _)| known == name);
+                        found.map(|(_, value)| value.clone()).unwrap_or_default()
+                    }
+                };
+                Some(room.admit(key, value))
             };
             let filled = |template: &str| {
                 fill_in(template, value, |text| {
-                    expand_placeholders(text, &environment.placeholders)
+                    expand_placeholders(text, &environment.placeholders, &room)
                 })
             };
             // One a line, also in the variable a path is read from.
@@ -1380,29 +1812,54 @@ impl BuiltInRun {
                     })
                     .collect::<Vec<_>>()
             };
-            let mut found = false;
-            match &action.does {
-                _ if !taken => {}
+            // Read before anything is done with it: what is too long is not kept.
+            let with = match &action.does {
+                _ if !taken => None,
                 BuiltIn::Cache { key, paths } => {
                     let key = fill_in(key, value, |text| {
-                        crate::cache_key::fill_cache_key(text, &known)
+                        room.admit("key", crate::cache_key::fill_cache_key(text, &known))
                     });
-                    let paths = paths_of(paths);
-                    let restored = match run.support.caches {
-                        Some(caches) => caches.restore(&key, &paths).await,
-                        None => Ok(false),
-                    };
-                    found = restored.unwrap_or_else(|reason| {
-                        self.notices.push(format!(
-                            "[plombir-git-runner] {}: the cache was not restored: {reason}",
-                            action.uses
-                        ));
-                        false
-                    });
-                    self.taken.cache = Some((key, paths));
+                    Some((key, paths_of(paths)))
                 }
-                BuiltIn::Artifact { name, paths } => {
-                    self.taken.artifact = Some((filled(name), paths_of(paths)));
+                BuiltIn::Artifact { name, paths } => Some((filled(name), paths_of(paths))),
+                BuiltIn::Decided { .. } => None,
+            };
+            let refused = environment.refused.clone().or_else(|| room.refusal());
+            let with = with.filter(|_| refused.is_none());
+            if let Some(reason) = refused {
+                self.notices.push(format!(
+                    "[plombir-git-runner] {} did nothing: {reason}",
+                    action.uses
+                ));
+            }
+            let mut found = false;
+            if let BuiltIn::Decided {
+                note: Some(note), ..
+            } = &action.does
+            {
+                self.notices
+                    .push(format!("[plombir-git-runner] {}: {note}", action.uses));
+            }
+            match &action.does {
+                _ if !taken => {}
+                BuiltIn::Cache { .. } => {
+                    if let Some((key, paths)) = with {
+                        let restored = match run.support.caches {
+                            Some(caches) => caches.restore(&key, &paths).await,
+                            None => Ok(false),
+                        };
+                        found = restored.unwrap_or_else(|reason| {
+                            self.notices.push(format!(
+                                "[plombir-git-runner] {}: the cache was not restored: {reason}",
+                                action.uses
+                            ));
+                            false
+                        });
+                        self.taken.cache = Some((key, paths));
+                    }
+                }
+                BuiltIn::Artifact { .. } => {
+                    self.taken.artifact = with.or(self.taken.artifact.take());
                 }
                 BuiltIn::Decided { cache, .. } => found = *cache && run.support.cache_was_there,
             }
@@ -1450,7 +1907,13 @@ impl BuiltInRun {
         let why = match evaluate_step_condition(condition, &context, status) {
             Ok(true) => return true,
             Ok(false) if status.failed => "was skipped: a step before it failed".to_owned(),
-            Ok(false) => format!("was skipped: its if: {condition} is false"),
+            Ok(false) => {
+                let hint = crate::ci_condition::matrix_type_hint(condition, &context, |context| {
+                    evaluate_step_condition(condition, context, status)
+                });
+                let hint = hint.map_or_else(String::new, |hint| format!(". {}", hint.trim_end()));
+                format!("was skipped: its if: {condition} is false{hint}")
+            }
             Err(error) => {
                 format!("did not run: its if: {condition} could not be read: {error:#}")
             }
@@ -1482,12 +1945,13 @@ fn action_environment(
         condition: Some(action.condition.clone()),
         secrets: run.secrets.cloned().unwrap_or_default(),
         action: None,
+        reads_env: None,
     };
     let of_the_step = |step: &StepSpec| {
         step_environment(run, step, carried_env, carried_path, action.after + 1, &[])
     };
     let environment = of_the_step(&step);
-    if action.env.is_empty() {
+    if action.env.is_empty() || environment.refused.is_some() {
         return environment;
     }
     // The action's own `env:` reads the job's.
@@ -1501,7 +1965,7 @@ fn action_environment(
                     .cloned()
                     .unwrap_or_default(),
             };
-            Some(seal_placeholders(&value))
+            Some(seal_placeholders(&runtime.room.admit(key, value)))
         });
         step.env.insert(name.clone(), value);
     }
@@ -1525,9 +1989,11 @@ fn steps_end(
     added: &[String],
     exit_code: i32,
 ) -> StepsEnd {
+    let room = Room::new();
     let runtime = RuntimeContext {
         steps: states,
         needs: run.needs,
+        room: &room,
     };
     // `env.*` is what a step after the last one would find.
     let step = StepSpec {
@@ -1542,23 +2008,27 @@ fn steps_end(
         condition: None,
         secrets: BTreeSet::new(),
         action: None,
+        reads_env: None,
     };
-    let env = step_environment(run, &step, carried_env, &[], run.steps.len() + 1, &[]).env;
-    let env = env.into_iter().collect::<BTreeMap<_, _>>();
+    let environment = step_environment(run, &step, carried_env, &[], run.steps.len() + 1, &[]);
+    let env = environment.env.into_iter().collect::<BTreeMap<_, _>>();
     let mut outputs = BTreeMap::new();
     let mut total = 0usize;
     for (name, template) in run.outputs {
-        let resolved = replace_expressions(template, |key| match RuntimeKey::parse(key) {
-            Some(key) => Some(runtime.value(&key)),
-            None => Some(
-                env.get(key.strip_prefix("env.")?)
+        let resolved = replace_expressions(template, |key| {
+            let value = match RuntimeKey::parse(key) {
+                Some(key) => runtime.value(&key),
+                None => env
+                    .get(key.strip_prefix("env.")?)
                     .cloned()
                     .unwrap_or_default(),
-            ),
+            };
+            Some(room.admit(key, value))
         });
         let value = mask_values(&(run.mask)(&resolved), added);
         total += name.len() + value.len();
-        if total > MAX_JOB_OUTPUT_BYTES {
+        if total > MAX_JOB_OUTPUT_BYTES || room.refusal().or(environment.refused.clone()).is_some()
+        {
             return StepsEnd {
                 exit_code: if exit_code == 0 { -1 } else { exit_code },
                 outputs: BTreeMap::new(),
@@ -1608,19 +2078,22 @@ fn remember(states: &mut HashMap<String, StepState>, step: &StepSpec, result: &S
 }
 
 /// Count a step's outputs against the job's budget, naming the key that
-/// crosses it — an output is refused whole rather than cut.
+/// crosses it — an output is refused whole rather than cut, and the others of
+/// its step with it. What is refused is not counted.
 fn within_output_budget(
     outputs: &BTreeMap<String, String>,
     used: &mut usize,
 ) -> Result<(), String> {
+    let mut total = *used;
     for (name, value) in outputs {
-        *used += name.len() + value.len();
-        if *used > MAX_JOB_OUTPUT_BYTES {
+        total += name.len() + value.len();
+        if total > MAX_JOB_OUTPUT_BYTES {
             return Err(format!(
                 "$GITHUB_OUTPUT `{name}` takes the job's outputs past {MAX_JOB_OUTPUT_BYTES} bytes"
             ));
         }
     }
+    *used = total;
     Ok(())
 }
 
@@ -1647,6 +2120,7 @@ fn step_environment(
     number: usize,
     action_state: &[(String, String)],
 ) -> StepEnvironment {
+    let room = Room::new();
     let paths = step_paths(run, number, step);
     let hidden = |name: &str| {
         run.secrets
@@ -1658,6 +2132,7 @@ fn step_environment(
     let needs_only = RuntimeContext {
         steps: &HashMap::new(),
         needs: run.needs,
+        room: &room,
     };
     // Only a variable the workflow declares is a template. A secret's own
     // value is data, and so is what the runner says of the event: a branch may
@@ -1671,13 +2146,21 @@ fn step_environment(
         .filter(|(name, _)| !hidden(name))
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
+    // A job that predates scoped secrets cannot tell its secrets from its
+    // variables, and keeps its values as they were: no `${NAME}` is filled in.
+    let mut to_fill_in = Vec::new();
     let job_env: BTreeMap<String, String> = given
-        .iter()
-        .map(|&(name, value)| {
-            let value = if template(name) {
-                needs_only.resolve(value)
-            } else {
-                value.to_string()
+        .into_iter()
+        .map(|(name, value)| {
+            let value = match template(name) {
+                false => value.to_string(),
+                true if run.secrets.is_none() => needs_only.resolve(value),
+                true => {
+                    let sealed = needs_only.resolve_sealed(value);
+                    let value = open_placeholders(&sealed);
+                    to_fill_in.push((name.to_string(), sealed));
+                    value
+                }
             };
             (name.to_string(), value)
         })
@@ -1695,21 +2178,14 @@ fn step_environment(
         );
     }
     let mut env = job_env;
-    // A job that predates scoped secrets cannot tell its secrets from its
-    // variables, and keeps its values as they were.
-    if run.secrets.is_some() {
-        for (name, value) in given {
-            if template(name) {
-                let value = expand_placeholders(&needs_only.resolve_sealed(value), &visible);
-                env.insert(name.to_string(), value);
-            }
-        }
+    for (name, sealed) in to_fill_in {
+        env.insert(name, expand_placeholders(&sealed, &visible, &room));
     }
     env.extend(carried_env.iter().cloned());
     env.extend(
         step.env
             .iter()
-            .map(|(name, value)| (name.clone(), expand_placeholders(value, &visible))),
+            .map(|(name, value)| (name.clone(), expand_placeholders(value, &visible, &room))),
     );
     let base_path = match &run.backend {
         StepBackend::Local => env.get("PATH").cloned().unwrap_or_default(),
@@ -1767,6 +2243,7 @@ fn step_environment(
     StepEnvironment {
         env: env.into_iter().collect(),
         placeholders: visible,
+        refused: room.refusal(),
     }
 }
 
@@ -1779,6 +2256,8 @@ struct StepEnvironment {
     /// and, in an action's step, `GITHUB_ACTION_PATH` — never the step's own
     /// `env:`.
     placeholders: BTreeMap<String, String>,
+    /// Why nothing may run with it: its variables read too much.
+    refused: Option<String>,
 }
 
 /// The file `$GITHUB_EVENT_PATH` names, in the job's step directory: an
@@ -1829,14 +2308,10 @@ fn github_context_variables(env: &mut BTreeMap<String, String>) {
 /// Where an action's files are, as the step sees them.
 fn action_directory(action: &ActionStep, paths: &StepPaths) -> String {
     match &action.files {
-        ActionFiles::Archive { key } => format!("{}/{ACTIONS_DIRECTORY}/{key}", paths.temp),
+        ActionFiles::Archive { key } => format!("{}/{key}", paths.actions),
         ActionFiles::Workspace { path } => format!("{}/{path}", paths.workspace),
     }
 }
-
-/// The directory in the job's step directory that the archives of its
-/// JavaScript actions are unpacked into, one per key.
-const ACTIONS_DIRECTORY: &str = "_actions";
 
 /// The variable that holds one `$`: what a `$` of a text is written as when
 /// the text goes where `${NAME}` references are filled in
@@ -1866,13 +2341,19 @@ pub fn open_placeholders(sealed: &str) -> String {
 }
 
 /// Replace each `${NAME}` in `template` that `values` holds, and leave every
-/// other one for the runner.
-pub fn fill_placeholders(template: &str, values: &BTreeMap<String, String>) -> String {
-    replace_placeholders(template, |name| {
-        values
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| format!("${{{name}}}"))
+/// other one for the runner. A template of a megabyte may name a value of a
+/// megabyte a hundred thousand times: `has_room` is asked for the bytes of each
+/// before it is written, and nothing is where it says no. Whoever answers is to
+/// refuse the text.
+pub fn fill_placeholders(
+    template: &str,
+    values: &BTreeMap<String, String>,
+    has_room: impl Fn(usize) -> bool,
+) -> String {
+    replace_placeholders(template, |name| match values.get(name) {
+        Some(value) if has_room(value.len()) => value.clone(),
+        Some(_) => String::new(),
+        None => format!("${{{name}}}"),
     })
 }
 
@@ -1881,8 +2362,15 @@ pub fn fill_placeholders(template: &str, values: &BTreeMap<String, String>) -> S
 /// with what `NAME` holds in `visible`, empty when it holds nothing: what the
 /// shell did with the same text when steps were one script. Only names the
 /// translation writes, `[A-Z_][A-Z0-9_]*`, are read; any other `$` is text.
-fn expand_placeholders(value: &str, visible: &BTreeMap<String, String>) -> String {
-    replace_placeholders(value, |name| visible.get(name).cloned().unwrap_or_default())
+fn expand_placeholders(value: &str, visible: &BTreeMap<String, String>, room: &Room) -> String {
+    replace_placeholders(value, |name| {
+        let value = visible.get(name).cloned().unwrap_or_default();
+        // It stands for a `$` of a text that has been counted.
+        if name == DOLLAR_PLACEHOLDER {
+            return value;
+        }
+        room.admit(name, value)
+    })
 }
 
 /// `value` with each `${NAME}` replaced by what `read` answers for it, in one
@@ -1917,12 +2405,17 @@ fn step_paths(run: &StepRun<'_>, number: usize, step: &StepSpec) -> StepPaths {
     let extension = Shell::parse(step.shell.as_deref())
         .map(|shell| shell.extension())
         .unwrap_or("sh");
-    let (temp, workspace) = match run.backend {
+    let (temp, actions, workspace) = match run.backend {
         StepBackend::Local => (
             run.temp.to_string_lossy().into_owned(),
+            run.actions.to_string_lossy().into_owned(),
             run.workspace.to_string_lossy().into_owned(),
         ),
-        StepBackend::Docker { .. } => (CONTAINER_TEMP.to_string(), CONTAINER_WORKSPACE.to_string()),
+        StepBackend::Docker { .. } => (
+            CONTAINER_TEMP.to_string(),
+            CONTAINER_ACTIONS.to_string(),
+            CONTAINER_WORKSPACE.to_string(),
+        ),
     };
     StepPaths {
         script: format!("{temp}/step-{number}.{extension}"),
@@ -1933,9 +2426,12 @@ fn step_paths(run: &StepRun<'_>, number: usize, step: &StepSpec) -> StepPaths {
         state: format!("{temp}/state-{number}"),
         workspace,
         temp,
+        actions,
     }
 }
 
+/// What a step wrote to the files it was given.
+#[derive(Default)]
 struct FileCommands {
     env: Vec<(String, String)>,
     path: Vec<String>,
@@ -1943,69 +2439,75 @@ struct FileCommands {
     outputs: BTreeMap<String, String>,
     /// What a JavaScript action's step wrote to `$GITHUB_STATE`.
     state: Vec<(String, String)>,
+    /// Why a file of them was left out, for each that was. The others count.
+    refused: Vec<String>,
 }
 
 /// Run one step to its end. Returns its exit code (`None` when it never
 /// started or ran out of time), its log, and what it wrote to its file
-/// commands.
+/// commands, which is nothing for one that never started.
 async fn execute_step(
     run: &StepRun<'_>,
     step: &StepSpec,
     number: usize,
     environment: &StepEnvironment,
-) -> (Option<i32>, String, Result<FileCommands, String>) {
+) -> (Option<i32>, String, FileCommands) {
     let env = &environment.env;
-    let no_commands = || Err(String::new());
     let shell = match Shell::parse(step.shell.as_deref()) {
         Ok(shell) => shell,
         Err(reason) => {
             return (
                 None,
                 format!("[plombir-git-runner] {reason}\n"),
-                no_commands(),
+                FileCommands::default(),
             )
         }
     };
-    let (in_action, directory) = match step_working_directory(step, &environment.placeholders) {
-        Ok(directory) => directory,
-        Err(reason) => {
-            return (
-                None,
-                format!("[plombir-git-runner] {reason}\n"),
-                no_commands(),
-            )
-        }
-    };
-    let host = |name: &str| run.temp.join(name);
-    let extension = shell.extension();
-    let runs_node = step.action.as_ref().is_some_and(ActionStep::runs_node);
-    if !runs_node {
-        if let Err(error) = std::fs::write(host(&format!("step-{number}.{extension}")), &step.run) {
-            return (
-                None,
-                format!("[plombir-git-runner] the step script could not be written: {error}\n"),
-                no_commands(),
-            );
-        }
-    }
-    for file in [
-        format!("env-{number}"),
-        format!("path-{number}"),
-        format!("summary-{number}"),
-        format!("output-{number}"),
-        format!("state-{number}"),
-    ] {
-        if let Err(error) = std::fs::write(host(&file), b"") {
+    let paths = step_paths(run, number, step);
+    let (in_action, directory) =
+        match step_working_directory(step, &environment.placeholders, &paths.workspace) {
+            Ok(directory) => directory,
+            Err(reason) => {
+                return (
+                    None,
+                    format!("[plombir-git-runner] {reason}\n"),
+                    FileCommands::default(),
+                )
+            }
+        };
+    // Held open from here on: what the step puts in the place of its files is
+    // looked at in the same directory they were made in.
+    let temp = match Directory::open(run.temp) {
+        Ok(temp) => temp,
+        Err(error) => {
             return (
                 None,
                 format!(
-                    "[plombir-git-runner] the step's file commands could not be created: {error}\n"
+                    "[plombir-git-runner] the job's $RUNNER_TEMP could not be opened: {error}\n"
                 ),
-                no_commands(),
-            );
+                FileCommands::default(),
+            )
+        }
+    };
+    let extension = shell.extension();
+    let runs_node = step.action.as_ref().is_some_and(ActionStep::runs_node);
+    // What is left out of a script leaves one there (`step_text::left_out`), and
+    // no shell reads one as it is written.
+    if !runs_node && step.run.contains('\0') {
+        return (
+            None,
+            "[plombir-git-runner] the step's script holds a NUL and is not run\n".to_string(),
+            FileCommands::default(),
+        );
+    }
+    let script = (!runs_node).then(|| (format!("step-{number}.{extension}"), step.run.as_bytes()));
+    let empty = ["env", "path", "summary", "output", "state"]
+        .map(|file| (format!("{file}-{number}"), b"".as_slice()));
+    for (file, contents) in script.into_iter().chain(empty) {
+        if let Err(reason) = make_step_file(&temp, &file, contents) {
+            return (None, reason, FileCommands::default());
         }
     }
-    let paths = step_paths(run, number, step);
     // A JavaScript action's step is its entry file run by Node, in the
     // workspace; everything else is the step's script run by its shell.
     let argv = match &step.action {
@@ -2057,21 +2559,35 @@ async fn execute_step(
             // and `docker exec` makes it the leader of its own process group,
             // so a timeout can end the step and everything it started without
             // ending the container the next steps run in.
-            let mut wrapped = vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                "echo $$ > \"$0\"; exec \"$@\"".to_string(),
-                pid_file.clone(),
-            ];
-            wrapped.extend(argv);
+            //
+            // Node is started without that shell: some, dash for one, drop a
+            // variable whose name they could not write, and an action's input may
+            // be called `INPUT_NODE-VERSION`.
+            let command = if runs_node {
+                argv
+            } else {
+                let mut wrapped = vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "echo $$ > \"$0\"; exec \"$@\"".to_string(),
+                    pid_file.clone(),
+                ];
+                wrapped.extend(argv);
+                wrapped
+            };
             let mut command =
-                crate::docker_job::exec_command(program, container, &workdir, env, &wrapped);
+                crate::docker_job::exec_command(program, container, &workdir, env, &command);
             let output = crate::output_ci_step_in_process_tree(&mut command);
             match timeout {
                 Some(limit) => match tokio::time::timeout(limit, output).await {
                     Ok(output) => step_output(output),
                     Err(_) => {
-                        crate::docker_job::kill_exec_group(program, container, &pid_file).await;
+                        if runs_node {
+                            crate::docker_job::kill_exec_step(program, container, &paths.output)
+                                .await;
+                        } else {
+                            crate::docker_job::kill_exec_group(program, container, &pid_file).await;
+                        }
                         (None, timed_out(step))
                     }
                 },
@@ -2079,33 +2595,43 @@ async fn execute_step(
             }
         }
     };
-    let commands = (|| {
-        let written = read_file_command(&host(&format!("env-{number}")), "GITHUB_ENV")?;
-        let env = parse_env_file(&written).map_err(|reason| format!("$GITHUB_ENV {reason}"))?;
-        let path = read_file_command(&host(&format!("path-{number}")), "GITHUB_PATH")?
+    let mut refused = Vec::new();
+    let mut read = |file: &str, name: &str| {
+        read_file_command(&temp, &format!("{file}-{number}"), name).unwrap_or_else(|reason| {
+            refused.push(reason);
+            String::new()
+        })
+    };
+    let [env, path, summary, outputs, state] = [
+        ("env", "GITHUB_ENV"),
+        ("path", "GITHUB_PATH"),
+        ("summary", "GITHUB_STEP_SUMMARY"),
+        ("output", "GITHUB_OUTPUT"),
+        ("state", "GITHUB_STATE"),
+    ]
+    .map(|(file, name)| read(file, name));
+    let mut parsed = |name: &str, parsed: Result<Vec<(String, String)>, String>| {
+        parsed.unwrap_or_else(|reason| {
+            refused.push(format!("${name} {reason}"));
+            Vec::new()
+        })
+    };
+    let env = parsed("GITHUB_ENV", parse_env_file(&env));
+    let outputs = parsed("GITHUB_OUTPUT", parse_output_file(&outputs));
+    let state = parsed("GITHUB_STATE", parse_output_file(&state));
+    let commands = FileCommands {
+        env,
+        path: path
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .map(str::to_string)
-            .collect();
-        let summary =
-            read_file_command(&host(&format!("summary-{number}")), "GITHUB_STEP_SUMMARY")?;
-        let written = read_file_command(&host(&format!("output-{number}")), "GITHUB_OUTPUT")?;
-        let outputs = parse_output_file(&written)
-            .map_err(|reason| format!("$GITHUB_OUTPUT {reason}"))?
-            .into_iter()
-            .collect();
-        let written = read_file_command(&host(&format!("state-{number}")), "GITHUB_STATE")?;
-        let state =
-            parse_output_file(&written).map_err(|reason| format!("$GITHUB_STATE {reason}"))?;
-        Ok(FileCommands {
-            env,
-            path,
-            summary,
-            outputs,
-            state,
-        })
-    })();
+            .collect(),
+        summary,
+        outputs: outputs.into_iter().collect(),
+        state,
+        refused,
+    };
     let log = match &step.action {
         Some(action) if runs_node && node_missing(code, &log) => format!(
             "{log}[plombir-git-runner] this step runs a JavaScript action (runs.using: {}), and \
@@ -2123,7 +2649,7 @@ async fn execute_step(
 }
 
 /// Whether a step that was to run `node` found none: the program could not
-/// be started on the host, or the container's shell said it is not there.
+/// be started on the host, or `docker exec` said it is not in the container.
 fn node_missing(code: Option<i32>, log: &str) -> bool {
     match code {
         None => log.contains("could not be started"),
@@ -2132,9 +2658,16 @@ fn node_missing(code: Option<i32>, log: &str) -> bool {
     }
 }
 
-/// Unpack the archive of a JavaScript action's files into the job's step
-/// directory, once per key; a `./path` action is already in the workspace.
-async fn materialize_action(run: &StepRun<'_>, action: &ActionStep) -> Result<(), String> {
+/// Put the files of an action into the job's directory of them, once per key; a
+/// `./path` action is already in the workspace.
+///
+/// They are unpacked where no step writes and moved from there as one directory,
+/// to a name nothing has yet.
+async fn materialize_action(
+    run: &StepRun<'_>,
+    action: &ActionStep,
+    in_place: &mut BTreeSet<String>,
+) -> Result<(), String> {
     match &action.files {
         ActionFiles::Workspace { path } => {
             if !valid_relative_path(path) {
@@ -2146,29 +2679,36 @@ async fn materialize_action(run: &StepRun<'_>, action: &ActionStep) -> Result<()
             if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err(format!("`{key}` is not the key of an action's files"));
             }
-            let directory = run.temp.join(ACTIONS_DIRECTORY).join(key);
-            if directory.is_dir() {
+            if in_place.contains(key) {
                 return Ok(());
             }
             let Some(archives) = run.support.actions else {
                 return Err("this runner was given no way to fetch an action's files".into());
             };
-            let staging = run.temp.join(ACTIONS_DIRECTORY);
-            std::fs::create_dir_all(&staging)
-                .map_err(|error| format!("{}: {error}", staging.display()))?;
-            let archive = staging.join(format!("{key}.tar"));
+            let archive = run.fetched.join(format!("{key}.tar"));
             archives.fetch(key, &archive).await?;
-            let unpacked = staging.join(format!("{key}.partial"));
+            let partial = format!("{key}.partial");
+            let unpacked = run.fetched.join(&partial);
             // An action's tree is megabytes of files: unpacked off the
             // runtime's workers, like every other archive a runner restores.
             let result = {
-                let (archive, unpacked, directory) =
-                    (archive.clone(), unpacked.clone(), directory.clone());
+                let (archive, unpacked, key) = (archive.clone(), unpacked.clone(), key.clone());
+                let (fetched, actions) = (run.fetched.to_path_buf(), run.actions.to_path_buf());
                 crate::work_lock::run_blocking(move || {
                     std::fs::File::open(&archive)
                         .and_then(|file| crate::workspace_archive::unpack_into(file, &unpacked))
-                        .and_then(|()| std::fs::rename(&unpacked, &directory))
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| format!("could not be unpacked: {error}"))?;
+                    Directory::open(&fetched)
+                        .and_then(|fetched| {
+                            fetched.move_to(&partial, &Directory::open(&actions)?, &key)
+                        })
+                        .map_err(|error| match error.kind() {
+                            std::io::ErrorKind::AlreadyExists => format!(
+                                "have no place: the job has left something at `{key}` in the \
+                                 directory of its actions"
+                            ),
+                            _ => format!("could not be put at `{key}`: {error}"),
+                        })
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()))
@@ -2177,9 +2717,11 @@ async fn materialize_action(run: &StepRun<'_>, action: &ActionStep) -> Result<()
                 tracing::warn!(%error, "could not remove a fetched action archive");
             }
             if result.is_err() {
-                let _discarded = std::fs::remove_dir_all(&unpacked);
+                let _discarded = crate::job_directory::remove(&unpacked);
             }
-            result.map_err(|error| format!("the action's files could not be unpacked: {error}"))
+            result.map_err(|error| format!("the action's files {error}"))?;
+            in_place.insert(key.clone());
+            Ok(())
         }
     }
 }
@@ -2291,15 +2833,43 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
-/// The per-job directory of step scripts and file commands, beside the
-/// workspace rather than in it.
-pub fn job_temp_dir(workspace: &Path) -> PathBuf {
-    let mut name = workspace
-        .file_name()
-        .map(|name| name.to_os_string())
-        .unwrap_or_default();
-    name.push(".steps");
-    workspace.with_file_name(name)
+/// What a job of steps has beside its workspace, rather than in it. The steps
+/// have three of the directories in it; what the runner keeps for itself is in
+/// none of those.
+struct StepsDirectory {
+    /// Removed with all it holds when the job is done with it.
+    own: TempGuard,
+    /// The step scripts and the file commands, and `$RUNNER_TEMP`.
+    temp: PathBuf,
+    /// The files of the actions the job uses.
+    actions: PathBuf,
+    /// Where those are unpacked first, which is the runner's own.
+    fetched: PathBuf,
+    /// `$RUNNER_TOOL_CACHE` of a job that was given none to keep.
+    tools: PathBuf,
+}
+
+impl StepsDirectory {
+    /// Make the one of the job in `workspace`, in the place of what a killed
+    /// runner left there.
+    fn make(workspace: &Path) -> std::io::Result<Self> {
+        let own = crate::job_directory::steps_beside(workspace);
+        crate::job_directory::remove(&own)?;
+        let own = TempGuard(own);
+        let [temp, actions, fetched, tools] =
+            ["temp", "actions", "fetched", "tools"].map(|name| own.0.join(name));
+        std::fs::create_dir_all(&temp)?;
+        std::fs::create_dir(&actions)?;
+        std::fs::create_dir(&fetched)?;
+        std::fs::create_dir(&tools)?;
+        Ok(Self {
+            own,
+            temp,
+            actions,
+            fetched,
+            tools,
+        })
+    }
 }
 
 /// The container a job of steps runs in, when it names an image.
@@ -2318,14 +2888,12 @@ struct TempGuard(PathBuf);
 
 impl Drop for TempGuard {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(
-                    path = %self.0.display(),
-                    %error,
-                    "failed to remove a job's step directory"
-                );
-            }
+        if let Err(error) = crate::job_directory::remove(&self.0) {
+            tracing::warn!(
+                path = %self.0.display(),
+                %error,
+                "failed to remove a job's step directory"
+            );
         }
     }
 }
@@ -2356,6 +2924,9 @@ pub struct JobContext {
     /// job it is in the pipeline.
     #[serde(default)]
     pub needs: BTreeMap<String, String>,
+    /// The calls among them.
+    #[serde(default, skip_serializing_if = "NeededCalls::is_empty")]
+    pub needed_calls: NeededCalls,
     /// The job's `outputs:`: name → template over `steps.*` / `needs.*`, with
     /// `env.*` as the workflow declares it.
     #[serde(default)]
@@ -2424,17 +2995,24 @@ pub async fn run_job_steps(
     reporter: &mut impl StepReporter,
 ) -> JobRun {
     let failed = failed_job;
-    let temp = job_temp_dir(workspace);
-    if let Err(error) = std::fs::create_dir_all(&temp) {
-        return failed(
-            -1,
-            format!(
-                "[plombir-git-runner] the job's step directory `{}` could not be created: {error}",
-                temp.display()
-            ),
-        );
-    }
-    let _guard = TempGuard(temp.clone());
+    let directory = match StepsDirectory::make(workspace) {
+        Ok(directory) => directory,
+        Err(error) => {
+            return failed(
+                -1,
+                format!(
+                    "[plombir-git-runner] the job's step directory `{}` could not be created: \
+                     {error}",
+                    crate::job_directory::steps_beside(workspace).display()
+                ),
+            )
+        }
+    };
+
+    let support = JobSupport {
+        tool_cache: support.tool_cache.or(Some(&directory.tools)),
+        ..support
+    };
 
     // What a killed runner on this machine left running — a steps container,
     // a service, a network — goes before this job adds its own.
@@ -2451,11 +3029,12 @@ pub async fn run_job_steps(
     // Before the job's container: it is started on the services' network.
     let services = match services.filter(|services| !services.specs.is_empty()) {
         None => None,
-        Some(services) => match crate::ci_services::start_services(&services, job_env, &temp).await
-        {
-            Ok(started) => Some(started),
-            Err(failed) => return failed_job(failed.exit_code, mask(&failed.log)),
-        },
+        Some(services) => {
+            match crate::ci_services::start_services(&services, job_env, &directory.own.0).await {
+                Ok(started) => Some(started),
+                Err(failed) => return failed_job(failed.exit_code, mask(&failed.log)),
+            }
+        }
     };
     let network = services
         .as_ref()
@@ -2471,7 +3050,9 @@ pub async fn run_job_steps(
                 steps,
                 job_env,
                 workspace,
-                temp: &temp,
+                temp: &directory.temp,
+                actions: &directory.actions,
+                fetched: &directory.fetched,
                 backend: StepBackend::Local,
                 mask,
                 minute: MINUTE,
@@ -2508,7 +3089,8 @@ pub async fn run_job_steps(
         user,
         variables: job_env,
         limits: image.limits,
-        temp: Some(&temp),
+        temp: Some(&directory.temp),
+        actions: Some(&directory.actions),
         network: network.as_deref(),
         tool_cache: support.tool_cache,
         proxy: None,
@@ -2533,7 +3115,9 @@ pub async fn run_job_steps(
             steps,
             job_env,
             workspace,
-            temp: &temp,
+            temp: &directory.temp,
+            actions: &directory.actions,
+            fetched: &directory.fetched,
             backend: StepBackend::Docker {
                 program: image.program,
                 container: image.name,
@@ -2584,7 +3168,9 @@ fn failed_job(exit_code: i32, log: String) -> JobRun {
 /// costs a pause, not the job.
 async fn remove_container(program: &std::ffi::OsStr, name: &str) {
     let mut command = crate::docker_job::client(program);
-    command.args(["rm", "-f", name]);
+    command
+        .args(crate::ci_services::REMOVE_CONTAINERS)
+        .arg(name);
     match tokio::time::timeout(std::time::Duration::from_secs(10), command.output()).await {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => {
@@ -2600,6 +3186,31 @@ mod tests {
 
     /// Only a shell reads `${NAME}`; the last program a command line names is
     /// the one that reads the script.
+    /// A directory a step wrote down whole is the same one, and no way out.
+    #[test]
+    fn a_working_directory_may_be_spelled_from_the_workspace_down() {
+        let mut spec = step("In", "pwd");
+        for (declared, expected) in [
+            ("dist", Some("dist")),
+            ("/work/space/dist/a", Some("dist/a")),
+            ("/work/space", Some("")),
+            ("/work/space/../other", None),
+            ("/work/spaces", None),
+            ("/work", None),
+            ("/etc", None),
+        ] {
+            spec.working_directory = Some(declared.to_owned());
+            let read = step_working_directory(&spec, &BTreeMap::new(), "/work/space");
+            assert_eq!(
+                read.as_ref()
+                    .ok()
+                    .map(|(_, directory)| directory.as_deref()),
+                expected.map(Some),
+                "{declared}: {read:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_script_of_another_language_reads_no_variables() {
         for (shell, reads) in [
@@ -2632,6 +3243,7 @@ mod tests {
             condition: None,
             secrets: BTreeSet::new(),
             action: None,
+            reads_env: None,
         }
     }
 
@@ -2695,6 +3307,8 @@ mod tests {
                 job_env: &env,
                 workspace: &workspace,
                 temp: &temp,
+                actions: &temp,
+                fetched: &temp,
                 backend: StepBackend::Local,
                 mask: &mask,
                 minute,
@@ -2707,6 +3321,82 @@ mod tests {
         )
         .await;
         (result, recorder.events, root)
+    }
+
+    /// A value that would end the here-document it is written into stops the step
+    /// by its name. So does whatever else leaves a NUL in a script.
+    #[tokio::test]
+    async fn a_value_that_ends_its_document_stops_the_step() {
+        let text = |text: &str| TextPiece::Text(text.to_owned());
+        let documents = [
+            ("cat <<'END+1'\n", "\nEND+1\n", "END+1"),
+            ("cat <<-'END+1'\n\t", "\n\tEND+1\n", "END+1"),
+            ("echo `cat <<'EOF'\n", "\nEOF\n`\n", "EOF"),
+            (
+                "cat <<'EOF'\n${{ steps.s.outputs.out }}\n",
+                "\nEOF\n",
+                "EOF",
+            ),
+        ];
+        for (open, close, delimiter) in documents {
+            for (value, runs) in [(delimiter, false), ("fine", true)] {
+                let mut first = step(
+                    "First",
+                    "echo FLAG=1 >> \"$GITHUB_ENV\"\necho out=ok >> \"$GITHUB_OUTPUT\"",
+                );
+                first.id = Some("s".into());
+                let mut second = step("Second", "exit 9");
+                let mut pieces = vec![
+                    text("echo started "),
+                    TextPiece::Env {
+                        name: "FLAG".into(),
+                        declared: Vec::new(),
+                    },
+                    text("\n"),
+                ];
+                match open.split_once("${{ steps.s.outputs.out }}") {
+                    Some((before, after)) => pieces.extend([
+                        text(before),
+                        TextPiece::Runtime("steps.s.outputs.out".into()),
+                        text(after),
+                    ]),
+                    None => pieces.push(text(open)),
+                }
+                pieces.push(TextPiece::Variable {
+                    name: "INPUT_BODY".into(),
+                    expression: "inputs.body".into(),
+                    value: Some(value.into()),
+                });
+                pieces.push(text(close));
+                second.reads_env = Some(EnvReads {
+                    run: pieces,
+                    ..EnvReads::default()
+                });
+                let (result, _, _root) = run(&[first, second]).await;
+                let ran = &result.steps[1];
+                let case = format!("{open:?} {value}: {:?}", ran.log);
+                assert_eq!(ran.exit_code, runs.then_some(0), "{case}");
+                assert_eq!(ran.log.contains("started 1"), runs, "{case}");
+                assert_eq!(
+                    ran.log.lines().any(|line| line.trim() == "fine"),
+                    runs,
+                    "{case}"
+                );
+                assert_ne!(
+                    ran.log
+                        .contains("`${{ inputs.body }}` is not written into this script"),
+                    runs,
+                    "{case}"
+                );
+                assert!(!ran.log.contains('\0'), "{case}");
+            }
+        }
+
+        let (result, _, _root) = run(&[step("Nul", "echo started\necho a\0b")]).await;
+        let ran = &result.steps[0];
+        assert_eq!(ran.exit_code, None, "{:?}", ran.log);
+        assert!(!ran.log.contains("started"), "{:?}", ran.log);
+        assert!(ran.log.contains("holds a NUL"), "{:?}", ran.log);
     }
 
     /// An archive of one JavaScript action, handed out by key.
@@ -2826,6 +3516,8 @@ mod tests {
                 job_env: &env,
                 workspace: &workspace,
                 temp: &temp,
+                actions: &temp,
+                fetched: &temp,
                 backend: StepBackend::Local,
                 mask: &mask,
                 minute: MINUTE,
@@ -2855,6 +3547,56 @@ mod tests {
             logs[2]
         );
         assert!(logs[3].contains("post sees yes tool=set"), "{}", logs[3]);
+    }
+
+    /// What an action has to clean up is in its state, however it ended.
+    #[tokio::test]
+    async fn the_state_of_an_action_that_failed_reaches_its_post_step() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let temp = root.path().join("temp");
+        std::fs::create_dir_all(workspace.join("action")).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        for (name, body) in [
+            (
+                "main.js",
+                "require('fs').appendFileSync(process.env.GITHUB_STATE, 'made=yes\\n');\n\
+                 process.exit(3);\n",
+            ),
+            (
+                "post.js",
+                "console.log('post sees ' + process.env.STATE_made);",
+            ),
+        ] {
+            std::fs::write(workspace.join("action").join(name), body).unwrap();
+        }
+        let files = || ActionFiles::Workspace {
+            path: "action".into(),
+        };
+        let mut post = js_step("Post", None, files(), "post.js");
+        post.condition = Some("always()".into());
+        let result = run_steps(
+            &StepRun {
+                steps: &[js_step("Main", None, files(), "main.js"), post],
+                job_env: &job_env(),
+                workspace: &workspace,
+                temp: &temp,
+                actions: &temp,
+                fetched: &temp,
+                backend: StepBackend::Local,
+                mask: &|log: &str| log.to_string(),
+                minute: MINUTE,
+                needs: &BTreeMap::new(),
+                outputs: &BTreeMap::new(),
+                secrets: None,
+                support: JobSupport::default(),
+            },
+            &mut Recorder::default(),
+        )
+        .await;
+        assert_eq!(result.exit_code, 3);
+        let log = &result.steps[1].log;
+        assert!(log.contains("post sees yes"), "{log}");
     }
 
     fn composite_step(name: &str, run: &str, files: ActionFiles) -> StepSpec {
@@ -2942,6 +3684,8 @@ mod tests {
                 job_env: &env,
                 workspace: &workspace,
                 temp: &temp,
+                actions: &temp,
+                fetched: &temp,
                 backend: StepBackend::Local,
                 mask: &mask,
                 minute: MINUTE,
@@ -2960,7 +3704,7 @@ mod tests {
         assert_eq!(result.exit_code, 0, "{logs:#?}");
         assert!(logs[0].contains("hello from archive"), "{}", logs[0]);
         assert!(logs[1].contains("data-in-lib"), "{}", logs[1]);
-        let unpacked = temp.join(ACTIONS_DIRECTORY).join(&key).join("lib");
+        let unpacked = temp.join(&key).join("lib");
         assert!(
             logs[2].contains(&unpacked.display().to_string()) && logs[2].contains("data-in-lib"),
             "{}",
@@ -3011,6 +3755,8 @@ mod tests {
                 job_env: &env,
                 workspace: &workspace,
                 temp: &temp,
+                actions: &temp,
+                fetched: &temp,
                 backend: StepBackend::Local,
                 mask: &mask,
                 minute: MINUTE,
@@ -3069,6 +3815,8 @@ mod tests {
                 job_env: &env,
                 workspace: &workspace,
                 temp: &temp,
+                actions: &temp,
+                fetched: &temp,
                 backend: StepBackend::Local,
                 mask: &mask,
                 minute: MINUTE,
@@ -3109,6 +3857,8 @@ mod tests {
             job_env: &env,
             workspace: root.path(),
             temp: root.path(),
+            actions: root.path(),
+            fetched: root.path(),
             backend: StepBackend::Local,
             mask: &mask,
             minute: MINUTE,
@@ -3119,6 +3869,64 @@ mod tests {
         };
         let built = step_environment(&run, &step("S", "true"), &[], &[], 1, &[]).env;
         assert!(built.contains(&("ALPHA".to_string(), "${KEPT}".to_string())));
+    }
+
+    /// W14G-N6: what a step reads is counted once, as long as it is: neither
+    /// again for the way it is handed on nor by what stands for a `$` meanwhile.
+    #[test]
+    fn what_a_variable_reads_is_counted_once_and_as_it_is() {
+        let needs = BTreeMap::from([(
+            "a".to_string(),
+            NeededJob {
+                result: "success".into(),
+                outputs: BTreeMap::from([
+                    ("big".to_string(), "x".repeat(1_000_000)),
+                    ("dollars".to_string(), "$".repeat(1_000_000)),
+                ]),
+            },
+        )]);
+        let mask = |log: &str| log.to_string();
+        let root = tempfile::tempdir().unwrap();
+        for (count, output, refused) in [
+            (16, "big", None),
+            (17, "big", Some("16.2 MiB")),
+            (16, "dollars", None),
+            (17, "dollars", Some("16.2 MiB")),
+        ] {
+            let env = (0..count)
+                .map(|n| {
+                    let value = format!("${{{{ needs.a.outputs.{output} }}}}");
+                    (format!("V{n}"), value)
+                })
+                .collect::<Vec<_>>();
+            let run = StepRun {
+                steps: &[],
+                job_env: &env,
+                workspace: root.path(),
+                temp: root.path(),
+                actions: root.path(),
+                fetched: root.path(),
+                backend: StepBackend::Local,
+                mask: &mask,
+                minute: MINUTE,
+                needs: &needs,
+                outputs: &BTreeMap::new(),
+                secrets: Some(&BTreeSet::new()),
+                support: JobSupport::default(),
+            };
+            let built = step_environment(&run, &step("S", "true"), &[], &[], 1, &[]);
+            match refused {
+                None => {
+                    assert_eq!(built.refused, None, "{count} {output}");
+                    let last = built.env.iter().find(|(name, _)| name == "V15").unwrap();
+                    assert!(last.1 == needs["a"].outputs[output], "{count} {output}");
+                }
+                Some(read) => {
+                    let reason = built.refused.unwrap_or_default();
+                    assert!(reason.contains(read), "{count} {output}: {reason}");
+                }
+            }
+        }
     }
 
     /// The card's acceptance: a failing step under `continue-on-error` lets
@@ -3252,6 +4060,82 @@ mod tests {
             "the summary is shown: {}",
             result.steps[0].log
         );
+    }
+
+    /// card_e0c61be88ab2: what a step wrote to its files counts however it
+    /// ended, for the steps after it, the job's `outputs:` and its log.
+    #[tokio::test]
+    async fn a_failed_step_leaves_what_it_wrote() {
+        let mut fails = step(
+            "Tests",
+            "echo word=kept >> \"$GITHUB_OUTPUT\"\necho LEFT=left >> \"$GITHUB_ENV\"\nmkdir -p \"$RUNNER_TEMP/bin\"\nprintf '#!/bin/sh\\necho tool-ran\\n' > \"$RUNNER_TEMP/bin/my-tool\"\nchmod +x \"$RUNNER_TEMP/bin/my-tool\"\necho \"$RUNNER_TEMP/bin\" >> \"$GITHUB_PATH\"\necho '2 tests failed' >> \"$GITHUB_STEP_SUMMARY\"\nexit 3",
+        );
+        fails.id = Some("tests".into());
+        let mut read = step(
+            "Read",
+            "echo \"[${{ steps.tests.outputs.word }}] [$LEFT] $(my-tool)\"",
+        );
+        read.condition = Some("always()".into());
+        let outputs = BTreeMap::from([(
+            "word".to_string(),
+            "${{ steps.tests.outputs.word }}".to_string(),
+        )]);
+        let steps = [fails, read];
+        let (result, _root) = run_with(&steps, &BTreeMap::new(), &outputs, job_env()).await;
+        assert_eq!(result.exit_code, 3, "{}", result.log);
+        let (failed, read) = (&result.steps[0], &result.steps[1]);
+        assert_eq!(failed.exit_code, Some(3));
+        assert!(failed.log.contains("2 tests failed"), "{}", failed.log);
+        assert!(read.log.contains("[kept] [left] tool-ran"), "{}", read.log);
+        assert_eq!(result.outputs["word"], "kept");
+    }
+
+    /// Each file is read by itself: one that is wrong is named, fails a step that
+    /// had not failed, and takes neither the place of another reason nor what the
+    /// other files say.
+    #[tokio::test]
+    async fn a_file_that_is_wrong_does_not_stand_for_the_others() {
+        for (exit, code) in [(0, -1), (3, 3)] {
+            let mut wrong = step(
+                "Wrong",
+                &format!(
+                    "echo no variable >> \"$GITHUB_ENV\"\necho word=kept >> \"$GITHUB_OUTPUT\"\necho 'the summary' >> \"$GITHUB_STEP_SUMMARY\"\nexit {exit}"
+                ),
+            );
+            wrong.id = Some("wrong".into());
+            let mut read = step("Read", "echo \"[${{ steps.wrong.outputs.word }}]\"");
+            read.condition = Some("failure()".into());
+            let steps = [wrong, read];
+            let (result, _root) =
+                run_with(&steps, &BTreeMap::new(), &BTreeMap::new(), job_env()).await;
+            assert_eq!(result.exit_code, code, "{}", result.log);
+            let log = &result.steps[0].log;
+            assert_eq!(result.steps[0].exit_code, Some(exit), "{log}");
+            assert_eq!(result.steps[0].outcome, StepOutcome::Failure, "{log}");
+            assert!(log.contains("$GITHUB_ENV line 1"), "{log}");
+            assert!(log.contains("the summary"), "{log}");
+            let read = &result.steps[1].log;
+            assert!(read.contains("[kept]"), "{read}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_that_ran_out_of_time_leaves_what_it_wrote() {
+        let mut slow = step(
+            "Slow",
+            "echo word=kept >> \"$GITHUB_OUTPUT\"\necho 'so far' >> \"$GITHUB_STEP_SUMMARY\"\nsleep 600",
+        );
+        slow.id = Some("slow".into());
+        slow.timeout_minutes = Some(1);
+        let mut read = step("Read", "echo \"[${{ steps.slow.outputs.word }}]\"");
+        read.condition = Some("always()".into());
+        let steps = [slow, read];
+        let (result, _, _root) = run_with_minute(&steps, std::time::Duration::from_secs(2)).await;
+        let (slow, read) = (&result.steps[0], &result.steps[1]);
+        assert_eq!(slow.exit_code, None);
+        assert!(slow.log.contains("timeout-minutes: 1"), "{}", slow.log);
+        assert!(slow.log.contains("so far"), "{}", slow.log);
+        assert!(read.log.contains("[kept]"), "{}", read.log);
     }
 
     /// A step's `env:` overrides what an earlier step wrote to `$GITHUB_ENV`,
@@ -3392,6 +4276,8 @@ mod tests {
                     job_env: &env,
                     workspace: root.path(),
                     temp: root.path(),
+                    actions: root.path(),
+                    fetched: root.path(),
                     backend: StepBackend::Local,
                     mask: &mask,
                     minute: MINUTE,
@@ -3489,7 +4375,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        let temp = job_temp_dir(&workspace);
+        let temp = root.path().join("temp");
         std::fs::create_dir_all(&temp).unwrap();
         let name = format!("plombir-git-steps-test-{}", std::process::id());
         let limits = crate::docker_job::JobLimits::default();
@@ -3507,6 +4393,7 @@ mod tests {
             variables: &env,
             limits: &limits,
             temp: Some(&temp),
+            actions: None,
             network: None,
             tool_cache: None,
             proxy: None,
@@ -3515,13 +4402,20 @@ mod tests {
             Ok(started) => started,
             Err(failed) => panic!("the container did not start: {}", failed.log),
         };
-        let mut slow = step("Slow", "echo $$ > /tmp/slow.pid; sleep 600 & sleep 600");
+        let mut slow = step(
+            "Slow",
+            "echo word=kept >> \"$GITHUB_OUTPUT\"; echo $$ > /tmp/slow.pid; sleep 600 & sleep 600",
+        );
+        slow.id = Some("slow".into());
         slow.timeout_minutes = Some(1);
         let mut after = step(
             "After",
-            "if kill -0 \"$(cat /tmp/slow.pid)\" 2>/dev/null; then echo alive; else echo gone; fi",
+            "if kill -0 \"$(cat /tmp/slow.pid)\" 2>/dev/null; then echo alive; else echo gone; fi\necho \"left ${{ steps.slow.outputs.word }}\"\necho \"given $PLOMBIR_GIT_GIVEN_NO_PROXY\"",
         );
         after.condition = Some("always()".into());
+        after
+            .env
+            .insert(step_text::given_in("NO_PROXY"), "is ${CI}".into());
         let steps = [
             step("Install", "echo installed > /tmp/marker\necho artefact > out.txt\nmkdir -p /tmp/bin && printf '#!/bin/sh\\necho tool-ran\\n' > /tmp/bin/tool && chmod +x /tmp/bin/tool\necho /tmp/bin >> \"$GITHUB_PATH\""),
             step("Find", "cat /tmp/marker\ntool\necho \"workspace=$GITHUB_WORKSPACE\""),
@@ -3537,6 +4431,8 @@ mod tests {
                 job_env: &env,
                 workspace: &workspace,
                 temp: &temp,
+                actions: &temp,
+                fetched: &temp,
                 backend: StepBackend::Docker {
                     program: std::ffi::OsStr::new("docker"),
                     container: &name,
@@ -3574,6 +4470,12 @@ mod tests {
             "{}",
             result.log
         );
+        assert!(result.steps[3].log.contains("left kept"), "{}", result.log);
+        assert!(
+            result.steps[3].log.contains("given is true"),
+            "{}",
+            result.log
+        );
         assert_eq!(
             result.steps[3].outcome,
             StepOutcome::Success,
@@ -3606,6 +4508,8 @@ mod tests {
                 job_env: &job_env,
                 workspace: &workspace,
                 temp: &temp,
+                actions: &temp,
+                fetched: &temp,
                 backend: StepBackend::Local,
                 mask: &mask,
                 minute: MINUTE,
@@ -3716,20 +4620,35 @@ mod tests {
         ]);
         for text in ["", "plain", "$", "${KEY}", "$${KEY}$", "${{ x }}", "${"] {
             let sealed = seal_placeholders(text);
-            assert_eq!(expand_placeholders(&sealed, &visible), text);
+            assert_eq!(expand_placeholders(&sealed, &visible, &Room::new()), text);
             assert_eq!(open_placeholders(&sealed), text);
             assert_eq!(
-                expand_placeholders(&format!("${{KEY}}{sealed}{{KEY}}"), &visible),
+                expand_placeholders(&format!("${{KEY}}{sealed}{{KEY}}"), &visible, &Room::new()),
                 format!("filled-in{text}{{KEY}}")
             );
         }
         assert_eq!(
             fill_placeholders(
                 "${KEY} ${OTHER} $KEY",
-                &BTreeMap::from([("KEY".to_string(), "${OTHER}".to_string())])
+                &BTreeMap::from([("KEY".to_string(), "${OTHER}".to_string())]),
+                |_| true
             ),
             "${OTHER} ${OTHER} $KEY",
             "only the names it holds, and each once"
+        );
+        let left = std::cell::Cell::new(5usize);
+        assert_eq!(
+            fill_placeholders(
+                "${KEY}-${KEY}-${KEY}${OTHER}",
+                &BTreeMap::from([("KEY".to_string(), "ab".to_string())]),
+                |bytes| {
+                    let rest = left.get().checked_sub(bytes);
+                    left.set(rest.unwrap_or_default());
+                    rest.is_some()
+                }
+            ),
+            "ab-ab-${OTHER}",
+            "nothing is written past the room there is"
         );
     }
 
@@ -3790,6 +4709,96 @@ mod tests {
                 ("version".to_string(), "v1.2.3".to_string()),
             ]),
             "the job's outputs are resolved and masked"
+        );
+    }
+
+    /// card_93fe2ee7c26d: what a call left is put together of what its jobs did,
+    /// within what a job may leave, and none of those jobs stays among the needed.
+    #[test]
+    fn the_outputs_of_a_call_are_made_of_those_of_its_jobs() {
+        let job = |result: &str, outputs: &[(&str, &str)]| NeededJob {
+            result: result.into(),
+            outputs: outputs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+        };
+        let output = |name: &str| CallText::Output {
+            job: "deploy/ship".into(),
+            name: name.into(),
+        };
+        let calls = |pieces: Vec<CallText>| {
+            NeededCalls(BTreeMap::from([(
+                "deploy".to_owned(),
+                CallOutputs::from([("url".to_owned(), pieces)]),
+            )]))
+        };
+        let needs = BTreeMap::from([("deploy".to_owned(), "build/deploy".to_owned())]);
+        // W14HC-R2: what had been made by the time it ended, and nothing of a call
+        // that was skipped, however much its file says of it.
+        for (ended, url) in [
+            ("success", Some("on a.b")),
+            ("failure", Some("on a.b")),
+            ("cancelled", Some("on a.b")),
+            ("skipped", None),
+        ] {
+            let calls = calls(vec![
+                CallText::Text("on ".into()),
+                output("host"),
+                output("later"),
+            ]);
+            let read = calls.reads(&needs).into_iter().map(|(alias, name)| {
+                let left = match name.as_str() {
+                    "build/deploy" => job(ended, &[]),
+                    _ => job("success", &[("host", "a.b")]),
+                };
+                (alias, left)
+            });
+            let left = calls.fill(read.collect()).unwrap();
+            let read = left["deploy"].outputs.get("url").map(String::as_str);
+            assert_eq!(read, url, "{ended}");
+        }
+        let big = "x".repeat(MAX_JOB_OUTPUT_BYTES / 2 + 1);
+        let left = |calls: &NeededCalls| {
+            let read = calls.reads(&needs);
+            let left = read
+                .iter()
+                .map(|(alias, name)| {
+                    let left = match name.as_str() {
+                        "build/deploy" => job("failure", &[]),
+                        _ => job("skipped", &[("Host", "a.b"), ("big", &big)]),
+                    };
+                    (alias.clone(), left)
+                })
+                .collect();
+            calls.fill(left)
+        };
+
+        let said = calls(vec![
+            CallText::Text("https://".into()),
+            output("host"),
+            output("nothing"),
+            CallText::Text("/".into()),
+            CallText::Result("deploy/ship".into()),
+        ]);
+        assert_eq!(
+            left(&said).unwrap(),
+            BTreeMap::from([(
+                "deploy".to_owned(),
+                job("failure", &[("url", "https://a.b/skipped")])
+            )])
+        );
+        assert!(left(&calls(vec![output("big")])).is_ok());
+        // W14HC-N1: with the name, as the outputs of a job are.
+        let text = |bytes: usize| calls(vec![CallText::Text("x".repeat(bytes))]);
+        assert!(left(&text(MAX_JOB_OUTPUT_BYTES - "url".len())).is_ok());
+        assert!(left(&text(MAX_JOB_OUTPUT_BYTES - "url".len() + 1)).is_err());
+        let refused = left(&calls(vec![output("big"), output("big")])).unwrap_err();
+        assert!(
+            refused.contains("`deploy`")
+                && refused.contains("`url`")
+                && refused.contains("1048576 bytes"),
+            "{refused}"
         );
     }
 
@@ -3867,6 +4876,39 @@ mod tests {
         );
     }
 
+    /// A step's output is a log. What it prints, which may be somebody else's
+    /// text, sets nothing for the next step and does not switch masking off.
+    #[tokio::test]
+    async fn a_command_printed_in_a_log_changes_nothing_for_the_next_step() {
+        let steps = [
+            step(
+                "Print",
+                "echo '::add-mask::opensesame'\n\
+                 echo '::stop-commands::halt'\n\
+                 echo '::add-mask::openbarley'\n\
+                 echo '::set-env name=DEPLOY::printed'\n\
+                 echo '::set-env name=PRINTED::printed'\n\
+                 echo '::add-path::/printed/bin'\n\
+                 echo '::save-state name=printed::printed'",
+            ),
+            step(
+                "Read",
+                "echo \"deploy=$DEPLOY printed=[${PRINTED:-}] state=[${STATE_printed:-}]\"\n\
+                 case \":$PATH:\" in *printed*) echo path=changed;; *) echo path=kept;; esac\n\
+                 echo opensesame openbarley",
+            ),
+        ];
+        let (result, _root) = run_with(&steps, &BTreeMap::new(), &BTreeMap::new(), job_env()).await;
+        assert_eq!(result.exit_code, 0, "{}", result.log);
+        let read = &result.steps[1].log;
+        assert!(
+            read.contains("deploy=staging printed=[] state=[]"),
+            "{read}"
+        );
+        assert!(read.contains("path=kept"), "{read}");
+        assert!(read.contains("*** ***"), "{read}");
+    }
+
     #[test]
     fn runtime_keys_are_read_by_their_github_spelling() {
         assert_eq!(
@@ -3927,6 +4969,8 @@ mod tests {
             ("PATH=/evil\n", "$GITHUB_PATH instead"),
             ("CI_JOB_TOKEN=x\n", "set by the runner"),
             ("PLOMBIR_GIT_DOLLAR=x\n", "set by the runner"),
+            ("PLOMBIR_GIT_WRITTEN_A=x\n", "set by the runner"),
+            ("PLOMBIR_GIT_GIVEN_A=x\n", "set by the runner"),
         ] {
             let error = parse_env_file(text).expect_err(text);
             assert!(error.contains(named), "{text:?}: {error}");
@@ -3957,6 +5001,7 @@ mod services_docker_tests {
             condition: None,
             secrets: BTreeSet::new(),
             action: None,
+            reads_env: None,
         }
     }
 
@@ -3992,6 +5037,52 @@ mod services_docker_tests {
         let mut left = list(&["ps", "-aq", "--filter", &filter]);
         left.extend(list(&["network", "ls", "-q", "--filter", &filter]));
         left
+    }
+
+    fn docker(args: &[&str]) -> Vec<String> {
+        let output = std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The volumes Docker made for the containers of the job `owner`: its own and
+    /// those of its services.
+    fn volumes_of(owner: &str) -> Vec<String> {
+        let filter = format!("label={OWNER_LABEL}={owner}");
+        let mut containers = docker(&["ps", "-aq", "--filter", &filter]);
+        containers.push(owner.to_string());
+        let format = "{{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}} {{end}}{{end}}";
+        let mut inspect = vec!["inspect", "--format", format];
+        inspect.extend(containers.iter().map(String::as_str));
+        docker(&inspect)
+    }
+
+    /// card_c7b38f126751: a `VOLUME` of an image is a volume without a name for
+    /// each of its containers, and nobody else removes it.
+    fn assert_removed(volumes: &[String]) {
+        assert_eq!(volumes.len(), 2, "the job's and the service's: {volumes:?}");
+        let mut left = docker(&["volume", "ls", "-q"]);
+        left.retain(|volume| volumes.contains(volume));
+        assert_eq!(left, Vec::<String>::new(), "volumes outlived the job");
+    }
+
+    /// Looks up the volumes of the job while its first step runs.
+    struct Volumes<'a> {
+        owner: &'a str,
+        found: Vec<String>,
+    }
+
+    impl StepReporter for Volumes<'_> {
+        async fn started(&mut self, _number: usize) {
+            self.found = volumes_of(self.owner);
+        }
+        async fn finished(&mut self, _result: &StepResult) {}
+        fn job_ended(&mut self, _exit_code: i32, _outputs: &BTreeMap<String, String>) {}
     }
 
     struct Job {
@@ -4060,11 +5151,15 @@ mod services_docker_tests {
     #[ignore = "needs a Docker daemon and the postgres:17-alpine image"]
     async fn a_step_reaches_a_healthy_service_by_its_key_and_nothing_is_left() {
         let job = job("healthy");
+        let mut volumes = Volumes {
+            owner: &job.name,
+            found: Vec::new(),
+        };
         let result = run(
             &job,
             &[step("Ready", "pg_isready -h postgres -U postgres")],
             &[postgres()],
-            &mut Silent,
+            &mut volumes,
         )
         .await;
 
@@ -4080,6 +5175,7 @@ mod services_docker_tests {
             Vec::<String>::new(),
             "services outlived the job"
         );
+        assert_removed(&volumes.found);
     }
 
     /// Reports when the first step starts, so the test can cancel the job while
@@ -4120,6 +5216,7 @@ mod services_docker_tests {
             !leftovers(&job.name).is_empty(),
             "the services were not running while the step was"
         );
+        let volumes = volumes_of(&job.name);
         // What both runners do after dropping the job's future.
         remove_container(std::ffi::OsStr::new("docker"), &job.name).await;
 
@@ -4135,5 +5232,6 @@ mod services_docker_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
+        assert_removed(&volumes);
     }
 }

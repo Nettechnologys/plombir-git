@@ -1,6 +1,7 @@
 //! Bounded maintenance of server-owned bare repositories.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -155,8 +156,12 @@ pub fn repositories_under(repo_root: &Path) -> Result<Vec<PathBuf>> {
 /// Sweep every repository once a day, including repositories that no longer
 /// receive pushes. The blocking pass is serialized so it cannot launch a GC
 /// storm on a large instance. Shutdown stops future passes.
-pub fn spawn_daily(
+///
+/// `before_pass` runs before each: what is due once a day too and takes locks this
+/// crate does not know.
+pub fn spawn_daily<F: Future<Output = ()> + Send>(
     repo_root: PathBuf,
+    before_pass: impl Fn() -> F + Send + 'static,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -170,6 +175,7 @@ pub fn spawn_daily(
                     continue;
                 }
             }
+            before_pass().await;
             let root = repo_root.clone();
             match tokio::task::spawn_blocking(move || {
                 let repos = repositories_under(&root)?;
@@ -232,6 +238,96 @@ fn sweep_stale_quarantine(repo_path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What a git that is over began to write among the objects of the repository at
+/// `repo_path` and nobody has touched for `older_than`: files `tmp_*` beside the
+/// loose objects and the packs, and directories `objects/tmp_objdir-*`. It is what
+/// `git prune` takes for its own, and that never runs here. A fetch or a push
+/// leaves its pack so if it is killed, and a big one has gigabytes of it.
+///
+/// Links are not followed and not among them: git makes none of these. What cannot
+/// be read is logged and left out.
+pub fn unfinished_objects(repo_path: &Path, older_than: Duration) -> Vec<PathBuf> {
+    let objects = repo_path.join("objects");
+    if [repo_path, &objects].iter().any(|directory| {
+        !std::fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir())
+    }) {
+        return Vec::new();
+    }
+    let mut unfinished = Vec::new();
+    for (path, name, kind) in entries_of(&objects) {
+        if kind.is_dir() && (name == "pack" || name.len() == 2) {
+            let inside = entries_of(&path).into_iter();
+            unfinished.extend(inside.filter_map(|(path, name, kind)| {
+                (kind.is_file() && name.starts_with("tmp_")).then_some(path)
+            }));
+        } else if (kind.is_file() && name.starts_with("tmp_"))
+            || (kind.is_dir() && name.starts_with("tmp_objdir-"))
+        {
+            unfinished.push(path);
+        }
+    }
+    unfinished.retain(|path| untouched_for(path) >= Some(older_than));
+    unfinished
+}
+
+/// Remove [`unfinished_objects`], and say how many there were. The caller makes
+/// sure that no git is still writing them. A failure is logged only: the next
+/// caller finds them again.
+pub fn discard_unfinished_objects(repo_path: &Path, older_than: Duration) -> usize {
+    let mut removed = 0;
+    for path in unfinished_objects(repo_path, older_than) {
+        let gone = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(error) => Err(error),
+        };
+        match gone {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not remove what a git that broke off left among the objects of a repository"
+            ),
+        }
+    }
+    removed
+}
+
+/// How long ago anything was written at `path` or below it: a directory does not
+/// tell when a file in it grows. Nothing when that cannot be found out.
+fn untouched_for(path: &Path) -> Option<Duration> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    // A time ahead of this host's clock is young.
+    let mut age = metadata.modified().ok()?.elapsed().unwrap_or_default();
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path).ok()? {
+            age = age.min(untouched_for(&entry.ok()?.path())?);
+        }
+    }
+    Some(age)
+}
+
+/// What is in `directory`, each with its name and what it is itself, not what a
+/// link leads to.
+fn entries_of(directory: &Path) -> Vec<(PathBuf, String, std::fs::FileType)> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(path = %directory.display(), %error,
+                "could not look for unfinished objects in a directory of a repository");
+            return Vec::new();
+        }
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            Some((entry.path(), name, entry.file_type().ok()?))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -323,6 +419,65 @@ mod tests {
         assert_eq!(loose, 0, "kept objects must be packed, not left loose");
     }
 
+    /// A pass takes no lock: it replaces the packs under whoever is reading, and
+    /// a reader that finds one gone looks for its objects in the new one. Both
+    /// readers here have read from the old pack, and then need an object they
+    /// have not touched yet.
+    #[tokio::test]
+    async fn who_began_to_read_before_a_pass_reads_on_after_it() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, unreachable) = repository_with_an_old_unreachable_commit(temp.path());
+        let git = crate::cli_gateway::global_gateway().as_ref().unwrap();
+        run_full(&bare).unwrap();
+        let packs = || -> std::collections::BTreeSet<PathBuf> {
+            let entries = std::fs::read_dir(bare.join("objects/pack")).unwrap();
+            let paths = entries.map(|entry| entry.unwrap().path());
+            paths
+                .filter(|path| path.extension().is_some_and(|kind| kind == "pack"))
+                .collect()
+        };
+        let before = packs();
+
+        let main = git.run(&["rev-parse", "refs/heads/main"], Some(&bare));
+        let main = main.unwrap().stdout_str().trim().to_string();
+        let id = |hex: &str| gix::ObjectId::from_hex(hex.as_bytes()).unwrap();
+        let repo = crate::repository::open(&bare).unwrap();
+        repo.find_object(id(&main)).unwrap();
+        let mut reader = git
+            .spawn_async(&["cat-file", "--batch"], Some(&bare))
+            .await
+            .unwrap();
+        let mut ask = reader.stdin.take().unwrap();
+        let mut answers = tokio::io::BufReader::new(reader.stdout.take().unwrap());
+        let mut read = async |object: &str| {
+            ask.write_all(format!("{object}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut head = String::new();
+            answers.read_line(&mut head).await.unwrap();
+            let size = head.trim().rsplit(' ').next().unwrap().parse::<usize>();
+            let size = size.unwrap_or_else(|_| panic!("{head}"));
+            answers.read_exact(&mut vec![0; size + 1]).await.unwrap();
+        };
+        read(&main).await;
+
+        // On a ref, the other commit moves to the pack of `main`: neither of the
+        // packs the readers know is there any more.
+        git.run_or_bail(
+            &["update-ref", "refs/heads/back", &unreachable],
+            Some(&bare),
+        )
+        .unwrap();
+        run_full(&bare).unwrap();
+        assert!(packs().is_disjoint(&before));
+
+        repo.find_object(id(&unreachable)).unwrap();
+        read(&unreachable).await;
+        reader.kill().await.unwrap();
+    }
+
     /// `git fetch`, `commit` and `rebase` collect on their own when a
     /// repository passes git's thresholds, so the expiry has to hold for a
     /// command that says nothing about it — and against the repository's own
@@ -341,6 +496,60 @@ mod tests {
             .unwrap();
 
         assert!(holds(&bare, &pull_head), "git gc deleted a pull head");
+    }
+
+    /// `git fetch`, `merge`, `rebase` and `commit` end in maintenance of their own.
+    /// Left to run behind them, it keeps the locks of the operation that started
+    /// the command; waited for, it makes a request wait for a whole `gc`. The
+    /// server collects by itself, after a push and once a day.
+    #[test]
+    fn a_git_command_starts_no_maintenance_of_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, unreachable) = repository_with_an_old_unreachable_commit(temp.path());
+        let git = crate::cli_gateway::global_gateway().as_ref().unwrap();
+        let packs = || {
+            let entries = std::fs::read_dir(bare.join("objects/pack")).unwrap();
+            entries
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().ends_with(".pack")
+                })
+                .count()
+        };
+        git.run_or_bail(
+            &["update-ref", "refs/heads/kept", &unreachable],
+            Some(&bare),
+        )
+        .unwrap();
+        // Two packs, one more than the repository says it wants, and maintenance
+        // that would be over by the time the command is.
+        let tree = "refs/heads/main^{tree}";
+        for branch in ["one", "two"] {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+            let args = [&who[..], &["commit-tree", tree, "-m", branch]].concat();
+            let commit = git.run(&args, Some(&bare)).unwrap();
+            commit.ensure_success().unwrap();
+            let name = format!("refs/heads/{branch}");
+            for args in [
+                &["update-ref", &name, commit.stdout_str().trim()][..],
+                &["repack", "-d", "-q"],
+            ] {
+                git.run_or_bail(args, Some(&bare)).unwrap();
+            }
+        }
+        for (key, value) in [("gc.autoPackLimit", "1"), ("gc.autoDetach", "false")] {
+            git.run_or_bail(&["config", key, value], Some(&bare))
+                .unwrap();
+        }
+        assert_eq!(packs(), 2);
+
+        git.run_or_bail(&["fetch", "-q", ".", "refs/heads/main"], Some(&bare))
+            .unwrap();
+        assert_eq!(packs(), 2, "a fetch collected the repository");
+
+        git.run_or_bail(&["gc", "--auto", "-q"], Some(&bare))
+            .unwrap();
+        assert_eq!(packs(), 1, "the maintenance of the server does nothing");
     }
 
     #[test]

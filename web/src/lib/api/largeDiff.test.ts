@@ -136,6 +136,34 @@ describe.each([
 		expect(note).toContain('first 1 of 1200');
 	});
 
+	it('says that there are more changed files than were counted', async () => {
+		const container = await open(
+			diff({
+				files_changed: [file('a.txt')],
+				stats: { total_additions: 0, total_deletions: 0, files_changed: 200000, at_least: true },
+				truncation_reason: 'too_many_files',
+				files_complete: false,
+			}),
+		);
+
+		expect(container.querySelector('.diff-truncated')?.textContent).toContain('first 1 of 200000+');
+	});
+
+	it('says that the lines were counted without .gitattributes', async () => {
+		const container = await open(
+			diff({
+				files_changed: [file('a.txt')],
+				stats: { total_additions: 1, total_deletions: 0, files_changed: 1, attributes_ignored: true },
+				truncated: false,
+				truncation_reason: null,
+			}),
+		);
+
+		expect(container.querySelector('.attributes-ignored')?.textContent).toBe(
+			en.pulls.compare.attributes_ignored,
+		);
+	});
+
 	it('says nothing about a diff that is all there', async () => {
 		const container = await open(
 			diff({ files_changed: [file('a.txt')], truncated: false, truncation_reason: null }),

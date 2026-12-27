@@ -48,6 +48,15 @@ function privileged(owner, outsider) {
   return Object.freeze({ owner, outsider });
 }
 
+async function mirrorPassToEnd(context) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const response = await context.request(settingsApi(context, '/mirror'));
+    if (response.status === 200 && JSON.parse(response.text).last_sync_error) return;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error('the mirror pass of an unreachable remote recorded no failure');
+}
+
 async function requestSequence(context, requests) {
   for (const [path, options] of requests) await context.request(path, options);
 }
@@ -1315,20 +1324,22 @@ const repoDeployKeys = privileged(
 // A pull mirror closes the repository to pushes while it exists, so the owner
 // takes it all the way round — configure, save, sync, delete — and leaves the
 // shared repository as it found it. The remote never resolves: the sync is
-// answered `200` with the failure recorded on the mirror, as a real one is.
+// answered `200` at once and the failure is recorded on the mirror, as a real
+// one is. A mirror is not deleted while its pass runs, so that is waited for.
 const repoPullMirror = privileged(
   async (context) => {
     await context.navigate(settingsPage(context, 'mirror'));
     await context.fill('#mirror-url', context.fixture.browserPullMirrorUrl);
     await context.click('form.mirror-form button[type="submit"]');
-    await context.waitForText('.success-box', 'Mirror configured.');
+    await context.waitForText('.success-banner', 'Mirror configured.');
     await context.click('form.mirror-form button[type="submit"]');
-    await context.waitForText('.success-box', 'Mirror settings saved.');
+    await context.waitForText('.success-banner', 'Mirror settings saved.');
     await context.clickByText('form.mirror-form button', 'Sync now');
-    await context.waitForText('.success-box', 'Mirror sync requested.');
+    await context.waitForText('.success-banner', 'Mirror sync requested.');
+    await mirrorPassToEnd(context);
     await context.clickByText('form.mirror-form button', 'Delete mirror');
     await context.click('.confirm-modal-accept');
-    await context.waitForText('.success-box', 'Mirror deleted.');
+    await context.waitForText('.success-banner', 'Mirror deleted.');
   },
   (context) => requestSequence(context, [
     [settingsApi(context, '/mirror')],
@@ -1352,9 +1363,9 @@ const repoPushMirrors = privileged(
     await context.click('form.mirror-form button[type="submit"]');
     await context.waitForText('.mirror-url', context.fixture.browserPushMirrorUrl);
     await context.clickWithin('li.mirror', context.fixture.pushMirrorUrl, 'button', 'Push now');
-    await context.waitForText('.success-box', 'Push queued.');
+    await context.waitForText('.success-banner', 'Push queued.');
     await context.clickWithin('li.mirror', context.fixture.pushMirrorUrl, 'button', 'Disable');
-    await context.waitForText('.success-box', 'Push mirror updated.');
+    await context.waitForText('.success-banner', 'Push mirror updated.');
     await context.clickWithin('li.mirror', context.fixture.pushMirrorUrl, 'button', 'Delete');
     await context.click('.confirm-modal-accept');
     await context.waitForTextAbsent('.mirror-url', context.fixture.pushMirrorUrl);

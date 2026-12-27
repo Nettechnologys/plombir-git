@@ -5,14 +5,22 @@
 //! containers its jobs run in, from before the first one starts until all are
 //! known to be gone. A run that ends in order removes both, so what is found
 //! here belongs to a pipeline that is being executed or whose server is gone.
+//! So does what a job keeps in directories beside its workspace
+//! ([`rg_process::job_directory`]), which goes with the workspace.
 
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use anyhow::Context as _;
 
+use rg_git::tree_walk::TreeSize;
+
+use rg_process::job_directory;
+
 use crate::operation_lock::OperationLock;
+use crate::storage_quota::StorageLimits;
 
 const DIRECTORY: &str = "_ci_workspaces";
 
@@ -34,12 +42,19 @@ pub fn of_repository(storage_root: &Path, repo_id: i64) -> PathBuf {
     storage_root.join(DIRECTORY).join(repo_id.to_string())
 }
 
-/// The pipelines of `repo_id` that have a workspace or containers.
+/// The pipelines of `repo_id` that have a workspace, something beside it or
+/// containers.
 pub fn pipelines_at_work(storage_root: &Path, repo_id: i64) -> io::Result<BTreeSet<i64>> {
     let names = names_in(&of_repository(storage_root, repo_id))?;
     Ok(names
         .iter()
-        .filter_map(|name| number(name.strip_suffix(CONTAINERS).unwrap_or(name)))
+        .filter_map(|name| {
+            let beside = job_directory::BESIDE_A_WORKSPACE
+                .iter()
+                .chain([&CONTAINERS]);
+            let pipeline = beside.filter_map(|suffix| name.strip_suffix(suffix)).next();
+            number(pipeline.unwrap_or(name))
+        })
         .collect())
 }
 
@@ -81,8 +96,89 @@ pub fn pipelines_with_a_workspace_alone(storage_root: &Path) -> io::Result<Vec<(
     Ok(found)
 }
 
-/// Delete `workspace` and take it off the list of worktrees of the repository at
-/// `repo_path`. This blocks.
+/// The bytes of all paths of a workspace together, wherever the number of its
+/// files has a limit: git holds every one in memory while it lays them out.
+const MAX_PATH_BYTES: u64 = 512 * 1024 * 1024;
+
+/// What is known of the size of a tree; its lock is held while it is measured.
+type Measured = Arc<Mutex<Option<TreeSize>>>;
+
+/// The trees measured last, oldest first. Every job of a pipeline asks about the
+/// same one, and a tree never changes.
+static MEASURED: LazyLock<Mutex<Vec<(gix::ObjectId, Measured)>>> = LazyLock::new(Mutex::default);
+
+const MEASURED_KEPT: usize = 256;
+
+/// Refuse the commit `commit_sha` as a job's workspace when it is more than
+/// `[ci]` allows. This blocks.
+///
+/// A few objects can be any number of files (card_8650ef30723b), so this is asked
+/// before the first of them is written, here or by an external runner.
+pub fn refuse_too_large(
+    repo_path: &Path,
+    commit_sha: &str,
+    limits: &StorageLimits,
+) -> anyhow::Result<()> {
+    let (max_files, max_bytes) = (limits.ci_workspace_max_files, limits.ci_workspace_max_bytes);
+    if max_files.is_none() && max_bytes.is_none() {
+        return Ok(());
+    }
+    let size = size_of(repo_path, commit_sha)
+        .with_context(|| format!("failed to measure the workspace of commit {commit_sha}"))?;
+    let refuse = |has: String, allows: String, key: &str| {
+        Err(crate::error::payload_too_large(format!(
+            "commit {commit_sha} is too large for a CI workspace: it has {has}, and \
+             `[ci].{key}` allows {allows}"
+        )))
+    };
+    if let Some(max) = max_files.filter(|max| size.entries > *max) {
+        let has = format!("{} files and directories", size.entries);
+        return refuse(has, max.to_string(), "workspace_max_files");
+    }
+    if max_files.is_some() && size.path_bytes > MAX_PATH_BYTES {
+        let has = format!("paths of {} bytes together", size.path_bytes);
+        let allows = format!("{MAX_PATH_BYTES} (any number when it is 0)");
+        return refuse(has, allows, "workspace_max_files");
+    }
+    if let Some(max) = max_bytes.filter(|max| size.bytes > *max) {
+        let has = format!("{} bytes of files", size.bytes);
+        let allows = format!("{} MiB ({max} bytes)", max / (1024 * 1024));
+        return refuse(has, allows, "workspace_max_mb");
+    }
+    Ok(())
+}
+
+fn size_of(repo_path: &Path, commit_sha: &str) -> anyhow::Result<TreeSize> {
+    let repo = rg_git::repository::open(repo_path)?;
+    let tree = repo
+        .find_object(gix::ObjectId::from_hex(commit_sha.as_bytes())?)?
+        .peel_to_tree()?
+        .id;
+    let slot = {
+        let mut kept = MEASURED.lock().unwrap_or_else(PoisonError::into_inner);
+        match kept.iter().find(|(id, _)| *id == tree) {
+            Some((_, slot)) => slot.clone(),
+            None => {
+                if kept.len() == MEASURED_KEPT {
+                    kept.remove(0);
+                }
+                let slot = Measured::default();
+                kept.push((tree, slot.clone()));
+                slot
+            }
+        }
+    };
+    let mut known = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(size) = *known {
+        return Ok(size);
+    }
+    let size = rg_git::tree_walk::size_of_tree(&repo, tree)?;
+    *known = Some(size);
+    Ok(size)
+}
+
+/// Delete `workspace` with what its jobs had beside it, and take it off the list
+/// of worktrees of the repository at `repo_path`. This blocks.
 pub fn remove(repo_path: &Path, workspace: &Path) -> anyhow::Result<()> {
     let gateway = rg_git::cli_gateway::global_gateway()
         .as_ref()
@@ -92,11 +188,16 @@ pub fn remove(repo_path: &Path, workspace: &Path) -> anyhow::Result<()> {
         &["worktree", "remove", "--force", &workspace_text],
         Some(repo_path),
     )?;
-    if !output.success() && workspace.exists() {
-        std::fs::remove_dir_all(workspace)
+    if !output.success() {
+        job_directory::remove(workspace)
             .with_context(|| format!("failed to remove CI workspace `{}`", workspace.display()))?;
     }
-    Ok(())
+    job_directory::remove_beside(workspace).with_context(|| {
+        format!(
+            "failed to remove what jobs had beside the CI workspace `{}`",
+            workspace.display()
+        )
+    })
 }
 
 /// [`remove`] for what a killed server left of the finished `pipeline_id`. An
@@ -188,5 +289,65 @@ mod tests {
             pipelines_with_a_workspace_alone(root.path()).unwrap(),
             [(1, 12), (2, 13)]
         );
+    }
+
+    /// The files of a job's steps, and a cache that was being restored, are
+    /// beside the workspace: a pipeline that left only those is found by them,
+    /// and they go with the workspace, whatever the job did to its directories.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_job_has_beside_its_workspace_is_found_and_removed_with_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let repository = root.path().join("bare.git");
+        std::fs::create_dir_all(&repository).unwrap();
+        for (pipeline_id, suffix) in [(10, ".steps"), (11, ".unpacked"), (12, "")] {
+            let left = of_repository(root.path(), 1).join(format!("{pipeline_id}{suffix}"));
+            let closed = left.join("temp/closed");
+            std::fs::create_dir_all(&closed).unwrap();
+            std::fs::write(closed.join("file"), "left").unwrap();
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        assert_eq!(
+            pipelines_with_a_workspace_alone(root.path()).unwrap(),
+            [(1, 10), (1, 11), (1, 12)]
+        );
+        for pipeline_id in [10, 11, 12] {
+            remove(&repository, &workspace(root.path(), 1, pipeline_id)).unwrap();
+        }
+        let left = names_in(&of_repository(root.path(), 1)).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// One panic must not leave every job after it without a workspace.
+    #[test]
+    fn a_panic_under_a_lock_does_not_stop_the_measuring_after_it() {
+        let repo = tempfile::tempdir().unwrap();
+        let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let git = |args: &[&str]| {
+            let output = gateway.run(args, Some(repo.path())).unwrap();
+            assert!(output.success(), "git {args:?}: {}", output.stderr_str());
+            output.stdout_str().trim().to_string()
+        };
+        git(&["init", "--quiet"]);
+        std::fs::write(repo.path().join("README.md"), "text\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "--quiet",
+            "-m",
+            "seed",
+        ]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        assert_eq!(size_of(repo.path(), &commit).unwrap().bytes, 5);
+        let slot = MEASURED.lock().unwrap().last().unwrap().1.clone();
+        crate::test_support::poison(&slot);
+        crate::test_support::poison(&MEASURED);
+        assert_eq!(size_of(repo.path(), &commit).unwrap().bytes, 5);
     }
 }

@@ -7,6 +7,8 @@ use sea_orm::*;
 use crate::entities::milestone::{
     self, ActiveModel, Entity as MilestoneEntity, Model as Milestone,
 };
+use crate::entities::{issue, pull_request};
+use crate::far_date::FarDate;
 
 /// Find a milestone by id.
 pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Milestone>> {
@@ -74,7 +76,10 @@ pub async fn update(
         update = update.col_expr(milestone::Column::Description, Expr::value(description));
     }
     if let Some(due_date) = due_date {
-        update = update.col_expr(milestone::Column::DueDate, Expr::value(due_date));
+        update = update.col_expr(
+            milestone::Column::DueDate,
+            Expr::value(due_date.map(FarDate::from)),
+        );
     }
 
     let txn = db.begin().await.context("db: begin milestone update")?;
@@ -107,15 +112,69 @@ pub async fn update(
     }))
 }
 
-/// Delete a milestone by id. `Ok(false)` means no such row.
+/// Keep a milestone from being deleted until `tx` ends, for whoever is about
+/// to put something into it. `Ok(false)`: there is none to put it into.
+///
+/// Has to be the first thing `tx` does. A delete takes the milestone's row
+/// before the rows that name it, and so must everybody else, or the two wait
+/// for each other; and a write is what a transaction may begin with on SQLite
+/// and still wait for the writer before it.
+pub async fn hold(tx: &DatabaseTransaction, id: i64) -> Result<bool> {
+    MilestoneEntity::update_many()
+        .col_expr(
+            milestone::Column::UpdatedAt,
+            Expr::col(milestone::Column::UpdatedAt).into(),
+        )
+        .filter(milestone::Column::Id.eq(id))
+        .exec(tx)
+        .await
+        .context("db: lock milestone")?;
+    let found = MilestoneEntity::find_by_id(id)
+        .count(tx)
+        .await
+        .context("db: find locked milestone")?;
+    Ok(found > 0)
+}
+
+/// Delete a milestone by id, and take its issues and pull requests out of it.
+/// `Ok(false)` means no such row.
 ///
 /// The caller's scope lookup and this `DELETE` are two statements: reporting
 /// `rows_affected` is what stops a route from confirming a deletion that a
 /// concurrent request had already performed.
+///
+/// Nothing in the schema clears the columns that name a milestone, so they are
+/// cleared here, in the same transaction (card_b4d057ac5a87).
 pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let result = MilestoneEntity::delete_by_id(id)
-        .exec(db)
-        .await
-        .context("db: delete milestone")?;
-    Ok(result.rows_affected > 0)
+    crate::contention::retry_transaction("delete a milestone", || async {
+        let txn = db.begin().await.context("db: begin milestone delete")?;
+        let deleted = MilestoneEntity::delete_by_id(id)
+            .exec(&txn)
+            .await
+            .context("db: delete milestone")?;
+        if deleted.rows_affected == 0 {
+            txn.rollback()
+                .await
+                .context("db: roll back milestone delete")?;
+            return Ok(false);
+        }
+        issue::Entity::update_many()
+            .col_expr(issue::Column::MilestoneId, Expr::value(Option::<i64>::None))
+            .filter(issue::Column::MilestoneId.eq(id))
+            .exec(&txn)
+            .await
+            .context("db: take issues out of a deleted milestone")?;
+        pull_request::Entity::update_many()
+            .col_expr(
+                pull_request::Column::MilestoneId,
+                Expr::value(Option::<i64>::None),
+            )
+            .filter(pull_request::Column::MilestoneId.eq(id))
+            .exec(&txn)
+            .await
+            .context("db: take pull requests out of a deleted milestone")?;
+        txn.commit().await.context("db: commit milestone delete")?;
+        Ok(true)
+    })
+    .await
 }

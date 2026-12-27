@@ -1,7 +1,7 @@
 //! Database operations for pull requests.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Func};
 use sea_orm::*;
 
 use crate::entities::pull_request::{self, ActiveModel, Entity as PrEntity, Model as PullRequest};
@@ -314,21 +314,31 @@ pub async fn disable_auto_merge_for_queue(
     }
 }
 
+/// Pull requests whose head is in `source_repo_id`: a fork's, or its own, which
+/// name no head repository.
+///
+/// Not written as `repo_id = X AND head_repo_id IS NULL OR head_repo_id = X`:
+/// MySQL makes one range of the two conditions on `head_repo_id` and reads every
+/// row where it is `NULL`, nearly all the server has (card_58b3937f1af0). This way
+/// each column is looked up in its own index.
 fn head_repository_condition(source_repo_id: i64) -> Condition {
-    Condition::any()
-        .add(
-            Condition::all()
-                .add(pull_request::Column::RepoId.eq(source_repo_id))
-                .add(pull_request::Column::HeadRepoId.is_null()),
-        )
-        .add(pull_request::Column::HeadRepoId.eq(source_repo_id))
+    use pull_request::Column::{HeadRepoId, RepoId};
+    let head = Func::coalesce([
+        Expr::col((PrEntity, HeadRepoId)).into(),
+        Expr::col((PrEntity, RepoId)).into(),
+    ]);
+    Condition::all()
+        .add(head_or_base_repository_condition(source_repo_id))
+        .add(Expr::expr(head).eq(source_repo_id))
 }
 
 /// Pull requests a pipeline or a status of `repo_id` speaks for: the ones whose
 /// head lives in it, and the ones it is the base of — a fork's pull request is
 /// tested in the repository it targets.
-fn head_or_base_repository_condition(repo_id: i64) -> Condition {
-    head_repository_condition(repo_id).add(pull_request::Column::RepoId.eq(repo_id))
+pub(crate) fn head_or_base_repository_condition(repo_id: i64) -> Condition {
+    Condition::any()
+        .add(pull_request::Column::RepoId.eq(repo_id))
+        .add(pull_request::Column::HeadRepoId.eq(repo_id))
 }
 
 /// What a pull request names a commit as.
@@ -454,6 +464,31 @@ pub async fn list_open_with_head(
         .context("db: find PRs for source branch")
 }
 
+/// Open PRs whose head is one of the named branches of this source repository.
+pub async fn list_open_with_heads(
+    db: &DatabaseConnection,
+    source_repo_id: i64,
+    head_branches: &[String],
+) -> Result<Vec<PullRequest>> {
+    let mut open = Vec::new();
+    for names in head_branches.chunks(COMMITS_PER_QUERY) {
+        open.extend(
+            PrEntity::find()
+                .filter(head_repository_condition(source_repo_id))
+                .filter(exact::is_in(
+                    db.get_database_backend(),
+                    pull_request::Column::HeadBranch,
+                    names,
+                ))
+                .filter(pull_request::Column::State.eq("open"))
+                .all(db)
+                .await
+                .context("db: find PRs for source branches")?,
+        );
+    }
+    Ok(open)
+}
+
 pub(crate) fn open_with_head_query(
     backend: DbBackend,
     source_repo_id: i64,
@@ -494,7 +529,7 @@ pub async fn list_open_with_head_under(
         .collect())
 }
 
-/// Commits asked about in one statement. SQLite binds at most 32766 values.
+/// Commits, or branches, asked about in one statement. SQLite binds at most 32766 values.
 const COMMITS_PER_QUERY: usize = 1000;
 
 /// The merged pull requests of `repo_id` whose merge left their base branch at
@@ -769,6 +804,24 @@ pub async fn list_auto_merge_for_head_commit(
         .context("db: list auto-merge PRs for head commit")
 }
 
+/// Every pull request of the instance whose auto-merge is on and may take place,
+/// as `(id, updated_at)`.
+pub async fn list_waiting_auto_merges(
+    db: &DatabaseConnection,
+) -> Result<Vec<(i64, chrono::DateTime<chrono::Utc>)>> {
+    PrEntity::find()
+        .select_only()
+        .columns([pull_request::Column::Id, pull_request::Column::UpdatedAt])
+        .filter(pull_request::Column::State.eq("open"))
+        .filter(pull_request::Column::AutoMergeEnabled.eq(true))
+        .filter(pull_request::Column::IsDraft.eq(false))
+        .order_by_asc(pull_request::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list the pull requests that wait for auto-merge")
+}
+
 /// Open pull requests whose head is `commit_sha` and that `repo_id` speaks for,
 /// see [`head_or_base_repository_condition`].
 pub async fn list_open_for_head_commit(
@@ -816,6 +869,23 @@ pub async fn clear_auto_merge_attempt(
     db: &DatabaseConnection,
     attempt: &PullRequest,
 ) -> Result<bool> {
+    let by = attempt.auto_merge_enabled_by_id;
+    disarm_auto_merge_attempt(db, attempt, by, "enable_failed").await
+}
+
+/// Disarm a request nobody stands behind any more: whoever made it is disabled
+/// or gone. Different authority is not touched.
+pub async fn call_off_auto_merge(db: &DatabaseConnection, attempt: &PullRequest) -> Result<bool> {
+    disarm_auto_merge_attempt(db, attempt, None, "account_disabled").await
+}
+
+/// `by` and `reason` are what the timeline says about it.
+async fn disarm_auto_merge_attempt(
+    db: &DatabaseConnection,
+    attempt: &PullRequest,
+    by: Option<i64>,
+    reason: &str,
+) -> Result<bool> {
     let transaction = db
         .begin()
         .await
@@ -849,10 +919,10 @@ pub async fn clear_auto_merge_attempt(
             &transaction,
             attempt.repo_id,
             attempt.id,
-            attempt.auto_merge_enabled_by_id,
+            by,
             "auto_merge_disabled",
             None,
-            serde_json::json!({"reason": "enable_failed"}),
+            serde_json::json!({"reason": reason}),
         )
         .await?;
     }

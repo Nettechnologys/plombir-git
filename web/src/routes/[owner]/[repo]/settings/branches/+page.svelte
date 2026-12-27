@@ -14,6 +14,7 @@
   import { createT, formatDate } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -248,11 +249,11 @@
   </div>
 
   {#if success}
-    <div class="success-box">{success}</div>
+    <div class="success-banner" role="status">{success}</div>
   {/if}
 
   {#if error}
-    <div class="error-box">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   <section class="section">
@@ -516,7 +517,7 @@
 
   input {
     padding: 0.65rem 0.75rem;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     background: var(--bg-primary);
     color: var(--text-primary);
@@ -542,23 +543,11 @@
     gap: 0.75rem;
   }
 
-  .success-box,
-  .error-box,
   .empty-state,
   .loading {
     padding: 1rem;
     border-radius: 6px;
     margin-bottom: 1rem;
-  }
-
-  .success-box {
-    background: var(--success-bg, #dcfce7);
-    color: var(--success-text, #166534);
-  }
-
-  .error-box {
-    background: var(--danger-bg, #fee2e2);
-    color: var(--danger-text, #991b1b);
   }
 
   .stored-value-error {
@@ -567,10 +556,10 @@
     justify-content: space-between;
     gap: 1rem;
     padding: 0.75rem;
-    border: 1px solid var(--danger, #dc2626);
+    border: 1px solid var(--danger);
     border-radius: 6px;
-    background: var(--danger-bg, #fee2e2);
-    color: var(--danger-text, #991b1b);
+    background: var(--danger-bg);
+    color: var(--danger-text);
   }
 
   .stored-value-error .btn {
@@ -615,7 +604,7 @@
   }
 
   code {
-    font-family: var(--font-mono, monospace);
+    font-family: var(--font-mono);
     font-size: 0.9rem;
   }
 
@@ -646,9 +635,9 @@
   }
 
   .btn-primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: white;
+    background: var(--fill-accent);
+    border-color: var(--fill-accent);
+    color: var(--on-fill);
   }
 
   .btn-outline {
@@ -657,9 +646,9 @@
   }
 
   .btn-danger {
-    background: var(--danger, #dc2626);
-    border-color: var(--danger, #dc2626);
-    color: white;
+    background: var(--fill-red);
+    border-color: var(--fill-red);
+    color: var(--on-fill);
   }
 
   @media (max-width: 720px) {

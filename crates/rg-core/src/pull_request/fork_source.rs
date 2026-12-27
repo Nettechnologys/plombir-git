@@ -37,7 +37,8 @@ pub(crate) async fn may_publish(
     if !repository.is_private {
         return Ok(true);
     }
-    if user_ops::find_by_id(db, author_id)
+    // A bot's word is its owner's, so this read asks about them too.
+    if user_ops::finalize_standing_credential_owner(db, author_id)
         .await?
         .is_none_or(|user| !user.is_usable())
     {

@@ -12,6 +12,7 @@
   import { branchProtections, repos } from '#lib/api/client.svelte';
   import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { protectedBy } from '#lib/refPattern';
   import { compareHref } from '#lib/pullHeadRef';
   import { createT } from '#lib/i18n';
@@ -199,7 +200,7 @@
         <span class="hint">{t('repo.branches.from_hint')}</span>
       </label>
       {#if createError}
-        <div class="error-banner create-error" role="alert">{createError}</div>
+        <ErrorBanner class="create-error" message={createError} />
       {/if}
       <div class="form-actions">
         <button type="submit" class="btn-primary" disabled={creating || !newName.trim()}>
@@ -213,7 +214,7 @@
   {/if}
 
   {#if error}
-    <div class="error-banner" role="alert">{error}</div>
+    <ErrorBanner message={error} />
   {:else if loading && branches.length === 0}
     <p class="text-secondary">{t('common.loading')}</p>
   {:else if branches.length === 0}
@@ -256,7 +257,7 @@
     <h2 id="delete-branch-title">{t('repo.branches.delete_title')}</h2>
     <p>{t('repo.branches.delete_confirm', { name: pendingDelete })}</p>
     {#if deleteError}
-      <div class="error-banner delete-error" role="alert">{deleteError}</div>
+      <ErrorBanner class="delete-error" message={deleteError} />
     {/if}
     <div class="form-actions">
       <button class="btn-danger confirm-delete" onclick={confirmDelete} disabled={deleting}>
@@ -283,7 +284,7 @@
   .ref-name { display: flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
   .ref-actions { display: flex; align-items: center; gap: 8px; }
   .badge { padding: 1px 6px; border: 1px solid var(--border); border-radius: 10px; font-size: 11px; color: var(--text-secondary); }
-  .btn-primary { padding: 6px 16px; background: var(--accent); color: #fff; border: 1px solid var(--accent); border-radius: var(--radius); font-size: 14px; font-weight: 600; cursor: pointer; }
+  .btn-primary { padding: 6px 16px; background: var(--fill-accent); color: var(--on-fill); border: 1px solid var(--fill-accent); border-radius: var(--radius); font-size: 14px; font-weight: 600; cursor: pointer; }
   .btn-primary:disabled { opacity: 0.5; }
   .btn-secondary { padding: 4px 12px; background: none; color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius); font-size: 13px; cursor: pointer; text-decoration: none; }
   .btn-danger { padding: 4px 12px; background: none; color: var(--red); border: 1px solid var(--red); border-radius: var(--radius); font-size: 13px; cursor: pointer; }

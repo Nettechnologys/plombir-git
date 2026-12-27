@@ -2,17 +2,17 @@
   --bg-primary: #0d1117;
   --bg-secondary: #161b22;
   --bg-tertiary: #21262d;
-  --bg-hover: #30363d;
+  --bg-hover: #272d34;
   --border: #30363d;
   --border-light: #21262d;
   --text-primary: #e6edf3;
-  --text-secondary: #8b949e;
-  --text-muted: #6e7681;
+  --text-secondary: #9ba4ae;
+  --text-muted: #8b949e;
   --accent: #58a6ff;
   --accent-hover: #79c0ff;
   --green: #3fb950;
   --green-dim: #238636;
-  --red: #f85149;
+  --red: #f95f57;
   --red-dim: #da3633;
   --yellow: #d29922;
   --yellow-dim: #9e6a03;
@@ -30,6 +30,43 @@
   --layout-max: min(1280px, calc(100vw - 2 * var(--layout-gutter)));
   --layout-narrow-max: min(980px, calc(100vw - 2 * var(--layout-gutter)));
 
+  /* Every colour of the app is named here, and `contrast.test.ts` measures it:
+     4.5:1 for text on each page surface and on its own tint, 3:1 for the edge
+     of a field and the focus ring, in both themes (WCAG 2.1 AA). Take one of
+     these in a page; the test refuses a colour written out there. */
+
+  /* Under white text: `--accent` and `--green` are colours of text, too light
+     to carry a label. */
+  --on-fill: #fff;
+  --fill-accent: #1f6feb;
+  --fill-accent-hover: #1a60d6;
+  --fill-green: #238636;
+  --fill-green-hover: #1a7f37;
+  --fill-red: #da3633;
+  --fill-red-hover: #b62324;
+  --fill-orange: #a8650a;
+  --fill-orange-hover: #8a5709;
+  --fill-yellow: #9e6a03;
+  /* The edge that tells a field from the page. `--border` only divides. */
+  --control-border: #687078;
+  --focus-ring: var(--accent);
+
+  /* These keep one colour in both themes. */
+  --hero-bg: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
+  --hero-text: #fff;
+  --hero-text-soft: #c9d1d9;
+  --hero-control-bg: rgba(255, 255, 255, 0.1);
+  --hero-control-hover-bg: rgba(255, 255, 255, 0.2);
+  --hero-control-border: rgba(255, 255, 255, 0.5);
+  --hero-focus-ring: #58a6ff;
+  --terminal-bg: #1a1a2e;
+  --terminal-text: #e0e0e0;
+  --mark-bg: #fef08a;
+  --mark-text: #1a1a2e;
+  --qr-bg: #fff;
+  --qr-text: #111;
+  --overlay: rgba(0, 0, 0, 0.6);
+
   /* Dark is the default; the saved light palette overrides native controls. */
   color-scheme: dark;
 
@@ -37,8 +74,8 @@
      used to resolve to nothing, or to a light-theme fallback such as #fee
      behind near-white text (card_770a114fdafe); they are aliases now, and
      `cssTokens.test.ts` keeps every var() a page uses defined. */
-  --accent-rgb: 88, 166, 255;
   --accent-weak: rgba(56, 139, 253, 0.15);
+  --accent-weak-text: var(--accent);
   --border-color: var(--border);
   --card-bg: var(--bg-secondary);
   --color-primary: var(--accent);
@@ -48,7 +85,7 @@
   --text: var(--text-primary);
   --text-tertiary: var(--text-muted);
   --danger: var(--red);
-  --danger-text: var(--red);
+  --danger-text: #fa736b;
   --danger-bg: rgba(248, 81, 73, 0.12);
   --error-bg: rgba(248, 81, 73, 0.12);
   --error-border: var(--red-dim);
@@ -58,12 +95,16 @@
   --warning-bg: rgba(210, 153, 34, 0.12);
   --warning-border: rgba(210, 153, 34, 0.5);
   --warning-text: var(--yellow);
-  --success-bg: rgba(63, 185, 80, 0.15);
-  --success-text: var(--green);
+  --success-bg: rgba(63, 185, 80, 0.12);
+  --success-text: #4bbd5b;
+  --success-border: var(--green-dim);
+  --purple-bg: rgba(188, 140, 255, 0.1);
+  --purple-text: var(--purple);
+  --neutral-bg: rgba(110, 118, 129, 0.15);
   --syntax-keyword: #ff7b72;
   --syntax-string: #a5d6ff;
   --syntax-number: #79c0ff;
-  --syntax-comment: #8b949e;
+  --syntax-comment: #9ba4ae;
   --syntax-title: #d2a8ff;
   --syntax-deletion: #ffa198;
 }
@@ -73,30 +114,44 @@
   --bg-primary: #ffffff;
   --bg-secondary: #f6f8fa;
   --bg-tertiary: #eaeef2;
-  --bg-hover: #e2e7ed;
+  --bg-hover: #e6eaef;
   --border: #d0d7de;
   --border-light: #d8dee4;
   --text-primary: #1f2328;
-  --text-secondary: #59636e;
-  --text-muted: #636c76;
-  --accent: #0969da;
+  --text-secondary: #58626d;
+  --text-muted: #626a74;
+  --accent: #0966d3;
   --accent-hover: #0550ae;
-  --accent-rgb: 9, 105, 218;
   --accent-weak: rgba(9, 105, 218, 0.1);
-  --green: #1a7f37;
+  --accent-weak-text: #085ec1;
+  --fill-accent: #0969da;
+  --fill-accent-hover: #0550ae;
+  --fill-green: #1f883d;
+  --fill-red: #a40e26;
+  --fill-red-hover: #cf222e;
+  --fill-orange: #953800;
+  --fill-orange-hover: #762c00;
+  --fill-yellow: #9a6700;
+  --control-border: #818a94;
+  --green: #197935;
   --green-dim: #1f883d;
-  --red: #cf222e;
+  --red: #cc222d;
   --red-dim: #a40e26;
   --yellow: #7d4e00;
   --yellow-dim: #9a6700;
   --warning-bg: #fff8e6;
   --warning-border: #d4a72c;
-  --purple: #8250df;
+  --purple: #7c4cd5;
   --orange: #953800;
+  --danger-text: #bd202a;
   --danger-bg: rgba(207, 34, 46, 0.08);
   --error-bg: rgba(207, 34, 46, 0.08);
+  --success-text: #177031;
   --success-bg: rgba(26, 127, 55, 0.1);
-  --syntax-keyword: #cf222e;
+  --purple-bg: rgba(130, 80, 223, 0.1);
+  --purple-text: #7346c5;
+  --neutral-bg: rgba(110, 118, 129, 0.1);
+  --syntax-keyword: #c9212d;
   --syntax-string: #0a3069;
   --syntax-number: #0550ae;
   --syntax-comment: #59636e;
@@ -117,6 +172,13 @@ html, body {
   color: var(--text-primary);
   background: var(--bg-primary);
   -webkit-font-smoothing: antialiased;
+}
+
+/* The only focus ring (`focusRing.test.ts`). A component whose container would
+   cut it off, or whose edge it should follow, sets `--focus-offset`. */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: var(--focus-offset, 2px);
 }
 
 a {
@@ -221,11 +283,6 @@ button {
   cursor: pointer;
 }
 
-.btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
 .btn:disabled {
   opacity: 0.6;
   cursor: not-allowed;
@@ -240,14 +297,15 @@ button {
 .btn-lg { min-height: var(--control-height-lg); padding: 8px 16px; font-size: 14px; }
 
 .btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  background: var(--fill-accent);
+  border-color: var(--fill-accent);
+  color: var(--on-fill);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+  background: var(--fill-accent-hover);
+  border-color: var(--fill-accent-hover);
+  color: var(--on-fill);
 }
 
 .btn-outline {
@@ -271,30 +329,21 @@ button {
 }
 
 .btn-danger {
-  background: var(--red-dim);
-  border-color: var(--red-dim);
-  color: #fff;
+  background: var(--fill-red);
+  border-color: var(--fill-red);
+  color: var(--on-fill);
 }
 
 .btn-danger:hover:not(:disabled) {
-  background: var(--red);
-  border-color: var(--red);
-}
-
-.error-banner {
-  background: rgba(248, 81, 73, 0.12);
-  border: 1px solid var(--red-dim);
-  color: var(--red);
-  border-radius: var(--radius);
-  padding: 10px 14px;
-  margin-bottom: 16px;
-  font-size: 13px;
+  background: var(--fill-red-hover);
+  border-color: var(--fill-red-hover);
+  color: var(--on-fill);
 }
 
 .success-banner {
-  background: #f0fdf4;
-  border: 1px solid #bbf7d0;
-  color: #16a34a;
+  background: var(--success-bg);
+  border: 1px solid var(--success-border);
+  color: var(--success-text);
   border-radius: var(--radius);
   padding: 10px 14px;
   margin-bottom: 16px;
@@ -312,6 +361,7 @@ button {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
+  --focus-offset: -2px;
 }
 
 .gh-list-item {
@@ -328,11 +378,15 @@ input, textarea, select {
   font-family: var(--font-sans);
   font-size: 14px;
   background: var(--bg-primary);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius);
   color: var(--text-primary);
   padding: 5px 12px;
-  outline: none;
+  --focus-offset: -1px;
+}
+
+input[type='checkbox'], input[type='radio'], input[type='range'] {
+  --focus-offset: 2px;
 }
 
 /* Only single-line text controls share a height. Native checkboxes, radios,
@@ -341,11 +395,6 @@ input, textarea, select {
   height: var(--control-height);
   min-height: var(--control-height);
   line-height: 1.25;
-}
-
-input:focus, textarea:focus, select:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.15);
 }
 
 /* Scrollbar */

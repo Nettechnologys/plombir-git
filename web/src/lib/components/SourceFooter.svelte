@@ -34,8 +34,8 @@
     gap: 0.5rem;
     padding: 0.75rem 1rem;
     font-size: 0.8rem;
-    color: var(--text-secondary, #656d76);
-    border-top: 1px solid var(--border, #d0d7de);
+    color: var(--text-secondary);
+    border-top: 1px solid var(--border);
   }
 
   .source-footer a {
@@ -43,7 +43,7 @@
   }
 
   .source-footer a:hover {
-    color: var(--text-primary, #1f2328);
+    color: var(--text-primary);
   }
 
   .source-footer code {

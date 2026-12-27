@@ -99,7 +99,7 @@ fn token_row(raw: &str, new: NewAccessToken) -> (access_token::ActiveModel, Vec<
         name: Set(new.name),
         token_hash: Set(rg_db::token_digest(raw)),
         scopes: Set(new.scopes),
-        expires_at: Set(new.expires_at),
+        expires_at: Set(new.expires_at.map(Into::into)),
         last_used_at: Set(None),
         created_at: Set(Utc::now()),
         repo_restricted: Set(new.repository_ids.is_some()),
@@ -206,6 +206,14 @@ pub fn agent_run_token_row(
         allow_git: true,
         agent_run_attempt_id: Some(grant.attempt_id),
     })
+}
+
+/// Whether `token` belongs to an agent run on a server that runs none
+/// (`agents_enabled`, `[agents] enabled`). Such a token opens nothing, from the
+/// first request after the restart that switched agents off: recovery revokes
+/// it, but only once it has come to its run ([`crate::agent::run::recover`]).
+pub fn is_switched_off(token: &access_token::Model, agents_enabled: bool) -> bool {
+    !agents_enabled && token.agent_run_attempt_id.is_some()
 }
 
 /// Delete the token of agent run attempt `attempt_id`; `false` when it had

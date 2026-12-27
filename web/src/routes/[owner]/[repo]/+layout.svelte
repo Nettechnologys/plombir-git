@@ -4,6 +4,7 @@
   import { repos, ApiError } from '#lib/api/client.svelte';
   import { getUser, isAuthReady } from '#lib/stores/auth.svelte';
   import { createT } from '#lib/i18n';
+  import { queryBesideList } from '#lib/utils/listAddress';
   import PageError from '#lib/components/PageError.svelte';
 
   let { children }: { children: Snippet } = $props();
@@ -11,7 +12,7 @@
   const owner = $derived(page.params.owner!);
   const repo = $derived(page.params.repo!);
   const identity = $derived(JSON.stringify([
-    owner, repo, page.url.pathname, page.url.search, getUser()?.id ?? null, isAuthReady(),
+    owner, repo, page.url.pathname, queryBesideList(page.url), getUser()?.id ?? null, isAuthReady(),
   ]));
   let result = $state<{ identity: string; status: number } | null>(null);
   let attempt = $state(0);

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import NotificationsPage from '../../routes/notifications/+page.svelte';
 import { fetchUser, logout } from '../stores/auth.svelte';
+import { setTestPage } from '../test/app';
 import {
 	auth,
 	connectNotificationWebSocket,
@@ -49,6 +50,7 @@ let rendered: RenderedComponent | undefined;
 
 beforeEach(async () => {
 	resetTestClient();
+	setTestPage('/notifications', {});
 	auth.me.mockResolvedValue({
 		id: 1,
 		username: 'alice',
@@ -81,8 +83,8 @@ describe('notification async state ownership', () => {
 
 		rendered = await renderComponent(NotificationsPage);
 		await check(element(rendered.container, 'input[type="checkbox"]'), true);
-		expect(notifications.list).toHaveBeenNthCalledWith(1, 1, false);
-		expect(notifications.list).toHaveBeenNthCalledWith(2, 1, true);
+		expect(notifications.list).toHaveBeenNthCalledWith(1, 1, false, 1);
+		expect(notifications.list).toHaveBeenNthCalledWith(2, 1, true, 1);
 
 		currentList.resolve(list(notification(2, 'current unread', false)));
 		await settle();

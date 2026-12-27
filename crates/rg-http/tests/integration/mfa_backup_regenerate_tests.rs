@@ -156,6 +156,57 @@ async fn redeem(base: &str, username: &str, code: &str) -> u16 {
         .as_u16()
 }
 
+/// The first step of a sign-in is worth nothing once what it proved is gone: an
+/// administrator who replaces the password ends the sessions of the account, and
+/// a sign-in half way to one with them (card_108f6865e91b).
+#[tokio::test]
+async fn a_sign_in_begun_before_the_password_was_replaced_is_not_finished() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let username = "half_way_in";
+    let (token, user_id) = register_full(&base, username, "half_way_in@example.com").await;
+    let codes = enrol(&base, &token).await;
+    let verify = |challenge: String, code: String| {
+        let base = base.clone();
+        async move {
+            reqwest::Client::new()
+                .post(format!("{base}/api/v1/users/mfa/verify"))
+                .header(reqwest::header::COOKIE, challenge)
+                .json(&serde_json::json!({ "username": username, "code": code, "backup": true }))
+                .send()
+                .await
+                .expect("verify request")
+                .status()
+                .as_u16()
+        }
+    };
+
+    // One nothing happened to goes through.
+    let undisturbed = primary_factor(&base, username).await;
+    assert_eq!(verify(undisturbed, codes[0].clone()).await, 200);
+
+    // Somebody signed out everywhere: the same end of every session.
+    let before_logout = primary_factor(&base, username).await;
+    rg_db::ops::user_ops::invalidate_sessions(&db, user_id)
+        .await
+        .expect("end the sessions");
+    let after_logout = verify(before_logout, codes[1].clone()).await;
+
+    let before_reset = primary_factor(&base, username).await;
+    let hash = rg_core::auth::password::hash_password("Tm5&vKcd")
+        .await
+        .expect("hash");
+    rg_db::ops::user_ops::set_password_by_administrator(&db, user_id, &hash)
+        .await
+        .expect("the administrator's reset")
+        .expect("the account");
+    let after_reset = verify(before_reset, codes[2].clone()).await;
+    assert_eq!(
+        (after_logout, after_reset),
+        (401, 401),
+        "a sign-in begun before (the sessions were ended, the password was replaced) was finished"
+    );
+}
+
 #[tokio::test]
 async fn regenerating_backup_codes_rotates_the_live_set() {
     let (base, db) = spawn_test_app_with_db().await;

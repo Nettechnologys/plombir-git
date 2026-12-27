@@ -7,6 +7,7 @@ use sea_orm::*;
 
 use crate::entities::repository;
 use crate::entities::runner::{ActiveModel, Column, Entity as RunnerEntity, Model as Runner};
+use crate::ops::pipeline_ops::{self, EndedJob, RunnerGoes, RunnerJob};
 use crate::token_digest;
 
 /// Register a new runner.
@@ -105,8 +106,13 @@ async fn register_runner_once(
 ///
 /// Runner authentication refreshes this on `/heartbeat`, which the external
 /// runner calls every 30 seconds while a job is executing, and on any other
-/// authenticated request once the stored value is 15 seconds old. The job timestamp is part of the same fact: committing only the
-/// runner half would let the job watchdog reclaim healthy work.
+/// authenticated request once the stored value is 15 seconds old. The job
+/// timestamp is part of the same fact: committing only the runner half would let
+/// the job watchdog reclaim healthy work.
+///
+/// This is the heartbeat of a runner that does not say what it holds. It runs one
+/// job at a time, so the job is the one it started last. An earlier one that is
+/// still `running` has ended without this server hearing of it.
 ///
 /// The jobs are written before the runner, by id: that is the order every
 /// transaction that ends or takes back a runner's work locks them in (the order
@@ -115,9 +121,13 @@ pub async fn update_heartbeat(db: &DatabaseConnection, runner_id: i64) -> Result
     // Read ahead of the transaction, whose first statement writes. A job
     // started or ended in between is one the next heartbeat finds, or none that
     // `touch_held_jobs` touches.
-    let running = crate::ops::pipeline_ops::open_jobs_of_runner(db, runner_id, None).await?;
-    let held = running.iter().map(|job| (job.id, None)).collect::<Vec<_>>();
-    update_heartbeat_of_held_jobs(db, runner_id, &held).await
+    let open = crate::ops::pipeline_ops::open_jobs_of_runner(db, runner_id, None).await?;
+    let held = open
+        .iter()
+        .filter(|job| job.status == "running")
+        .max_by_key(|job| (job.started_at, job.id))
+        .map(|job| (job.id, None));
+    update_heartbeat_of_held_jobs(db, runner_id, held.as_slice()).await
 }
 
 /// [`update_heartbeat`] for a runner that says which jobs it holds, as
@@ -155,19 +165,22 @@ async fn heartbeat_once(
     Ok(())
 }
 
-/// Update runner status.
-pub async fn update_status(db: &impl ConnectionTrait, runner_id: i64, status: &str) -> Result<()> {
-    let now = Utc::now().naive_utc();
-
-    RunnerEntity::update_many()
-        .col_expr(Column::Status, Expr::value(status.to_string()))
-        .col_expr(Column::UpdatedAt, Expr::value(now))
+/// Mark a runner that starts a job `busy`, in the transaction that starts it and
+/// after the job's row is locked. Whether it is still there to start one: a runner
+/// that was removed or stopped meanwhile stays so, and must not run the job.
+pub(crate) async fn mark_starting_runner_busy(
+    tx: &DatabaseTransaction,
+    runner_id: i64,
+) -> Result<bool> {
+    let marked = RunnerEntity::update_many()
+        .col_expr(Column::Status, Expr::value("busy".to_string()))
+        .col_expr(Column::UpdatedAt, Expr::value(Utc::now().naive_utc()))
         .filter(Column::Id.eq(runner_id))
-        .exec(db)
+        .filter(Column::Status.ne("offline"))
+        .exec(tx)
         .await
-        .context("db: update runner status")?;
-
-    Ok(())
+        .context("db: mark a runner that starts a job busy")?;
+    Ok(marked.rows_affected > 0)
 }
 
 /// Mark a runner that is polling for work `online`, when it was `offline`.
@@ -190,12 +203,122 @@ pub async fn mark_polling_runner_online(db: &DatabaseConnection, runner_id: i64)
     Ok(())
 }
 
-/// Mark a runner whose last running job was ended without it `online` again: no
-/// finish of that job will.
-pub(crate) async fn mark_busy_runner_online(
-    db: &impl ConnectionTrait,
-    runner_id: i64,
-) -> Result<()> {
+/// Lock the row of a runner that may be given a job: one that is there and was not
+/// stopped. Whether it is.
+pub(crate) async fn lock_live_runner(tx: &DatabaseTransaction, runner_id: i64) -> Result<bool> {
+    let runner = RunnerEntity::find_by_id(runner_id)
+        .filter(Column::Status.ne("offline"))
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .context("db: lock the runner a job is given to")?;
+    Ok(runner.is_some())
+}
+
+/// How the row of a runner goes.
+#[derive(Clone, Copy)]
+pub(crate) enum RowGoes {
+    Offline,
+    Deleted,
+}
+
+/// What became of the rows of runners that go.
+#[must_use = "a transaction that found another job has to be rolled back"]
+pub(crate) enum RowsGone {
+    Gone,
+    /// One of them has no row.
+    NoSuchRunner,
+    /// One of them took a job that `work` does not have.
+    TookAnother,
+}
+
+/// Mark these runners `offline` or delete their rows, and look at their jobs once
+/// more: the caller has settled `work`, and a runner may have taken another job
+/// until this write. The transaction is one of [`begin_reading_committed`], run by
+/// [`until_all_seen`].
+///
+/// Nothing else ends a runner: `runner_row_writer_guard` in `rg-http` looks for a
+/// second place.
+pub(crate) async fn runners_go(
+    tx: &DatabaseTransaction,
+    runners: &[i64],
+    goes: RowGoes,
+    work: &[RunnerJob],
+) -> Result<RowsGone> {
+    for &runner_id in runners {
+        let rows = match goes {
+            RowGoes::Offline => {
+                RunnerEntity::update_many()
+                    .col_expr(Column::Status, Expr::value("offline".to_string()))
+                    .col_expr(Column::UpdatedAt, Expr::value(Utc::now().naive_utc()))
+                    .filter(Column::Id.eq(runner_id))
+                    .exec(tx)
+                    .await
+                    .context("db: mark a runner offline")?
+                    .rows_affected
+            }
+            RowGoes::Deleted => {
+                RunnerEntity::delete_by_id(runner_id)
+                    .exec(tx)
+                    .await
+                    .context("db: delete a runner")?
+                    .rows_affected
+            }
+        };
+        if rows == 0 {
+            return Ok(RowsGone::NoSuchRunner);
+        }
+        if !pipeline_ops::took_no_more(tx, runner_id, work).await? {
+            return Ok(RowsGone::TookAnother);
+        }
+    }
+    Ok(RowsGone::Gone)
+}
+
+/// What came of one try to end a runner's part in its jobs.
+pub(crate) enum Try<T> {
+    Went(T),
+    /// It took another job after its jobs were read, and nothing was written.
+    TookAnother,
+}
+
+/// How many times the jobs of a runner that goes are read again because it took
+/// another one meanwhile. A runner holds one job at a time, so the second time is
+/// rare already.
+const TRIES_TO_GO: usize = 10;
+
+/// Run the transaction `once` until it has seen every job of the runner.
+pub(crate) async fn until_all_seen<T, F, Fut>(what: &str, mut once: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Try<T>>>,
+{
+    for _ in 0..TRIES_TO_GO {
+        if let Try::Went(outcome) = crate::contention::retry_transaction(what, &mut once).await? {
+            return Ok(outcome);
+        }
+    }
+    anyhow::bail!("db: {what}: the runner took another job each of {TRIES_TO_GO} times")
+}
+
+/// A transaction whose every read sees what is committed by then: the last look
+/// at a runner's jobs comes after waiting for its row, and an older snapshot,
+/// which MySQL reads from by default, would not show the job it waited for.
+pub(crate) async fn begin_reading_committed(
+    db: &DatabaseConnection,
+) -> Result<DatabaseTransaction> {
+    let isolation = match db.get_database_backend() {
+        DatabaseBackend::Sqlite => None,
+        DatabaseBackend::Postgres | DatabaseBackend::MySql => Some(IsolationLevel::ReadCommitted),
+    };
+    db.begin_with_config(isolation, None)
+        .await
+        .context("db: begin the end of a runner's work")
+}
+
+/// Mark a runner whose last running job was ended without it, or which asks for
+/// work without it, `online` again: no finish of that job will.
+pub async fn mark_busy_runner_online(db: &impl ConnectionTrait, runner_id: i64) -> Result<()> {
     RunnerEntity::update_many()
         .col_expr(Column::Status, Expr::value("online".to_string()))
         .col_expr(Column::UpdatedAt, Expr::value(Utc::now().naive_utc()))
@@ -225,31 +348,41 @@ pub(crate) async fn mark_busy_runner_online(
 ///
 /// Returns how many jobs were handed back to the queue.
 pub async fn retire_unreachable_runner(db: &DatabaseConnection, runner_id: i64) -> Result<u64> {
-    crate::contention::retry_transaction("retire an unreachable runner", || {
+    until_all_seen("retire an unreachable runner", || {
         retire_once(db, runner_id)
     })
     .await
 }
 
-async fn retire_once(db: &DatabaseConnection, runner_id: i64) -> Result<u64> {
-    let txn = db
-        .begin()
-        .await
-        .context("db: begin offline runner retirement")?;
+async fn retire_once(db: &DatabaseConnection, runner_id: i64) -> Result<Try<u64>> {
+    let work = pipeline_ops::work_of_runners(db, &[runner_id]).await?;
+    let txn = begin_reading_committed(db).await?;
 
-    let released =
-        crate::ops::pipeline_ops::release_unreachable_runner_jobs(&txn, runner_id).await?;
-    update_status(&txn, runner_id, "offline").await?;
+    let released = pipeline_ops::release_unreachable_runner_jobs(&txn, &work).await?;
+    // One that was removed meanwhile left no job behind.
+    if let RowsGone::TookAnother = runners_go(&txn, &[runner_id], RowGoes::Offline, &work).await? {
+        return try_again(txn).await;
+    }
 
     txn.commit()
         .await
         .context("db: commit offline runner retirement")?;
-    Ok(released)
+    Ok(Try::Went(released))
 }
 
-/// Take a runner that is stopping on purpose out of rotation without
-/// forgetting it: hand its in-flight jobs back to the pool and mark it
-/// `offline`, both or neither.
+/// Undo a try that found a job it had not read.
+pub(crate) async fn try_again<T>(txn: DatabaseTransaction) -> Result<Try<T>> {
+    txn.rollback()
+        .await
+        .context("db: roll back the end of a runner that took another job")?;
+    Ok(Try::TookAnother)
+}
+
+/// Take a runner that is stopping on purpose, and does not say which jobs it
+/// holds, out of rotation without forgetting it: hand the jobs it never started
+/// back to the queue, end the ones it did
+/// ([`take_back_runner_jobs`](crate::ops::pipeline_ops::take_back_runner_jobs)),
+/// and mark it `offline`, all or nothing.
 ///
 /// This is what `POST /runners/{id}/deregister` does, and deliberately *not*
 /// what [`deregister_runner`] does. A runner calls that route on every
@@ -261,57 +394,52 @@ async fn retire_once(db: &DatabaseConnection, runner_id: i64) -> Result<u64> {
 /// keep their registration across a stop for the same reason; only an explicit
 /// removal — here `DELETE /admin/runners/{id}` — revokes it.
 ///
-/// Returns `false` when no runner row matched, and rolls the reset back rather
-/// than leaving jobs reset in the name of a runner that was not there.
-pub async fn stop_runner(db: &DatabaseConnection, runner_id: i64) -> Result<bool> {
-    crate::contention::retry_transaction("stop a runner", || stop_once(db, runner_id, None)).await
+/// Returns the jobs that ended, or `None` when no runner row matched, and then
+/// nothing is written about its jobs either.
+pub async fn stop_runner(db: &DatabaseConnection, runner_id: i64) -> Result<Option<Vec<EndedJob>>> {
+    until_all_seen("stop a runner", || stop_once(db, runner_id, None)).await
 }
 
 /// [`stop_runner`] for a runner that says which jobs it holds, as
-/// `(id, attempt)`: only those go back to the pool, with the ones it never
-/// started ([`hand_back_held_jobs`](crate::ops::pipeline_ops::hand_back_held_jobs)).
+/// `(id, attempt)`: those go back to the queue, with the ones it never started,
+/// and none ends ([`hand_back_held_jobs`](crate::ops::pipeline_ops::hand_back_held_jobs)).
+/// Whether there was such a runner.
 pub async fn stop_runner_holding(
     db: &DatabaseConnection,
     runner_id: i64,
     held: &[(i64, Option<i64>)],
 ) -> Result<bool> {
-    crate::contention::retry_transaction("stop a runner", || stop_once(db, runner_id, Some(held)))
-        .await
+    let stopped = until_all_seen("stop a runner", || stop_once(db, runner_id, Some(held))).await?;
+    Ok(stopped.is_some())
 }
 
 async fn stop_once(
     db: &DatabaseConnection,
     runner_id: i64,
     held: Option<&[(i64, Option<i64>)]>,
-) -> Result<bool> {
-    let txn = db.begin().await.context("db: begin runner stop")?;
+) -> Result<Try<Option<Vec<EndedJob>>>> {
+    let work = pipeline_ops::work_of_runners(db, &[runner_id]).await?;
+    let txn = begin_reading_committed(db).await?;
 
-    match held {
+    let ended = match held {
         Some(held) => {
-            crate::ops::pipeline_ops::hand_back_held_jobs(&txn, runner_id, held).await?;
+            pipeline_ops::hand_back_held_jobs(&txn, &work, held).await?;
+            Vec::new()
         }
-        None => {
-            crate::ops::pipeline_ops::reset_runner_jobs(&txn, runner_id).await?;
+        None => pipeline_ops::take_back_runner_jobs(&txn, &work, RunnerGoes::Stopped).await?,
+    };
+
+    match runners_go(&txn, &[runner_id], RowGoes::Offline, &work).await? {
+        RowsGone::Gone => {}
+        RowsGone::NoSuchRunner => {
+            txn.rollback().await.context("db: rollback runner stop")?;
+            return Ok(Try::Went(None));
         }
-    }
-
-    let stopped = RunnerEntity::update_many()
-        .col_expr(Column::Status, Expr::value("offline".to_string()))
-        .col_expr(Column::UpdatedAt, Expr::value(Utc::now().naive_utc()))
-        .filter(Column::Id.eq(runner_id))
-        .exec(&txn)
-        .await
-        .context("db: mark stopping runner offline")?
-        .rows_affected
-        > 0;
-
-    if !stopped {
-        txn.rollback().await.context("db: rollback runner stop")?;
-        return Ok(false);
+        RowsGone::TookAnother => return try_again(txn).await,
     }
 
     txn.commit().await.context("db: commit runner stop")?;
-    Ok(true)
+    Ok(Try::Went(Some(ended)))
 }
 
 /// Find a runner by ID.
@@ -358,47 +486,47 @@ pub async fn list_for_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<
         .context("db: list repository runners")
 }
 
-/// Deregister a runner: hand its in-flight jobs back to the pool and delete the
-/// runner row, as one transaction.
+/// Deregister a runner: hand the jobs it never started back to the queue, end
+/// the ones it did ([`take_back_runner_jobs`](crate::ops::pipeline_ops::take_back_runner_jobs)),
+/// and delete the runner row, as one transaction.
 ///
-/// The two writes are not independent. `pipeline_jobs.runner_id` points at the
-/// row being deleted, so committing the delete without the reset strands every
+/// The writes are not independent. `pipeline_jobs.runner_id` points at the row
+/// being deleted, so committing the delete alone strands every
 /// `assigned`/`running` job on a runner that no longer exists — the scheduler
 /// hands those jobs to nobody, and only the watchdog's stuck-job sweep
-/// eventually notices. Committing the reset without the delete is the harmless
-/// half, but a caller that did the two separately had no way to tell which half
-/// it got. Inside one transaction there is no half: either the pool got the
-/// jobs back and the runner is gone, or nothing changed and the error says so.
+/// eventually notices. Settling the jobs alone ends the work of a runner that is
+/// still there. Inside one transaction there is no half: either the jobs are
+/// settled and the runner is gone, or nothing changed and the error says so.
 ///
-/// Returns `false` when no runner row matched — the caller's 404 — and rolls
-/// the reset back rather than leaving jobs reset in the name of a runner that
-/// was not there to deregister.
-///
-/// The jobs are read before anything is written, a shape SQLite refuses while
-/// anyone else writes (see `crate::contention`), so the transaction is re-run.
-pub async fn deregister_runner(db: &DatabaseConnection, runner_id: i64) -> Result<bool> {
-    crate::contention::retry_transaction("deregister a runner", || {
+/// Returns the jobs that ended, or `None` when no runner row matched — the
+/// caller's 404 — and then nothing is written about its jobs either.
+pub async fn deregister_runner(
+    db: &DatabaseConnection,
+    runner_id: i64,
+) -> Result<Option<Vec<EndedJob>>> {
+    until_all_seen("deregister a runner", || {
         deregister_runner_once(db, runner_id)
     })
     .await
 }
 
-async fn deregister_runner_once(db: &DatabaseConnection, runner_id: i64) -> Result<bool> {
-    let txn = db.begin().await.context("db: begin transaction")?;
+async fn deregister_runner_once(
+    db: &DatabaseConnection,
+    runner_id: i64,
+) -> Result<Try<Option<Vec<EndedJob>>>> {
+    let work = pipeline_ops::work_of_runners(db, &[runner_id]).await?;
+    let txn = begin_reading_committed(db).await?;
 
-    crate::ops::pipeline_ops::reset_runner_jobs(&txn, runner_id).await?;
+    let ended = pipeline_ops::take_back_runner_jobs(&txn, &work, RunnerGoes::Removed).await?;
     let before = RunnerEntity::find_by_id(runner_id).one(&txn).await?;
 
-    let deleted = RunnerEntity::delete_by_id(runner_id)
-        .exec(&txn)
-        .await
-        .context("db: delete runner")?
-        .rows_affected
-        > 0;
-
-    if !deleted {
-        txn.rollback().await.context("db: rollback transaction")?;
-        return Ok(false);
+    match runners_go(&txn, &[runner_id], RowGoes::Deleted, &work).await? {
+        RowsGone::Gone => {}
+        RowsGone::NoSuchRunner => {
+            txn.rollback().await.context("db: rollback transaction")?;
+            return Ok(Try::Went(None));
+        }
+        RowsGone::TookAnother => return try_again(txn).await,
     }
     if let Some(before) = before {
         record_credential(
@@ -410,7 +538,7 @@ async fn deregister_runner_once(db: &DatabaseConnection, runner_id: i64) -> Resu
     }
 
     txn.commit().await.context("db: commit transaction")?;
-    Ok(true)
+    Ok(Try::Went(Some(ended)))
 }
 
 async fn record_credential(

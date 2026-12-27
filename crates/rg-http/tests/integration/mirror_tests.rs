@@ -552,7 +552,15 @@ async fn a_sync_reports_a_credential_it_cannot_decrypt() {
         .expect("request");
     assert_eq!(resp.status(), 200, "the sync trigger itself must not fail");
 
-    let mirror = get_mirror(&client, &url, &token).await;
+    // The answer does not wait for the pass.
+    let mut mirror = get_mirror(&client, &url, &token).await;
+    for _ in 0..200 {
+        if mirror["status"] == "error" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        mirror = get_mirror(&client, &url, &token).await;
+    }
     assert_eq!(
         mirror["status"], "error",
         "an unusable credential left the mirror looking healthy: {mirror}"
@@ -1020,12 +1028,24 @@ async fn sync_now_refuses_a_switched_off_mirror_instead_of_reporting_success() {
         body["status"], "sync_triggered",
         "the successful routed reply lost its manual-sync contract: {body}"
     );
-    let retried = rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id)
-        .await
-        .expect("query")
-        .expect("the mirror row");
+    // The answer does not wait for the pass.
+    let mut retried = None;
+    for _ in 0..200 {
+        let row = rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id)
+            .await
+            .expect("query")
+            .expect("the mirror row");
+        let ran = row.last_sync_at.is_some();
+        retried = Some(row);
+        if ran {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert!(
-        retried.last_sync_at.is_some(),
+        retried
+            .as_ref()
+            .is_some_and(|row| row.last_sync_at.is_some()),
         "the manual retry answered 200 without running: {retried:?}"
     );
 }

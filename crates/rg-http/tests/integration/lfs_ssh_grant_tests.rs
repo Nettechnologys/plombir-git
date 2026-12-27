@@ -330,6 +330,144 @@ async fn a_grant_is_re_gated_at_the_batch_against_current_repository_access() {
     assert_eq!(refused.status(), 404);
 }
 
+/// The address a deploy key was given for an LFS object outlives the account the
+/// personal repository belongs to by hours, unless it is asked about
+/// (card_82e3cceb8c8e).
+#[tokio::test]
+async fn a_deploy_key_grant_stops_with_the_owner_of_a_personal_repository() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let (owner_token, owner_id) =
+        register_full(&base, "ssh_lfs_owner", "ssh_lfs_owner@example.com").await;
+    crate::common::standby_administrator(&db).await;
+    let repo_id = create_repo(&base, &owner_token, "deployed", true).await;
+    let content = b"fetched by CI with a deploy key";
+    let oid = store_object(&base, "ssh_lfs_owner", "deployed", &owner_token, content).await;
+    let key_id = add_deploy_key(&db, repo_id, true).await;
+    let ask = || async {
+        batch(
+            &base,
+            "ssh_lfs_owner",
+            "deployed",
+            Some(&grant(
+                LfsActionKind::Download,
+                repo_id,
+                LfsActor::DeployKey { key_id },
+            )),
+            "download",
+            &oid,
+            content.len(),
+        )
+        .await
+    };
+    let issued = ask().await;
+    assert_eq!(issued.status(), 200, "baseline: the owner stands");
+    let href = download_href(&issued.json::<serde_json::Value>().await.unwrap());
+    let fetch = || async { reqwest::get(&href).await.unwrap().status() };
+    assert_eq!(fetch().await, 200, "baseline: the owner stands");
+
+    for (active, expected) in [(false, 401), (true, 200)] {
+        rg_db::ops::user_ops::update_by_id(&db, owner_id, None, None, None, Some(active))
+            .await
+            .unwrap();
+        assert_eq!(
+            (ask().await.status().as_u16(), fetch().await.as_u16()),
+            (expected, expected),
+            "a new address and one given before, with the owner active: {active}"
+        );
+    }
+}
+
+/// The same for an address to upload to. The repository of an organization is
+/// nobody's in particular: its keys go on when whoever made it is disabled.
+#[tokio::test]
+async fn an_upload_address_of_a_deploy_key_stops_with_the_owner_only_in_a_personal_repository() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let (owner_token, owner_id) =
+        register_full(&base, "ssh_lfs_owner", "ssh_lfs_owner@example.com").await;
+    crate::common::standby_administrator(&db).await;
+    let http = reqwest::Client::new();
+    let organization = http
+        .post(format!("{base}/api/v1/orgs"))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({"name": "ssh-lfs-guild", "visibility": "public"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(organization.status(), 201);
+    let personal = create_repo(&base, &owner_token, "deployed", true).await;
+    let shared = http
+        .post(format!("{base}/api/v1/repos"))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({"name": "deployed", "is_private": true, "org": "ssh-lfs-guild"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shared.status(), 201);
+    let shared = shared.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let content = b"built by CI with a deploy key";
+    let oid = hex::encode(Sha256::digest(content));
+    let mut addresses = Vec::new();
+    for (owner, repo_id) in [("ssh_lfs_owner", personal), ("ssh-lfs-guild", shared)] {
+        let key_id = add_deploy_key(&db, repo_id, false).await;
+        let issued = batch(
+            &base,
+            owner,
+            "deployed",
+            Some(&grant(
+                LfsActionKind::Upload,
+                repo_id,
+                LfsActor::DeployKey { key_id },
+            )),
+            "upload",
+            &oid,
+            content.len(),
+        )
+        .await;
+        assert_eq!(issued.status(), 200, "baseline: the owner stands");
+        let issued = issued.json::<serde_json::Value>().await.unwrap();
+        addresses.push(
+            issued["objects"][0]["actions"]["upload"]["href"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let put = |address: String| {
+        let http = http.clone();
+        async move {
+            let sent = http.put(address).body(content.to_vec()).send().await;
+            sent.unwrap().status().as_u16()
+        }
+    };
+    let owner_is = |active: bool| {
+        rg_db::ops::user_ops::update_by_id(&db, owner_id, None, None, None, Some(active))
+    };
+
+    owner_is(false).await.unwrap();
+    assert_eq!(
+        (
+            put(addresses[0].clone()).await,
+            put(addresses[1].clone()).await
+        ),
+        (401, 200),
+        "the personal repository, and the organization's"
+    );
+    // The batch request has made a row for the object already; the bytes are
+    // what an upload adds.
+    let has_bytes = |repo_id: i64| rg_db::ops::lfs_object_ops::has_uploaded(&db, repo_id);
+    assert!(
+        !has_bytes(personal).await.unwrap(),
+        "a refused upload left its bytes behind"
+    );
+    assert!(has_bytes(shared).await.unwrap());
+
+    owner_is(true).await.unwrap();
+    assert_eq!(put(addresses[0].clone()).await, 200, "the owner is back");
+}
+
 #[tokio::test]
 async fn a_deploy_key_grant_reads_its_repository_and_writes_only_when_not_read_only() {
     let (base, db) = spawn_test_app_with_db().await;

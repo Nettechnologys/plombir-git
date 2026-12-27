@@ -2487,15 +2487,10 @@ fn repository_filesystem_directories(
             hint: crate::platform::fs::REPO_ROOT_HINT,
         },
     ];
-    directories.extend(job_ids.iter().map(|job_id| {
-        RepositoryFilesystemDirectory {
-            live: repo_root
-                .join("_artifacts")
-                .join("jobs")
-                .join(job_id.to_string()),
-            kind: "legacy CI artifact directory",
-            hint: crate::platform::fs::BLOB_STORAGE_HINT,
-        }
+    directories.extend(job_ids.iter().map(|job_id| RepositoryFilesystemDirectory {
+        live: crate::artifact::staging_directory(repo_root, *job_id),
+        kind: "legacy CI artifact directory",
+        hint: crate::platform::fs::BLOB_STORAGE_HINT,
     }));
     directories.extend(
         legacy_package_files
@@ -2848,12 +2843,13 @@ fn mirror_sync_in_flight() -> anyhow::Error {
 /// same rule: staged before the row is touched, restored if the row will not
 /// move, discarded only afterwards.
 ///
-/// All of it runs under the repository's [`operation_lock`], and a repository
-/// that somebody else is moving or deleting is refused as a conflict.
+/// All of it runs under the repository's [`operation_lock`] and that of its
+/// mirror's clone. A repository that somebody else is moving or deleting is
+/// refused as a conflict, and so is one whose mirror is being synced.
 ///
-/// The audit log hears nothing of it: this is for the deletion of an account or
-/// an organization, whose own line says what went. What a person asked for goes
-/// through [`delete_repo_with_audit`].
+/// The audit log hears nothing of it, which suits a test and nobody else. The
+/// server deletes through [`delete_repo_with_audit`], also when the repository
+/// goes with its account or organization.
 pub async fn delete_repo(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -2861,16 +2857,7 @@ pub async fn delete_repo(
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     repo: &rg_db::entities::repository::Model,
 ) -> Result<()> {
-    let lock = operation_lock::take(repo_root, Subject::Repository(repo.id)).await?;
-    lock.scope(delete_locked_repository(
-        db,
-        repo_root,
-        blob_storage,
-        oci_storage,
-        repo,
-        None,
-    ))
-    .await
+    delete_under_locks(db, repo_root, blob_storage, oci_storage, repo, None).await
 }
 
 /// [`delete_repo`], with `audit` as the line about it in the audit log.
@@ -2887,15 +2874,34 @@ pub async fn delete_repo_with_audit(
     repo: &rg_db::entities::repository::Model,
     audit: &AuditEvent,
 ) -> Result<()> {
+    delete_under_locks(db, repo_root, blob_storage, oci_storage, repo, Some(audit)).await
+}
+
+async fn delete_under_locks(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    repo: &rg_db::entities::repository::Model,
+    audit: Option<&AuditEvent>,
+) -> Result<()> {
     let lock = operation_lock::take(repo_root, Subject::Repository(repo.id)).await?;
-    lock.scope(delete_locked_repository(
-        db,
-        repo_root,
-        blob_storage,
-        oci_storage,
-        repo,
-        Some(audit),
-    ))
+    lock.scope(async {
+        // The lease `ensure_repository_deletion_is_quiescent` asks for is given
+        // away once its server is dead. A git of that server can still be at work.
+        let clone =
+            crate::mirror::service::take_clone(repo_root, repo.id, mirror_sync_in_flight).await?;
+        clone
+            .scope(delete_locked_repository(
+                db,
+                repo_root,
+                blob_storage,
+                oci_storage,
+                repo,
+                audit,
+            ))
+            .await
+    })
     .await
 }
 
@@ -2909,7 +2915,7 @@ async fn delete_locked_repository(
 ) -> Result<()> {
     // What an earlier operation left aside is brought home first, so that it is
     // deleted along.
-    deletion_recovery::settle_before(blob_storage, db, asked_for.id).await?;
+    deletion_recovery::settle_before(repo_root, blob_storage, db, asked_for.id).await?;
 
     // The caller read the row before the lock was taken, and a move may have
     // finished in between.
@@ -3525,6 +3531,9 @@ pub async fn fork_repo(
         // the source by the time it is copied, was removed in between.
         let stored_before_clone =
             crate::lfs::hold::SeenObjects::stored_by(db, source_repo.id).await?;
+        // Nobody deletes from the source what the clone has yet to read. Waited for
+        // before the fork is announced: who waits too long has begun nothing.
+        let source_objects = super::objects::keep(repo_root, source_repo.id).await?;
         crate::deletion_recovery::open_repository_creation(
             &creation_journal,
             &creation_id,
@@ -3541,7 +3550,7 @@ pub async fn fork_repo(
         let repo_name_for_clone = repo_name.to_string();
         let namespace_for_clone = destination_namespace.clone();
         let work = crate::storage_work::current();
-        let cloned = crate::blocking::change_repository("cloning repository fork", move || {
+        let clone = crate::blocking::change_repository("cloning repository fork", move || {
             // Claim the path before anything answers for it. The guard below
             // removes the directory when the clone fails, and an occupied path is
             // a failed clone: created first, it destroyed the bytes of whoever got
@@ -3612,8 +3621,9 @@ pub async fn fork_repo(
                     Ok(Err((error, discarded)))
                 }
             }
-        })
-        .await?;
+        });
+        let cloned = source_objects.scope(clone).await?;
+        drop(source_objects);
         let mut cloned = match cloned {
             Ok(cloned) => cloned,
             Err((error, storage_released)) => {
@@ -3899,6 +3909,9 @@ pub async fn list_forks(
 /// namespace's question, and it is answered by the route's `NamespaceCreate`
 /// gate in `rg-http` — the same rule `create_repo` applies to its `org` field,
 /// stated once there rather than a second time here.
+///
+/// `audit` is the line about it in the audit log, written with the row: a
+/// transfer that happened is in the log, whoever finished it.
 #[allow(
     clippy::too_many_arguments,
     reason = "the service boundary receives the explicit database, source and destination namespaces, Git root, and independently configured blob and OCI backends so callers cannot accidentally transfer only one storage domain"
@@ -3912,6 +3925,7 @@ pub async fn transfer_repo(
     repo_root: &std::path::Path,
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    audit: &AuditEvent,
 ) -> Result<rg_db::entities::repository::Model> {
     transfer_repo_with_after_commit(
         db,
@@ -3922,6 +3936,7 @@ pub async fn transfer_repo(
         repo_root,
         blob_storage,
         oci_storage,
+        audit,
         || async {},
     )
     .await
@@ -3946,6 +3961,7 @@ async fn transfer_repo_with_after_commit<F, Fut>(
     repo_root: &std::path::Path,
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    audit: &AuditEvent,
     after_commit: F,
 ) -> Result<rg_db::entities::repository::Model>
 where
@@ -3961,9 +3977,11 @@ where
         // A transfer keeps the repository's own name, as its row spells it —
         // not as the request happened to (card_3f1936e7d4a7).
         None,
+        &RepoSettingsChange::default(),
         repo_root,
         blob_storage,
         oci_storage,
+        audit,
         after_commit,
     )
     .await
@@ -3976,6 +3994,42 @@ pub struct RepoSettingsChange {
     pub description: Option<Option<String>>,
     pub is_private: Option<bool>,
     pub default_branch: Option<String>,
+    /// The line of the audit log for a visibility that does change.
+    pub visibility_audit: Option<AuditEvent>,
+}
+
+impl RepoSettingsChange {
+    /// Refuse what cannot be set, before anything is.
+    fn check(&self) -> Result<()> {
+        if let Some(Some(description)) = &self.description {
+            if description.chars().count() > MAX_REPO_DESCRIPTION_CHARS {
+                return Err(crate::error::invalid_request(format!(
+                    "description is longer than {MAX_REPO_DESCRIPTION_CHARS} characters"
+                )));
+            }
+        }
+        if let Some(branch) = self.default_branch.as_deref() {
+            if rg_git::refname::validate_refname(&format!("refs/heads/{branch}")).is_err() {
+                return Err(crate::error::invalid_request(format!(
+                    "branch '{branch}' does not exist in this repository"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// What of it goes into the row, once `HEAD` is at `default_branch`.
+    fn in_the_row(&self, default_branch: Option<String>) -> repo_ops::SettingsUpdate {
+        repo_ops::SettingsUpdate {
+            description: self
+                .description
+                .clone()
+                .map(|description| description.filter(|text| !text.trim().is_empty())),
+            is_private: self.is_private,
+            default_branch,
+            visibility_audit: self.visibility_audit.as_ref().map(AuditEvent::entry),
+        }
+    }
 }
 
 /// Keep the Git move, row write and any compensation in one owned task. The
@@ -4072,6 +4126,48 @@ where
     })
     .await
     .context("unborn HEAD adoption task failed")?
+}
+
+/// Do `write`, which changes the row of the repository, with its `HEAD` moved to
+/// `branch` before and put back if it fails. `write` is told the branch it has to
+/// store, if there is one to store, and answers `None` when the row is gone.
+async fn write_with_default_branch<T, W, WFut>(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    repo_path: &std::path::Path,
+    branch: Option<String>,
+    write: W,
+) -> Result<T>
+where
+    W: FnOnce(Option<String>) -> WFut,
+    WFut: std::future::Future<Output = Result<Option<T>>>,
+{
+    let mut write = Some(write);
+    let mut written = None;
+    if let Some(branch) = branch {
+        let (write, written) = (&mut write, &mut written);
+        change_default_branch_with(
+            repo_path.to_path_buf(),
+            branch,
+            || async {
+                repo_ops::find_by_id(db, repo_id)
+                    .await?
+                    .map(|repo| repo.default_branch)
+                    .ok_or_else(|| crate::error::not_found("repository"))
+            },
+            |branch| async move {
+                let write = write.take().context("the row is written once")?;
+                *written = write(Some(branch)).await?;
+                Ok(written.is_some())
+            },
+        )
+        .await?;
+    }
+    // It is the default branch already, or none was asked for.
+    if let Some(write) = write {
+        written = write(None).await?;
+    }
+    written.ok_or_else(|| crate::error::not_found("repository"))
 }
 
 async fn change_default_branch_with<R, RFut, W, WFut>(
@@ -4430,7 +4526,12 @@ mod default_branch_change_tests {
         )
         .await
         .expect("create repository row");
-        let (_temp, bare) = branches();
+        let (temp, cloned) = branches();
+        let bare = temp
+            .path()
+            .join(format!("{}/adoption-race.git", owner.username));
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        std::fs::rename(cloned, &bare).unwrap();
         git(&["symbolic-ref", "HEAD", "refs/heads/unborn"], Some(&bare));
 
         let held = db.begin().await.expect("hold row writer");
@@ -4463,12 +4564,12 @@ mod default_branch_change_tests {
         .expect("adoption reaches the blocked row write");
 
         let second_db = db.clone();
-        let second_path = bare.clone();
+        let second_root = temp.path().to_path_buf();
         let second_repo = repo.clone();
         let mut second = tokio::spawn(async move {
             super::update_repo_settings(
                 &second_db,
-                &second_path,
+                &second_root,
                 &second_repo,
                 super::RepoSettingsChange {
                     default_branch: Some("release".into()),
@@ -4503,6 +4604,42 @@ mod default_branch_change_tests {
                 .default_branch,
             "release"
         );
+    }
+
+    /// The answer to a `COMMIT` can be lost although it went through. `HEAD` goes
+    /// back to where it was only if the row did not follow it.
+    #[tokio::test]
+    async fn a_lost_answer_about_the_settings_is_settled_by_the_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("test.db").display()
+        );
+        let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 3)
+            .await
+            .unwrap();
+        rg_db::run_migrations(&db).await.unwrap();
+        let owner =
+            rg_db::ops::user_ops::create_user(&db, "lost", "lost@example.invalid", "", "Lost")
+                .await
+                .unwrap();
+        let repo = super::create_repo(&db, owner.id, "answer", None, false, directory.path(), None)
+            .await
+            .unwrap();
+        let dev = rg_db::ops::repo_ops::SettingsUpdate {
+            default_branch: Some("dev".into()),
+            ..Default::default()
+        };
+        let lost = || anyhow::anyhow!("connection reset").context(rg_db::CommitOutcomeUnknown);
+        let settled = async |answer| super::settings_written(&db, repo.id, &dev, answer).await;
+
+        assert!(settled(Err(lost())).await.is_err(), "the row is as it was");
+        assert!(rg_db::ops::repo_ops::update_settings(&db, repo.id, &dev)
+            .await
+            .unwrap());
+        assert!(settled(Err(lost())).await.unwrap(), "the row has changed");
+        let refused = settled(Err(anyhow::anyhow!("refused"))).await;
+        assert!(refused.is_err(), "an error from before the COMMIT is final");
     }
 
     #[tokio::test]
@@ -4541,71 +4678,88 @@ mod default_branch_change_tests {
 ///   well as in the row the UI reads. `HEAD` goes first: a row naming a branch
 ///   the repository does not point at is the disagreement this function exists
 ///   to prevent, and on a failed row write `HEAD` is put back.
+/// * All of it is written together, with the line about the visibility in the
+///   audit log, so a change that is refused has changed nothing.
+/// * While the default branch changes, the repository stays where it is, and one
+///   that is being moved, deleted or imported into refuses the change as a
+///   conflict ([`keep_storage_in_place`]). The repository's lock comes first and
+///   [`lock_default_branch`] second, as in a rename.
 /// * A visibility change drops the cached access decisions of the repository,
 ///   so making it private closes anonymous reads on the very next request.
 pub async fn update_repo_settings(
     db: &DatabaseConnection,
-    repo_path: &std::path::Path,
+    repo_root: &std::path::Path,
     repo: &rg_db::entities::repository::Model,
     change: RepoSettingsChange,
 ) -> Result<rg_db::entities::repository::Model> {
-    if let Some(Some(description)) = &change.description {
-        if description.chars().count() > MAX_REPO_DESCRIPTION_CHARS {
-            return Err(crate::error::invalid_request(format!(
-                "description is longer than {MAX_REPO_DESCRIPTION_CHARS} characters"
-            )));
-        }
-    }
-
-    if let Some(branch) = change.default_branch.as_deref() {
-        if rg_git::refname::validate_refname(&format!("refs/heads/{branch}")).is_err() {
-            return Err(crate::error::invalid_request(format!(
-                "branch '{branch}' does not exist in this repository"
-            )));
-        }
-        let db = db.clone();
-        let repo_id = repo.id;
-        let repo_path = repo_path.to_path_buf();
-        let branch = branch.to_string();
-        tokio::spawn(async move {
-            let read_db = db.clone();
-            change_default_branch_with(
-                repo_path,
-                branch,
-                move || async move {
-                    repo_ops::find_by_id(&read_db, repo_id)
-                        .await?
-                        .map(|repo| repo.default_branch)
-                        .ok_or_else(|| crate::error::not_found("repository"))
-                },
-                move |branch| async move {
-                    repo_ops::set_default_branch(&db, repo_id, &branch).await
-                },
-            )
-            .await
-        })
-        .await
-        .context("default branch change task failed")??;
-    }
-
-    if change.description.is_some() || change.is_private.is_some() {
-        let description = change
-            .description
-            .map(|description| description.filter(|text| !text.trim().is_empty()));
-        if !repo_ops::update_settings(db, repo.id, description, change.is_private).await? {
-            return Err(crate::error::not_found("repository"));
-        }
-    }
-    if change
+    change.check()?;
+    let changes_visibility = change
         .is_private
-        .is_some_and(|private| private != repo.is_private)
-    {
-        invalidate_perm_cache_repo(db, repo.id);
+        .is_some_and(|private| private != repo.is_private);
+    let repo_id = repo.id;
+    // A task of its own: whoever asked may be gone while the database is waited
+    // for, and `HEAD` has to be put back all the same.
+    let write = {
+        let (db, repo_root) = (db.clone(), repo_root.to_path_buf());
+        async move {
+            let branch = change.default_branch.clone();
+            let write = |branch| {
+                let (db, settings) = (&db, change.in_the_row(branch));
+                async move {
+                    if settings.is_empty() {
+                        return Ok(Some(()));
+                    }
+                    let answer = repo_ops::update_settings(db, repo_id, &settings).await;
+                    let written = settings_written(db, repo_id, &settings, answer).await?;
+                    Ok(written.then_some(()))
+                }
+            };
+            if branch.is_none() {
+                return write(None)
+                    .await?
+                    .ok_or_else(|| crate::error::not_found("repository"));
+            }
+            let place = keep_storage_in_place(&db, &repo_root, repo_id).await?;
+            let repo_path = repo_root.join(format!("{}/{}.git", place.owner, place.name));
+            write_with_default_branch(&db, repo_id, &repo_path, branch, write).await
+        }
+    };
+    let written = tokio::spawn(write)
+        .await
+        .context("repository settings task failed")?;
+    // After an error too: it may have come from a `COMMIT` that went through.
+    if changes_visibility {
+        invalidate_perm_cache_repo(db, repo_id);
     }
+    written?;
 
-    repo_ops::find_by_id(db, repo.id)
+    repo_ops::find_by_id(db, repo_id)
         .await?
         .ok_or_else(|| crate::error::not_found("repository"))
+}
+
+/// What `answer`, the one to writing `settings`, says about the row. `HEAD` is put
+/// back after an error, so one that comes from the `COMMIT` is followed by the
+/// question which default branch the row names now: whoever holds the lock on it
+/// is the only one to have changed it.
+async fn settings_written(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    settings: &repo_ops::SettingsUpdate,
+    answer: Result<bool>,
+) -> Result<bool> {
+    let Some(branch) = settings.default_branch.as_deref() else {
+        return answer;
+    };
+    match answer {
+        Err(error) if error.is::<rg_db::CommitOutcomeUnknown>() => {
+            match row_after_error(db, repo_id, &error).await {
+                Some(row) if row.deleted_at.is_none() && row.default_branch == branch => Ok(true),
+                _ => Err(error),
+            }
+        }
+        answered => answered,
+    }
 }
 
 /// The longest description a repository may carry.
@@ -4620,7 +4774,10 @@ pub const MAX_REPO_DESCRIPTION_CHARS: usize = 2000;
 /// path a transfer takes, and the repository row keeps its id, so issues, pull
 /// requests, stars and every id-keyed row stay attached. Who may rename is the
 /// route's question (repository administrators); this function does not ask
-/// it again.
+/// it again. `audit` is its line in the audit log, as for [`transfer_repo`].
+///
+/// `settings` are what the same request changes besides the name: they are
+/// changed with it, or nothing is.
 #[allow(
     clippy::too_many_arguments,
     reason = "the same explicit storage domains a transfer receives, so a rename cannot move only one of them"
@@ -4630,11 +4787,14 @@ pub async fn rename_repo(
     owner: &str,
     repo_name: &str,
     new_name: &str,
+    settings: RepoSettingsChange,
     repo_root: &std::path::Path,
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    audit: &AuditEvent,
 ) -> Result<rg_db::entities::repository::Model> {
     crate::validate_repo_name(new_name)?;
+    settings.check()?;
     // Compared with the row's spelling, not the request's: on MySQL's default
     // collation `alice/myrepo` reaches `Alice/MyRepo`, and a request to call it
     // `myrepo` is a rename, not a no-op (card_3f1936e7d4a7).
@@ -4642,7 +4802,7 @@ pub async fn rename_repo(
         .await?
         .ok_or_else(|| crate::error::not_found("repository"))?;
     if new_name == repo.name {
-        return Ok(repo);
+        return update_repo_settings(db, repo_root, &repo, settings).await;
     }
     rebind_repository_with_after_commit(
         db,
@@ -4651,9 +4811,11 @@ pub async fn rename_repo(
         repo_name,
         owner,
         Some(new_name),
+        &settings,
         repo_root,
         blob_storage,
         oci_storage,
+        audit,
         || async {},
     )
     .await
@@ -4676,9 +4838,11 @@ async fn rebind_repository_with_after_commit<F, Fut>(
     repo_name: &str,
     new_owner: &str,
     new_repo_name: Option<&str>,
+    settings: &RepoSettingsChange,
     repo_root: &std::path::Path,
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    audit: &AuditEvent,
     after_commit: F,
 ) -> Result<rg_db::entities::repository::Model>
 where
@@ -4697,9 +4861,11 @@ where
         repo_name,
         new_owner,
         new_repo_name,
+        settings,
         repo_root,
         blob_storage,
         oci_storage,
+        audit,
         after_commit,
     ))
     .await
@@ -4717,16 +4883,18 @@ async fn rebind_locked_repository<F, Fut>(
     repo_name: &str,
     new_owner: &str,
     new_repo_name: Option<&str>,
+    settings: &RepoSettingsChange,
     repo_root: &std::path::Path,
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    audit: &AuditEvent,
     after_commit: F,
 ) -> Result<rg_db::entities::repository::Model>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    deletion_recovery::settle_before(blob_storage, db, locked_id).await?;
+    deletion_recovery::settle_before(repo_root, blob_storage, db, locked_id).await?;
 
     // Looked up again: a move that held the lock until now may have taken the
     // repository away from this address.
@@ -4778,7 +4946,7 @@ where
     // table. It also verifies, under the same lock a retirement claim contends
     // for, that the source namespace is still open — so a claim that already
     // landed refuses this transfer before a single byte moves.
-    let lease_token = deletion_recovery::new_move_id();
+    let lease_token = deletion_recovery::new_move_id(repo.id);
     let bid = rg_db::contention::retry_transaction("bid for a repository transfer lease", || {
         repo_ops::bid_for_transfer_lease(
             db,
@@ -4817,23 +4985,37 @@ where
         }
     }
 
-    let moved = move_repository_storage_and_commit(
-        db,
-        &repo,
-        owner,
-        repo_name,
-        new_owner_id,
-        new_org_id,
-        &new_owner_name,
-        new_repo_name,
-        blob_prefixes,
-        blob_storage,
-        oci_storage,
-        repo_root,
-        &old_path,
-        &new_path,
-        &lease_token,
-    )
+    // `HEAD` moves first and at the old place, where it is put back when the
+    // move has been taken back.
+    let branch = settings.default_branch.clone();
+    let moved = write_with_default_branch(db, repo.id, &old_path, branch, |branch| {
+        let settings = settings.in_the_row(branch);
+        let (repo, new_owner_name, lease_token) = (&repo, &new_owner_name, &lease_token);
+        let (old_path, new_path) = (&old_path, &new_path);
+        async move {
+            move_repository_storage_and_commit(
+                db,
+                repo,
+                owner,
+                repo_name,
+                new_owner_id,
+                new_org_id,
+                new_owner_name,
+                new_repo_name,
+                &settings,
+                blob_prefixes,
+                blob_storage,
+                oci_storage,
+                audit,
+                repo_root,
+                old_path,
+                new_path,
+                lease_token,
+            )
+            .await
+            .map(Some)
+        }
+    })
     .await;
 
     // A move that could not take everything back, or does not know whether it
@@ -4897,9 +5079,11 @@ async fn move_repository_storage_and_commit(
     new_org_id: Option<i64>,
     new_owner_name: &str,
     new_repo_name: &str,
+    settings: &repo_ops::SettingsUpdate,
     blob_prefixes: Vec<TransferredBlobPrefix>,
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    audit: &AuditEvent,
     repo_root: &std::path::Path,
     old_path: &std::path::Path,
     new_path: &std::path::Path,
@@ -4950,10 +5134,12 @@ async fn move_repository_storage_and_commit(
         new_org_id,
         new_owner_name,
         new_repo_name,
+        settings,
         blob_prefixes,
         legacy_paths,
         blob_storage,
         oci_storage,
+        audit,
         old_path,
         new_path,
         transfer_id,
@@ -4984,10 +5170,12 @@ async fn move_journaled_repository_storage_and_commit(
     new_org_id: Option<i64>,
     new_owner_name: &str,
     new_repo_name: &str,
+    settings: &repo_ops::SettingsUpdate,
     blob_prefixes: Vec<TransferredBlobPrefix>,
     legacy_paths: [(std::path::PathBuf, std::path::PathBuf, &'static str); 2],
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    audit: &AuditEvent,
     old_path: &std::path::Path,
     new_path: &std::path::Path,
     transfer_id: &str,
@@ -5062,6 +5250,7 @@ async fn move_journaled_repository_storage_and_commit(
     // agree on the order of their locks (`rg_db`'s `namespace_locks`), but on a
     // server the database takes locks of its own for foreign keys and index
     // gaps, and may still end this transaction in favour of another one.
+    let audit = audit.entry();
     let transfer = rg_db::contention::retry_transaction("transfer a repository", || {
         repo_ops::transfer_owner(
             db,
@@ -5082,6 +5271,8 @@ async fn move_journaled_repository_storage_and_commit(
                 source: &oci_source,
                 destination: &oci_destination,
             },
+            settings,
+            Some(&audit),
         )
     })
     .await;
@@ -5269,13 +5460,7 @@ pub async fn create_commit_status(
     };
 
     rg_db::ops::commit_status_ops::create_or_update(db, repo_id, sha, context, model)
-        .await
-        .map_err(|error| {
-            match error.downcast_ref::<rg_db::ops::commit_status_ops::SameNameToTheDatabase>() {
-                Some(taken) => crate::error::conflict(taken.to_string()),
-                None => error,
-            }
-        })?
+        .await?
         .ok_or_else(|| crate::error::not_found("repository"))
 }
 
@@ -5463,7 +5648,8 @@ pub async fn create_or_update_file(
     let author_name = author_name.to_string();
     let author_email = author_email.to_string();
 
-    crate::blocking::run_blocking_git("editing a repository file", move || {
+    let objects = super::objects::keep(repo_root, repo_id).await?;
+    let edit = crate::blocking::change_repository("editing a repository file", move || {
         // The repository row exists (the handler resolved it) but its bare tree
         // does not: a broken `repo_root`, not a broken request. Untyped on
         // purpose, so it stays a 5xx and the path reaches the operator log only.
@@ -5568,8 +5754,8 @@ pub async fn create_or_update_file(
             previous_head_sha,
             commit_sha,
         })
-    })
-    .await
+    });
+    objects.scope(edit).await
 }
 
 #[derive(Debug, Clone)]
@@ -5830,7 +6016,8 @@ pub async fn delete_file(
     let author_name = author_name.to_string();
     let author_email = author_email.to_string();
 
-    crate::blocking::run_blocking_git("deleting a repository file", move || {
+    let objects = super::objects::keep(repo_root, repo_id).await?;
+    let edit = crate::blocking::change_repository("deleting a repository file", move || {
         // See `create_or_update_file`: a missing bare tree is ours, so it stays 5xx.
         if !repo_path.exists() {
             bail!("repository path not found: {:?}", repo_path);
@@ -5910,8 +6097,8 @@ pub async fn delete_file(
             previous_head_sha,
             commit_sha,
         })
-    })
-    .await
+    });
+    objects.scope(edit).await
 }
 
 /// Reject a repository-relative file path before it is joined onto a working
@@ -6244,6 +6431,41 @@ mod file_path_validation_tests {
         ] {
             validate_repo_file_path(path).expect(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod staged_commit_tests {
+    use super::*;
+
+    /// What a person calls themselves, and what they write about an edit, is
+    /// text of the commit and never an argument of `git commit`.
+    #[test]
+    fn a_name_or_a_message_that_looks_like_an_option_is_only_text() {
+        let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = gateway.run(args, Some(worktree.path())).unwrap();
+            assert!(output.success(), "git {args:?}: {}", output.stderr_str());
+            output.stdout_str().trim().to_string()
+        };
+        git(&["init", "--quiet"]);
+        std::fs::write(worktree.path().join("README.md"), "text\n").unwrap();
+        git(&["add", "."]);
+
+        let commit = commit_staged(
+            gateway,
+            worktree.path(),
+            "--dry-run",
+            "--amend",
+            "--reset-author",
+        )
+        .unwrap();
+
+        assert_eq!(
+            git(&["log", "-1", "--format=%H|%an|%ae|%cn|%ce|%s"]),
+            format!("{commit}|--amend|--reset-author|--amend|--reset-author|--dry-run")
+        );
     }
 }
 
@@ -8291,6 +8513,7 @@ mod repository_deletion_tests {
             &repo_root,
             storage.as_ref(),
             &oci_storage,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect("transfer repository");
@@ -8473,6 +8696,7 @@ mod repository_deletion_tests {
             &repo_root,
             storage.as_ref(),
             &oci_storage,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .expect_err("the injected prefix-move failure must reject the transfer");
@@ -8851,6 +9075,7 @@ mod repository_deletion_tests {
                 &repo_root,
                 &blob_storage,
                 &oci_storage,
+                &crate::audit::AuditEvent::of_a_test(),
             )
             .await
             .expect_err("a transfer into a namespace being deleted must not stand");
@@ -9289,6 +9514,7 @@ mod repository_deletion_tests {
                 &repo_root,
                 &blob_storage,
                 &oci_storage,
+                &crate::audit::AuditEvent::of_a_test(),
             )
             .await
             .expect_err("a transfer out of a retiring namespace must be refused");
@@ -9447,6 +9673,7 @@ mod repository_deletion_tests {
                 &repo_root,
                 &blob_storage,
                 &oci_storage,
+                &crate::audit::AuditEvent::of_a_test(),
             )
             .await
             .expect_err("a transfer out of a namespace being deleted must not stand");
@@ -9616,6 +9843,7 @@ mod repository_deletion_tests {
             &repo_root,
             &blob_storage,
             &oci_storage,
+            &crate::audit::AuditEvent::of_a_test(),
             move || async move {
                 let delete_storage = LocalBlobStorage::new(&delete_root);
                 let refused = crate::org::delete_org(

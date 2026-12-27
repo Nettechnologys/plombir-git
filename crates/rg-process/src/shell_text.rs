@@ -20,6 +20,8 @@
 //! is right wherever the shell reads a variable, and says so when it runs
 //! ([`NOT_FOLLOWED`]).
 
+use crate::step_text::{is_no_code, left_out, HELD};
+
 /// What a script prints first when an expression in it may stand where the
 /// shell reads no variable. Without a line of its own, the lines an error
 /// names stay the author's.
@@ -34,7 +36,7 @@ pub(crate) enum Piece<'a> {
     /// A variable of the job, and the expression it holds the value of.
     Variable {
         name: String,
-        expression: String,
+        expression: std::borrow::Cow<'a, str>,
     },
     /// `${{ steps.… }}`: the runner writes a value here, as text, before the
     /// shell sees the script.
@@ -133,6 +135,7 @@ struct HereDocument {
 
 struct Writer<'a> {
     units: &'a [Unit<'a>],
+    has_room: &'a dyn Fn(&str, usize) -> bool,
     at: usize,
     out: String,
     frames: Vec<Frame>,
@@ -142,8 +145,10 @@ struct Writer<'a> {
 }
 
 /// The script `pieces` make, every variable written so that the shell reads it
-/// where it stands.
-pub(crate) fn write(pieces: &[Piece<'_>]) -> String {
+/// where it stands. `has_room` is asked before the value of a variable, named
+/// beside its length, is written in the place of a reference; whoever says no
+/// refuses the script.
+pub(crate) fn write(pieces: &[Piece<'_>], has_room: &dyn Fn(&str, usize) -> bool) -> String {
     let mut units = Vec::new();
     for piece in pieces {
         match piece {
@@ -152,7 +157,7 @@ pub(crate) fn write(pieces: &[Piece<'_>]) -> String {
             Piece::FilledIn(expression) => units.push(Unit::FilledIn(expression)),
         }
     }
-    follow(&units, Commands::until(End::Script)).unwrap_or_else(|Lost| {
+    follow(&units, Commands::until(End::Script), has_room).unwrap_or_else(|Lost| {
         let quotes = units
             .iter()
             .any(|unit| matches!(unit, Unit::Char('\'' | '<')));
@@ -182,9 +187,14 @@ fn push(out: &mut String, unit: &Unit<'_>) {
     }
 }
 
-fn follow<'a>(units: &'a [Unit<'a>], first: Frame) -> Result<String, Lost> {
+fn follow<'a>(
+    units: &'a [Unit<'a>],
+    first: Frame,
+    has_room: &'a dyn Fn(&str, usize) -> bool,
+) -> Result<String, Lost> {
     let mut writer = Writer {
         units,
+        has_room,
         at: 0,
         out: String::new(),
         frames: vec![first],
@@ -485,8 +495,16 @@ impl Writer<'_> {
         let mut quoted = false;
         let mut quote = None;
         while let Some(unit) = self.units.get(self.at) {
-            let Unit::Char(ch) = *unit else {
-                return Err(Lost);
+            let ch = match *unit {
+                Unit::Char(ch) => ch,
+                // A delimiter that a step wrote. The shell reads no variable in
+                // one: the reference itself is the word that ends the document.
+                Unit::Variable { name, .. } if name.starts_with(HELD) => {
+                    push(&mut delimiter, unit);
+                    self.copy();
+                    continue;
+                }
+                _ => return Err(Lost),
             };
             match quote {
                 Some(open) if ch == open => quote = None,
@@ -550,7 +568,8 @@ impl Writer<'_> {
                 .iter()
                 .any(|unit| matches!(unit, Unit::Variable { .. }));
             if !document.quoted {
-                self.out.push_str(&follow(body, Frame::Document)?);
+                self.out
+                    .push_str(&follow(body, Frame::Document, self.has_room)?);
             } else if takes_a_variable {
                 self.open(document, body);
             } else {
@@ -581,7 +600,33 @@ impl Writer<'_> {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
         if filled_in || in_backticks || !plain {
             for unit in body {
+                if let Unit::Variable { name, expression } = unit {
+                    if !(self.has_room)(name.strip_prefix(HELD).unwrap_or(name), expression.len()) {
+                        return;
+                    }
+                }
+            }
+            let mut whole = String::new();
+            for unit in body {
                 match unit {
+                    Unit::Variable { expression, .. } => whole.push_str(expression),
+                    unit => push(&mut whole, unit),
+                }
+            }
+            // With a value in it a line may end the document, and what follows
+            // would be commands.
+            let ended = whole
+                .lines()
+                .any(|line| line.trim_start_matches('\t') == document.delimiter);
+            for unit in body {
+                match unit {
+                    // Whatever reads the document may run it: another language, or
+                    // the backticks it stands in.
+                    Unit::Variable { name, expression }
+                        if ended || name.starts_with(HELD) && !is_no_code(expression) =>
+                    {
+                        self.out.push_str(&left_out(name));
+                    }
                     Unit::Variable { expression, .. } => self.out.push_str(expression),
                     unit => push(&mut self.out, unit),
                 }
@@ -620,7 +665,7 @@ mod tests {
             rest = &rest[at + 1..];
         }
         pieces.push(Piece::Text(rest));
-        write(&pieces)
+        write(&pieces, &|_, _| true)
     }
 
     #[test]
@@ -736,6 +781,47 @@ mod tests {
             ("cat <<'a b'\n@\na b\n", "cat <<'a b'\n${{ env.X }}\na b\n"),
         ] {
             assert_eq!(written(script), expected, "{script}");
+        }
+    }
+
+    /// A delimiter that a step wrote is a word like any other, and the document
+    /// it ends has the values in it.
+    #[test]
+    fn a_written_delimiter_ends_its_document() {
+        let delimiter = || Piece::Variable {
+            name: format!("{HELD}END"),
+            expression: "TEXT+".into(),
+        };
+        let value = |value: &str| Piece::Variable {
+            name: "X".into(),
+            expression: value.to_owned().into(),
+        };
+        for (quote, given, expected) in [
+            ("'", "linux", "linux"),
+            ("'", "TEXT+", "TEXT+"),
+            ("", "it's", "${X}"),
+        ] {
+            let script = write(
+                &[
+                    Piece::Text("cat <<"),
+                    Piece::Text(quote),
+                    delimiter(),
+                    Piece::Text(quote),
+                    Piece::Text("\n"),
+                    value(given),
+                    Piece::Text("\n"),
+                    delimiter(),
+                    Piece::Text("\necho '"),
+                    value(given),
+                    Piece::Text("'"),
+                ],
+                &|_, _| true,
+            );
+            let end = format!("${{{HELD}END}}");
+            assert_eq!(
+                script,
+                format!("cat <<{quote}{end}{quote}\n{expected}\n{end}\necho ''\"${{X}}\"''")
+            );
         }
     }
 

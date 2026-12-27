@@ -14,6 +14,7 @@
   import { createT, formatDateTime } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -448,7 +449,7 @@
   <h1>{t('admin.settings.title')}</h1>
 
   {#if settingsError}
-    <div class="error-banner">{settingsError}</div>
+    <ErrorBanner message={settingsError} />
   {/if}
 
   {#if settingsLoading}
@@ -490,7 +491,7 @@
   <div class="section">
     <h2>{t('admin.settings.sso.title')}</h2>
     {#if ssoError}
-      <div class="error-banner">{ssoError}</div>
+      <ErrorBanner message={ssoError} />
     {/if}
     {#if ssoTestResult}
       <div class="connection-result" class:success={ssoTestResult.ok}>
@@ -667,7 +668,7 @@
       </button>
     </div>
     {#if loginAttemptsError}
-      <div class="error-banner">{loginAttemptsError}</div>
+      <ErrorBanner message={loginAttemptsError} />
     {/if}
     <div class="login-filters">
       <input aria-label={t('admin.settings.login.filter_username')} placeholder={t('admin.settings.login.username')} bind:value={loginUsernameFilter} />
@@ -718,12 +719,12 @@
   .toggle-row input[type="checkbox"] { width: 18px; height: 18px; }
   .form-group { margin-top: 12px; }
   .form-group label { display: block; font-size: 13px; color: var(--text-secondary); margin-bottom: 4px; }
-  .form-group input, .form-group select { width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius); font-size: 14px; background: var(--bg-primary); color: var(--text-primary); box-sizing: border-box; }
+  .form-group input, .form-group select { width: 100%; padding: 8px 12px; border: 1px solid var(--control-border); border-radius: var(--radius); font-size: 14px; background: var(--bg-primary); color: var(--text-primary); box-sizing: border-box; }
   .field-hint { margin: 4px 0 0; color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
   .field-hint code { font-size: 11px; }
   .actions { margin: 16px 0 24px; }
   .inline-actions { display: flex; gap: 8px; margin-top: 16px; }
-  .btn-primary { padding: 8px 20px; background: var(--accent); color: #fff; border: none; border-radius: var(--radius); font-size: 14px; cursor: pointer; }
+  .btn-primary { padding: 8px 20px; background: var(--fill-accent); color: var(--on-fill); border: none; border-radius: var(--radius); font-size: 14px; cursor: pointer; }
   .btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
   .btn-secondary:disabled { opacity: 0.6; cursor: wait; }
   .btn-secondary,
@@ -736,19 +737,19 @@
     font-size: 13px;
     cursor: pointer;
   }
-  .btn-danger { color: #cf222e; }
+  .btn-danger { color: var(--red); }
   .provider-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
-  .connection-result { margin-bottom: 12px; padding: 8px 10px; border: 1px solid #cf222e; border-radius: var(--radius); color: #cf222e; font-size: 13px; }
-  .connection-result.success { border-color: #1a7f37; color: #1a7f37; }
+  .connection-result { margin-bottom: 12px; padding: 8px 10px; border: 1px solid var(--red); border-radius: var(--radius); color: var(--red); font-size: 13px; }
+  .connection-result.success { border-color: var(--green); color: var(--green); }
   .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .section-heading h2 { margin-bottom: 2px; }
   .login-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 14px 0; }
-  .login-filters input, .login-filters select { padding: 7px 9px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-primary); color: var(--text-primary); }
+  .login-filters input, .login-filters select { padding: 7px 9px; border: 1px solid var(--control-border); border-radius: var(--radius); background: var(--bg-primary); color: var(--text-primary); }
   .login-attempt-list { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
   .login-attempt-row { display: grid; grid-template-columns: 64px minmax(150px, 1fr) minmax(110px, .6fr) auto; align-items: center; gap: 12px; padding: 9px 10px; border-bottom: 1px solid var(--border); font-size: 12px; }
   .login-attempt-row:last-child { border-bottom: 0; }
-  .attempt-status { color: #cf222e; font-weight: 600; }
-  .attempt-status.success { color: #1a7f37; }
+  .attempt-status { color: var(--red); font-weight: 600; }
+  .attempt-status.success { color: var(--green); }
   .attempt-identity { display: flex; flex-direction: column; min-width: 0; }
   .attempt-identity span, .login-attempt-row time { color: var(--text-secondary); }
   .login-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 10px; color: var(--text-secondary); font-size: 12px; }
@@ -763,7 +764,7 @@
     background: var(--bg-primary);
   }
   .provider-meta { display: flex; flex-wrap: wrap; gap: 8px; color: var(--text-secondary); font-size: 12px; margin-top: 4px; }
-  .provider-meta .enabled { color: #1a7f37; }
+  .provider-meta .enabled { color: var(--green); }
   .provider-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
   .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
   @media (max-width: 720px) {

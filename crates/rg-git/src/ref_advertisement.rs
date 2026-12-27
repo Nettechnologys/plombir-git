@@ -63,6 +63,15 @@ pub const SERVER_PRIVATE_NAMESPACES: &[&str] = &[
     "refs/plombir/",
 ];
 
+/// Before `--all` on a command line of git: every ref but those in
+/// [`SERVER_PRIVATE_NAMESPACES`].
+pub(crate) const EXCEPT_SERVER_PRIVATE: [&str; SERVER_PRIVATE_NAMESPACES.len()] = [
+    "--exclude=refs/forks/*",
+    "--exclude=refs/merge-queue/*",
+    "--exclude=refs/imported-pulls/*",
+    "--exclude=refs/plombir/*",
+];
+
 /// Whether `refname` lies in one of [`SERVER_PRIVATE_NAMESPACES`].
 pub fn is_server_private(refname: &str) -> bool {
     SERVER_PRIVATE_NAMESPACES
@@ -111,88 +120,10 @@ pub(crate) fn collect_for_clients_from(
     Ok(advertisement)
 }
 
-/// The first of `wants` a fetch may not ask for, or `None` when every one is
-/// fine (card_ad83ad72d14a).
-///
-/// A client asks for what an advertisement showed it. A want that is no
-/// advertised tip is accepted only when it is a commit reachable from one —
-/// the ref may have moved between the advertisement and the request, which is
-/// how stateless HTTP behaves, and what git's own `upload-pack` accepts there.
-/// Anything else is an object the client learnt some other way: the tip of a
-/// server-private ref, or a commit a force push left behind. Packing it would
-/// hand out exactly what [`collect_for_clients`] keeps out of the
-/// advertisement.
-///
-/// A blob or tree is a partial clone fetching what its filter left out, and is
-/// accepted unless only a server-private ref reaches it. Stock git (v2) serves
-/// any object that exists; an object no ref reaches stays served here too — its
-/// id cannot be learnt without its content.
-pub fn unadvertised_want(repo_path: &Path, wants: &[String]) -> Result<Option<String>> {
-    let advertisement = collect_for_clients(repo_path)?;
-    let advertised: std::collections::HashSet<&str> = advertisement
-        .refs
-        .iter()
-        .map(|(oid, _)| oid.as_str())
-        .chain(advertisement.head_oid.as_deref())
-        .collect();
-    let candidates: Vec<&String> = wants
-        .iter()
-        .filter(|want| !advertised.contains(want.as_str()))
-        .collect();
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-
-    let repo = crate::repository::open(repo_path).with_context(|| {
-        format!(
-            "failed to open repository to check fetch wants: {}",
-            repo_path.display()
-        )
-    })?;
-    let mut commits = Vec::new();
-    let mut others = Vec::new();
-    for want in &candidates {
-        let id = gix::ObjectId::from_hex(want.as_bytes())
-            .with_context(|| format!("fetch want {want} is not an object id"))?;
-        // An object store that cannot answer is a failure of the check, not a
-        // want that names nothing.
-        let header = repo
-            .try_find_header(id)
-            .with_context(|| format!("failed to look up fetch want {want}"))?;
-        match header {
-            None => return Ok(Some((*want).clone())),
-            Some(header) if header.kind() == gix::object::Kind::Commit => commits.push(*want),
-            Some(_) => others.push(*want),
-        }
-    }
-    drop(repo);
-
-    // A blob or tree is what a partial clone asks for when it needs content
-    // its filter left out — by id, never through an advertisement. Refusing
-    // every one of them broke `--filter=blob:none` at its first checkout. What
-    // stays refused is content only the server-private refs reach.
-    if !others.is_empty() {
-        let private_only = objects_only_private_refs_reach(repo_path)?;
-        if let Some(want) = others
-            .iter()
-            .find(|want| private_only.contains(want.as_str()))
-        {
-            return Ok(Some((*want).clone()));
-        }
-    }
-
-    for want in commits {
-        if !reachable_from_advertised_refs(repo_path, want)? {
-            return Ok(Some(want.clone()));
-        }
-    }
-    Ok(None)
-}
-
 /// Whether a client may read commit `commit` (a full hex id) by its id: it is
 /// the tip of a ref [`collect_for_clients`] shows, or reachable from one.
 ///
-/// The same rule [`unadvertised_want`] holds a fetch to, for every other door
+/// The same rule `protocol::want_check` holds a fetch to, for every other door
 /// that takes an object id from a client — the Content API's `ref`, a commit's
 /// diff or signature, a comparison, an archive (card_7443e2b0ba2c). The object
 /// database holds more than the refs show: a fork pull request's head is
@@ -210,47 +141,12 @@ pub fn commit_visible_to_clients(repo_path: &Path, commit: &str) -> Result<bool>
     reachable_from_advertised_refs(repo_path, commit)
 }
 
-/// Every object reachable from a server-private ref and from nothing a client
-/// is shown: everything `--all` reaches, less everything the advertised refs
-/// reach. Bounded by how far the private refs (fork heads, merge-queue
-/// candidates) diverge from the public history, not by the repository.
-fn objects_only_private_refs_reach(repo_path: &Path) -> Result<std::collections::HashSet<String>> {
-    let excludes: Vec<String> = SERVER_PRIVATE_NAMESPACES
-        .iter()
-        .map(|namespace| format!("--exclude={namespace}*"))
-        .collect();
-    let mut args: Vec<&str> = vec![
-        "rev-list",
-        "--objects",
-        "--no-object-names",
-        "--all",
-        "--not",
-    ];
-    args.extend(excludes.iter().map(String::as_str));
-    args.push("--all");
-    let output = crate::cli_gateway::global_gateway()
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .run(&args, Some(repo_path))?;
-    output.ensure_success()?;
-    Ok(output
-        .stdout_str()
-        .lines()
-        .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
-        .collect())
-}
-
 /// Whether `commit` is reachable from a ref [`collect_for_clients`] shows:
 /// `rev-list` names nothing reachable from it once everything reachable from
 /// those refs is taken away.
 fn reachable_from_advertised_refs(repo_path: &Path, commit: &str) -> Result<bool> {
-    let excludes: Vec<String> = SERVER_PRIVATE_NAMESPACES
-        .iter()
-        .map(|namespace| format!("--exclude={namespace}*"))
-        .collect();
-    let mut args: Vec<&str> = vec!["rev-list", "-n1", commit, "--not"];
-    args.extend(excludes.iter().map(String::as_str));
+    let mut args = vec!["rev-list", "-n1", commit, "--not"];
+    args.extend(EXCEPT_SERVER_PRIVATE);
     args.push("--all");
     let output = crate::cli_gateway::global_gateway()
         .as_ref()
@@ -398,6 +294,15 @@ mod tests {
             7,
             "the server's own view keeps every ref"
         );
+    }
+
+    #[test]
+    fn every_private_namespace_is_left_out_of_a_walk_too() {
+        let spelled = super::SERVER_PRIVATE_NAMESPACES
+            .iter()
+            .map(|namespace| format!("--exclude={namespace}*"))
+            .collect::<Vec<_>>();
+        assert_eq!(super::EXCEPT_SERVER_PRIVATE.to_vec(), spelled);
     }
 
     #[test]

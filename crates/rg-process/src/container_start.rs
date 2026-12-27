@@ -91,7 +91,9 @@ pub(crate) async fn create(
         })?;
     if let Ok(journal) = JOURNAL.try_with(Arc::clone) {
         if let Err(why) = journal.about_to_start(&id).await {
-            if let Err(error) = crate::ci_services::run_docker(program, &["rm", "-f", &id]).await {
+            let mut remove = crate::ci_services::REMOVE_CONTAINERS.to_vec();
+            remove.push(&id);
+            if let Err(error) = crate::ci_services::run_docker(program, &remove).await {
                 tracing::warn!(container = id, %error, "a container that was not started could not be removed");
             }
             return Err(NotStarted {
@@ -235,7 +237,7 @@ mod tests {
             if refuses {
                 let refused = started.unwrap_err();
                 assert!(refused.log.contains("the disk is full"), "{refused}");
-                assert_eq!(seen, format!("create image\nrm -f {ID}\n"));
+                assert_eq!(seen, format!("create image\nrm -f -v {ID}\n"));
             } else {
                 started.unwrap();
                 assert_eq!(seen, format!("create image\nwritten {ID}\nstart {ID}\n"));

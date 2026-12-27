@@ -203,7 +203,9 @@ async fn artifact_metadata_upload_crosses_two_mib_and_download_respects_repo_rea
     assert_eq!(listed.as_array().unwrap().len(), 1);
 
     let mut expired: rg_db::entities::artifact::ActiveModel = stored.into();
-    expired.expires_at = Set(Some(chrono::Utc::now() - chrono::Duration::minutes(1)));
+    expired.expires_at = Set(Some(
+        (chrono::Utc::now() - chrono::Duration::minutes(1)).into(),
+    ));
     expired.update(&db).await.unwrap();
     let cleanup = client
         .delete(format!("{policy_url}/expired"))
@@ -588,7 +590,9 @@ async fn a_private_artifact_is_refused_to_an_outsider_and_kept_for_its_owner() {
         .unwrap()
         .unwrap();
     let mut aged: rg_db::entities::artifact::ActiveModel = aged_row.into();
-    aged.expires_at = Set(Some(chrono::Utc::now() - chrono::Duration::minutes(1)));
+    aged.expires_at = Set(Some(
+        (chrono::Utc::now() - chrono::Duration::minutes(1)).into(),
+    ));
     aged.update(&db).await.unwrap();
     let aged_url = format!("{base}/api/v1/artifacts/{aged_id}");
 
@@ -635,4 +639,46 @@ async fn a_private_artifact_is_refused_to_an_outsider_and_kept_for_its_owner() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// The name of an artifact is the job's to choose, so two pipelines of one
+/// repository may choose the same one. Each keeps its own bytes.
+#[tokio::test]
+async fn artifacts_of_one_name_do_not_replace_each_other() {
+    let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let client = reqwest::Client::new();
+    let (token, _) = register_full(&base, "artifact_twins", "artifact_twins@example.com").await;
+    let repo_id = create_private_repo(&base, &token, "twins").await;
+    let (runner, runner_token) =
+        rg_db::ops::runner_ops::register_runner(&db, repo_id, "twins", "", None, None, None)
+            .await
+            .unwrap();
+    let mut published = Vec::new();
+    for bytes in [b"from the first".as_slice(), b"from the second"] {
+        let (_, job_id) = create_assigned_job(&db, repo_id, runner.id).await;
+        let uploaded = upload_artifact_metadata(
+            &base,
+            &client,
+            &repo_root,
+            runner.id,
+            job_id,
+            &runner_token,
+            "report.txt",
+            bytes,
+        )
+        .await;
+        assert_eq!(uploaded.status(), 201);
+        let id = uploaded.json::<serde_json::Value>().await.unwrap()["id"].clone();
+        published.push((id, bytes));
+    }
+    for (id, bytes) in published {
+        let download = client
+            .get(format!("{base}/api/v1/artifacts/{id}/download"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(download.status(), 200);
+        assert_eq!(download.bytes().await.unwrap().as_ref(), bytes);
+    }
 }

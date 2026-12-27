@@ -338,17 +338,11 @@ async fn delete_by_id_unless_syncing_once(
 /// them (card_3d4c7b8b27c8). A row that has never synced sorts first: `NULL` is
 /// "due since forever", and it is the only state in which the mirror has not
 /// run at all.
+///
+/// A mirror that a pass is at is left out. That pass can take hours, and the
+/// mirror stays the one that has waited longest until it ends.
 pub async fn list_due_sync(db: &DatabaseConnection, limit: u64) -> Result<Vec<Model>> {
-    let now = Utc::now();
-    MirrorEntity::find()
-        .inner_join(repository::Entity)
-        .filter(repository::Column::DeletedAt.is_null())
-        .filter(mirror::Column::Status.ne(mirror::STATUS_INACTIVE))
-        .filter(
-            mirror::Column::NextSyncAt
-                .is_null()
-                .or(mirror::Column::NextSyncAt.lte(now)),
-        )
+    due_sync()
         // `NULL` sorts first on SQLite and MySQL but last on PostgreSQL, so the
         // "never synced" case is lifted into the ordering itself rather than
         // left to the backend's null placement.
@@ -361,17 +355,44 @@ pub async fn list_due_sync(db: &DatabaseConnection, limit: u64) -> Result<Vec<Mo
         .context("db: list due sync mirrors")
 }
 
+/// The mirror as it is now, when it is among [`list_due_sync`] still.
+pub async fn still_due(db: &DatabaseConnection, id: i64) -> Result<Option<Model>> {
+    due_sync()
+        .filter(mirror::Column::Id.eq(id))
+        .one(db)
+        .await
+        .context("db: look again at a due sync mirror")
+}
+
+fn due_sync() -> Select<MirrorEntity> {
+    let now = Utc::now();
+    let under_way = mirror_sync_lease::Entity::find()
+        .select_only()
+        .column(mirror_sync_lease::Column::RepoId)
+        .filter(mirror_sync_lease::Column::Since.gte(now - SYNC_LEASE_STALE_AFTER))
+        .into_query();
+    MirrorEntity::find()
+        .inner_join(repository::Entity)
+        .filter(repository::Column::DeletedAt.is_null())
+        .filter(super::repo_ops::acts_by_itself())
+        .filter(mirror::Column::Status.ne(mirror::STATUS_INACTIVE))
+        .filter(
+            mirror::Column::NextSyncAt
+                .is_null()
+                .or(mirror::Column::NextSyncAt.lte(now)),
+        )
+        .filter(mirror::Column::RepoId.not_in_subquery(under_way))
+}
+
 // ── Sync lease ──────────────────────────────────────────────────────────────
 
 /// How long a mirror sync lease may go unreleased before another pass is
 /// allowed to take the mirror over.
 ///
-/// A pass that is still cloning has not abandoned anything, so this is not a
-/// deadline for the clone — it is the point past which a *dead* holder must stop
-/// blocking the mirror, and above all must stop making the repository it belongs
-/// to impossible to delete. Generous enough that a large upstream on a slow
-/// remote is never timed out, short enough that a crashed process is not a
-/// permanent obstruction. Deliberately the same horizon as
+/// A pass that goes on renews its lease ([`renew_sync_lease`]), however long it
+/// takes, so this is not a deadline for the clone — it is the point past which a
+/// *dead* holder must stop blocking the mirror, and above all must stop making the
+/// repository it belongs to impossible to delete. Deliberately the same horizon as
 /// [`crate::ops::repo_ops::TRANSFER_LEASE_STALE_AFTER`]: both cover one
 /// long-running byte move made by a process that can die without releasing.
 pub const SYNC_LEASE_STALE_AFTER: chrono::Duration = chrono::Duration::hours(6);
@@ -531,6 +552,19 @@ pub async fn bid_for_sync_lease(
             .context("db: roll back a refused mirror sync lease bid")?,
     }
     Ok(outcome)
+}
+
+/// Say that the pass which holds the lease as `token` goes on. `false` when it has
+/// lost it.
+pub async fn renew_sync_lease(db: &DatabaseConnection, repo_id: i64, token: &str) -> Result<bool> {
+    let renewed = mirror_sync_lease::Entity::update_many()
+        .col_expr(mirror_sync_lease::Column::Since, Expr::value(Utc::now()))
+        .filter(mirror_sync_lease::Column::RepoId.eq(repo_id))
+        .filter(mirror_sync_lease::Column::Token.eq(token))
+        .exec(db)
+        .await
+        .context("db: renew mirror sync lease")?;
+    Ok(renewed.rows_affected > 0)
 }
 
 /// Release a sync lease. Returns whether this token still held it — `false`

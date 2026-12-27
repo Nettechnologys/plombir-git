@@ -7,22 +7,27 @@
 //! file.
 
 use rg_db::entities::{
-    ci_environment, commit_status, notification, oauth_account, protected_branch, pull_request,
+    access_token, audit_log, ci_environment, commit_status, milestone, mirror, mirror_sync_lease,
+    notification, oauth_account, protected_branch, protected_tag, pull_request, push_mirror,
     release, repository, wiki_page,
 };
-use rg_db::ops::lfs_lock_ops::{self, LockAttempt};
+use rg_db::ops::ci_schedule_ops::{self, TickClaim};
+use rg_db::ops::imported_object_ops::{self, ObjectKind, SourceRepository};
+use rg_db::ops::lfs_lock_ops::{self, LockAttempt, LockQuery};
 use rg_db::ops::oci_ops::{self, ManifestInsertOutcome};
 use rg_db::ops::sso_provider_ops::{self, SsoProviderInput, SsoProviderUpdate};
 use rg_db::ops::{
-    branch_push_ops, ci_environment_ops, commit_status_ops, email_confirmation_ops,
-    notification_ops, npm_dist_tag_ops, oauth_account_ops, org_ops, package_file_ops, package_ops,
-    package_registry_ops, package_version_ops, pipeline_matrix_ops, pipeline_ops,
-    protected_branch_ops, pull_request_ops, release_ops, runner_ops, thread_subscription_ops,
-    user_ops, wiki_page_ops,
+    artifact_ops, audit_log_ops, branch_push_ops, ci_environment_ops, commit_status_ops,
+    email_confirmation_ops, login_log_ops, mirror_ops, notification_ops, npm_dist_tag_ops,
+    oauth_account_ops, org_ops, package_file_ops, package_ops, package_registry_ops,
+    package_version_ops, pipeline_matrix_ops, pipeline_ops, protected_branch_ops,
+    protected_tag_ops, pull_request_ops, push_mirror_ops, release_ops, runner_ops,
+    thread_subscription_ops, user_ops, wiki_page_ops,
 };
+use rg_db::sea_orm::sea_query::Expr;
 use rg_db::sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, NotSet, QueryFilter, Set,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr,
+    EntityTrait, NotSet, QueryFilter, Set, Statement, TransactionTrait,
 };
 
 struct Fixture {
@@ -31,6 +36,21 @@ struct Fixture {
     repo_id: i64,
     /// Holds the SQLite file for the test's lifetime; `None` on a server.
     _dir: Option<tempfile::TempDir>,
+}
+
+/// Run the migrations. One that [`upgrade_again`] made another test forget is run
+/// by whichever test comes first, beside the statements of all the others, and the
+/// server may end it to resolve a deadlock.
+async fn migrate(db: &DatabaseConnection) {
+    for attempt in 1.. {
+        match rg_db::run_migrations(db).await {
+            Ok(()) => return,
+            Err(error) if attempt < 20 && rg_db::is_retryable_transaction_error_anyhow(&error) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("run migrations: {error:#}"),
+        }
+    }
 }
 
 /// A migrated database with an account and a repository of its own. Names carry
@@ -47,7 +67,7 @@ async fn fixture() -> Fixture {
     let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 2)
         .await
         .expect("connect to the test database");
-    rg_db::run_migrations(&db).await.expect("run migrations");
+    migrate(&db).await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let name = format!("dialect{}", &suffix[..10]);
@@ -447,22 +467,6 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
     for (context, state) in [("ci/build", "failure"), ("CI/Build", "success")] {
         report(context, state).await.expect("report a check");
     }
-    // A name the server equates with one that has reported is said to be taken,
-    // and the report of the other check stays as it was.
-    match report("ci/build\u{200b}", "success").await {
-        Ok(_) => {
-            commit_status::Entity::delete_many()
-                .filter(commit_status::Column::Context.eq("ci/build\u{200b}"))
-                .filter(commit_status::Column::RepoId.eq(repo_id))
-                .exec(db)
-                .await
-                .expect("take the double back");
-        }
-        Err(error) => {
-            let taken = error.downcast_ref::<commit_status_ops::SameNameToTheDatabase>();
-            assert_eq!(taken.expect("a taken name").other, "ci/build", "{error:#}");
-        }
-    }
     let mut reported: Vec<_> = commit_status_ops::list_by_sha(db, repo_id, sha)
         .await
         .expect("list the checks of a commit")
@@ -517,102 +521,452 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
 }
 
 /// MySQL takes `é` in one code point and in two for the same name, and does not
-/// see a character that takes no room. A lookup of the one must still not answer
-/// with the row of the other, and must not write to it (card_68c0134891d0).
+/// see a character that takes no room. Everywhere else they are two names, so
+/// both can be there, and asking for the one never answers with the other
+/// (card_68c0134891d0, card_0abda51b2004).
 #[tokio::test]
-async fn a_name_that_only_looks_the_same_is_not_answered_for_another_on_every_backend() {
+async fn names_that_only_look_the_same_stand_side_by_side_on_every_backend() {
     let fixture = fixture().await;
     let db = &fixture.db;
-    let (repo_id, user_id) = (fixture.repo_id, fixture.user_id);
-    let now = chrono::Utc::now();
-    let registry = package_registry_ops::find_or_create(db, repo_id, "npm")
-        .await
-        .expect("create a registry");
-    let mut mixed: Vec<String> = Vec::new();
-    for (name, double) in [
-        ("\u{e9}tude", "e\u{301}tude"),
-        ("release", "rel\u{200b}ease"),
+    let mut wrong: Vec<String> = Vec::new();
+    // The same letter in one code point and in two, and a character that takes
+    // no room.
+    for pair in [
+        ["\u{e9}tude", "e\u{301}tude"],
+        ["release", "rel\u{200b}ease"],
     ] {
-        let mut same = |what: &str, found: bool| {
-            if found {
-                mixed.push(format!("{what} {double:?} is the one of {name:?}"));
-            }
-        };
-
-        let package = package_ops::create(db, registry.id, user_id, name, None, None, None)
-            .await
-            .expect("create a package");
-        let found = package_ops::find_by_registry_and_name(db, registry.id, double).await;
-        same("package", found.expect("find a package").is_some());
-
-        let version = |number: &'static str| {
-            package_version_ops::create(db, package.id, number, None, None, None, 1, None, None)
-        };
-        let first = version(name).await.expect("create a version");
-        let other = version("2.0.0").await.expect("create another version");
-        let found = package_version_ops::find_by_package_and_version(db, package.id, double).await;
-        same("version", found.expect("find a version").is_some());
-        let listed =
-            package_version_ops::list_by_package_and_versions(db, package.id, vec![double.into()])
-                .await
-                .expect("find versions by their numbers");
-        same("listed version", !listed.is_empty());
-
-        // The tag of the one keeps its version, whatever becomes of the other.
-        npm_dist_tag_ops::upsert(db, package.id, name, first.id)
-            .await
-            .expect("tag a version");
-        let tagged = || async {
-            npm_dist_tag_ops::list_by_package(db, package.id)
-                .await
-                .expect("list the tags")
-                .into_iter()
-                .find(|(tag, _)| tag == name)
-                .map(|(_, version)| version.id)
-        };
-        let transaction = db.begin().await.expect("begin");
-        match npm_dist_tag_ops::upsert(&transaction, package.id, double, other.id)
-            .await
-            .expect("tag another version")
-        {
-            true => transaction.commit().await.expect("commit"),
-            false => transaction.rollback().await.expect("roll back"),
+        // Written one after the other, then read: what the second write did to
+        // the first shows as well.
+        for name in pair {
+            write_everything_named(&fixture, name, &mut wrong).await;
         }
-        same("moved dist-tag", tagged().await != Some(first.id));
-        npm_dist_tag_ops::delete(db, package.id, double)
+        for name in pair {
+            read_everything_named(&fixture, name, &mut wrong).await;
+        }
+        // Dropping the one leaves the other.
+        let registry = package_registry_ops::find_or_create(db, fixture.repo_id, "generic")
+            .await
+            .expect("find the registry");
+        let tagged = package_ops::find_by_registry_and_name(db, registry.id, "tagged")
+            .await
+            .expect("find the tagged package")
+            .expect("the tagged package");
+        npm_dist_tag_ops::delete(db, tagged.id, pair[1])
             .await
             .expect("delete a tag");
-        same("deleted dist-tag", tagged().await.is_none());
-
-        package_file_ops::create(
-            db,
-            first.id,
-            name,
-            1,
-            Default::default(),
-            &format!("a/{name}"),
-        )
-        .await
-        .expect("record a file");
-        let holders = package_file_ops::versions_holding(db, registry.id, double).await;
-        same("file", !holders.expect("find a file").is_empty());
-        let stored = package_file_ops::exists_by_storage_path(db, &format!("a/{double}")).await;
-        same("stored file", stored.expect("find a stored file"));
-
-        let page = wiki_page::ActiveModel {
-            repo_id: Set(repo_id),
-            title: Set(name.to_string()),
-            content: Set("text".to_string()),
-            edit_version: Set(0),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        };
-        wiki_page_ops::create(db, page).await.expect("write a page");
-        let found = wiki_page_ops::find_by_repo_and_title(db, repo_id, double).await;
-        same("page", found.expect("find a page").is_some());
+        let left: Vec<String> = npm_dist_tag_ops::list_by_package(db, tagged.id)
+            .await
+            .expect("list the tags")
+            .into_iter()
+            .map(|(tag, _)| tag)
+            .collect();
+        if !left.iter().any(|tag| tag == pair[0]) || left.iter().any(|tag| tag == pair[1]) {
+            wrong.push(format!("deleting dist-tag {:?} left {left:?}", pair[1]));
+        }
     }
-    assert!(mixed.is_empty(), "{}", mixed.join("\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Make one of everything that a name has to be the only one of, all called
+/// `name`, each saying so in a column of its own.
+async fn write_everything_named(fixture: &Fixture, name: &str, wrong: &mut Vec<String>) {
+    let (db, repo_id, user_id) = (&fixture.db, fixture.repo_id, fixture.user_id);
+    let now = chrono::Utc::now();
+    let mut refused = |what: &str, error: String| {
+        wrong.push(format!("{what} {name:?} is refused: {error}"));
+    };
+
+    // A package, a version, a file and a dist-tag. Those of the second name
+    // hang off packages of their own, so that one refusal does not hide the
+    // next.
+    let registry = package_registry_ops::find_or_create(db, repo_id, "generic")
+        .await
+        .expect("create a registry");
+    let package = |name: &'static str| {
+        package_ops::find_or_create(db, registry.id, user_id, name, None, None, None)
+    };
+    let version = |package: i64, number: &str, of: &str| {
+        let (number, of) = (number.to_string(), of.to_string());
+        async move {
+            package_version_ops::create(db, package, &number, None, None, Some(&of), 1, None, None)
+                .await
+        }
+    };
+    if let Err(error) =
+        package_ops::create(db, registry.id, user_id, name, Some(name), None, None).await
+    {
+        refused("package", error.to_string());
+    }
+    let versions = package("versions").await.expect("create a package").id;
+    if let Err(error) = version(versions, name, name).await {
+        refused("version", error.to_string());
+    }
+    // The key a protocol derives is unique beside the version it comes from.
+    let keyed = package("keyed").await.expect("create a package").id;
+    let number: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
+    if let Err(error) = package_version_ops::create(
+        db,
+        keyed,
+        &number,
+        Some(name),
+        None,
+        Some(name),
+        1,
+        None,
+        None,
+    )
+    .await
+    {
+        refused("version key", error.to_string());
+    }
+    let variants = package("variants").await.expect("create a package").id;
+    if let Err(error) = package_version_ops::create_with_protocol_identity(
+        db,
+        variants,
+        "1.0.0",
+        None,
+        name,
+        None,
+        Some(name),
+        1,
+        None,
+        None,
+    )
+    .await
+    {
+        refused("version variant", error.to_string());
+    }
+    let holder = package("files").await.expect("create a package").id;
+    let holder = match package_version_ops::find_by_package_and_version(db, holder, "1.0.0")
+        .await
+        .expect("find the version of the files")
+    {
+        Some(holder) => holder.id,
+        None => {
+            version(holder, "1.0.0", "files")
+                .await
+                .expect("create the version of the files")
+                .id
+        }
+    };
+    if let Err(error) = package_file_ops::create(
+        db,
+        holder,
+        name,
+        1,
+        Default::default(),
+        &format!("{holder}/{name}"),
+    )
+    .await
+    {
+        refused("package file", error.to_string());
+    }
+    let tagged = package("tagged").await.expect("create a package").id;
+    let pointed = version(tagged, &number, name)
+        .await
+        .expect("create the version of a tag");
+    if let Err(error) = npm_dist_tag_ops::upsert(db, tagged, name, pointed.id).await {
+        refused("dist-tag", error.to_string());
+    }
+
+    let page = wiki_page::ActiveModel {
+        repo_id: Set(repo_id),
+        title: Set(name.to_string()),
+        content: Set(name.to_string()),
+        edit_version: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    if let Err(error) = wiki_page_ops::create(db, page).await {
+        refused("wiki page", format!("{error:#}"));
+    }
+    let rule = protected_branch::ActiveModel {
+        repo_id: Set(repo_id),
+        branch_name: Set(name.to_string()),
+        require_pr: Set(true),
+        require_status_check: Set(false),
+        required_status_checks: Set(Some(name.to_string())),
+        require_approval: Set(false),
+        allow_force_push: Set(false),
+        require_signed_commits: Set(false),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    if let Err(error) = protected_branch_ops::create_with_push_grants(db, rule, None).await {
+        refused("branch rule", format!("{error:#}"));
+    }
+    let rule = protected_tag::ActiveModel {
+        repo_id: Set(repo_id),
+        pattern: Set(name.to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    if let Err(error) = protected_tag_ops::create_with_push_grants(db, rule, None).await {
+        refused("tag rule", format!("{error:#}"));
+    }
+    let release = release::ActiveModel {
+        repo_id: Set(repo_id),
+        tag_name: Set(name.to_string()),
+        target_commitish: Set("main".to_string()),
+        title: Set(name.to_string()),
+        is_draft: Set(false),
+        is_prerelease: Set(false),
+        author_id: Set(Some(user_id)),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    if let Err(error) = release_ops::create(db, release).await {
+        refused("release", format!("{error:#}"));
+    }
+    let sha = "5555555555555555555555555555555555555555";
+    let status = commit_status::ActiveModel {
+        repo_id: Set(repo_id),
+        sha: Set(sha.to_string()),
+        state: Set("success".to_string()),
+        context: Set(name.to_string()),
+        description: Set(Some(name.to_string())),
+        target_url: Set(None),
+        creator_id: Set(Some(user_id)),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    if let Err(error) = commit_status_ops::create_or_update(db, repo_id, sha, name, status).await {
+        refused("check", format!("{error:#}"));
+    }
+    match lfs_lock_ops::create(db, repo_id, name, Some(name), user_id, now).await {
+        Ok(LockAttempt::Created(_)) => {}
+        Ok(LockAttempt::Held(lock)) => refused("lock", format!("held by {:?}", lock.path)),
+        Err(error) => refused("lock", format!("{error:#}")),
+    }
+    // Seen for the first time, and then due.
+    for (minute, expected) in [(1_000, TickClaim::Recorded), (1_010, TickClaim::Claimed)] {
+        let claim = ci_schedule_ops::claim_tick(db, repo_id, name, "0 3 * * *", minute, 5)
+            .await
+            .expect("claim a tick");
+        if claim != expected {
+            refused("schedule", format!("{claim:?} at {minute}"));
+        }
+    }
+    let begun = imported_object_ops::begin(db, &source(repo_id), ObjectKind::Release, name).await;
+    if let Err(error) = begun {
+        refused("imported object", format!("{error:#}"));
+    }
+    let linked = oauth_account::ActiveModel {
+        user_id: Set(user_id),
+        provider: Set(format!("sso{repo_id}")),
+        provider_user_id: Set(name.to_string()),
+        provider_username: Set(name.to_string()),
+        email: Set("somebody@example.com".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await;
+    if let Err(error) = linked {
+        refused("external account", error.to_string());
+    }
+    // A sign-in provider, and the one account everybody has with it.
+    let slug = format!("{name}{repo_id}");
+    let provider = SsoProviderInput {
+        name,
+        slug: &slug,
+        provider_type: "oidc",
+        ..Default::default()
+    };
+    if let Err(error) = sso_provider_ops::create(db, provider).await {
+        refused("sign-in provider", error.to_string());
+    }
+    let linked =
+        oauth_account_ops::link(db, user_id, &slug, "1", name, "somebody@example.com").await;
+    if let Err(error) = linked {
+        refused("account of a provider", error.to_string());
+    }
+}
+
+fn source(repo_id: i64) -> SourceRepository<'static> {
+    SourceRepository {
+        repo_id,
+        origin: "github:https://example.com:443",
+        source_repo_id: 7,
+    }
+}
+
+/// Ask for everything [`write_everything_named`] made, by its name. Each answer
+/// has to be the row that says `name`.
+async fn read_everything_named(fixture: &Fixture, name: &str, wrong: &mut Vec<String>) {
+    let (db, repo_id) = (&fixture.db, fixture.repo_id);
+    let mut check = |what: &str, found: Option<String>| {
+        if found.as_deref() != Some(name) {
+            wrong.push(format!("{what} {name:?} is answered with {found:?}"));
+        }
+    };
+
+    let registry = package_registry_ops::find_or_create(db, repo_id, "generic")
+        .await
+        .expect("find the registry");
+    let package = |name: &str| {
+        let name = name.to_string();
+        async move {
+            package_ops::find_by_registry_and_name(db, registry.id, &name)
+                .await
+                .expect("find a package")
+        }
+    };
+    let holder = |name: &'static str| {
+        let found = package(name);
+        async move { found.await.expect("the package is there").id }
+    };
+    check(
+        "package",
+        package(name).await.and_then(|found| found.description),
+    );
+    let versions = holder("versions").await;
+    let found = package_version_ops::find_by_package_and_version(db, versions, name)
+        .await
+        .expect("find a version");
+    check("version", found.and_then(|found| found.metadata));
+    let listed = package_version_ops::list_by_package_and_versions(db, versions, vec![name.into()])
+        .await
+        .expect("find versions by their numbers");
+    check(
+        "listed versions",
+        listed
+            .iter()
+            .map(|one| one.version.clone())
+            .reduce(|a, b| a + &b),
+    );
+    let keyed = holder("keyed").await;
+    let found = package_version_ops::find_by_package_and_protocol_version_key(db, keyed, name)
+        .await
+        .expect("find a version by its key");
+    check("version key", found.and_then(|found| found.metadata));
+    let variants = package_version_ops::list_by_package(db, holder("variants").await)
+        .await
+        .expect("list the variants");
+    let variant = variants
+        .into_iter()
+        .find(|found| found.protocol_variant_key == name);
+    check("version variant", variant.and_then(|found| found.metadata));
+
+    let holders = package_file_ops::versions_holding(db, registry.id, name)
+        .await
+        .expect("find who holds a file");
+    let mut files = Vec::new();
+    for holder in holders {
+        for file in package_file_ops::list_by_version(db, holder.id)
+            .await
+            .expect("list the files of a version")
+        {
+            if file.storage_path == format!("{}/{name}", holder.id) {
+                files.push(file.filename);
+            }
+        }
+    }
+    check("package file", files.pop());
+    let tags = npm_dist_tag_ops::list_by_package(db, holder("tagged").await)
+        .await
+        .expect("list the tags");
+    let tag = tags.into_iter().find(|(tag, _)| tag == name);
+    check("dist-tag", tag.and_then(|(_, version)| version.metadata));
+
+    let page = wiki_page_ops::find_by_repo_and_title(db, repo_id, name)
+        .await
+        .expect("find a page");
+    check("wiki page", page.map(|page| page.content));
+    let rule = protected_branch_ops::find_by_repo_and_branch(db, repo_id, name)
+        .await
+        .expect("find a branch rule");
+    check(
+        "branch rule",
+        rule.and_then(|rule| rule.required_status_checks),
+    );
+    let rules = protected_tag_ops::list_by_repo(db, repo_id)
+        .await
+        .expect("list the tag rules");
+    let rule = rules.into_iter().find(|rule| rule.pattern == name);
+    check("tag rule", rule.map(|rule| rule.pattern));
+    let release = release_ops::find_by_repo_and_tag(db, repo_id, name)
+        .await
+        .expect("find a release");
+    check("release", release.map(|release| release.title));
+    let sha = "5555555555555555555555555555555555555555";
+    let checks = commit_status_ops::list_by_sha(db, repo_id, sha)
+        .await
+        .expect("list the checks of a commit");
+    let status = checks.into_iter().find(|status| status.context == name);
+    check("check", status.and_then(|status| status.description));
+    let query = LockQuery {
+        path: Some(name),
+        ..Default::default()
+    };
+    let (mut locks, _) = lfs_lock_ops::list(db, repo_id, &query, 10)
+        .await
+        .expect("list the locks on a path");
+    check("lock", locks.pop().and_then(|lock| lock.ref_name));
+    let ticks = ci_schedule_ops::list_for_repo(db, repo_id)
+        .await
+        .expect("list the schedules");
+    let tick = ticks.into_iter().find(|tick| tick.workflow == name);
+    check(
+        "schedule",
+        tick.filter(|tick| tick.last_tick_minute == 1_010)
+            .map(|tick| tick.workflow),
+    );
+    let object = imported_object_ops::find(db, &source(repo_id), ObjectKind::Release, name)
+        .await
+        .expect("find an imported object");
+    check("imported object", object.map(|object| object.source_id));
+    let account = oauth_account_ops::find_by_provider_and_uid(db, &format!("sso{repo_id}"), name)
+        .await
+        .expect("find an external account");
+    check(
+        "external account",
+        account.map(|account| account.provider_username),
+    );
+    let slug = format!("{name}{repo_id}");
+    let provider = sso_provider_ops::find_by_slug(db, &slug)
+        .await
+        .expect("find a sign-in provider");
+    check("sign-in provider", provider.map(|provider| provider.name));
+    let account = oauth_account_ops::find_by_provider_and_uid(db, &slug, "1")
+        .await
+        .expect("find an account of a provider");
+    check(
+        "account of a provider",
+        account.map(|account| account.provider_username),
+    );
+}
+
+/// A name is still the only one of its kind: the very same bytes are refused,
+/// also where the database compared by its collation before.
+#[tokio::test]
+async fn the_very_same_name_is_refused_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let name = "e\u{301}tude";
+    let registry = package_registry_ops::find_or_create(db, fixture.repo_id, "generic")
+        .await
+        .expect("create a registry");
+    let create = || package_ops::create(db, registry.id, fixture.user_id, name, None, None, None);
+    let first = create().await.expect("create a package");
+    let refused = |what: &str, again: Result<(), DbErr>| match again {
+        Ok(()) => panic!("there are two of {what} {name:?}"),
+        Err(error) => assert!(rg_db::is_unique_violation(&error), "{what}: {error}"),
+    };
+    refused("package", create().await.map(drop));
+    let version =
+        || package_version_ops::create(db, first.id, name, None, None, None, 1, None, None);
+    let one = version().await.expect("create a version");
+    refused("version", version().await.map(drop));
+    let file = || package_file_ops::create(db, one.id, name, 1, Default::default(), "a/b");
+    file().await.expect("record a file");
+    refused("file", file().await.map(drop));
 }
 
 /// What a workflow, an organization or a push names: an environment, a matrix
@@ -672,14 +1026,12 @@ async fn a_name_a_workflow_or_an_organization_chose_is_answered_only_for_itself_
         let found = org_ops::find_team_by_name(db, org.id, double).await;
         same("team", found.expect("find a team").is_some());
 
-        // Two that differ in case are two names to everybody.
-        if name.eq_ignore_ascii_case(double) {
-            let created =
-                ci_environment_ops::create_with_approvers(db, environment(double), Vec::new());
-            same("new environment", created.await.is_err());
-            let created = org_ops::create_team(db, org.id, double, None, "read").await;
-            same("new team", created.is_err());
-        }
+        // They are two names to everybody, so both can be there.
+        let created =
+            ci_environment_ops::create_with_approvers(db, environment(double), Vec::new());
+        same("new environment", created.await.is_err());
+        let created = org_ops::create_team(db, org.id, double, None, "read").await;
+        same("new team", created.is_err());
 
         let sha = "5555555555555555555555555555555555555555";
         let branch = format!("refs/heads/{name}");
@@ -842,6 +1194,26 @@ async fn an_account_is_not_found_by_an_address_that_only_looks_like_its_own_on_e
     assert!(mixed.is_empty(), "{}", mixed.join("\n"));
 }
 
+/// A directory takes a `uid` for the same one in any case (RFC 4519).
+#[tokio::test]
+async fn a_directory_account_is_found_by_its_uid_in_any_case_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let uid = format!("u{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let email = format!("{uid}@example.com");
+    let account = user_ops::create_ldap_user(db, 1, &uid, &email, None, Some(&uid))
+        .await
+        .expect("create an account");
+    for typed in [uid.clone(), uid.to_uppercase()] {
+        let found = user_ops::find_by_ldap_provider_and_uid(db, 1, &typed)
+            .await
+            .expect("look a uid up");
+        assert_eq!(found.map(|user| user.id), Some(account.id), "{typed}");
+    }
+    let elsewhere = user_ops::find_by_ldap_provider_and_uid(db, 2, &uid).await;
+    assert!(elsewhere.expect("look a uid up").is_none());
+}
+
 /// The links of a provider name it by its slug, and the code compares the two
 /// byte for byte. So does the database, or a provider cannot be renamed from
 /// `Corp` to `corp`, and signs in under a name nobody can unlink (W12C-R2).
@@ -950,5 +1322,721 @@ async fn a_package_name_is_one_package_by_the_rule_of_its_protocol_on_every_back
             other.expect("publish at the same time").id,
             "{package_type}"
         );
+    }
+}
+
+/// Bring the database to where the release before `migration` left it, and
+/// upgrade it again. The migration's own record is what goes: it changes rows,
+/// not the schema, and the rows the test needs are written by the test.
+///
+/// An upgrade has its database to itself. On a server the other tests write to
+/// the same one meanwhile, so one that lost a collision with them starts again.
+async fn upgrade_again(db: &DatabaseConnection, migration: &str) {
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
+    db.execute_unprepared(&format!(
+        "DELETE FROM seaql_migrations WHERE version = '{migration}'"
+    ))
+    .await
+    .expect("forget the migration");
+    migrate(db).await;
+}
+
+/// The three public providers every instance is born with stand switched off
+/// and without keys. An administrator who fills one in and switches it on has
+/// not said that anybody with an account there may have one here
+/// (card_5b58b82bcb34). A provider somebody set up keeps what it says.
+#[tokio::test]
+async fn an_untouched_public_provider_creates_no_accounts_on_every_backend() {
+    use rg_db::entities::sso_provider;
+
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let creates_accounts = |slug: &'static str| async move {
+        rg_db::ops::sso_provider_ops::find_by_slug(db, slug)
+            .await
+            .expect("read the provider")
+            .unwrap_or_else(|| panic!("{slug} is one of the providers an instance is born with"))
+            .auto_provision
+    };
+    for slug in ["github", "google", "gitlab"] {
+        assert!(!creates_accounts(slug).await, "a new instance: {slug}");
+    }
+
+    // An instance of the release before, which had `true` for all of them.
+    let write = |slug: &'static str, enabled: bool, client_id: Option<&'static str>| async move {
+        let row = rg_db::ops::sso_provider_ops::find_by_slug(db, slug)
+            .await
+            .expect("read the provider")
+            .expect("the provider");
+        let mut row: sso_provider::ActiveModel = row.into();
+        row.enabled = Set(enabled);
+        row.client_id = Set(client_id.map(str::to_string));
+        row.auto_provision = Set(true);
+        row.update(db).await.expect("write the provider");
+    };
+    write("github", true, Some("client")).await;
+    write("google", false, Some("client")).await;
+    write("gitlab", false, Some("")).await;
+    let directory = format!(
+        "directory-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+    let now = chrono::Utc::now();
+    let directory = sso_provider::ActiveModel {
+        name: Set("Directory".to_string()),
+        slug: Set(directory),
+        provider_type: Set("ldap".to_string()),
+        enabled: Set(false),
+        auto_provision: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("a directory of the instance's own");
+
+    const MIGRATION: &str = "m20261226_000020_untouched_sso_providers";
+    // Twice: a start cut off after the write and before its record.
+    for _ in 0..2 {
+        upgrade_again(db, MIGRATION).await;
+        assert!(!creates_accounts("gitlab").await, "untouched");
+        assert!(creates_accounts("github").await, "in use");
+        assert!(creates_accounts("google").await, "set up, and off for now");
+        let kept = rg_db::ops::sso_provider_ops::find_by_id(db, directory.id)
+            .await
+            .expect("read the directory")
+            .expect("the directory");
+        assert!(kept.auto_provision, "not one an instance is born with");
+    }
+
+    // A server's database is there for the next run.
+    write("github", false, None).await;
+    write("google", false, None).await;
+    upgrade_again(db, MIGRATION).await;
+}
+
+/// An issue and a pull request of `fixture`'s repository in `milestone`.
+async fn planned_work(fixture: &Fixture, number: i64, milestone: i64) -> (i64, i64) {
+    let now = chrono::Utc::now();
+    let issue = rg_db::entities::issue::ActiveModel {
+        repo_id: Set(fixture.repo_id),
+        number: Set(number),
+        title: Set("planned".to_string()),
+        state: Set("open".to_string()),
+        author_id: Set(fixture.user_id),
+        milestone_id: Set(Some(milestone)),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&fixture.db)
+    .await
+    .expect("open an issue");
+    let pull = pull_request::ActiveModel {
+        repo_id: Set(fixture.repo_id),
+        number: Set(number + 1),
+        title: Set("planned".to_string()),
+        state: Set("open".to_string()),
+        is_draft: Set(false),
+        auto_merge_enabled: Set(false),
+        author_id: Set(fixture.user_id),
+        head_branch: Set("work".to_string()),
+        base_branch: Set("main".to_string()),
+        milestone_id: Set(Some(milestone)),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&fixture.db)
+    .await
+    .expect("open a pull request");
+    (issue.id, pull.id)
+}
+
+/// The milestones an issue and a pull request name.
+async fn milestones_of(db: &DatabaseConnection, work: (i64, i64)) -> (Option<i64>, Option<i64>) {
+    let issue = rg_db::entities::issue::Entity::find_by_id(work.0)
+        .one(db)
+        .await
+        .expect("read the issue")
+        .expect("the issue");
+    let pull = pull_request::Entity::find_by_id(work.1)
+        .one(db)
+        .await
+        .expect("read the pull request")
+        .expect("the pull request");
+    (issue.milestone_id, pull.milestone_id)
+}
+
+async fn new_milestone(fixture: &Fixture, title: &str) -> i64 {
+    let now = chrono::Utc::now();
+    rg_db::ops::milestone_ops::create(
+        &fixture.db,
+        rg_db::entities::milestone::ActiveModel {
+            repo_id: Set(fixture.repo_id),
+            title: Set(title.to_string()),
+            state: Set("open".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create a milestone")
+    .id
+}
+
+/// Deleting a milestone takes its issues and pull requests out of it, and
+/// those of another keep theirs (card_b4d057ac5a87).
+#[tokio::test]
+async fn a_deleted_milestone_is_named_by_nothing_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let gone = new_milestone(&fixture, "1.0").await;
+    let kept = new_milestone(&fixture, "2.0").await;
+    let left = planned_work(&fixture, 1, gone).await;
+    let untouched = planned_work(&fixture, 3, kept).await;
+
+    assert!(rg_db::ops::milestone_ops::delete_by_id(db, gone)
+        .await
+        .expect("delete the milestone"));
+
+    assert_eq!(milestones_of(db, left).await, (None, None));
+    assert_eq!(milestones_of(db, untouched).await, (Some(kept), Some(kept)));
+    assert!(
+        !rg_db::ops::milestone_ops::delete_by_id(db, gone)
+            .await
+            .expect("delete it again"),
+        "a milestone was deleted twice"
+    );
+}
+
+/// What earlier releases left behind goes with the upgrade: an issue and a
+/// pull request that name a milestone deleted long ago.
+#[tokio::test]
+async fn the_upgrade_forgets_milestones_that_are_gone_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let kept = new_milestone(&fixture, "2.0").await;
+    let gone = new_milestone(&fixture, "1.0").await;
+    let left = planned_work(&fixture, 1, gone).await;
+    let untouched = planned_work(&fixture, 3, kept).await;
+    // As those releases deleted one.
+    rg_db::entities::milestone::Entity::delete_by_id(gone)
+        .exec(db)
+        .await
+        .expect("delete the row alone");
+    assert_eq!(milestones_of(db, left).await, (Some(gone), Some(gone)));
+
+    for _ in 0..2 {
+        upgrade_again(db, "m20261226_000021_milestones_that_are_gone").await;
+        assert_eq!(milestones_of(db, left).await, (None, None));
+        assert_eq!(milestones_of(db, untouched).await, (Some(kept), Some(kept)));
+    }
+}
+
+/// Whoever is putting an issue into a milestone holds it, and a delete that
+/// comes meanwhile waits and then clears that issue as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_milestone_is_not_deleted_past_an_issue_on_its_way_in_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let milestone = new_milestone(&fixture, "1.0").await;
+    let work = planned_work(&fixture, 1, milestone).await;
+    rg_db::entities::issue::Entity::update_many()
+        .col_expr(
+            rg_db::entities::issue::Column::MilestoneId,
+            rg_db::sea_orm::sea_query::Expr::value(Option::<i64>::None),
+        )
+        .filter(rg_db::entities::issue::Column::Id.eq(work.0))
+        .exec(db)
+        .await
+        .expect("take the issue out");
+
+    let writer = db.begin().await.expect("begin");
+    assert!(rg_db::ops::milestone_ops::hold(&writer, milestone)
+        .await
+        .expect("hold the milestone"));
+    let delete = {
+        let db = db.clone();
+        tokio::spawn(async move { rg_db::ops::milestone_ops::delete_by_id(&db, milestone).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!delete.is_finished(), "the delete went past the issue");
+    rg_db::entities::issue::Entity::update_many()
+        .col_expr(
+            rg_db::entities::issue::Column::MilestoneId,
+            rg_db::sea_orm::sea_query::Expr::value(milestone),
+        )
+        .filter(rg_db::entities::issue::Column::Id.eq(work.0))
+        .exec(&writer)
+        .await
+        .expect("put the issue in");
+    writer.commit().await.expect("commit");
+
+    assert!(delete.await.expect("join").expect("delete the milestone"));
+    assert_eq!(milestones_of(db, work).await, (None, None));
+
+    let late = db.begin().await.expect("begin");
+    assert!(!rg_db::ops::milestone_ops::hold(&late, milestone)
+        .await
+        .expect("look for the milestone"));
+    late.rollback().await.expect("roll back");
+}
+
+/// Change the name of an account that was read, after somebody else did.
+async fn rename_after_somebody_else(db: &DatabaseConnection, user_id: i64) -> anyhow::Result<()> {
+    let read = Statement::from_string(
+        db.get_database_backend(),
+        format!("SELECT display_name FROM users WHERE id = {user_id}"),
+    );
+    let rename =
+        |name: &str| format!("UPDATE users SET display_name = '{name}' WHERE id = {user_id}");
+    let transaction = db.begin().await?;
+    transaction.query_one(read).await?;
+    db.execute_unprepared(&rename(&uuid::Uuid::new_v4().simple().to_string()))
+        .await?;
+    transaction.execute_unprepared(&rename("second")).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// MariaDB 11.8 refuses to write a row that has changed since the transaction
+/// read (1020), where MySQL and PostgreSQL carry on. Most transactions are
+/// written for the latter: two jobs that wrote their logs at one time were
+/// enough to lose one (card_f29a1809b232).
+#[tokio::test]
+async fn a_row_changed_since_it_was_read_is_written_on_every_server() {
+    let fixture = fixture().await;
+    // SQLite has one writer, and refuses a transaction that read before it.
+    if fixture.db.get_database_backend() == DatabaseBackend::Sqlite {
+        return;
+    }
+    rename_after_somebody_else(&fixture.db, fixture.user_id)
+        .await
+        .expect("write a row somebody else has written since");
+}
+
+/// A server that does refuse it has rolled the transaction back, as it does for
+/// a deadlock, and says so by number alone: its SQLSTATE is `HY000`
+/// (card_0dd56e4d1cc3).
+#[tokio::test]
+async fn a_transaction_the_server_rolled_back_is_begun_again() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    if db.get_database_backend() != DatabaseBackend::MySql {
+        return;
+    }
+    // Both connections of the pool, so whichever begins has it.
+    let first = db.begin().await.expect("take a connection");
+    let second = db.begin().await.expect("take the other connection");
+    let on = "SET SESSION innodb_snapshot_isolation = ON";
+    let known = first.execute_unprepared(on).await.is_ok();
+    assert_eq!(second.execute_unprepared(on).await.is_ok(), known);
+    first.rollback().await.expect("give the connection back");
+    second.rollback().await.expect("give the connection back");
+    if !known {
+        return; // MySQL has no such setting.
+    }
+
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    rg_db::contention::retry_transaction("rename an account", || async {
+        if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return rename_after_somebody_else(db, fixture.user_id).await;
+        }
+        Ok(())
+    })
+    .await
+    .expect("begin the refused transaction again");
+    assert_eq!(attempts.into_inner(), 2, "the server refused nothing");
+}
+
+/// A wait for a lock that ran out is not begun again: MySQL lets it last 50
+/// seconds, and each new try as long. MySQL also leaves the transaction open and
+/// what it did before in it, which must not be kept, nor go to whoever takes the
+/// connection next.
+#[tokio::test]
+async fn a_wait_for_a_lock_that_ran_out_is_not_begun_again() {
+    let fixture = fixture().await;
+    let (db, user_id, repo_id) = (&fixture.db, fixture.user_id, fixture.repo_id);
+    let limit = match db.get_database_backend() {
+        DatabaseBackend::Sqlite => return, // It has no locks of rows.
+        DatabaseBackend::MySql => "SET SESSION innodb_lock_wait_timeout = 1",
+        DatabaseBackend::Postgres => "SET SESSION lock_timeout = '1s'",
+    };
+    let rename =
+        |name: &str| format!("UPDATE users SET display_name = '{name}' WHERE id = {user_id}");
+    let describe =
+        |text: &str| format!("UPDATE repositories SET description = '{text}' WHERE id = {repo_id}");
+    let name = |row: Option<rg_db::sea_orm::QueryResult>| {
+        row.expect("the account is there")
+            .try_get_by_index::<Option<String>>(0)
+            .expect("a name")
+    };
+    let read = Statement::from_string(
+        db.get_database_backend(),
+        format!("SELECT display_name FROM users WHERE id = {user_id}"),
+    );
+
+    let holder = db.begin().await.expect("begin to hold the row");
+    holder
+        .execute_unprepared(&describe("held"))
+        .await
+        .expect("hold the row");
+    // The other connection of the pool, the only one left.
+    db.execute_unprepared(limit)
+        .await
+        .expect("limit the wait for a lock");
+
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let error = rg_db::contention::retry_transaction("describe a repository", || async {
+        attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let transaction = db.begin().await?;
+        transaction.execute_unprepared(&rename("half")).await?;
+        transaction.execute_unprepared(&describe("late")).await?;
+        transaction.commit().await?;
+        Ok(())
+    })
+    .await
+    .expect_err("the row is held");
+    assert_eq!(attempts.into_inner(), 1, "{error:#}");
+    let error = error.downcast_ref::<DbErr>().expect("the server's answer");
+    assert!(rg_db::is_contention(error), "{error}");
+    assert!(!rg_db::is_retryable_transaction_error(error), "{error}");
+
+    let kept = name(db.query_one(read.clone()).await.expect("read the account"));
+    assert_eq!(kept.as_deref(), Some("Dialects"), "half of it was kept");
+    // Seen from the other connection only if no transaction was left open here.
+    db.execute_unprepared(&rename("after"))
+        .await
+        .expect("use the connection again");
+    holder.rollback().await.expect("let the row go");
+    let one = db.begin().await.expect("take a connection");
+    for row in [one.query_one(read.clone()).await, db.query_one(read).await] {
+        let kept = name(row.expect("read the account"));
+        assert_eq!(
+            kept.as_deref(),
+            Some("after"),
+            "a transaction was left open"
+        );
+    }
+    one.rollback().await.expect("give the connection back");
+}
+
+/// The setting that makes MariaDB behave like MySQL is made on every connection
+/// of a pool. The account of a test may do nothing but use its database.
+#[tokio::test]
+async fn every_connection_writes_what_has_changed() {
+    let fixture = fixture().await;
+    if fixture.db.get_database_backend() != DatabaseBackend::MySql {
+        return;
+    }
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("a server");
+    let pool = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 3)
+        .await
+        .expect("connect with three connections");
+    let setting = Statement::from_string(
+        DatabaseBackend::MySql,
+        "SHOW SESSION VARIABLES LIKE 'innodb_snapshot_isolation'",
+    );
+    let mut connections = Vec::new();
+    for _ in 0..3 {
+        connections.push(pool.begin().await.expect("take a connection"));
+    }
+    for connection in &connections {
+        let row = connection
+            .query_one(setting.clone())
+            .await
+            .expect("ask for the setting");
+        // MySQL has none.
+        if let Some(row) = row {
+            assert_eq!(row.try_get_by_index::<String>(1).unwrap(), "OFF");
+        }
+    }
+    drop(connections);
+    pool.close().await.expect("close the pool");
+}
+
+/// MariaDB makes a `NULL` of a date outside the range of its `TIMESTAMP` when it
+/// is sent as one, and nothing is later than that (card_70f43ddf1617).
+#[tokio::test]
+async fn a_window_of_far_dates_finds_what_happened_in_it() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let name = format!("window{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    login_log_ops::log_attempt(db, None, &name, "local", None, None, true, None)
+        .await
+        .expect("record a sign-in");
+    let entry = audit_log::ActiveModel {
+        action: Set(name.clone()),
+        resource_type: Set(Some("window".to_string())),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    };
+    audit_log_ops::insert(db, entry)
+        .await
+        .expect("record an action");
+
+    let date = |text: &str| Some(text.parse::<chrono::DateTime<chrono::Utc>>().unwrap());
+    let mut wrong = Vec::new();
+    for (from, to, expected) in [
+        (date("1000-01-01T00:00:00Z"), None, 1),
+        (None, date("9999-12-31T23:59:59.9999999Z"), 1),
+        (date("9999-01-01T00:00:00Z"), None, 0),
+        (None, date("1960-01-01T00:00:00Z"), 0),
+    ] {
+        let (_, sign_ins) =
+            login_log_ops::list_paginated(db, 0, 10, Some(&name), None, None, from, to)
+                .await
+                .expect("list the sign-ins");
+        let (_, actions) =
+            audit_log_ops::list_paginated(db, 0, 10, None, Some(&name), None, from, to)
+                .await
+                .expect("list the actions");
+        if (sign_ins, actions) != (expected, expected) {
+            wrong.push(format!(
+                "{from:?} to {to:?}: {sign_ins} sign-ins and {actions} actions, not {expected}"
+            ));
+        }
+    }
+
+    // The bounds belong to the window: it is as long as the moment one of them
+    // happened at, in the digits the list shows it in.
+    let (sign_ins, _) =
+        login_log_ops::list_paginated(db, 0, 1, Some(&name), None, None, None, None)
+            .await
+            .expect("list the sign-in");
+    let (actions, _) = audit_log_ops::list_paginated(db, 0, 1, None, Some(&name), None, None, None)
+        .await
+        .expect("list the action");
+    let at = Some(sign_ins[0].created_at);
+    let (_, sign_ins) = login_log_ops::list_paginated(db, 0, 1, Some(&name), None, None, at, at)
+        .await
+        .expect("list the sign-ins of a moment");
+    let at = Some(actions[0].created_at);
+    let (_, actions) = audit_log_ops::list_paginated(db, 0, 1, None, Some(&name), None, at, at)
+        .await
+        .expect("list the actions of a moment");
+    if (sign_ins, actions) != (1, 1) {
+        wrong.push(format!(
+            "a window of one moment: {sign_ins} sign-ins and {actions} actions, not 1"
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The query the documentation gives for what has no limit runs on every
+/// database, and shows a token without one (card_70f43ddf1617).
+#[tokio::test]
+async fn the_documented_query_lists_what_has_no_limit() {
+    let (_, section) = include_str!("../../../../docs/cli.md")
+        .split_once("### Limits MariaDB lost")
+        .expect("the section");
+    let (_, query) = section.split_once("```sql\n").expect("the query");
+    let (query, _) = query.split_once("```").expect("the end of the query");
+
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let far = "2040-01-01T00:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let now = chrono::Utc::now();
+    let mut expected = Vec::new();
+    for limit in [None, Some(far)] {
+        let token = access_token::ActiveModel {
+            user_id: Set(fixture.user_id),
+            name: Set("deploy".to_string()),
+            token_hash: Set(uuid::Uuid::new_v4().simple().to_string()),
+            scopes: Set("repo".to_string()),
+            expires_at: Set(limit.map(Into::into)),
+            created_at: Set(now),
+            repo_restricted: Set(false),
+            deny_protected_merge: Set(false),
+            allow_git: Set(false),
+            ..Default::default()
+        };
+        let token = token.insert(db).await.expect("store a token");
+        let milestone = milestone::ActiveModel {
+            repo_id: Set(fixture.repo_id),
+            title: Set("release".to_string()),
+            state: Set("open".to_string()),
+            due_date: Set(limit.map(Into::into)),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        let milestone = milestone.insert(db).await.expect("store a milestone");
+        if limit.is_none() {
+            expected.push(("token".to_string(), token.id, "deploy".to_string()));
+            expected.push(("milestone".to_string(), milestone.id, "release".to_string()));
+        }
+    }
+
+    let owner = user_ops::find_by_id(db, fixture.user_id)
+        .await
+        .expect("look the owner up")
+        .expect("the owner")
+        .username;
+    let rows = db
+        .query_all(Statement::from_string(db.get_database_backend(), query))
+        .await
+        .expect("run the documented query");
+    let listed: Vec<(String, i64, String)> = rows
+        .iter()
+        .filter(|row| row.try_get::<String>("", "owner").unwrap() == owner)
+        .map(|row| {
+            let value = |name| row.try_get::<String>("", name).unwrap();
+            assert!(row
+                .try_get::<chrono::DateTime<chrono::Utc>>("", "created_at")
+                .is_ok());
+            (value("kind"), row.try_get("", "id").unwrap(), value("name"))
+        })
+        .collect();
+    assert_eq!(listed, expected);
+}
+
+/// card_4daf63cdfe5d: a pass may be hours about one mirror, and the queue leaves
+/// out the one it is at.
+#[tokio::test]
+async fn a_mirror_that_a_pass_is_at_is_not_due_on_every_backend() {
+    let Fixture {
+        db, repo_id, _dir, ..
+    } = fixture().await;
+    let now = chrono::Utc::now();
+    let pulled = mirror_ops::create(
+        &db,
+        mirror::ActiveModel {
+            repo_id: Set(repo_id),
+            url: Set("https://upstream.example.invalid/a.git".to_owned()),
+            sync_interval_seconds: Set(3600),
+            next_sync_at: Set(Some(now - chrono::Duration::hours(1))),
+            status: Set(mirror::STATUS_ACTIVE.to_owned()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create a pull mirror");
+    let pushed = push_mirror_ops::create(
+        &db,
+        push_mirror::ActiveModel {
+            repo_id: Set(repo_id),
+            url: Set("https://target.example.invalid/a.git".to_owned()),
+            sync_on_commit: Set(true),
+            sync_interval_seconds: Set(3600),
+            force: Set(false),
+            enabled: Set(true),
+            next_sync_at: Set(Some(now - chrono::Duration::hours(1))),
+            pending_revision: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create a push mirror");
+    // Other tests have mirrors in a server database too.
+    let due = || async {
+        let pulls = mirror_ops::list_due_sync(&db, 100_000).await.expect("list");
+        let pushes = push_mirror_ops::list_due(&db, 100_000).await.expect("list");
+        let listed = (
+            pulls.iter().any(|mirror| mirror.id == pulled.id),
+            pushes.iter().any(|mirror| mirror.id == pushed.id),
+        );
+        let still = (
+            mirror_ops::still_due(&db, pulled.id).await.expect("ask"),
+            push_mirror_ops::still_due(&db, pushed.id)
+                .await
+                .expect("ask"),
+        );
+        assert_eq!(listed, (still.0.is_some(), still.1.is_some()));
+        listed
+    };
+    assert_eq!(due().await, (true, true));
+
+    let stale_before = chrono::Utc::now() - mirror_ops::SYNC_LEASE_STALE_AFTER;
+    mirror_ops::bid_for_sync_lease(&db, repo_id, "a-pass", stale_before)
+        .await
+        .expect("bid");
+    assert!(push_mirror_ops::acquire_lease(&db, pushed.id, "a-pass")
+        .await
+        .expect("take the lease"));
+    assert_eq!(due().await, (false, false));
+
+    // card_6fe91b46afe4: seven hours later nobody has heard of the passes, until
+    // they say that they go on. Another pass cannot say it for them.
+    let taken = now - chrono::Duration::hours(7);
+    mirror_sync_lease::Entity::update_many()
+        .col_expr(mirror_sync_lease::Column::Since, Expr::value(taken))
+        .filter(mirror_sync_lease::Column::RepoId.eq(repo_id))
+        .exec(&db)
+        .await
+        .expect("age the lease of the pull mirror");
+    push_mirror::Entity::update_many()
+        .col_expr(push_mirror::Column::LeaseAcquiredAt, Expr::value(taken))
+        .filter(push_mirror::Column::Id.eq(pushed.id))
+        .exec(&db)
+        .await
+        .expect("age the lease of the push mirror");
+    assert_eq!(due().await, (true, true));
+    for (token, holds) in [("another-pass", false), ("a-pass", true)] {
+        let renewed = (
+            mirror_ops::renew_sync_lease(&db, repo_id, token)
+                .await
+                .expect("renew"),
+            push_mirror_ops::renew_lease(&db, pushed.id, token)
+                .await
+                .expect("renew"),
+        );
+        assert_eq!(renewed, (holds, holds), "{token}");
+        assert_eq!(due().await, (!holds, !holds), "{token}");
+    }
+
+    assert!(mirror_ops::release_sync_lease(&db, repo_id, "a-pass")
+        .await
+        .expect("release"));
+    assert!(push_mirror_ops::release_lease(&db, pushed.id, "a-pass")
+        .await
+        .expect("release"));
+    assert_eq!(due().await, (true, true));
+}
+
+/// card_4b94e789b9f4: an archive that a row names is never cleared away.
+#[tokio::test]
+async fn the_files_of_a_jobs_artifacts_are_listed_on_every_backend() {
+    let Fixture {
+        db, repo_id, _dir, ..
+    } = fixture().await;
+    let pipeline =
+        pipeline_ops::create_pipeline(&db, repo_id, "abc", "refs/heads/main", "push", None)
+            .await
+            .expect("create a pipeline");
+    let stage = pipeline_ops::create_stage(&db, pipeline.id, "build", 0)
+        .await
+        .expect("create a stage");
+    let mut jobs = Vec::new();
+    for name in ["first", "second"] {
+        let job = pipeline_ops::create_job(
+            &db, stage.id, name, "true", None, None, None, None, None, None, false, None, None,
+            None,
+        )
+        .await
+        .expect("create a job");
+        jobs.push(job.id);
+    }
+    let created = [(jobs[0], "a.tar"), (jobs[0], "b.zip"), (jobs[1], "c.tar")];
+    for (job, file) in created {
+        artifact_ops::create_artifact(&db, job, file, file, 1, None, None)
+            .await
+            .expect("create an artifact");
+    }
+
+    for (job, expected) in [(jobs[0], vec!["a.tar", "b.zip"]), (jobs[1], vec!["c.tar"])] {
+        let mut files = artifact_ops::list_file_paths(&db, job).await.expect("list");
+        files.sort();
+        assert_eq!(files, expected);
     }
 }

@@ -309,8 +309,16 @@ async fn finish_claimed_org_deletion(
     audit: &AuditEvent,
     when_busy: WhenBusy,
 ) -> Result<()> {
-    if let Err(error) =
-        retire_org_repositories(db, repo_root, blob_storage, oci_storage, id, org_name).await
+    if let Err(error) = retire_org_repositories(
+        db,
+        repo_root,
+        blob_storage,
+        oci_storage,
+        id,
+        org_name,
+        audit,
+    )
+    .await
     {
         if when_busy == WhenBusy::KeepTheClaim && operation_lock::is_busy(&error) {
             return Err(error);
@@ -456,6 +464,10 @@ const MAX_ORG_RETIREMENT_PASSES: usize = 8;
 /// the inventory is re-read until it comes back empty — at which point no row
 /// can appear any more, because every request that could have produced one has
 /// either committed (and been retired here) or will find the claim and refuse.
+///
+/// Each repository has a line of its own in the audit log, as a part of what
+/// `audit` says: a later one can be refused, and the organization stays without
+/// it.
 async fn retire_org_repositories(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -463,6 +475,7 @@ async fn retire_org_repositories(
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     id: i64,
     org_name: &str,
+    audit: &AuditEvent,
 ) -> Result<()> {
     for pass in 0..MAX_ORG_RETIREMENT_PASSES {
         // A database that cannot answer which repositories belong to this
@@ -485,9 +498,16 @@ async fn retire_org_repositories(
             );
         }
         for repo in &repositories {
-            if let Err(error) =
-                crate::repo::service::delete_repo(db, repo_root, blob_storage, oci_storage, repo)
-                    .await
+            let audit = audit.deleting_repository(repo.id, org_name, &repo.name);
+            if let Err(error) = crate::repo::service::delete_repo_with_audit(
+                db,
+                repo_root,
+                blob_storage,
+                oci_storage,
+                repo,
+                &audit,
+            )
+            .await
             {
                 tracing::error!(
                     org_id = id,
@@ -1192,6 +1212,7 @@ mod org_retirement_race_tests {
                     &transfer_root,
                     &blob_storage,
                     &oci_storage_for(&transfer_root),
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
             };
@@ -1229,11 +1250,7 @@ mod org_retirement_race_tests {
                 assert!(
                     !repo_root.join(format!("{org_name}/moving.git")).exists(),
                     "attempt {attempt}: the deleted organization left the transferred \
-                     repository's Git tree on disk (transfer: {:?})",
-                    transferred
-                        .as_ref()
-                        .map(|repo| repo.id)
-                        .map_err(|e| format!("{e:#}")),
+                     repository's Git tree on disk"
                 );
             }
             // And a transfer that lost must have put the repository back where
@@ -1297,6 +1314,7 @@ mod org_retirement_race_tests {
                     &transfer_root,
                     &blob_storage,
                     &oci_storage_for(&transfer_root),
+                    &crate::audit::AuditEvent::of_a_test(),
                 )
                 .await
             };

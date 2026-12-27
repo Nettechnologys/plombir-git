@@ -12,11 +12,14 @@
 {#if diff.truncated}
   <p class="diff-truncated" role="status">
     {#if diff.files_complete === false}
-      {t('pulls.compare.files_left_out', { shown: diff.files_changed.length, count: diff.stats.files_changed })}
+      {t('pulls.compare.files_left_out', { shown: diff.files_changed.length, count: diff.stats.at_least ? `${diff.stats.files_changed}+` : diff.stats.files_changed })}
     {:else}
       {t('pulls.compare.patches_left_out')}
     {/if}
   </p>
+{/if}
+{#if diff.stats.attributes_ignored}
+  <p class="diff-truncated attributes-ignored" role="status">{t('pulls.compare.attributes_ignored')}</p>
 {/if}
 
 <style>

@@ -71,9 +71,13 @@ async fn seed(suffix: &str, manual: bool) -> (Fixture, rg_db::DatabaseConnection
     .expect("create job");
 
     if manual {
-        rg_db::ops::pipeline_ops::update_pipeline_status(&db, pipeline.id, "manual", None, None)
-            .await
-            .expect("park the pipeline on its manual job");
+        assert!(rg_db::ops::pipeline_ops::pause_initial_stage_at_manual(
+            &db,
+            pipeline.id,
+            stage.id
+        )
+        .await
+        .expect("park the pipeline on its manual job"));
     }
 
     (
@@ -255,8 +259,9 @@ async fn park_on_approval(
     db.execute_unprepared(&format!(
         "UPDATE pipeline_jobs SET status = 'waiting_approval', environment_id = {environment} \
          WHERE id = {}; \
+         UPDATE pipeline_stages SET status = 'waiting_approval' WHERE pipeline_id = {}; \
          UPDATE pipelines SET status = 'waiting_approval' WHERE id = {};",
-        fixture.job_id, fixture.pipeline_id
+        fixture.job_id, fixture.pipeline_id, fixture.pipeline_id
     ))
     .await
     .expect("park the job on an approval");

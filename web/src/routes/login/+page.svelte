@@ -19,6 +19,7 @@
   import { isUnavailable, optionalSection } from '#lib/optionalSection';
   import { readSsoError, ssoErrorMessage, type SsoError } from '#lib/ssoError';
   import { getMaintenanceMode, getRegistrationOpen } from '#lib/stores/instance.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '#lib/passwordPolicy';
   import { goto } from '$app/navigation';
 
@@ -168,11 +169,11 @@
     {/if}
 
     {#if ssoErrorText}
-      <div class="error-banner" role="alert">{ssoErrorText}</div>
+      <ErrorBanner message={ssoErrorText} />
     {/if}
 
     {#if localError}
-      <div class="error-banner">{localError}</div>
+      <ErrorBanner message={localError} />
     {/if}
 
     {#if isPasswordChangeRequired()}
@@ -271,12 +272,12 @@
     {#if ssoLoading}
       <p class="sso-loading">{t('auth.login.sso_loading')}</p>
     {:else if ssoProviders === SSO_UNAVAILABLE && !isMfaRequired()}
-      <div class="error-banner sso-unavailable" role="alert">
+      <ErrorBanner class="sso-unavailable">
         <span>{t('auth.login.sso_unavailable')}</span>
         <button type="button" class="btn btn-sm btn-outline" onclick={loadSsoProviders}>
           {t('auth.login.sso_retry')}
         </button>
-      </div>
+      </ErrorBanner>
     {:else if knownSsoProviders.length > 0 && !isMfaRequired()}
       <div class="sso-divider"><span>{t('auth.login.sso_or')}</span></div>
       <div class="sso-providers">
@@ -320,7 +321,6 @@
     display: inline-flex;
     color: var(--accent);
   }
-
 
   .login-card {
     width: 340px;
@@ -377,15 +377,15 @@
 
   .btn-primary {
     padding: 8px 16px;
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
     border: none;
     border-radius: var(--radius);
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
   }
-  .btn-primary:hover { background: var(--green); }
+  .btn-primary:hover { background: var(--fill-green-hover); }
   .btn-primary:disabled { opacity: 0.6; }
 
   .btn-passkey {
@@ -410,18 +410,6 @@
     color: var(--text-secondary);
     font-size: 13px;
     text-align: center;
-  }
-
-  .sso-unavailable {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin: 18px 0 0;
-  }
-
-  .sso-unavailable button {
-    flex: none;
   }
 
   .sso-divider {

@@ -13,7 +13,7 @@
 
 use sea_orm_migration::prelude::*;
 
-use super::resumable::create_index_if_absent;
+use super::resumable::{create_index_if_absent, create_table_if_absent};
 
 const GROUP_INDEX: &str = "idx_runner_job_stops_group";
 
@@ -23,47 +23,46 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .create_table(
-                Table::create()
-                    .table(RunnerJobStops::Table)
-                    .if_not_exists()
-                    .col(
-                        ColumnDef::new(RunnerJobStops::JobId)
-                            .big_integer()
-                            .not_null()
-                            .primary_key(),
-                    )
-                    .col(
-                        ColumnDef::new(RunnerJobStops::PipelineId)
-                            .big_integer()
-                            .not_null(),
-                    )
-                    .col(
-                        ColumnDef::new(RunnerJobStops::RepoId)
-                            .big_integer()
-                            .not_null(),
-                    )
-                    .col(
-                        ColumnDef::new(RunnerJobStops::ConcurrencyKey)
-                            .string_len(64)
-                            .not_null(),
-                    )
-                    .col(
-                        ColumnDef::new(RunnerJobStops::HeldUntil)
-                            .timestamp_with_time_zone()
-                            .not_null(),
-                    )
-                    .foreign_key(
-                        ForeignKey::create()
-                            .name("fk_runner_job_stops_job_id")
-                            .from(RunnerJobStops::Table, RunnerJobStops::JobId)
-                            .to(PipelineJobs::Table, PipelineJobs::Id)
-                            .on_delete(ForeignKeyAction::Cascade),
-                    )
-                    .to_owned(),
-            )
-            .await?;
+        create_table_if_absent(
+            manager,
+            &Table::create()
+                .table(RunnerJobStops::Table)
+                .col(
+                    ColumnDef::new(RunnerJobStops::JobId)
+                        .big_integer()
+                        .not_null()
+                        .primary_key(),
+                )
+                .col(
+                    ColumnDef::new(RunnerJobStops::PipelineId)
+                        .big_integer()
+                        .not_null(),
+                )
+                .col(
+                    ColumnDef::new(RunnerJobStops::RepoId)
+                        .big_integer()
+                        .not_null(),
+                )
+                .col(
+                    ColumnDef::new(RunnerJobStops::ConcurrencyKey)
+                        .string_len(64)
+                        .not_null(),
+                )
+                .col(
+                    ColumnDef::new(RunnerJobStops::HeldUntil)
+                        .timestamp_with_time_zone()
+                        .not_null(),
+                )
+                .foreign_key(
+                    ForeignKey::create()
+                        .name("fk_runner_job_stops_job_id")
+                        .from(RunnerJobStops::Table, RunnerJobStops::JobId)
+                        .to(PipelineJobs::Table, PipelineJobs::Id)
+                        .on_delete(ForeignKeyAction::Cascade),
+                )
+                .to_owned(),
+        )
+        .await?;
         create_index_if_absent(
             manager,
             RunnerJobStops::Table,

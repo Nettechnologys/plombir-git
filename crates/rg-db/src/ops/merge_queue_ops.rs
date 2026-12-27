@@ -56,6 +56,21 @@ pub async fn find_by_merge_group_sha(
         .context("db: find merge-queue entry by merge-group SHA")
 }
 
+/// Whether an entry that is still in the queue waits for `pipeline`.
+pub(super) async fn waits_for_pipeline(
+    db: &impl ConnectionTrait,
+    pipeline: &crate::entities::pipeline::Model,
+) -> Result<bool> {
+    let entries = QueueEntity::find()
+        .filter(merge_queue_entry::Column::RepoId.eq(pipeline.repo_id))
+        .filter(merge_queue_entry::Column::MergeGroupPipelineId.eq(pipeline.id))
+        .filter(merge_queue_entry::Column::Status.is_in(["queued", "running"]))
+        .count(db)
+        .await
+        .context("db: look for the queue entry of a merge-group pipeline")?;
+    Ok(entries > 0)
+}
+
 pub async fn list_by_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<QueueEntry>> {
     QueueEntity::find()
         .filter(merge_queue_entry::Column::RepoId.eq(repo_id))

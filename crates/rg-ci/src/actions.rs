@@ -27,10 +27,15 @@
 //! their own translation (`gitea_actions::SUPPORTED_ACTIONS`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use anyhow::Context as _;
 use serde::Deserialize;
 
+use crate::budget::Budget;
 use crate::gitea_actions::{GiteaStep, GiteaWorkflow};
 
 /// The forge `uses: owner/repo@ref` is fetched from when the instance does not
@@ -364,8 +369,10 @@ pub(crate) trait ActionLoader {
 /// The name of the archive of one directory of one commit of one repository.
 pub(crate) fn archive_key(source: &str, sha: &str, path: &str) -> String {
     use sha2::{Digest, Sha256};
+    // The last part tells it from an archive made without the files that are
+    // marked `export-ignore`, which may still be there.
     hex::encode(Sha256::digest(
-        format!("{source}\0{sha}\0{path}").as_bytes(),
+        format!("{source}\0{sha}\0{path}\0whole").as_bytes(),
     ))
 }
 
@@ -593,6 +600,7 @@ pub(crate) fn expand_actions(
                 .steps,
         );
         let mut expansion = Expansion {
+            budget: workflow.budget.clone(),
             loader,
             cache: &mut cache,
             job_name: &job_name,
@@ -633,6 +641,7 @@ impl From<String> for StepError {
 }
 
 struct Expansion<'a> {
+    budget: Budget,
     loader: &'a dyn ActionLoader,
     cache: &'a mut HashMap<ActionReference, LoadedAction>,
     job_name: &'a str,
@@ -789,6 +798,15 @@ impl Expansion<'_> {
                 "more than {MAX_EXPANDED_STEPS} steps once its actions are written into it"
             )));
         }
+        // A step of an action has the `env:`, the `if:` and the secrets of every
+        // step that called it.
+        let texts = [&step.name, &step.run, &step.condition];
+        let texts = texts.into_iter().flatten().map(String::len);
+        let entries = step.env.iter().chain(&step.with);
+        let entries = entries.map(|(name, value)| crate::budget::entry(name, value));
+        let secrets = crate::budget::names(step.granted_secrets.iter().flatten());
+        self.budget
+            .text(texts.chain(entries).sum::<usize>() + secrets)?;
         self.out.push(step);
         Ok(())
     }
@@ -843,8 +861,10 @@ impl Expansion<'_> {
             }
         };
         let label = reference.label();
+        // Read again for every step that uses it.
+        self.budget.text(loaded.manifest.len())?;
         let action = parse_manifest(&label, &loaded.manifest)?;
-        let inputs = resolve_inputs(&label, &action.inputs, &step.with)?;
+        let inputs = resolve_inputs(&label, &action.inputs, &step.with, &self.budget)?;
 
         let caller_id = match &step.id {
             Some(id) => id.clone(),
@@ -880,6 +900,7 @@ impl Expansion<'_> {
             reference: &reference,
             sha: &loaded.sha,
             granted: &granted,
+            budget: self.budget.clone(),
         };
 
         // What `uses:` resolved to goes in the job log before anything of the
@@ -1017,6 +1038,7 @@ fn resolve_inputs(
     label: &str,
     declared: &BTreeMap<String, ActionInput>,
     with: &HashMap<String, String>,
+    budget: &Budget,
 ) -> Result<BTreeMap<String, String>, String> {
     let declared_names = declared
         .keys()
@@ -1048,7 +1070,7 @@ fn resolve_inputs(
         let value = match given {
             Some(value) => value,
             None => match input.default.as_ref().and_then(scalar_text) {
-                Some(default) => input_default(&default),
+                Some(default) => input_default(&default, budget)?,
                 None if input.required.as_ref().and_then(required_flag) == Some(true) => {
                     return Err(format!(
                         "action {label} requires input `{name}`, and the step gives it no value"
@@ -1072,9 +1094,9 @@ fn resolve_inputs(
 /// empty too, so a default that compares it with GitHub's address says no. An
 /// expression that reads anything else is left as written, for the workflow
 /// check to judge.
-fn input_default(text: &str) -> String {
+fn input_default(text: &str, budget: &Budget) -> Result<String, String> {
     if !text.contains("${{") {
-        return text.to_string();
+        return Ok(text.to_string());
     }
     let context: HashMap<String, String> = ["github.token", "github.server_url"]
         .into_iter()
@@ -1083,12 +1105,14 @@ fn input_default(text: &str) -> String {
     map_groups(text, |body| {
         Ok(
             match rg_process::ci_condition::evaluate_text(body, &context) {
-                Ok(value) => value,
+                Ok(value) => {
+                    budget.text(value.len())?;
+                    value
+                }
                 Err(_) => format!("${{{{ {body} }}}}"),
             },
         )
     })
-    .unwrap_or_else(|_: String| text.to_string())
 }
 
 /// What one use of an action resolves its steps' text against.
@@ -1104,6 +1128,7 @@ struct ActionContext<'a> {
     sha: &'a str,
     /// The secrets every step of this use may read.
     granted: &'a std::collections::BTreeSet<String>,
+    budget: Budget,
 }
 
 impl ActionContext<'_> {
@@ -1227,7 +1252,9 @@ impl ActionContext<'_> {
                 return Ok(rg_process::ci_steps::ACTION_PATH_PLACEHOLDER.to_string());
             }
             if let Some(name) = whole_input(expression) {
-                let value = self.input(name)?.to_string();
+                let value = self.input(name)?;
+                self.budget.text(value.len())?;
+                let value = value.to_string();
                 written += value.matches("${{").count();
                 return Ok(value);
             }
@@ -1326,6 +1353,7 @@ impl ActionContext<'_> {
                             self.label
                         ));
                     }
+                    self.budget.text(value.len())?;
                     out.push('\'');
                     out.push_str(&value.replace('\'', "''"));
                     out.push('\'');
@@ -1468,7 +1496,8 @@ pub(crate) const ACTION_ARCHIVES_DIR: &str = rg_core::ci::ACTION_ARCHIVES_DIR;
 
 /// Make the archive of `path` at `sha` of `repository` under `archives`,
 /// unless it is already there — `git archive`, so what a runner unpacks is
-/// exactly the committed tree. Bounded by `max_mb` (`0`: no bound) like the
+/// exactly the committed tree, with what a release leaves out
+/// ([`rg_git::whole_tree`]). Bounded by `max_mb` (`0`: no bound) like the
 /// upstream cache, and the archives used least recently go once they hold
 /// more.
 pub(crate) fn pack_action(
@@ -1490,36 +1519,71 @@ pub(crate) fn pack_action(
             archives.display()
         ))
     })?;
-    let partial = archives.join(format!("{key}.{}.partial", uuid::Uuid::new_v4().simple()));
+    let partial = archives.join(rg_core::staging::action_archive_spool_name(
+        key,
+        uuid::Uuid::new_v4(),
+    ));
     let git = rg_git::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|error| ActionLoadError::Failed(anyhow::anyhow!("{error}")))?;
+    // Never the commit itself: for one, git fills in the files that are marked
+    // `export-subst`, each of them in memory (card_74f1177fd892).
     let tree = if path.is_empty() {
-        sha.to_string()
+        format!("{sha}^{{tree}}")
     } else {
         format!("{sha}:{path}")
     };
-    let partial_text = partial.to_string_lossy().into_owned();
+    let whole = rg_git::whole_tree::WholeTree::of(repository).map_err(ActionLoadError::Failed)?;
+    // Counted while it is written: one file under many names is an archive of
+    // any size (card_a4db13fd644c).
+    let limit = match max_mb {
+        0 => u64::MAX,
+        max_mb => max_mb.saturating_mul(1024 * 1024),
+    };
+    let mut file = std::fs::File::create(&partial).map_err(|error| {
+        ActionLoadError::Failed(anyhow::anyhow!(
+            "failed to create {}: {error}",
+            partial.display()
+        ))
+    })?;
+    let written = Arc::new(Mutex::new(Ok(0)));
+    let sink = Arc::clone(&written);
     let packed = rg_git::invocation::local(git)
-        .run(
-            &["archive", "--format=tar", "-o", &partial_text, &tree],
-            Some(repository),
+        .run_into(
+            &["archive", "--format=tar", &tree],
+            Some(whole.path()),
+            Box::new(move |bytes| {
+                let mut written = sink.lock().unwrap_or_else(|error| error.into_inner());
+                let Ok(before) = *written else {
+                    return ControlFlow::Break(());
+                };
+                let now = before + bytes.len() as u64;
+                *written = if now > limit {
+                    Ok(now)
+                } else {
+                    file.write_all(bytes).map(|()| now)
+                };
+                match *written {
+                    Ok(now) if now <= limit => ControlFlow::Continue(()),
+                    _ => ControlFlow::Break(()),
+                }
+            }),
         )
-        .and_then(|output| output.ensure_success());
-    if let Err(error) = packed {
-        discard_file(&partial);
-        return Err(ActionLoadError::Failed(
-            error.context("pack an action's files"),
-        ));
-    }
-    let bytes = std::fs::metadata(&partial)
-        .map(|meta| meta.len())
-        .unwrap_or(0);
-    if max_mb > 0 && bytes > max_mb.saturating_mul(1024 * 1024) {
+        .and_then(|output| output.map_or(Ok(()), |output| output.ensure_success()));
+    let written = std::mem::replace(
+        &mut *written.lock().unwrap_or_else(|error| error.into_inner()),
+        Ok(0),
+    );
+    let written = packed
+        .and_then(|()| written.context("write the archive"))
+        .map_err(|error| {
+            discard_file(&partial);
+            ActionLoadError::Failed(error.context("pack an action's files"))
+        })?;
+    if written > limit {
         discard_file(&partial);
         return Err(ActionLoadError::Refused(format!(
-            "the action's files are {} MiB, more than ci.actions_cache_max_mb = {max_mb}",
-            bytes / (1024 * 1024)
+            "the action's files are more than ci.actions_cache_max_mb = {max_mb} MiB"
         )));
     }
     std::fs::rename(&partial, &target).map_err(|error| {
@@ -2200,6 +2264,85 @@ mod tests {
         }
     }
 
+    /// card_091669220c88: what actions hand each other grows no further than a
+    /// run may. Nine that each repeat their input five times make 47 MB of 24
+    /// bytes, and an input's default makes half a megabyte with every
+    /// expression of 300.
+    #[test]
+    fn what_actions_make_of_their_inputs_has_a_limit() {
+        let repeat = |uses: &str| {
+            format!(
+                "inputs:\n  x:\n    required: true\nruns:\n  using: composite\n  steps:\n    - uses: {uses}\n      with:\n        x: \"{}\"\n",
+                "${{ inputs.x }}".repeat(5)
+            )
+        };
+        const LAST: &str = "inputs:\n  x:\n    required: true\nruns:\n  using: composite\n  steps:\n    - shell: sh\n      run: echo \"${{ inputs.x }}\"\n";
+        let mut actions = (0..9)
+            .map(|n| {
+                (
+                    format!("acme/a{n}@v1"),
+                    repeat(&format!("acme/a{}@v1", n + 1)),
+                )
+            })
+            .collect::<Vec<_>>();
+        actions.push(("acme/a9@v1".to_owned(), LAST.to_owned()));
+
+        let pairs = "{0}".repeat(80);
+        let made =
+            format!("${{{{ format('{pairs}', format('{pairs}', format('{pairs}', 'x'))) }}}}");
+        actions.push((
+            "acme/default@v1".to_owned(),
+            format!(
+                "inputs:\n  x:\n    default: \"{}\"\nruns:\n  using: composite\n  steps:\n    - shell: sh\n      run: echo ok\n",
+                made.repeat(80)
+            ),
+        ));
+        let actions = actions
+            .iter()
+            .map(|(name, manifest)| (name.as_str(), manifest.as_str()))
+            .collect::<Vec<_>>();
+        let with = |action: &str, x: &str| {
+            format!("on: push\njobs:\n  build:\n    steps:\n      - uses: acme/{action}@v1\n{x}")
+        };
+        for (workflow, fits) in [
+            (
+                with(
+                    "a0",
+                    "        with:\n          x: abcdefghijklmnopqrstuvwx\n",
+                ),
+                false,
+            ),
+            (with("default", ""), false),
+            // Three levels of the same.
+            (
+                with(
+                    "a6",
+                    "        with:\n          x: abcdefghijklmnopqrstuvwx\n",
+                ),
+                true,
+            ),
+        ] {
+            let expanded = expand(&workflow, &actions);
+            if fits {
+                let expanded = expanded.unwrap();
+                let run = expanded.jobs["build"]
+                    .steps
+                    .iter()
+                    .filter_map(|step| step.run.as_deref())
+                    .find(|run| run.starts_with("echo \""))
+                    .unwrap();
+                assert_eq!(run.len(), "echo \"\"".len() + 24 * 5 * 5 * 5);
+            } else {
+                let error = expanded.map(|_| "expanded").unwrap_err();
+                assert!(
+                    error.contains("at most 32 MiB") && error.len() < 400,
+                    "{}",
+                    error.chars().take(400).collect::<String>()
+                );
+            }
+        }
+    }
+
     /// What the action knows about itself is text where text is written, and
     /// an input read by an `if:` stays a string literal even read whole.
     #[test]
@@ -2348,6 +2491,126 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("nest deeper than 10"), "{error}");
+    }
+
+    /// One file under many names is an archive of any size (card_a4db13fd644c),
+    /// so the limit has to stop the writing: found out afterwards, it has
+    /// filled the disk.
+    #[test]
+    fn an_action_over_the_limit_is_not_written_out_first() {
+        use gix::objs::tree::{Entry, EntryKind};
+        const MIB: u64 = 1024 * 1024;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("action.git");
+        let archives = dir.path().join("archives");
+        let repo = gix::init_bare(&bare).unwrap();
+        let file = repo.write_blob(vec![7; MIB as usize]).unwrap().detach();
+        let entries = (0..96)
+            .map(|n| Entry {
+                mode: EntryKind::Blob.into(),
+                filename: format!("{n:03}").into(),
+                oid: file,
+            })
+            .collect();
+        let tree = repo.write_object(gix::objs::Tree { entries }).unwrap();
+        let tree = tree.to_string();
+
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        let watched = archives.clone();
+        let largest = std::thread::spawn(move || {
+            let mut largest = 0;
+            let tick = std::time::Duration::from_millis(1);
+            while finished.recv_timeout(tick) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                for entry in std::fs::read_dir(&watched).into_iter().flatten().flatten() {
+                    largest = largest.max(entry.metadata().map_or(0, |meta| meta.len()));
+                }
+            }
+            largest
+        });
+        let refused = pack_action(&archives, &bare, &tree, "", "key", 1);
+        drop(done);
+        let largest = largest.join().unwrap();
+
+        let Err(ActionLoadError::Refused(reason)) = refused else {
+            panic!("an action over the limit was packed");
+        };
+        assert!(reason.contains("ci.actions_cache_max_mb = 1"), "{reason}");
+        assert!(largest <= MIB, "{largest} bytes were on the disk");
+        assert_eq!(std::fs::read_dir(&archives).unwrap().count(), 0);
+
+        let packed = pack_action(&archives, &bare, &tree, "", "key", 128);
+        let Ok(packed) = packed else {
+            panic!("an action within the limit was not packed");
+        };
+        let mut archive = tar::Archive::new(std::fs::File::open(packed).unwrap());
+        assert_eq!(archive.entries().unwrap().map(Result::unwrap).count(), 96);
+    }
+
+    /// An action is packed as it is committed: git fills a file marked
+    /// `export-subst` in only for a whole commit, and there out of proportion to
+    /// what is in it (card_74f1177fd892). One marked `export-ignore` is among its
+    /// files, as in a checkout (card_34b64025151b).
+    #[test]
+    fn an_action_is_packed_as_it_is_committed() {
+        use std::io::Read as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("action");
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        let content = "$Format:%H$ $Format:%B$\n";
+        let attributes = "version export-subst\ntests export-ignore\n*.md export-ignore\n";
+        std::fs::create_dir_all(work.join("tests")).unwrap();
+        std::fs::create_dir_all(work.join("sub/tests")).unwrap();
+        for directory in ["", "sub/"] {
+            for (file, content) in [
+                (".gitattributes", attributes),
+                ("version", content),
+                ("tests/data", "data"),
+                ("notes.md", "notes"),
+            ] {
+                std::fs::write(work.join(format!("{directory}{file}")), content).unwrap();
+            }
+        }
+        let git = |args: &[&str]| {
+            let identity = ["-c", "user.name=A", "-c", "user.email=a@example.invalid"];
+            let output = rg_git::cli_gateway::global_gateway()
+                .as_ref()
+                .unwrap()
+                .run(&[&identity, args].concat(), Some(&work))
+                .unwrap();
+            output.ensure_success().unwrap();
+            output.stdout_str().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "a message"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+
+        for path in ["", "sub"] {
+            let archives = dir.path().join(format!("archives{path}"));
+            let Ok(packed) = pack_action(&archives, &work, &sha, path, "key", 1) else {
+                panic!("the action was not packed");
+            };
+            let names = tar::Archive::new(std::fs::File::open(&packed).unwrap())
+                .entries()
+                .unwrap()
+                .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+                .collect::<Vec<_>>();
+            for file in ["tests/data", "notes.md"] {
+                assert!(names.iter().any(|name| name == file), "`{path}`: {names:?}");
+            }
+            let mut archive = tar::Archive::new(std::fs::File::open(packed).unwrap());
+            let mut entry = archive
+                .entries()
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| entry.path().unwrap().to_str() == Some("version"))
+                .unwrap();
+            let mut packed = String::new();
+            entry.read_to_string(&mut packed).unwrap();
+            assert_eq!(packed, content, "the directory `{path}`");
+        }
     }
 
     #[test]

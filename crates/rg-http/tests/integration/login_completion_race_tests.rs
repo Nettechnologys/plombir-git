@@ -196,6 +196,65 @@ async fn password_completion_losing_to_retirement_or_delete_publishes_nothing() 
     }
 }
 
+/// card_787323680dd1: a password that was changed, or whose sessions were ended,
+/// after it was checked opens no session: it would have been born after the
+/// change that was to end it.
+#[tokio::test]
+async fn a_login_loses_to_a_password_change_that_came_after_the_check() {
+    let (base, db) = spawn_test_app_with_db().await;
+
+    for (index, (change, with_mfa)) in [
+        ("session_version = session_version + 1", false),
+        ("password_hash = 'another'", false),
+        ("session_version = session_version + 1", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let username = format!("login_change_{index}");
+        let (token, user_id) =
+            register_full(&base, &username, &format!("{username}@example.invalid")).await;
+        if with_mfa {
+            setup_mfa(&base, &token).await;
+        }
+        let log_before = successful_login_count(&db).await;
+        let before = rg_db::ops::user_ops::find_by_id(&db, user_id)
+            .await
+            .expect("read the account")
+            .expect("the account exists");
+        db.execute_unprepared(&format!(
+            "CREATE TRIGGER change_{index} BEFORE UPDATE OF last_login_at ON users \
+             WHEN OLD.id = {user_id} \
+             BEGIN UPDATE users SET {change} WHERE id = OLD.id; END"
+        ))
+        .await
+        .expect("install the competing change");
+
+        let body = assert_no_published_login(
+            login(&base, &username).await,
+            &format!("password login vs {change}, MFA {with_mfa}"),
+        )
+        .await;
+        assert!(body["token"].as_str().is_none_or(str::is_empty), "{body}");
+        assert_eq!(successful_login_count(&db).await, log_before);
+
+        db.execute_unprepared(&format!("DROP TRIGGER change_{index}"))
+            .await
+            .expect("remove the competing change");
+        db.execute_unprepared(&format!(
+            "UPDATE users SET password_hash = '{}' WHERE id = {user_id}",
+            before.password_hash
+        ))
+        .await
+        .expect("put the password back");
+        assert_eq!(
+            login(&base, &username).await.status(),
+            reqwest::StatusCode::OK,
+            "the password is the right one"
+        );
+    }
+}
+
 #[tokio::test]
 async fn mfa_challenge_losing_to_retirement_or_delete_is_not_issued() {
     let (base, db) = spawn_test_app_with_db().await;
@@ -333,7 +392,7 @@ fn code_position(body: &str, needle: &str, context: &str) -> usize {
 fn every_http_login_path_finalizes_before_it_publishes_success() {
     let password = function_body("api/users.rs", "login");
     let password_finalize =
-        code_position(&password, "finalize_primary_login(", "password/LDAP login");
+        code_position(&password, "finalize_password_login(", "password/LDAP login");
     assert!(
         password_finalize
             < code_position(&password, "rg_core::audit::record(", "password/LDAP login")

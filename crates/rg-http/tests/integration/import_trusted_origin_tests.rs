@@ -225,10 +225,7 @@ async fn credentialed_plaintext_import_needs_both_private_and_transport_grants()
 
     let source_origin_for_server = source_origin.clone();
     let source = tokio::spawn(async move {
-        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), sink.accept())
-            .await
-            .expect("credentialed import never reached its approved source")
-            .expect("accept approved source request");
+        let (mut stream, _) = sink.accept().await.expect("accept approved source request");
         let request = read_headers(&mut stream).await;
         write_gitlab_project(&mut stream, &source_origin_for_server).await;
         request
@@ -245,7 +242,11 @@ async fn credentialed_plaintext_import_needs_both_private_and_transport_grants()
         start_credentialed_gitlab_import(&fully_approved, &approved_session, &source_url).await;
     assert_eq!(accepted.status(), StatusCode::CREATED);
 
-    let request = source.await.expect("source task");
+    // Counted from the accepted import: starting that server took its own time.
+    let request = tokio::time::timeout(Duration::from_secs(60), source)
+        .await
+        .expect("credentialed import never reached its approved source")
+        .expect("source task");
     assert!(
         request.contains("PRIVATE-TOKEN: private-import-token")
             || request.contains("private-token: private-import-token"),

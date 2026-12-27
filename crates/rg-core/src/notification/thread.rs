@@ -329,11 +329,11 @@ pub async fn deliver(pools: &impl crate::db::DbPools, event: &ThreadEvent) -> Re
     }
     if let Some(text) = event.mention_text.as_deref() {
         for name in mentioned_usernames(text) {
-            match rg_db::ops::user_ops::find_by_username(db, &name).await? {
-                Some(user) if user.is_active && user.deleted_at.is_none() => {
-                    add(user.id, Reason::Mention)
+            let named = rg_db::ops::user_ops::find_by_username(db, &name).await?;
+            if let Some(user) = named.filter(|user| user.is_usable()) {
+                if rg_db::ops::user_ops::bot_owner_is_usable(db, &user).await? {
+                    add(user.id, Reason::Mention);
                 }
-                _ => {}
             }
         }
     }
@@ -419,6 +419,18 @@ struct FoldGroup {
     email: bool,
 }
 
+/// The accounts among `ids` that can act, by id: whoever is disabled, and the
+/// bot of somebody who is, would find the news waiting on their return.
+async fn accounts_to_tell(
+    db: &DatabaseConnection,
+    ids: &[i64],
+) -> Result<std::collections::HashMap<i64, rg_db::entities::user::Model>> {
+    let can_act = rg_db::ops::user_ops::can_act_among(db, ids).await?;
+    let can_act: Vec<i64> = can_act.into_iter().collect();
+    let users = rg_db::ops::user_ops::find_by_ids(db, &can_act).await?;
+    Ok(users.into_iter().map(|user| (user.id, user)).collect())
+}
+
 /// Deliver `event` to one page of its recipients, in recipient order, and
 /// announce each row on `notifier` once the page has committed.
 #[allow(clippy::too_many_arguments)]
@@ -437,7 +449,7 @@ async fn deliver_page(
     let subject = &event.subject;
     let subject_type = subject.kind.as_str();
     let ids: Vec<i64> = page.iter().map(|&(user_id, _)| user_id).collect();
-    let users = match rg_db::ops::user_ops::find_by_ids(db, &ids).await {
+    let users = match accounts_to_tell(db, &ids).await {
         Ok(users) => users,
         Err(error) => {
             // The event has committed and stays done; this page is what is lost,
@@ -453,11 +465,6 @@ async fn deliver_page(
             return Ok(());
         }
     };
-    let users: std::collections::HashMap<i64, rg_db::entities::user::Model> = users
-        .into_iter()
-        .filter(|user| user.is_active && user.deleted_at.is_none())
-        .map(|user| (user.id, user))
-        .collect();
     let active: Vec<i64> = ids
         .iter()
         .copied()
@@ -947,6 +954,84 @@ mod tests {
             "an event for 3 subscribers sent {} statements, for 40 sent {}",
             few.statements, many.statements
         );
+    }
+}
+
+#[cfg(test)]
+mod standing_tests {
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+
+    use super::{deliver, Reason, Subject, SubjectKind, ThreadEvent};
+
+    /// A bot stops with its owner, and so does what it is told: neither being
+    /// addressed, nor mentioned, nor following the thread leaves it a row to
+    /// find when the owner is back (card_82e3cceb8c8e).
+    #[tokio::test]
+    async fn a_thread_tells_nothing_to_the_bot_of_a_disabled_owner() {
+        let db = crate::test_support::migrated_memory_database().await;
+        let account = |name: &'static str| {
+            let db = db.clone();
+            async move {
+                rg_db::ops::user_ops::create_user(&db, name, &format!("{name}@x.test"), "", "")
+                    .await
+                    .expect("create an account")
+            }
+        };
+        let owner = account("thread-owner").await;
+        let now = chrono::Utc::now();
+        let repo = rg_db::ops::repo_ops::create(
+            &db,
+            rg_db::entities::repository::ActiveModel {
+                owner_id: Set(owner.id),
+                name: Set("threaded".to_string()),
+                is_private: Set(false),
+                default_branch: Set("main".to_string()),
+                stars_count: Set(0),
+                forks_count: Set(0),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create a repository");
+        let keeper = account("bot-keeper").await;
+        let mut bots = Vec::new();
+        for name in ["bot-addressed", "bot-mentioned", "bot-following"] {
+            let mut bot: rg_db::entities::user::ActiveModel = account(name).await.into();
+            bot.bot_owner_id = Set(Some(keeper.id));
+            bots.push(bot.update(&db).await.expect("give the bot its owner").id);
+        }
+        rg_db::ops::thread_subscription_ops::set(&db, bots[2], repo.id, "issue", 7, true)
+            .await
+            .expect("subscribe");
+        let event = ThreadEvent::new(
+            Subject {
+                kind: SubjectKind::Issue,
+                id: 7,
+                number: 1,
+                repo_id: repo.id,
+                title: "A thread".to_string(),
+            },
+            Some(owner.id),
+            "commented",
+        )
+        .to(bots[0], Reason::Participating)
+        .mentions_in("@bot-mentioned, please look")
+        .to_subscribers();
+
+        for (active, told) in [(false, 0), (true, 3)] {
+            rg_db::ops::user_ops::update_by_id(&db, keeper.id, None, None, None, Some(active))
+                .await
+                .expect("switch the owner of the bots");
+            let delivered = deliver(&db, &event).await.expect("deliver");
+            assert_eq!(delivered.notified.len(), told, "owner active: {active}");
+            let rows = rg_db::entities::notification::Entity::find()
+                .all(&db)
+                .await
+                .expect("read the notifications");
+            assert_eq!(rows.len(), told, "owner active: {active}");
+        }
     }
 }
 

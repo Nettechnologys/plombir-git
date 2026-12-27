@@ -40,9 +40,10 @@ RUN npm run build
 # ── Stage 2: Rust builder ───────────────────────────────────
 # The compiler is whatever `rust-toolchain.toml` names — the same one CI and the
 # local push gates use. Keep this tag on the same version and the toolchain is
-# already in the image; let it fall behind and the install below downloads the
-# right one instead of building with the wrong one.
-FROM rust:1.100.0-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS builder
+# already in the image; let the two differ and the install below downloads the
+# right one on every build. scripts/ci-image-pins-contract-check.mjs keeps them
+# equal, so a Dependabot bump of this line needs `rust-toolchain.toml` with it.
+FROM rust:1.99.1-slim-bookworm@sha256:86234e857a413004348b471d11a4ebe1aa92d2eae2b6b143cac68fd1ac3c48be AS builder
 WORKDIR /build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

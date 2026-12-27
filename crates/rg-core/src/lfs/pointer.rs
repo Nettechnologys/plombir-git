@@ -501,72 +501,139 @@ fn pointers_in_walk(
     tips: Vec<gix::ObjectId>,
     hidden: Vec<gix::ObjectId>,
 ) -> Result<Vec<PointerInHistory>> {
-    let mut found: BTreeMap<String, PointerInHistory> = BTreeMap::new();
-    let mut seen_blobs = HashSet::new();
+    let mut search = AddedPointers {
+        repo,
+        found: BTreeMap::new(),
+        seen: HashSet::new(),
+    };
     let walk = repo
         .rev_walk(tips)
         .with_hidden(hidden)
         .all()
         .with_context(|| format!("failed to walk the new history of {repo_path:?}"))?;
+    let root_of = |commit: gix::ObjectId| -> Result<gix::ObjectId> {
+        Ok(repo
+            .find_commit(commit)
+            .with_context(|| format!("failed to read commit {commit}"))?
+            .tree_id()
+            .with_context(|| format!("failed to read the tree of commit {commit}"))?
+            .detach())
+    };
+    let mut newest_first = Vec::new();
+    let mut first_parents = HashMap::new();
     for info in walk {
         let info = info.with_context(|| format!("failed to walk the history of {repo_path:?}"))?;
-        let commit = repo
-            .find_commit(info.id)
-            .with_context(|| format!("failed to read commit {}", info.id))?;
-        let tree = commit
-            .tree()
-            .with_context(|| format!("failed to read the tree of commit {}", info.id))?;
-        let parent_tree = match info.parent_ids.first() {
-            Some(parent) => repo
-                .find_commit(*parent)
-                .with_context(|| format!("failed to read commit {parent}"))?
-                .tree()
-                .with_context(|| format!("failed to read the tree of commit {parent}"))?,
-            None => repo.empty_tree(),
-        };
-        let mut options = gix::diff::Options::default();
-        options.track_path().track_rewrites(None);
-        let changes = repo
-            .diff_tree_to_tree(Some(&parent_tree), Some(&tree), options)
-            .with_context(|| format!("failed to diff commit {} with its parent", info.id))?;
-        for change in changes {
-            if matches!(
-                change,
-                gix::object::tree::diff::ChangeDetached::Deletion { .. }
-            ) {
-                continue;
-            }
-            let (mode, id) = change.entry_mode_and_id();
-            if !mode.is_blob() || !seen_blobs.insert(id.to_owned()) {
-                continue;
-            }
-            let header = repo
-                .find_header(id)
-                .with_context(|| format!("failed to read the header of object {id}"))?;
-            if header.size() >= POINTER_SIZE_LIMIT {
-                continue;
-            }
-            let blob = repo
-                .find_object(id)
-                .with_context(|| format!("failed to read blob {id}"))?;
-            let Some(pointer) = parse(&blob.data) else {
-                continue;
+        newest_first.push(info.id);
+        first_parents.insert(info.id, info.parent_ids.first().copied());
+    }
+    for commit in newest_first {
+        // Every commit after its first parent, which [`AddedPointers`] relies on.
+        let mut line = Vec::new();
+        let mut next = Some(commit);
+        while let Some(id) = next {
+            let Some(parent) = first_parents.remove(&id) else {
+                break;
             };
-            let path = change.location().to_string();
-            match found.entry(pointer.oid.clone()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(PointerInHistory { pointer, path });
+            line.push((parent, id));
+            next = parent;
+        }
+        for (parent, id) in line.into_iter().rev() {
+            search.tree(parent.map(root_of).transpose()?, root_of(id)?)?;
+        }
+    }
+    Ok(search.found.into_values().collect())
+}
+
+/// The state of one [`pointers_in_walk`].
+struct AddedPointers<'a> {
+    repo: &'a gix::Repository,
+    found: BTreeMap<String, PointerInHistory>,
+    /// Trees and blobs already looked at. A few of them can be millions of paths
+    /// (card_d1a85bde2528), so each is read once and not once for every path.
+    ///
+    /// What a tree has in common with the parent's is left out, and is not looked
+    /// at when the tree turns up elsewhere either. That loses nothing only
+    /// because the parent was read before, or is known already: read the other way
+    /// round, a directory that goes back to what it was hides what it brought the
+    /// first time.
+    seen: HashSet<gix::ObjectId>,
+}
+
+impl AddedPointers<'_> {
+    /// Read what the tree `new` of a commit has and `old`, its parent's, does not.
+    fn tree(&mut self, old: Option<gix::ObjectId>, new: gix::ObjectId) -> Result<()> {
+        let mut stack = vec![(old, new, String::new())];
+        while let Some((old, new, prefix)) = stack.pop() {
+            if old == Some(new) || !self.seen.insert(new) {
+                continue;
+            }
+            let read = |id: gix::ObjectId| {
+                self.repo
+                    .find_tree(id)
+                    .with_context(|| format!("failed to read tree {id}"))
+            };
+            let (old, new) = (old.map(read).transpose()?, read(new)?);
+            // A link whose target reads like a pointer is no pointer, and the file
+            // it becomes is one, though both are the same blob.
+            let kind = |mode: gix::object::tree::EntryMode| (mode.is_tree(), mode.is_blob());
+            let mut before = HashMap::new();
+            for entry in old.iter().flat_map(|tree| tree.iter()) {
+                let entry = entry.context("failed to read an entry of a parent's tree")?;
+                let (name, id) = (entry.inner.filename, entry.inner.oid);
+                before.insert(name, (kind(entry.mode()), id));
+            }
+            for entry in new.iter() {
+                let entry =
+                    entry.with_context(|| format!("failed to read an entry of tree {}", new.id))?;
+                let old = before
+                    .get(entry.filename())
+                    .filter(|(old, _)| *old == kind(entry.mode()))
+                    .map(|(_, id)| *id);
+                if old == Some(entry.oid()) || self.seen.contains(entry.oid()) {
+                    continue;
                 }
-                Entry::Occupied(mut entry) => {
-                    let kept = &mut entry.get_mut().path;
-                    if path < *kept {
-                        *kept = path;
-                    }
+                let id = entry.oid().to_owned();
+                let path = || format!("{prefix}{}", String::from_utf8_lossy(entry.filename()));
+                if entry.mode().is_tree() {
+                    stack.push((old.map(ToOwned::to_owned), id, path() + "/"));
+                } else if entry.mode().is_blob() {
+                    self.blob(id, path)?;
                 }
             }
         }
+        Ok(())
     }
-    Ok(found.into_values().collect())
+
+    fn blob(&mut self, id: gix::ObjectId, path: impl FnOnce() -> String) -> Result<()> {
+        self.seen.insert(id);
+        let header = self
+            .repo
+            .find_header(id)
+            .with_context(|| format!("failed to read the header of object {id}"))?;
+        if header.size() >= POINTER_SIZE_LIMIT {
+            return Ok(());
+        }
+        let blob = self
+            .repo
+            .find_object(id)
+            .with_context(|| format!("failed to read blob {id}"))?;
+        let Some(pointer) = parse(&blob.data) else {
+            return Ok(());
+        };
+        let path = path();
+        match self.found.entry(pointer.oid.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(PointerInHistory { pointer, path });
+            }
+            Entry::Occupied(mut entry) => {
+                let kept = &mut entry.get_mut().path;
+                if path < *kept {
+                    *kept = path;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Which of `candidates` the refs of a repository may still need.
@@ -1159,5 +1226,139 @@ mod tests {
                 (loose, String::new()),
             ]
         );
+    }
+
+    #[allow(dead_code)]
+    mod repeated_tree {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/support/repeated_tree.rs"
+        ));
+    }
+
+    /// Three hundred thousand paths are a few objects (card_d1a85bde2528). A
+    /// mirror reads what its source sends, so the paths are not to be held.
+    #[cfg_attr(not(target_os = "linux"), ignore = "reads /proc/self/status")]
+    #[test]
+    fn the_paths_of_new_commits_are_not_held_in_memory() {
+        fn peak() -> u64 {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+            let kib = line.split_whitespace().nth(1).unwrap();
+            kib.parse::<u64>().unwrap() * 1024
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        git(path, &["init", "-q", "-b", "main"]);
+        git(path, &["config", "user.name", "pointer test"]);
+        git(path, &["config", "user.email", "pointer@example.invalid"]);
+        std::fs::write(path.join("notes.txt"), "not a pointer\n").unwrap();
+        git(path, &["add", "."]);
+        git(path, &["commit", "-qm", "base"]);
+        let base = git(path, &["rev-parse", "HEAD"]);
+
+        let repo = rg_git::repository::open(path).unwrap();
+        let oid = "b".repeat(64);
+        let blob = repo.write_blob(pointer_text(&oid, 7)).unwrap().detach();
+        let many = repeated_tree::repeated_tree(&repo, gix::objs::tree::EntryKind::Blob, blob);
+        let id = gix::ObjectId::from_hex(base.as_bytes()).unwrap();
+        let commit = repeated_tree::commit_with(&repo, id, many, false);
+        git(path, &["update-ref", "refs/heads/main", &commit]);
+
+        let known = [base];
+        let before = peak();
+        let added = pointers_added_since(path, &known).unwrap().unwrap();
+        let reachable = pointers_reachable(path, &[commit], &known).unwrap();
+        let grew = peak() - before;
+        for found in [added, reachable] {
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].pointer.oid, oid);
+            assert!(found[0].path.starts_with("~more/"), "{}", found[0].path);
+        }
+        assert!(grew < 16 * 1024 * 1024, "the paths took {grew} bytes");
+    }
+
+    /// Every pointer that new commits add is found, whatever the commit did to
+    /// the directory it is in, and one that was there before is not.
+    #[test]
+    fn new_commits_are_read_for_what_their_parents_do_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        git(path, &["init", "-q", "-b", "main"]);
+        git(path, &["config", "user.name", "pointer test"]);
+        git(path, &["config", "user.email", "pointer@example.invalid"]);
+        let oid = |digit: &str| digit.repeat(64);
+        let write = |file: &str, digit: &str| {
+            let file = path.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, pointer_text(&oid(digit), 3)).unwrap();
+        };
+        let commit = |message: &str| {
+            git(path, &["add", "-A"]);
+            git(path, &["commit", "-qm", message]);
+            git(path, &["rev-parse", "HEAD"])
+        };
+        write("art/kept.bin", "1");
+        write("becomes-a-directory", "2");
+        write("becomes-a-file/old.bin", "3");
+        // As a link this is the same blob, and no pointer.
+        std::os::unix::fs::symlink(pointer_text(&oid("d"), 3), path.join("link")).unwrap();
+        let base = commit("base");
+
+        std::fs::remove_file(path.join("link")).unwrap();
+        write("link", "d");
+        write("art/new.bin", "4");
+        let first = commit("beside one that was there");
+        // The same directory once more: what is in it was found above.
+        write("copy/kept.bin", "1");
+        write("copy/new.bin", "4");
+        write("copy/only.bin", "5");
+        std::fs::remove_file(path.join("becomes-a-directory")).unwrap();
+        write("becomes-a-directory/in.bin", "6");
+        std::fs::remove_dir_all(path.join("becomes-a-file")).unwrap();
+        write("becomes-a-file", "7");
+        commit("shapes change");
+        // Added and taken away again: a clone still has the commit.
+        write("gone.bin", "8");
+        commit("added");
+        std::fs::remove_file(path.join("gone.bin")).unwrap();
+        commit("taken away");
+        git(path, &["checkout", "-qb", "side", &first]);
+        write("side/deep/er.bin", "9");
+        commit("side");
+        git(path, &["checkout", "-q", "main"]);
+        git(path, &["merge", "-q", "--no-commit", "side"]);
+        write("made-in-the-merge.bin", "a");
+        commit("merge");
+        // A directory that is again what it was has nothing its parent lacks, but
+        // the commit that made it first does.
+        write("flip/stays.bin", "c");
+        for text in ["one", "two", "one"] {
+            std::fs::write(path.join("flip/notes.txt"), text).unwrap();
+            commit(text);
+        }
+
+        let found = pointers_added_since(path, std::slice::from_ref(&base))
+            .unwrap()
+            .unwrap();
+        let found: Vec<_> = found
+            .into_iter()
+            .map(|entry| (entry.pointer.oid[..1].to_string(), entry.path))
+            .filter(|(digit, _)| digit != "1")
+            .collect();
+        let expected = [
+            ("4", "art/new.bin"),
+            ("5", "copy/only.bin"),
+            ("6", "becomes-a-directory/in.bin"),
+            ("7", "becomes-a-file"),
+            ("8", "gone.bin"),
+            ("9", "side/deep/er.bin"),
+            ("a", "made-in-the-merge.bin"),
+            ("c", "flip/stays.bin"),
+            ("d", "link"),
+        ]
+        .map(|(digit, path)| (digit.to_string(), path.to_string()));
+        assert_eq!(found, expected);
     }
 }

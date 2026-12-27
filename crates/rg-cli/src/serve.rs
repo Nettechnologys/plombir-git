@@ -52,6 +52,7 @@ fn configured_ci_engine(
     storage_limits: rg_core::storage_quota::StorageLimits,
     job_limits: rg_process::docker_job::JobLimits,
     actions_policy: rg_ci::actions::ActionsPolicy,
+    agents_enabled: bool,
 ) -> rg_ci::CiEngine {
     rg_ci::CiEngine::with_notifications_and_job_timeout(notifications, job_timeout_secs)
         .with_runner_labels(runner_labels)
@@ -60,6 +61,7 @@ fn configured_ci_engine(
         .with_storage_limits(storage_limits)
         .with_job_limits(job_limits)
         .with_actions_policy(actions_policy)
+        .with_agents_enabled(agents_enabled)
 }
 
 fn publish_listen_addresses(
@@ -1709,8 +1711,11 @@ async fn init_storage(settings: &mut ServeSettings) -> anyhow::Result<ServeStora
     // attached — so a server on such a host, or on one with no git at all,
     // must not come up and wait for the first import to find out.
     let git_timeout = settings.timeouts.git;
-    rg_git::cli_gateway::init_global_gateway(std::time::Duration::from_secs(git_timeout))
-        .context("git is required to serve: install git 2.38 or newer and put it on PATH")?;
+    rg_git::cli_gateway::init_global_gateway(rg_git::cli_gateway::GitTimeouts {
+        command: std::time::Duration::from_secs(git_timeout),
+        ..Default::default()
+    })
+    .context("git is required to serve: install git 2.38 or newer and put it on PATH")?;
     tracing::info!(git_cmd_secs = git_timeout, "Git CLI gateway ready");
 
     // ── Database ──────────────────────────────────────────────────
@@ -1765,6 +1770,7 @@ async fn init_storage(settings: &mut ServeSettings) -> anyhow::Result<ServeStora
 
     upgrade_stored_secrets(&db, &settings.auth_secrets.encryption_key).await?;
     report_unaddressable_owners_and_repositories(&db).await;
+    rg_core::branch_protection::service::report_rules_a_direct_push_bypasses(&db).await;
 
     // ── Instance signing keys ─────────────────────────────────────
     // The Ed25519 keys that sign release attestations and CI OIDC tokens. A
@@ -1921,8 +1927,13 @@ fn spawn_maintenance_tasks(
     storage: &ServeStorage,
     shutdown_rx: &tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<Vec<tokio::task::JoinHandle<()>>> {
+    let (db, repo_root) = (storage.db.clone(), storage.repo_root.clone());
     let mut workers = vec![rg_git::maintenance::spawn_daily(
         storage.repo_root.clone(),
+        move || {
+            let (db, repo_root) = (db.clone(), repo_root.clone());
+            async move { rg_core::repo::discard_unfinished_objects(&db, &repo_root).await }
+        },
         shutdown_rx.clone(),
     )];
     workers.push(spawn_recovery_watch(storage, shutdown_rx));
@@ -2266,6 +2277,7 @@ fn build_transports(
         settings.storage_limits,
         settings.job_limits.clone(),
         settings.actions_policy.clone(),
+        settings.agents_enabled,
     );
     tracing::info!(
         job_timeout_secs = ci_engine.job_timeout_secs(),
@@ -2925,6 +2937,18 @@ mod serve_tests {
             !governed.is_empty(),
             "the CI engine is built without ci.actions_*, so workflows load actions from sources \
              the operator never chose"
+        );
+
+        // And `[agents] enabled`: an engine built without it refuses every
+        // agent run's job, on an instance whose operator switched agents on.
+        let agents = rust_source::production_function_call_sites(
+            source,
+            "configured_ci_engine",
+            &["with_agents_enabled"],
+        );
+        assert!(
+            !agents.is_empty(),
+            "the CI engine is built without [agents] enabled, so its runners start no agent run"
         );
     }
 
@@ -3764,6 +3788,7 @@ mod serve_tests {
             rg_core::storage_quota::StorageLimits::default(),
             rg_process::docker_job::JobLimits::default(),
             rg_ci::actions::ActionsPolicy::default(),
+            false,
         );
 
         assert_eq!(engine.job_timeout_secs(), 731);
@@ -3788,6 +3813,7 @@ mod serve_tests {
             limits,
             rg_process::docker_job::JobLimits::default(),
             rg_ci::actions::ActionsPolicy::default(),
+            false,
         );
 
         assert_eq!(engine.storage_limits(), limits);
@@ -3817,6 +3843,7 @@ mod serve_tests {
             rg_core::storage_quota::StorageLimits::default(),
             limits.clone(),
             rg_ci::actions::ActionsPolicy::default(),
+            false,
         );
         assert_eq!(engine.job_limits(), &limits);
 
@@ -3858,6 +3885,7 @@ mod serve_tests {
             rg_core::storage_quota::StorageLimits::default(),
             rg_process::docker_job::JobLimits::default(),
             policy.clone(),
+            false,
         );
         assert_eq!(engine.actions_policy(), &policy);
 

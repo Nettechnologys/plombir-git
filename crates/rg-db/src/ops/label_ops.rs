@@ -39,7 +39,10 @@ pub async fn list_by_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<L
 
 /// Create a new label.
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<Label> {
-    model.insert(db).await.context("db: create label")
+    crate::contention::retry_transaction("create a label", || async {
+        model.clone().insert(db).await.context("db: create label")
+    })
+    .await
 }
 
 /// Update a label in one conditional statement.

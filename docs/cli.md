@@ -201,3 +201,40 @@ Clients unpack such an archive differently, so what they install cannot be told
 from here. The registry refuses to publish one, and this archive has to be built
 again. A `package.json` or `composer.json` deeper inside, of a bundled package or
 a fixture, is not a second manifest.
+
+### Limits MariaDB lost
+
+Up to version 0.4.6 a far date on MariaDB was accepted and stored as no date at
+all. PostgreSQL, SQLite and MySQL are not affected. A date was lost when it lies
+
+- after 19 January 2038, on MariaDB before 11.5;
+- after 7 February 2106, on MariaDB 11.5 and newer;
+- before 1970, on any MariaDB.
+
+| Record | Column | What it became |
+|---|---|---|
+| Personal and bot access tokens | `access_tokens.expires_at` | A token that never expires. |
+| Milestones | `milestones.due_date` | A milestone without a due date. |
+| CI artifacts | `artifacts.expires_at` | None is affected yet: retention ends within ten years, so the first loss would have been in 2028. |
+| CI cache entries | `ci_cache_entries.expires_at` | None is affected yet, for the same reason. |
+
+New dates are kept whole. A date that was lost cannot be told from one that was
+never set, so nothing is changed or revoked by itself. List what has no limit
+now, and replace each token that was meant to have one:
+
+```sql
+SELECT 'token' AS kind, t.id, u.username AS owner, t.name, t.created_at AS created_at
+FROM access_tokens t
+JOIN users u ON u.id = t.user_id
+WHERE t.expires_at IS NULL AND u.is_active AND u.deleted_at IS NULL
+UNION ALL
+SELECT 'milestone', m.id, COALESCE(o.name, u.username), m.title, m.created_at
+FROM milestones m
+JOIN repositories r ON r.id = m.repo_id
+JOIN users u ON u.id = r.owner_id
+LEFT JOIN organizations o ON o.id = r.org_id
+WHERE m.due_date IS NULL AND m.state = 'open' AND r.deleted_at IS NULL
+ORDER BY kind DESC, created_at
+```
+
+The owner of a bot's token is the bot.

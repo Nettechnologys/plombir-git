@@ -53,6 +53,7 @@
 
 use super::transport::MirrorTransportPolicy;
 use super::MAX_SYNC_INTERVAL_SECONDS;
+use crate::operation_lock::{self, OperationLock, Subject};
 use crate::push_hooks::PostPushContext;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -62,10 +63,12 @@ use rg_db::entities::mirror::{
 use rg_db::entities::repository;
 use rg_git::cli_gateway::global_gateway;
 use rg_git::credentials::{credential_invocation, GitCredentials};
+use rg_git::maintenance::discard_unfinished_objects;
 use rg_git::protocol::receive_pack::RefUpdate;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{DatabaseConnection, EntityTrait};
 use std::path::Path;
+use std::time::Duration;
 
 /// The shortest sync interval a mirror may be given.
 ///
@@ -84,7 +87,7 @@ pub const MAX_MIRROR_PASSWORD_BYTES: usize = 4_096;
 /// `next_sync_at` is written as `now + sync_interval_seconds` and
 /// [`rg_db::ops::mirror_ops::list_due_sync`] selects on `next_sync_at <= now`,
 /// so a zero or negative interval makes the row *permanently* due: every tick
-/// of the sweep picks it up, every tick spawns a `git remote update` against a
+/// of the sweep picks it up, every tick spawns a `git fetch` against a
 /// third-party host, and the pass moves the schedule forward by nothing at all.
 /// A handful of such rows also fills the sweep's batch, so correctly configured
 /// mirrors never reach the queue behind them (card_3d4c7b8b27c8).
@@ -408,7 +411,7 @@ where
 /// the filesystem, and the directory is named after a `repo_id` no later
 /// namespace ever collides with, so nothing would find it again. Worse, the next
 /// mirror configured on this repository inherited it: `run_sync_pass` branches
-/// on whether `HEAD` exists, found the orphan, and ran `git remote update` — which
+/// on whether `HEAD` exists, found the orphan, and ran `git fetch` — which
 /// takes its remote from the inherited clone's own config, not from the new
 /// `mirrors.url`. The new remote was never contacted, while the row reported
 /// `status=active` with a fresh `last_sync_at`, and the SSRF guard cleared a URL
@@ -428,6 +431,9 @@ where
 /// read is the cheap half — it costs no staging;
 /// [`rg_db::ops::mirror_ops::delete_by_id_unless_syncing`] is the load-bearing
 /// one, repeating the read inside the transaction that removes the row.
+///
+/// The lease says nothing of a git whose server was killed: the next server gives
+/// it away. So the clone is taken as well ([`take_clone`]), until it is gone.
 pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Path) -> Result<()> {
     use rg_db::ops::mirror_ops::{MirrorRetirement, SYNC_LEASE_STALE_AFTER};
 
@@ -447,7 +453,8 @@ pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Pa
         return Err(mirror_sync_in_flight());
     }
 
-    crate::storage_work::recorded(async {
+    let clone = take_clone(repo_root, repo_id, mirror_sync_in_flight).await?;
+    let deletion = crate::storage_work::recorded(async {
         let deletion_id = uuid::Uuid::new_v4().simple().to_string();
         // The clone directory leaves the live namespace by rename, and a rename is
         // only reversible by a process that lives to reverse it. The journal is what
@@ -543,8 +550,8 @@ pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Pa
             crate::deletion_recovery::close(&journal, &deletion_id).await;
         }
         cleanup_error.map_or(Ok(()), Err)
-    })
-    .await
+    });
+    clone.scope(deletion).await
 }
 
 /// The refusal both sync-in-flight checks give, so a caller cannot tell which of
@@ -568,6 +575,28 @@ pub fn mirror_clone_path(repo_root: &Path, repo_id: i64) -> std::path::PathBuf {
     repo_root.join(format!("{repo_id}.mirror"))
 }
 
+/// The repository whose [`mirror_clone_path`] `path` is.
+pub(crate) fn repository_of_clone(path: &Path) -> Option<i64> {
+    let name = path.file_name()?.to_str()?;
+    name.strip_suffix(".mirror")?.parse().ok()
+}
+
+/// Take the clone of the mirror of `repo_id`, in order to move or delete it, or
+/// refuse with `in_flight` while somebody is at it.
+///
+/// That can be a git that nobody waits for any more: it holds the lock on after
+/// its server was killed. Were the clone taken from under it, it would write to
+/// what is being deleted, or make the clone anew when the deletion is over.
+pub(crate) async fn take_clone(
+    repo_root: &Path,
+    repo_id: i64,
+    in_flight: impl FnOnce() -> anyhow::Error,
+) -> Result<operation_lock::OperationLock> {
+    operation_lock::take(repo_root, Subject::MirrorClone(repo_id))
+        .await
+        .map_err(|error| operation_lock::refused_as(error, in_flight))
+}
+
 /// Why a call to [`sync_mirror`] did or did not spend a `git` subprocess.
 ///
 /// A `bool` used to carry this, and it stopped being enough once a refusal could
@@ -580,6 +609,8 @@ pub enum SyncOutcome {
     Ran,
     /// The operator has this mirror switched off.
     SwitchedOff,
+    /// The mirror is of a personal repository whose owner is disabled.
+    OwnerDisabled,
     /// The repository that owns the mirror has been deleted.
     RepositoryGone,
     /// The mirror itself has been deleted since this pass was selected.
@@ -625,10 +656,62 @@ pub async fn sync_mirror(
     storage_limits: &crate::storage_quota::StorageLimits,
     hooks: Option<&PostPushContext>,
 ) -> Result<SyncOutcome> {
+    match admit(db, mirror, repo_root).await? {
+        Admission::Granted(pass) => {
+            pass.run(
+                db,
+                mirror,
+                repo_root,
+                transport_policy,
+                encryption_key,
+                storage_limits,
+                hooks,
+            )
+            .await
+        }
+        Admission::Refused(outcome) => Ok(outcome),
+    }
+}
+
+/// Whether a pass may begin.
+enum Admission {
+    Granted(AdmittedPass),
+    Refused(SyncOutcome),
+}
+
+/// A pass that nothing stands in the way of. Dropped, it gives everything back.
+struct AdmittedPass {
+    token: String,
+    hold: crate::lease::LeaseHold,
+    /// The clone, for this pass alone. An error is recorded as the outcome.
+    clone: Result<OperationLock>,
+}
+
+/// Take the clone of `mirror` and its lease, or say why there is no pass.
+async fn admit(db: &DatabaseConnection, mirror: &Mirror, repo_root: &Path) -> Result<Admission> {
     use rg_db::ops::mirror_ops::SyncLeaseBid;
 
     if mirror.status == STATUS_INACTIVE {
-        return Ok(SyncOutcome::SwitchedOff);
+        return Ok(Admission::Refused(SyncOutcome::SwitchedOff));
+    }
+    // Asked here too: a sweep reaches its last mirror long after it listed it,
+    // and "Sync now" lists nothing.
+    if owner_is_disabled(db, mirror).await? {
+        return Ok(Admission::Refused(SyncOutcome::OwnerDisabled));
+    }
+
+    // Before the lease: one that ran out while the database was away may be of a
+    // pass that goes on, and that has the clone. The git of a pass whose server was
+    // killed has it too, while the next server gives the lease away.
+    let clone = operation_lock::take(repo_root, Subject::MirrorClone(mirror.repo_id)).await;
+    if clone.as_ref().is_err_and(operation_lock::is_busy) {
+        tracing::info!(
+            repo_id = mirror.repo_id,
+            mirror_id = mirror.id,
+            "skipping mirror sync: a pass or the git of an earlier one is at its clone, or the \
+             clone is being deleted"
+        );
+        return Ok(Admission::Refused(SyncOutcome::AlreadySyncing));
     }
 
     let token = crate::lease::new_token();
@@ -655,7 +738,7 @@ pub async fn sync_mirror(
                 mirror_id = mirror.id,
                 "skipping mirror sync: another pass is already syncing this mirror"
             );
-            return Ok(SyncOutcome::AlreadySyncing);
+            return Ok(Admission::Refused(SyncOutcome::AlreadySyncing));
         }
         SyncLeaseBid::RepositoryGone => {
             tracing::debug!(
@@ -663,7 +746,7 @@ pub async fn sync_mirror(
                 mirror_id = mirror.id,
                 "skipping mirror sync: the repository that owns it is deleted"
             );
-            return Ok(SyncOutcome::RepositoryGone);
+            return Ok(Admission::Refused(SyncOutcome::RepositoryGone));
         }
         SyncLeaseBid::MirrorGone => {
             tracing::debug!(
@@ -672,31 +755,60 @@ pub async fn sync_mirror(
                 "skipping mirror sync: the mirror was deleted and its clone directory retired \
                  with it"
             );
-            return Ok(SyncOutcome::MirrorGone);
+            return Ok(Admission::Refused(SyncOutcome::MirrorGone));
         }
     }
 
-    let pass = hold
-        .scope(run_sync_pass(
+    Ok(Admission::Granted(AdmittedPass { token, hold, clone }))
+}
+
+impl AdmittedPass {
+    /// From here to the end the lease is this pass's: it is renewed while the pass
+    /// runs, since an upstream may take longer than the lease of a server that is
+    /// gone lasts.
+    ///
+    /// It is released however the pass went: holding it any longer would keep the
+    /// repository undeletable for the whole staleness horizon. A pass that is
+    /// dropped, with the server or by a panic, does not get there: `hold` gives the
+    /// lease back then, once the `git` it started is done.
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        self,
+        db: &DatabaseConnection,
+        mirror: &Mirror,
+        repo_root: &Path,
+        transport_policy: MirrorTransportPolicy,
+        encryption_key: &str,
+        storage_limits: &crate::storage_quota::StorageLimits,
+        hooks: Option<&PostPushContext>,
+    ) -> Result<SyncOutcome> {
+        let Self { token, hold, clone } = self;
+        let work = run_sync_pass(
             db,
             mirror,
             repo_root,
+            clone,
             transport_policy,
             encryption_key,
             storage_limits,
             hooks,
-        ))
-        .await;
+        );
+        let renew = || rg_db::ops::mirror_ops::renew_sync_lease(db, mirror.repo_id, &token);
+        let pass = hold.scope_renewed(renew, work).await;
+        give_back_lease(db, mirror, &token, &hold).await;
+        pass
+    }
+}
 
-    // Released however the pass went, including on the error paths above it:
-    // holding it any longer would keep the repository undeletable for the whole
-    // staleness horizon. A release that fails is logged rather than propagated —
-    // the pass itself is what the caller asked about, and the lease expires by
-    // itself.
-    //
-    // A pass that is dropped, with its request or by a panic, gets to none of
-    // this: `hold` gives the lease back then, once the `git` it started is done.
-    let released = rg_db::ops::mirror_ops::release_sync_lease(db, mirror.repo_id, &token).await;
+/// A release that fails is logged rather than propagated: the pass itself is what
+/// the caller asked about, and the lease expires by itself.
+async fn give_back_lease(
+    db: &DatabaseConnection,
+    mirror: &Mirror,
+    token: &str,
+    hold: &crate::lease::LeaseHold,
+) {
+    let released = rg_db::ops::mirror_ops::release_sync_lease(db, mirror.repo_id, token).await;
     if released.is_ok() {
         hold.forget();
     }
@@ -715,24 +827,33 @@ pub async fn sync_mirror(
              deletion until it goes stale"
         ),
     }
+}
 
-    pass.map(|()| SyncOutcome::Ran)
+/// Whether the mirror is of a personal repository whose owner is disabled. A
+/// repository that is gone is for the lease to tell.
+async fn owner_is_disabled(db: &DatabaseConnection, mirror: &Mirror) -> Result<bool> {
+    let Some(repository) = rg_db::ops::repo_ops::find_by_id(db, mirror.repo_id).await? else {
+        return Ok(false);
+    };
+    Ok(!rg_db::ops::repo_ops::may_act_by_itself(db, &repository).await?)
 }
 
 /// One mirror pass, from the credential to the row that records how it went.
 ///
-/// Split out of [`sync_mirror`] so there is exactly one acquire and one release
-/// of the sync lease however this returns — the same shape
+/// Split out of [`AdmittedPass::run`] so there is exactly one acquire and one
+/// release of the sync lease however this returns — the same shape
 /// `move_repository_storage_and_commit` gives the transfer lease.
+#[allow(clippy::too_many_arguments)]
 async fn run_sync_pass(
     db: &DatabaseConnection,
     mirror: &Mirror,
     repo_root: &Path,
+    clone: Result<OperationLock>,
     transport_policy: MirrorTransportPolicy,
     encryption_key: &str,
     storage_limits: &crate::storage_quota::StorageLimits,
     hooks: Option<&PostPushContext>,
-) -> Result<()> {
+) -> Result<SyncOutcome> {
     let repo_path = mirror_clone_path(repo_root, mirror.repo_id);
     let clone_path = repo_path.clone();
 
@@ -746,42 +867,36 @@ async fn run_sync_pass(
     // public earlier, an old mirror predating this guard, or a DNS-rebind to an
     // internal address is caught right before the network call. A failure is
     // recorded as a normal sync error below (status=error), not propagated.
+    let (clone, not_locked) = match clone {
+        Ok(lock) => (Some(lock), Ok(())),
+        Err(error) => (None, Err(error)),
+    };
+    let destination = async {
+        not_locked?;
+        transport_policy
+            .destination(&mirror.url)
+            .await
+            .context("mirror remote URL failed transport/SSRF validation")
+    };
     let (credentials, result) = match credentials {
-        Ok(credentials) => match transport_policy.destination(&mirror.url).await {
+        Ok(credentials) => match destination.await {
             Ok(remote) => {
-                let lease = crate::lease::current();
-                crate::blocking::run_blocking_git("mirror repository sync", move || {
-                    let _lease = lease;
-                    // What the clone held before this pass, so the LFS half is
-                    // paid for out of what the git half left of the budget.
-                    let held_before = crate::clone_budget::CloneBudget::measure(&repo_path);
-                    let result = if repo_path.join("HEAD").exists() {
-                        // Existing mirror: git remote update
-                        run_git_remote_update(
+                let fetch =
+                    crate::blocking::change_repository("mirror repository sync", move || {
+                        let result = clone_or_fetch(
                             transport_policy,
                             &repo_path,
                             &remote,
                             credentials.as_ref(),
-                        )
-                    } else {
-                        // First time: git clone --mirror
-                        run_git_clone_mirror(
-                            transport_policy,
-                            &remote,
-                            &repo_path,
-                            credentials.as_ref(),
-                        )
-                    };
-                    let git_written = crate::clone_budget::CloneBudget::measure(&repo_path)
-                        .saturating_sub(held_before);
-                    Ok((credentials, result.map(|()| git_written)))
-                })
-                .await?
+                        );
+                        Ok((credentials, result))
+                    });
+                match &clone {
+                    Some(lock) => lock.scope(fetch).await?,
+                    None => fetch.await?,
+                }
             }
-            Err(e) => (
-                credentials,
-                Err(e.context("mirror remote URL failed transport/SSRF validation")),
-            ),
+            Err(e) => (credentials, Err(e)),
         },
         // `anyhow::Error` is not `Clone`, and the borrow above needs the
         // credentials to stay put, so re-word the failure instead of moving it.
@@ -795,7 +910,7 @@ async fn run_sync_pass(
         ),
     };
 
-    finish_pass(
+    let rest = finish_pass(
         db,
         mirror,
         repo_root,
@@ -805,8 +920,12 @@ async fn run_sync_pass(
         transport_policy,
         storage_limits,
         hooks,
-    )
-    .await
+    );
+    // The git that publishes the refs reads the clone.
+    match &clone {
+        Some(lock) => lock.scope(rest).await,
+        None => rest.await,
+    }
 }
 
 /// Everything a pass does once the upstream has been dialled: bring the LFS
@@ -816,6 +935,9 @@ async fn run_sync_pass(
 /// Apart from [`run_sync_pass`] because the dialling half is the one a test
 /// cannot reach — the transport policy refuses every loopback upstream — and
 /// everything that decides what clients see is here.
+///
+/// A pass the server stopped is an error, and not one of the mirror: nothing is
+/// recorded, so the mirror stays due and the next start goes on with it.
 #[allow(clippy::too_many_arguments)]
 async fn finish_pass(
     db: &DatabaseConnection,
@@ -828,7 +950,11 @@ async fn finish_pass(
     transport_policy: MirrorTransportPolicy,
     storage_limits: &crate::storage_quota::StorageLimits,
     hooks: Option<&PostPushContext>,
-) -> Result<()> {
+) -> Result<SyncOutcome> {
+    // The upstream may have been hours about it.
+    if result.is_ok() && owner_is_disabled(db, mirror).await? {
+        return Ok(SyncOutcome::OwnerDisabled);
+    }
     let mut published = None;
     // `{e}` printed the outermost `.context(...)` only, both in the persisted
     // field the UI shows and in the log — under it sits the `git clone
@@ -876,6 +1002,9 @@ async fn finish_pass(
                  be fetched: {e:#}"
             )),
             };
+            if crate::blocking::is_stopping() {
+                return Err(crate::blocking::stopping());
+            }
             // After the LFS objects, so that a client which sees the new refs
             // finds the objects they point at already here. A shortfall still
             // publishes: the history is no less the upstream's for one missing
@@ -898,6 +1027,10 @@ async fn finish_pass(
             }
         }
     };
+
+    if failure.is_some() && crate::blocking::is_stopping() {
+        return Err(crate::blocking::stopping());
+    }
 
     let now = Utc::now();
     let next_sync = now + chrono::Duration::seconds(effective_sync_interval(mirror));
@@ -941,7 +1074,7 @@ async fn finish_pass(
     if let (Some(hooks), Some(moved)) = (hooks, published) {
         hooks.spawn_for_mirror_pass(db, moved.owner, moved.name, moved.updates);
     }
-    Ok(())
+    Ok(SyncOutcome::Ran)
 }
 
 /// What one publication changed in the served repository.
@@ -979,30 +1112,31 @@ async fn publish_mirrored_refs(
     let served = repo_root.join(&owner).join(format!("{name}.git"));
     let clone = clone.to_path_buf();
     let adoption_clone = clone.clone();
-    let lease = crate::lease::current();
-    let updates = crate::blocking::run_blocking_git("mirror ref publication", move || {
-        let _lease = lease;
+    let objects = crate::repo::objects::keep(repo_root, repo_id).await?;
+    let fetch = crate::blocking::change_repository("mirror ref publication", move || {
         let git = global_gateway()
             .as_ref()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let before = published_refs(git, &served)?;
-        git.run(
+        git.run_local_transfer(
             &[
                 "fetch",
                 "--prune",
+                "--progress",
                 "--no-write-fetch-head",
                 &clone.to_string_lossy(),
                 "+refs/heads/*:refs/heads/*",
                 "+refs/tags/*:refs/tags/*",
             ],
-            Some(&served),
+            &served,
         )?
         .ensure_success()
         .with_context(|| format!("git fetch from the mirror clone into {}", served.display()))?;
         let after = published_refs(git, &served)?;
         Ok(moved_refs(&before, &after))
-    })
-    .await?;
+    });
+    let updates = objects.scope(fetch).await?;
+    drop(objects);
 
     let served = repo_root.join(&owner).join(format!("{name}.git"));
     let write_db = db.clone();
@@ -1114,10 +1248,18 @@ pub async fn sync_due_mirrors(
 ) -> Result<usize> {
     let mirrors = rg_db::ops::mirror_ops::list_due_sync(db, limit).await?;
     let mut count = 0;
-    for mirror in &mirrors {
+    for listed in &mirrors {
+        if crate::blocking::is_stopping() {
+            break;
+        }
+        // An earlier one may have taken hours: another pass has been here since,
+        // or somebody has changed or switched off the mirror.
+        let Some(mirror) = rg_db::ops::mirror_ops::still_due(db, listed.id).await? else {
+            continue;
+        };
         match sync_mirror(
             db,
-            mirror,
+            &mirror,
             repo_root,
             transport_policy,
             encryption_key,
@@ -1130,15 +1272,30 @@ pub async fn sync_due_mirrors(
             // Switched off, repository gone, or already being synced by someone
             // else — none of the three is this sweep's to report.
             Ok(_) => {}
-            Err(e) => {
-                tracing::error!(mirror_id = %mirror.id, error = %format!("{e:#}"), "mirror sync failed")
-            }
+            Err(error) => report_unrecorded(&mirror, &error),
         }
     }
     Ok(count)
 }
 
-/// Manually trigger a sync for a mirror.
+/// Say why a pass ended that has nothing on its row.
+fn report_unrecorded(mirror: &Mirror, error: &anyhow::Error) {
+    if crate::blocking::is_stopping() {
+        tracing::info!(
+            mirror_id = mirror.id,
+            "the server is stopping, and a mirror pass with it; the next start goes on"
+        );
+    } else {
+        tracing::error!(
+            mirror_id = mirror.id,
+            error = %format!("{error:#}"),
+            "mirror sync failed"
+        );
+    }
+}
+
+/// Begin a pass for a mirror and leave it to itself: it can take hours. How it
+/// went is on the row then, as after a pass of the scheduler.
 ///
 /// A mirror the operator has switched off is a refusal, not a quiet no-op: this
 /// is the "Sync now" button, and answering it with the same success the real
@@ -1155,6 +1312,10 @@ pub async fn trigger_sync(
     storage_limits: &crate::storage_quota::StorageLimits,
     hooks: Option<&PostPushContext>,
 ) -> Result<()> {
+    // A pass that ends with the server at once is none.
+    if crate::blocking::is_stopping() {
+        return Err(crate::blocking::stopping());
+    }
     let mirror = rg_db::ops::mirror_ops::find_by_repo_id(db, repo_id)
         .await?
         .ok_or_else(|| crate::error::not_found("mirror"))?;
@@ -1164,20 +1325,37 @@ pub async fn trigger_sync(
     // (Reaching this with a deleted repository takes the row outliving its
     // repository *and* a caller that resolved it some other way — every HTTP
     // route here resolves the repository first.)
-    match sync_mirror(
-        db,
-        &mirror,
-        repo_root,
-        transport_policy,
-        encryption_key,
-        storage_limits,
-        hooks,
-    )
-    .await?
-    {
+    let refused = match admit(db, &mirror, repo_root).await? {
+        Admission::Granted(pass) => {
+            let (db, repo_root) = (db.clone(), repo_root.to_path_buf());
+            let (encryption_key, storage_limits) = (encryption_key.to_owned(), *storage_limits);
+            let hooks = hooks.cloned();
+            crate::blocking::go_on_with(async move {
+                let ran = pass.run(
+                    &db,
+                    &mirror,
+                    &repo_root,
+                    transport_policy,
+                    &encryption_key,
+                    &storage_limits,
+                    hooks.as_ref(),
+                );
+                if let Err(error) = ran.await {
+                    report_unrecorded(&mirror, &error);
+                }
+            });
+            return Ok(());
+        }
+        Admission::Refused(outcome) => outcome,
+    };
+    match refused {
         SyncOutcome::Ran => Ok(()),
         SyncOutcome::SwitchedOff => Err(crate::error::conflict(
             "this mirror is switched off — set its status to `active` before syncing it",
+        )),
+        SyncOutcome::OwnerDisabled => Err(crate::error::conflict(
+            "the account this repository belongs to is disabled; its mirror is not synced until \
+             the account is enabled again",
         )),
         SyncOutcome::RepositoryGone => Err(crate::error::conflict(
             "the repository this mirror belongs to has been deleted; the mirror can no longer be \
@@ -1392,9 +1570,15 @@ fn run_git_clone_mirror(
     let destination = path.to_string_lossy();
     let budget = transport_policy.clone_budget();
     let cloned = invocation
-        .run_under_disk_budget(
+        .transfer(
             git,
-            &["clone", "--mirror", remote.url(), &destination],
+            &[
+                "clone",
+                "--mirror",
+                "--progress",
+                remote.url(),
+                &destination,
+            ],
             None,
             budget.for_clone(path).as_ref(),
         )
@@ -1409,6 +1593,29 @@ fn run_git_clone_mirror(
         return Err(budget.explain(error));
     }
     Ok(())
+}
+
+/// Bring the clone at `path` up to its upstream, or make it. Answers with the
+/// bytes that took: the LFS half of the pass is paid for out of what the git half
+/// left of the budget.
+///
+/// A server that was killed cleared nothing away, so what its git left goes
+/// before anything is measured. The caller has the lock of the clone, so no other
+/// git is at it.
+fn clone_or_fetch(
+    transport_policy: MirrorTransportPolicy,
+    path: &Path,
+    remote: &crate::net::GuardedGitRemote,
+    credentials: Option<&GitCredentials>,
+) -> Result<u64> {
+    discard_unfinished_objects(path, Duration::ZERO);
+    let held_before = crate::clone_budget::CloneBudget::measure(path);
+    if path.join("HEAD").exists() {
+        run_git_remote_update(transport_policy, path, remote, credentials)?;
+    } else {
+        run_git_clone_mirror(transport_policy, remote, path, credentials)?;
+    }
+    Ok(crate::clone_budget::CloneBudget::measure(path).saturating_sub(held_before))
 }
 
 /// Remove a mirror's clone after a pass that cannot leave it usable.
@@ -1433,7 +1640,7 @@ fn discard_mirror_clone(path: &Path) {
 /// Refresh an existing mirror clone from `url`.
 ///
 /// The remote is pinned to the row's URL before the fetch, and that is not
-/// housekeeping. `git remote update` takes its address from the clone's own
+/// housekeeping. `git fetch origin` takes its address from the clone's own
 /// `remote.origin.url`, written once by the `git clone --mirror` that created
 /// the directory — so every later change to `mirrors.url` was silently ignored
 /// for as long as the clone survived. Two ways in: an operator repointing a
@@ -1472,19 +1679,20 @@ fn run_git_remote_update(
     // stay small for that one and grow without limit on every sync after it.
     let budget = transport_policy.clone_budget();
     invocation
-        .run_under_disk_budget(
+        .transfer(
             git,
-            &["remote", "update", "--prune"],
+            &["fetch", "--prune", "--progress", "origin"],
             Some(path),
             budget.for_fetch(path)?.as_ref(),
         )
-        .and_then(|output| output.ensure_success().context("git remote update"))
+        .and_then(|output| output.ensure_success().context("git fetch --prune origin"))
         .map_err(|error| {
+            // Every fetch that breaks off leaves its pack behind, and the next
+            // pass would count it into its starting size.
             if crate::clone_budget::CloneBudget::refused(&error) {
-                // The killed fetch leaves its packs behind, and the next
-                // pass would count them into its starting size — every
-                // refused sync would raise the ceiling it is held to.
                 discard_mirror_clone(path);
+            } else {
+                discard_unfinished_objects(path, Duration::ZERO);
             }
             budget.explain(error)
         })
@@ -1494,7 +1702,9 @@ fn run_git_remote_update(
 mod tests {
     use super::*;
     use crate::test_support::{
-        spawn_authenticating_remote, spawn_rebinding_git_remotes, spawn_redirecting_git_remotes,
+        hurry_git, migrated_file_database, spawn_authenticating_remote,
+        spawn_rebinding_git_remotes, spawn_redirecting_git_remotes, spawn_unhurried_git_remote,
+        write_a_lot,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use sea_orm::{ConnectOptions, Database, NotSet};
@@ -1528,7 +1738,10 @@ mod tests {
         options.max_connections(1);
         let db = Database::connect(options).await.expect("connect test db");
         rg_db::run_migrations(&db).await.expect("migrate test db");
+        update_fixture_in(db).await
+    }
 
+    async fn update_fixture_in(db: DatabaseConnection) -> (DatabaseConnection, i64, i64) {
         let owner = rg_db::ops::user_ops::create_user(
             &db,
             "mirror-race-owner",
@@ -1601,6 +1814,822 @@ mod tests {
         git_out(work, &["add", "."]);
         git_out(work, &["commit", "-qm", message]);
         git_out(work, &["rev-parse", "HEAD"])
+    }
+
+    /// An upstream of one commit, bare, and the work tree it is pushed from.
+    fn small_upstream(directory: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let work = directory.join("work");
+        let bare = directory.join("upstream.git");
+        std::fs::create_dir_all(&work).expect("work tree");
+        git_out(&work, &["init", "-q", "-b", "main"]);
+        git_out(&work, &["config", "user.name", "Upstream"]);
+        git_out(&work, &["config", "user.email", "upstream@example.invalid"]);
+        commit(&work, "README.md", "first");
+        let bare_arg = bare.to_str().unwrap();
+        git_out(directory, &["init", "-q", "--bare", "-b", "main", bare_arg]);
+        git_out(&work, &["push", "-q", bare_arg, "main"]);
+        (bare, work)
+    }
+
+    /// card_4daf63cdfe5d: a big upstream could never be mirrored, because the
+    /// clone got the time of any git command. Both halves: the first clone and
+    /// what a later pass fetches.
+    #[test]
+    fn a_mirror_may_take_longer_than_a_command_as_long_as_it_moves() {
+        hurry_git();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (upstream, work) = small_upstream(directory.path());
+        let policy = MirrorTransportPolicy::new(true);
+        let remote = crate::net::GuardedGitRemote::unbound_for_test(&spawn_unhurried_git_remote(
+            &upstream, None,
+        ));
+        let updated = directory.path().join("7.mirror");
+        run_git_clone_mirror(policy, &remote, &updated, None).expect("clone what is small");
+
+        write_a_lot(&work);
+        let second = commit(&work, "README.md", "second");
+        git_out(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]);
+        let cloned = directory.path().join("8.mirror");
+        let mut wrong = Vec::new();
+        for (what, path, result) in [
+            (
+                "fetch",
+                &updated,
+                run_git_remote_update(policy, &updated, &remote, None),
+            ),
+            (
+                "clone",
+                &cloned,
+                run_git_clone_mirror(policy, &remote, &cloned, None),
+            ),
+        ] {
+            match result {
+                Ok(()) => assert_eq!(git_out(path, &["rev-parse", "refs/heads/main"]), second),
+                Err(error) => wrong.push(format!("{what}: {error:#}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_mirror_whose_upstream_fell_silent_is_stopped() {
+        hurry_git();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (upstream, work) = small_upstream(directory.path());
+        write_a_lot(&work);
+        commit(&work, "README.md", "second");
+        git_out(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]);
+        let remote = crate::net::GuardedGitRemote::unbound_for_test(&spawn_unhurried_git_remote(
+            &upstream,
+            Some(64 * 1024),
+        ));
+        let mirror = directory.path().join("7.mirror");
+        let started = std::time::Instant::now();
+        let error = run_git_clone_mirror(MirrorTransportPolicy::new(true), &remote, &mirror, None)
+            .expect_err("the upstream never sent the rest");
+        assert!(
+            format!("{error:#}").contains("sent and took nothing for 3s"),
+            "{error:#}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        assert!(!mirror.exists(), "the partial clone was left");
+    }
+
+    /// Every file below `objects` of the repository at `path`, links included.
+    fn object_files(path: &Path) -> Vec<String> {
+        fn list(directory: &Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(directory).expect("list a directory") {
+                let entry = entry.expect("an entry");
+                if entry.file_type().expect("a file type").is_dir() {
+                    list(&entry.path(), found);
+                } else {
+                    found.push(entry.path().to_str().expect("UTF-8 path").to_string());
+                }
+            }
+        }
+        let mut found = Vec::new();
+        list(&path.join("objects"), &mut found);
+        found.sort();
+        found
+    }
+
+    /// card_0a443bb1a4eb: git keeps what it had of a pack when the rest does not
+    /// come, up to hours of it, and nothing collects in the clone of a mirror.
+    #[test]
+    fn a_fetch_that_breaks_off_leaves_nothing_in_the_clone() {
+        hurry_git();
+        let policy = MirrorTransportPolicy::new(true);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (upstream, work) = small_upstream(directory.path());
+        let whole = crate::net::GuardedGitRemote::unbound_for_test(&format!(
+            "file://{}",
+            upstream.display()
+        ));
+        let mirror = directory.path().join("7.mirror");
+        clone_or_fetch(policy, &mirror, &whole, None).expect("the first clone");
+        let before = object_files(&mirror);
+
+        write_a_lot(&work);
+        commit(&work, "README.md", "second");
+        git_out(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]);
+        let silent = crate::net::GuardedGitRemote::unbound_for_test(&spawn_unhurried_git_remote(
+            &upstream,
+            Some(64 * 1024),
+        ));
+        // Whether git has begun its pack by the time it is stopped is a matter of
+        // luck. This one is there in any case.
+        let pack = mirror.join("objects").join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let writing = std::thread::spawn(move || {
+            while !crate::test_support::a_remote_was_asked_for("/git-upload-pack") {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::fs::write(pack.join("tmp_pack_a1B2c3"), "half a pack").unwrap();
+        });
+        let error = clone_or_fetch(policy, &mirror, &silent, None)
+            .expect_err("the upstream never sent the rest");
+        assert!(
+            format!("{error:#}").contains("sent and took nothing for 3s"),
+            "{error:#}"
+        );
+        writing.join().unwrap();
+        assert_eq!(object_files(&mirror), before);
+
+        clone_or_fetch(policy, &mirror, &whole, None).expect("the next pass");
+        assert_eq!(
+            git_out(&mirror, &["rev-parse", "main"]),
+            git_out(&work, &["rev-parse", "main"])
+        );
+    }
+
+    /// card_0a443bb1a4eb: a server that is killed clears nothing away. The next
+    /// pass does, and only what git was at: nothing a link leads to, and nothing
+    /// that has another name.
+    #[cfg(unix)]
+    #[test]
+    fn a_pass_clears_away_what_a_killed_one_left() {
+        let policy = MirrorTransportPolicy::new(true);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (upstream, work) = small_upstream(directory.path());
+        let remote = crate::net::GuardedGitRemote::unbound_for_test(&format!(
+            "file://{}",
+            upstream.display()
+        ));
+        let mirror = directory.path().join("7.mirror");
+        clone_or_fetch(policy, &mirror, &remote, None).expect("the first clone");
+
+        let elsewhere = directory.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("tmp_pack_theirs"), "theirs").unwrap();
+        let objects = mirror.join("objects");
+        let leftover = vec![b'x'; 1024 * 1024];
+        for left in [
+            "pack/tmp_pack_a1B2c3",
+            "pack/tmp_idx_a1B2c3",
+            "ab/tmp_obj_a1B2c3",
+            "tmp_objdir-bulk-fsync-a1B2c3/ab/tmp_obj_d4E5f6",
+        ] {
+            let left = objects.join(left);
+            std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+            std::fs::write(left, &leftover).unwrap();
+        }
+        let kept = [
+            objects.join("info").join("tmp_note"),
+            objects.join("pack").join("pack-of-mine.keep"),
+            objects.join("pack").join("tmp_link"),
+            objects.join("tmp_objdir-link"),
+        ];
+        std::fs::create_dir_all(objects.join("info")).unwrap();
+        std::fs::write(&kept[0], "a note").unwrap();
+        std::fs::write(&kept[1], "").unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("tmp_pack_theirs"), &kept[2]).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &kept[3]).unwrap();
+        // A fan-out directory that is a link leads out of the clone.
+        let away = objects.join("cd");
+        if !away.exists() {
+            std::os::unix::fs::symlink(&elsewhere, &away).unwrap();
+        }
+
+        write_a_lot(&work);
+        commit(&work, "README.md", "second");
+        git_out(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]);
+        let written = clone_or_fetch(policy, &mirror, &remote, None).expect("the next pass");
+
+        let left: Vec<_> = object_files(&mirror)
+            .into_iter()
+            .filter(|path| path.contains("a1B2c3"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        for path in &kept {
+            assert!(
+                path.symlink_metadata().is_ok(),
+                "{} is gone",
+                path.display()
+            );
+        }
+        assert!(elsewhere.join("tmp_pack_theirs").exists());
+        // The upstream sent 256 KiB that do not compress. Counted into what the
+        // clone held before, the leftovers would hide them.
+        assert!(
+            written > 200 * 1024,
+            "{written} bytes are said to have come"
+        );
+    }
+
+    /// A mirror whose upstream begins to answer and never ends, with the pass of
+    /// it under way.
+    #[cfg(target_os = "linux")]
+    async fn pass_under_way(
+        repo_root: &Path,
+        upstream: String,
+    ) -> (
+        DatabaseConnection,
+        Mirror,
+        tokio::task::JoinHandle<Result<SyncOutcome>>,
+    ) {
+        use sea_orm::sea_query::Expr;
+
+        let (db, repo_id, _) = update_fixture().await;
+        rg_db::entities::mirror::Entity::update_many()
+            .col_expr(rg_db::entities::mirror::Column::Url, Expr::value(upstream))
+            .exec(&db)
+            .await
+            .unwrap();
+        let mirror = rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let pass = tokio::spawn({
+            let (db, mirror, repo_root) = (db.clone(), mirror.clone(), repo_root.to_path_buf());
+            async move { sync_once(&db, &mirror, &repo_root).await }
+        });
+        (db, mirror, pass)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn sync_once(
+        db: &DatabaseConnection,
+        mirror: &Mirror,
+        repo_root: &Path,
+    ) -> Result<SyncOutcome> {
+        sync_mirror(
+            db,
+            mirror,
+            repo_root,
+            MirrorTransportPolicy::new(true),
+            SECRET,
+            &Default::default(),
+            None,
+        )
+        .await
+    }
+
+    /// W15M-N3: the lease of a pass can run out while the database is away, and the
+    /// pass goes on. Whoever comes then finds the clone taken, and leaves the lease
+    /// to the pass, which renews it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_lease_that_ran_out_stays_with_the_pass_that_has_the_clone() {
+        use rg_db::entities::mirror_sync_lease;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let repo_root = directory.path().join("repos");
+        let (db, repo_id, _) = update_fixture().await;
+        let mirror = rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let _at_work = operation_lock::take(&repo_root, Subject::MirrorClone(repo_id))
+            .await
+            .unwrap();
+        let hours_ago = |hours| Utc::now() - chrono::Duration::hours(hours);
+        rg_db::ops::mirror_ops::bid_for_sync_lease(&db, repo_id, "a-pass", hours_ago(6))
+            .await
+            .unwrap();
+        mirror_sync_lease::Entity::update_many()
+            .col_expr(
+                mirror_sync_lease::Column::Since,
+                sea_orm::sea_query::Expr::value(hours_ago(7)),
+            )
+            .exec(&db)
+            .await
+            .unwrap();
+
+        let outcome = sync_once(&db, &mirror, &repo_root).await.unwrap();
+        assert!(
+            matches!(outcome, SyncOutcome::AlreadySyncing),
+            "{outcome:?}"
+        );
+        let leases = mirror_sync_lease::Entity::find().all(&db).await.unwrap();
+        let tokens: Vec<_> = leases.iter().map(|lease| lease.token.as_str()).collect();
+        assert_eq!(tokens, ["a-pass"], "the pass lost its lease");
+    }
+
+    /// card_0a443bb1a4eb: a server that is killed leaves its git at work, and the
+    /// next one gives the lease away at once. The git itself says that the clone is
+    /// taken, and a pass that finds it so changes nothing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pass_leaves_a_clone_alone_that_a_git_is_still_at() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (upstream, work) = small_upstream(directory.path());
+        write_a_lot(&work);
+        commit(&work, "README.md", "second");
+        git_out(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]);
+        let repo_root = directory.path().join("repos");
+        let (db, mirror, pass) = pass_under_way(
+            &repo_root,
+            spawn_unhurried_git_remote(&upstream, Some(64 * 1024)),
+        )
+        .await;
+        let clone = mirror_clone_path(&repo_root, mirror.repo_id);
+        let lock = format!("mirror-clone-{}.lock", mirror.repo_id);
+        // The processes with something of the clone or its path in hand, and
+        // whether each has the lock too.
+        let at_the_clone = || -> Vec<bool> {
+            let clone = clone.to_str().unwrap();
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter(|process| {
+                    std::fs::read(process.path().join("cmdline"))
+                        .is_ok_and(|line| String::from_utf8_lossy(&line).contains(clone))
+                })
+                .map(|process| {
+                    std::fs::read_dir(process.path().join("fd")).is_ok_and(|files| {
+                        files.flatten().any(|file| {
+                            std::fs::read_link(file.path())
+                                .is_ok_and(|open| open.to_string_lossy().ends_with(&lock))
+                        })
+                    })
+                })
+                .collect()
+        };
+        for _ in 0..400 {
+            if clone.join("HEAD").exists() && !at_the_clone().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let held = at_the_clone();
+        assert!(!held.is_empty(), "the pass never began");
+        assert!(held.iter().all(|held| *held), "{held:?}");
+
+        // As the next server finds it: no lease, and the git at work.
+        rg_db::entities::mirror_sync_lease::Entity::delete_many()
+            .exec(&db)
+            .await
+            .unwrap();
+        let left = clone.join("objects").join("pack").join("tmp_pack_a1B2c3");
+        std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+        std::fs::write(&left, "half a pack").unwrap();
+        let outcome = sync_once(&db, &mirror, &repo_root).await.unwrap();
+        assert!(
+            matches!(outcome, SyncOutcome::AlreadySyncing),
+            "{outcome:?}"
+        );
+        assert!(left.exists(), "a file of the running git was taken away");
+        let row = rg_db::ops::mirror_ops::find_by_repo_id(&db, mirror.repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.last_sync_error, None);
+        assert_eq!(row.last_sync_at, None, "the mirror stays due");
+        pass.abort();
+    }
+
+    /// W14L-R2: after the fetch a pass reads the clone, and its git writes to the
+    /// repository. That git outlives its server too, so the clone is taken until
+    /// the pass is over.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pass_has_the_clone_until_its_end() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (upstream, work) = small_upstream(directory.path());
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 12\n",
+            "ab".repeat(32)
+        );
+        std::fs::write(work.join("large.bin"), pointer).unwrap();
+        git_out(&work, &["add", "large.bin"]);
+        commit(&work, "README.md", "second");
+        git_out(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]);
+        let repo_root = directory.path().join("repos");
+        let (_db, mirror, pass) =
+            pass_under_way(&repo_root, spawn_unhurried_git_remote(&upstream, None)).await;
+        for _ in 0..400 {
+            if crate::test_support::a_remote_was_asked_for("/info/lfs/") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            crate::test_support::a_remote_was_asked_for("/info/lfs/"),
+            "the pass never came to the LFS objects"
+        );
+
+        let clone = Subject::MirrorClone(mirror.repo_id);
+        let free = operation_lock::attempt(&repo_root, clone).await.unwrap();
+        assert!(free.is_none(), "the clone is free while the pass reads it");
+        pass.abort();
+    }
+
+    /// A pass may be hours about one mirror. Listed again meanwhile, it would
+    /// take the place of one that waits.
+    #[tokio::test]
+    async fn a_mirror_that_is_being_synced_is_not_due() {
+        use rg_db::entities::mirror_sync_lease;
+        use rg_db::ops::mirror_ops;
+
+        let (db, repo_id, mirror_id) = update_fixture().await;
+        rg_db::entities::mirror::Entity::update_many()
+            .col_expr(
+                rg_db::entities::mirror::Column::NextSyncAt,
+                sea_orm::sea_query::Expr::value(Utc::now() - chrono::Duration::hours(1)),
+            )
+            .exec(&db)
+            .await
+            .unwrap();
+        let due = || async {
+            let due = mirror_ops::list_due_sync(&db, 10).await.unwrap();
+            due.iter().map(|mirror| mirror.id).collect::<Vec<_>>()
+        };
+        assert_eq!(due().await, [mirror_id]);
+        let stale_before = Utc::now() - mirror_ops::SYNC_LEASE_STALE_AFTER;
+        mirror_ops::bid_for_sync_lease(&db, repo_id, "a-pass", stale_before)
+            .await
+            .unwrap();
+        assert!(due().await.is_empty(), "a pass is at it");
+
+        // Whoever held it this long is gone, and the next pass takes over.
+        mirror_sync_lease::Entity::update_many()
+            .col_expr(
+                mirror_sync_lease::Column::Since,
+                sea_orm::sea_query::Expr::value(stale_before - chrono::Duration::minutes(1)),
+            )
+            .exec(&db)
+            .await
+            .unwrap();
+        assert_eq!(due().await, [mirror_id]);
+    }
+
+    /// card_6fe91b46afe4: a pass may take hours, and the lease of a server that is
+    /// gone runs out after six.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pass_keeps_its_lease_for_as_long_as_it_takes() {
+        use rg_db::entities::mirror_sync_lease;
+        use rg_db::ops::mirror_ops;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (upstream, work) = small_upstream(directory.path());
+        write_a_lot(&work);
+        commit(&work, "README.md", "second");
+        git_out(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]);
+        let repo_root = directory.path().join("repos");
+        let (db, mirror, pass) = pass_under_way(
+            &repo_root,
+            spawn_unhurried_git_remote(&upstream, Some(64 * 1024)),
+        )
+        .await;
+        let repo_id = mirror.repo_id;
+        let is_kept = || async {
+            let stale_before = Utc::now() - mirror_ops::SYNC_LEASE_STALE_AFTER;
+            let lease = mirror_ops::sync_lease_in_flight(&db, repo_id, stale_before).await;
+            lease.unwrap().is_some()
+        };
+        let becomes_kept = || async {
+            for _ in 0..200 {
+                if is_kept().await {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            false
+        };
+        assert!(becomes_kept().await, "the pass never began");
+
+        // Seven hours later.
+        for _ in 0..2 {
+            let taken = Utc::now() - chrono::Duration::hours(7);
+            let aged = mirror_sync_lease::Entity::update_many()
+                .col_expr(
+                    mirror_sync_lease::Column::Since,
+                    sea_orm::sea_query::Expr::value(taken),
+                )
+                .exec(&db)
+                .await
+                .unwrap();
+            assert_eq!(aged.rows_affected, 1);
+            assert!(becomes_kept().await, "another pass could take the mirror");
+        }
+        assert!(!pass.is_finished());
+        let outcome = sync_once(&db, &mirror, &repo_root).await.unwrap();
+        assert!(
+            matches!(outcome, SyncOutcome::AlreadySyncing),
+            "{outcome:?}"
+        );
+
+        // Whoever is gone renews nothing.
+        pass.abort();
+        mirror_sync_lease::Entity::delete_many()
+            .exec(&db)
+            .await
+            .unwrap();
+        let stale_before = Utc::now() - mirror_ops::SYNC_LEASE_STALE_AFTER;
+        mirror_ops::bid_for_sync_lease(&db, repo_id, "a-dead-pass", stale_before)
+            .await
+            .unwrap();
+        mirror_sync_lease::Entity::update_many()
+            .col_expr(
+                mirror_sync_lease::Column::Since,
+                sea_orm::sea_query::Expr::value(stale_before - chrono::Duration::hours(1)),
+            )
+            .exec(&db)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!is_kept().await, "somebody renews a lease of the dead");
+    }
+
+    /// card_6fe91b46afe4: whoever presses "Sync now" gets the answer now, and not
+    /// after a pass that can take hours. What stands in the way of one they are
+    /// still told, and the pass is as good as one of the scheduler.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sync_now_does_not_wait_for_the_pass() {
+        use sea_orm::sea_query::Expr;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (upstream, work) = small_upstream(directory.path());
+        write_a_lot(&work);
+        commit(&work, "README.md", "second");
+        git_out(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]);
+        let repo_root = directory.path().join("repos");
+        let (db, repo_id, _) =
+            update_fixture_in(migrated_file_database(directory.path()).await).await;
+        let url = spawn_unhurried_git_remote(&upstream, Some(64 * 1024));
+        rg_db::entities::mirror::Entity::update_many()
+            .col_expr(rg_db::entities::mirror::Column::Url, Expr::value(url))
+            .exec(&db)
+            .await
+            .unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let sync_now = || {
+            let limits = crate::storage_quota::StorageLimits::default();
+            let (db, repo_root, stop) = (&db, &repo_root, stop.clone());
+            crate::blocking::stopped_by(stop, async move {
+                trigger_sync(
+                    db,
+                    repo_id,
+                    repo_root,
+                    MirrorTransportPolicy::new(true),
+                    SECRET,
+                    &limits,
+                    None,
+                )
+                .await
+            })
+        };
+        let refusal = |error: anyhow::Error| {
+            let refused = error.downcast_ref::<crate::error::Conflict>();
+            refused.unwrap_or_else(|| panic!("{error:#}")).to_string()
+        };
+
+        // The git of a server that was killed, still at the clone.
+        let at_work = operation_lock::take(&repo_root, Subject::MirrorClone(repo_id))
+            .await
+            .unwrap();
+        let refused = refusal(sync_now().await.expect_err("the clone is taken"));
+        assert!(refused.contains("already syncing"), "{refused}");
+        drop(at_work);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), sync_now())
+            .await
+            .expect("the answer waits for the upstream")
+            .unwrap();
+        // The pass is there already, before its git is.
+        let refused = refusal(sync_now().await.expect_err("one is under way"));
+        assert!(refused.contains("already syncing"), "{refused}");
+        let clone = mirror_clone_path(&repo_root, repo_id);
+        for _ in 0..400 {
+            if clone.join("HEAD").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(clone.join("HEAD").exists(), "the pass never began");
+
+        stop.cancel();
+        assert!(
+            crate::test_support::background_work_is_over().await,
+            "the server would close its database under a pass"
+        );
+        let leases = rg_db::entities::mirror_sync_lease::Entity::find()
+            .all(&db)
+            .await
+            .unwrap();
+        assert!(leases.is_empty(), "the lease was left: {leases:?}");
+        let due = rg_db::ops::mirror_ops::list_due_sync(&db, 10)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1, "the next start goes on with it");
+        sync_now().await.expect_err("the server is stopping");
+    }
+
+    /// The clone of [`update_fixture`]'s mirror from `upstream`, at the hands of
+    /// the scheduler, stopped once it has begun.
+    async fn stop_the_server_during_a_pass(
+        repo_root: &Path,
+        upstream: String,
+    ) -> (DatabaseConnection, Mirror) {
+        use sea_orm::sea_query::Expr;
+
+        let (db, repo_id, _) =
+            update_fixture_in(migrated_file_database(repo_root.parent().unwrap()).await).await;
+        rg_db::entities::mirror::Entity::update_many()
+            .col_expr(rg_db::entities::mirror::Column::Url, Expr::value(upstream))
+            .exec(&db)
+            .await
+            .unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let scheduler = crate::mirror::scheduler::spawn_mirror_sync_with_shutdown(
+            db.clone(),
+            repo_root.to_path_buf(),
+            SECRET.to_string(),
+            crate::mirror::scheduler::MirrorSyncConfig {
+                poll_interval_secs: 1,
+                transport_policy: MirrorTransportPolicy::new(true),
+                ..Default::default()
+            },
+            None,
+            Some(stopped),
+        )
+        .unwrap();
+        let clone = mirror_clone_path(repo_root, repo_id);
+        for _ in 0..400 {
+            if clone.join("HEAD").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(clone.join("HEAD").exists(), "the pass never began");
+        stop.send(true).unwrap();
+        scheduler.await.unwrap();
+        assert!(
+            crate::test_support::background_work_is_over().await,
+            "the server would close its database under a pass"
+        );
+        let mirror = rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        (db, mirror)
+    }
+
+    /// card_4daf63cdfe5d: a pass can take hours now. A server that is stopped
+    /// does not wait for it, and leaves neither its git nor its lease behind.
+    #[tokio::test]
+    async fn a_stopped_server_ends_the_pass_of_a_mirror() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (upstream, work) = small_upstream(directory.path());
+        write_a_lot(&work);
+        commit(&work, "README.md", "second");
+        git_out(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]);
+        let repo_root = directory.path().join("repos");
+        let (db, mirror) = stop_the_server_during_a_pass(
+            &repo_root,
+            spawn_unhurried_git_remote(&upstream, Some(64 * 1024)),
+        )
+        .await;
+
+        assert!(
+            !mirror_clone_path(&repo_root, mirror.repo_id).exists(),
+            "the partial clone was left"
+        );
+        let leases = rg_db::entities::mirror_sync_lease::Entity::find()
+            .all(&db)
+            .await
+            .unwrap();
+        assert!(leases.is_empty(), "the lease was left: {leases:?}");
+        assert_eq!(mirror.last_sync_error, None, "the upstream did nothing");
+        let due = rg_db::ops::mirror_ops::list_due_sync(&db, 10)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1, "the next start goes on with it");
+    }
+
+    /// What a pass has in its clone, and a repository to publish it in where
+    /// every change of refs runs `hook` first.
+    async fn publish_through(hook: &str) -> (Result<PublishedRefs>, Vec<std::path::PathBuf>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        hurry_git();
+        let (db, repo_id, _) = update_fixture().await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (upstream, _) = small_upstream(directory.path());
+        let repo_root = directory.path().join("repos");
+        let served = repo_root.join("mirror-race-owner/mirror-race-repo.git");
+        std::fs::create_dir_all(&served).expect("served directory");
+        git_out(&served, &["init", "-q", "--bare", "-b", "main"]);
+        let script = served.join("hooks").join("reference-transaction");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\n{hook}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let published = publish_mirrored_refs(&db, &repo_root, repo_id, &upstream).await;
+        let mut locks = Vec::new();
+        let mut directories = vec![served];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path);
+                } else if path.extension().is_some_and(|end| end == "lock") {
+                    locks.push(path);
+                }
+            }
+        }
+        (published, locks)
+    }
+
+    /// card_4daf63cdfe5d: what took hours to fetch was then to be published in
+    /// the time of any git command.
+    #[tokio::test]
+    async fn a_publication_may_take_longer_than_a_command_as_long_as_it_moves() {
+        let started = std::time::Instant::now();
+        let (published, _) = publish_through(
+            "for step in 1 2 3 4 5 6 7 8 9; do echo step $step >&2; sleep 0.5; done",
+        )
+        .await;
+        let published = published.expect("it was at work all the time");
+        assert_eq!(published.updates.len(), 1);
+        assert!(started.elapsed() > std::time::Duration::from_secs(4));
+    }
+
+    /// The locks of git on the refs of the served repository would refuse every
+    /// later change of them.
+    #[tokio::test]
+    async fn a_publication_that_is_stopped_leaves_no_lock_behind() {
+        let (published, locks) = publish_through("sleep 40").await;
+        let error = published.err().expect("it said nothing");
+        assert!(format!("{error:#}").contains("nothing for 3s"), "{error:#}");
+        assert!(locks.is_empty(), "{locks:?}");
+    }
+
+    /// The upstream may have been hours about it, and the account was in order
+    /// when the pass began.
+    #[tokio::test]
+    async fn a_pass_publishes_nothing_for_an_owner_disabled_meanwhile() {
+        use rg_db::entities::user;
+
+        let (db, repo_id, _) = update_fixture().await;
+        let mirror = rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (fetched, _) = small_upstream(directory.path());
+        let repo_root = directory.path().join("repos");
+        let served = repo_root.join("mirror-race-owner/mirror-race-repo.git");
+        std::fs::create_dir_all(&served).expect("served directory");
+        git_out(&served, &["init", "-q", "--bare", "-b", "main"]);
+        user::Entity::update_many()
+            .col_expr(
+                user::Column::IsActive,
+                sea_orm::sea_query::Expr::value(false),
+            )
+            .exec(&db)
+            .await
+            .unwrap();
+
+        finish_pass(
+            &db,
+            &mirror,
+            &repo_root,
+            &fetched,
+            None,
+            Ok(0),
+            MirrorTransportPolicy::default(),
+            &crate::storage_quota::StorageLimits::default(),
+            None,
+        )
+        .await
+        .expect("finish the pass");
+        assert_eq!(git_out(&served, &["for-each-ref"]), "");
+    }
+
+    /// The other pass would write to the same clone.
+    #[test]
+    fn a_transfer_ends_before_its_lease_does() {
+        let total = rg_git::cli_gateway::GitTimeouts::default().transfer_total;
+        let total = chrono::Duration::from_std(total).unwrap();
+        assert!(total < rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER);
+        assert!(total < rg_db::ops::push_mirror_ops::SYNC_LEASE_STALE_AFTER);
     }
 
     /// card_df2f1f187e5a: a pass used to update only the private clone, so a

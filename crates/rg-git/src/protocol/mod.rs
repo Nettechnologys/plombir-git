@@ -1,9 +1,11 @@
+mod locked_paths;
 mod pack_end;
 pub(crate) mod pack_stream;
 mod push_checks;
 pub mod receive_pack;
 pub mod upload_pack;
 pub mod v2;
+mod want_check;
 
 /// Maximum wire bytes retained while parsing one upload-pack negotiation.
 /// Pack data flows in the opposite direction; this bounds only client-supplied
@@ -45,11 +47,14 @@ impl std::fmt::Display for ClientRefusal {
 
 impl std::error::Error for ClientRefusal {}
 
-/// The refusal anywhere in `error`'s chain, if the error is one.
+/// The refusal anywhere in `error`'s chain, or put on it as a context, if the
+/// error is one.
 pub fn client_refusal(error: &anyhow::Error) -> Option<&ClientRefusal> {
-    error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<ClientRefusal>())
+    error.downcast_ref::<ClientRefusal>().or_else(|| {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ClientRefusal>())
+    })
 }
 
 /// Hand a refusal to the client as an `ERR` packet before it leaves the

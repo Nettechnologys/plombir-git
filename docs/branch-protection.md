@@ -15,9 +15,26 @@ rule whose pattern matches applies; the strictest answer wins.
 Approvals and status checks belong to a pull request, so a rule that asks for
 them without `require_pr` is refused with `400`: anyone who can push would
 change the branch directly and never be asked. So is a count of zero or less.
-A rule like that saved by an earlier version keeps working as it did, with two
-differences: a stored count below 1 is read as 1, and the settings page marks a
-rule direct pushes go around. Its next edit has to mend it.
+A rule like that saved by an earlier version keeps working as it did, except
+that a stored count below 1 is read as 1. Its next edit has to mend it.
+
+Direct pushes go around such a rule. The settings page marks it, the API answers
+`"direct_push_bypasses": true` for it, and the server names its repository in a
+warning at every start. A later release will turn `require_pr` on in these
+rules. Do it yourself before that, and add the people who should go on pushing
+directly to `allowed_push_users`: the upgrade adds nobody.
+
+A new branch under `require_signed_commits` is checked only for commits that no
+other branch under such a rule had before the push. Branches of the same push do not
+count for each other. Commits that are only on other branches or on tags are checked,
+and a branch that already exists is checked for every commit it did not have.
+
+A rule is not applied to the past: commits a branch had when it came under the rule
+stay there, signed or not, and a new branch that begins at them is let through. It
+adds no commit that a protected branch does not have already. So a release branch can
+begin at a `main` that is older than its rule. This goes for all branches under such
+rules together: when `legacy/*` comes under one with an unsigned history, a new
+`release/x` can begin there too.
 
 A pull request is opened only into a branch that exists.
 

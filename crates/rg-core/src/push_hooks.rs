@@ -858,7 +858,14 @@ async fn run_ref_move_hooks(
     // mirrors. Collected rather than marked per ref: a tag push carries dozens.
     let mut moved_repositories = std::collections::BTreeSet::new();
 
-    let mut cascade = RefUpdateCascade::new(Arc::new(seed), ref_updates);
+    let repo_id = seed.repo_id;
+    let ref_updates = match in_order_of_pipelines(params, &seed, ref_updates).await {
+        Some(ordered) => std::borrow::Cow::Owned(ordered),
+        None => std::borrow::Cow::Borrowed(ref_updates),
+    };
+    let mut pipelines = crate::ci::PushPipelines::default();
+
+    let mut cascade = RefUpdateCascade::new(Arc::new(seed), &ref_updates);
     let mut unheld: Vec<UnheldHeads> = Vec::new();
     let mut retries = UNHELD_HEAD_RETRIES.iter();
     loop {
@@ -878,7 +885,12 @@ async fn run_ref_move_hooks(
                     &heads.target,
                     &heads.branch,
                     &heads.update,
-                    heads.pull_request_ci,
+                    PullRequestRuns::of_move(
+                        heads.pull_request_ci,
+                        origin,
+                        heads.depth,
+                        &mut pipelines,
+                    ),
                     heads.mover,
                     Some(&heads.pull_requests),
                 )
@@ -940,7 +952,7 @@ async fn run_ref_move_hooks(
                 &target,
                 branch_name,
                 &update,
-                pull_request_ci,
+                PullRequestRuns::of_move(pull_request_ci, origin, depth, &mut pipelines),
                 mover,
             )
             .await;
@@ -995,8 +1007,10 @@ async fn run_ref_move_hooks(
                 "Post-push: no push pipeline for a branch of an imported pull request from outside; \
                  CI waits for a person to approve this commit there"
             );
-        } else {
-            trigger_ci_for_push(params, &target, &update).await;
+        } else if depth == 0 && pipelines.is_full() {
+            leave_out_of_push(params, &target, &update, &mut pipelines).await;
+        } else if trigger_ci_for_push(params, &target, &update).await && depth == 0 {
+            pipelines.count_started();
         }
 
         // 2-3. Push + branch/tag webhooks and the real-time notification
@@ -1026,12 +1040,144 @@ async fn run_ref_move_hooks(
         refresh_code_index_for_push(params, &target, &update);
     }
 
+    match crate::ci::publish_left_out(
+        params.db,
+        params.write_pool,
+        params.notifier,
+        repo_id,
+        params.pusher_id,
+        &pipelines,
+    )
+    .await
+    {
+        Ok(None) => {}
+        Ok(Some(pipeline_id)) => tracing::warn!(
+            repo_id,
+            pipeline_id,
+            "Post-push: the push was to start more pipelines than one push may; recorded which it left out"
+        ),
+        Err(error) => tracing::warn!(
+            repo_id,
+            error = %format!("{error:#}"),
+            "Post-push: the push was to start more pipelines than one push may, and that could not be recorded"
+        ),
+    }
+
     // 6. Push mirrors: whatever moved has not reached them yet. Every origin
     // owes this — a pull mirror's pass, a merge and a push all change what the
     // repository holds. The push itself runs in the background; this only
     // marks the mirrors behind and wakes the loop that sends them.
     for repo_id in moved_repositories {
         crate::mirror::push::after_ref_move(params.write_pool.unwrap_or(params.db), repo_id).await;
+    }
+}
+
+/// The moves of a push that may start more pipelines than one push does, with those
+/// first that are to have one before the others: the default branch, then the branches
+/// that require status checks and the heads of open pull requests into such branches,
+/// then the other protected branches, and then the rest as they were pushed. `None` for
+/// any other push.
+async fn in_order_of_pipelines(
+    params: &PostPushParams<'_>,
+    target: &HookTarget,
+    ref_updates: &[RefUpdate],
+) -> Option<Vec<RefUpdate>> {
+    if ref_updates.len() < 2 {
+        return None;
+    }
+    let default_ref = format!("refs/heads/{}", target.default_branch);
+    match PipelineRanks::read(params.db, target, ref_updates).await {
+        Ok(None) => None,
+        Ok(Some(ranks)) => {
+            let mut ordered = ref_updates.to_vec();
+            ordered.sort_by_cached_key(|update| ranks.of(&default_ref, &update.refname));
+            Some(ordered)
+        }
+        Err(error) => {
+            tracing::warn!(
+                repo_id = target.repo_id,
+                error = %format!("{error:#}"),
+                "Post-push: it could not be read which branches require status checks, so their pipelines are not started before others"
+            );
+            None
+        }
+    }
+}
+
+/// What [`in_order_of_pipelines`] goes by.
+struct PipelineRanks {
+    /// The refs whose checks a merge waits for.
+    required: HashSet<String>,
+    protected: HashSet<String>,
+}
+
+impl PipelineRanks {
+    /// `None` when all the pipelines that `ref_updates` may start are few enough.
+    async fn read(
+        db: &DatabaseConnection,
+        target: &HookTarget,
+        ref_updates: &[RefUpdate],
+    ) -> anyhow::Result<Option<Self>> {
+        use rg_db::ops::{protected_branch_ops, pull_request_ops};
+
+        let branches: Vec<String> = ref_updates
+            .iter()
+            .filter_map(|update| update.refname.strip_prefix("refs/heads/"))
+            .map(str::to_string)
+            .collect();
+        let open = pull_request_ops::list_open_with_heads(db, target.repo_id, &branches).await?;
+        if ref_updates.len() + open.len() <= crate::ci::MAX_PIPELINES_PER_PUSH {
+            return Ok(None);
+        }
+
+        let mut rules = std::collections::HashMap::new();
+        for repo_id in open.iter().map(|pr| pr.repo_id).chain([target.repo_id]) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = rules.entry(repo_id) {
+                entry.insert(protected_branch_ops::list_by_repo(db, repo_id).await?);
+            }
+        }
+        let is_ruled = |repo_id: i64, branch: &str, needs_check: bool| {
+            let branch = format!("refs/heads/{branch}");
+            rules.get(&repo_id).into_iter().flatten().any(|rule| {
+                (rule.require_status_check || !needs_check)
+                    && rg_git::protocol::receive_pack::ref_matches_rejection_pattern(
+                        &branch,
+                        &format!("refs/heads/{}", rule.branch_name),
+                    )
+            })
+        };
+        let named = |branch: &String| format!("refs/heads/{branch}");
+        let of_pull_requests = open
+            .iter()
+            .filter(|pr| is_ruled(pr.repo_id, &pr.base_branch, true))
+            .map(|pr| named(&pr.head_branch));
+        let required = branches
+            .iter()
+            .filter(|branch| is_ruled(target.repo_id, branch, true))
+            .map(named)
+            .chain(of_pull_requests)
+            .collect();
+        let protected = branches
+            .iter()
+            .filter(|branch| is_ruled(target.repo_id, branch, false))
+            .map(named)
+            .collect();
+        Ok(Some(Self {
+            required,
+            protected,
+        }))
+    }
+
+    fn of(&self, default_ref: &str, refname: &str) -> u8 {
+        if refname == default_ref {
+            0
+        } else if self.required.contains(refname) {
+            1
+        } else if self.protected.contains(refname) {
+            2
+        } else {
+            3
+        }
     }
 }
 
@@ -1288,6 +1434,33 @@ struct OpenPrHeadSync {
     moved: HashSet<i64>,
 }
 
+/// Which of the pull requests that a move brings to a new head get their pipeline.
+enum PullRequestRuns<'a> {
+    None,
+    All,
+    /// As many as the push that made the move may still start.
+    Within(&'a mut crate::ci::PushPipelines),
+}
+
+impl<'a> PullRequestRuns<'a> {
+    /// The merges of this server that a push leads to are not held to its limit, nor is
+    /// a catch-up, which follows moves of many pushes.
+    fn of_move(
+        is_wanted: bool,
+        origin: RefMoveOrigin,
+        depth: usize,
+        pipelines: &'a mut crate::ci::PushPipelines,
+    ) -> Self {
+        if !is_wanted {
+            Self::None
+        } else if origin == RefMoveOrigin::Push && depth == 0 {
+            Self::Within(pipelines)
+        } else {
+            Self::All
+        }
+    }
+}
+
 /// What following a branch did for the pull requests opened from it.
 #[derive(Default)]
 struct SynchronizedPullRequests {
@@ -1413,7 +1586,7 @@ async fn post_push_branch_maintenance(
     target: &HookTarget,
     branch_name: &str,
     update: &RefUpdate,
-    trigger_pull_request_ci: bool,
+    pull_request_runs: PullRequestRuns<'_>,
     mover: HeadMover,
 ) -> SynchronizedPullRequests {
     let synchronized = synchronize_pull_requests(
@@ -1421,7 +1594,7 @@ async fn post_push_branch_maintenance(
         target,
         branch_name,
         update,
-        trigger_pull_request_ci,
+        pull_request_runs,
         mover,
         None,
     )
@@ -1452,7 +1625,7 @@ async fn post_push_branch_maintenance(
 /// base-branch moves the merges it performed produced, so the caller can run
 /// this same hook run over them (card_87c4912c51ed).
 ///
-/// `trigger_pull_request_ci` is `false` for a move a mirror pass made: the pull
+/// `pull_request_runs` is `None` for a move a mirror pass made: the pull
 /// requests are still synchronised and evaluated, but the upstream's workflows
 /// are not run on this instance (see [`RefMoveOrigin::MirrorPass`]).
 ///
@@ -1461,7 +1634,8 @@ async fn post_push_branch_maintenance(
 /// [`unconsented_head_move`] and [`crate::pull_request::HeadConsent`].
 ///
 /// `only` narrows it to the pull requests an earlier pass over the same move
-/// left behind; the others have had their webhook and their pipeline.
+/// left behind, and to those this one moves; the others have had their webhook and
+/// their pipeline.
 ///
 /// A move nobody can name the maker of was found by looking, and several may be
 /// looking. Only the run that moved a pull request's row announces it then.
@@ -1470,15 +1644,21 @@ async fn synchronize_pull_requests(
     target: &HookTarget,
     branch_name: &str,
     update: &RefUpdate,
-    trigger_pull_request_ci: bool,
+    pull_request_runs: PullRequestRuns<'_>,
     mover: HeadMover,
     only: Option<&HashSet<i64>>,
 ) -> SynchronizedPullRequests {
+    let is_triggering = !matches!(pull_request_runs, PullRequestRuns::None);
     let mut outcome = SynchronizedPullRequests::default();
     match synchronize_open_pr_heads(params, target, branch_name, update, mover).await {
         Ok(mut synchronized) => {
             if let Some(only) = only {
-                synchronized.open_prs.retain(|pr| only.contains(&pr.id));
+                // The others had their run, unless this one is what moved them: they
+                // were opened since, or their source came back.
+                let moved = &synchronized.moved;
+                synchronized
+                    .open_prs
+                    .retain(|pr| only.contains(&pr.id) || moved.contains(&pr.id));
                 synchronized.unheld.retain(|pr_id| only.contains(pr_id));
             }
             outcome.unheld = std::mem::take(&mut synchronized.unheld);
@@ -1545,14 +1725,19 @@ async fn synchronize_pull_requests(
                 // `(repo, refname, new_sha)` it has already handled. A catch-up
                 // follows no ref move of its own; it has been narrowed to the
                 // rows it changed above.
-                if trigger_pull_request_ci && update.old_sha != update.new_sha {
+                let mut within = match pull_request_runs {
+                    PullRequestRuns::Within(pipelines) => Some(pipelines),
+                    PullRequestRuns::None | PullRequestRuns::All => None,
+                };
+                if is_triggering && update.old_sha != update.new_sha {
                     for pr in &synchronized.open_prs {
-                        crate::pull_request::trigger_pull_request_ci_best_effort(
+                        crate::pull_request::ci::trigger_within_best_effort(
                             params.db,
                             params.repo_root,
                             pr,
                             params.pusher_id,
                             &params.pipeline_ci(),
+                            within.as_deref_mut(),
                         )
                         .await;
                     }
@@ -1692,10 +1877,118 @@ async fn external_code_move(
     })
 }
 
+/// A move that comes after its push has started as many pipelines as it may: say so in
+/// `pipelines` if [`trigger_ci_for_push`] would have left one. A branch with an open pull
+/// request gets a failed pipeline then, for a merge to wait for its checks.
+async fn leave_out_of_push(
+    params: &PostPushParams<'_>,
+    target: &HookTarget,
+    update: &RefUpdate,
+    pipelines: &mut crate::ci::PushPipelines,
+) {
+    if update.new_sha == crate::ci::NO_COMMIT {
+        return;
+    }
+    let is_of_pull_request = is_head_of_open_pull_request(params.db, target, update).await;
+    if !is_of_pull_request && !pipelines.may_look_up() {
+        pipelines.leave_out_unknown();
+        return;
+    }
+    let was_to_start = params
+        .ci_engine
+        .would_start_pipeline_async(crate::ci::WorkflowEventQuery {
+            repo_path: &target.path,
+            commit_sha: &update.new_sha,
+            event: "push",
+            ref_name: &update.refname,
+            base_branch: None,
+            previous_sha: Some(&update.old_sha),
+        })
+        .await;
+    if let Err(error) = &was_to_start {
+        tracing::warn!(
+            repo_id = target.repo_id,
+            refname = %update.refname,
+            error = %format!("{error:#}"),
+            "CI gate: cannot tell whether this move was to start a pipeline"
+        );
+    }
+    match was_to_start {
+        Ok(false) => {}
+        _ if is_of_pull_request => {
+            let failure = push_failure_params(params, target, update);
+            if let Err(error) = pipelines.fail(failure).await {
+                tracing::error!(
+                    repo_id = target.repo_id,
+                    refname = %update.refname,
+                    error = %format!("{error:#}"),
+                    "it could not be recorded that the branch of a pull request got no pipeline"
+                );
+            }
+        }
+        Ok(true) => pipelines.leave_out(&update.refname),
+        Err(_) => pipelines.leave_out_unknown(),
+    }
+}
+
+/// Whether a pull request of this repository is open from the branch that moved. Yes
+/// when that cannot be read.
+async fn is_head_of_open_pull_request(
+    db: &DatabaseConnection,
+    target: &HookTarget,
+    update: &RefUpdate,
+) -> bool {
+    let Some(branch) = update.refname.strip_prefix("refs/heads/") else {
+        return false;
+    };
+    match rg_db::ops::pull_request_ops::list_open_with_head(db, target.repo_id, branch).await {
+        Ok(open) => open.iter().any(|pr| pr.repo_id == target.repo_id),
+        Err(error) => {
+            tracing::warn!(
+                repo_id = target.repo_id,
+                refname = %update.refname,
+                error = %format!("{error:#}"),
+                "it could not be read whether a branch has an open pull request"
+            );
+            true
+        }
+    }
+}
+
+/// What a failed pipeline of a push is written with: the values that its successful
+/// trigger hands the engine, for a retry to be filtered the way the push was, not the
+/// way the repository stands whenever someone presses the button.
+fn push_failure_params<'a>(
+    params: &'a PostPushParams<'_>,
+    target: &HookTarget,
+    update: &'a RefUpdate,
+) -> crate::ci::ConfigurationFailureParams<'a> {
+    crate::ci::ConfigurationFailureParams {
+        db: params.db,
+        write_pool: params.write_pool,
+        notifier: params.notifier,
+        repo_id: target.repo_id,
+        commit_sha: &update.new_sha,
+        ref_name: &update.refname,
+        trigger_type: "push",
+        triggered_by: params.pusher_id,
+        base_branch: None,
+        head_branch: None,
+        previous_sha: Some(&update.old_sha),
+        schedule: None,
+    }
+}
+
 /// Section 1 of the post-push hook: trigger a CI pipeline when a
 /// `.plombir-git-ci.yml` is present at the pushed commit, then fan out the
 /// real-time owner notification and the optional SMTP email.
-async fn trigger_ci_for_push(params: &PostPushParams<'_>, target: &HookTarget, update: &RefUpdate) {
+///
+/// Whether there is a pipeline now, be it the one that failed on its configuration.
+async fn trigger_ci_for_push(
+    params: &PostPushParams<'_>,
+    target: &HookTarget,
+    update: &RefUpdate,
+) -> bool {
     let has_ci_config = match params
         .ci_engine
         .has_ci_config_checked_async(&target.path, &update.new_sha)
@@ -1707,11 +2000,11 @@ async fn trigger_ci_for_push(params: &PostPushParams<'_>, target: &HookTarget, u
                 repo = %target.path.display(),
                 "CI gate: cannot open repository, treating the commit as having no CI config: {error:#}"
             );
-            return;
+            return false;
         }
     };
     if !has_ci_config {
-        return;
+        return false;
     }
     let pipeline_id = match params
         .ci_engine
@@ -1755,32 +2048,15 @@ async fn trigger_ci_for_push(params: &PostPushParams<'_>, target: &HookTarget, u
                 ref_name = %update.refname,
                 "CI config selected no jobs for this push"
             );
-            return;
+            return false;
         }
         Err(error) => {
-            match crate::ci::publish_configuration_failure(
-                crate::ci::ConfigurationFailureParams {
-                    db: params.db,
-                    write_pool: params.write_pool,
-                    notifier: params.notifier,
-                    repo_id: target.repo_id,
-                    commit_sha: &update.new_sha,
-                    ref_name: &update.refname,
-                    trigger_type: "push",
-                    triggered_by: params.pusher_id,
-                    // The same two values the successful path above hands the
-                    // engine: a retry of this diagnostic row has to be filtered
-                    // the way the push was, not the way the repository stands
-                    // whenever someone presses the button.
-                    base_branch: None,
-                    head_branch: None,
-                    previous_sha: Some(&update.old_sha),
-                    schedule: None,
-                },
+            let published = crate::ci::publish_configuration_failure(
+                push_failure_params(params, target, update),
                 &error,
             )
-            .await
-            {
+            .await;
+            match &published {
                 Ok(Some(pipeline_id)) => tracing::warn!(
                     pipeline_id,
                     error = %format!("{error:#}"),
@@ -1796,18 +2072,18 @@ async fn trigger_ci_for_push(params: &PostPushParams<'_>, target: &HookTarget, u
                     "CI configuration was rejected after the push committed, but its failed pipeline could not be recorded"
                 ),
             }
-            return;
+            return matches!(published, Ok(Some(_)));
         }
     };
 
     if compensate_pipeline_created_after_ref_deletion(params, target, update, pipeline_id).await {
-        return;
+        return true;
     }
 
     tracing::info!(pipeline_id, "CI pipeline triggered");
 
     let Some(owner_id) = target.personal_owner_id else {
-        return;
+        return true;
     };
     // Push real-time notification to repo owner
     params.notify(
@@ -1822,6 +2098,7 @@ async fn trigger_ci_for_push(params: &PostPushParams<'_>, target: &HookTarget, u
     );
 
     // Durable channel jobs were inserted with the successful pipeline graph.
+    true
 }
 
 fn ref_kind(ref_name: &str) -> Option<&'static str> {
@@ -2111,7 +2388,10 @@ async fn trigger_push_webhooks(
 mod tests {
     use super::*;
     use crate::test_support::{migrated_memory_database, CapturedLogs};
-    use sea_orm::{ConnectionTrait as _, EntityTrait as _, NotSet, QueryOrder as _, Set};
+    use sea_orm::{
+        ColumnTrait as _, ConnectionTrait as _, EntityTrait as _, NotSet, QueryFilter as _,
+        QueryOrder as _, Set,
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
@@ -2603,6 +2883,556 @@ mod tests {
         assert!(log.contains("branch"), "{log}");
     }
 
+    /// Starts a pipeline for every branch and for no tag.
+    struct BranchCi;
+
+    impl CiTrigger for BranchCi {
+        fn has_ci_config(&self, _repo_path: &Path, _commit_sha: &str) -> bool {
+            true
+        }
+
+        fn has_workflow_for_event(&self, _query: crate::ci::WorkflowEventQuery<'_>) -> bool {
+            unreachable!("a push is no event of its own")
+        }
+
+        fn would_start_pipeline_async<'a>(
+            &'a self,
+            query: crate::ci::WorkflowEventQuery<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(query.ref_name.starts_with("refs/heads/")) })
+        }
+
+        fn trigger_pipeline<'a>(
+            &'a self,
+            params: crate::ci::TriggerPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<i64>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if !params.ref_name.starts_with("refs/heads/") {
+                    let none = crate::ci::NoMatchingCiJobs::new(params.ref_name);
+                    return Err(anyhow::Error::new(none));
+                }
+                let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+                    params.db,
+                    params.repo_id,
+                    params.commit_sha,
+                    params.ref_name,
+                    params.trigger_type,
+                    params.triggered_by,
+                )
+                .await?;
+                Ok(pipeline.id)
+            })
+        }
+
+        fn resume_pipeline<'a>(
+            &'a self,
+            _params: crate::ci::ResumePipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
+        {
+            unreachable!("the test never resumes a pipeline")
+        }
+    }
+
+    /// One push starts so many pipelines and no more, those of the branches that
+    /// matter first. What it left out is on the pipelines page and is the CI of no
+    /// commit; what would have started nothing is not counted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_push_starts_a_limited_number_of_pipelines_and_names_the_rest() {
+        const MAX: usize = crate::ci::MAX_PIPELINES_PER_PUSH;
+        let (db, _sandbox, target) = deletion_target("many-refs").await;
+        crate::branch_protection::service::create_protection(
+            &db,
+            &target.owner,
+            &target.name,
+            "release/*".to_string(),
+            false,
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("protect the release branches");
+        let as_user = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+        let tree = git(&["write-tree"], Some(&target.path));
+        let commit = [&as_user[..], &["commit-tree", "-m", "one", &tree]].concat();
+        let commit = git(&commit, Some(&target.path));
+        let pushed = |others: usize| {
+            let mut names = vec!["refs/tags/v1".to_string()];
+            names.extend((0..others).map(|n| format!("refs/heads/b{n}")));
+            names.extend(
+                ["refs/tags/v2", "refs/heads/release/1", "refs/heads/main"].map(Into::into),
+            );
+            let updates: Vec<RefUpdate> = names.iter().map(|name| moved(name, &commit)).collect();
+            for name in &names {
+                git(&["update-ref", name, &commit], Some(&target.path));
+            }
+            updates
+        };
+        let smtp = None;
+        let tracker = crate::task_tracker::TaskTracker::new();
+        let repo_root = target.path.parent().and_then(Path::parent).unwrap();
+        let params = PostPushParams {
+            db: &db,
+            repo_path: &target.path,
+            repo_root,
+            owner: &target.owner,
+            repo_name: &target.name,
+            pusher_id: target.personal_owner_id,
+            origin: PushOrigin::default(),
+            docker_enabled: false,
+            external_runners: false,
+            allow_host_runner: false,
+            jwt_secret: None,
+            encryption_key: None,
+            notifier: None,
+            smtp_config: &smtp,
+            ci_engine: &BranchCi,
+            external_url: None,
+            delivery_tracker: &tracker,
+            write_pool: None,
+            storage_limits: Default::default(),
+        };
+        let pipelines = || async {
+            rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, target.repo_id, 0, 1000)
+                .await
+                .expect("list the pipelines")
+                .0
+        };
+
+        // As many as may be, and two tags that start nothing: nothing to tell.
+        post_push_hooks(&params, &pushed(MAX - 2)).await;
+        let before = pipelines().await;
+        assert_eq!(before.len(), MAX);
+        assert!(before.iter().all(|started| started.commit_sha == commit));
+
+        post_push_hooks(&params, &pushed(MAX + 28)).await;
+        let mut new = pipelines().await;
+        new.retain(|started| before.iter().all(|old| old.id != started.id));
+        new.sort_by_key(|started| started.id);
+        let record = new.pop().expect("the record of what was left out");
+        let started: Vec<&str> = new.iter().map(|one| one.ref_name.as_str()).collect();
+        let mut expected = vec!["refs/heads/main".to_string(), "refs/heads/release/1".into()];
+        expected.extend((0..MAX - 2).map(|n| format!("refs/heads/b{n}")));
+        assert_eq!(started, expected);
+
+        assert_eq!(record.status, "failed");
+        let first_left_out = format!("refs/heads/b{}", MAX - 2);
+        assert_eq!(record.ref_name, first_left_out);
+        let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(&db, record.id)
+            .await
+            .unwrap();
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, stages[0].id)
+            .await
+            .unwrap();
+        let log = jobs[0].log.as_deref().unwrap();
+        for said in [
+            "at most 100",
+            "30 more were to start",
+            &first_left_out,
+            "and 10 more",
+        ] {
+            assert!(log.contains(said), "missing {said:?}: {log}");
+        }
+        assert!(!log.contains("refs/tags/"), "{log}");
+        use rg_db::ops::pipeline_ops::{find_latest_by_repo_and_commit, PipelineSelector};
+        let of_the_ref = PipelineSelector::OnRef(&first_left_out);
+        let check = find_latest_by_repo_and_commit(&db, target.repo_id, &commit, of_the_ref)
+            .await
+            .unwrap();
+        assert!(
+            check.is_none(),
+            "the record is a check of the commit: {check:?}"
+        );
+        let any = PipelineSelector::NotTriggeredBy("pull_request");
+        let check = find_latest_by_repo_and_commit(&db, target.repo_id, &commit, any)
+            .await
+            .unwrap();
+        assert_ne!(check.map(|check| check.id), Some(record.id));
+    }
+
+    /// Starts a pipeline for every push and every pull request, and counts how often
+    /// it is asked whether a push was to start one.
+    #[derive(Default)]
+    struct EveryRefCi {
+        looked_up: std::sync::atomic::AtomicUsize,
+        /// No workflow is for pull requests.
+        is_push_only: bool,
+    }
+
+    impl CiTrigger for EveryRefCi {
+        fn has_ci_config(&self, _repo_path: &Path, _commit_sha: &str) -> bool {
+            true
+        }
+
+        fn has_workflow_for_event(&self, query: crate::ci::WorkflowEventQuery<'_>) -> bool {
+            !self.is_push_only || query.event != "pull_request"
+        }
+
+        fn would_start_pipeline_async<'a>(
+            &'a self,
+            _query: crate::ci::WorkflowEventQuery<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>
+        {
+            self.looked_up.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(true) })
+        }
+
+        fn trigger_pipeline<'a>(
+            &'a self,
+            params: crate::ci::TriggerPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<i64>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+                    params.db,
+                    params.repo_id,
+                    params.commit_sha,
+                    params.ref_name,
+                    params.trigger_type,
+                    params.triggered_by,
+                )
+                .await?;
+                Ok(pipeline.id)
+            })
+        }
+
+        fn resume_pipeline<'a>(
+            &'a self,
+            _params: crate::ci::ResumePipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
+        {
+            unreachable!("the test never resumes a pipeline")
+        }
+    }
+
+    /// Push `branches` of `target`, all to one new commit, and return it.
+    async fn push_branches(
+        db: &DatabaseConnection,
+        target: &HookTarget,
+        ci: &EveryRefCi,
+        branches: &[String],
+    ) -> String {
+        let as_user = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+        let tree = git(&["write-tree"], Some(&target.path));
+        let commit = [&as_user[..], &["commit-tree", "-m", "one", &tree]].concat();
+        let commit = git(&commit, Some(&target.path));
+        let mut updates = Vec::new();
+        for branch in branches {
+            let refname = format!("refs/heads/{branch}");
+            git(&["update-ref", &refname, &commit], Some(&target.path));
+            updates.push(moved(&refname, &commit));
+        }
+        let smtp = None;
+        let tracker = crate::task_tracker::TaskTracker::new();
+        let params = PostPushParams {
+            db,
+            repo_path: &target.path,
+            repo_root: target.path.parent().and_then(Path::parent).unwrap(),
+            owner: &target.owner,
+            repo_name: &target.name,
+            pusher_id: target.personal_owner_id,
+            origin: PushOrigin::default(),
+            docker_enabled: false,
+            external_runners: false,
+            allow_host_runner: false,
+            jwt_secret: None,
+            encryption_key: None,
+            notifier: None,
+            smtp_config: &smtp,
+            ci_engine: ci,
+            external_url: None,
+            delivery_tracker: &tracker,
+            write_pool: None,
+            storage_limits: Default::default(),
+        };
+        post_push_hooks(&params, &updates).await;
+        commit
+    }
+
+    async fn pipelines_of(
+        db: &DatabaseConnection,
+        target: &HookTarget,
+    ) -> Vec<rg_db::entities::pipeline::Model> {
+        let listed =
+            rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(db, target.repo_id, 0, 1000);
+        let mut pipelines = listed.await.expect("list the pipelines").0;
+        pipelines.sort_by_key(|pipeline| pipeline.id);
+        pipelines
+    }
+
+    /// Open that many pull requests into `main`, from `p0` and on.
+    async fn open_pull_requests(
+        db: &DatabaseConnection,
+        target: &HookTarget,
+        count: usize,
+    ) -> Vec<rg_db::entities::pull_request::Model> {
+        let author = target.personal_owner_id.expect("a personal repository");
+        let mut opened = Vec::new();
+        for number in 0..count {
+            let now = chrono::Utc::now();
+            let row = rg_db::entities::pull_request::ActiveModel {
+                repo_id: Set(target.repo_id),
+                number: Set(number as i64 + 1),
+                title: Set("one of many".to_string()),
+                state: Set("open".to_string()),
+                is_draft: Set(false),
+                auto_merge_enabled: Set(false),
+                author_id: Set(author),
+                head_branch: Set(format!("p{number}")),
+                base_branch: Set("main".to_string()),
+                head_sha: Set(Some("1".repeat(40))),
+                head_is_external: Set(false),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+            let row = rg_db::ops::pull_request_ops::create(db, row).await;
+            opened.push(row.expect("open a pull request"));
+        }
+        opened
+    }
+
+    /// The pipelines of open pull requests count in the limit of their push. The heads
+    /// of those into a branch that requires checks come before a branch that is only
+    /// protected, and one that got none does not pass on the run of another ref.
+    #[tokio::test(flavor = "current_thread")]
+    async fn pull_requests_share_the_limit_of_their_push() {
+        const PULL_REQUESTS: usize = 60;
+        let (db, _sandbox, target) = deletion_target("many-pulls").await;
+        // A rule asks for checks only of what comes by a pull request.
+        for (pattern, require_status_check) in [("main", true), ("keep/*", false)] {
+            crate::branch_protection::service::create_protection(
+                &db,
+                &target.owner,
+                &target.name,
+                pattern.to_string(),
+                require_status_check,
+                require_status_check,
+                None,
+                false,
+                None,
+                false,
+                false,
+                None,
+            )
+            .await
+            .expect("protect a branch");
+        }
+        let pull_requests = open_pull_requests(&db, &target, PULL_REQUESTS).await;
+        let mut branches = vec!["other".to_string(), "keep/1".into()];
+        branches.extend((0..PULL_REQUESTS).map(|n| format!("p{n}")));
+        branches.push("main".into());
+        let commit = push_branches(&db, &target, &EveryRefCi::default(), &branches).await;
+
+        let pipelines = pipelines_of(&db, &target).await;
+        let started: Vec<_> = pipelines
+            .iter()
+            .filter(|pipeline| pipeline.status != "failed")
+            .collect();
+        assert_eq!(started.len(), crate::ci::MAX_PIPELINES_PER_PUSH);
+        assert_eq!(started[0].ref_name, "refs/heads/main");
+        assert!(started[1..].iter().all(|pipeline| {
+            let name = pipeline.ref_name.as_str();
+            name.starts_with("refs/heads/p") || name.starts_with("refs/pull/")
+        }));
+        // Two for each: number 50 has its own and not that of its branch, and those
+        // after it have none. That is 21, and two branches without a pull request.
+        let failed: Vec<_> = pipelines
+            .iter()
+            .filter(|pipeline| pipeline.status == "failed")
+            .collect();
+        let (record, of_pull_requests) = failed.split_last().expect("what was left out");
+        let named: Vec<&str> = of_pull_requests
+            .iter()
+            .map(|pipeline| pipeline.ref_name.as_str())
+            .collect();
+        let mut expected = vec!["refs/heads/p49".to_string()];
+        for number in 51..=60 {
+            expected.push(format!("refs/pull/{number}/head"));
+            expected.push(format!("refs/heads/p{}", number - 1));
+        }
+        assert_eq!(named, expected);
+        assert!(of_pull_requests.iter().all(|pipeline| {
+            let is_of_branch = pipeline.ref_name.starts_with("refs/heads/");
+            let base = (!is_of_branch).then_some("main");
+            pipeline.commit_sha == commit && pipeline.base_branch.as_deref() == base
+        }));
+        assert_eq!(record.commit_sha, "0".repeat(40));
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, record.id)
+            .await
+            .unwrap();
+        let log = jobs[0].log.as_deref().unwrap();
+        assert!(log.contains("23 more were to start"), "{log}");
+
+        // Everything that ran is green, at the very commit of all pull requests.
+        for pipeline in started {
+            rg_db::ops::pipeline_ops::update_pipeline_status(
+                &db,
+                pipeline.id,
+                "success",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let repo_root = target.path.parent().and_then(Path::parent).unwrap();
+        let mut verdicts = Vec::new();
+        for pr in [&pull_requests[0], &pull_requests[55]] {
+            verdicts.push(
+                crate::branch_protection::service::check_merge_allowed(
+                    &db,
+                    repo_root,
+                    target.repo_id,
+                    "main",
+                    pr.id,
+                )
+                .await,
+            );
+        }
+        assert!(verdicts[0].is_ok(), "{:?}", verdicts[0]);
+        let refused = verdicts[1].as_ref().expect_err("its CI was not run");
+        assert!(refused.to_string().contains("is failed"), "{refused:#}");
+    }
+
+    /// Where only pushes run workflows, a pull request whose branch got no pipeline has
+    /// the failed one of its branch, however many there are, and does not pass on that
+    /// of another branch at the commit. One notification stands for all of them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_branch_left_out_of_its_push_fails_its_pull_request() {
+        const PULL_REQUESTS: usize = 230;
+        let (db, _sandbox, target) = deletion_target("push-only").await;
+        crate::branch_protection::service::create_protection(
+            &db,
+            &target.owner,
+            &target.name,
+            "main".to_string(),
+            true,
+            true,
+            None,
+            false,
+            None,
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("protect a branch");
+        let pull_requests = open_pull_requests(&db, &target, PULL_REQUESTS).await;
+        let ci = EveryRefCi {
+            is_push_only: true,
+            ..Default::default()
+        };
+        let branches: Vec<String> = (0..PULL_REQUESTS).map(|n| format!("p{n}")).collect();
+        let commit = push_branches(&db, &target, &ci, &branches).await;
+
+        let mut pipelines = pipelines_of(&db, &target).await;
+        let record = pipelines.pop().expect("what was left out");
+        assert_eq!(record.commit_sha, crate::ci::NO_COMMIT);
+        let found: Vec<(&str, &str, bool)> = pipelines
+            .iter()
+            .map(|run| {
+                assert_eq!(run.commit_sha, commit);
+                let is_failed = run.status == "failed";
+                (run.trigger_type.as_str(), run.ref_name.as_str(), is_failed)
+            })
+            .collect();
+        let refs: Vec<String> = branches.iter().map(|b| format!("refs/heads/{b}")).collect();
+        let expected: Vec<(&str, &str, bool)> = refs
+            .iter()
+            .enumerate()
+            .map(|(at, name)| {
+                (
+                    "push",
+                    name.as_str(),
+                    at >= crate::ci::MAX_PIPELINES_PER_PUSH,
+                )
+            })
+            .collect();
+        assert_eq!(found, expected);
+
+        // The branch that started last is green, and a later run of another ref too.
+        for run in &pipelines[..crate::ci::MAX_PIPELINES_PER_PUSH] {
+            rg_db::ops::pipeline_ops::update_pipeline_status(&db, run.id, "success", None, None)
+                .await
+                .unwrap();
+        }
+        let later = rg_db::ops::pipeline_ops::create_pipeline(
+            &db,
+            target.repo_id,
+            &commit,
+            "refs/tags/v1",
+            "push",
+            None,
+        )
+        .await
+        .unwrap();
+        rg_db::ops::pipeline_ops::update_pipeline_status(&db, later.id, "success", None, None)
+            .await
+            .unwrap();
+        let repo_root = target.path.parent().and_then(Path::parent).unwrap();
+        for (at, is_allowed) in [(0, true), (100, false), (PULL_REQUESTS - 1, false)] {
+            let verdict = crate::branch_protection::service::check_merge_allowed(
+                &db,
+                repo_root,
+                target.repo_id,
+                "main",
+                pull_requests[at].id,
+            )
+            .await;
+            assert_eq!(verdict.is_ok(), is_allowed, "{at}: {verdict:?}");
+        }
+
+        // All are told of the same one: the first that was left out.
+        use rg_db::entities::notification;
+        let told = || async {
+            let rows = notification::Entity::find().all(&db).await.unwrap();
+            let failed = rows.into_iter().map(|row| row.body.unwrap_or_default());
+            failed.collect::<Vec<_>>()
+        };
+        let mut before = Vec::new();
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let now = told().await;
+            if !now.is_empty() && now.len() == before.len() {
+                break;
+            }
+            before = now;
+        }
+        let first = pipelines[crate::ci::MAX_PIPELINES_PER_PUSH].id;
+        assert!(!before.is_empty(), "nobody was told");
+        for text in &before {
+            assert!(text.contains(&format!("#{first} ")), "{text}");
+        }
+    }
+
+    /// Past the limit it is looked up so many times what was to start, and the number
+    /// of the others is told.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_push_past_its_limit_looks_up_a_limited_number_of_refs() {
+        let (db, _sandbox, target) = deletion_target("many-lookups").await;
+        let ci = EveryRefCi::default();
+        let branches: Vec<String> = (0..350).map(|n| format!("b{n}")).collect();
+        push_branches(&db, &target, &ci, &branches).await;
+        assert_eq!(ci.looked_up.load(Ordering::SeqCst), 200);
+        let pipelines = pipelines_of(&db, &target).await;
+        assert_eq!(pipelines.len(), crate::ci::MAX_PIPELINES_PER_PUSH + 1);
+        let record = pipelines.last().unwrap().id;
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, record)
+            .await
+            .unwrap();
+        let log = jobs[0].log.as_deref().unwrap();
+        for said in ["200 more were to start", "50 more branches and tags"] {
+            assert!(log.contains(said), "missing {said:?}: {log}");
+        }
+    }
+
     /// A deleted branch or tag has ended the reason its ref-addressed `push`
     /// work existed. Both decisions are explicit here: neither kind of ref may
     /// leave schedulable jobs behind (card_c7a79e67b001).
@@ -3015,7 +3845,7 @@ mod tests {
             &target,
             "feature",
             &stale_update,
-            true,
+            PullRequestRuns::All,
             HeadMover::Pusher,
         )
         .await;
@@ -3205,6 +4035,30 @@ mod tests {
                 external_url: None,
                 notifier: None,
                 delivery_tracker: crate::task_tracker::TaskTracker::new(),
+                write_pool: None,
+                storage_limits: Default::default(),
+            }
+        }
+
+        fn params<'a>(&'a self, server: &'a PostPushContext) -> PostPushParams<'a> {
+            PostPushParams {
+                db: &self.db,
+                repo_path: &self.target.path,
+                repo_root: &server.repo_root,
+                owner: &self.target.owner,
+                repo_name: &self.target.name,
+                pusher_id: None,
+                origin: PushOrigin::default(),
+                docker_enabled: false,
+                external_runners: false,
+                allow_host_runner: false,
+                jwt_secret: None,
+                encryption_key: None,
+                notifier: None,
+                smtp_config: &server.smtp_config,
+                ci_engine: &*server.ci_engine,
+                external_url: None,
+                delivery_tracker: &server.delivery_tracker,
                 write_pool: None,
                 storage_limits: Default::default(),
             }
@@ -3432,27 +4286,7 @@ mod tests {
 
         let server = lag.server();
         let update = [branch_move(&lag.recorded, &lag.tip)];
-        let params = PostPushParams {
-            db: &lag.db,
-            repo_path: &lag.target.path,
-            repo_root: &server.repo_root,
-            owner: &lag.target.owner,
-            repo_name: &lag.target.name,
-            pusher_id: None,
-            origin: PushOrigin::default(),
-            docker_enabled: false,
-            external_runners: false,
-            allow_host_runner: false,
-            jwt_secret: None,
-            encryption_key: None,
-            notifier: None,
-            smtp_config: &server.smtp_config,
-            ci_engine: &*server.ci_engine,
-            external_url: None,
-            delivery_tracker: &server.delivery_tracker,
-            write_pool: None,
-            storage_limits: Default::default(),
-        };
+        let params = lag.params(&server);
         let mut catch_up = Box::pin(run_ref_move_hooks(
             &params,
             &update,
@@ -3480,36 +4314,157 @@ mod tests {
     }
 
     /// Who pushed what a catch-up finds is asked of the record of the pushes, and
-    /// the consent to merge goes only where that has no answer.
+    /// the consent to merge goes as it would have gone with the hooks of the push.
     #[tokio::test]
-    async fn a_catch_up_keeps_the_consent_a_recorded_push_would_have_kept() {
-        let lag = Lag::new(migrated_memory_database().await).await;
-        let author = lag.target.personal_owner_id;
-        rg_db::ops::branch_push_ops::record(
-            &lag.db,
-            lag.target.repo_id,
-            "refs/heads/feature",
-            &lag.tip,
-            author,
-            None,
-            None,
-        )
-        .await
-        .expect("record the push");
-        let server = lag.server();
-        lag.catch_up(&server, &lag.recorded, &lag.tip);
-        server.delivery_tracker.close();
-        server.delivery_tracker.wait().await;
+    async fn a_catch_up_judges_the_consent_by_the_recorded_push() {
+        use rg_db::entities::{pr_event, pull_request};
 
-        assert_eq!(lag.announced().await, both_at(&lag.tip));
-        let withdrawn = rg_db::entities::pr_event::Entity::find()
-            .all(&lag.db)
+        #[derive(Clone, Copy, Debug)]
+        enum Push {
+            ByTheOwner,
+            ByAnAgentRun,
+            ToAForkByAMaintainer,
+            ToAForkByAFormerMaintainer,
+        }
+        for (push, reason) in [
+            (Push::ByTheOwner, None),
+            (Push::ByAnAgentRun, Some("agent_push")),
+            (Push::ToAForkByAMaintainer, None),
+            (
+                Push::ToAForkByAFormerMaintainer,
+                Some("push_without_write_access"),
+            ),
+        ] {
+            let lag = Lag::new(migrated_memory_database().await).await;
+            let pusher = lag.target.personal_owner_id.expect("an owner");
+            if matches!(
+                push,
+                Push::ToAForkByAMaintainer | Push::ToAForkByAFormerMaintainer
+            ) {
+                let owner = rg_db::ops::user_ops::create_user(
+                    &lag.db,
+                    "base-owner",
+                    "base-owner@example.invalid",
+                    "",
+                    "",
+                )
+                .await
+                .expect("create the owner of the base repository");
+                let base = crate::repo::service::create_repo(
+                    &lag.db,
+                    owner.id,
+                    "base",
+                    None,
+                    false,
+                    &lag.repo_root,
+                    None,
+                )
+                .await
+                .expect("create the base repository");
+                pull_request::Entity::update_many()
+                    .col_expr(
+                        pull_request::Column::RepoId,
+                        sea_orm::sea_query::Expr::value(base.id),
+                    )
+                    .col_expr(
+                        pull_request::Column::HeadRepoId,
+                        sea_orm::sea_query::Expr::value(lag.target.repo_id),
+                    )
+                    .exec(&lag.db)
+                    .await
+                    .expect("open the pull requests from a fork");
+                crate::collaborator::service::add_collaborator(
+                    &lag.db,
+                    "base-owner",
+                    "base",
+                    pusher,
+                    "write".to_string(),
+                )
+                .await
+                .expect("give the right to write");
+            }
+            rg_db::ops::branch_push_ops::record(
+                &lag.db,
+                lag.target.repo_id,
+                "refs/heads/feature",
+                &lag.tip,
+                Some(pusher),
+                None,
+                matches!(push, Push::ByAnAgentRun).then_some(7),
+            )
             .await
-            .expect("read the timelines")
-            .into_iter()
-            .filter(|event| event.event_type == "auto_merge_disabled")
-            .count();
-        assert_eq!(withdrawn, 0, "the consent of a maintainer was withdrawn");
+            .expect("record the push");
+            if matches!(push, Push::ToAForkByAFormerMaintainer) {
+                let base = pull_request::Entity::find()
+                    .one(&lag.db)
+                    .await
+                    .expect("read a pull request")
+                    .expect("it is open")
+                    .repo_id;
+                crate::collaborator::service::remove_collaborator(&lag.db, base, pusher)
+                    .await
+                    .expect("take the right to write back");
+            }
+
+            let server = lag.server();
+            lag.catch_up(&server, &lag.recorded, &lag.tip);
+            server.delivery_tracker.close();
+            server.delivery_tracker.wait().await;
+
+            assert_eq!(
+                lag.heads().await,
+                [Some(lag.tip.clone()), Some(lag.tip.clone())],
+                "{push:?}"
+            );
+            let withdrawn: Vec<_> = pr_event::Entity::find()
+                .all(&lag.db)
+                .await
+                .expect("read the timelines")
+                .into_iter()
+                .filter(|event| event.event_type == "auto_merge_disabled")
+                .map(|event| {
+                    let details: serde_json::Value =
+                        serde_json::from_str(&event.metadata).expect("the details are JSON");
+                    details["reason"].as_str().unwrap().to_string()
+                })
+                .collect();
+            let expected: Vec<_> = reason.into_iter().flat_map(|reason| [reason; 2]).collect();
+            assert_eq!(withdrawn, expected, "{push:?}");
+        }
+    }
+
+    /// A pass that tries again brings every pull request of the branch to its head,
+    /// one that was opened meanwhile too. That one is owed what the others are:
+    /// nobody finds it behind any more.
+    #[tokio::test]
+    async fn a_pull_request_moved_by_a_later_try_is_announced() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let left_behind = rg_db::entities::pull_request::Entity::find()
+            .filter(rg_db::entities::pull_request::Column::Number.eq(1))
+            .one(&lag.db)
+            .await
+            .expect("read a pull request")
+            .expect("it is open");
+        let server = lag.server();
+        synchronize_pull_requests(
+            &lag.params(&server),
+            &lag.target,
+            "feature",
+            &branch_move(&lag.recorded, &lag.tip),
+            PullRequestRuns::All,
+            HeadMover::Pusher,
+            Some(&HashSet::from([left_behind.id])),
+        )
+        .await;
+
+        assert_eq!(
+            (lag.heads().await, lag.announced().await, lag.run().await),
+            (
+                vec![Some(lag.tip.clone()), Some(lag.tip.clone())],
+                both_at(&lag.tip),
+                both_at(&lag.tip)
+            )
+        );
     }
 
     /// The hooks run auto-merge, auto-merge moves a branch, and that move is fed

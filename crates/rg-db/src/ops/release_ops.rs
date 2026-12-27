@@ -94,6 +94,11 @@ pub(crate) fn page_query(repo_id: i64, include_drafts: bool) -> Select<ReleaseEn
 /// Create a new release. An error that is not [`crate::CommitOutcomeUnknown`]
 /// leaves no row.
 pub async fn create(db: &DatabaseConnection, model: ReleaseActiveModel) -> Result<ReleaseModel> {
+    crate::contention::retry_transaction("create a release", || create_once(db, model.clone()))
+        .await
+}
+
+async fn create_once(db: &DatabaseConnection, model: ReleaseActiveModel) -> Result<ReleaseModel> {
     let transaction = db.begin().await.context("db: begin create release")?;
     let created = model
         .insert(&transaction)
@@ -103,11 +108,14 @@ pub async fn create(db: &DatabaseConnection, model: ReleaseActiveModel) -> Resul
     Ok(created)
 }
 
-/// Update a release in one conditional statement.
+/// Update a release.
 ///
 /// The caller's lookup is a separate statement, so a concurrent delete can
 /// win before this write. `None` keeps that ordinary absence out of SeaORM's
 /// backend-shaped `RecordNotUpdated` error.
+///
+/// With the release comes whether this very call made a draft public. Of several
+/// that try at once one did, which a lookup beforehand cannot say.
 #[allow(clippy::too_many_arguments)]
 pub async fn update(
     db: &DatabaseConnection,
@@ -117,7 +125,9 @@ pub async fn update(
     is_draft: Option<bool>,
     is_prerelease: Option<bool>,
     updated_at: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<ReleaseModel>> {
+) -> Result<Option<(ReleaseModel, bool)>> {
+    let transaction = db.begin().await.context("db: begin update release")?;
+    let published = is_draft == Some(false) && make_public(&transaction, id, updated_at).await?;
     let mut update =
         ReleaseEntity::update_many().col_expr(release::Column::UpdatedAt, Expr::value(updated_at));
     if let Some(title) = title {
@@ -135,16 +145,42 @@ pub async fn update(
 
     let result = update
         .filter(release::Column::Id.eq(id))
-        .exec(db)
+        .exec(&transaction)
         .await
         .context("db: update release")?;
-    match result.rows_affected {
-        // MySQL may report zero for a no-op update. The identity re-read
-        // distinguishes that from a delete without depending on backend
-        // affected-row settings.
-        0 | 1 => find_by_id(db, id).await,
-        rows => anyhow::bail!("db: release update affected {rows} rows for id {id}"),
+    // MySQL may report zero for a no-op update. The identity re-read
+    // distinguishes that from a delete without depending on backend
+    // affected-row settings.
+    if result.rows_affected > 1 {
+        anyhow::bail!(
+            "db: release update affected {} rows for id {id}",
+            result.rows_affected
+        );
     }
+    let updated = ReleaseEntity::find_by_id(id)
+        .one(&transaction)
+        .await
+        .context("db: read the updated release")?;
+    crate::commit_transaction(transaction, "db: commit update release").await?;
+    Ok(updated.map(|release| (release, published)))
+}
+
+/// Make the draft `id` public as a part of `transaction`. `false` when there is
+/// no such draft.
+async fn make_public(
+    transaction: &DatabaseTransaction,
+    id: i64,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> Result<bool> {
+    let result = ReleaseEntity::update_many()
+        .col_expr(release::Column::IsDraft, Expr::value(false))
+        .col_expr(release::Column::UpdatedAt, Expr::value(updated_at))
+        .filter(release::Column::Id.eq(id))
+        .filter(release::Column::IsDraft.eq(true))
+        .exec(transaction)
+        .await
+        .context("db: publish release")?;
+    Ok(result.rows_affected > 0)
 }
 
 /// Publish the draft `id`. `false` when there is no such draft any more: it was
@@ -155,16 +191,9 @@ pub async fn publish_draft(
     updated_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
     let transaction = db.begin().await.context("db: begin publish release")?;
-    let result = ReleaseEntity::update_many()
-        .col_expr(release::Column::IsDraft, Expr::value(false))
-        .col_expr(release::Column::UpdatedAt, Expr::value(updated_at))
-        .filter(release::Column::Id.eq(id))
-        .filter(release::Column::IsDraft.eq(true))
-        .exec(&transaction)
-        .await
-        .context("db: publish release")?;
+    let published = make_public(&transaction, id, updated_at).await?;
     crate::commit_transaction(transaction, "db: commit publish release").await?;
-    Ok(result.rows_affected > 0)
+    Ok(published)
 }
 
 /// Delete the release `id` if it is still a draft.
@@ -178,18 +207,33 @@ pub async fn delete_draft(db: &DatabaseConnection, id: i64) -> Result<bool> {
     Ok(result.rows_affected > 0)
 }
 
-/// Delete a release by ID. `Ok(false)` means no such row.
+/// Keep the release `id`, and which assets it has, as they are until the
+/// transaction ends. Call it before the transaction reads anything: it is an
+/// `UPDATE` for the reasons given at [`super::package_ops::lock`]. A release that
+/// is gone is left for the next statement to find.
+pub async fn lock(transaction: &DatabaseTransaction, id: i64) -> Result<()> {
+    ReleaseEntity::update_many()
+        .col_expr(
+            release::Column::UpdatedAt,
+            Expr::col(release::Column::UpdatedAt).into(),
+        )
+        .filter(release::Column::Id.eq(id))
+        .exec(transaction)
+        .await
+        .context("db: lock release")?;
+    Ok(())
+}
+
+/// Delete a release by ID, and its assets with it. `Ok(false)` means no such row.
 ///
 /// The caller's lookup and this `DELETE` are two statements: reporting
 /// `rows_affected` is what stops a route from confirming a deletion that a
 /// concurrent request had already performed.
-pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let transaction = db.begin().await.context("db: begin delete release")?;
+pub async fn delete_by_id(db: &impl ConnectionTrait, id: i64) -> Result<bool> {
     let result = ReleaseEntity::delete_by_id(id)
-        .exec(&transaction)
+        .exec(db)
         .await
         .context("db: delete release")?;
-    crate::commit_transaction(transaction, "db: commit delete release").await?;
     Ok(result.rows_affected > 0)
 }
 
@@ -247,7 +291,7 @@ pub async fn create_asset(db: &DatabaseConnection, model: AssetActiveModel) -> R
 }
 
 /// List assets for a release.
-pub async fn list_assets(db: &DatabaseConnection, release_id: i64) -> Result<Vec<AssetModel>> {
+pub async fn list_assets(db: &impl ConnectionTrait, release_id: i64) -> Result<Vec<AssetModel>> {
     AssetEntity::find()
         .filter(release_asset::Column::ReleaseId.eq(release_id))
         .order_by_asc(release_asset::Column::CreatedAt)
@@ -269,12 +313,19 @@ pub async fn find_asset_by_id(db: &DatabaseConnection, id: i64) -> Result<Option
 /// The caller's lookup and this `DELETE` are two statements: reporting
 /// `rows_affected` is what stops a route from confirming a deletion that a
 /// concurrent request had already performed.
-pub async fn delete_asset_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
+pub async fn delete_asset_by_id(
+    db: &DatabaseConnection,
+    id: i64,
+    audit: Option<&super::audit_log_ops::AuditEntry>,
+) -> Result<bool> {
     let transaction = db.begin().await.context("db: begin delete asset")?;
     let result = AssetEntity::delete_by_id(id)
         .exec(&transaction)
         .await
         .context("db: delete asset")?;
+    if result.rows_affected > 0 {
+        super::audit_log_ops::insert_with(&transaction, audit).await?;
+    }
     crate::commit_transaction(transaction, "db: commit delete asset").await?;
     Ok(result.rows_affected > 0)
 }

@@ -111,25 +111,20 @@ async fn read_again(
     filename: &str,
     storage_path: &str,
 ) -> Result<ExtractedMetadata> {
-    let artifact = match storage.resolve_file_source(storage_path).await? {
-        PackageFileSource::Buffered(bytes) => PackageArtifact::from_bytes(bytes),
-        // An artifact deletes the file it was given, so it gets a copy.
-        PackageFileSource::LocalFile { path, size } => {
-            let copy = tempfile::NamedTempFile::new()
-                .context("create a temporary copy")?
-                .into_temp_path();
-            tokio::fs::copy(&path, &copy)
-                .await
-                .context("copy the stored archive")?;
-            PackageArtifact::spooled(copy, size)
-        }
-    };
+    let artifact = stored_archive(storage, storage_path).await?;
     let adapter = get_adapter(package_type).context("no reader for this format")?;
     let (_, read) = artifact
         .inspect_with_adapter(adapter, filename.to_owned())
         .await
         .context("the reader did not finish")?;
     read?
+}
+
+async fn stored_archive(storage: &PackageStorage, storage_path: &str) -> Result<PackageArtifact> {
+    Ok(match storage.resolve_file_source(storage_path).await? {
+        PackageFileSource::Buffered(bytes) => PackageArtifact::from_bytes(bytes),
+        PackageFileSource::LocalFile { path, size } => PackageArtifact::Stored { path, len: size },
+    })
 }
 
 /// What the stored version says otherwise than the archive.
@@ -185,6 +180,26 @@ fn object(raw: Option<&str>) -> Result<Map<String, Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy of a package is as big as the package, and one in the system's
+    /// temporary directory is nobody's to clear away after a `SIGKILL`.
+    #[tokio::test]
+    async fn an_archive_is_read_where_it_is_stored() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = PackageStorage::new(root.path());
+        let stored = root.path().join("packages/stored.tgz");
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, b"an archive").unwrap();
+
+        let archive = stored_archive(&storage, "packages/stored.tgz")
+            .await
+            .unwrap();
+        assert_eq!(archive.spool_path(), Some(stored.as_path()));
+        assert_eq!(archive.len(), 10);
+        assert_eq!(archive.to_bytes().unwrap(), b"an archive");
+        drop(archive);
+        assert_eq!(std::fs::read(&stored).unwrap(), b"an archive");
+    }
 
     fn read(metadata: &str) -> ExtractedMetadata {
         ExtractedMetadata {

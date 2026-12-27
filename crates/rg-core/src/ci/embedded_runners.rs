@@ -196,4 +196,15 @@ mod tests {
             "a claim that outlives the task holding it locks the pipeline out of recovery forever"
         );
     }
+
+    /// One panic must not leave every pipeline after it without a runner.
+    #[test]
+    fn a_panic_under_the_lock_does_not_stop_the_runners_after_it() {
+        let pipeline_id = -104;
+        crate::test_support::poison(live_runners());
+        let lease = claim_embedded_runner(pipeline_id);
+        assert!(has_embedded_runner(pipeline_id));
+        drop(lease);
+        assert!(!has_embedded_runner(pipeline_id));
+    }
 }

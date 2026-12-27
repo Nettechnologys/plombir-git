@@ -13,6 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use sea_orm::{DatabaseConnection, EntityTrait};
 
+use crate::ci::PushPipelines;
 use rg_db::entities::{pull_request, repository};
 
 /// This process's CI wiring, as a pipeline-triggering path needs it.
@@ -299,12 +300,17 @@ pub(super) async fn fork_head_ci_is_approved(
 /// is a yes for every repository using the native `.plombir-git-ci.yml`. Those
 /// repositories would get a second copy of their push pipeline on every PR open
 /// and every PR sync, forever.
+///
+/// `pipelines` are those of the push that brought the head, if one did. When it may start
+/// no more, the pull request gets a failed pipeline that says so, for a merge not to go by
+/// another run at its commit.
 pub async fn trigger_pull_request_ci(
     db: &DatabaseConnection,
     repo_root: &Path,
     pr: &pull_request::Model,
     actor_id: Option<i64>,
     ci: &PipelineCi<'_>,
+    mut pipelines: Option<&mut PushPipelines>,
 ) -> Result<Option<i64>> {
     if pr.state != "open" {
         return Ok(None);
@@ -347,7 +353,8 @@ pub async fn trigger_pull_request_ci(
     }
 
     let ref_name = pull_request_ref(pr);
-    if !ci
+    let full = pipelines.as_deref_mut().filter(|started| started.is_full());
+    let has_workflow = ci
         .trigger
         .has_workflow_for_event_async(crate::ci::WorkflowEventQuery {
             repo_path: &repo_path,
@@ -360,8 +367,18 @@ pub async fn trigger_pull_request_ci(
             // that commit's own diff.
             previous_sha: None,
         })
-        .await?
-    {
+        .await?;
+    if !has_workflow {
+        return Ok(None);
+    }
+    if let Some(full) = full {
+        full.fail(failure_params(db, pr, head_sha, &ref_name, actor_id, ci))
+            .await
+            .context("record that a pull request got no pipeline")?;
+        tracing::warn!(
+            pr_id = pr.id,
+            "pull_request CI not started: its push has started as many pipelines as one push may"
+        );
         return Ok(None);
     }
 
@@ -394,7 +411,12 @@ pub async fn trigger_pull_request_ci(
         })
         .await
     {
-        Ok(pipeline_id) => pipeline_id,
+        Ok(pipeline_id) => {
+            if let Some(pipelines) = pipelines {
+                pipelines.count_started();
+            }
+            pipeline_id
+        }
         Err(error)
             if error
                 .downcast_ref::<crate::ci::NoMatchingCiJobs>()
@@ -424,6 +446,34 @@ pub async fn trigger_pull_request_ci(
     Ok(Some(pipeline_id))
 }
 
+/// What a failed pipeline of `pr` is written with: the same event as its successful
+/// trigger, so that a retry of it is judged the same way. Without the branch it targets
+/// the retry would go by the default branch, which for a pull request into any other
+/// one selects a different graph.
+fn failure_params<'a>(
+    db: &'a DatabaseConnection,
+    pr: &'a pull_request::Model,
+    head_sha: &'a str,
+    ref_name: &'a str,
+    actor_id: Option<i64>,
+    ci: &'a PipelineCi<'_>,
+) -> crate::ci::ConfigurationFailureParams<'a> {
+    crate::ci::ConfigurationFailureParams {
+        db,
+        write_pool: ci.write_pool,
+        notifier: ci.notifier.as_ref(),
+        repo_id: pr.repo_id,
+        commit_sha: head_sha,
+        ref_name,
+        trigger_type: PULL_REQUEST_EVENT,
+        triggered_by: actor_id,
+        base_branch: Some(&pr.base_branch),
+        head_branch: Some(&pr.head_branch),
+        previous_sha: None,
+        schedule: None,
+    }
+}
+
 /// [`trigger_pull_request_ci`], with the failure logged instead of propagated.
 ///
 /// Every caller is a side-effect of something already committed — a PR row, a
@@ -436,35 +486,36 @@ pub async fn trigger_pull_request_ci_best_effort(
     actor_id: Option<i64>,
     ci: &PipelineCi<'_>,
 ) {
-    if let Err(error) = trigger_pull_request_ci(db, repo_root, pr, actor_id, ci).await {
+    trigger_within_best_effort(db, repo_root, pr, actor_id, ci, None).await;
+}
+
+/// [`trigger_pull_request_ci_best_effort`] for a push that brought the head and has
+/// started `pipelines`.
+pub(crate) async fn trigger_within_best_effort(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    pr: &pull_request::Model,
+    actor_id: Option<i64>,
+    ci: &PipelineCi<'_>,
+    mut pipelines: Option<&mut PushPipelines>,
+) {
+    let triggered =
+        trigger_pull_request_ci(db, repo_root, pr, actor_id, ci, pipelines.as_deref_mut()).await;
+    if let Err(error) = triggered {
         let ref_name = pull_request_ref(pr);
         let recorded = match pr.head_sha.as_deref() {
             Some(head_sha) => {
                 crate::ci::publish_configuration_failure(
-                    crate::ci::ConfigurationFailureParams {
-                        db,
-                        write_pool: ci.write_pool,
-                        notifier: ci.notifier.as_ref(),
-                        repo_id: pr.repo_id,
-                        commit_sha: head_sha,
-                        ref_name: &ref_name,
-                        trigger_type: PULL_REQUEST_EVENT,
-                        triggered_by: actor_id,
-                        // The branch the PR targets, as the successful trigger
-                        // above passes it. Without it the retry of this row is
-                        // judged against the default branch, which for a PR
-                        // into any other branch selects a different graph.
-                        base_branch: Some(&pr.base_branch),
-                        head_branch: Some(&pr.head_branch),
-                        previous_sha: None,
-                        schedule: None,
-                    },
+                    failure_params(db, pr, head_sha, &ref_name, actor_id, ci),
                     &error,
                 )
                 .await
             }
             None => Ok(None),
         };
+        if let (Ok(Some(_)), Some(pipelines)) = (&recorded, pipelines) {
+            pipelines.count_started();
+        }
         match recorded {
             Ok(Some(pipeline_id)) => tracing::warn!(
                 pr_id = pr.id,

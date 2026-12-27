@@ -1,5 +1,6 @@
 use crate::agent_scope::TokenGrant;
 use crate::api::access_audit::{grant_actor, named_grant_list, record_grant};
+use crate::api::ci_gates::{Asker, GateJob, Gates, NEEDS_PERSON};
 use crate::api::repo_access::{self, RepoAdmin, RepoAuthRead, RepoRead};
 use crate::api::user_ref::{name_allow_list, resolve_allow_list, shown_to, AllowedUser};
 use crate::{error::AppError, AppState};
@@ -441,10 +442,10 @@ pub async fn delete(
 /// still confirm the id exists, which is most of what an id-walking caller wants
 /// to learn.
 ///
-/// `update` and `delete` each spelled this comparison inline, and
-/// [`authorize_approval`] spelled a third copy. A named helper is the form
+/// `update` and `delete` each spelled this comparison inline, and an approval
+/// spelled a third copy. A named helper is the form
 /// `global_id_anchor_guard` can read — a comparison is not.
-async fn environment_in_repo(
+pub(crate) async fn environment_in_repo(
     state: &AppState,
     repo_id: i64,
     environment_id: i64,
@@ -472,11 +473,16 @@ pub async fn approve(
     headers: HeaderMap,
     grant: Option<Extension<TokenGrant>>,
 ) -> impl IntoResponse {
-    if let Some(Extension(grant)) = grant.filter(|Extension(grant)| grant.owner().is_bot()) {
+    let grant = grant.map(|Extension(grant)| grant);
+    let asker = Asker {
+        actor_id: Some(actor_id),
+        grant: grant.as_ref(),
+    };
+    if let Some(grant) = asker.grant.filter(|_| asker.is_bot()) {
         return grant
             .deny(
                 &headers,
-                "a person must approve a protected environment",
+                NEEDS_PERSON,
                 serde_json::json!({
                     "reason": "human_approval_required",
                     "action": "environment_deploy",
@@ -488,7 +494,7 @@ pub async fn approve(
             .await
             .into_response();
     }
-    let ctx = match authorize_approval(&state, repo, actor_id, pipeline_id, job_id).await {
+    let ctx = match authorize_approval(&state, repo, asker, pipeline_id, job_id).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -496,14 +502,14 @@ pub async fn approve(
         &state.db,
         job_id,
         ctx.environment.id,
-        ctx.actor_id,
+        actor_id,
     )
     .await
     {
         Ok(newly_approved) => newly_approved,
         Err(error) => return AppError::from(error).into_response(),
     };
-    let approvals = match authorized_approvals(&state, &ctx, job_id).await {
+    let approvals = match authorized_approvals(&state, &ctx.repo, &ctx.environment, job_id).await {
         Ok(count) => count,
         Err(error) => return error.into_response(),
     };
@@ -528,11 +534,10 @@ pub async fn approve(
     .into_response()
 }
 
-/// The repo/stage/environment context needed to record an approval, plus the
-/// authenticated approver, resolved after all authorization checks pass.
+/// The repo/stage/environment context needed to record an approval, resolved
+/// after all authorization checks pass.
 struct ApprovalContext {
     repo: rg_db::entities::repository::Model,
-    actor_id: i64,
     stage: rg_db::entities::pipeline_stage::Model,
     environment: rg_db::entities::ci_environment::Model,
 }
@@ -542,7 +547,7 @@ struct ApprovalContext {
 async fn authorize_approval(
     state: &AppState,
     repo: rg_db::entities::repository::Model,
-    actor_id: i64,
+    asker: Asker<'_>,
     pipeline_id: i64,
     job_id: i64,
 ) -> Result<ApprovalContext, axum::response::Response> {
@@ -563,64 +568,12 @@ async fn authorize_approval(
         Ok(_) => return Err(AppError::not_found("job not found").into_response()),
         Err(error) => return Err(AppError::from(error).into_response()),
     };
-    // Already approved, already rejected, or never protected: the request is
-    // well-formed and authorized, and it is the job's state that has no
-    // approval left to give. 409 sends the client to re-read that state
-    // instead of to re-examine a request with nothing wrong in it.
-    if job.status != "waiting_approval" || pipeline.status != "waiting_approval" {
-        return Err(AppError::conflict("job is not awaiting environment approval").into_response());
-    }
-    let environment_id = match job.environment_id {
-        Some(id) => id,
-        // The job says it is waiting for approval and carries no environment to
-        // be approved for: nothing the caller sent produced that, it is our own
-        // rows disagreeing with each other. 409 puts it next to the branch
-        // above — same request, same authorization, a state that admits no
-        // approval — instead of telling the caller to fix a correct request.
-        None => return Err(AppError::conflict("job has no protected environment").into_response()),
-    };
-    let environment = match environment_in_repo(state, repo.id, environment_id).await {
-        // Gone, belonging to another repository, or no longer protected: the
-        // job is waiting on an environment that cannot admit it, which makes
-        // the request stale rather than the resource missing — so not the
-        // helper's 404. Stale is precisely what 409 names, though: the caller
-        // is to re-read the state, not to re-examine a request that was never
-        // malformed.
-        Ok(environment) if environment.protected => environment,
-        Ok(_) | Err(AppError::NotFound(_)) => {
-            return Err(AppError::conflict("protected environment no longer exists").into_response())
-        }
-        Err(error) => return Err(error.into_response()),
-    };
-    let is_admin = match repo_access::may_admin(state, &repo, Some(actor_id)).await {
-        Ok(value) => value,
-        Err(error) => return Err(error.into_response()),
-    };
-    // The allow-list is read only where it decides, and an unreadable one is a
-    // broken row rather than "nobody is an approver": answering the old
-    // `403 user is not an allowed environment approver` would tell an approver
-    // who *is* listed that they are not.
-    if !is_admin {
-        let allowed =
-            match rg_db::ops::ci_environment_ops::allowed_approver_ids(&state.db, &environment)
-                .await
-            {
-                Ok(allowed) => allowed,
-                Err(error) => return Err(AppError::from(error).into_response()),
-            };
-        if !allowed.contains(&actor_id) {
-            return Err(
-                AppError::forbidden("user is not an allowed environment approver").into_response(),
-            );
-        }
-    }
-    // To let a deployment through is not to vouch for the code it runs.
-    crate::api::ci::refuse_held_code(state, &repo, &pipeline.ref_name, &pipeline.commit_sha)
+    let environment = Gates::new(state, &repo, &pipeline, asker)
+        .approve(GateJob::from(&job))
         .await
-        .map_err(IntoResponse::into_response)?;
+        .map_err(|closed| AppError::from(closed).into_response())?;
     Ok(ApprovalContext {
         repo,
-        actor_id,
         stage,
         environment,
     })
@@ -638,25 +591,25 @@ async fn authorize_approval(
 /// card_d34edfc1b689). So each vote is judged by the rule it was cast under as
 /// it stands, the way branch protection re-checks write access for a review
 /// approval at merge time. The rows themselves stay, as history.
-async fn authorized_approvals(
+pub(crate) async fn authorized_approvals(
     state: &AppState,
-    ctx: &ApprovalContext,
+    repo: &rg_db::entities::repository::Model,
+    environment: &rg_db::entities::ci_environment::Model,
     job_id: i64,
 ) -> Result<u64, AppError> {
     let approvers = rg_db::ops::ci_environment_ops::live_approver_ids(&state.db, job_id).await?;
-    // Read only once a non-administrator's vote needs it, as in
-    // `authorize_approval`: an unreadable list must not fail a release that
-    // administrators alone carry.
+    // Read only once a non-administrator's vote needs it, as in `Gates`: an
+    // unreadable list must not fail a release that administrators alone carry.
     let mut allowed = None;
     let mut counted = 0;
     for approver in approvers {
-        if repo_access::may_admin(state, &ctx.repo, Some(approver)).await? {
+        if repo_access::may_admin(state, repo, Some(approver)).await? {
             counted += 1;
             continue;
         }
         if allowed.is_none() {
             allowed = Some(
-                rg_db::ops::ci_environment_ops::allowed_approver_ids(&state.db, &ctx.environment)
+                rg_db::ops::ci_environment_ops::allowed_approver_ids(&state.db, environment)
                     .await?,
             );
         }
@@ -665,7 +618,7 @@ async fn authorized_approvals(
         if allowed
             .as_ref()
             .is_some_and(|allowed| allowed.contains(&approver))
-            && repo_access::may_read(state, &ctx.repo, Some(approver)).await?
+            && repo_access::may_read(state, repo, Some(approver)).await?
         {
             counted += 1;
         }
@@ -698,7 +651,7 @@ async fn release_if_ready(
     .await
     {
         Ok(release) => release,
-        Err(error) => return Err(AppError::from(error).into_response()),
+        Err(error) => return Err(crate::api::ci_gates::not_released(error).into_response()),
     };
     if release.resumed_pipeline {
         if let Err(error) = state

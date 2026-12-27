@@ -255,18 +255,25 @@ pub async fn delete_tag(
     db: &DatabaseConnection,
     oci_repo_id: i64,
     tag: &str,
-) -> Result<bool, DbErr> {
-    Ok(oci_tag::Entity::delete_many()
+    audit: Option<&super::audit_log_ops::AuditEntry>,
+) -> anyhow::Result<bool> {
+    let transaction = db.begin().await?;
+    let deleted = oci_tag::Entity::delete_many()
         .filter(oci_tag::Column::OciRepositoryId.eq(oci_repo_id))
         .filter(exact::eq(
             db.get_database_backend(),
             oci_tag::Column::Tag,
             tag,
         ))
-        .exec(db)
+        .exec(&transaction)
         .await?
         .rows_affected
-        > 0)
+        > 0;
+    if deleted {
+        super::audit_log_ops::insert_with(&transaction, audit).await?;
+    }
+    crate::commit_transaction(transaction, "db: commit delete OCI tag").await?;
+    Ok(deleted)
 }
 
 /// Remove a digest-addressed manifest and every tag that names it in one
@@ -279,11 +286,17 @@ pub enum ManifestDeleteOutcome {
     ReferencedByIndex,
 }
 
+/// Remove the manifest `digest` with its tags, unless an index names it.
+///
+/// The caller holds the publication lease on the metadata of `oci_repo_id`, as
+/// whoever publishes there does. On PostgreSQL and MySQL nothing in here keeps a
+/// tag or an index from being added between the reads and the deletion.
 pub async fn delete_manifest_by_digest(
     db: &DatabaseConnection,
     oci_repo_id: i64,
     digest: &str,
-) -> Result<ManifestDeleteOutcome, DbErr> {
+    audit: Option<&super::audit_log_ops::AuditEntry>,
+) -> anyhow::Result<ManifestDeleteOutcome> {
     let transaction = db.begin().await?;
     if transaction.get_database_backend() == DatabaseBackend::Sqlite {
         // Take the write lock before the first read. A transaction that has
@@ -397,7 +410,8 @@ pub async fn delete_manifest_by_digest(
                 .await?;
         }
     }
-    transaction.commit().await?;
+    super::audit_log_ops::insert_with(&transaction, audit).await?;
+    crate::commit_transaction(transaction, "db: commit delete OCI manifest").await?;
     Ok(ManifestDeleteOutcome::Deleted)
 }
 
@@ -411,6 +425,32 @@ pub async fn delete_manifest_by_digest(
 /// would mistake for a fully recorded image.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_digest_manifest(
+    db: &DatabaseConnection,
+    oci_repo_id: i64,
+    digest: &str,
+    media_type: &str,
+    size: i64,
+    manifest_json: &str,
+    schema_version: i32,
+    referenced_blob_digests: &[String],
+) -> anyhow::Result<ManifestInsertOutcome> {
+    crate::contention::retry_transaction("record an OCI manifest", || {
+        insert_digest_manifest_once(
+            db,
+            oci_repo_id,
+            digest,
+            media_type,
+            size,
+            manifest_json,
+            schema_version,
+            referenced_blob_digests,
+        )
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_digest_manifest_once(
     db: &DatabaseConnection,
     oci_repo_id: i64,
     digest: &str,
@@ -790,6 +830,11 @@ pub async fn insert_blob(
         storage_path: Set(storage_path.to_string()),
         created_at: Set(now),
     };
+    crate::contention::retry_transaction("record an OCI blob", || insert_blob_once(db, m.clone()))
+        .await
+}
+
+async fn insert_blob_once(db: &DatabaseConnection, m: oci_blob::ActiveModel) -> anyhow::Result<()> {
     let transaction = db.begin().await?;
     oci_blob::Entity::insert(m)
         .on_conflict(

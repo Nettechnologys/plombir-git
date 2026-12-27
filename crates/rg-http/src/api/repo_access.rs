@@ -155,7 +155,9 @@ pub(crate) async fn check_write_for(
 /// not added read-only. It reaches this crate solely through Git LFS — a URL
 /// issued against `git-lfs-authenticate` on the SSH port — and the row is
 /// re-read here so that deleting the key, or narrowing it to read-only, takes
-/// effect on the next request rather than when the URL runs out.
+/// effect on the next request rather than when the URL runs out. So does
+/// disabling the owner of a personal repository, whose keys rest until they are
+/// back.
 pub(crate) async fn check_deploy_key_for(
     state: &AppState,
     repo: &rg_db::entities::repository::Model,
@@ -163,7 +165,25 @@ pub(crate) async fn check_deploy_key_for(
     write: bool,
 ) -> Result<(), AppError> {
     match rg_db::ops::deploy_key_ops::find_by_id(&state.db, key_id).await {
-        Ok(Some(key)) if rg_core::repo::service::deploy_key_permits(&key, repo.id, write) => Ok(()),
+        Ok(Some(key)) if rg_core::repo::service::deploy_key_permits(&key, repo.id, write) => {
+            match rg_db::ops::repo_ops::may_act_by_itself(&state.db, repo).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(AppError::unauthorized(
+                    "the account this repository belongs to is disabled",
+                )),
+                Err(error) => {
+                    tracing::error!(
+                        key_id,
+                        repo_id = repo.id,
+                        error = %format!("{error:#}"),
+                        "could not read the owner of the repository behind an LFS request"
+                    );
+                    Err(AppError::service_unavailable(
+                        "could not verify the repository owner",
+                    ))
+                }
+            }
+        }
         Ok(Some(key)) if key.repo_id != repo.id => Err(AppError::not_found("repository not found")),
         Ok(Some(_)) => Err(AppError::forbidden("write access denied")),
         Ok(None) => Err(AppError::unauthorized("the deploy key has been removed")),

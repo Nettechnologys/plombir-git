@@ -110,13 +110,16 @@ impl PackageAdapter for PyPIAdapter {
 
 /// Parse RFC 822-style metadata (e.g., METADATA / PKG-INFO).
 /// Fields: Name, Version, Summary, Home-page, License, Keywords, etc.
+///
+/// The headers end at the first empty line. What follows is the long
+/// description, free text that may hold lines of the same shape.
 fn parse_rfc822_meta(content: &str) -> Result<ExtractedMetadata, anyhow::Error> {
     let mut fields = Rfc822Fields::default();
     let mut current_field = String::new();
     let mut current_value = String::new();
     let mut in_continuation = false;
 
-    for line in content.lines() {
+    for line in content.lines().take_while(|line| !line.is_empty()) {
         if line.starts_with(' ') || line.starts_with('\t') {
             // Continuation line (folded header per RFC 822)
             if in_continuation {
@@ -138,8 +141,6 @@ fn parse_rfc822_meta(content: &str) -> Result<ExtractedMetadata, anyhow::Error> 
             current_field = line[..colon_pos].trim().to_lowercase();
             current_value = line[colon_pos + 1..].trim().to_string();
             in_continuation = true;
-        } else if line.is_empty() {
-            in_continuation = false;
         }
     }
 
@@ -631,6 +632,64 @@ pub struct PyPIProjectEntry {
     pub name: String,
     /// Absolute URL of the project page, trailing slash included.
     pub url: String,
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    /// The headers of `METADATA` end at the first empty line, and the long
+    /// description that follows is the README: its lines are prose, whatever
+    /// they look like.
+    #[test]
+    fn the_description_after_the_headers_is_not_read_as_headers() {
+        for newline in ["\n", "\r\n"] {
+            let text = [
+                "Metadata-Version: 2.1",
+                "Name: own",
+                "Version: 1.0.0",
+                "Summary: A short line",
+                "  that goes on",
+                "License: MIT",
+                "",
+                "Usage",
+                "",
+                "Name: other",
+                "Version: 9.9.9",
+                "Summary: From the README",
+                "License: Proprietary",
+                "Home-page: https://example.com/readme",
+                "Keywords: readme",
+                "Requires-Python: >=99",
+            ]
+            .join(newline);
+
+            let read = parse_rfc822_meta(&text).unwrap();
+
+            assert_eq!(read.name, "own");
+            assert_eq!(read.version, "1.0.0");
+            assert_eq!(
+                read.description.as_deref(),
+                Some("A short line that goes on")
+            );
+            assert_eq!(read.license.as_deref(), Some("MIT"));
+            assert_eq!(read.homepage, None);
+            assert_eq!(read.keywords, None);
+            assert_eq!(read.protocol_metadata, None);
+        }
+    }
+
+    /// What the headers leave out is missing, even when the text below has it.
+    #[test]
+    fn a_name_or_a_version_below_the_headers_does_not_count() {
+        for (text, missing) in [
+            ("Version: 1.0.0\n\nName: own\n", "Name"),
+            ("Name: own\n\nVersion: 1.0.0\n", "Version"),
+        ] {
+            let error = parse_rfc822_meta(text).unwrap_err().to_string();
+            assert!(error.contains(&format!("'{missing}'")), "{error}");
+        }
+    }
 }
 
 #[cfg(test)]

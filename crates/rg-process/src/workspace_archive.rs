@@ -17,16 +17,24 @@
 //!   directory is stored as a symlink entry, never as what it points at;
 //! - a declared path is resolved with every symlink in it, and refused when the
 //!   resolution leaves the workspace — `out -> /etc` declared as `out` or as
-//!   `out/passwd` is an error naming the path, not an archive of `/etc`.
+//!   `out/passwd` is an error naming the path, not an archive of `/etc`;
+//! - what was resolved is what is packed: the walk goes from open directory to
+//!   open directory ([`crate::job_directory`]), so it does not matter what a
+//!   name in the workspace stands for a moment later. A cache is packed and
+//!   restored between two steps, with whatever the job left running beside.
 //!
-//! [`unpack_into`] is the restore half. `tar::Archive::unpack` already refuses
+//! [`unpack_into`] is the restore half, the one call every restore in both
+//! runners goes through. The archive is unpacked beside the workspace, where no
+//! job writes, and laid over it from there. `tar::Archive::unpack` refuses
 //! entries that escape the destination (`..` components, writes through a
-//! symlink unpacked earlier, hard links to outside files); the function exists
-//! so every restore in both runners goes through the one call the tests in this
-//! module pin, and a different extraction loop cannot creep in at one site.
+//! symlink unpacked earlier, hard links to outside files), and the second half
+//! follows only the links that stay in the workspace.
 
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+
+#[cfg(unix)]
+use crate::job_directory::unix as held;
 
 /// A `tar` writer whose entries can only come from inside one workspace.
 pub struct WorkspaceArchive<W: Write> {
@@ -34,12 +42,14 @@ pub struct WorkspaceArchive<W: Write> {
     /// The workspace with every symlink resolved — the prefix a declared
     /// path's own resolution has to stay under.
     workspace: PathBuf,
+    #[cfg(unix)]
+    root: held::Directory,
 }
 
 impl<W: Write> WorkspaceArchive<W> {
     /// Start an archive of paths inside `workspace`, written to `writer`.
     pub fn new(workspace: &Path, writer: W) -> io::Result<Self> {
-        let workspace = workspace.canonicalize().map_err(|error| {
+        let resolved = |error: io::Error| {
             io::Error::new(
                 error.kind(),
                 format!(
@@ -47,19 +57,26 @@ impl<W: Write> WorkspaceArchive<W> {
                     workspace.display()
                 ),
             )
-        })?;
+        };
+        let workspace = workspace.canonicalize().map_err(resolved)?;
+        #[cfg(unix)]
+        let root = held::Directory::open(&workspace).map_err(resolved)?;
         let mut builder = tar::Builder::new(writer);
         builder.follow_symlinks(false);
-        Ok(Self { builder, workspace })
+        Ok(Self {
+            builder,
+            workspace,
+            #[cfg(unix)]
+            root,
+        })
     }
 
     /// Add one declared path, archived under the name it was declared with.
     ///
     /// `Ok(false)` means the path does not exist in the workspace (the job never
-    /// produced it, or it is a dangling link), which callers have always
-    /// treated as "skip". A path whose resolution leaves the workspace is an
-    /// error: it is the one case where packing would hand out bytes the job was
-    /// never given.
+    /// produced it, or it is a link to nothing in the workspace) or is neither a
+    /// file nor a directory, which callers have always treated as "skip". A path
+    /// that a link takes out of the workspace is an error, whatever is there.
     pub fn append_declared(&mut self, declared: &str) -> io::Result<bool> {
         let relative = Path::new(declared);
         if relative.components().any(|component| {
@@ -73,7 +90,94 @@ impl<W: Write> WorkspaceArchive<W> {
                 "it is not a relative path inside it",
             ));
         }
+        self.append_found(declared, relative)
+    }
 
+    #[cfg(unix)]
+    fn append_found(&mut self, declared: &str, relative: &Path) -> io::Result<bool> {
+        match self.root.find(relative, &names_of(&self.workspace)) {
+            Ok(held::Found::Directory(directory)) => {
+                self.append_directory(relative, &directory, 0)?;
+                Ok(true)
+            }
+            Ok(held::Found::File(mut file)) => {
+                self.builder.append_file(relative, &mut file)?;
+                Ok(true)
+            }
+            Ok(held::Found::Other) | Err(held::NotFound::Absent) => Ok(false),
+            // Whether there is anything is not looked at, nor told.
+            Err(held::NotFound::Outside(target)) => Err(escapes_workspace(
+                declared,
+                &format!("a symlink resolves it to `{}`", target.display()),
+            )),
+            Err(held::NotFound::Error(error)) => Err(io::Error::new(
+                error.kind(),
+                format!("failed to resolve the declared path `{declared}`: {error}"),
+            )),
+        }
+    }
+
+    /// Add what `directory` holds under `path`. What is gone, or has become
+    /// something else, by the time it is opened is left out; so are sockets
+    /// and devices.
+    #[cfg(unix)]
+    fn append_directory(
+        &mut self,
+        path: &Path,
+        directory: &held::Directory,
+        level: usize,
+    ) -> io::Result<()> {
+        use rustix::fs::FileType;
+
+        let failed = |path: &Path, error: io::Error| {
+            io::Error::new(error.kind(), format!("`{}`: {error}", path.display()))
+        };
+        if level == held::MOST_LEVELS {
+            return Err(failed(path, held::too_deep()));
+        }
+        if path != Path::new("") {
+            let mut header = tar::Header::new_gnu();
+            header.set_metadata(&directory.metadata()?);
+            self.builder.append_data(&mut header, path, io::empty())?;
+        }
+        for name in directory.names().map_err(|error| failed(path, error))? {
+            let path = path.join(&name);
+            let Ok(stat) = directory.stat(&name) else {
+                continue;
+            };
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Directory => match directory.directory(&name) {
+                    Ok(inner) => self.append_directory(&path, &inner, level + 1)?,
+                    Err(error) if held::is_no_directory(error) => {}
+                    Err(error) => return Err(failed(&path, error.into())),
+                },
+                FileType::Symlink => {
+                    let Ok(target) = directory.link(&name) else {
+                        continue;
+                    };
+                    let mut header = nameless_header(&stat, tar::EntryType::Symlink);
+                    header.set_mode(0o777);
+                    self.builder.append_link(&mut header, &path, &target)?;
+                }
+                // Named, never opened: that waits for whoever writes to it.
+                FileType::Fifo => {
+                    let mut header = nameless_header(&stat, tar::EntryType::Fifo);
+                    self.builder.append_data(&mut header, &path, io::empty())?;
+                }
+                FileType::RegularFile => match directory.file(&name) {
+                    Ok(Some(mut file)) => self.builder.append_file(&path, &mut file)?,
+                    Ok(None) => {}
+                    Err(error) if is_absent(&error) => {}
+                    Err(error) => return Err(failed(&path, error)),
+                },
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn append_found(&mut self, declared: &str, relative: &Path) -> io::Result<bool> {
         let source = match self.workspace.join(relative).canonicalize() {
             Ok(source) => source,
             Err(error) if is_absent(&error) => return Ok(false),
@@ -90,10 +194,6 @@ impl<W: Write> WorkspaceArchive<W> {
                 &format!("a symlink resolves it to `{}`", source.display()),
             ));
         }
-
-        // `source` holds no symlink any more, so these reads cannot be steered
-        // somewhere else; anything below a directory is walked without
-        // following links by the builder itself.
         let metadata = std::fs::metadata(&source)?;
         if metadata.is_dir() {
             self.builder.append_dir_all(declared, &source)?;
@@ -111,13 +211,56 @@ impl<W: Write> WorkspaceArchive<W> {
     }
 }
 
-/// Unpack a workspace or cache archive into `destination`.
+/// The header of an entry without contents, all but its name.
+#[cfg(unix)]
+fn nameless_header(stat: &rustix::fs::Stat, kind: tar::EntryType) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_size(0);
+    header.set_mode((u64::from(stat.st_mode) & 0o7777) as u32);
+    header.set_uid(u64::from(stat.st_uid));
+    header.set_gid(u64::from(stat.st_gid));
+    header.set_mtime(u64::try_from(stat.st_mtime).unwrap_or(0));
+    header
+}
+
+/// What an absolute link in a workspace may start with and stay in it: the
+/// workspace here, and in the job's container.
+#[cfg(unix)]
+fn names_of(workspace: &Path) -> [&Path; 2] {
+    [workspace, Path::new(crate::ci_steps::CONTAINER_WORKSPACE)]
+}
+
+/// Unpack a workspace or cache archive into `destination`, which is made when
+/// it is not there. Files and links that are there are replaced, directories
+/// are kept with what else they hold.
 ///
 /// Entries that would land outside `destination` — through `..`, through a
 /// symlink the same archive (or the workspace) already holds, or as a hard
-/// link to a file outside it — are refused by `tar::Archive::unpack`, and
+/// link to a file outside it — are refused, and
 /// `tests::hostile_archives_never_write_outside_the_destination` keeps it that
 /// way.
+#[cfg(unix)]
+pub fn unpack_into<R: Read>(reader: R, destination: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    let destination = destination.canonicalize()?;
+    let unpacked = crate::job_directory::unpacked_beside(&destination);
+    crate::job_directory::remove(&unpacked)?;
+    std::fs::create_dir(&unpacked)?;
+    let laid = tar::Archive::new(reader).unpack(&unpacked).and_then(|()| {
+        held::lay_over(
+            &held::Directory::open(&unpacked)?,
+            &held::Directory::open(&destination)?,
+            &names_of(&destination),
+        )
+    });
+    if let Err(error) = crate::job_directory::remove(&unpacked) {
+        tracing::warn!(path = %unpacked.display(), %error, "failed to remove what was unpacked");
+    }
+    laid
+}
+
+#[cfg(not(unix))]
 pub fn unpack_into<R: Read>(reader: R, destination: &Path) -> io::Result<()> {
     tar::Archive::new(reader).unpack(destination)
 }
@@ -270,6 +413,55 @@ mod tests {
         }
     }
 
+    /// A file that is mostly a hole takes no more room in an archive, nor when it is
+    /// restored.
+    #[test]
+    fn a_hole_in_a_file_stays_one() {
+        let fixture = fixture();
+        let hole = std::fs::File::create(fixture.workspace.join("hole")).unwrap();
+        hole.set_len(100 << 30).unwrap();
+        let bytes = pack(&fixture.workspace, &["hole"]).unwrap();
+        assert!(bytes.len() < 1 << 20, "{}", bytes.len());
+        let restored = tempfile::tempdir().unwrap();
+        unpack_into(bytes.as_slice(), restored.path()).unwrap();
+        let hole = std::fs::metadata(restored.path().join("hole")).unwrap();
+        assert_eq!(hole.len(), 100 << 30);
+        assert_eq!(std::os::unix::fs::MetadataExt::blocks(&hole), 0);
+    }
+
+    /// What a link out of the workspace leads to is not looked at: the answer is
+    /// the same whether there is something or not.
+    #[test]
+    fn a_link_out_of_the_workspace_is_refused_whatever_it_leads_to() {
+        let fixture = fixture();
+        let outside = fixture.workspace.parent().unwrap().join("beside");
+        std::fs::write(&outside, b"there").unwrap();
+        let answers = ["beside", "none", "none/deeper", "beside/deeper"].map(|name| {
+            let target = outside.with_file_name(name);
+            let link = fixture.workspace.join("probe");
+            symlink(&target, &link).unwrap();
+            let refused = pack(&fixture.workspace, &["probe"]).map(|_| ());
+            std::fs::remove_file(&link).unwrap();
+            let error = refused.expect_err(name);
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied,
+                "{name}: {error}"
+            );
+            error
+                .to_string()
+                .replace(target.to_str().unwrap(), "TARGET")
+        });
+        assert!(
+            answers.iter().all(|answer| *answer == answers[0]),
+            "{answers:?}"
+        );
+
+        // A link to nothing in the workspace says nothing of the machine.
+        symlink("none", fixture.workspace.join("dangling")).unwrap();
+        pack(&fixture.workspace, &["dangling"]).unwrap();
+    }
+
     #[test]
     fn links_that_stay_inside_and_missing_paths_keep_working() {
         let fixture = fixture();
@@ -376,6 +568,77 @@ mod tests {
             std::fs::read(&target).unwrap(),
             SECRET,
             "an archive wrote through a link the destination already held (unpack: {outcome:?})"
+        );
+    }
+
+    /// Reading a FIFO waits for whoever writes to it, and nobody does: the
+    /// archive names it and never opens it.
+    #[test]
+    fn a_fifo_in_the_workspace_is_never_opened() {
+        let fixture = fixture();
+        let dist = fixture.workspace.join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dist.join("app.bin"), b"built").unwrap();
+        for fifo in [dist.join("pipe"), fixture.workspace.join("pipe")] {
+            let made = std::process::Command::new("mkfifo").arg(fifo).status();
+            assert!(made.unwrap().success());
+        }
+        let workspace = fixture.workspace.clone();
+        let (done, packed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut archive = WorkspaceArchive::new(&workspace, Vec::new()).unwrap();
+            let alone = archive.append_declared("pipe").unwrap();
+            let within = archive.append_declared("dist").unwrap();
+            let size = crate::directory_size(&workspace);
+            let _gone = done.send((alone, within, size, archive.finish().unwrap()));
+        });
+        let (alone, within, size, bytes) = packed
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the walk waits for a FIFO");
+
+        assert!(!alone, "a FIFO is not something to hand over");
+        assert!(within);
+        assert_eq!(size, Some(5));
+        let kinds: Vec<_> = entries(&bytes)
+            .into_iter()
+            .map(|(path, kind, ..)| (path, kind))
+            .collect();
+        assert!(
+            kinds.contains(&("dist/pipe".into(), tar::EntryType::Fifo)),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&("dist/app.bin".into(), tar::EntryType::Regular)),
+            "{kinds:?}"
+        );
+    }
+
+    /// A tar has no way to say "socket". A daemon that left one in a cached
+    /// directory does not cost the job the files beside it.
+    #[test]
+    fn a_socket_in_the_workspace_is_left_out() {
+        let fixture = fixture();
+        let dist = fixture.workspace.join("dist");
+        std::fs::create_dir_all(dist.join("inner")).unwrap();
+        std::fs::write(dist.join("app.bin"), b"built").unwrap();
+        std::fs::write(dist.join("inner/z.txt"), b"beside it").unwrap();
+        for socket in ["daemon.sock", "inner/daemon.sock"] {
+            std::os::unix::net::UnixListener::bind(dist.join(socket)).unwrap();
+        }
+
+        let bytes = pack(&fixture.workspace, &["dist"]).expect("a socket fails the archive");
+        let mut files: Vec<_> = entries(&bytes)
+            .into_iter()
+            .filter(|(_, kind, ..)| *kind != tar::EntryType::Directory)
+            .map(|(path, _, _, contents)| (path, contents))
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                ("dist/app.bin".to_string(), b"built".to_vec()),
+                ("dist/inner/z.txt".to_string(), b"beside it".to_vec()),
+            ]
         );
     }
 }

@@ -49,6 +49,14 @@ impl WorkLock {
     pub async fn scope<F: Future>(self, work: F) -> F::Output {
         CURRENT.scope(self, work).await
     }
+
+    /// [`Self::scope`], and every process that `work` starts by itself, not only
+    /// in a blocking step, has the locked file open too.
+    pub async fn scope_with_processes<F: Future>(self, work: F) -> F::Output {
+        let file = self.file.clone();
+        self.scope(crate::with_file_held_by_children(file, work))
+            .await
+    }
 }
 
 /// The locked file of the work that is being done now.
@@ -58,18 +66,18 @@ pub fn current_file() -> Option<Arc<File>> {
 
 /// Do `step` on a thread that may block. The lock of the current work is held
 /// until the step is done, whatever becomes of the caller, and by the processes
-/// the step starts through this crate.
+/// the step starts through this crate, along with every other file the caller's
+/// would have open.
 pub async fn run_blocking<T, F>(step: F) -> Result<T, tokio::task::JoinError>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
     let lock = CURRENT.try_with(Clone::clone).ok();
+    let mut files = crate::files_held_by_children();
+    files.extend(lock.as_ref().and_then(|lock| lock.file.clone()));
     tokio::task::spawn_blocking(move || {
-        let done = match lock.as_ref().and_then(|lock| lock.file.clone()) {
-            Some(file) => crate::HELD_OPEN.sync_scope(file, step),
-            None => step(),
-        };
+        let done = crate::with_file_held_by_children_of(files, step);
         drop(lock);
         done
     })

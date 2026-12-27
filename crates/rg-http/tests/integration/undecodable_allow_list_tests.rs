@@ -236,15 +236,11 @@ async fn an_undecodable_approver_list_does_not_answer_the_approver_with_a_403() 
     rg_db::ops::ci_environment_ops::attach_job(&db, job.id, Some(&environment), "production")
         .await
         .expect("park the job on the protected environment");
-    rg_db::ops::pipeline_ops::update_pipeline_status(
-        &db,
-        pipeline.id,
-        "waiting_approval",
-        None,
-        None,
-    )
-    .await
-    .expect("park the pipeline");
+    assert!(
+        rg_db::ops::pipeline_ops::try_pause_stage_at_manual(&db, stage.id)
+            .await
+            .expect("park the pipeline")
+    );
 
     let approve_url = format!(
         "{base}/api/v1/repos/envgate-owner/deploys/pipelines/{}/jobs/{}/approve",
@@ -273,6 +269,9 @@ async fn an_undecodable_approver_list_does_not_answer_the_approver_with_a_403() 
     .await;
 
     // Second job, same environment, same approver — now with a broken column.
+    rg_db::ops::pipeline_ops::update_job_result(&db, job.id, "success", None, None, None, None)
+        .await
+        .expect("finish the first job");
     let job = rg_db::ops::pipeline_ops::create_job(
         &db,
         stage.id,
@@ -294,15 +293,11 @@ async fn an_undecodable_approver_list_does_not_answer_the_approver_with_a_403() 
     rg_db::ops::ci_environment_ops::attach_job(&db, job.id, Some(&environment), "production")
         .await
         .expect("park the second job");
-    rg_db::ops::pipeline_ops::update_pipeline_status(
-        &db,
-        pipeline.id,
-        "waiting_approval",
-        None,
-        None,
-    )
-    .await
-    .expect("re-park the pipeline");
+    assert!(
+        rg_db::ops::pipeline_ops::try_pause_stage_at_manual(&db, stage.id)
+            .await
+            .expect("re-park the pipeline")
+    );
 
     let response = client
         .post(format!(

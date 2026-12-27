@@ -32,13 +32,13 @@ pub struct DiffCompleteness {
     /// The most far-reaching reason. Each file has its own in `patch_omitted`.
     pub truncation_reason: Option<DiffTruncation>,
     /// Whether every changed file is listed. `stats.files_changed` counts them
-    /// all either way.
+    /// all either way, unless `stats.at_least` says that there are more.
     pub files_complete: bool,
 }
 
 impl DiffCompleteness {
     pub(super) fn of(files: &[FileDiff], stats: &DiffStats) -> Self {
-        let files_complete = files.len() as i64 == stats.files_changed;
+        let files_complete = lists_all(files, stats);
         let left_out = |reason| files.iter().any(|file| file.patch_omitted == Some(reason));
         let truncation_reason = if !files_complete {
             Some(DiffTruncation::TooManyFiles)
@@ -55,6 +55,10 @@ impl DiffCompleteness {
             files_complete,
         }
     }
+}
+
+fn lists_all(files: &[FileDiff], stats: &DiffStats) -> bool {
+    !stats.at_least && files.len() as i64 == stats.files_changed
 }
 
 /// The limits of one answer.
@@ -142,7 +146,7 @@ pub(super) struct PatchReader {
 
 impl PatchReader {
     pub(super) fn new(files: Vec<FileDiff>, stats: &DiffStats, limits: DiffLimits) -> Self {
-        let files_complete = files.len() as i64 == stats.files_changed;
+        let files_complete = lists_all(&files, stats);
         let mut limits = limits;
         for file in &files {
             limits.json_bytes = limits
@@ -369,6 +373,8 @@ mod tests {
             total_additions: 0,
             total_deletions: 0,
             files_changed,
+            at_least: false,
+            attributes_ignored: false,
         }
     }
 

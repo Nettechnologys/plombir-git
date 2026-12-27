@@ -15,53 +15,177 @@
 //!
 //! A string literal is single-quoted and a quote inside it is doubled
 //! (`'it''s'`), as on GitHub; a backslash is an ordinary character.
+//!
+//! What a value is worth in a comparison, a cast or a function follows
+//! "Evaluate expressions in workflows and actions" of GitHub's documentation.
 
 use anyhow::{bail, Context, Result};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
+    Null,
     Bool(bool),
+    Number(f64),
     String(String),
-    /// A matrix value, whose type is not kept: `true` may be the boolean or the
-    /// text, and is read as whichever the condition asks for.
+    /// A matrix value of a job stored before its type was: `true` may be the
+    /// boolean or the text, and is read as whichever the condition asks for.
     Untyped(String),
+    /// What `fromJSON` gives.
+    List(Vec<Value>),
+    /// What a filter gives (`needs.*.result`): a list whose elements an index
+    /// or a property behind it is asked of, each by itself.
+    Filtered(Vec<Value>),
+    Object(Vec<(String, Value)>),
+    /// The value of a name while a condition is only checked, and whatever
+    /// depends on it.
+    Unknown,
 }
 impl Value {
     fn truthy(&self) -> bool {
         match self {
+            Self::Null => false,
             Self::Bool(value) => *value,
+            Self::Number(value) => *value != 0.0 && !value.is_nan(),
             Self::String(value) => !value.is_empty(),
             Self::Untyped(value) => !value.is_empty() && value != "false",
+            Self::List(_) | Self::Filtered(_) | Self::Object(_) | Self::Unknown => true,
         }
     }
     fn text(&self) -> String {
         match self {
+            Self::Null | Self::Unknown => String::new(),
             Self::Bool(value) => value.to_string(),
+            Self::Number(value) => number_text(*value),
             Self::String(value) | Self::Untyped(value) => value.clone(),
+            // GitHub converts neither, and its runner says so with these words.
+            Self::List(_) | Self::Filtered(_) => "Array".to_owned(),
+            Self::Object(_) => "Object".to_owned(),
         }
+    }
+    fn is_collection(&self) -> bool {
+        matches!(self, Self::List(_) | Self::Filtered(_) | Self::Object(_))
     }
     /// As GitHub casts it to compare it with a value of another type; `NaN`,
     /// which equals nothing, for a text that is no number.
     fn number(&self) -> f64 {
-        let text = match self {
-            Self::Bool(value) => return f64::from(*value),
-            Self::String(value) | Self::Untyped(value) => value.trim(),
-        };
-        let in_base =
-            |digits: &str, base| u32::from_str_radix(digits, base).map_or(f64::NAN, f64::from);
-        if text.is_empty() {
-            0.0
-        } else if let Some(digits) = text.strip_prefix("0x") {
-            in_base(digits, 16)
-        } else if let Some(digits) = text.strip_prefix("0o") {
-            in_base(digits, 8)
-        } else if text.contains(|ch: char| ch.is_ascii_alphabetic() && !matches!(ch, 'e' | 'E')) {
-            // `inf` and `nan` are numbers to Rust alone.
-            f64::NAN
-        } else {
-            text.parse().unwrap_or(f64::NAN)
+        match self {
+            Self::Null => 0.0,
+            Self::Bool(value) => f64::from(*value),
+            Self::Number(value) => *value,
+            Self::String(value) | Self::Untyped(value) => read_number(value),
+            Self::List(_) | Self::Filtered(_) | Self::Object(_) | Self::Unknown => f64::NAN,
         }
+    }
+    /// `Some(true)` for one that counts as true, `None` for one nobody knows.
+    fn known(&self) -> Option<bool> {
+        (*self != Self::Unknown).then(|| self.truthy())
+    }
+    /// The property or the element `index` of a collection; anything else has
+    /// none. What it is not is dropped, and nothing is copied.
+    fn at(self, index: &Value) -> Option<Value> {
+        match self {
+            Self::Object(mut entries) if !index.is_collection() => {
+                let name = index.text();
+                let at = entries
+                    .iter()
+                    .position(|(key, _)| *key == name)
+                    .or_else(|| entries.iter().position(|(key, _)| same_name(key, &name)))?;
+                Some(entries.swap_remove(at).1)
+            }
+            Self::List(items) => {
+                // Its whole part, as on GitHub.
+                let at = index.number();
+                (at >= 0.0)
+                    .then(|| items.into_iter().nth(at as usize))
+                    .flatten()
+            }
+            Self::Filtered(items) => Some(Self::Filtered(
+                items
+                    .into_iter()
+                    .filter_map(|item| item.at(index))
+                    .collect(),
+            )),
+            _ => None,
+        }
+    }
+    /// What `.*` gives of a value: the elements of a list, the values of an
+    /// object, nothing of anything else.
+    fn members(self) -> Vec<Value> {
+        match self {
+            Self::List(items) => items,
+            Self::Filtered(items) => items.into_iter().flat_map(Self::members).collect(),
+            Self::Object(entries) => entries.into_iter().map(|(_, value)| value).collect(),
+            _ => Vec::new(),
+        }
+    }
+    fn from_json(value: serde_json::Value) -> Self {
+        match value {
+            serde_json::Value::Null => Self::Null,
+            serde_json::Value::Bool(value) => Self::Bool(value),
+            serde_json::Value::Number(value) => Self::Number(value.as_f64().unwrap_or(f64::NAN)),
+            serde_json::Value::String(value) => Self::String(value),
+            serde_json::Value::Array(items) => {
+                Self::List(items.into_iter().map(Self::from_json).collect())
+            }
+            serde_json::Value::Object(entries) => Self::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, Self::from_json(value)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// A text as a number: what a literal may spell, and what a text is cast to.
+fn read_number(text: &str) -> f64 {
+    let text = text.trim();
+    // 32 bits, as GitHub reads them: `0xffffffff` is -1.
+    let in_base = |digits: &str, base: u32| match digits.chars().all(|digit| digit.is_digit(base)) {
+        true => u32::from_str_radix(digits, base).map_or(f64::NAN, |bits| f64::from(bits as i32)),
+        false => f64::NAN,
+    };
+    match text {
+        "" => 0.0,
+        "Infinity" => f64::INFINITY,
+        "-Infinity" => f64::NEG_INFINITY,
+        _ => match (text.strip_prefix("0x"), text.strip_prefix("0o")) {
+            (Some(digits), _) => in_base(digits, 16),
+            (_, Some(digits)) => in_base(digits, 8),
+            // `inf` and `nan` are numbers to Rust alone.
+            _ if text.contains(|ch: char| ch.is_ascii_alphabetic() && !matches!(ch, 'e' | 'E')) => {
+                f64::NAN
+            }
+            _ => text.parse().unwrap_or(f64::NAN),
+        },
+    }
+}
+
+/// A number as text: 15 significant digits, with an exponent for a very large
+/// or a very small one.
+fn number_text(value: f64) -> String {
+    if !value.is_finite() {
+        let spelled = if value.is_nan() { "NaN" } else { "Infinity" };
+        return format!("{}{spelled}", if value < 0.0 { "-" } else { "" });
+    }
+    let rounded = format!("{value:.14e}");
+    let (digits, exponent) = rounded.split_once('e').unwrap_or((&rounded, "0"));
+    let exponent = exponent.parse::<i32>().unwrap_or_default();
+    let trimmed = |digits: &str| match digits.contains('.') {
+        true => digits
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned(),
+        false => digits.to_owned(),
+    };
+    if (-4..15).contains(&exponent) {
+        let decimals = usize::try_from(14 - exponent).unwrap_or_default();
+        trimmed(&format!("{value:.decimals$}"))
+    } else {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        format!("{}E{sign}{:02}", trimmed(digits), exponent.abs())
     }
 }
 
@@ -69,25 +193,152 @@ impl Value {
 /// letter — a letter whose capital is several (`ß`) is only itself, and so is
 /// one beyond ASCII whose capital is not (`ı`).
 fn without_case(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            let mut upper = ch.to_uppercase();
-            match (upper.next(), upper.next()) {
-                (Some(single), None) if ch.is_ascii() || !single.is_ascii() => single,
-                _ => ch,
-            }
-        })
-        .collect()
+    text.chars().map(capital).collect()
+}
+
+fn capital(ch: char) -> char {
+    let mut upper = ch.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(single), None) if ch.is_ascii() || !single.is_ascii() => single,
+        _ => ch,
+    }
+}
+
+/// Whether two texts are one [`without_case`], read no further than to where
+/// they differ.
+fn same_text(left: &str, right: &str) -> bool {
+    left.chars().map(capital).eq(right.chars().map(capital))
 }
 
 /// `==` of two values: texts as texts, and two of different types as numbers,
 /// so that `true == 'true'` is false.
 fn same(left: &Value, right: &Value) -> bool {
+    is_one_of(left, std::slice::from_ref(right))
+}
+
+/// Whether `wanted` is the [`same`] as one of `items`. It is cast to a number
+/// once, however many items there are.
+fn is_one_of(wanted: &Value, items: &[Value]) -> bool {
+    let mut number = None;
+    items.iter().any(|item| {
+        same_as(wanted, item, || {
+            *number.get_or_insert_with(|| wanted.number())
+        })
+    })
+}
+
+fn same_as(left: &Value, right: &Value, left_number: impl FnOnce() -> f64) -> bool {
+    use Value::{Bool, Filtered, List, Null, Number, Object, String, Untyped};
     match (left, right) {
-        (Value::Bool(_), Value::String(_)) | (Value::String(_), Value::Bool(_)) => {
-            left.number() == right.number()
+        // Only the same instance would do, and none is read twice.
+        (List(_) | Filtered(_) | Object(_), _) | (_, List(_) | Filtered(_) | Object(_)) => false,
+        (Bool(left), Bool(right)) => left == right,
+        (Bool(bool), Untyped(text)) | (Untyped(text), Bool(bool)) => {
+            same_text(text, if *bool { "true" } else { "false" })
         }
-        _ => without_case(&left.text()) == without_case(&right.text()),
+        (String(left) | Untyped(left), String(right) | Untyped(right)) => same_text(left, right),
+        (Null | Bool(_) | Number(_) | String(_) | Untyped(_) | Value::Unknown, _) => {
+            left_number() == right.number()
+        }
+    }
+}
+
+/// How two values are ordered by `<` and the rest; `None` for two of which
+/// neither is less, not even equal: a text that is no number beside a number.
+fn order(left: &Value, right: &Value) -> Option<Ordering> {
+    let is_text = |value: &Value| matches!(value, Value::String(_) | Value::Untyped(_));
+    if is_text(left) && is_text(right) {
+        let (left, right) = (without_case(&left.text()), without_case(&right.text()));
+        return Some(left.encode_utf16().cmp(right.encode_utf16()));
+    }
+    left.number().partial_cmp(&right.number())
+}
+
+/// Whether two names of a context are one: outputs, steps, jobs and matrix
+/// keys are told apart without their case, as on GitHub.
+pub fn same_name(left: &str, right: &str) -> bool {
+    same_text(left, right)
+}
+
+/// The entry of a condition's context that says what the matrix value `key`
+/// is — `boolean`, `number` or `string` — beside the `matrix.<key>` that holds
+/// its text. No condition can spell it. A job stored before there were such
+/// entries has none, and its values are read as [`Value::Untyped`].
+pub fn matrix_type_entry(key: &str) -> String {
+    format!("matrix.{key}:type")
+}
+
+/// Why a condition that is false would be true if a matrix value had no type,
+/// as none had once; `None` when the types are not what makes it false.
+///
+/// `holds` evaluates the condition in a context. The answer is a line for the
+/// log of what the condition kept from running: `matrix.on == 'true'` with
+/// `on: [true]` is false on GitHub, and nothing else would say why.
+pub fn matrix_type_hint(
+    condition: &str,
+    context: &HashMap<String, String>,
+    holds: impl Fn(&HashMap<String, String>) -> Result<bool>,
+) -> Option<String> {
+    let is_type = |name: &str| name.starts_with("matrix.") && name.ends_with(":type");
+    if !context.keys().any(|name| is_type(name)) {
+        return None;
+    }
+    let mut untyped = context.clone();
+    untyped.retain(|name, _| !is_type(name));
+    if !holds(&untyped).ok()? {
+        return None;
+    }
+    let mut read = std::collections::BTreeSet::new();
+    for token in unwrap_expression(condition).and_then(tokenize).ok()? {
+        let Token::Ident(name) = token else { continue };
+        if !name.starts_with("matrix.") {
+            continue;
+        }
+        read.insert(match lookup(context, &name)? {
+            Value::Bool(true) => format!(
+                "`{name}` is the boolean true and not the text 'true': write `{name}` or \
+                 `{name} == true`"
+            ),
+            Value::Bool(false) => format!(
+                "`{name}` is the boolean false and not the text 'false': write `!{name}` or \
+                 `{name} == false`"
+            ),
+            Value::Number(value) => format!(
+                "`{name}` is the number {}{}",
+                number_text(value),
+                if value == 0.0 {
+                    ", which counts as false"
+                } else {
+                    ""
+                }
+            ),
+            value => {
+                let text = value.text();
+                if !matches!(text.as_str(), "true" | "false") {
+                    continue;
+                }
+                format!(
+                    "`{name}` is the text '{text}' and not the boolean: write `{name} == '{text}'`"
+                )
+            }
+        });
+    }
+    let read = read.into_iter().collect::<Vec<_>>();
+    (!read.is_empty()).then(|| {
+        format!(
+            "A matrix value has the type the workflow gives it, as on GitHub: {}.\n",
+            read.join("; ")
+        )
+    })
+}
+
+/// The matrix value `text` as the type a [`matrix_type_entry`] names.
+fn matrix_value(text: &str, kind: Option<&str>) -> Value {
+    match kind {
+        Some("boolean") => Value::Bool(text == "true"),
+        Some("number") => Value::Number(read_number(text)),
+        Some(_) => Value::String(text.to_owned()),
+        None => Value::Untyped(text.to_owned()),
     }
 }
 
@@ -96,8 +347,18 @@ enum Token {
     Ident(String),
     String(String),
     Bool(bool),
+    Number(f64),
+    Null,
+    /// `.name.*` after a `)` or a `]`, whole.
+    Path(String),
+    LBracket,
+    RBracket,
     Eq,
     Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
     And,
     Or,
     Not,
@@ -212,7 +473,7 @@ fn valid_matrix_key(key: &str) -> bool {
 pub fn validate_condition(input: &str) -> Result<()> {
     evaluate_with(
         input,
-        |name| known_context_name(name).then(String::new),
+        |name| known_context_name(name).then_some(Value::Unknown),
         Some(Status::Job(JobStatus::NOTHING_NEEDED)),
     )
     .map(|_| ())
@@ -230,7 +491,7 @@ pub fn validate_condition(input: &str) -> Result<()> {
 pub fn validate_job_condition(input: &str) -> Result<()> {
     evaluate_with(
         input,
-        |name| (known_context_name(name) || needs_key(name)).then(String::new),
+        |name| (known_context_name(name) || needs_key(name)).then_some(Value::Unknown),
         Some(Status::Job(JobStatus::default())),
     )?;
     let tokens = tokenize(unwrap_expression(input)?)?;
@@ -283,11 +544,41 @@ pub fn runs_after_failure(input: &str) -> bool {
 /// comparison this cannot tell the types of counts as one that differs. A line
 /// too many costs a glance at the log, and one too few a deploy nobody expected.
 pub fn answered_otherwise_before(input: &str) -> Vec<&'static str> {
+    match differences(input) {
+        Some(found) => found.into_iter().collect(),
+        None => vec!["it may be read in another way"],
+    }
+}
+
+/// Whether a runner below [`crate::ci_steps::BUILT_IN_CONDITIONS_PROTOCOL`] can
+/// read the `if:` of a step at all: it knows no number, no `null`, no `<`, no
+/// filter, no index and no function but `contains()`, `startsWith()`,
+/// `endsWith()` and those of the status, and a step with another fails.
+pub fn readable_before(input: &str) -> bool {
+    differences(input).is_some()
+}
+
+/// The names a condition reads, outside its quoted strings.
+pub fn names(input: &str) -> Vec<String> {
+    let tokens = unwrap_expression(input)
+        .and_then(tokenize)
+        .unwrap_or_default();
+    tokens
+        .into_iter()
+        .filter_map(|token| match token {
+            Token::Ident(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `None` for a condition in a language older runners do not know.
+fn differences(input: &str) -> Option<std::collections::BTreeSet<&'static str>> {
     // Neither asks an absent one, and one that is no condition stops the job on
     // either.
     let tokens = unwrap_expression(input).and_then(tokenize);
     let Some(tokens) = tokens.ok().filter(|tokens| tokens[..] != [Token::End]) else {
-        return Vec::new();
+        return Some(Default::default());
     };
     let mut reader = Differences {
         tokens: &tokens,
@@ -295,10 +586,8 @@ pub fn answered_otherwise_before(input: &str) -> Vec<&'static str> {
         depth: 0,
         found: Default::default(),
     };
-    if reader.either().is_none() || reader.peek() != &Token::End {
-        return vec!["it may be read in another way"];
-    }
-    reader.found.into_iter().collect()
+    reader.either()?;
+    (reader.peek() == &Token::End).then_some(reader.found)
 }
 
 /// What a part of a condition may be, and what it says where that is known.
@@ -391,6 +680,7 @@ impl<'a> Differences<'a> {
                 .either()
                 .filter(|_| matches!(self.take(), Token::RParen)),
             Token::Ident(name) if self.peek() == &Token::LParen => self.function(name),
+            Token::Ident(name) if is_filter(name) => None,
             Token::Ident(name) => {
                 let of_the_matrix = name.starts_with("matrix.");
                 if of_the_matrix {
@@ -449,7 +739,15 @@ fn needs_key(name: &str) -> bool {
             crate::ci_steps::RuntimeKey::NeedsOutput { .. }
                 | crate::ci_steps::RuntimeKey::NeedsResult(_)
         )
-    )
+    ) || (name.starts_with("needs.") && is_filter(name))
+}
+
+/// Whether `name` is a filter over what steps or jobs left: `needs.*.result`,
+/// `steps.*.outcome`, `steps.a.outputs.*` — a [`crate::ci_steps::RuntimeKey`]
+/// with a `*` for a name of it. It gives the list of what it matches.
+pub fn is_filter(name: &str) -> bool {
+    name.split('.').any(|part| part == "*")
+        && crate::ci_steps::RuntimeKey::parse(&name.replace('*', "any")).is_some()
 }
 
 /// [`validate_condition`] for a step: the status functions are accepted too,
@@ -461,23 +759,58 @@ pub fn validate_step_condition(input: &str) -> Result<()> {
     evaluate_with(
         input,
         |name| {
-            (known_context_name(name) || crate::ci_steps::RuntimeKey::parse(name).is_some())
-                .then(String::new)
+            (known_context_name(name)
+                || crate::ci_steps::RuntimeKey::parse(name).is_some()
+                || is_filter(name))
+            .then_some(Value::Unknown)
         },
         Some(Status::Step(StepStatus::default())),
     )
     .map(|_| ())
 }
 
-fn lookup(context: &HashMap<String, String>, name: &str) -> Option<String> {
-    context.get(name).cloned().or_else(|| {
+fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
+    if is_filter(name) {
+        return Some(filtered(context, name));
+    }
+    let of_a_matrix = name.strip_prefix("matrix.");
+    let of_a_run = crate::ci_steps::RuntimeKey::parse(name).is_some();
+    let found = context.get_key_value(name).or_else(|| {
+        // Only these are told apart without their case; a variable is not.
+        (of_a_matrix.is_some() || of_a_run)
+            .then(|| context.iter().find(|(key, _)| same_name(key, name)))
+            .flatten()
+    });
+    match (found, of_a_matrix) {
+        (Some((key, value)), Some(_)) => {
+            let kind = context.get(&matrix_type_entry(&key["matrix.".len()..]));
+            Some(matrix_value(value, kind.map(String::as_str)))
+        }
+        (Some((_, value)), None) => Some(Value::String(value.clone())),
         // An output nobody wrote, or the result of a step that never ran, is
         // the empty string on GitHub too.
-        (name.starts_with("env.")
-            || name.starts_with("matrix.")
-            || crate::ci_steps::RuntimeKey::parse(name).is_some())
-        .then(String::new)
-    })
+        (None, _) => (name.starts_with("env.") || of_a_matrix.is_some() || of_a_run)
+            .then(|| Value::String(String::new())),
+    }
+}
+
+/// What the filter `name` matches, in the order of the names.
+fn filtered(context: &HashMap<String, String>, name: &str) -> Value {
+    let matches = |key: &str| {
+        let (mut parts, mut wanted) = (key.split('.'), name.split('.'));
+        loop {
+            match (parts.next(), wanted.next()) {
+                (None, None) => return true,
+                (Some(part), Some(wanted)) if wanted == "*" || same_name(part, wanted) => {}
+                _ => return false,
+            }
+        }
+    };
+    let found = context
+        .iter()
+        .filter(|(key, _)| matches(key))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    Value::Filtered(found.into_values().cloned().map(Value::String).collect())
 }
 
 /// The value an expression evaluates to, as text — `${{ a && b || '' }}`
@@ -485,22 +818,9 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<String> {
 /// may be read; any other is an error, so a caller can tell an expression it
 /// cannot answer from one whose answer is empty.
 pub fn evaluate_text(input: &str, context: &HashMap<String, String>) -> Result<String> {
-    let expression = unwrap_expression(input)?;
-    let tokens = tokenize(expression)?;
-    let resolver = |name: &str| context.get(name).cloned();
-    let mut parser = Parser {
-        tokens,
-        position: 0,
-        resolver: &resolver,
-        depth: 0,
-        status: None,
-        named_status: false,
-    };
-    let result = parser.parse_or()?;
-    if parser.peek() != &Token::End {
-        bail!("unexpected token after expression");
-    }
-    Ok(result.text())
+    let resolver = |name: &str| context.get(name).cloned().map(Value::String);
+    let (value, _) = evaluate(input, &resolver, None)?;
+    Ok(value.text())
 }
 
 /// Evaluate a condition that waits for no job: that of a job that needs none,
@@ -568,27 +888,38 @@ struct Outcome {
 
 fn evaluate_with(
     input: &str,
-    resolver: impl Fn(&str) -> Option<String>,
+    resolver: impl Fn(&str) -> Option<Value>,
     status: Option<Status>,
 ) -> Result<Outcome> {
-    let expression = unwrap_expression(input)?;
-    let tokens = tokenize(expression)?;
+    let (value, named_status) = evaluate(input, &resolver, status)?;
+    Ok(Outcome {
+        value: value.truthy(),
+        named_status,
+    })
+}
+
+/// The value of an expression, and whether it called a status function.
+fn evaluate(
+    input: &str,
+    resolver: &impl Fn(&str) -> Option<Value>,
+    status: Option<Status>,
+) -> Result<(Value, bool)> {
     let mut parser = Parser {
-        tokens,
+        tokens: tokenize(unwrap_expression(input)?)?,
         position: 0,
-        resolver: &resolver,
+        resolver,
         depth: 0,
+        skipping: false,
         status,
         named_status: false,
+        may_make: MAX_MADE_BYTES,
+        may_read: MAX_READ_BYTES,
     };
-    let result = parser.parse_or()?;
+    let value = parser.parse_or()?;
     if parser.peek() != &Token::End {
         bail!("unexpected token after condition expression");
     }
-    Ok(Outcome {
-        value: result.truthy(),
-        named_status: parser.named_status,
-    })
+    Ok((value, parser.named_status))
 }
 
 fn unwrap_expression(input: &str) -> Result<&str> {
@@ -602,8 +933,56 @@ fn unwrap_expression(input: &str) -> Result<&str> {
     Ok(value)
 }
 
+/// `expression` with every index that spells a name — `github['sha']`,
+/// `needs[*].result` — written with a dot, the way everything that looks for
+/// the names of a condition reads them. Text in quotes is left alone, and so is
+/// an index that is no name.
+pub fn dotted(expression: &str) -> std::borrow::Cow<'_, str> {
+    if !expression.contains('[') {
+        return expression.into();
+    }
+    let mut out = String::with_capacity(expression.len());
+    let mut rest = expression;
+    let mut quote = None;
+    while let Some(ch) = rest.chars().next() {
+        if ch == '[' && quote.is_none() {
+            // No further than to the next `[`: no name has one.
+            let end = rest[1..].find(['[', ']']).map(|end| end + 1);
+            let end = end.filter(|end| rest[*end..].starts_with(']'));
+            let spelled = end.and_then(|end| {
+                let (inside, after) = (rest[1..end].trim(), &rest[end + 1..]);
+                let name = inside
+                    .strip_prefix('\'')
+                    .and_then(|inside| inside.strip_suffix('\''))
+                    .filter(|name| crate::ci_steps::valid_runtime_name(name));
+                Some((name.or((inside == "*").then_some("*"))?, after))
+            });
+            if let Some((name, after)) = spelled {
+                out.truncate(out.trim_end().len());
+                out.push('.');
+                out.push_str(name);
+                rest = after;
+                continue;
+            }
+        }
+        match quote {
+            Some(open) if open == ch => quote = None,
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            _ => {}
+        }
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out.into()
+}
+
+/// Where a number or a name ends.
+fn is_boundary(ch: char) -> bool {
+    ch.is_whitespace() || "()[],!=<>&|".contains(ch)
+}
+
 fn tokenize(input: &str) -> Result<Vec<Token>> {
-    let chars: Vec<char> = input.chars().collect();
+    let chars: Vec<char> = dotted(input).chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
@@ -620,6 +999,24 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
             ',' => {
                 out.push(Token::Comma);
                 i += 1;
+            }
+            '[' => {
+                out.push(Token::LBracket);
+                i += 1;
+            }
+            ']' => {
+                out.push(Token::RBracket);
+                i += 1;
+            }
+            '<' | '>' => {
+                let or_equal = chars.get(i + 1) == Some(&'=');
+                out.push(match (chars[i], or_equal) {
+                    ('<', false) => Token::Lt,
+                    ('<', true) => Token::Le,
+                    (_, false) => Token::Gt,
+                    (_, true) => Token::Ge,
+                });
+                i += if or_equal { 2 } else { 1 };
             }
             '!' if chars.get(i + 1) == Some(&'=') => {
                 out.push(Token::Ne);
@@ -670,14 +1067,39 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                 }
                 out.push(Token::String(value));
             }
-            ch if ch.is_ascii_alphanumeric() || ch == '_' => {
+            // A property of what a function or an index gave.
+            '.' if matches!(out.last(), Some(Token::RParen | Token::RBracket)) => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric()
+                        || matches!(chars[i], '_' | '.' | '-' | '*'))
+                {
+                    i += 1;
+                }
+                out.push(Token::Path(chars[start..i].iter().collect()));
+            }
+            ch if ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.') => {
+                let start = i;
+                while i < chars.len() && !is_boundary(chars[i]) {
+                    i += 1;
+                }
+                let spelled: String = chars[start..i].iter().collect();
+                let number = read_number(&spelled);
+                if number.is_nan() {
+                    bail!("'{spelled}' in a condition is no number");
+                }
+                out.push(Token::Number(number));
+            }
+            ch if ch.is_ascii_alphabetic() || ch == '_' => {
                 let start = i;
                 i += 1;
                 // `-` belongs to a name after its first character:
                 // `steps.my-step.outputs.my-value` is one property path, and
                 // this language has no subtraction for it to be mistaken for.
                 while i < chars.len()
-                    && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '.' | '-'))
+                    && (chars[i].is_ascii_alphanumeric()
+                        || matches!(chars[i], '_' | '.' | '-')
+                        || (chars[i] == '*' && chars[i - 1] == '.'))
                 {
                     i += 1;
                 }
@@ -685,6 +1107,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                 match ident.as_str() {
                     "true" => out.push(Token::Bool(true)),
                     "false" => out.push(Token::Bool(false)),
+                    "null" => out.push(Token::Null),
+                    "NaN" => out.push(Token::Number(f64::NAN)),
+                    "Infinity" => out.push(Token::Number(f64::INFINITY)),
                     _ => out.push(Token::Ident(ident)),
                 }
             }
@@ -704,17 +1129,64 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
 /// in an `if:` was a one-push crash. Real conditions nest a handful of levels.
 const MAX_NESTING: usize = 64;
 
+/// How many words and signs a condition may have. GitHub takes 21000
+/// characters; what is in quotes does not count here, for the value of a
+/// `vars.*` may be written in there.
+const MAX_TOKENS: usize = 21_000;
+
+/// How much text the `format()` and `join()` of one expression may make
+/// together, which is what GitHub gives an expression. `format('{0}{0}', …)` in
+/// itself doubles with every level, and [`MAX_NESTING`] of them are more than
+/// there is memory.
+const MAX_MADE_BYTES: usize = 1024 * 1024;
+
+/// How much the names of one expression may read together: an output may be a
+/// megabyte, and be read by every word of a long condition.
+const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
+
+/// Takes `bytes` off what is `left` of a limit before they are written.
+fn spend(left: &mut usize, bytes: usize, what: &str) -> Result<()> {
+    match left.checked_sub(bytes) {
+        Some(rest) => *left = rest,
+        None => bail!("one expression may {what}"),
+    }
+    Ok(())
+}
+
+fn spend_made(left: &mut usize, bytes: usize) -> Result<()> {
+    spend(
+        left,
+        bytes,
+        "make at most 1 MiB of text with format() and join()",
+    )
+}
+
+/// The start of a text, for a message: the whole may be a megabyte.
+fn shown(text: &str) -> String {
+    let mut start: String = text.chars().take(100).collect();
+    if start.len() < text.len() {
+        start.push('…');
+    }
+    start
+}
+
 struct Parser<'a, F> {
     tokens: Vec<Token>,
     position: usize,
     resolver: &'a F,
     depth: usize,
+    /// The part being read has no say — what is behind a true `||`, say — and
+    /// what is wrong with its values is nobody's mistake.
+    skipping: bool,
     /// `Some` for a step condition and for that of a job that lists `needs:`,
     /// whose status functions have an answer.
     status: Option<Status>,
     named_status: bool,
+    /// What is left of [`MAX_MADE_BYTES`] and of [`MAX_READ_BYTES`].
+    may_make: usize,
+    may_read: usize,
 }
-impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
+impl<'a, F: Fn(&str) -> Option<Value>> Parser<'a, F> {
     /// Run `step` one nesting level deeper, refusing past [`MAX_NESTING`].
     fn nested(&mut self, step: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         if self.depth >= MAX_NESTING {
@@ -733,14 +1205,31 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
         self.position += 1;
         token
     }
+    /// Read `step` for its grammar alone when `skip` says its value has no say.
+    fn unless(
+        &mut self,
+        skip: bool,
+        step: impl FnOnce(&mut Self) -> Result<Value>,
+    ) -> Result<Value> {
+        let outer = self.skipping;
+        self.skipping |= skip;
+        let value = step(self);
+        self.skipping = outer;
+        value
+    }
     fn parse_or(&mut self) -> Result<Value> {
         let mut left = self.parse_and()?;
         while self.peek() == &Token::Or {
             self.take();
-            let right = self.parse_and()?;
+            let known = left.known();
+            let right = self.unless(known == Some(true), Self::parse_and)?;
             // The operand, not a boolean, as on GitHub: `a || 'default'`
             // is a value. Truthiness — all a condition reads — is the same.
-            left = if left.truthy() { left } else { right };
+            left = match known {
+                Some(true) => left,
+                Some(false) => right,
+                None => Value::Unknown,
+            };
         }
         Ok(left)
     }
@@ -748,39 +1237,102 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
         let mut left = self.parse_equality()?;
         while self.peek() == &Token::And {
             self.take();
-            let right = self.parse_equality()?;
-            left = if left.truthy() { right } else { left };
+            let known = left.known();
+            let right = self.unless(known == Some(false), Self::parse_equality)?;
+            left = match known {
+                Some(true) => right,
+                Some(false) => left,
+                None => Value::Unknown,
+            };
         }
         Ok(left)
     }
     fn parse_equality(&mut self) -> Result<Value> {
-        let left = self.parse_unary()?;
-        match self.peek() {
-            Token::Eq => {
-                self.take();
-                let right = self.parse_unary()?;
-                Ok(Value::Bool(same(&left, &right)))
-            }
-            Token::Ne => {
-                self.take();
-                let right = self.parse_unary()?;
-                Ok(Value::Bool(!same(&left, &right)))
-            }
-            _ => Ok(left),
+        let mut left = self.parse_order()?;
+        while matches!(self.peek(), Token::Eq | Token::Ne) {
+            let equal = self.take() == Token::Eq;
+            let right = self.parse_order()?;
+            left = compared(&left, &right, |left, right| same(left, right) == equal);
         }
+        Ok(left)
+    }
+    /// `<` and the rest bind closer than `==`, as on GitHub.
+    fn parse_order(&mut self) -> Result<Value> {
+        let mut left = self.parse_unary()?;
+        while matches!(self.peek(), Token::Lt | Token::Le | Token::Gt | Token::Ge) {
+            let operator = self.take();
+            let right = self.parse_unary()?;
+            left = compared(&left, &right, |left, right| {
+                order(left, right).is_some_and(|order| match operator {
+                    Token::Lt => order.is_lt(),
+                    Token::Le => order.is_le(),
+                    Token::Gt => order.is_gt(),
+                    _ => order.is_ge(),
+                })
+            });
+        }
+        Ok(left)
     }
     fn parse_unary(&mut self) -> Result<Value> {
+        if self.position >= MAX_TOKENS {
+            bail!("a condition may have at most {MAX_TOKENS} words and signs");
+        }
         if self.peek() == &Token::Not {
             self.take();
             let operand = self.nested(Self::parse_unary)?;
-            return Ok(Value::Bool(!operand.truthy()));
+            return Ok(operand
+                .known()
+                .map_or(Value::Unknown, |value| Value::Bool(!value)));
         }
-        self.parse_primary()
+        let value = self.parse_primary()?;
+        self.parse_members(value)
+    }
+    /// What follows a value: `[0]`, `.name`, `.*`. Behind a `*` each of them is
+    /// asked of every element, and an element without it is left out
+    /// ([`Value::Filtered`]).
+    fn parse_members(&mut self, mut value: Value) -> Result<Value> {
+        loop {
+            let indexes = match self.peek().clone() {
+                Token::LBracket => {
+                    self.take();
+                    let index = self.nested(Self::parse_or)?;
+                    if self.take() != Token::RBracket {
+                        bail!("condition is missing ']'");
+                    }
+                    vec![Some(index)]
+                }
+                Token::Path(path) => {
+                    self.take();
+                    path.split('.')
+                        .skip(1)
+                        .map(|part| match part {
+                            "*" => Ok(None),
+                            name if crate::ci_steps::valid_runtime_name(name) => {
+                                Ok(Some(Value::String(name.to_owned())))
+                            }
+                            _ => bail!("'{path}' in a condition is no property"),
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                }
+                _ => return Ok(value),
+            };
+            for index in indexes {
+                let unknown = value == Value::Unknown || index == Some(Value::Unknown);
+                let before = std::mem::replace(&mut value, Value::Unknown);
+                value = match &index {
+                    _ if unknown => Value::Unknown,
+                    None => Value::Filtered(before.members()),
+                    Some(index) => before.at(index).unwrap_or(Value::Null),
+                };
+            }
+        }
     }
     fn parse_primary(&mut self) -> Result<Value> {
         match self.take() {
             Token::Bool(value) => Ok(Value::Bool(value)),
             Token::String(value) => Ok(Value::String(value)),
+            Token::Number(value) => Ok(Value::Number(value)),
+            Token::Null => Ok(Value::Null),
             Token::LParen => {
                 let value = self.nested(Self::parse_or)?;
                 if self.take() != Token::RParen {
@@ -789,13 +1341,18 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
                 Ok(value)
             }
             Token::Ident(name) if self.peek() == &Token::LParen => self.parse_function(&name),
-            Token::Ident(name) => (self.resolver)(&name)
-                .map(if name.starts_with("matrix.") {
-                    Value::Untyped
-                } else {
-                    Value::String
-                })
-                .with_context(|| format!("unsupported or unavailable condition context '{name}'")),
+            Token::Ident(name) => {
+                let value = (self.resolver)(&name).with_context(|| {
+                    format!("unsupported or unavailable condition context '{name}'")
+                })?;
+                let bytes = match &value {
+                    Value::String(text) | Value::Untyped(text) => text.len(),
+                    Value::Filtered(items) => items.iter().map(|item| item.text().len()).sum(),
+                    _ => 0,
+                };
+                spend(&mut self.may_read, bytes, "read at most 16 MiB")?;
+                Ok(value)
+            }
             token => bail!("unexpected token in condition: {token:?}"),
         }
     }
@@ -827,24 +1384,194 @@ impl<'a, F: Fn(&str) -> Option<String>> Parser<'a, F> {
                 _ => true,
             }));
         }
-        if !matches!(lower.as_str(), "startswith" | "endswith" | "contains") {
-            bail!("unsupported condition function '{name}'");
+        if lower == "case" {
+            return self.parse_case();
         }
-        let left = self.nested(Self::parse_or)?;
-        if self.take() != Token::Comma {
-            bail!("{name}() requires two arguments");
+        // At least and at most how many arguments it takes.
+        let (least, most) = match lower.as_str() {
+            "startswith" | "endswith" | "contains" => (2, 2),
+            "format" => (1, usize::MAX),
+            "join" => (1, 2),
+            "fromjson" => (1, 1),
+            _ => bail!("unsupported condition function '{name}'"),
+        };
+        let mut arguments = Vec::new();
+        if self.peek() != &Token::RParen {
+            loop {
+                arguments.push(self.nested(Self::parse_or)?);
+                if self.peek() != &Token::Comma {
+                    break;
+                }
+                self.take();
+            }
         }
-        let right = self.nested(Self::parse_or)?;
-        if self.take() != Token::RParen {
-            bail!("{name}() requires two arguments");
+        if self.take() != Token::RParen || !(least..=most).contains(&arguments.len()) {
+            let takes = match (least, most) {
+                (2, _) => "two arguments",
+                (_, 1) => "one argument",
+                (_, 2) => "one or two arguments",
+                _ => "at least one argument",
+            };
+            bail!("{name}() requires {takes}");
         }
-        let (left, right) = (without_case(&left.text()), without_case(&right.text()));
-        Ok(Value::Bool(match lower.as_str() {
-            "startswith" => left.starts_with(&right),
-            "endswith" => left.ends_with(&right),
-            _ => left.contains(&right),
-        }))
+        if self.skipping {
+            return Ok(Value::Unknown);
+        }
+        if lower == "format" {
+            return format_text(&arguments, &mut self.may_make);
+        }
+        if arguments.contains(&Value::Unknown) {
+            return Ok(Value::Unknown);
+        }
+        let within = |left: &Value, right: &Value, holds: fn(&str, &str) -> bool| {
+            !left.is_collection()
+                && !right.is_collection()
+                && holds(&without_case(&left.text()), &without_case(&right.text()))
+        };
+        Ok(match (lower.as_str(), arguments.as_slice()) {
+            ("startswith", [text, start]) => {
+                Value::Bool(within(text, start, |text, start| text.starts_with(start)))
+            }
+            ("endswith", [text, end]) => {
+                Value::Bool(within(text, end, |text, end| text.ends_with(end)))
+            }
+            ("contains", [Value::List(items) | Value::Filtered(items), wanted]) => {
+                Value::Bool(is_one_of(wanted, items))
+            }
+            ("contains", [text, wanted]) => {
+                Value::Bool(within(text, wanted, |text, wanted| text.contains(wanted)))
+            }
+            ("join", [Value::List(items) | Value::Filtered(items), rest @ ..]) => {
+                let separator = match rest {
+                    [separator] if !separator.is_collection() => separator.text(),
+                    _ => ",".to_owned(),
+                };
+                let mut joined = String::new();
+                for (index, item) in items.iter().enumerate() {
+                    let item = item.text();
+                    let between = if index == 0 { "" } else { &separator };
+                    spend_made(&mut self.may_make, between.len() + item.len())?;
+                    joined.push_str(between);
+                    joined.push_str(&item);
+                }
+                Value::String(joined)
+            }
+            ("join", [Value::Object(_), ..]) => Value::String(String::new()),
+            ("join", [value, ..]) => Value::String(value.text()),
+            (_, [json, ..]) => {
+                let json = json.text();
+                if json.trim().is_empty() {
+                    bail!("fromJSON() was given an empty text");
+                }
+                let read = serde_json::from_str(&json);
+                Value::from_json(read.context("fromJSON() was given a text that is not JSON")?)
+            }
+            _ => bail!("unsupported condition function '{name}'"),
+        })
     }
+    /// `case(condition, value, …, otherwise)`: the value behind the first
+    /// condition that is true. A condition has to be a boolean, and what is
+    /// not chosen is not evaluated.
+    fn parse_case(&mut self) -> Result<Value> {
+        let mut chosen = None;
+        let mut pairs = 0;
+        loop {
+            let settled = chosen
+                .as_ref()
+                .is_some_and(|value| *value != Value::Unknown);
+            let argument = self.nested(|parser| parser.unless(settled, Self::parse_or))?;
+            match self.take() {
+                Token::RParen if pairs > 0 => return Ok(chosen.unwrap_or(argument)),
+                Token::Comma => {}
+                _ => bail!("case() requires pairs of a condition and a value, then a last value"),
+            }
+            pairs += 1;
+            let holds = match argument {
+                _ if self.skipping || settled => Some(false),
+                Value::Unknown => None,
+                Value::Bool(holds) => Some(holds),
+                _ => bail!("a condition of case() must be true or false"),
+            };
+            let skip = holds == Some(false);
+            let value = self.nested(|parser| parser.unless(skip, Self::parse_or))?;
+            if self.take() != Token::Comma {
+                bail!("case() requires pairs of a condition and a value, then a last value");
+            }
+            if !skip && chosen.is_none() {
+                chosen = Some(match holds {
+                    Some(_) => value,
+                    None => Value::Unknown,
+                });
+            }
+        }
+    }
+}
+
+/// `compare` of two values, or a value nobody knows of one nobody knows.
+fn compared(left: &Value, right: &Value, compare: impl Fn(&Value, &Value) -> bool) -> Value {
+    if *left == Value::Unknown || *right == Value::Unknown {
+        Value::Unknown
+    } else {
+        Value::Bool(compare(left, right))
+    }
+}
+
+/// `format('{0} of {1}', …)`: `{N}` is an argument, `{{` and `}}` are braces.
+///
+/// `left` is how much text it may still make: each part is taken off it before
+/// it is written.
+fn format_text(arguments: &[Value], left: &mut usize) -> Result<Value> {
+    let Some((template, arguments)) = arguments.split_first() else {
+        bail!("format() requires at least one argument");
+    };
+    if *template == Value::Unknown {
+        return Ok(Value::Unknown);
+    }
+    let template = template.text();
+    let mut out = String::new();
+    let mut write = |part: &str| -> Result<()> {
+        spend_made(left, part.len())?;
+        out.push_str(part);
+        Ok(())
+    };
+    let mut rest = template.as_str();
+    while let Some(at) = rest.find(['{', '}']) {
+        write(&rest[..at])?;
+        let brace = &rest[at..=at];
+        rest = &rest[at + 1..];
+        if let Some(after) = rest.strip_prefix(brace) {
+            write(brace)?;
+            rest = after;
+            continue;
+        }
+        let named = rest.split_once('}').filter(|(index, _)| {
+            brace == "{" && !index.is_empty() && index.bytes().all(|digit| digit.is_ascii_digit())
+        });
+        let Some((index, after)) = named else {
+            bail!(
+                "format() cannot read '{}': a brace of the text is written twice",
+                shown(&template)
+            );
+        };
+        let argument = index
+            .parse()
+            .ok()
+            .and_then(|index: usize| arguments.get(index));
+        let Some(argument) = argument else {
+            bail!(
+                "format() was given no argument for {{{}}} of '{}'",
+                shown(index),
+                shown(&template)
+            );
+        };
+        write(&argument.text())?;
+        rest = after;
+    }
+    write(rest)?;
+    if arguments.contains(&Value::Unknown) {
+        return Ok(Value::Unknown);
+    }
+    Ok(Value::String(out))
 }
 
 #[cfg(test)]
@@ -1227,7 +1954,13 @@ mod tests {
                 "contains(github.ref, 'v') == 'true'",
                 &[FUNCTIONS, BOOLEANS],
             ),
-            ("hashFiles('x') == ''", &[UNREAD]),
+            ("format('x') == ''", &[UNREAD]),
+            ("env.COUNT == 5", &[UNREAD]),
+            ("env.COUNT < 'x'", &[UNREAD]),
+            ("env.A != null", &[UNREAD]),
+            ("NaN", &[UNREAD]),
+            ("contains(needs.*.result, 'failure')", &[UNREAD]),
+            ("needs.*.result", &[UNREAD]),
             ("env.A == 'x' == true", &[UNREAD]),
             ("contains(env.A)", &[UNREAD]),
             ("(env.A", &[UNREAD]),
@@ -1246,6 +1979,7 @@ mod tests {
                 "{}: {found:?}",
                 &condition[..condition.len().min(60)]
             );
+            assert_eq!(readable_before(condition), expected != [UNREAD]);
         }
     }
 
@@ -1286,5 +2020,272 @@ mod tests {
         );
         assert_eq!(evaluate_text("''''", &context).unwrap(), "'");
         assert!(validate_condition("'it's'").is_err());
+    }
+
+    /// An expression of a few hundred bytes cannot ask for more memory or time
+    /// than the server has: whoever pushes a workflow has it evaluated there.
+    #[test]
+    fn what_an_expression_makes_and_reads_has_a_limit() {
+        let ten = "{0}".repeat(10);
+        let nested = |levels: usize| {
+            (0..levels).fold("'0123456789'".to_owned(), |inner, _| {
+                format!("format('{ten}', {inner})")
+            })
+        };
+        let long = "x".repeat(4096);
+        let items = vec!["1"; 600].join(",");
+        let half = format!("format('{}', '{long}')", "{0}".repeat(150));
+        let refused = [
+            nested(6),
+            format!("join(fromJSON('[{items}]'), '{long}')"),
+            format!("{half} == 'a' || {half} == 'a'"),
+            format!("true{}", " && true".repeat(11_000)),
+        ];
+        for condition in &refused {
+            for checked in [
+                validate_condition(condition),
+                validate_step_condition(condition),
+                evaluate_text(condition, &HashMap::new()).map(|_| ()),
+            ] {
+                let error = checked.expect_err(&condition[..40]);
+                let error = format!("{error:#}");
+                assert!(error.contains("at most"), "{error}");
+                assert!(error.len() < 400, "{}", error.len());
+            }
+        }
+        for condition in [
+            format!("{} != ''", nested(4)),
+            half.clone(),
+            format!("true || {}", nested(6)),
+            format!("true{}", " && true".repeat(1000)),
+        ] {
+            validate_condition(&condition).unwrap();
+        }
+
+        let big = "steps.a.outputs.big".to_owned();
+        let context = HashMap::from([(big.clone(), "y".repeat(1024 * 1024))]);
+        let read = |times: usize| {
+            let condition = vec![format!("{big} == 'x'"); times].join(" || ");
+            evaluate_step_condition(&condition, &context, StepStatus::default())
+        };
+        assert!(!read(10).unwrap());
+        assert!(format!("{:#}", read(20).unwrap_err()).contains("at most"));
+    }
+
+    /// card_f0006aad6f01: the values, the operators and the functions of
+    /// GitHub's expressions, each case checked against its documentation or the
+    /// runner's own evaluator.
+    #[test]
+    fn an_expression_reads_as_on_github() {
+        let context = HashMap::from(
+            [
+                ("github.ref_name", "main"),
+                ("github.sha", "abc"),
+                ("env.COUNT", "18"),
+                ("steps.build.outcome", "success"),
+                ("steps.test.outcome", "failure"),
+                ("steps.build.outputs.version", "18"),
+                ("steps.build.outputs.list", r#"["a", "B", 3]"#),
+                (
+                    "steps.build.outputs.tree",
+                    r#"{"a": {"b": [1, 2]}, "c": {"b": [3]}}"#,
+                ),
+                ("needs.a.result", "success"),
+                ("needs.b.result", "skipped"),
+                ("needs.a.outputs.version", "1"),
+                ("needs.b.outputs.version", "2"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned())),
+        );
+        let mut wrong = Vec::new();
+        for (condition, expected) in [
+            // Numbers, and what is cast to one.
+            ("1 < 2", true),
+            ("2 < 1", false),
+            ("2 <= 2 && 2 >= 2", true),
+            ("env.COUNT > 9", true),
+            ("steps.build.outputs.version == 18", true),
+            ("-1 < 0", true),
+            ("+1.5 == 1.50", true),
+            (".5 == 0.5", true),
+            ("1e3 == 1000", true),
+            ("0xff == 255 && 0o17 == 15", true),
+            ("0", false),
+            ("-0", false),
+            ("3", true),
+            ("true > false", true),
+            // A text is ordered as text, without its case.
+            ("'18' < '9'", true),
+            ("'a' < 'B'", true),
+            ("'b' >= 'B'", true),
+            // No order, and no equality, with what is no number.
+            ("'x' < 1", false),
+            ("'x' >= 1", false),
+            ("'x' == 1", false),
+            ("'x' != 1", true),
+            ("null == ''", true),
+            ("null == 0", true),
+            ("null == false", true),
+            ("null == 'null'", false),
+            ("null", false),
+            ("!null", true),
+            ("null == null && null < 1 && null > -1 && null <= 0", true),
+            ("null < null", false),
+            (
+                "'' == 0 && '' == false && '' < 1 && '' > -1 && '' <= 0",
+                true,
+            ),
+            ("' 42 ' == 42 && '0x10' == 16", true),
+            ("1e400 == Infinity && -Infinity < 0", true),
+            ("NaN == NaN || NaN < 1 || NaN > 1", false),
+            ("NaN != NaN && !NaN", true),
+            // `&&` before `||`, and either gives back an operand.
+            ("true || false && false", true),
+            ("('a' || 'b') == 'a' && ('' || 'b') == 'b'", true),
+            ("('a' && 'b') == 'b' && ('' && 'b') == ''", true),
+            ("(0 || 5) == 5 && (NaN || 'a') == 'a'", true),
+            // The left pair first, and an order before an equality.
+            ("1 == 1 == true", true),
+            ("3 == 3 == 3", false),
+            ("1 < 2 == true", true),
+            ("true == 1 < 2", true),
+            ("3 > 2 > 1", false),
+            // An index is a name.
+            ("github['ref_name'] == 'main'", true),
+            (
+                "github[ 'ref_name' ] == \"it's [\" || github['sha'] == 'abc'",
+                true,
+            ),
+            ("steps['build'].outputs['version'] == '18'", true),
+            ("'github[''sha'']' == 'github.sha'", false),
+            // An output and a step have one name in any case.
+            ("steps.build.outputs.VERSION == '18'", true),
+            ("steps.Build.outcome == 'success'", true),
+            // A filter is a list.
+            ("contains(needs.*.result, 'skipped')", true),
+            ("contains(needs.*.result, 'failure')", false),
+            ("contains(steps.*.outcome, 'failure')", true),
+            ("contains(steps[*].outcome, 'FAILURE')", true),
+            ("contains(needs.*.outputs.version, 2)", true),
+            ("contains(steps.build.outputs.*, '18')", true),
+            ("join(needs.*.result, '-') == 'success-skipped'", true),
+            ("join(needs.*.result) == 'success,skipped'", true),
+            ("needs.*.result", true),
+            ("needs.*.result == needs.*.result", false),
+            // Functions.
+            ("format('{0}-{1}', github.ref_name, 5) == 'main-5'", true),
+            ("format('{{{0}}}', 'x') == '{x}'", true),
+            ("format('{0}{0}', true) == 'truetrue'", true),
+            ("format('{0}', null) == ''", true),
+            ("format('{0}', 0.1) == '0.1'", true),
+            ("format('{0}', 1e20) == '1E+20'", true),
+            ("format('{0}', 0.00001) == '1E-05'", true),
+            ("format('{0}', 100000000000000) == '100000000000000'", true),
+            ("join('one', '-') == 'one'", true),
+            ("fromJSON('true') == true", true),
+            ("fromJSON('\"18\"') == '18'", true),
+            ("fromJSON(steps.build.outputs.version) > 9", true),
+            (
+                "contains(fromJSON('[\"push\", \"main\"]'), github.ref_name)",
+                true,
+            ),
+            ("contains(fromJSON(steps.build.outputs.list), 'b')", true),
+            ("contains(fromJSON(steps.build.outputs.list), '3')", true),
+            ("fromJSON(steps.build.outputs.list)[1] == 'b'", true),
+            ("fromJSON(steps.build.outputs.list)[9] == null", true),
+            ("fromJSON(steps.build.outputs.tree).A.b[1] == 2", true),
+            ("fromJSON(steps.build.outputs.tree)['a']['b'][0] == 1", true),
+            (
+                "join(fromJSON(steps.build.outputs.tree).*.b[0]) == '1,3'",
+                true,
+            ),
+            // An index behind a filter is asked of every element, and
+            // parentheses change nothing.
+            (
+                "join((fromJSON(steps.build.outputs.tree).*.b)[0]) == '1,3'",
+                true,
+            ),
+            ("join(needs.*.result[0]) == ''", true),
+            ("join((needs.*.result)[0]) == ''", true),
+            // The whole part of a number, and what is cast to one.
+            ("fromJSON(steps.build.outputs.list)[1.5] == 'b'", true),
+            ("fromJSON(steps.build.outputs.list)[''] == 'a'", true),
+            ("fromJSON(steps.build.outputs.list)[-1] == null", true),
+            (
+                "join(fromJSON(steps.build.outputs.tree).*.b.*) == '1,2,3'",
+                true,
+            ),
+            (
+                "fromJSON(steps.build.outputs.tree).nobody.nothing == ''",
+                true,
+            ),
+            (
+                "case(github.ref_name == 'dev', 1, github.ref_name == 'main', 2, 3) == 2",
+                true,
+            ),
+            ("case(false, 1, 3) == 3", true),
+            ("CASE(true, 'x', 3) == 'X'", true),
+            // What has no say is not evaluated.
+            ("true || fromJSON('') == 1", true),
+            ("false && fromJSON('')", false),
+            ("case(true, 1, fromJSON('')) == 1", true),
+            ("case(false, fromJSON(''), true, 2, 'x') == 2", true),
+        ] {
+            if let Err(error) = validate_step_condition(condition) {
+                wrong.push(format!("{condition}: {error:#}"));
+                continue;
+            }
+            match evaluate_condition(condition, &context) {
+                Ok(value) if value == expected => {}
+                other => wrong.push(format!("{condition}: {other:?}")),
+            }
+        }
+        // Never an answer: neither when the workflow is read, nor later.
+        for refused in [
+            "toJSON(github.ref)",
+            "hashFiles('**')",
+            "1x == 1",
+            "secrets.TOKEN == ''",
+            "-0x1 == -1",
+            "1 <",
+            "< 1",
+            "github[0]",
+            "github.*",
+            "matrix[env.COUNT] == 1",
+            "steps.*.nothing",
+            "needs['a b'].result == ''",
+            "fromJSON('x')",
+            "fromJSON('')",
+            "fromJSON()",
+            "format()",
+            "format('{1}', 'a')",
+            "format('{0', 'a')",
+            "format('0}', 'a')",
+            "format('{0:x}', 'a')",
+            "join()",
+            "join('a', 'b', 'c')",
+            "case(true, 1)",
+            "case(true, 1, false, 2)",
+            "case('x', 1, 2)",
+            "fromJSON('[1]')[0",
+        ] {
+            if validate_step_condition(refused).is_ok() {
+                wrong.push(format!("{refused} is accepted"));
+            }
+        }
+        // What only its value can spoil is found when there is one.
+        for spoiled in [
+            "fromJSON(env.NOBODY)",
+            "fromJSON(github.ref_name)",
+            "case(github.ref_name, 1, 2)",
+        ] {
+            if let Err(error) = validate_step_condition(spoiled) {
+                wrong.push(format!("{spoiled}: {error:#}"));
+            }
+            if let Ok(value) = evaluate_condition(spoiled, &context) {
+                wrong.push(format!("{spoiled} is {value}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

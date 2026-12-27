@@ -557,7 +557,7 @@ async fn a_failed_retry_keeps_the_previous_cache_archive_downloadable() {
         .unwrap();
     assert_eq!(first.status(), 204, "the first upload must succeed");
 
-    // The row exists now, so the retry's `upsert_cache_entry` updates it — the
+    // The row exists now, so the retry's `replace_cache_entry` updates it — the
     // last step before the new archive would become the live one.
     let fault = fail_db_writes(&app.db, "ci_cache_entries", DbWrite::Update).await;
     let retry = client
@@ -994,6 +994,115 @@ async fn an_archive_the_embedded_runner_published_is_served_over_http() {
     assert_eq!(download.bytes().await.unwrap().as_ref(), bytes.as_slice());
 }
 
+/// card_b54639cac659: two jobs of a matrix save one key at the same time, and
+/// both have read what the row named before either changes it. Only one archive
+/// can stay, and no row and no journal entry would lead to another one.
+#[tokio::test]
+async fn saving_one_cache_twice_at_once_leaves_one_archive() {
+    use rg_db::entities::ci_cache_entry;
+    use sea_orm::TransactionTrait as _;
+
+    #[derive(Debug, PartialEq)]
+    enum Before {
+        Nothing,
+        AnArchive,
+        AnArchiveRetentionTakes,
+    }
+
+    let app = spawn_test_app_for_fault_sweep().await;
+    let (token, _) = register_full(&app.base, "cache-twice", "cache-twice@example.com").await;
+    let key = key_hash("one key");
+    for before in [
+        Before::Nothing,
+        Before::AnArchive,
+        Before::AnArchiveRetentionTakes,
+    ] {
+        let name = format!("{before:?}").to_lowercase();
+        let repo_id = create_private_repo(&app.base, &token, &name).await;
+        let directory = cache_dir(&app.repo_root, repo_id);
+        std::fs::create_dir_all(&directory).unwrap();
+        let save = |bytes: &'static [u8]| {
+            let (db, root, key) = (app.db.clone(), app.repo_root.clone(), key.clone());
+            let mut spool = rg_core::ci_cache::spool_in(&directory).unwrap();
+            std::io::Write::write_all(&mut spool, bytes).unwrap();
+            async move {
+                rg_core::ci_cache::publish_from_spool(
+                    &db,
+                    &root,
+                    repo_id,
+                    &key,
+                    spool.into_temp_path(),
+                    bytes.len() as i64,
+                    &hex::encode(Sha256::digest(bytes)),
+                    &rg_core::storage_quota::StorageLimits::default(),
+                )
+                .await
+            }
+        };
+        let archives = || {
+            leftover_cache_files(&directory)
+                .into_iter()
+                .filter(|name| name.starts_with(&key))
+                .collect::<Vec<_>>()
+        };
+        if before != Before::Nothing {
+            save(b"the one before").await.unwrap();
+        }
+        let at_first = archives().len();
+
+        // Nobody else can write a row for as long as this is open.
+        let writing = app.db.begin().await.unwrap();
+        writing
+            .execute_unprepared("UPDATE repositories SET description = 'busy'")
+            .await
+            .unwrap();
+        if before == Before::AnArchiveRetentionTakes {
+            let taken = ci_cache_entry::Entity::delete_many()
+                .filter(ci_cache_entry::Column::RepoId.eq(repo_id))
+                .exec(&writing)
+                .await
+                .unwrap();
+            assert_eq!(taken.rows_affected, 1);
+        }
+        let saves = [
+            tokio::spawn(save(b"one job's")),
+            tokio::spawn(save(b"the other's")),
+        ];
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while archives().len() < at_first + 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both archives are in place before a row is written");
+        writing.commit().await.unwrap();
+
+        let mut answers = Vec::new();
+        for save in saves {
+            answers.push(save.await.unwrap().expect("both saves succeed").file_path);
+        }
+        let row = rg_db::ops::ci_retention_ops::find_cache_entry(&app.db, repo_id, &key)
+            .await
+            .unwrap()
+            .expect("the key is saved");
+        let named = std::path::Path::new(&row.file_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(archives(), [named], "{before:?}: only the archive in use");
+        assert_eq!(
+            row.size,
+            std::fs::metadata(&row.file_path).unwrap().len() as i64
+        );
+        assert_eq!(
+            answers,
+            [row.file_path.clone(), row.file_path],
+            "{before:?}"
+        );
+    }
+}
+
 /// Publish one cache archive through the real upload route.
 ///
 /// Hands back the owner's token (the retention route is repo-admin only), the
@@ -1058,7 +1167,7 @@ async fn expire_cache(db: &rg_db::DatabaseConnection, repo_id: i64, cache_key: &
         .expect("cache entry to expire");
     let id = entry.id;
     let mut active: rg_db::entities::ci_cache_entry::ActiveModel = entry.into();
-    active.expires_at = Set(chrono::Utc::now() - chrono::Duration::days(1));
+    active.expires_at = Set((chrono::Utc::now() - chrono::Duration::days(1)).into());
     active.update(db).await.expect("expire cache entry");
     id
 }

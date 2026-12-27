@@ -11,8 +11,10 @@
   it opens, so a second factor enrolled a minute ago is asked for:
   - a password of its own, or an LDAP account's directory password, plus the
     second factor when one is enrolled;
-  - for an account whose password lives with its SSO provider, a sign-in
-    through that provider again, which leaves the page and comes back to it;
+  - for an account without a password here, a sign-in through any provider it
+    is linked to that is switched on, which leaves the page and comes back to
+    it. `auth_provider` does not name one: it is what the account was created
+    through, and that may be switched off or unlinked since;
   - a passkey, for anyone with one.
   On success the re-issued session is stored and the refused request is sent
   again; the page that made it never learns there was a prompt.
@@ -20,7 +22,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Modal from '#lib/components/Modal.svelte';
-  import { auth, setSudoPrompt, setToken, type Me } from '#lib/api/client.svelte';
+  import { auth, setSudoPrompt, setToken, type Me, type SsoLink } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { isPasskeySupported, passkeys } from '#lib/api/passkeys';
   import { createT } from '#lib/i18n';
 
@@ -28,6 +31,8 @@
 
   let open = $state(false);
   let me = $state<Me | null>(null);
+  // `null` until they are read, and for an account that confirms by password.
+  let providers = $state<SsoLink[] | null>(null);
   let password = $state('');
   let code = $state('');
   let useBackupCode = $state(false);
@@ -37,7 +42,6 @@
 
   const asksPassword = $derived(me !== null && (me.has_password !== false || me.auth_provider === 'ldap'));
   const needsSecondFactor = $derived(asksPassword && me?.mfa_enabled === true);
-  const provider = $derived(me && !asksPassword ? me.auth_provider : null);
   const canUsePasskey = isPasskeySupported();
 
   function reset() {
@@ -51,12 +55,16 @@
   async function prompt(): Promise<boolean> {
     reset();
     me = null;
+    providers = null;
     open = true;
     const result = new Promise<boolean>((resolve) => {
       settle = resolve;
     });
     try {
       me = await auth.me();
+      if (!asksPassword) {
+        providers = (await auth.listSsoLinks()).filter((link) => link.provider_enabled);
+      }
     } catch (err: any) {
       error = err?.message || t('account_security.sudo.failed');
     }
@@ -123,13 +131,13 @@
     }
   }
 
-  async function signInAgain() {
-    if (busy || !provider) return;
+  async function signInAgain(slug: string) {
+    if (busy) return;
     busy = true;
     error = '';
     try {
       const { authorize_url } = await auth.reauthenticateSso(
-        provider,
+        slug,
         `${window.location.pathname}${window.location.search}`,
       );
       // The page is left; whoever asked gets their original refusal, and the
@@ -197,11 +205,17 @@
             {busy ? t('account_security.sudo.confirming') : t('account_security.sudo.confirm')}
           </button>
         </form>
-      {:else if me && provider}
-        <p class="muted">{t('account_security.sudo.provider_description', { provider })}</p>
-        <button type="button" class="primary" disabled={busy} onclick={signInAgain}>
-          {t('account_security.sudo.sign_in_again', { provider })}
-        </button>
+      {:else if providers && providers.length > 0}
+        <p class="muted">
+          {t('account_security.sudo.provider_description', { provider: providers.map((link) => link.name).join(', ') })}
+        </p>
+        {#each providers as link (link.slug)}
+          <button type="button" class="primary" disabled={busy} onclick={() => signInAgain(link.slug)}>
+            {t('account_security.sudo.sign_in_again', { provider: link.name })}
+          </button>
+        {/each}
+      {:else if providers}
+        <p class="muted">{t('account_security.sudo.no_provider')}</p>
       {/if}
 
       {#if me && canUsePasskey}
@@ -211,7 +225,7 @@
       {/if}
 
       {#if error}
-        <p class="error" role="alert">{error}</p>
+        <ErrorBanner message={error} />
       {/if}
 
       <div class="actions">
@@ -249,7 +263,7 @@
 
   input {
     padding: 0.5rem 0.6rem;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     background: var(--bg-secondary);
     color: var(--text-primary);
@@ -261,16 +275,11 @@
     padding: 0;
     border: none;
     background: none;
-    color: var(--accent, #58a6ff);
+    color: var(--accent);
     font-size: 0.85rem;
     cursor: pointer;
   }
 
-  .error {
-    margin: 0;
-    color: var(--red, #f85149);
-    font-size: 0.9rem;
-  }
 
   .actions {
     display: flex;
@@ -288,8 +297,8 @@
   }
 
   .primary {
-    background: var(--accent, #238636);
-    color: #fff;
+    background: var(--fill-accent);
+    color: var(--on-fill);
     border-color: transparent;
   }
 

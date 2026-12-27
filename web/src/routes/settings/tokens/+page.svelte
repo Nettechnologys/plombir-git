@@ -7,6 +7,7 @@
   import { createT, formatDate as formatLocaleDate } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -162,11 +163,11 @@
   </header>
 
   {#if error}
-    <div class="error-box">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if success}
-    <div class="success-box">{success}</div>
+    <div class="success-banner" role="status">{success}</div>
   {/if}
 
   {#if newToken}
@@ -307,8 +308,6 @@
   }
 
   .token-created,
-  .error-box,
-  .success-box,
   .empty-state {
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -322,16 +321,6 @@
     gap: 12px;
     align-items: center;
     background: var(--bg-secondary);
-  }
-
-  .error-box {
-    color: var(--red);
-    background: color-mix(in srgb, var(--red) 10%, transparent);
-  }
-
-  .success-box {
-    color: var(--green);
-    background: color-mix(in srgb, var(--green) 10%, transparent);
   }
 
   .table-wrap {

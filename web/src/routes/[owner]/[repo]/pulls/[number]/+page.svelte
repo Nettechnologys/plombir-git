@@ -14,6 +14,7 @@
   import { getUser } from '#lib/stores/auth.svelte';
   import { canModifyComment, isEdited } from '#lib/commentState';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { optionalSection, sectionOr } from '#lib/optionalSection';
   import { isHeadMoved } from '#lib/api/error';
@@ -729,12 +730,12 @@
   <RepoHeader {owner} {repo} activeTab="pulls" starsCount={0} />
 
   {#if error}
-    <div class="error-banner" class:head-moved={headMoved} role="alert">
+    <ErrorBanner class={headMoved ? 'head-moved' : ''}>
       {error}
       {#if headMoved}
-        <button class="btn-link" onclick={reloadPR} disabled={loading}>{t('pulls.head_moved_reload')}</button>
+        <button class="btn btn-sm btn-outline" onclick={reloadPR} disabled={loading}>{t('pulls.head_moved_reload')}</button>
       {/if}
-    </div>
+    </ErrorBanner>
   {/if}
 
   {#if loading}
@@ -1246,7 +1247,7 @@
     {#if editingCommentId === comment.id}
       <textarea class="comment-edit-input" bind:value={editDraft} rows="3" disabled={editBusy} aria-label={t('comments.edit_label')}></textarea>
       {#if editError}
-        <div class="error-banner comment-edit-error" role="alert">{editError}</div>
+        <ErrorBanner class="comment-edit-error" message={editError} />
       {/if}
       <div class="comment-edit-actions">
         <button class="btn-primary save-comment-edit" onclick={() => saveEdit(comment)} disabled={editBusy || !editDraft.trim()}>
@@ -1275,7 +1276,7 @@
     <h2 id="delete-review-comment-title">{t('comments.delete_title')}</h2>
     <p>{t('comments.delete_confirm')}</p>
     {#if commentDeleteError}
-      <div class="error-banner comment-delete-error" role="alert">{commentDeleteError}</div>
+      <ErrorBanner class="comment-delete-error" message={commentDeleteError} />
     {/if}
     <div class="comment-edit-actions">
       <button class="btn-danger confirm-delete-comment" onclick={confirmDeleteComment} disabled={commentDeleteBusy}>
@@ -1291,7 +1292,7 @@
     <h2 id="delete-pr-title">{t('pulls.delete.confirm_title', { number: pr.number })}</h2>
     <p>{t('pulls.delete.confirm_body')}</p>
     {#if prDeleteError}
-      <div class="error-banner pr-delete-error" role="alert">{prDeleteError}</div>
+      <ErrorBanner class="pr-delete-error" message={prDeleteError} />
     {/if}
     <div class="comment-edit-actions">
       <button class="btn-danger confirm-delete-pr" onclick={confirmDeletePr} disabled={prDeleteBusy}>
@@ -1307,7 +1308,7 @@
   .pr-danger {
     margin-top: 32px;
     padding: 16px;
-    border: 1px solid var(--red, #f85149);
+    border: 1px solid var(--red);
     border-radius: var(--radius);
   }
   .pr-danger h2 { font-size: 16px; margin: 0 0 8px; }
@@ -1319,7 +1320,7 @@
     flex-wrap: wrap;
     margin-bottom: 16px;
     padding: 8px 12px;
-    border: 1px solid var(--yellow, var(--border));
+    border: 1px solid var(--yellow);
     border-radius: var(--radius);
     background: var(--bg-secondary);
     font-size: 13px;
@@ -1345,9 +1346,9 @@
     font-size: 12px;
     font-weight: 600;
   }
-  .state-badge.open { background: rgba(63, 185, 80, 0.15); color: var(--green); }
-  .state-badge.closed { background: rgba(248, 81, 73, 0.15); color: var(--red); }
-  .state-badge.merged { background: rgba(188, 140, 255, 0.15); color: var(--purple); }
+  .state-badge.open { background: var(--success-bg); color: var(--success-text); }
+  .state-badge.closed { background: var(--danger-bg); color: var(--danger-text); }
+  .state-badge.merged { background: var(--purple-bg); color: var(--purple-text); }
   .draft-badge { padding: 2px 8px; border: 1px solid var(--border); border-radius: 12px; color: var(--text-secondary); font-size: 12px; font-weight: 600; }
   .btn-link { padding: 0; border: none; background: none; color: var(--accent); cursor: pointer; }
 
@@ -1426,17 +1427,17 @@
   .auto-merge-pending > div { display: flex; flex-direction: column; gap: 4px; }
   .auto-merge-pending small { color: var(--text-secondary); }
   .queue-summary { display: flex; flex-direction: column; gap: 4px; margin: -8px 0 16px; padding: 10px 16px; border: 1px solid var(--border); border-radius: var(--radius); color: var(--text-secondary); font-size: 12px; }
-  .merge-unfinished { margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning, var(--border)); border-radius: var(--radius); background: var(--bg-tertiary); }
+  .merge-unfinished { margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning); border-radius: var(--radius); background: var(--bg-tertiary); }
   .merge-unfinished p { margin: 8px 0; color: var(--text-secondary); }
-  .changes-not-loaded { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning, var(--border)); border-radius: var(--radius); background: var(--bg-tertiary); }
-  .ci-held { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning, var(--border)); border-radius: var(--radius); background: var(--bg-tertiary); }
+  .changes-not-loaded { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning); border-radius: var(--radius); background: var(--bg-tertiary); }
+  .ci-held { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 16px 0; padding: 12px 16px; border: 1px solid var(--warning); border-radius: var(--radius); background: var(--bg-tertiary); }
   .ci-held > div { display: flex; flex-direction: column; gap: 4px; }
   .ci-held span { color: var(--text-secondary); font-size: 12px; }
   .ci-reapproval { margin: 16px 0; }
   .ci-reapproval p { color: var(--text-secondary); font-size: 13px; margin-bottom: 8px; }
   .ci-reapprove { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .thread { margin-top: 12px; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); }
-  .thread.resolved { opacity: 0.72; }
+  .thread.resolved { background: var(--bg-secondary); color: var(--text-secondary); }
   .thread header, .thread footer { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; background: var(--bg-tertiary); font-size: 12px; }
   .thread-comment { padding: 12px; white-space: pre-wrap; }
   .thread-comment.reply { margin-left: 24px; border-top: 1px solid var(--border); }
@@ -1449,7 +1450,7 @@
   .delete-head-option { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 13px; }
   .delete-head-option input { width: auto; }
   .head-branch-outcome { padding: 8px 12px; margin: 12px 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-secondary); font-size: 13px; }
-  .head-branch-outcome.kept { border-color: var(--yellow, var(--border)); }
+  .head-branch-outcome.kept { border-color: var(--yellow); }
 
   .merge-select {
     padding: 6px 10px;
@@ -1458,15 +1459,15 @@
 
   .btn-merge {
     padding: 6px 16px;
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
     border: none;
     border-radius: var(--radius);
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
   }
-  .btn-merge:hover { background: var(--green); }
+  .btn-merge:hover { background: var(--fill-green-hover); }
   .btn-merge:disabled { opacity: 0.5; }
 
   .diff-view {
@@ -1490,21 +1491,21 @@
     line-height: 22px;
     background: var(--bg-primary);
   }
-  .diff-line.addition { background: rgba(63, 185, 80, 0.12); }
-  .diff-line.deletion { background: rgba(248, 81, 73, 0.12); }
-  .diff-line.meta { background: rgba(88, 166, 255, 0.09); color: var(--text-secondary); }
+  .diff-line.addition { background: var(--success-bg); }
+  .diff-line.deletion { background: var(--danger-bg); }
+  .diff-line.meta { background: var(--accent-weak); color: var(--text-secondary); }
   .diff-line > code { padding: 0 10px; white-space: pre; border-left: 1px solid var(--border); }
   .line-number { padding: 0 6px; color: var(--text-secondary); text-align: right; user-select: none; border-left: 1px solid var(--border); }
   .comment-gutter { display: flex; align-items: center; justify-content: center; }
   .comment-gutter button { width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: transparent; cursor: pointer; }
-  .diff-line:hover .comment-gutter button { color: #fff; background: var(--accent); }
+  .diff-line:hover .comment-gutter button { color: var(--on-fill); background: var(--fill-accent-hover); }
   .inline-comment-form, .inline-thread { margin: 8px 12px 8px 124px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-secondary); }
   .inline-comment-form textarea { margin-bottom: 8px; }
   .inline-comment-form > div { display: flex; gap: 8px; }
-  .inline-thread.resolved { opacity: .72; }
+  .inline-thread.resolved { background: var(--bg-tertiary); color: var(--text-secondary); }
   .inline-reply { margin: 8px 0 8px 16px; padding-top: 8px; border-top: 1px solid var(--border); }
   .suggestion-toggle { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 13px; }
-  .suggestion-batch-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; padding: 12px 16px; border: 1px solid var(--accent); border-radius: var(--radius); background: rgba(88, 166, 255, 0.08); }
+  .suggestion-batch-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; padding: 12px 16px; border: 1px solid var(--accent); border-radius: var(--radius); background: var(--accent-weak); }
   .suggestion-select { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); }
   .timeline { margin-bottom: 16px; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius); }
   .timeline-event { display: grid; grid-template-columns: 14px 1fr; gap: 10px; padding: 10px 0; border-top: 1px solid var(--border); }
@@ -1528,7 +1529,7 @@
   .dismiss-form input { flex: 1; min-width: 180px; }
   .range-control { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; }
   .range-control input { width: 72px; }
-  .suggestion-block { display: flex; flex-direction: column; gap: 8px; margin: 8px 12px; padding: 10px; border: 1px solid var(--green-dim); border-radius: var(--radius); background: rgba(63, 185, 80, 0.08); }
+  .suggestion-block { display: flex; flex-direction: column; gap: 8px; margin: 8px 12px; padding: 10px; border: 1px solid var(--green-dim); border-radius: var(--radius); background: var(--success-bg); }
   .suggestion-block code { white-space: pre-wrap; }
   .suggestion-block button { align-self: flex-start; }
 
@@ -1565,20 +1566,20 @@
 
   .btn-primary {
     padding: 6px 16px;
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
     border: none;
     border-radius: var(--radius);
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
   }
-  .btn-primary:hover { background: var(--green); }
+  .btn-primary:hover { background: var(--fill-green-hover); }
   .btn-primary:disabled { opacity: 0.5; }
   .thread-comment-meta { display: flex; align-items: center; gap: 8px; margin-top: 4px; font-size: 12px; }
   .edited-marker { color: var(--text-muted); font-size: 12px; }
   .comment-author { margin-bottom: 4px; font-size: 13px; }
-  .comment-edit-input { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-primary); color: var(--text-primary); font-family: inherit; }
+  .comment-edit-input { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid var(--control-border); border-radius: var(--radius); background: var(--bg-primary); color: var(--text-primary); font-family: inherit; }
   .comment-edit-actions { display: flex; gap: 8px; margin-top: 8px; }
   .btn-link.danger { color: var(--red); }
 

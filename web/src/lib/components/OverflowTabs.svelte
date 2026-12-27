@@ -174,6 +174,7 @@
     line-height: 1.5;
     text-decoration: none;
     white-space: nowrap;
+    --focus-offset: -2px;
   }
 
   .tab:hover,
@@ -187,12 +188,6 @@
     color: var(--text-primary);
     font-weight: 600;
     border-bottom-color: var(--accent);
-  }
-
-  .tab:focus-visible,
-  .repo-tabs :global(.overflow-trigger:focus-visible) {
-    outline: 2px solid var(--accent);
-    outline-offset: -2px;
   }
 
   .repo-tabs :global(.dropdown-wrapper) { min-width: 0; max-width: 100%; }

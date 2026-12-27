@@ -1,6 +1,8 @@
 //! Subcommand handlers: `register` (one-shot registration) and `run` (register
 //! if needed, then poll-and-execute loop).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, Result};
 use rg_process::client_policy::{
     credential_server_transport, same_origin_redirect_policy, CredentialServerRefusal as Refusal,
@@ -8,10 +10,10 @@ use rg_process::client_policy::{
 };
 
 use crate::api::{
-    confirm_start, deregister_runner, download_workspace, finish_job, job_liveness, poll_job,
-    publish_artifact, register_runner, report_end, report_end_before_exit, report_step,
-    restore_cache, save_cache, send_heartbeat, stage_artifact, upload_log, ClaimedJob, JobEnd,
-    JobLiveness,
+    append_log_before_exit, confirm_start, deregister_runner, download_workspace, finish_job,
+    job_liveness, poll_job, publish_artifact, register_runner, report_end, report_end_before_exit,
+    report_step, restore_cache, save_cache, send_heartbeat, stage_artifact, upload_log, ClaimedJob,
+    JobEnd, JobLiveness,
 };
 use crate::config::{
     config_not_persisted_warning, load_config, resolve_auth_token, resolve_runner, save_config,
@@ -34,7 +36,7 @@ const RUNNER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 
 #[cfg(test)]
 mod shared_docker_daemon_tests {
-    use super::remove_job_container;
+    use super::{remove_job_container, CONTAINER_REMOVAL_TIMEOUT};
     use crate::executor::{job_container_name, run_job_docker};
     use std::time::Duration;
 
@@ -97,13 +99,13 @@ mod shared_docker_daemon_tests {
         .await
         .is_ok();
         let second_survived = if both_started {
-            remove_job_container(&first_name).await;
+            remove_job_container(&first_name, CONTAINER_REMOVAL_TIMEOUT).await;
             is_running(&second_name).await
         } else {
             false
         };
-        remove_job_container(&first_name).await;
-        remove_job_container(&second_name).await;
+        remove_job_container(&first_name, CONTAINER_REMOVAL_TIMEOUT).await;
+        remove_job_container(&second_name, CONTAINER_REMOVAL_TIMEOUT).await;
         let first_result = first.await.expect("first runner joins");
         let second_result = second.await.expect("second runner joins");
         assert!(both_started, "both same-id jobs must start on the shared daemon: {first_result:?}, {second_result:?}");
@@ -139,7 +141,7 @@ mod shared_docker_daemon_tests {
             None,
         )
         .await;
-        remove_job_container(&name).await;
+        remove_job_container(&name, CONTAINER_REMOVAL_TIMEOUT).await;
         assert_eq!(code, 0, "{log}");
         assert!(log.contains("zombies=0"), "{log}");
     }
@@ -676,6 +678,7 @@ struct HttpStepReporter<'a> {
 
 impl rg_process::ci_steps::StepReporter for HttpStepReporter<'_> {
     async fn started(&mut self, number: usize) {
+        self.held.begun();
         report_step(
             self.client,
             self.server,
@@ -711,50 +714,54 @@ impl rg_process::ci_steps::StepReporter for HttpStepReporter<'_> {
     }
 }
 
-/// Longest this runner waits on `docker rm`.
+/// Longest a runner that is stopping waits until its job's container is gone.
 ///
-/// Both callers are already on a clock — a job that has blown its timeout, or a
-/// process that has been told to stop and will be `SIGKILL`ed if it dawdles — so
-/// an unreachable Docker daemon must cost a bounded pause, not the whole
-/// remaining grace period.
-const CONTAINER_REMOVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// It will be `SIGKILL`ed if it dawdles, so a Docker daemon that does not answer
+/// must cost a bounded pause, not the whole remaining grace period.
+const CONTAINER_REMOVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
-/// Force-remove the container a job ran in.
+/// Longest a runner that goes on waits until the container of a job it stopped
+/// is gone, and with it the report that the job has ended.
 ///
-/// The Docker client is attached to it, but the container is still not this process's
-/// child: killing the docker *client* leaves the container running, so it has to
-/// be removed by name. Never fails the caller — there is nothing left to abort —
-/// but the failure is named, because what it leaves behind is a container that
-/// keeps holding CPU, memory and the job's workspace mount.
-async fn remove_job_container(container_name: &str) {
-    // The job's `services:` are named after its container and go with it; the
-    // same bound applies, and what it cannot reach in time the next job with
-    // services sweeps (`rg_process::ci_services::sweep_orphans`).
-    if tokio::time::timeout(
-        CONTAINER_REMOVAL_TIMEOUT,
-        rg_process::ci_services::remove_services_of(std::ffi::OsStr::new("docker"), container_name),
-    )
-    .await
-    .is_err()
-    {
-        tracing::warn!(
-            container_name,
-            "removing the job's services did not finish within {CONTAINER_REMOVAL_TIMEOUT:?}"
-        );
-    }
-    let removal = tokio::process::Command::new("docker")
-        .args(["rm", "-f", container_name])
-        .output();
-    match tokio::time::timeout(CONTAINER_REMOVAL_TIMEOUT, removal).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(container_name, %error, "failed to remove the job's docker container")
+/// As long as the server keeps the concurrency group of a canceled job for that
+/// report (`STOP_PATIENCE` in `rg_db::ops::pipeline_concurrency_ops`), and it
+/// starts later. So a report sent without a proof frees nothing any more; it only
+/// says that this runner may be given work.
+const CONTAINER_STOP_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Between two attempts to remove a container that is still there.
+const CONTAINER_REMOVAL_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Remove the container a job ran in and its services, and try again for as long
+/// as `patience` allows. Whether all of it is shown to be gone.
+///
+/// The Docker client is attached to the container, but the container is not this
+/// process's child: killing the docker *client* leaves it running, so it has to be
+/// removed by name. While the answer is `false` it may still be at work.
+async fn remove_job_container(container_name: &str, patience: std::time::Duration) -> bool {
+    let owner = [container_name.to_string()];
+    let removal = async {
+        while let Err(error) = rg_process::ci_services::remove_everything_of(
+            std::ffi::OsStr::new("docker"),
+            &owner,
+            &[],
+        )
+        .await
+        {
+            tracing::warn!(container_name, %error, "failed to remove the job's docker container");
+            tokio::time::sleep(CONTAINER_REMOVAL_RETRY).await;
         }
-        Err(_) => tracing::warn!(
-            container_name,
-            "`docker rm` did not answer within {CONTAINER_REMOVAL_TIMEOUT:?}; the job's container \
-             may still be running"
-        ),
+    };
+    match tokio::time::timeout(patience, removal).await {
+        Ok(()) => true,
+        Err(_) => {
+            tracing::warn!(
+                container_name,
+                "the job's docker container was not shown to be gone within {patience:?}; it may \
+                 still be running"
+            );
+            false
+        }
     }
 }
 
@@ -773,27 +780,51 @@ fn forget_live_container(slot: &LiveContainer) -> Option<String> {
         .take()
 }
 
+/// What the log of a job says that a stop of its runner interrupted.
+const INTERRUPTED_NOTICE: &str = "[plombir-git-runner] This job was ended: its runner was stopped \
+while the job ran. How far the job got is unknown, so it is not run again by itself.";
+
+/// How far this runner is with the job it holds.
+enum Progress {
+    /// It fetches the sources, the cache or the services. Nothing the job says
+    /// has run, so any runner may start it afresh.
+    Preparing,
+    /// Its script or its first step has begun, and how far it got is not known.
+    Begun,
+    Ended(JobEnd),
+}
+
 /// The job the poll loop is at: what the heartbeat beside it names, and what the
-/// stop path hands back or, once the job has ended, reports.
+/// stop path hands back, if nothing of it has run, or reports.
 #[derive(Default)]
-struct HeldJob(std::sync::Mutex<Option<(ClaimedJob, Option<JobEnd>)>>);
+struct HeldJob(std::sync::Mutex<Option<(ClaimedJob, Progress)>>);
 
 impl HeldJob {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<(ClaimedJob, Option<JobEnd>)>> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<(ClaimedJob, Progress)>> {
         self.0.lock().expect("the held-job slot is not poisoned")
     }
 
     fn take_on(&self, job: ClaimedJob) {
-        *self.slot() = Some((job, None));
+        *self.slot() = Some((job, Progress::Preparing));
+    }
+
+    /// The job's first command is about to run: from here on a stop does not hand
+    /// it back. Said ahead of that command, and again with every step.
+    fn begun(&self) {
+        if let Some((_, progress)) = &mut *self.slot() {
+            if matches!(progress, Progress::Preparing) {
+                *progress = Progress::Begun;
+            }
+        }
     }
 
     /// The job's own work is over and `end` is what became of it: from here on a
-    /// stop reports that, and does not hand the job back to be run again. Said as
-    /// soon as it is known, ahead of anything that waits on the server or on
-    /// Docker; said again, it replaces what was said before.
+    /// stop reports that. Said as soon as it is known, ahead of anything that
+    /// waits on the server or on Docker; said again, it replaces what was said
+    /// before.
     fn ended(&self, end: &JobEnd) {
-        if let Some((_, slot)) = &mut *self.slot() {
-            *slot = Some(end.clone());
+        if let Some((_, progress)) = &mut *self.slot() {
+            *progress = Progress::Ended(end.clone());
         }
     }
 
@@ -801,7 +832,7 @@ impl HeldJob {
         self.slot().as_ref().map(|(job, _)| *job)
     }
 
-    fn release(&self) -> Option<(ClaimedJob, Option<JobEnd>)> {
+    fn release(&self) -> Option<(ClaimedJob, Progress)> {
         self.slot().take()
     }
 }
@@ -815,7 +846,7 @@ async fn ctrl_c_requested() {
     if let Err(error) = tokio::signal::ctrl_c().await {
         tracing::warn!(
             %error,
-            "cannot listen for Ctrl-C; this runner will not hand its job back when interrupted"
+            "cannot listen for Ctrl-C; this runner will not settle its job when interrupted"
         );
         std::future::pending::<()>().await;
     }
@@ -847,7 +878,7 @@ async fn shutdown_requested() {
             tracing::warn!(
                 %error,
                 "cannot listen for SIGTERM; a container stop will kill this runner instead of \
-                 letting it hand its job back"
+                 letting it settle its job"
             );
             ctrl_c_requested().await;
         }
@@ -905,8 +936,8 @@ where
     }
 }
 
-/// Poll for jobs and execute them until `shutdown` resolves, then hand the work
-/// back and leave the pool.
+/// Poll for jobs and execute them until `shutdown` resolves, then settle the job
+/// at hand and leave the pool.
 ///
 /// Split out of [`cmd_run`] with the stop signal as an argument so the stop path
 /// can be driven by a test. What has to be proven is that a runner being stopped
@@ -955,8 +986,15 @@ pub async fn run_jobs_until_shutdown_checking_every(
     liveness_interval: std::time::Duration,
 ) {
     // What killed runners of this machine left at work is stopped before the
-    // first question for a job, and before each one for as long as that fails.
+    // first question for a job, and before each one for as long as that fails. So
+    // is a container of its own that this runner could not remove.
     let mut nothing_abandoned = false;
+    // Whether the server has shown that it reads which jobs a runner names: it
+    // counts the attempts of a job since the same version (protocol 9).
+    let server_reads_names = AtomicBool::new(false);
+    // Whether it took the end of every job this runner has had.
+    let every_end_was_taken = AtomicBool::new(true);
+    let (server_reads_names, every_end_was_taken) = (&server_reads_names, &every_end_was_taken);
     let held = std::sync::Arc::new(HeldJob::default());
     // Heartbeat task (every 30s).
     let heartbeat = tokio::spawn({
@@ -998,11 +1036,16 @@ pub async fn run_jobs_until_shutdown_checking_every(
         // and be `SIGKILL`ed, which is the very outcome this path exists to
         // avoid. Dropping the cycle cancels the job — `run_job_local` kills its
         // shell on drop, and the docker branch is cleaned up below.
+        //
+        // A job whose container would not go keeps its mark and its workspace:
+        // by the mark `stop_abandoned_jobs` finds both once the job is over.
+        let container_is_gone = AtomicBool::new(true);
         let cycle = async {
             match poll_job(client, server, runner_id, token).await {
                 Ok(Some(job)) => {
                     let claimed = job.claimed();
                     held.take_on(claimed);
+                    server_reads_names.fetch_or(claimed.attempt.is_some(), Ordering::Relaxed);
                     println!(
                         "→ Job #{}: {} (image={})",
                         job.job_id,
@@ -1016,7 +1059,9 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         async move {
                             held.ended(&end);
                             upload_log(client, server, runner_id, claimed, token, &log).await;
-                            report_end(client, server, runner_id, claimed, token, &end).await;
+                            let taken =
+                                report_end(client, server, runner_id, claimed, token, &end).await;
+                            every_end_was_taken.fetch_and(taken, Ordering::Relaxed);
                         }
                     };
 
@@ -1134,18 +1179,12 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 token,
                                 workspace: &workspace,
                             };
-                            let tool_cache = crate::workspace::tool_cache_path(&workspace)
-                                .and_then(|path| match std::fs::create_dir_all(&path) {
-                                    Ok(()) => Some(path),
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            %error,
-                                            path = %path.display(),
-                                            "could not create the runner's tool cache"
-                                        );
-                                        None
-                                    }
-                                });
+                            let tool_cache = crate::workspace::tool_cache_of(
+                                server,
+                                job.tool_cache_ref.as_ref(),
+                                &variables,
+                            )
+                            .await;
                             let run = rg_process::ci_steps::run_job_steps(
                                 steps,
                                 &variables,
@@ -1178,7 +1217,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     built_in: &job.actions,
                                     caches: Some(&caches),
                                     cache_was_there,
-                                    tool_cache: tool_cache.as_deref(),
+                                    tool_cache: tool_cache.as_ref().map(|cache| cache.path()),
                                 },
                                 &mut reporter,
                             )
@@ -1201,6 +1240,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 client, server, runner_id, claimed, token,
                             );
                             let run = async {
+                                held.begun();
                                 let (exit_code, log) = if let Some(img) = &job.image {
                                     run_job_docker(
                                         img,
@@ -1246,8 +1286,13 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             Ok(result) => result,
                             Err(_) => {
                                 held.ended(&JobEnd::failed());
+                                // The end of the job frees its concurrency
+                                // group, so it is told once nothing runs.
                                 if let Some(name) = &container_name {
-                                    remove_job_container(name).await;
+                                    container_is_gone.store(
+                                        remove_job_container(name, CONTAINER_STOP_PATIENCE).await,
+                                        Ordering::Relaxed,
+                                    );
                                 }
                                 (-1, rg_process::job_timed_out_message(timeout_seconds))
                             }
@@ -1265,7 +1310,6 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     if let Some(end) = &end {
                         held.ended(end);
                     }
-                    forget_live_container(live_container);
 
                     // A finished script is asked once more before anything it
                     // built is published: a cancellation that landed after the
@@ -1299,22 +1343,32 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     let (Some((exit_code, log)), Some(end)) = (owned, end) else {
                         // Dropping the execution killed a local job's process
                         // tree; a container is daemon-owned and goes by name.
+                        // The server keeps the job's concurrency group busy
+                        // until it hears that the job has stopped, so it hears
+                        // of it once the container is gone.
+                        held.ended(&JobEnd::failed());
                         if let Some(name) = &container_name {
-                            remove_job_container(name).await;
+                            container_is_gone.store(
+                                remove_job_container(name, CONTAINER_STOP_PATIENCE).await,
+                                Ordering::Relaxed,
+                            );
                         }
+                        forget_live_container(live_container);
                         // The server already settled the job, so this report
                         // is answered `409` — and the same transaction puts
                         // this runner back to `online`, which is what it is
                         // still sent for.
-                        held.ended(&JobEnd::failed());
                         finish_job(client, server, runner_id, claimed, token, "failed", -1).await;
-                        retire_job(job.job_id, &workspace, mark).await;
+                        if container_is_gone.load(Ordering::Relaxed) {
+                            retire_job(job.job_id, &workspace, mark).await;
+                        }
                         println!(
                             "  ✗ job #{} was canceled on the server — stopped, nothing published",
                             job.job_id
                         );
                         return;
                     };
+                    forget_live_container(live_container);
 
                     let mut log = log;
                     if exit_code == 0 {
@@ -1384,7 +1438,9 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     let status = end.status;
                     end_job(&log, end).await;
 
-                    retire_job(job.job_id, &workspace, mark).await;
+                    if container_is_gone.load(Ordering::Relaxed) {
+                        retire_job(job.job_id, &workspace, mark).await;
+                    }
 
                     println!("  ✓ {} (exit={})", status, exit_code);
                 }
@@ -1411,24 +1467,51 @@ pub async fn run_jobs_until_shutdown_checking_every(
             () = cycle => {
                 // Over, or given up on: either way not this runner's any more.
                 held.release();
+                nothing_abandoned &= container_is_gone.load(Ordering::Relaxed);
             }
         }
     }
 
     heartbeat.abort();
-    if let Some(container_name) = forget_live_container(live_container) {
-        remove_job_container(&container_name).await;
-    }
-    println!("Runner {runner_id} stopping — handing its work back to the server");
-    let interrupted = match held.release() {
-        Some((job, Some(end))) => {
-            report_end_before_exit(client, server, runner_id, job, token, &end).await;
-            None
-        }
-        Some((job, None)) => Some(job),
-        None => None,
+    let stopped = match forget_live_container(live_container) {
+        Some(name) => remove_job_container(&name, CONTAINER_REMOVAL_TIMEOUT).await,
+        None => true,
     };
-    deregister_runner(client, server, runner_id, token, interrupted).await;
+    println!("Runner {runner_id} stopping — telling the server what became of its work");
+    // Nothing is said of a job whose container may be at work: the server ends it
+    // as lost and frees its concurrency group by itself, and the next runner here
+    // removes the container before it asks for work.
+    let mut unstarted = None;
+    let mut nothing_left_open =
+        stopped && nothing_abandoned && every_end_was_taken.load(Ordering::Relaxed);
+    match held.release().filter(|_| stopped) {
+        Some((job, Progress::Preparing)) => unstarted = Some(job),
+        // As on GitHub: whether it may run again, a person decides.
+        Some((job, Progress::Begun)) => {
+            append_log_before_exit(client, server, runner_id, job, token, INTERRUPTED_NOTICE).await;
+            nothing_left_open &=
+                report_end_before_exit(client, server, runner_id, job, token, &JobEnd::failed())
+                    .await;
+        }
+        Some((job, Progress::Ended(end))) => {
+            nothing_left_open &=
+                report_end_before_exit(client, server, runner_id, job, token, &end).await;
+        }
+        None => {}
+    }
+    // An older server does not read the names: it puts every job it still has
+    // running here back in the queue, for another runner to start beside this
+    // one's container. Without a word it finds out by itself, a minute or two
+    // later (W13B-R3).
+    if nothing_left_open || server_reads_names.load(Ordering::Relaxed) {
+        deregister_runner(client, server, runner_id, token, unstarted).await;
+    } else {
+        tracing::warn!(
+            runner_id,
+            "leaving without telling the server: a job may still be open there, and a server older \
+             than runner protocol 9 would hand it to another runner at once"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1625,9 +1708,13 @@ mod redirect_tests {
         listener: TcpListener,
         timeout: std::time::Duration,
     ) -> Option<String> {
-        let Ok(Ok((mut stream, _))) = tokio::time::timeout(timeout, listener.accept()).await else {
+        let Ok(Ok((stream, _))) = tokio::time::timeout(timeout, listener.accept()).await else {
             return None;
         };
+        Some(answer_registration(stream).await)
+    }
+
+    async fn answer_registration(mut stream: TcpStream) -> String {
         let request = read_headers(&mut stream).await;
         let body = r#"{"id":7,"token":"runner-token"}"#;
         let response = format!(
@@ -1635,7 +1722,7 @@ mod redirect_tests {
             body.len()
         );
         stream.write_all(response.as_bytes()).await.unwrap();
-        Some(request)
+        request
     }
 
     #[tokio::test]
@@ -1725,10 +1812,10 @@ mod redirect_tests {
             local_non_loopback_ipv4(),
             listener.local_addr().unwrap().port()
         );
-        let sink = tokio::spawn(registration_sink(
-            listener,
-            std::time::Duration::from_secs(2),
-        ));
+        let sink = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            answer_registration(stream).await
+        });
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("runner.toml");
 
@@ -1745,10 +1832,11 @@ mod redirect_tests {
         })
         .await
         .unwrap();
-        let request = sink
+        // The registration is over by now, so this waits for nothing still to come.
+        let request = tokio::time::timeout(std::time::Duration::from_secs(30), sink)
             .await
-            .unwrap()
             .expect("opted-in registration did not reach its configured origin")
+            .unwrap()
             .to_ascii_lowercase();
         assert!(request.contains("authorization: bearer admin-token"));
     }

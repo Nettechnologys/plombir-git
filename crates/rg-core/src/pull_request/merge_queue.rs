@@ -379,6 +379,16 @@ async fn finish_entry(
     status: &str,
     failure_reason: Option<String>,
 ) -> Result<bool> {
+    // The pipeline goes first, and an error of that is the caller's. The next
+    // pass comes back to an entry that is still in the queue, and to nothing
+    // else: a pipeline left behind would wait for its approval for good. Not so
+    // for a merge that took place, whose ref moves an error here would lose.
+    if let Some(pipeline_id) = entry.merge_group_pipeline_id.filter(|_| status != "merged") {
+        if !queue_attempt_is_current(db, entry).await? {
+            return Ok(false);
+        }
+        rg_db::ops::pipeline_ops::cancel_pipeline_chain(db, pipeline_id).await?;
+    }
     if !merge_queue_ops::finish(
         db,
         entry.id,
@@ -402,9 +412,8 @@ async fn after_finish(
     status: &str,
     failure_reason: Option<String>,
 ) {
-    // Reached from every terminal path, including the ones CI had nothing to do
-    // with. When the pipeline is why the entry finished it is already terminal
-    // and this changes nothing.
+    // For the paths that end the entry without `finish_entry`, or as merged. In
+    // every other the pipeline is over by now, and this changes nothing.
     release_merge_group_pipeline(db, entry, &format!("the queue entry finished as {status}")).await;
     // The conditional write above already moved the entry to its terminal
     // status, and nothing below can take that back. So the timeline write is
@@ -819,7 +828,7 @@ async fn retire_losing_merge_group_pipeline(
     let winner_sha_for_restore = winner_group_sha.clone();
     let losing_sha_for_restore = losing_group_sha.to_string();
     let restored =
-        crate::blocking::run_blocking_git("restoring the winning merge-group ref", move || {
+        crate::blocking::change_repository("restoring the winning merge-group ref", move || {
             let git = rg_git::invocation::local(gateway);
             let output = git.run(
                 &[
@@ -968,7 +977,7 @@ async fn process_repository_into(
             }
             // The database answers for every entry, so no other one is served
             // better, and this one is not to blame.
-            Err(error) if is_database_error(&error) => return Err(error),
+            Err(error) if rg_db::is_database_error(&error) => return Err(error),
             Err(error) => {
                 broken.insert(entry.id);
                 tracing::error!(
@@ -1011,11 +1020,6 @@ const GIVE_UP_AFTER: Duration = Duration::hours(1);
 /// the same reason as [`MERGE_GROUP_CONFLICT_REASON`].
 const GIVEN_UP_REASON: &str = "the server could not process this entry of the merge queue for an \
      hour; an operator has the details. Enqueue the pull request again to retry";
-
-/// Whether the database failed, and not something about the entry at hand.
-fn is_database_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.is::<sea_orm::DbErr>())
-}
 
 /// What the pass does after an entry it has looked at.
 enum Step {
@@ -1125,6 +1129,20 @@ async fn process_entry(
         }
         return Ok(Step::Next);
     }
+    // Whoever queued it may not be allowed to merge it any more. The merge asks
+    // again, but the merge group before it runs CI in their name.
+    if let Err(error) =
+        service::refuse_who_may_not_merge(db, namespace, &repository.name, entry.enqueued_by_id)
+            .await
+    {
+        let Some(reason) = crate::error::client_facing_message(&error) else {
+            return Err(error.context("merge queue: who queued the entry could not be checked"));
+        };
+        if finish_entry(db, repo_root, entry, "failed", Some(reason)).await? {
+            result.failed.push(pr.id);
+        }
+        return Ok(Step::Next);
+    }
     // Before anything is waited for: no approval and no check brings back what
     // the merge cannot do without, and the entries behind this one wait too.
     if let Some(reason) = missing_for_merge(db, repo_root, repository, &pr).await? {
@@ -1167,19 +1185,18 @@ async fn process_entry(
     // rather than read again down here: between this line and the merge
     // there is a claim, a permission re-check and a fork fetch, and any of
     // them is long enough for the author to push.
-    let verified_head_sha =
-        match ensure_merge_group_ci(db, repo_root, repository, entry, &pr, ci).await? {
-            MergeGroupState::Ready { head_sha } => head_sha,
-            MergeGroupState::Waiting(reason) => {
-                result.waiting_reason = Some(reason);
-                return Ok(Step::Stop);
-            }
-            MergeGroupState::Failed => {
-                result.failed.push(pr.id);
-                return Ok(Step::Next);
-            }
-            MergeGroupState::Abandoned => return Ok(Step::Next),
-        };
+    let verified_head_sha = match merge_group_ci(db, repo_root, repository, entry, &pr, ci).await? {
+        MergeGroupState::Ready { head_sha } => head_sha,
+        MergeGroupState::Waiting(reason) => {
+            result.waiting_reason = Some(reason);
+            return Ok(Step::Stop);
+        }
+        MergeGroupState::Failed => {
+            result.failed.push(pr.id);
+            return Ok(Step::Next);
+        }
+        MergeGroupState::Abandoned => return Ok(Step::Next),
+    };
     let strategy = MergeStrategy::parse(&entry.strategy)?;
     if !merge_queue_ops::claim(db, entry.id, entry.attempt_number).await? {
         result.waiting_reason = Some("merge-queue head was claimed concurrently".into());
@@ -1519,8 +1536,10 @@ enum MergeGroupConflict {
         stderr: String,
     },
     Rebase {
-        git_output: String,
+        details: String,
     },
+    /// Git was not asked: see [`service::MERGE_TOO_LARGE`].
+    TooLarge,
     /// The two have no commit in common, so git merges nothing.
     Unrelated {
         stderr: String,
@@ -1532,6 +1551,7 @@ impl MergeGroupConflict {
     fn reason(&self) -> &'static str {
         match self {
             Self::Merge { .. } | Self::Rebase { .. } => MERGE_GROUP_CONFLICT_REASON,
+            Self::TooLarge => service::MERGE_TOO_LARGE,
             Self::Unrelated { .. } => {
                 "the pull request and its base branch have no history in common, so they cannot be \
                  merged"
@@ -1557,12 +1577,18 @@ impl MergeGroupConflict {
                 stderr = %stderr,
                 "merge group does not merge cleanly into its base branch"
             ),
-            Self::Rebase { git_output } => tracing::warn!(
+            Self::Rebase { details } => tracing::warn!(
                 entry_id = entry.id,
                 pr_id = entry.pr_id,
                 repo_id = entry.repo_id,
-                git_output = %git_output,
+                %details,
                 "merge group does not replay onto its base branch"
+            ),
+            Self::TooLarge => tracing::warn!(
+                entry_id = entry.id,
+                pr_id = entry.pr_id,
+                repo_id = entry.repo_id,
+                "merge group changes too many paths to be merged"
             ),
             Self::Unrelated { stderr } => tracing::warn!(
                 entry_id = entry.id,
@@ -1618,10 +1644,13 @@ fn merge_group_tree(
             let replayed = service::rebase_group_tree(repo_path, base_sha, head_sha)?;
             match replayed {
                 service::MergeGroupRebase::Tree(tree) => Ok(MergeGroupTree::Ready(tree)),
-                service::MergeGroupRebase::Conflict(git_output) => {
+                service::MergeGroupRebase::Conflict(details) => {
                     Ok(MergeGroupTree::Conflict(MergeGroupConflict::Rebase {
-                        git_output,
+                        details,
                     }))
+                }
+                service::MergeGroupRebase::TooLarge => {
+                    Ok(MergeGroupTree::Conflict(MergeGroupConflict::TooLarge))
                 }
             }
         }
@@ -1636,9 +1665,12 @@ fn merge_tree_output(
     head_sha: &str,
 ) -> Result<rg_git::cli_gateway::GitOutput> {
     let invocation = rg_git::invocation::local(git);
-    invocation.run(
+    // Without a worktree git takes the attributes of the default branch or none,
+    // depending on its version. One older than 2.41 does not know this variable.
+    invocation.run_with_env(
         &["merge-tree", "--write-tree", base_sha, head_sha],
         Some(repo_path),
+        &[("GIT_ATTR_SOURCE", base_sha)],
     )
 }
 
@@ -1648,6 +1680,14 @@ fn merge_tree_candidate(
     base_sha: &str,
     head_sha: &str,
 ) -> Result<MergeGroupTree> {
+    let repo = rg_git::repository::open(repo_path)
+        .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
+    let id = |sha: &str| gix::ObjectId::from_hex(sha.as_bytes()).context("not a commit id");
+    let attributes =
+        rg_git::merge_walk::attributes_within_limits(&repo, id(base_sha)?, id(head_sha)?)?;
+    if attributes.is_none() {
+        return Ok(MergeGroupTree::Conflict(MergeGroupConflict::TooLarge));
+    }
     let tree_output = merge_tree_output(git, repo_path, base_sha, head_sha)?;
     // `git merge-tree --write-tree` does not separate "the merge ran and left
     // conflicts" from "the merge could not run at all" by exit code: both exit
@@ -1656,9 +1696,8 @@ fn merge_tree_candidate(
     // one that ran writes the merged tree's object id as its first stdout line
     // and lists the conflicted paths after it, one that never started writes
     // nothing there and puts its complaint on stderr. Asking for that tree is a
-    // question about git's *state*, the form `rebase_stopped_on_conflict` in
-    // `pull_request::service` settled on; reading the message instead would make
-    // the verdict a property of git's wording.
+    // question about git's *state*; reading the message instead would make the
+    // verdict a property of git's wording.
     let tree_sha = merge_tree_object_id(&tree_output.stdout_str()).map(str::to_string);
     if !tree_output.success() {
         if tree_sha.is_none() {
@@ -1765,6 +1804,29 @@ async fn base_tip(repo_path: &Path, base_branch: &str) -> Result<Option<String>>
     .await
 }
 
+/// [`ensure_merge_group_ci`], under the lock that keeps the objects of the
+/// repository: a group is often made of trees that are there already. While some
+/// are being deleted the group waits for the next pass.
+async fn merge_group_ci(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repository: &repository::Model,
+    entry: &merge_queue_entry::Model,
+    pr: &pull_request::Model,
+    ci: &PipelineCi<'_>,
+) -> Result<MergeGroupState> {
+    let objects = match crate::repo::objects::keep(repo_root, repository.id).await {
+        Err(error) if crate::operation_lock::is_busy(&error) => {
+            return Ok(MergeGroupState::Waiting(
+                crate::error::client_facing_message(&error).unwrap_or_default(),
+            ))
+        }
+        kept => kept?,
+    };
+    let group = ensure_merge_group_ci(db, repo_root, repository, entry, pr, ci);
+    objects.scope(group).await
+}
+
 async fn ensure_merge_group_ci(
     db: &DatabaseConnection,
     repo_root: &Path,
@@ -1828,7 +1890,7 @@ async fn ensure_merge_group_ci(
         let head_sha_for_fetch = head_sha.clone();
         let git_for_fetch = Arc::clone(&git);
         let missing =
-            crate::blocking::run_blocking_git("fetching a merge-group fork head", move || {
+            crate::blocking::change_repository("fetching a merge-group fork head", move || {
                 let output = git_for_fetch.run(
                     &[
                         "fetch",
@@ -1912,7 +1974,7 @@ async fn ensure_merge_group_ci(
     let head_sha_for_build = head_sha.clone();
     let git_for_build = Arc::clone(&git);
     let group_sha =
-        crate::blocking::run_blocking_git("building the merge-group commit", move || {
+        crate::blocking::change_repository("building the merge-group commit", move || {
             let tree_sha = match merge_group_tree(
                 gateway,
                 &repo_path_for_build,
@@ -1985,7 +2047,7 @@ async fn ensure_merge_group_ci(
     let group_sha_for_publish = group_sha.clone();
     let git_for_publish = Arc::clone(&git);
     let pending_ref =
-        crate::blocking::run_blocking_git("publishing the merge-group ref", move || {
+        crate::blocking::change_repository("publishing the merge-group ref", move || {
             PendingMergeGroupRef::publish(
                 git_for_publish,
                 repo_path_for_publish,
@@ -2283,6 +2345,22 @@ async fn merge_group_state(
                 MergeGroupState::Abandoned
             } else {
                 MergeGroupState::Failed
+            }
+        }
+        // It stands until somebody approves or starts a job, and whatever comes
+        // of that the group cannot pass any more. One still at work comes to
+        // its end by itself.
+        status @ ("manual" | "waiting_approval")
+            if rg_db::ops::pipeline_ops::has_failed_work(db, pipeline.id).await? =>
+        {
+            let reason = format!(
+                "a job of merge-group pipeline #{} has failed, and the rest of it is {status}",
+                pipeline.id
+            );
+            if finish_entry(db, repo_root, entry, "failed", Some(reason)).await? {
+                MergeGroupState::Failed
+            } else {
+                MergeGroupState::Abandoned
             }
         }
         status => {
@@ -3555,6 +3633,56 @@ mod merge_group_conflict_reason_tests {
         (base, head)
     }
 
+    #[allow(dead_code)]
+    mod repeated_tree {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/support/repeated_tree.rs"
+        ));
+    }
+
+    /// card_827c94afd43c: git holds every path that both sides change. A merge of
+    /// too many settles the attempt with the reason; an error would be tried
+    /// again on every pass of the queue.
+    #[tokio::test]
+    async fn a_merge_group_of_too_many_paths_settles_with_the_reason() {
+        let fixture = fixture("merge-group-many-paths").await;
+        let sides = make_conflicting(&fixture).await;
+        let repo_path = repo_path(&fixture);
+        let [base, head] = [(sides.0, "ours"), (sides.1, "theirs")].map(|(side, text)| {
+            let repo = rg_git::repository::open(&repo_path).expect("open the fixture");
+            let blob = repo.write_blob(text).expect("a blob").detach();
+            let tree = repeated_tree::large_tree(&repo, blob);
+            let side = gix::ObjectId::from_hex(side.as_bytes()).expect("a commit");
+            repeated_tree::commit_with(&repo, side, tree, false)
+        });
+        git()
+            .run_or_bail(&["update-ref", "refs/heads/main", &base], Some(&repo_path))
+            .expect("move the base branch");
+        let mut active: pull_request::ActiveModel = fixture.pr.clone().into();
+        active.head_sha = Set(Some(head));
+        active.update(&fixture.db).await.expect("set head sha");
+
+        let result = completed(
+            process_repository_with_ci(
+                &fixture.db,
+                &fixture.repo_root,
+                &fixture.repository,
+                &ci(&UnusedCi),
+            )
+            .await,
+            "a merge past the limit settles the attempt, it is not a queue-run failure",
+        );
+        assert_eq!(result.failed, vec![fixture.pr.id], "{result:?}");
+        let entry = merge_queue_ops::find_by_pr(&fixture.db, fixture.pr.id)
+            .await
+            .expect("read entry")
+            .expect("the entry is still there");
+        assert_eq!(entry.status, "failed");
+        let reason = entry.failure_reason.expect("a reason");
+        assert!(reason.contains("too many files"), "{reason}");
+    }
+
     /// Repository-local configuration is the placement the gateway's clean
     /// environment cannot remove. The queue must state its conflict-marker
     /// policy on the command line, or the same pair of commits produces a
@@ -3606,6 +3734,63 @@ mod merge_group_conflict_reason_tests {
             repository_tree, baseline_tree,
             "the planted `merge.conflictStyle = diff3` did not reach the raw control, so the probe would stay green with the bug"
         );
+    }
+
+    /// The queue tries a merge out with git, and the merge itself goes by the
+    /// attributes of the branch it is made into, not by those of the default one.
+    #[tokio::test]
+    async fn merge_tree_goes_by_the_attributes_of_the_base_branch() {
+        for on_target in [true, false] {
+            let fixture = fixture("merge-group-attributes").await;
+            let (base, head) = make_conflicting(&fixture).await;
+            let repo_path = repo_path(&fixture);
+            let repo = rg_git::repository::open(&repo_path).expect("open the fixture");
+            // `*` whatever the file is called.
+            let union = repo.write_blob("* merge=union\n").expect("a blob").detach();
+            let with_union = |commit: &str| {
+                let id = gix::ObjectId::from_hex(commit.as_bytes()).expect("a commit");
+                let tree = repo
+                    .find_commit(id)
+                    .expect("a commit")
+                    .tree()
+                    .expect("a tree");
+                let mut tree = gix::objs::Tree::from(tree.decode().expect("a tree"));
+                tree.entries.push(gix::objs::tree::Entry {
+                    mode: gix::objs::tree::EntryKind::Blob.into(),
+                    filename: ".gitattributes".into(),
+                    oid: union,
+                });
+                tree.entries.sort();
+                let tree = repo.write_object(tree).expect("a tree").to_string();
+                let args = ["commit-tree", &tree, "-p", commit, "-m", "union"];
+                let who = [
+                    ("GIT_AUTHOR_NAME", "Queue"),
+                    ("GIT_AUTHOR_EMAIL", "queue@example.invalid"),
+                    ("GIT_COMMITTER_NAME", "Queue"),
+                    ("GIT_COMMITTER_EMAIL", "queue@example.invalid"),
+                ];
+                let made = git().run_with_env(&args, Some(&repo_path), &who);
+                let made = made.expect("commit-tree");
+                made.ensure_success().expect("commit-tree");
+                made.stdout_str().trim().to_string()
+            };
+            let changed = with_union(&base);
+            let (target, default) = if on_target {
+                (&changed, &base)
+            } else {
+                (&base, &changed)
+            };
+            for args in [
+                ["update-ref", "refs/heads/default", default],
+                ["symbolic-ref", "HEAD", "refs/heads/default"],
+            ] {
+                git().run_or_bail(&args, Some(&repo_path)).expect("a ref");
+            }
+
+            let tree = merge_tree_candidate(git(), &repo_path, target, &head).expect("an answer");
+            let is_ready = matches!(tree, MergeGroupTree::Ready(_));
+            assert_eq!(is_ready, on_target);
+        }
     }
 
     /// The behavioural probe above covers the invocation policy itself. This
@@ -4022,6 +4207,58 @@ mod merge_failure_reason_tests {
             "the timeline carries the same refusal the entry does"
         );
     }
+
+    /// A bot answers to a person: what it queued is not merged once that person
+    /// is disabled (card_9a450a31eb2d).
+    #[tokio::test]
+    async fn what_a_bot_queued_is_not_merged_after_its_owner_is_disabled() {
+        let fixture = fixture("merge-queued-by-a-bot").await;
+        make_mergeable(&fixture).await;
+
+        let keeper = rg_db::ops::user_ops::create_user(
+            &fixture.db,
+            "bot-keeper",
+            "bot-keeper@example.test",
+            "unused",
+            "Bot Keeper",
+        )
+        .await
+        .expect("create the person behind the bot");
+        rg_db::ops::user_ops::update_by_id(&fixture.db, keeper.id, None, None, None, Some(false))
+            .await
+            .expect("disable that person");
+        let mut enqueuer: rg_db::entities::user::ActiveModel = fixture.owner.clone().into();
+        enqueuer.bot_owner_id = Set(Some(keeper.id));
+        enqueuer
+            .update(&fixture.db)
+            .await
+            .expect("make the enqueuer a bot");
+
+        let result = completed(
+            process_repository_with_ci(
+                &fixture.db,
+                &fixture.repo_root,
+                &fixture.repository,
+                &ci(&NoCi),
+            )
+            .await,
+            "a refused merge settles the attempt, it is not a queue-run failure",
+        );
+
+        assert_eq!(
+            (result.merged.clone(), result.failed.clone()),
+            (Vec::new(), vec![fixture.pr.id]),
+            "{result:?}"
+        );
+        let entry = merge_queue_ops::find_by_pr(&fixture.db, fixture.pr.id)
+            .await
+            .expect("read entry")
+            .expect("the entry is still there");
+        assert_eq!(
+            entry.failure_reason.as_deref(),
+            Some("pull request merge requires an active account")
+        );
+    }
 }
 
 /// The queue asks branch protection whether the head may merge, and that one
@@ -4035,7 +4272,7 @@ mod branch_protection_check_failure_tests {
     use super::merge_group_ref_cleanup_tests::{completed, fixture};
     use super::*;
     use crate::ci::CiTrigger;
-    use sea_orm::ConnectionTrait;
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
 
     /// The head is settled — waiting or failing — before the queue builds a
     /// merge group, so any question asked of CI here is a break in that order.
@@ -4116,6 +4353,65 @@ mod branch_protection_check_failure_tests {
             entry.failure_reason, None,
             "the entry must carry no verdict: {entry:?}"
         );
+    }
+
+    /// The merge group runs CI, secrets included, as whoever queued the pull
+    /// request. Somebody who may no longer merge it is refused before there is
+    /// one, and not by the merge at its end (card_108f6865e91b).
+    #[tokio::test]
+    async fn no_merge_group_is_built_for_somebody_who_may_not_merge() {
+        for lost in ["account", "owner of the bot"] {
+            let fixture = fixture(&format!("queued-by-{}", &lost[..5])).await;
+            make_mergeable(&fixture).await;
+            let mut enqueuer: rg_db::entities::user::ActiveModel = fixture.owner.clone().into();
+            if lost == "account" {
+                enqueuer.is_active = Set(false);
+            } else {
+                let keeper = rg_db::ops::user_ops::create_user(
+                    &fixture.db,
+                    "bot-keeper",
+                    "bot-keeper@example.test",
+                    "unused",
+                    "Bot Keeper",
+                )
+                .await
+                .expect("create the person behind the bot");
+                rg_db::ops::user_ops::update_by_id(
+                    &fixture.db,
+                    keeper.id,
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                )
+                .await
+                .expect("disable that person");
+                enqueuer.bot_owner_id = Set(Some(keeper.id));
+            }
+            enqueuer.update(&fixture.db).await.expect("disable");
+
+            let result = completed(
+                process_repository_with_ci(
+                    &fixture.db,
+                    &fixture.repo_root,
+                    &fixture.repository,
+                    &ci(&NeverAskedCi),
+                )
+                .await,
+                "a refused merge settles the attempt, it is not a queue-run failure",
+            );
+
+            assert_eq!(result.failed, vec![fixture.pr.id], "{lost}: {result:?}");
+            let entry = merge_queue_ops::find_by_pr(&fixture.db, fixture.pr.id)
+                .await
+                .expect("read entry")
+                .expect("the entry is still there");
+            assert_eq!(
+                entry.failure_reason.as_deref(),
+                Some("pull request merge requires an active account"),
+                "{lost}"
+            );
+        }
     }
 
     /// The other half, and the regression card_a997f30c142c left behind: a rule
@@ -5006,6 +5302,61 @@ mod merge_group_strategy_fidelity_tests {
                 .success(),
             "the merge-group ref was published for a replay that never ran"
         );
+    }
+
+    #[allow(dead_code)]
+    mod repeated_tree {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/support/repeated_tree.rs"
+        ));
+    }
+
+    /// card_4f3cc56605bf: the size of a merge is looked at for a replay as well.
+    #[tokio::test]
+    async fn a_rebase_group_of_too_many_paths_settles_with_the_reason() {
+        let fixture = fixture("merge-group-rebase-many-paths").await;
+        let history = History::new(&fixture);
+        let root = history.commit(&history.tree(&[("f.txt", "root\n")]), None, "root");
+        let root = gix::ObjectId::from_hex(root.as_bytes()).expect("a commit");
+        let [base, head] = ["ours", "theirs"].map(|text| {
+            let repo = rg_git::repository::open(&history.repo_path).expect("open the fixture");
+            let blob = repo.write_blob(text).expect("a blob").detach();
+            let tree = repeated_tree::large_tree(&repo, blob);
+            repeated_tree::commit_with(&repo, root, tree, false)
+        });
+        history.set_ref("refs/heads/main", &base);
+        history.set_ref("refs/heads/feature", &head);
+        let mut active: pull_request::ActiveModel = fixture.pr.clone().into();
+        active.head_sha = Set(Some(head));
+        active.update(&fixture.db).await.expect("set head sha");
+
+        queued_with_strategy(&fixture, "rebase").await;
+        let trigger = ci(&NoCiConfig);
+        let pass = || {
+            process_repository_with_ci(
+                &fixture.db,
+                &fixture.repo_root,
+                &fixture.repository,
+                &trigger,
+            )
+        };
+        let run = pass().await;
+        assert!(run.error.is_none(), "{:?}", run.error);
+        assert_eq!(run.done.failed, vec![fixture.pr.id]);
+        let read = || merge_queue_ops::find_by_pr(&fixture.db, fixture.pr.id);
+        let settled = read().await.expect("read entry").expect("an entry");
+        assert_eq!(settled.status, "failed");
+        assert_eq!(
+            settled.failure_reason.as_deref(),
+            Some(service::MERGE_TOO_LARGE)
+        );
+
+        // The next pass leaves it alone.
+        let run = pass().await;
+        assert!(run.error.is_none(), "{:?}", run.error);
+        assert!(run.done.failed.is_empty(), "{:?}", run.done);
+        assert_eq!(read().await.expect("read entry"), Some(settled));
     }
 
     /// The other half: a replay that does apply still builds a group, so the
@@ -5911,7 +6262,7 @@ mod fork_merge_group_approval_tests {
 
     #[tokio::test]
     async fn an_unfetched_frozen_head_is_a_conflict_without_reading_the_source() {
-        for change in ["revoked", "inactive", "deleted"] {
+        for change in ["revoked", "inactive", "ownerless", "deleted"] {
             let (f, _, source_path, author) =
                 private_contributor_fixture(&format!("unfetched-{change}")).await;
             let head = advance_private_branch(
@@ -5939,6 +6290,28 @@ mod fork_merge_group_approval_tests {
                     let mut user: rg_db::entities::user::ActiveModel = user.into();
                     user.is_active = Set(false);
                     user.update(&f.db).await.unwrap();
+                }
+                // A bot, and the person it answers to is disabled.
+                "ownerless" => {
+                    let keeper = rg_db::ops::user_ops::create_user(
+                        &f.db,
+                        "bot-keeper",
+                        "bot-keeper@example.test",
+                        "unused",
+                        "Bot Keeper",
+                    )
+                    .await
+                    .unwrap();
+                    let user = rg_db::ops::user_ops::find_by_id(&f.db, author)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let mut user: rg_db::entities::user::ActiveModel = user.into();
+                    user.bot_owner_id = Set(Some(keeper.id));
+                    user.update(&f.db).await.unwrap();
+                    let mut keeper: rg_db::entities::user::ActiveModel = keeper.into();
+                    keeper.is_active = Set(false);
+                    keeper.update(&f.db).await.unwrap();
                 }
                 _ => {
                     let source = repository::Entity::find_by_id(f.pr.head_repo_id.unwrap())
@@ -6109,6 +6482,75 @@ mod stuck_entry_tests {
             assert_eq!(entry.status, "failed", "{name}");
             let reason = entry.failure_reason.unwrap_or_default();
             assert!(reason.contains(says), "{name}: {reason}");
+        }
+    }
+
+    /// card_c454ed1bcbee: a group that has failed cannot pass any more, whatever
+    /// comes of a job that waits for an approval beside the failure. One still at
+    /// work is left to finish.
+    #[tokio::test]
+    async fn a_failed_group_does_not_wait_for_an_approval() {
+        use rg_db::ops::pipeline_ops;
+
+        for waits in ["waiting_approval", "manual"] {
+            let (fixture, second) = two_queued(&format!("queue-failed-{waits}")).await;
+            let pass = || async {
+                process_repository_with_ci(
+                    &fixture.db,
+                    &fixture.repo_root,
+                    &fixture.repository,
+                    &ci(&PendingCi),
+                )
+                .await
+            };
+            assert!(pass().await.error.is_none());
+            let pipeline = first_entry(&fixture)
+                .await
+                .merge_group_pipeline_id
+                .expect("the group has a pipeline");
+            let mut stages = Vec::new();
+            for (order, name) in [(0, "test"), (1, "deploy")] {
+                let stage = pipeline_ops::create_stage(&fixture.db, pipeline, name, order)
+                    .await
+                    .unwrap();
+                stages.push(stage.id);
+            }
+            let set_pipeline = |status: &'static str| {
+                pipeline_ops::update_pipeline_status(&fixture.db, pipeline, status, None, None)
+            };
+            let set_stage = |id: i64, status: &'static str| {
+                pipeline_ops::update_stage_status(&fixture.db, id, status, None, None)
+            };
+
+            set_stage(stages[1], waits).await.unwrap();
+            set_pipeline(waits).await.unwrap();
+            let run = pass().await;
+            assert!(run.error.is_none(), "{waits}: {:?}", run.error);
+            assert!(run.done.failed.is_empty(), "{waits}: nothing has failed");
+
+            set_stage(stages[0], "failed").await.unwrap();
+            set_pipeline("running").await.unwrap();
+            assert!(
+                pass().await.done.failed.is_empty(),
+                "{waits}: still at work"
+            );
+
+            set_pipeline(waits).await.unwrap();
+            let run = pass().await;
+            assert!(run.error.is_none(), "{waits}: {:?}", run.error);
+            assert_eq!(run.done.failed, vec![fixture.pr.id], "{waits}");
+            let entry = first_entry(&fixture).await;
+            assert_eq!(entry.status, "failed", "{waits}");
+            let reason = entry.failure_reason.unwrap_or_default();
+            assert!(reason.contains("has failed"), "{waits}: {reason}");
+            let next = merge_queue_ops::find_by_pr(&fixture.db, second)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                next.merge_group_pipeline_id.is_some(),
+                "{waits}: the next pull request is verified"
+            );
         }
     }
 

@@ -5,6 +5,7 @@
   import { goto } from '$app/navigation';
   import { createT, formatDate } from '#lib/i18n';
   import { getRegistrationOpen, getSourceLink } from '#lib/stores/instance.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   let sourceLink = $derived(getSourceLink());
@@ -151,10 +152,10 @@
         </div>
 
         {#if error}
-          <div class="error-banner">
+          <ErrorBanner>
             <p>{error}</p>
-            <button onclick={loadRepos}>{t('common.retry')}</button>
-          </div>
+            <button type="button" class="btn btn-sm btn-outline" onclick={loadRepos}>{t('common.retry')}</button>
+          </ErrorBanner>
         {/if}
 
         {#if loading}
@@ -216,8 +217,9 @@
 
   /* Hero Section */
   .hero {
-    background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
-    color: white;
+    background: var(--hero-bg);
+    --focus-ring: var(--hero-focus-ring);
+    color: var(--hero-text);
     padding: 80px 24px;
     text-align: center;
   }
@@ -229,7 +231,6 @@
 
   .hero-logo {
     margin-bottom: 24px;
-    opacity: 0.9;
   }
 
   .hero-title {
@@ -243,12 +244,11 @@
     font-size: 20px;
     font-weight: 400;
     margin-bottom: 12px;
-    opacity: 0.9;
   }
 
   .hero-desc {
     font-size: 16px;
-    opacity: 0.7;
+    color: var(--hero-text-soft);
     margin-bottom: 32px;
     max-width: 600px;
     margin-left: auto;
@@ -264,8 +264,8 @@
 
   .btn-hero-primary {
     padding: 12px 32px;
-    background: var(--primary, #2da44e);
-    color: white;
+    background: var(--fill-accent);
+    color: var(--on-fill);
     border: none;
     border-radius: 8px;
     font-size: 16px;
@@ -275,14 +275,14 @@
   }
 
   .btn-hero-primary:hover {
-    background: var(--primary-hover, #218838);
+    background: var(--fill-accent-hover);
   }
 
   .btn-hero-secondary {
     padding: 12px 32px;
-    background: rgba(255, 255, 255, 0.1);
-    color: white;
-    border: 1px solid rgba(255, 255, 255, 0.3);
+    background: var(--hero-control-bg);
+    color: var(--hero-text);
+    border: 1px solid var(--hero-control-border);
     border-radius: 8px;
     font-size: 16px;
     font-weight: 600;
@@ -291,13 +291,13 @@
   }
 
   .btn-hero-secondary:hover {
-    background: rgba(255, 255, 255, 0.2);
+    background: var(--hero-control-hover-bg);
   }
 
   /* Features Section */
   .features {
     padding: 80px 24px;
-    background: var(--bg-primary, #ffffff);
+    background: var(--bg-primary);
   }
 
   .features-container {
@@ -310,7 +310,7 @@
     font-size: 32px;
     font-weight: 700;
     margin-bottom: 48px;
-    color: var(--text-primary, #1f2328);
+    color: var(--text-primary);
   }
 
   .features-grid {
@@ -333,13 +333,13 @@
 
   .feature-card {
     padding: 24px;
-    border: 1px solid var(--border, #d0d7de);
+    border: 1px solid var(--border);
     border-radius: 12px;
     transition: border-color 0.2s, box-shadow 0.2s;
   }
 
   .feature-card:hover {
-    border-color: var(--primary, #2da44e);
+    border-color: var(--primary);
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
   }
 
@@ -352,21 +352,21 @@
     font-size: 18px;
     font-weight: 600;
     margin-bottom: 8px;
-    color: var(--text-primary, #1f2328);
+    color: var(--text-primary);
   }
 
   .feature-card p {
     font-size: 14px;
-    color: var(--text-secondary, #656d76);
+    color: var(--text-secondary);
     line-height: 1.6;
   }
 
   /* Stats Section */
   .stats {
     padding: 60px 24px;
-    background: var(--bg-secondary, #f6f8fa);
-    border-top: 1px solid var(--border, #d0d7de);
-    border-bottom: 1px solid var(--border, #d0d7de);
+    background: var(--bg-secondary);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
   }
 
   .stats-container {
@@ -391,19 +391,19 @@
   .stat-number {
     font-size: 36px;
     font-weight: 700;
-    color: var(--primary, #2da44e);
+    color: var(--primary);
     margin-bottom: 8px;
   }
 
   .stat-label {
     font-size: 14px;
-    color: var(--text-secondary, #656d76);
+    color: var(--text-secondary);
   }
 
   /* Public Repositories Section */
   .public-repos {
     padding: 80px 24px;
-    background: var(--bg-primary, #ffffff);
+    background: var(--bg-primary);
   }
 
   .repos-container {
@@ -421,12 +421,12 @@
   .repos-header h2 {
     font-size: 24px;
     font-weight: 700;
-    color: var(--text-primary, #1f2328);
+    color: var(--text-primary);
   }
 
   .view-all {
     font-size: 14px;
-    color: var(--primary, #2da44e);
+    color: var(--primary);
     text-decoration: none;
   }
 
@@ -445,18 +445,18 @@
     align-items: flex-start;
     gap: 12px;
     padding: 16px 20px;
-    border-bottom: 1px solid var(--border-light, #eaeef2);
+    border-bottom: 1px solid var(--border-light);
     text-decoration: none;
-    color: var(--text-primary, #1f2328);
+    color: var(--text-primary);
     transition: background 0.2s;
   }
 
   .repo-item:hover {
-    background: var(--bg-secondary, #f6f8fa);
+    background: var(--bg-secondary);
   }
 
   .repo-item:first-child {
-    border-top: 1px solid var(--border-light, #eaeef2);
+    border-top: 1px solid var(--border-light);
     border-radius: 8px 8px 0 0;
   }
 
@@ -476,7 +476,7 @@
   .repo-name {
     font-weight: 600;
     font-size: 15px;
-    color: var(--accent, #0969da);
+    color: var(--accent);
     margin-bottom: 4px;
   }
 
@@ -484,35 +484,35 @@
     font-size: 11px;
     font-weight: 500;
     padding: 1px 6px;
-    border: 1px solid var(--border, #d0d7de);
+    border: 1px solid var(--border);
     border-radius: 10px;
-    color: var(--text-secondary, #656d76);
+    color: var(--text-secondary);
     margin-left: 8px;
     vertical-align: middle;
   }
 
   .repo-desc {
     font-size: 13px;
-    color: var(--text-secondary, #656d76);
+    color: var(--text-secondary);
     margin-top: 2px;
   }
 
   .repo-meta {
     font-size: 12px;
-    color: var(--text-muted, #8b949e);
+    color: var(--text-muted);
     margin-top: 4px;
   }
 
   .empty {
     text-align: center;
     padding: 60px 24px;
-    color: var(--text-secondary, #656d76);
+    color: var(--text-secondary);
   }
 
   /* Footer */
   .footer {
-    background: var(--bg-secondary, #f6f8fa);
-    border-top: 1px solid var(--border, #d0d7de);
+    background: var(--bg-secondary);
+    border-top: 1px solid var(--border);
     padding: 40px 24px;
   }
 
@@ -528,7 +528,7 @@
   .footer-logo-text {
     font-size: 20px;
     font-weight: 700;
-    color: var(--text-primary, #1f2328);
+    color: var(--text-primary);
   }
 
   .footer-links {
@@ -537,49 +537,27 @@
   }
 
   .footer-links a {
-    color: var(--text-secondary, #656d76);
+    color: var(--text-secondary);
     text-decoration: none;
     font-size: 14px;
   }
 
   .footer-links a:hover {
-    color: var(--primary, #2da44e);
+    color: var(--primary);
   }
 
   .footer-copyright {
     font-size: 12px;
-    color: var(--text-muted, #8b949e);
-  }
-
-  /* Error Banner */
-  .error-banner {
-    background: var(--error-bg);
-    border: 1px solid var(--error-border);
-    color: var(--red);
-    border-radius: 6px;
-    padding: 12px 16px;
-    margin-bottom: 16px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }
-
-  .error-banner button {
-    padding: 6px 12px;
-    background: var(--primary, #2da44e);
-    color: white;
-    border: none;
-    border-radius: 4px;
-    cursor: pointer;
+    color: var(--text-muted);
   }
 
   .text-secondary {
-    color: var(--text-secondary, #656d76);
+    color: var(--text-secondary);
   }
 
   .empty {
     text-align: center;
     padding: 60px 24px;
-    color: var(--text-secondary, #656d76);
+    color: var(--text-secondary);
   }
 </style>

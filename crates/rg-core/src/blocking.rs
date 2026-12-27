@@ -2,13 +2,66 @@
 
 use std::any::Any;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use tokio_util::sync::CancellationToken;
 
 tokio::task_local! {
     /// What the running task lets go of when it has made its last change.
     static UNTIL_DONE: Arc<dyn Any + Send + Sync>;
+
+    /// Cancelled once the server stops, for work that would not end by itself
+    /// before it.
+    static STOP: CancellationToken;
+}
+
+/// Run `work`, which may be at a remote for hours, and end that once `stop` is
+/// cancelled. The work itself goes on, and is over in a moment: it sees its git
+/// fail, takes back what it had begun and gives up its leases, all of it before
+/// the server closes the database.
+pub async fn stopped_by<F: Future>(stop: CancellationToken, work: F) -> F::Output {
+    STOP.scope(stop, work).await
+}
+
+/// Go on with `work` once whoever asked for it has their answer. The shutdown
+/// waits for it, and it ends with the server like the work that began it
+/// ([`stopped_by`]).
+pub(crate) fn go_on_with(work: impl Future<Output = ()> + Send + 'static) {
+    use tracing::Instrument as _;
+
+    let stop = STOP.try_with(Clone::clone).unwrap_or_default();
+    let work = stopped_by(stop, Box::pin(work)).in_current_span();
+    crate::task_tracker::delivery_tracker().spawn(work);
+}
+
+/// Whether the server stops, and with it the running work ([`stopped_by`]).
+pub(crate) fn is_stopping() -> bool {
+    STOP.try_with(CancellationToken::is_cancelled)
+        .unwrap_or(false)
+}
+
+/// What work answers that ended with the server.
+pub(crate) fn stopping() -> anyhow::Error {
+    crate::error::try_again("the server is being stopped; try again once it is back")
+}
+
+/// The outcome of `step`, or an error as soon as the server stops. For a step
+/// that asks somebody else and may be dropped anywhere.
+pub(crate) async fn unless_stopping<T>(step: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = asked_to_stop() => Err(stopping()),
+        done = step => done,
+    }
+}
+
+async fn asked_to_stop() {
+    match STOP.try_with(Clone::clone) {
+        Ok(stop) => stop.cancelled().await,
+        Err(_) => std::future::pending().await,
+    }
 }
 
 /// Run `work`, and drop `witness` when nothing it began writes to a repository
@@ -28,7 +81,9 @@ pub(crate) async fn witnessed<F: Future>(
 /// along the lock the operation works under
 /// ([`OperationLock::scope`](crate::operation_lock::OperationLock::scope)), the
 /// leases it runs under, the work it is a part of ([`crate::storage_work`]) and
-/// whatever waits for the task to be over ([`witnessed`]).
+/// whatever waits for the task to be over ([`witnessed`]). The git it starts has
+/// the files of that lock open and of every lock around it: a server killed
+/// outright leaves it at work, and they all stay taken until it is done.
 pub(crate) async fn change_repository<T, F>(what: &'static str, operation: F) -> Result<T>
 where
     T: Send + 'static,
@@ -38,8 +93,9 @@ where
     let leases = crate::lease::current();
     let work = crate::storage_work::current();
     let witness = UNTIL_DONE.try_with(Clone::clone).ok();
+    let files = rg_process::files_held_by_children();
     run_blocking_git(what, move || {
-        let changed = operation();
+        let changed = rg_process::with_file_held_by_children_of(files, operation);
         // In this order: whoever waited for the end finds the lock free.
         drop((lock, leases, work));
         drop(witness);
@@ -53,14 +109,47 @@ where
 /// Callers move every path, guarded remote and credential needed by the phase
 /// into `operation`. Inner Git errors pass through unchanged; a panic or a
 /// cancelled blocking task gains the name of the operation that was lost.
+///
+/// Dropping the future does not stop the thread, which finishes what it is at.
+/// Only what git does at a remote is stopped, since that can take hours: the
+/// cancelling of an import does not wait for it. Nor does the end of the server
+/// ([`stopped_by`]), but there the future stays, and with it whatever the work
+/// holds, until the thread is done.
 pub async fn run_blocking_git<T, F>(what: &'static str, operation: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    tokio::task::spawn_blocking(operation)
-        .await
-        .with_context(|| format!("{what} blocking task failed"))?
+    let waiting = Waiting::default();
+    let abandoned = Arc::clone(&waiting.0);
+    let mut thread =
+        tokio::task::spawn_blocking(move || rg_process::until_abandoned(abandoned, operation));
+    let done = tokio::select! {
+        biased;
+        done = &mut thread => done,
+        () = asked_to_stop() => {
+            waiting.give_up();
+            thread.await
+        }
+    };
+    drop(waiting);
+    done.with_context(|| format!("{what} blocking task failed"))?
+}
+
+/// Says that nobody waits any more, by going.
+#[derive(Default)]
+struct Waiting(Arc<AtomicBool>);
+
+impl Waiting {
+    fn give_up(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.give_up();
+    }
 }
 
 #[cfg(test)]
@@ -160,29 +249,58 @@ mod tests {
         let mirror = include_str!("mirror/service.rs");
         let pulls = include_str!("pull_request/service.rs");
 
+        // `change_repository` is a boundary only because all it is given to do
+        // goes through `run_blocking_git`, and that leaves the async worker.
+        let blocking = include_str!("blocking.rs");
+        for (boundary, gate, work) in [
+            (
+                "change_repository",
+                "run_blocking_git",
+                Some("with_file_held_by_children_of"),
+            ),
+            ("run_blocking_git", "spawn_blocking", None),
+        ] {
+            let calls =
+                |name| rust_source::production_function_call_sites(blocking, boundary, &[name]);
+            let gates = calls(gate);
+            assert_eq!(gates.len(), 1, "{boundary} must go through {gate} once");
+            assert!(
+                calls("operation").is_empty(),
+                "{boundary} does the work where it was called"
+            );
+            if let Some(work) = work {
+                let works = calls(work);
+                assert_eq!(works.len(), 1, "{boundary} must do its work once");
+                assert!(
+                    rust_source::call_site_contains(blocking, gates[0], works[0]),
+                    "{boundary} does its work outside {gate}"
+                );
+            }
+        }
+
         for (source, function, boundary_name, boundary_count, blocking_calls) in [
             (
                 import,
                 "clone_repo_with_pull_heads",
-                "run_blocking_git",
+                "change_repository",
                 1,
                 // The pull request heads are fetched by a sync helper the same
                 // closure calls, under the same pinned invocation.
-                &["run_under_disk_budget", "fetch_source_pull_heads"] as &[&str],
+                &["transfer", "fetch_source_pull_heads"] as &[&str],
             ),
             (
                 mirror,
                 "run_sync_pass",
-                "run_blocking_git",
+                "change_repository",
                 1,
-                &["run_git_clone_mirror", "run_git_remote_update"],
+                &["clone_or_fetch"],
             ),
             // The fork fetch is one helper both share, so `--no-tags` cannot
             // drift between them.
             (
                 pulls,
                 "compute_diff",
-                "run_blocking_git",
+                "change_repository",
                 1,
                 &["run_fork_fetch"],
             ),
@@ -237,7 +355,7 @@ mod tests {
         let diff_boundaries = rust_source::production_function_call_sites(
             pulls,
             "compute_diff",
-            &["run_blocking_git"],
+            &["change_repository"],
         );
         let branch_checks = rust_source::production_function_call_sites(
             pulls,
@@ -255,7 +373,7 @@ mod tests {
         let wiki_boundaries = rust_source::production_function_call_sites(
             import,
             "import_wiki_pages_from_destination",
-            &["run_blocking_git"],
+            &["change_repository"],
         );
         assert_eq!(
             wiki_boundaries.len(),
@@ -265,7 +383,7 @@ mod tests {
         let wiki_git_calls = rust_source::production_function_call_sites(
             import,
             "import_wiki_pages_from_destination",
-            &["run", "run_under_disk_budget"],
+            &["run", "transfer"],
         );
         assert_eq!(
             wiki_git_calls.len(),

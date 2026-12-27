@@ -74,6 +74,10 @@ pub struct ErrorBody {
 /// The `reason` of a [`AppError::SudoRequired`] refusal.
 pub const SUDO_REQUIRED_REASON: &str = "sudo_required";
 
+/// `Retry-After` of an answer that says to try again: for how long the work in
+/// the way may well go on.
+pub(crate) const TRY_AGAIN_AFTER_SECS: HeaderValue = HeaderValue::from_static("60");
+
 /// Unified application error type for all HTTP handlers.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -128,6 +132,15 @@ pub enum AppError {
     /// [`Self::ServiceUnavailable`] the message reaches the client.
     #[error("{0}")]
     Maintenance(String),
+    /// 503 with code `TRY_AGAIN` and a `Retry-After`: the server is busy with
+    /// this very resource for a moment, and says with what.
+    #[error("{0}")]
+    TryAgain(String),
+    /// 503 with code `SERVER_BUSY` and a `Retry-After`: every place for work of
+    /// this kind is taken. As with [`Self::Maintenance`], nothing is broken and
+    /// the message reaches the client.
+    #[error("{0}")]
+    Busy(String),
     /// 504 — an upstream operation (a git CLI invocation) exceeded its
     /// wall-clock deadline. The request itself was well-formed; the backend
     /// was too slow.
@@ -154,6 +167,8 @@ impl AppError {
             Self::BadGateway(_) => "UPSTREAM_ERROR",
             Self::ServiceUnavailable(_) => "DB_UNAVAILABLE",
             Self::Maintenance(_) => "MAINTENANCE_MODE",
+            Self::TryAgain(_) => "TRY_AGAIN",
+            Self::Busy(_) => "SERVER_BUSY",
             Self::Timeout(_) => "GIT_TIMEOUT",
             Self::InternalError(_) => "INTERNAL_ERROR",
         }
@@ -175,7 +190,10 @@ impl AppError {
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
-            Self::ServiceUnavailable(_) | Self::Maintenance(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ServiceUnavailable(_)
+            | Self::Maintenance(_)
+            | Self::TryAgain(_)
+            | Self::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -193,6 +211,8 @@ impl IntoResponse for AppError {
         let status = self.status();
         let code = self.code();
         let maintenance = matches!(self, Self::Maintenance(_));
+        let try_again = matches!(self, Self::TryAgain(_));
+        let busy = matches!(self, Self::Busy(_));
         let credential_refused = maintenance || matches!(self, Self::Unauthorized(_));
 
         // H-05: Never expose internal error details to clients.
@@ -240,6 +260,17 @@ impl IntoResponse for AppError {
         }
         if maintenance {
             return crate::middleware::with_maintenance_retry_after(response);
+        }
+        if try_again {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, TRY_AGAIN_AFTER_SECS);
+        }
+        if busy {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                header::HeaderValue::from_static(crate::git_http::GIT_SESSION_RETRY_AFTER_SECS),
+            );
         }
         response
     }
@@ -381,6 +412,15 @@ impl From<anyhow::Error> for AppError {
             return Self::Timeout(full_msg);
         }
 
+        // The remote went silent instead: as much a gateway's timeout.
+        if let Some(rg_git::cli_gateway::GitCliError::WentQuiet { command, idle }) =
+            e.downcast_ref::<rg_git::cli_gateway::GitCliError>()
+        {
+            let full_msg = format!("{e:#}");
+            tracing::warn!(command = %command, ?idle, error = %full_msg, "a remote went silent, returning 504");
+            return Self::Timeout(full_msg);
+        }
+
         // Many `rg_db::ops` helpers return `anyhow::Result`, wrapping the
         // underlying `sea_orm::DbErr` with `.context("db: ...")`. A database
         // that was unreachable — or a transaction that lost to a concurrent
@@ -397,7 +437,7 @@ impl From<anyhow::Error> for AppError {
         // the client not to repeat a request that would succeed the moment the
         // writer ahead of it commits.
         if let Some(db_err) = e.downcast_ref::<sea_orm::DbErr>() {
-            if Self::is_db_retryable(db_err) {
+            if let Some(kind) = Self::transient_db_failure(db_err) {
                 // Keep the full anyhow context chain in the operator log; the
                 // IntoResponse impl still sanitizes the client-facing message.
                 // `{:#}` is load-bearing: `to_string()` renders only the
@@ -405,7 +445,7 @@ impl From<anyhow::Error> for AppError {
                 // would never reach the log.
                 let full_msg = format!("{e:#}");
                 tracing::error!(error = %full_msg, "transient database failure via anyhow (unreachable or contended), returning 503");
-                return Self::ServiceUnavailable(full_msg);
+                return kind(full_msg);
             }
         }
 
@@ -426,7 +466,7 @@ impl From<anyhow::Error> for AppError {
         // "published already" and go on without the package.
         if let Some(in_use) = e.downcast_ref::<rg_core::operation_lock::RepositoryInUse>() {
             tracing::warn!(error = %format!("{e:#}"), "an upload met an operation that has its repository to itself, returning 503");
-            return Self::ServiceUnavailable(in_use.to_string());
+            return Self::TryAgain(in_use.to_string());
         }
 
         // Every password slot is taken and the queue in front of them is full
@@ -522,6 +562,9 @@ impl From<anyhow::Error> for AppError {
                 Self::Conflict(conflict.to_string())
             };
         }
+        if let Some(busy) = e.downcast_ref::<rg_core::error::TryAgain>() {
+            return Self::TryAgain(busy.to_string());
+        }
         if let Some(error) = e.downcast_ref::<rg_core::error::HeadSourceUnavailable>() {
             return Self::HeadSourceUnavailable(error.to_string());
         }
@@ -558,9 +601,9 @@ impl From<sea_orm::DbErr> for AppError {
         // that says "try again" — is the honest answer, and it is what LBs and
         // clients act on. Everything else stays 500: a constraint violation or
         // a type mismatch is a bug, and repeating it changes nothing.
-        if Self::is_db_retryable(&e) {
+        if let Some(kind) = Self::transient_db_failure(&e) {
             tracing::error!(error = %full_msg, "transient database failure (unreachable or contended), returning 503");
-            Self::ServiceUnavailable(full_msg)
+            kind(full_msg)
         } else {
             tracing::error!(error = %full_msg, "database error converted to AppError");
             Self::InternalError(full_msg)
@@ -576,12 +619,11 @@ impl AppError {
     ///
     /// * A connection-level failure — the pool was closed, an acquire timed
     ///   out, the connection dropped. The database itself is unreachable.
-    /// * A transaction the backend refused because somebody else was writing:
-    ///   `SQLITE_BUSY` / `BUSY_SNAPSHOT`, a PostgreSQL serialization failure or
-    ///   deadlock, a MySQL lock-wait victim. `rg_db::is_retryable_transaction_error`
-    ///   is the same predicate every retry loop in the workspace already turns
-    ///   on, so a request that reaches a handler's `?` *after* its retry budget
-    ///   ran out is classified by exactly what made it retry in the first place.
+    /// * Somebody else was writing: `SQLITE_BUSY` / `BUSY_SNAPSHOT`, a
+    ///   serialization failure, a deadlock, a wait for a lock that ran out.
+    ///   `rg_db::is_contention` knows them by the backend's own codes. Some of
+    ///   them `rg_db::contention::retry_transaction` tries again first, and what
+    ///   reaches a handler's `?` is one its time budget did not suffice for.
     ///
     /// Statement-level faults — a constraint violation, a type mismatch, a
     /// missing table — stay 500: those are bugs, and coming back changes
@@ -599,8 +641,20 @@ impl AppError {
     /// runner heartbeat middleware.
     pub(crate) fn is_db_retryable(e: &sea_orm::DbErr) -> bool {
         use sea_orm::DbErr;
-        matches!(e, DbErr::Conn(_) | DbErr::ConnectionAcquire(_))
-            || rg_db::is_retryable_transaction_error(e)
+        matches!(e, DbErr::Conn(_) | DbErr::ConnectionAcquire(_)) || rg_db::is_contention(e)
+    }
+
+    /// The answer to a failure [`Self::is_db_retryable`] accepts, given what the
+    /// operator's log says of it: `TRY_AGAIN` when others were writing, and
+    /// `DB_UNAVAILABLE` when there is no database to ask.
+    fn transient_db_failure(e: &sea_orm::DbErr) -> Option<fn(String) -> Self> {
+        if rg_db::is_contention(e) {
+            // `TryAgain` reaches the client, so the detail stays in the log.
+            return Some(|_| {
+                Self::TryAgain("The database is busy with other changes, try again".into())
+            });
+        }
+        Self::is_db_retryable(e).then_some(Self::ServiceUnavailable as fn(String) -> Self)
     }
 }
 
@@ -693,12 +747,29 @@ mod tests {
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    /// Housekeeping in the way says nothing about the request, also when the same
+    /// error has words for `git push` on it.
+    #[test]
+    fn a_repository_being_cleaned_up_maps_to_503_with_a_retry_after() {
+        let busy = rg_core::error::try_again("objects are being cleaned up")
+            .context(rg_git::protocol::ClientRefusal::new("for git"));
+        let err: AppError = busy.context("change a ref").into();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.code(), "TRY_AGAIN");
+        let response = err.into_response();
+        assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+    }
+
     /// A `409` would tell a package client that its version is published already.
     #[test]
     fn an_upload_into_a_repository_in_use_maps_to_503() {
         let in_use = rg_core::operation_lock::RepositoryInUse;
         let err: AppError = anyhow::Error::from(in_use).context("publish").into();
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // The database is fine, and the client can be told why it has to wait.
+        assert_eq!(err.code(), "TRY_AGAIN");
+        let response = err.into_response();
+        assert_eq!(response.headers()[header::RETRY_AFTER], "60");
     }
 
     /// A login shed by the password limiter checked nothing. `401` would tell

@@ -118,13 +118,15 @@ pub async fn create(
         created_at: Set(now),
         updated_at: Set(now),
     };
-    let txn = db.begin().await?;
-    let provider = am.insert(&txn).await?;
-    super::security_notification_ops::system_event(&txn, "sso_provider_created", None)
-        .await
-        .map_err(crate::notification::db_error)?;
-    txn.commit().await?;
-    Ok(provider)
+    crate::contention::retry_transaction("create a sign-in provider", || async {
+        let txn = db.begin().await?;
+        let provider = am.clone().insert(&txn).await?;
+        super::security_notification_ops::system_event(&txn, "sso_provider_created", None).await?;
+        txn.commit().await?;
+        Ok(provider)
+    })
+    .await
+    .map_err(crate::notification::db_error)
 }
 
 /// What a provider write did — and, when the slug moved, what moved with it.
@@ -231,6 +233,18 @@ async fn count_identities_on<C: ConnectionTrait>(
 /// statement, and a PATCH that lands in between would leave this one moving
 /// rows off a slug that no longer exists.
 pub async fn update_settings(
+    db: &DatabaseConnection,
+    id: i64,
+    input: SsoProviderInput<'_>,
+) -> Result<SsoProviderUpdate, DbErr> {
+    crate::contention::retry_transaction("change a sign-in provider", || async {
+        Ok(update_settings_once(db, id, input.clone()).await?)
+    })
+    .await
+    .map_err(crate::notification::db_error)
+}
+
+async fn update_settings_once(
     db: &DatabaseConnection,
     id: i64,
     input: SsoProviderInput<'_>,

@@ -211,6 +211,8 @@ impl Transfer {
                 source: "oci/source/",
                 destination: "oci/destination/",
             },
+            &Default::default(),
+            None,
         )
         .await
     }
@@ -375,7 +377,11 @@ async fn an_owner_leaving_does_not_refuse_a_change_of_visibility_on_a_server() {
     assert!(!leaving.is_finished(), "baseline: the removal is held");
     let (settings_db, changed) = (db.clone(), fixture.repo);
     let changing = tokio::spawn(async move {
-        repo_ops::update_settings(&settings_db, changed, None, Some(false)).await
+        let made_public = repo_ops::SettingsUpdate {
+            is_private: Some(false),
+            ..Default::default()
+        };
+        repo_ops::update_settings(&settings_db, changed, &made_public).await
     });
     tokio::time::sleep(SETTLED).await;
     assert!(

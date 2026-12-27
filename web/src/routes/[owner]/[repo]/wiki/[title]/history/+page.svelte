@@ -2,6 +2,7 @@
   import { page } from '$app/state';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import { wiki } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
 
@@ -127,7 +128,7 @@
   {#if loading}
     <div class="loading">{t('common.loading')}</div>
   {:else if error}
-    <div class="error">{error}</div>
+    <ErrorBanner message={error} />
   {:else}
     {#if viewingRev && currentRev}
       <div class="revision-detail">
@@ -194,22 +195,21 @@
   }
   .breadcrumb {
     font-size: 0.9rem;
-    color: var(--text-secondary, #666);
+    color: var(--text-secondary);
   }
   .breadcrumb a {
-    color: var(--link-color, #2563eb);
+    color: var(--link-color);
     text-decoration: none;
   }
   .breadcrumb a:hover { text-decoration: underline; }
   .breadcrumb .sep { margin: 0 0.4rem; }
-  .breadcrumb .current { color: var(--text-primary, #333); font-weight: 600; }
+  .breadcrumb .current { color: var(--text-primary); font-weight: 600; }
 
-  .loading, .error, .empty {
+  .loading, .empty {
     text-align: center;
     padding: 2rem;
-    color: var(--text-secondary, #666);
+    color: var(--text-secondary);
   }
-  .error { color: #dc2626; }
 
   .rev-table {
     width: 100%;
@@ -219,25 +219,25 @@
   .rev-table th {
     text-align: left;
     padding: 0.5rem 0.75rem;
-    border-bottom: 2px solid var(--border-color, #e5e7eb);
-    color: var(--text-secondary, #666);
+    border-bottom: 2px solid var(--border-color);
+    color: var(--text-secondary);
     font-weight: 600;
   }
   .rev-table td {
     padding: 0.5rem 0.75rem;
-    border-bottom: 1px solid var(--border-color, #e5e7eb);
+    border-bottom: 1px solid var(--border-color);
   }
   .rev-id {
-    color: var(--text-secondary, #666);
+    color: var(--text-secondary);
     font-family: monospace;
     width: 3rem;
   }
   .rev-msg { max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .rev-date { color: var(--text-secondary, #666); width: 10rem; }
+  .rev-date { color: var(--text-secondary); width: 10rem; }
 
   .revision-detail { margin-top: 1rem; }
   .rev-meta {
-    background: var(--bg-secondary, #f9fafb);
+    background: var(--bg-secondary);
     padding: 1rem;
     border-radius: 8px;
     margin-bottom: 1rem;
@@ -247,9 +247,9 @@
     flex-wrap: wrap;
   }
   .rev-meta h3 { margin: 0; font-size: 1rem; }
-  .rev-info { margin: 0; color: var(--text-secondary, #666); font-size: 0.85rem; }
+  .rev-info { margin: 0; color: var(--text-secondary); font-size: 0.85rem; }
   .rev-content {
-    background: var(--bg-secondary, #f9fafb);
+    background: var(--bg-secondary);
     padding: 1rem;
     border-radius: 8px;
     overflow-x: auto;
@@ -265,14 +265,14 @@
 
   .btn {
     padding: 0.4rem 1rem;
-    border: 1px solid var(--border-color, #d1d5db);
+    border: 1px solid var(--border-color);
     border-radius: 6px;
-    background: var(--bg-primary, #fff);
+    background: var(--bg-primary);
     cursor: pointer;
     font-size: 0.85rem;
-    color: var(--text-primary, #333);
+    color: var(--text-primary);
   }
-  .btn:hover { background: var(--bg-secondary, #f3f4f6); }
+  .btn:hover { background: var(--bg-secondary); }
   .btn-sm { padding: 0.2rem 0.6rem; font-size: 0.8rem; }
-  .btn-secondary { background: var(--bg-secondary, #f3f4f6); }
+  .btn-secondary { background: var(--bg-secondary); }
 </style>

@@ -493,6 +493,15 @@ fn apply_middleware(
         crate::client_ip::resolve_client_ip_middleware,
     ));
 
+    // hyper drops a request whose connection goes away, and what is written to the
+    // audit log from here down has to know it: see `while_the_client_stays`.
+    let tracker = state.delivery_tracker.clone();
+    let router = router.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            rg_core::task_tracker::while_the_client_stays(tracker.clone(), next.run(request))
+        },
+    ));
+
     // A panic anywhere below — a handler, a gate, the address resolver — ends
     // as a 500 for its request, not as a dropped connection. Inside the
     // security headers, so that answer carries them too.
@@ -1906,6 +1915,11 @@ pub(crate) fn build_all_routes(
             RepoWrite,
             "/repos/{owner}/{name}/wiki",
             api::wiki::create_page,
+        )
+        .delete(
+            RepoWrite,
+            "/repos/{owner}/{name}/wiki",
+            api::wiki::delete_page_by_title,
         )
         .get(
             RepoRead,

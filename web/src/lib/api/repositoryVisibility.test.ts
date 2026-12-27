@@ -90,6 +90,16 @@ describe('repository page visibility', () => {
     expect(page.container.querySelector('[data-repository-content]')).toBeNull();
   });
 
+  // card_cab33d49859e: the lists keep their page and their filter in the address.
+  it.each(['?page=2', '?state=closed', '?state=closed&page=2'])('keeps what is open while a list turns to %s', async (query) => {
+    repos.get.mockResolvedValue({ id: 1 });
+    page = await renderComponent(Harness);
+    const content = page.container.querySelector('[data-repository-content]');
+    setTestPage(`/fixture/secret${query}`, { owner: 'fixture', repo: 'secret' }); await settle();
+    expect(page.container.querySelector('[data-repository-content]')).toBe(content);
+    expect(repos.get).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps mounted forms when sudo replaces the bearer for the same account', async () => {
     const credential = new SvelteMap([['token', 'original']]);
     repos.get.mockImplementation(async () => { credential.get('token'); return { id: 1 }; });

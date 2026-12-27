@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -9,6 +10,7 @@ use sea_orm::{NotSet, Set, TransactionTrait};
 
 use crate::committed_blob::CommittedFiles;
 use crate::db::DbPools;
+use crate::pull_request::ChangedPaths;
 use rg_db::entities::pr_reviewer_request;
 use rg_db::entities::repository::Model as Repository;
 use rg_db::ops::{pr_reviewer_request_ops, user_ops};
@@ -73,6 +75,26 @@ const GITEA_DIALECT_PATHS: &[&str] = &[".gitea/CODEOWNERS", ".forgejo/CODEOWNERS
 /// is refused by name instead of costing what it asks for.
 const GITEA_PATTERN_SIZE_LIMIT: usize = 256 * 1024;
 
+/// How long the reading of one file takes at most, and then its matching.
+///
+/// Neither has a price that the size of the file would tell. An expression of
+/// twenty bytes takes milliseconds to compile, a glob is matched against every
+/// changed path, and a megabyte has room for tens of thousands of both
+/// (card_a0ecc78d44d1). A limit on the number of rules would refuse files that cost
+/// nothing; keeping the compiled expressions instead of compiling them twice would
+/// take a quarter of a megabyte for each.
+const CODEOWNERS_TIME: Duration = Duration::from_secs(5);
+
+/// Matching steps between two looks at the clock.
+const STEPS_PER_LOOK: usize = 1024 * 1024;
+
+/// Matching steps of one rule and one path: the longest rule and a path as long as
+/// a system can hold are sixteen million. Git lets a path be longer.
+const MAX_UNINTERRUPTED_STEPS: usize = 64 * STEPS_PER_LOOK;
+
+/// Owners of one pull request that are looked up. Each takes a few queries.
+const MAX_REQUESTED_OWNERS: usize = 1000;
+
 /// How the patterns of a CODEOWNERS file are read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CodeownersDialect {
@@ -120,11 +142,48 @@ pub struct ParsedCodeowners {
 
 impl ParsedCodeowners {
     /// Owners of the changed paths, each with the line of the rule that named
-    /// it, by the rules of this file's dialect.
+    /// it, by the rules of this file's dialect. When there is no time to find
+    /// out, everybody the file names.
     fn owners_for_paths(&self, paths: &[String]) -> Vec<(usize, String)> {
-        match self.dialect {
-            CodeownersDialect::Glob => owners_for_paths_with_lines(&self.rules, paths),
-            CodeownersDialect::Gitea => gitea_owners_for_paths(&self.rules, paths),
+        let until = Instant::now() + CODEOWNERS_TIME;
+        let owners = match self.dialect {
+            CodeownersDialect::Glob => owners_for_paths_with_lines(&self.rules, paths, until),
+            CodeownersDialect::Gitea => gitea_owners_for_paths(&self.rules, paths, until),
+        };
+        owners.unwrap_or_else(|| {
+            tracing::warn!(
+                rules = self.rules.len(),
+                paths = paths.len(),
+                "matching the changed paths against CODEOWNERS takes too long; every owner it \
+                 names is asked"
+            );
+            self.every_owner()
+        })
+    }
+
+    /// Everybody the file names: a path that is not known may be theirs.
+    fn every_owner(&self) -> Vec<(usize, String)> {
+        let mut owners = Owners::default();
+        for rule in self.rules.iter().filter(|rule| !rule.exclusion) {
+            owners.add(rule);
+        }
+        owners.found
+    }
+}
+
+/// Owners in the order they were found, each once.
+#[derive(Default)]
+struct Owners {
+    found: Vec<(usize, String)>,
+    seen: HashSet<String>,
+}
+
+impl Owners {
+    fn add(&mut self, rule: &CodeownerRule) {
+        for owner in &rule.owners {
+            if self.seen.insert(owner.to_ascii_lowercase()) {
+                self.found.push((rule.line, owner.clone()));
+            }
         }
     }
 }
@@ -303,6 +362,8 @@ pub fn parse_gitea_codeowners(contents: &str) -> ParsedCodeowners {
         dialect: CodeownersDialect::Gitea,
         ..ParsedCodeowners::default()
     };
+    let until = Instant::now() + CODEOWNERS_TIME;
+    let mut is_late = false;
     for (index, source) in contents.lines().enumerate() {
         let line_number = index + 1;
         let tokens = gitea_tokens(source);
@@ -347,7 +408,22 @@ pub fn parse_gitea_codeowners(contents: &str) -> ParsedCodeowners {
             ));
             continue;
         }
-        if let Err(error) = gitea_pattern(pattern) {
+        if !is_late && Instant::now() >= until {
+            is_late = true;
+            parsed.diagnostics.push(CodeownersDiagnostic::new(
+                line_number,
+                declared.as_str(),
+                "the expressions above took all the time there is for this file: this one and \
+                 those below were not checked",
+            ));
+        }
+        // One that was not checked stays a rule: it names an owner.
+        let checked = if is_late {
+            Ok(())
+        } else {
+            gitea_pattern(pattern).map(drop)
+        };
+        if let Err(error) = checked {
             parsed.diagnostics.push(CodeownersDiagnostic::new(
                 line_number,
                 declared.as_str(),
@@ -434,28 +510,60 @@ fn regex_error_summary(error: &regex::Error) -> String {
 
 /// Owners of the changed paths by Gitea's rule: every rule that a changed
 /// path satisfies — matches it, or for a negated rule fails to — contributes
-/// all of its owners, in the order the rules are written.
-fn gitea_owners_for_paths(rules: &[CodeownerRule], paths: &[String]) -> Vec<(usize, String)> {
-    let mut seen = HashSet::new();
-    let mut owners = Vec::new();
+/// all of its owners, in the order the rules are written. `None` when it is not
+/// known by `until`.
+fn gitea_owners_for_paths(
+    rules: &[CodeownerRule],
+    paths: &[String],
+    until: Instant,
+) -> Option<Vec<(usize, String)>> {
+    let mut clock = MatchClock::new(until);
+    let mut owners = Owners::default();
     for rule in rules {
-        // Every rule here compiled once already, in `parse_gitea_codeowners`.
+        // Compiling is a step of its own, and a long one.
+        if !clock.goes_on(STEPS_PER_LOOK) {
+            return None;
+        }
+        // Checked in `parse_gitea_codeowners`, unless that ran out of time.
         let Ok(pattern) = gitea_pattern(&rule.pattern) else {
             continue;
         };
-        if !paths
-            .iter()
-            .any(|path| pattern.is_match(path) != rule.negated)
-        {
-            continue;
-        }
-        for owner in &rule.owners {
-            if seen.insert(owner.to_ascii_lowercase()) {
-                owners.push((rule.line, owner.clone()));
+        for path in paths {
+            if !clock.goes_on(GITEA_PATTERN_SIZE_LIMIT / 64 * (path.len() + 1)) {
+                return None;
+            }
+            if pattern.is_match(path) != rule.negated {
+                owners.add(rule);
+                break;
             }
         }
     }
-    owners
+    Some(owners.found)
+}
+
+/// Looks at the time now and then: matching one short path is quicker than that.
+struct MatchClock {
+    until: Instant,
+    steps: usize,
+}
+
+impl MatchClock {
+    fn new(until: Instant) -> Self {
+        Self { until, steps: 0 }
+    }
+
+    /// Whether there is time for `steps` more, which nobody can interrupt.
+    fn goes_on(&mut self, steps: usize) -> bool {
+        if steps > MAX_UNINTERRUPTED_STEPS {
+            return false;
+        }
+        self.steps = self.steps.saturating_add(steps);
+        if self.steps < STEPS_PER_LOOK {
+            return true;
+        }
+        self.steps = 0;
+        Instant::now() < self.until
+    }
 }
 
 /// The `@owner` declarations of one line; every other declaration is
@@ -521,17 +629,25 @@ fn section_heading(line: &str) -> Option<SectionHeading<'_>> {
 /// Per path and per section the last matching rule wins, unless an exclusion
 /// in that section matches the path — then the section gives it nobody, as in
 /// GitLab, where an excluded path cannot be included again further down. The
-/// sections' winners are combined in the order the sections first appear.
-fn owners_for_paths_with_lines(rules: &[CodeownerRule], paths: &[String]) -> Vec<(usize, String)> {
+/// sections' winners are combined in the order the sections first appear. `None`
+/// when it is not known by `until`.
+fn owners_for_paths_with_lines(
+    rules: &[CodeownerRule],
+    paths: &[String],
+    until: Instant,
+) -> Option<Vec<(usize, String)>> {
+    let mut clock = MatchClock::new(until);
     let sections = rules.iter().map(|rule| rule.section + 1).max().unwrap_or(0);
     let mut excluded = vec![false; sections];
     let mut winners: Vec<Option<&CodeownerRule>> = vec![None; sections];
-    let mut seen = HashSet::new();
-    let mut owners = Vec::new();
+    let mut owners = Owners::default();
     for path in paths {
         excluded.fill(false);
         winners.fill(None);
         for rule in rules {
+            if !clock.goes_on((rule.pattern.len() + 1) * (path.len() + 1)) {
+                return None;
+            }
             if excluded[rule.section] || !pattern_matches(&rule.pattern, path) {
                 continue;
             }
@@ -542,17 +658,12 @@ fn owners_for_paths_with_lines(rules: &[CodeownerRule], paths: &[String]) -> Vec
             }
         }
         for (rule, excluded) in winners.iter().zip(&excluded) {
-            let Some(rule) = rule.filter(|_| !excluded) else {
-                continue;
-            };
-            for owner in &rule.owners {
-                if seen.insert(owner.to_ascii_lowercase()) {
-                    owners.push((rule.line, owner.clone()));
-                }
+            if let Some(rule) = rule.filter(|_| !excluded) {
+                owners.add(rule);
             }
         }
     }
-    owners
+    Some(owners.found)
 }
 
 /// Load CODEOWNERS from the base branch using the standard location priority.
@@ -601,12 +712,14 @@ pub fn load_codeowners(repo_path: &Path, base_branch: &str) -> Result<Option<Par
 /// diagnostic for every matched declaration the engine cannot resolve. A team
 /// owner (`@org/team`) is accepted only for this repository's organization and
 /// only when the team has write/admin permission.
+///
+/// When not all changed paths are known, everybody the file names is asked.
 #[allow(clippy::too_many_arguments)]
 pub async fn request_codeowners(
     db: &impl crate::db::DbPools,
     repo_path: &Path,
     base_branch: &str,
-    changed_paths: &[String],
+    changed_paths: &ChangedPaths,
     repository: &Repository,
     pr_id: i64,
     author_id: i64,
@@ -616,12 +729,16 @@ pub async fn request_codeowners(
     let db = pools.read();
     let repo_path = repo_path.to_path_buf();
     let base_branch = base_branch.to_string();
-    let changed_paths = changed_paths.to_vec();
+    let changed_paths = changed_paths.clone();
     let Some((parsed, owners)) = tokio::task::spawn_blocking(move || {
         let Some(parsed) = load_codeowners(&repo_path, &base_branch)? else {
             return Ok::<_, anyhow::Error>(None);
         };
-        let owners = parsed.owners_for_paths(&changed_paths);
+        let owners = if changed_paths.complete {
+            parsed.owners_for_paths(&changed_paths.paths)
+        } else {
+            parsed.every_owner()
+        };
         Ok(Some((parsed, owners)))
     })
     .await??
@@ -632,7 +749,18 @@ pub async fn request_codeowners(
     let mut requested = Vec::new();
     let mut diagnostics = parsed.diagnostics;
     let mut seen_users = HashSet::new();
-    for (line, owner) in owners {
+    for (index, (line, owner)) in owners.into_iter().enumerate() {
+        if index == MAX_REQUESTED_OWNERS {
+            diagnostics.push(CodeownersDiagnostic::new(
+                line,
+                format!("@{owner}"),
+                format!(
+                    "a pull request asks at most {MAX_REQUESTED_OWNERS} owners; this one and \
+                     those after it were left out"
+                ),
+            ));
+            break;
+        }
         let mut candidates = Vec::new();
         if let Some((org_name, team_name)) = owner.split_once('/') {
             if team_name.contains('/') {
@@ -1063,6 +1191,48 @@ mod tests {
         assert_eq!(receiver.recv_timeout(Duration::from_secs(2)), Ok(false));
     }
 
+    /// The owners a file gives `paths`, or a failure when nobody has them within a
+    /// minute.
+    fn owners_soon(
+        parse: fn(&str) -> ParsedCodeowners,
+        contents: String,
+        paths: Vec<String>,
+    ) -> Vec<String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let owners = parse(&contents).owners_for_paths(&paths);
+            sender.send(owners).unwrap();
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the file is still being read")
+            .into_iter()
+            .map(|(_, owner)| owner)
+            .collect()
+    }
+
+    /// Each of these takes milliseconds to compile, and a megabyte has room for
+    /// tens of thousands. The rule nobody got to asks for its owner.
+    #[test]
+    fn a_file_of_expensive_expressions_is_not_read_to_its_end() {
+        let mut contents = "(.{100}){5} @many\n".repeat(50_000);
+        contents.push_str("nowhere/.* @last\n");
+        let owners = owners_soon(parse_gitea_codeowners, contents, vec!["a.rs".into()]);
+        assert_eq!(owners, ["many", "last"]);
+    }
+
+    #[test]
+    fn a_file_of_expensive_globs_is_not_matched_to_its_end() {
+        let glob = format!("{}b", "**a".repeat(1_300));
+        let mut contents = format!("{glob} @many\n").repeat(200);
+        contents.push_str("nowhere/** @last\n");
+        let paths = (0..1_000)
+            .map(|n| format!("{}{n}", "a".repeat(2_000)))
+            .collect();
+        let owners = owners_soon(parse_codeowners, contents, paths);
+        assert_eq!(owners, ["many", "last"]);
+    }
+
     #[test]
     fn long_literal_does_not_recurse_on_a_small_stack() {
         std::thread::Builder::new()
@@ -1101,10 +1271,20 @@ mod tests {
     /// Resolve owners for changed paths. As in GitHub CODEOWNERS, the last
     /// matching rule wins for each path.
     fn owners_for_paths(rules: &[CodeownerRule], paths: &[String]) -> Vec<String> {
-        owners_for_paths_with_lines(rules, paths)
+        let until = Instant::now() + CODEOWNERS_TIME;
+        owners_for_paths_with_lines(rules, paths, until)
+            .expect("the examples of these tests are short")
             .into_iter()
             .map(|(_, owner)| owner)
             .collect()
+    }
+
+    /// A change of these paths and no others.
+    fn changed(paths: &[&str]) -> ChangedPaths {
+        ChangedPaths {
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+            complete: true,
+        }
     }
 
     /// The document an author of a *repository* — not an operator of this
@@ -2067,7 +2247,7 @@ mod tests {
             &db,
             &bare,
             "main",
-            &["README.md".into(), "src/lib.rs".into()],
+            &changed(&["README.md", "src/lib.rs"]),
             &repository,
             pull_request.id,
             owner.id,
@@ -2104,7 +2284,7 @@ mod tests {
             &db,
             &bare,
             "main",
-            &["README.md".into(), "src/lib.rs".into()],
+            &changed(&["README.md", "src/lib.rs"]),
             &repository,
             pull_request.id,
             owner.id,
@@ -2237,7 +2417,7 @@ mod tests {
             &db,
             &bare,
             "main",
-            &["src/lib.rs".into()],
+            &changed(&["src/lib.rs"]),
             &repository,
             pull_request.id,
             owner.id,

@@ -22,6 +22,8 @@ const BOT: &str = "alice-agent";
 /// How the bot's comment on a run's start begins.
 const STARTED: &str = "I'm on it.";
 const PREFIX: &str = "refs/heads/agent/alice-agent/";
+/// The branch a round on the pull request from it may write.
+const FIX_BRANCH: &str = "refs/heads/agent/alice-agent/1-fix";
 const IMAGE: &str = "ghcr.io/acme/agent:1";
 const COMMAND: &str = "run-agent --task \"$PLOMBIR_TASK_FILE\"";
 
@@ -1934,6 +1936,14 @@ async fn routes_that_take_access_away(f: &Fixture) -> (i64, Vec<Taking>) {
             format!("admin/users/{carol_id}"),
             json!({ "is_active": false }),
         ),
+        // Last: there is nobody to give anything back to after it.
+        (
+            None,
+            f.alice.clone(),
+            Method::DELETE,
+            format!("admin/users/{carol_id}"),
+            Value::Null,
+        ),
     ];
     let routes = routes
         .into_iter()
@@ -1974,6 +1984,42 @@ async fn every_route_that_takes_access_away_ends_the_runs_at_once() {
             (ended.status.as_str(), ended.active),
             ("cancelled", None),
             "{method} {path} left a run going that rests on what it took away"
+        );
+    }
+}
+
+/// An account its holder deletes, and a bot its owner deletes, leave no run
+/// going either (card_108f6865e91b).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_ones_account_or_ones_bot_ends_the_runs_at_once() {
+    let f = fixture().await;
+    let (carol, carol_id) = f.collaborator("carol", "write").await;
+    for (what, token, bot_id, starter, path, body) in [
+        (
+            "one's own account",
+            &carol,
+            f.bot.id,
+            carol_id,
+            "users/me".to_string(),
+            serde_json::json!({ "password": "Qz7$wRtm" }),
+        ),
+        (
+            "one's bot",
+            &f.alice,
+            f.bot.id,
+            f.alice_id,
+            format!("users/bots/{BOT}"),
+            serde_json::Value::Null,
+        ),
+    ] {
+        let run = f.active_run(bot_id, starter).await;
+        let (status, answer) = f.answer(token, reqwest::Method::DELETE, &path, body).await;
+        assert_ne!(status, 202, "{what}: {answer}");
+        let ended = f.run_row(run).await;
+        assert_eq!(
+            (ended.status.as_str(), ended.active),
+            ("cancelled", None),
+            "deleting {what} left a run going"
         );
     }
 }
@@ -2155,6 +2201,160 @@ async fn a_bot_taken_along_with_its_owner_stops_at_once() {
     assert_eq!(answer["revoked"][0]["kind"], "bot", "{answer}");
     let ended = f.run_row(run).await;
     assert_eq!((ended.status.as_str(), ended.active), ("cancelled", None));
+}
+
+impl Fixture {
+    /// Give the bot to somebody else than the repository's owner, so that only
+    /// the bot rests on them; their id.
+    async fn bot_answers_to(&self, name: &str) -> i64 {
+        let (_, id) = register_full(&self.base, name, &format!("{name}@example.test")).await;
+        rg_db::entities::user::Entity::update_many()
+            .col_expr(
+                rg_db::entities::user::Column::BotOwnerId,
+                sea_orm::sea_query::Expr::value(id),
+            )
+            .filter(rg_db::entities::user::Column::Id.eq(self.bot.id))
+            .exec(&self.db)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// Disable an account past the route that would stop its runs.
+    async fn disable(&self, user_id: i64) {
+        rg_db::ops::user_ops::update_by_id(&self.db, user_id, None, None, None, Some(false))
+            .await
+            .unwrap()
+            .expect("the account");
+    }
+}
+
+/// A bot answers to a person, and starts nothing for anybody once that person
+/// is disabled (card_9a450a31eb2d).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_whose_owner_is_disabled_starts_nothing() {
+    let f = fixture().await;
+    let dana_id = f.bot_answers_to("dana").await;
+    f.disable(dana_id).await;
+    f.assert_refused(f.alice_id, "owner_disabled", "my owner")
+        .await;
+}
+
+/// Nor does a bot whose own account an administrator disabled: what it may
+/// write to says nothing of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disabled_bot_starts_nothing_and_is_handed_nothing() {
+    let f = fixture().await;
+    f.disable(f.bot.id).await;
+    f.assert_refused(f.alice_id, "bot_disabled", "my account is disabled")
+        .await;
+
+    // One that was in the queue by then.
+    let f = fixture().await;
+    f.assign_in_core(f.alice_id).await;
+    let run = f.runs().await.remove(0);
+    let attempt = f.attempts(run.id).await.remove(0);
+    let pipeline = f.pipeline(attempt.pipeline_id.expect("queued")).await;
+    f.disable(f.bot.id).await;
+    let handed_out = rg_core::agent::job::job_credentials(
+        &f.db,
+        true,
+        &f.state.encryption_key,
+        Some(&f.base),
+        &pipeline,
+    )
+    .await
+    .unwrap()
+    .expect("an agent run's pipeline");
+    assert!(
+        handed_out.is_err(),
+        "the credentials of a disabled bot were handed out"
+    );
+}
+
+/// A run that waited in the queue when its bot's owner was disabled hands out
+/// neither the model key nor a token, and recovery ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_run_hands_out_nothing_once_its_bots_owner_is_disabled() {
+    let f = fixture().await;
+    f.save_profile(|update| {
+        update.model_key = rg_core::agent::profile::ModelKey::Set(MODEL_KEY.to_string());
+    })
+    .await;
+    let dana_id = f.bot_answers_to("dana").await;
+    f.assign_in_core(f.alice_id).await;
+    let run = f.runs().await.remove(0);
+    let attempt = f.attempts(run.id).await.remove(0);
+    let pipeline = f.pipeline(attempt.pipeline_id.expect("queued")).await;
+    let hand_out = || async {
+        rg_core::agent::job::job_credentials(
+            &f.db,
+            true,
+            &f.state.encryption_key,
+            Some(&f.base),
+            &pipeline,
+        )
+        .await
+        .unwrap()
+        .expect("an agent run's pipeline")
+    };
+    assert!(
+        hand_out().await.is_ok(),
+        "the job of a bot whose owner stands is handed out"
+    );
+
+    f.disable(dana_id).await;
+
+    let refused = hand_out()
+        .await
+        .expect_err("the model key of a bot whose owner is disabled was handed out");
+    assert!(refused.0.contains("owner"), "{refused:?}");
+
+    let recovered = rg_core::agent::run::recover(
+        &f.state.db_pools(),
+        &f.state.agent_run_launcher(),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.ended, 1);
+    let ended = f.run_row(run.id).await;
+    assert_eq!((ended.status.as_str(), ended.active), ("cancelled", None));
+}
+
+/// Disabling a person stops the runs of their bots at once, whoever asked for
+/// them, as it does the runs that person started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabling_the_owner_of_a_bot_ends_its_runs_at_once() {
+    let f = fixture().await;
+    rg_db::entities::user::Entity::update_many()
+        .col_expr(
+            rg_db::entities::user::Column::IsAdmin,
+            sea_orm::sea_query::Expr::value(true),
+        )
+        .filter(rg_db::entities::user::Column::Id.eq(f.alice_id))
+        .exec(&f.db)
+        .await
+        .unwrap();
+    let dana_id = f.bot_answers_to("dana").await;
+    let run = f.active_run(f.bot.id, f.alice_id).await;
+
+    let (status, answer) = f
+        .answer(
+            &f.alice,
+            reqwest::Method::PATCH,
+            &format!("admin/users/{dana_id}"),
+            serde_json::json!({ "is_active": false }),
+        )
+        .await;
+
+    assert_eq!(status, 200, "{answer}");
+    let ended = f.run_row(run).await;
+    assert_eq!(
+        (ended.status.as_str(), ended.active),
+        ("cancelled", None),
+        "the bot of a disabled person goes on working"
+    );
 }
 
 /// The owner switching the profile off, or taking the repository off it,
@@ -3484,6 +3684,9 @@ async fn only_the_winning_claim_writes_the_hand_out() {
         })
     };
     for (runner, won) in [(first.id, true), (second.id, false)] {
+        rg_db::ops::runner_ops::mark_polling_runner_online(&f.db, runner)
+            .await
+            .unwrap();
         assert_eq!(
             rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(
                 &f.db,
@@ -3982,6 +4185,7 @@ async fn an_iteration_that_pushes_to_its_branch_succeeds_without_a_new_pull_requ
     let mut as_iteration: rg_db::entities::agent_run::ActiveModel = run.clone().into();
     as_iteration.pull_request_id = Set(Some(pr.id));
     as_iteration.iteration = Set(2);
+    as_iteration.write_ref_prefix = Set(Some(FIX_BRANCH.to_string()));
     as_iteration.commit_sha = Set(pr.head_sha.clone());
     as_iteration.update(&f.db).await.unwrap();
     let before = f.pull_requests().await.len();
@@ -4002,6 +4206,298 @@ async fn an_iteration_that_pushes_to_its_branch_succeeds_without_a_new_pull_requ
         .await
         .iter()
         .any(|c| c.contains(&format!("I pushed changes to #{number}"))));
+}
+
+/// A round whose job is over and has pushed, on a pull request that has not
+/// heard of the push: what the round did can be read off the branch alone.
+struct RoundAtItsEnd {
+    run_id: i64,
+    pr: rg_db::entities::pull_request::Model,
+    pipeline_id: i64,
+    token: String,
+}
+
+impl Fixture {
+    async fn round_at_its_end(&self) -> RoundAtItsEnd {
+        let response = self
+            .http
+            .post(format!("{}/api/v1/repos/alice/app/pulls", self.base))
+            .bearer_auth(&self.alice)
+            .json(&serde_json::json!({
+                "title": "Fix", "head": "agent/alice-agent/1-fix", "base": "main",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201);
+        let pr = self.pull_requests().await.remove(0);
+        let (run, attempt, token) = self.launched_with_token(self.alice_id).await;
+        let run_id = run.id;
+        let mut round: rg_db::entities::agent_run::ActiveModel = run.into();
+        round.status = Set("running".to_string());
+        round.pull_request_id = Set(Some(pr.id));
+        round.iteration = Set(2);
+        round.write_ref_prefix = Set(Some(FIX_BRANCH.to_string()));
+        round.commit_sha = Set(pr.head_sha.clone());
+        round.update(&self.db).await.unwrap();
+
+        // Straight into the repository: the server that would tell the pull
+        // request takes no part in it.
+        let worktree = tempfile::tempdir().unwrap();
+        let seed = |args: &[&str]| git(args, Some(worktree.path()));
+        seed(&["clone", "--quiet", &self.app().to_string_lossy(), "."]);
+        seed(&["config", "user.name", "Agent"]);
+        seed(&["config", "user.email", "agent@example.test"]);
+        seed(&["commit", "--quiet", "--allow-empty", "-m", "more"]);
+        seed(&["push", "--quiet", "origin", &format!("HEAD:{FIX_BRANCH}")]);
+
+        let pipeline_id = attempt.pipeline_id.unwrap();
+        self.end_pipeline(pipeline_id, "success").await;
+        RoundAtItsEnd {
+            run_id,
+            pr,
+            pipeline_id,
+            token,
+        }
+    }
+
+    fn app(&self) -> std::path::PathBuf {
+        self._dir.path().join("repos/alice/app.git")
+    }
+
+    async fn end_pipeline(&self, pipeline_id: i64, status: &str) {
+        let now = Some(chrono::Utc::now().naive_utc());
+        assert!(rg_db::ops::pipeline_ops::settle_pipeline_if_active(
+            &self.db,
+            pipeline_id,
+            status,
+            None,
+            now
+        )
+        .await
+        .unwrap());
+    }
+
+    /// Put the end of its job `ago`.
+    async fn job_ended(&self, round: &RoundAtItsEnd, ago: chrono::Duration) {
+        rg_db::entities::pipeline::Entity::update_many()
+            .col_expr(
+                rg_db::entities::pipeline::Column::FinishedAt,
+                sea_orm::sea_query::Expr::value(chrono::Utc::now().naive_utc() - ago),
+            )
+            .filter(rg_db::entities::pipeline::Column::Id.eq(round.pipeline_id))
+            .exec(&self.db)
+            .await
+            .unwrap();
+    }
+
+    /// Put the first time its outcome could not be read `ago`.
+    async fn first_failed(&self, round: &RoundAtItsEnd, ago: chrono::Duration) {
+        rg_db::entities::agent_run_attempt::Entity::update_many()
+            .col_expr(
+                rg_db::entities::agent_run_attempt::Column::FinishedAt,
+                sea_orm::sea_query::Expr::value(chrono::Utc::now() - ago),
+            )
+            .filter(rg_db::entities::agent_run_attempt::Column::RunId.eq(round.run_id))
+            .exec(&self.db)
+            .await
+            .unwrap();
+    }
+
+    async fn recover(&self) -> rg_core::agent::run::Recovered {
+        rg_core::agent::run::recover(
+            &self.state.db_pools(),
+            &self.state.agent_run_launcher(),
+            rg_core::agent::run::UNQUEUED_RUN_GRACE,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+/// A runner reports the end of a job before the pull request has heard of what
+/// the job pushed (card_b81cd22a000b). The branch says it moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_that_pushed_succeeds_before_its_pull_request_has_heard_of_it() {
+    let f = fixture().await;
+    let round = f.round_at_its_end().await;
+    let pools = f.state.db_pools();
+    assert!(
+        rg_core::agent::run::pipeline_settled(&pools, &f.state.repo_root, round.pipeline_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(f.pr_row(round.pr.id).await.head_sha, round.pr.head_sha);
+    let ended = f.run_row(round.run_id).await;
+    assert_eq!(ended.status, "succeeded", "{:?}", ended.failure_reason);
+}
+
+/// What a run did may be out of reach for a moment. Its job is over all the
+/// same: the token goes at once, and the outcome is recorded by the first pass
+/// that can read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_whose_outcome_cannot_be_read_yet_loses_its_token_and_ends_later() {
+    let f = fixture().await;
+    let round = f.round_at_its_end().await;
+    let away = f.app().with_extension("away");
+    std::fs::rename(f.app(), &away).unwrap();
+
+    let pools = f.state.db_pools();
+    let told =
+        rg_core::agent::run::pipeline_settled(&pools, &f.state.repo_root, round.pipeline_id).await;
+    assert!(told.is_err(), "{told:?}");
+    f.assert_token_dead(&round.token).await;
+    assert_eq!(f.recover().await.ended, 0);
+    assert_eq!(f.run_row(round.run_id).await.active, Some(true));
+
+    std::fs::rename(&away, f.app()).unwrap();
+    assert_eq!(f.recover().await.ended, 1);
+    let ended = f.run_row(round.run_id).await;
+    assert_eq!(ended.status, "succeeded", "{:?}", ended.failure_reason);
+}
+
+/// A run whose outcome stays out of reach does not hold its bot for ever. The
+/// time is counted from the first time the server failed to read it, and a
+/// restart does not move that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_whose_outcome_is_never_read_fails_and_says_why() {
+    let f = fixture().await;
+    let round = f.round_at_its_end().await;
+    std::fs::rename(f.app(), f.app().with_extension("away")).unwrap();
+    f.job_ended(&round, chrono::Duration::hours(3)).await;
+
+    assert_eq!(f.recover().await.ended, 0);
+    let attempt = f.attempts(round.run_id).await.remove(0);
+    let first = attempt
+        .finished_at
+        .expect("the first failure is written down");
+    assert!(chrono::Utc::now() - first < chrono::Duration::minutes(1));
+
+    f.first_failed(&round, chrono::Duration::minutes(14)).await;
+    assert_eq!(f.recover().await.ended, 0);
+    assert_eq!(f.run_row(round.run_id).await.status, "running");
+
+    f.first_failed(&round, chrono::Duration::minutes(16)).await;
+    assert_eq!(f.recover().await.ended, 1);
+    let ended = f.run_row(round.run_id).await;
+    assert_eq!((ended.status.as_str(), ended.active), ("failed", None));
+    let reason = ended.failure_reason.unwrap();
+    assert!(
+        reason.contains("could not find out") && reason.contains("15 minutes"),
+        "{reason}"
+    );
+    // Where the server keeps its files is nobody's business but the operator's.
+    let root = f._dir.path().to_string_lossy().to_string();
+    assert!(!reason.contains(&root), "{reason}");
+    f.assert_token_dead(&round.token).await;
+    assert_eq!(f.audited("agent.run_finished").await.len(), 1);
+}
+
+/// W14RE-R1: a server that was down, or is new, finds jobs that ended long ago.
+/// The first error it meets says nothing about what they did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_error_after_a_long_absence_fails_no_run() {
+    use sea_orm::ConnectionTrait as _;
+
+    let f = fixture().await;
+    let round = f.round_at_its_end().await;
+    let away = f.app().with_extension("away");
+    f.job_ended(&round, chrono::Duration::hours(3)).await;
+
+    // An error on the way to the outcome, which is not even asked for.
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        let db = f.db.clone();
+        async move { db.execute_unprepared(&sql).await.unwrap() }
+    };
+    f.first_failed(&round, chrono::Duration::hours(2)).await;
+    rename("agent_profiles", "profiles_away").await;
+    assert_eq!(f.recover().await.ended, 0);
+    rename("profiles_away", "agent_profiles").await;
+    assert_eq!(f.run_row(round.run_id).await.status, "running");
+
+    // One in reading it: on the first pass of a server that had failed to read
+    // it before it went down too.
+    std::fs::rename(f.app(), &away).unwrap();
+    let first_pass = rg_core::agent::run::recover(
+        &f.state.db_pools(),
+        &f.state.agent_run_launcher(),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_pass.ended, 0);
+    std::fs::rename(&away, f.app()).unwrap();
+
+    assert_eq!(f.recover().await.ended, 1);
+    let ended = f.run_row(round.run_id).await;
+    assert_eq!(ended.status, "succeeded", "{:?}", ended.failure_reason);
+}
+
+/// The token goes at once, also when another writer holds the database for
+/// longer than one statement waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_token_of_a_run_waits_out_a_busy_database() {
+    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+
+    let f = fixture().await;
+    let round = f.round_at_its_end().await;
+    std::fs::rename(f.app(), f.app().with_extension("away")).unwrap();
+
+    let writer = f.db.begin().await.unwrap();
+    writer
+        .execute_unprepared("UPDATE agent_runs SET iteration = iteration")
+        .await
+        .unwrap();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+        writer.commit().await.unwrap();
+    };
+    let pools = f.state.db_pools();
+    let (told, ()) = tokio::join!(
+        rg_core::agent::run::pipeline_settled(&pools, &f.state.repo_root, round.pipeline_id),
+        release
+    );
+    assert!(told.is_err(), "its outcome is out of reach");
+    f.assert_token_dead(&round.token).await;
+}
+
+/// One run whose outcome cannot be read does not keep the runs after it from
+/// being told that their jobs are over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_cannot_be_ended_does_not_hold_up_the_next() {
+    let f = fixture().await;
+    let round = f.round_at_its_end().await;
+    std::fs::rename(f.app(), f.app().with_extension("away")).unwrap();
+    let attempt = f.run_attempt(f.other_repo_id, f.bot.id).await;
+    let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+        &f.db,
+        f.other_repo_id,
+        &f.main_sha,
+        "refs/heads/main",
+        "agent_run",
+        Some(f.bot.id),
+    )
+    .await
+    .unwrap();
+    assert!(
+        rg_db::ops::agent_run_ops::link_attempt_pipeline(&f.db, attempt, pipeline.id)
+            .await
+            .unwrap()
+    );
+    f.end_pipeline(pipeline.id, "canceled").await;
+
+    let ended = rg_core::agent::run::settle_runs_of_settled_pipelines(
+        &f.state.db_pools(),
+        &f.state.repo_root,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ended, 1);
+    let runs = f.runs_by_id().await;
+    assert_eq!(runs[0].id, round.run_id);
+    assert_eq!(runs[0].active, Some(true));
+    assert_eq!(runs[1].status, "cancelled");
 }
 
 /// A pipeline cancelled behind the run's back (the CI page's cancel) ends
@@ -5520,6 +6016,7 @@ async fn the_whole_cycle_from_assignment_to_a_persons_merge() {
             &pull_request,
             None,
             &f.state.pipeline_ci(),
+            None,
         )
         .await
         .expect("the gate answers")
@@ -5636,6 +6133,7 @@ async fn the_attempt_token_expires_with_its_job_not_with_the_profile() {
     let pipeline = f.pipeline(pipeline_id).await;
     let credentials = rg_core::agent::job::job_credentials(
         &f.db,
+        true,
         &f.state.encryption_key,
         Some(&f.base),
         &pipeline,
@@ -5679,6 +6177,7 @@ async fn a_run_cancelled_during_its_hand_out_leaves_no_live_token() {
         .await;
     let credentials = rg_core::agent::job::job_credentials(
         &f.db,
+        true,
         &f.state.encryption_key,
         Some(&f.base),
         &pipeline,
@@ -5756,4 +6255,239 @@ async fn an_agent_runs_job_holds_no_ci_job_token_and_one_naming_it_is_refused() 
         403,
         "a job token for an agent run's job was exchanged for a workload identity"
     );
+}
+
+// ── Agents switched off on the server (card_002f31f9cd1d) ──────────────────
+
+impl Fixture {
+    /// The same instance started again with `[agents] enabled = false`: its
+    /// state, and the address it answers at.
+    async fn restarted_with_agents_off(&self) -> (rg_http::AppState, String) {
+        let mut state = self.state.clone();
+        state.agents_enabled = false;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let app = rg_http::create_router_for_test(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        wait_for_listener(&addr).await;
+        (state, format!("http://{addr}"))
+    }
+}
+
+/// An administrator who switches agents off and restarts the server stops
+/// them: a run still waiting for its pipeline is not queued, a run with a
+/// live job and token is stopped, and the bot says why on the issue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_ends_every_run_where_agents_are_switched_off() {
+    for waiting in [true, false] {
+        let f = fixture().await;
+        let (run, attempt, token) = f.launched_with_token(f.alice_id).await;
+        f.ci.take();
+        let pipeline_id = attempt.pipeline_id.expect("queued");
+        if waiting {
+            // The assignment committed and the request that queues it did not
+            // get that far.
+            rg_db::entities::agent_run_attempt::Entity::update_many()
+                .col_expr(
+                    rg_db::entities::agent_run_attempt::Column::PipelineId,
+                    sea_orm::sea_query::Expr::value(Option::<i64>::None),
+                )
+                .exec(&f.db)
+                .await
+                .unwrap();
+        }
+        let (state, _) = f.restarted_with_agents_off().await;
+
+        let recovered = rg_core::agent::run::recover(
+            &state.db_pools(),
+            &state.agent_run_launcher(),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            f.ci.take().is_empty(),
+            "a run was queued on a server whose agents are switched off"
+        );
+        assert_eq!(
+            (recovered.queued, recovered.ended),
+            (0, 1),
+            "waiting: {waiting}"
+        );
+        let ended = f.run_row(run.id).await;
+        assert_eq!((ended.status.as_str(), ended.active), ("cancelled", None));
+        let reason = ended.failure_reason.expect("a reason");
+        assert!(
+            reason.contains("switched off on this server"),
+            "waiting: {waiting}: {reason}"
+        );
+        if !waiting {
+            assert_eq!(f.pipeline(pipeline_id).await.status, "canceled");
+        }
+        f.assert_token_dead(&token).await;
+        let comments = f.bot_comments().await;
+        assert_eq!(comments.len(), 1, "{comments:?}");
+        assert!(
+            comments[0].contains("switched off on this server"),
+            "{}",
+            comments[0]
+        );
+    }
+}
+
+/// The token of a run opens nothing from the first request on, whether or not
+/// recovery has come to the run yet: not MCP, not git, and not the LFS address
+/// it was given before the restart. The bot's own token is an ordinary one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_token_of_a_run_opens_nothing_where_agents_are_switched_off() {
+    let f = fixture().await;
+    let (_, _, of_the_run) = f.launched_with_token(f.alice_id).await;
+    let of_the_bot = rg_core::auth::access_token::issue(
+        &f.db,
+        rg_core::auth::access_token::NewAccessToken {
+            user_id: f.bot.id,
+            name: "the bot's own".to_string(),
+            scopes: "repo".to_string(),
+            expires_at: None,
+            repository_ids: None,
+            mcp_tools: None,
+            deny_protected_merge: false,
+            write_ref_prefix: None,
+            allow_git: true,
+            agent_run_attempt_id: None,
+        },
+    )
+    .await
+    .unwrap()
+    .raw;
+    let payload = b"an object the agent had begun to push";
+    let batch = f.lfs_batch(&of_the_run, "app", "upload", payload).await;
+    assert_eq!(batch.status(), 200, "{}", batch.text().await.unwrap());
+    let batch: serde_json::Value = batch.json().await.unwrap();
+    let upload = batch["objects"][0]["actions"]["upload"]["href"]
+        .as_str()
+        .expect("upload href");
+    let (_, off) = f.restarted_with_agents_off().await;
+
+    let answers = async |base: &str, token: &str| {
+        let mcp = f
+            .http
+            .post(format!("{base}/api/v1/mcp"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        let git = f
+            .http
+            .get(format!(
+                "{base}/alice/app.git/info/refs?service=git-upload-pack"
+            ))
+            .basic_auth(BOT, Some(token));
+        [
+            mcp.send().await.unwrap().status().as_u16(),
+            git.send().await.unwrap().status().as_u16(),
+        ]
+    };
+    assert_eq!(answers(&f.base, &of_the_run).await, [200, 200], "baseline");
+    assert_eq!(
+        answers(&off, &of_the_run).await,
+        [401, 401],
+        "the token of a run is still good for MCP or git"
+    );
+    assert_eq!(answers(&off, &of_the_bot).await, [200, 200]);
+
+    // The address alone is the credential, so none is sent along.
+    let upload_to = async |base: &str| {
+        let sent = f.http.put(upload.replace(&f.base, base));
+        sent.body(payload.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(upload_to(&off).await, 401);
+    assert_eq!(upload_to(&f.base).await, 200, "baseline");
+}
+
+/// An external runner that polls a server whose agents are switched off is
+/// handed neither the model key nor a token, whatever recovery has got to so
+/// far; an ordinary job it is handed as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_external_runner_gets_no_agent_job_where_agents_are_switched_off() {
+    let f = fixture().await;
+    f.save_profile(|update| {
+        update.model_key = rg_core::agent::profile::ModelKey::Set(MODEL_KEY.to_string());
+    })
+    .await;
+    f.assign_in_core(f.alice_id).await;
+    let run = f.runs().await.remove(0);
+    let attempt = f.attempts(run.id).await.remove(0);
+    let agent_job = f.agent_job(attempt.pipeline_id.expect("queued")).await;
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        &f.db,
+        f.repo_id,
+        "agent-runner",
+        "[]",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, base) = f.restarted_with_agents_off().await;
+    let poll = || {
+        f.http
+            .get(format!(
+                "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+                runner.id
+            ))
+            .bearer_auth(&runner_token)
+            .header(
+                rg_core::ci::RUNNER_PROTOCOL_HEADER,
+                rg_core::ci::EGRESS_PROTOCOL.to_string(),
+            )
+            .send()
+    };
+
+    let refused = poll().await.unwrap();
+    let status = refused.status();
+    let answer = refused.text().await.unwrap();
+    assert!(
+        !answer.contains(MODEL_KEY),
+        "the model key left a server whose agents are switched off"
+    );
+    assert_eq!(status, 409, "{answer}");
+    assert!(answer.contains("switched off on this server"), "{answer}");
+    assert!(
+        rg_db::entities::access_token::Entity::find()
+            .filter(rg_db::entities::access_token::Column::AgentRunAttemptId.eq(attempt.id))
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_none(),
+        "a token was stored for a job that was not handed out"
+    );
+    let settled = rg_db::ops::pipeline_ops::get_job(&f.db, agent_job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.status, "failed");
+
+    let ordinary = rg_db::ops::pipeline_ops::create_pipeline(
+        &f.db,
+        f.repo_id,
+        &f.main_sha,
+        "refs/heads/main",
+        "push",
+        Some(f.alice_id),
+    )
+    .await
+    .unwrap();
+    let ordinary_job = f.agent_job(ordinary.id).await;
+    let handed = poll().await.unwrap();
+    assert_eq!(handed.status(), 200, "an ordinary job was refused");
+    let handed: serde_json::Value = handed.json().await.unwrap();
+    assert_eq!(handed["job_id"], ordinary_job.id);
 }

@@ -3,7 +3,8 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait,
+    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, Set,
+    TransactionTrait,
 };
 
 use crate::db::DbPools;
@@ -314,6 +315,17 @@ pub(crate) async fn insert_with_repo_number(
     Ok(issue)
 }
 
+/// Refuse to put an issue into a milestone that was deleted since the caller
+/// found it, and keep it from being deleted until `txn` has committed.
+async fn hold_milestone(txn: &DatabaseTransaction, milestone: Option<i64>) -> Result<()> {
+    match milestone {
+        Some(id) if !rg_db::ops::milestone_ops::hold(txn, id).await? => {
+            Err(crate::error::not_found("milestone"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Insert one issue under exactly `number` — the number it had on the
 /// platform it is imported from, so `Fixes #45` in the imported history still
 /// closes the issue it closed there.
@@ -383,6 +395,7 @@ where
         };
 
         let numbered: Result<Issue> = async {
+            hold_milestone(&txn, model.milestone_id.try_as_ref().copied().flatten()).await?;
             let number = issue_ops::next_number(&txn, repo_id).await?;
             after_allocate(attempt).await;
             let mut candidate = model.clone();
@@ -697,6 +710,7 @@ pub async fn update_issue(
             async move {
                 let txn = db.begin().await.context("db: begin transaction")?;
                 let written: Result<_> = async {
+                    hold_milestone(&txn, milestone_id.flatten()).await?;
                     let updated = active.update(&txn).await.context("db: update issue")?;
                     if let Some(ids) = label_ids {
                         issue_label_ops::set_labels(&txn, issue_id, ids).await?;
@@ -1175,6 +1189,77 @@ mod number_allocation_tests {
             [1, 2],
             "both correct creates keep a number, and the numbers are consecutive"
         );
+    }
+
+    /// The route has found the milestone, and it is deleted before the issue
+    /// is written: the issue must not name it (card_b4d057ac5a87).
+    #[tokio::test]
+    async fn an_issue_is_not_put_into_a_milestone_that_is_gone() {
+        let (_dir, db, user_id, repo_id) = repo_fixture("gonemilestone").await;
+        let now = Utc::now();
+        let milestone = rg_db::ops::milestone_ops::create(
+            &db,
+            rg_db::entities::milestone::ActiveModel {
+                repo_id: Set(repo_id),
+                title: Set("1.0".to_string()),
+                state: Set("open".to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create a milestone");
+        let create = |title: &'static str, milestone_id: Option<i64>| {
+            create_issue(
+                &db,
+                repo_id,
+                user_id,
+                title.to_string(),
+                None,
+                None,
+                milestone_id,
+            )
+        };
+        let planned = create("planned", Some(milestone.id)).await.expect("create");
+        assert_eq!(planned.milestone_id, Some(milestone.id));
+        let issue = create("written before", None).await.expect("create");
+        rg_db::ops::milestone_ops::delete_by_id(&db, milestone.id)
+            .await
+            .expect("delete the milestone");
+
+        let not_found = |error: anyhow::Error| {
+            assert!(
+                error.downcast_ref::<crate::error::NotFound>().is_some(),
+                "a milestone that is gone is the caller's 404: {error:#}"
+            );
+        };
+        not_found(
+            create("written after", Some(milestone.id))
+                .await
+                .expect_err("an issue was created in a milestone that is gone"),
+        );
+        not_found(
+            update_issue(
+                &db,
+                "gonemilestone",
+                "gonemilestone",
+                issue.number,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(milestone.id)),
+                Some(user_id),
+                None,
+            )
+            .await
+            .expect_err("an issue was put into a milestone that is gone"),
+        );
+        for issue in issue::Entity::find().all(&db).await.expect("read back") {
+            assert_eq!(issue.milestone_id, None, "{}", issue.title);
+        }
     }
 
     /// An imported issue keeps the number it had at its source, and one whose

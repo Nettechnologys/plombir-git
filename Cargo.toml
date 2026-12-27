@@ -213,6 +213,7 @@ gix = { version = "0.90", features = [
 
 # Archive / compression
 flate2 = "1"
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 tar = "0.4"
 # The formats zip 2.x read by default, less bzip2: zip 9 links it through
 # `libbz2-rs-sys`, whose bzip2-1.0.6 license deny.toml does not list, and no

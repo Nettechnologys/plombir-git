@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, Set,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use rg_core::import::service::{run_import, start_import, ImportStats};
@@ -35,6 +37,16 @@ struct Source {
     directory: tempfile::TempDir,
     answers: Arc<Mutex<HashMap<String, Answer>>>,
     asked: Arc<Mutex<Vec<String>>>,
+    disables: Arc<Mutex<Option<Disables>>>,
+}
+
+/// An account that is disabled while the source answers for `path`: what the
+/// import reads there, it reads for nobody.
+#[derive(Clone)]
+struct Disables {
+    path: String,
+    db: DatabaseConnection,
+    account: i64,
 }
 
 impl Source {
@@ -61,8 +73,10 @@ impl Source {
             directory,
             answers: Arc::default(),
             asked: Arc::default(),
+            disables: Arc::default(),
         };
         let (answers, asked) = (source.answers.clone(), source.asked.clone());
+        let disables = source.disables.clone();
         let files = source.directory.path().to_path_buf();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -71,6 +85,7 @@ impl Source {
                     files.clone(),
                     answers.clone(),
                     asked.clone(),
+                    disables.clone(),
                 ));
             }
         });
@@ -149,6 +164,7 @@ async fn answer_one(
     files: PathBuf,
     answers: Arc<Mutex<HashMap<String, Answer>>>,
     asked: Arc<Mutex<Vec<String>>>,
+    disables: Arc<Mutex<Option<Disables>>>,
 ) {
     let mut head = Vec::new();
     let mut buffer = [0_u8; 4096];
@@ -162,6 +178,12 @@ async fn answer_one(
     let target = head.split_whitespace().nth(1).unwrap_or_default();
     let path = target.split('?').next().unwrap_or_default().to_string();
     asked.lock().unwrap().push(path.clone());
+    let disabled = disables.lock().unwrap().clone();
+    if let Some(Disables { db, account, .. }) = disabled.filter(|it| it.path == path) {
+        rg_db::ops::user_ops::update_by_id(&db, account, None, None, None, Some(false))
+            .await
+            .expect("disable the importer");
+    }
 
     let set = answers.lock().unwrap().get(&path).cloned();
     let (status, headers, body) = match set {
@@ -250,7 +272,7 @@ impl Target {
                 source_url: Set(format!("{}/team/widgets", source.origin)),
                 target_owner: Set("importer".to_string()),
                 target_name: Set("widgets".to_string()),
-                status: Set("running".to_string()),
+                status: Set("pending".to_string()),
                 progress: Set(0),
                 stage: Set(None),
                 error: Set(None),
@@ -417,6 +439,149 @@ fn a_merged_pull_request(number: i64, head: &str) -> serde_json::Value {
         "head": {"label": "team:feature", "ref": "feature", "sha": head, "repo": repo(1)},
         "base": {"label": "team:main", "ref": "main", "sha": head, "repo": repo(1)}
     })
+}
+
+/// Whoever started an import may be disabled while it is at work. It reads on
+/// for minutes, and nothing it reads from then on is written in their name
+/// (card_82e3cceb8c8e).
+#[tokio::test]
+async fn an_import_writes_nothing_more_once_its_importer_is_disabled() {
+    let clone = "/team/widgets/info/refs".to_string();
+    for (platform, path, unwritten) in [
+        ("github", clone.clone(), "clone"),
+        ("github", format!("{GITHUB}/labels"), "label"),
+        ("github", format!("{GITHUB}/milestones"), "milestone"),
+        ("github", format!("{GITHUB}/issues/1/comments"), "issue"),
+        ("github", format!("{GITHUB}/pulls/3/reviews"), "pull"),
+        ("github", format!("{GITHUB}/releases"), "release"),
+        ("gitlab", clone, "clone"),
+        ("gitlab", format!("{GITLAB}/labels"), "label"),
+        ("gitlab", format!("{GITLAB}/milestones"), "milestone"),
+        ("gitlab", format!("{GITLAB}/issues/1/notes"), "issue"),
+        (
+            "gitlab",
+            format!("{GITLAB}/merge_requests/3/approvals"),
+            "pull",
+        ),
+        ("gitlab", format!("{GITLAB}/releases"), "release"),
+    ] {
+        let source = Source::start().await;
+        if platform == "github" {
+            let head = source.commit("feature.txt", "merged\n", "refs/pull/3/head");
+            let named = serde_json::json!([{
+                "id": 1, "number": 1, "name": "bug", "color": "ee0701", "title": "1.0",
+                "description": null, "state": "open", "due_on": null, "closed_at": null,
+                "created_at": "2024-01-01T00:00:00Z", "updated_at": "2024-01-01T00:00:00Z"
+            }]);
+            source.list(&format!("{GITHUB}/labels"), named.clone());
+            source.list(&format!("{GITHUB}/milestones"), named);
+            source.list(
+                &format!("{GITHUB}/issues"),
+                serde_json::json!([an_issue(1, 0)]),
+            );
+            source.list(
+                &format!("{GITHUB}/pulls"),
+                serde_json::json!([a_merged_pull_request(3, &head)]),
+            );
+            source.list(
+                &format!("{GITHUB}/releases"),
+                serde_json::json!([{
+                    "id": 1, "tag_name": "v1", "name": "First", "body": null,
+                    "prerelease": false, "draft": false, "created_at": "2024-01-07T00:00:00Z",
+                    "published_at": "2024-01-07T00:00:00Z", "assets": []
+                }]),
+            );
+        } else {
+            let head = source.commit("feature.txt", "merged\n", "refs/merge-requests/3/head");
+            let named = serde_json::json!([{
+                "id": 1, "iid": 1, "name": "bug", "color": "#ee0701", "text_color": null,
+                "title": "1.0", "description": null, "state": "active", "due_date": null,
+                "start_date": null, "created_at": "2024-01-01T00:00:00Z",
+                "updated_at": "2024-01-01T00:00:00Z"
+            }]);
+            source.list(&format!("{GITLAB}/labels"), named.clone());
+            source.list(&format!("{GITLAB}/milestones"), named);
+            source.list(
+                &format!("{GITLAB}/issues"),
+                serde_json::json!([{
+                    "id": 101, "iid": 1, "title": "issue 1", "description": null,
+                    "state": "opened", "labels": [], "milestone": null, "author": null,
+                    "assignees": [], "user_notes_count": 0, "closed_at": null,
+                    "merge_request_count": null, "has_tasks": null,
+                    "created_at": "2024-01-01T00:00:00Z", "updated_at": "2024-01-01T00:00:00Z"
+                }]),
+            );
+            source.list(
+                &format!("{GITLAB}/merge_requests"),
+                serde_json::json!([{
+                    "id": 30, "iid": 3, "title": "a change", "description": null,
+                    "state": "opened", "merged_at": null, "author": null,
+                    "source_branch": "feature", "target_branch": "main",
+                    "source_project_id": 2, "target_project_id": 1, "labels": [],
+                    "milestone": null, "created_at": "2024-01-05T00:00:00Z",
+                    "updated_at": "2024-01-06T00:00:00Z", "closed_at": null, "sha": head
+                }]),
+            );
+            source.list(
+                &format!("{GITLAB}/merge_requests/3/approvals"),
+                serde_json::json!({"approved_by": []}),
+            );
+            source.list(
+                &format!("{GITLAB}/releases"),
+                serde_json::json!([{
+                    "tag_name": "v1", "name": "First", "description": null,
+                    "created_at": "2024-01-05T00:00:00Z", "released_at": null, "author": null,
+                    "assets": {"count": 0, "sources": [], "links": []}
+                }]),
+            );
+        }
+        let target = Target::new().await;
+        *source.disables.lock().unwrap() = Some(Disables {
+            path: path.clone(),
+            db: target.db.clone(),
+            account: target.importer,
+        });
+
+        let ended = target.import(&source, platform).await;
+
+        assert!(
+            source.take_asked().contains(&path),
+            "{platform}: the import never asked for {path}"
+        );
+        // In the order an import writes them.
+        let mut written = Vec::new();
+        if target.branch("main").is_some() {
+            written.push("clone");
+        }
+        for (what, count) in [
+            ("label", label::Entity::find().count(&target.db).await),
+            (
+                "milestone",
+                milestone::Entity::find().count(&target.db).await,
+            ),
+            ("issue", issue::Entity::find().count(&target.db).await),
+            ("pull", pull_request::Entity::find().count(&target.db).await),
+            ("release", release::Entity::find().count(&target.db).await),
+        ] {
+            if count.unwrap() > 0 {
+                written.push(what);
+            }
+        }
+        let all = ["clone", "label", "milestone", "issue", "pull", "release"];
+        let before = all.iter().position(|what| *what == unwritten).unwrap();
+        assert_eq!(
+            written,
+            all[..before],
+            "{platform}: what was written of an import whose importer was disabled at {path}"
+        );
+        let error = ended.expect_err("an import cut off is not a finished one");
+        assert!(
+            rg_core::error::client_facing_message(&error)
+                .unwrap_or_default()
+                .contains("the account that started this import"),
+            "{platform} {path}: {error:#}"
+        );
+    }
 }
 
 /// An import that the source cut off half way — its quota was spent — is
@@ -1442,6 +1607,7 @@ async fn ci_of_an_imported_fork_waits_for_an_approval_of_the_commit() {
             &pr,
             None,
             &ci,
+            None,
         )
         .await
         .expect("it runs or it waits");
