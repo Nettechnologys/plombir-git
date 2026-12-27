@@ -1663,3 +1663,35 @@ async fn a_live_log_goes_on_after_an_outage() {
     seeded.wait_for_job(&db, "success").await;
     agent.stopped().await;
 }
+
+/// W20CI-N2: the server takes the first piece of a live log and never answers. The
+/// job has ended well by then, and its timeout is not what ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_log_nobody_answers_does_not_fail_a_job_that_has_ended() {
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+    let stalled = Arc::new(AtomicUsize::new(0));
+    let seen = stalled.clone();
+    let stall = move |request: axum::extract::Request, next: axum::middleware::Next| {
+        let seen = seen.clone();
+        async move {
+            if request.headers().contains_key("x-job-log-seq") {
+                seen.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            next.run(request).await
+        }
+    };
+    let layer = axum::middleware::from_fn(stall);
+    let (base, db) = spawn_app_behind(|app| app.layer(layer)).await;
+    let script = "PATH=/usr/bin:/bin; echo began; sleep 1; echo ended";
+    let seeded = seed(&base, &db, "unanswered", script).await;
+    let mut row = seeded.job(&db).await.into_active_model();
+    row.timeout_seconds = Set(Some(4));
+    row.update(&db).await.unwrap();
+    let agent = Agent::start(&base, &seeded);
+    seeded.wait_for_job(&db, "success").await;
+    assert_eq!(stalled.load(Ordering::SeqCst), 1);
+    let log = job_log(&db, seeded.job_id).await;
+    assert!(log.contains("began") && log.contains("ended"), "{log}");
+    agent.stopped().await;
+}
