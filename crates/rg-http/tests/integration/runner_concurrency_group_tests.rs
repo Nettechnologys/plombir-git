@@ -269,10 +269,11 @@ async fn a_hold_that_is_over_never_holds_its_group_again() {
     };
 
     // The watchdog listens every ten seconds and a little, and sweeps after every
-    // sixth time. The term ends at any point of that, and it may sweep first, too.
-    for sweeps_first in [false, true] {
+    // sixth time. The term ends at any point of that, and it may sweep first, too, or
+    // not listen for a while once the term is over.
+    for (sweeps_first, pauses) in [(false, false), (true, false), (false, true), (true, true)] {
         for phase in 0..6 {
-            let case = format!("phase {phase}, sweeps first: {sweeps_first}");
+            let case = format!("phase {phase}, sweeps first: {sweeps_first}, pauses: {pauses}");
             let now = chrono::Utc::now();
             let mut again = first.clone();
             again.heard_at = Some(now);
@@ -288,8 +289,8 @@ async fn a_hold_that_is_over_never_holds_its_group_again() {
             let mut hearing = Hearing::default();
             let mut was_free = false;
             for tick in 1..=12 {
-                // Once it is over the server does not listen for a while either.
-                pass(if tick == 4 { 45_000 } else { 10_010 }).await;
+                let is_pause = pauses && tick == 4;
+                pass(if is_pause { 45_000 } else { 10_010 }).await;
                 let is_busy = waits_for(db, &next).await == Some(canceled.pipeline_id);
                 assert!(!(was_free && is_busy), "{case}, tick {tick}: before");
                 let sweeps = (tick + phase) % 6 == 0;
