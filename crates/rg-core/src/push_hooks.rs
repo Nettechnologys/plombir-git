@@ -1261,13 +1261,12 @@ async fn adopt_unborn_head(
     target: &HookTarget,
     ref_updates: &[RefUpdate],
 ) -> Option<String> {
-    let path = target.path.clone();
     let default_branch = target.default_branch.clone();
     let updates = ref_updates.to_vec();
-    let db = params.db.clone();
-    let repo_id = target.repo_id;
-    let branch = match crate::repo::service::adopt_unborn_default_branch_with(
-        path,
+    let branch = match crate::repo::service::adopt_unborn_default_branch(
+        params.db,
+        params.repo_root,
+        target.repo_id,
         move |path| {
             let advertisement = rg_git::ref_advertisement::collect(path)
                 .with_context(|| format!("could not read HEAD at {}", path.display()))?;
@@ -1303,9 +1302,6 @@ async fn adopt_unborn_head(
             };
 
             Ok(Some(branch.to_string()))
-        },
-        move |branch| async move {
-            rg_db::ops::repo_ops::set_default_branch(&db, repo_id, &branch).await
         },
     )
     .await
