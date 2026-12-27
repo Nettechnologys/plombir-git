@@ -505,15 +505,19 @@ async fn exercise_login_finalization_contract(db: &DatabaseConnection, suffix: &
             .expect("classify stale reauthentication proof")
             .is_none()
     );
-    assert_eq!(
-        rg_db::ops::user_ops::find_by_id(db, mfa.id)
+    assert!(
+        rg_db::ops::user_ops::record_successful_login_for_proved_account(db, &pending)
             .await
-            .unwrap()
-            .unwrap()
-            .login_attempts,
-        1
+            .expect("classify a stale login proof")
+            .is_none()
     );
-    let completed = rg_db::ops::user_ops::record_successful_login(db, mfa.id)
+    let current = rg_db::ops::user_ops::find_by_id(db, mfa.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.login_attempts, 1);
+    assert_eq!(current.last_login_at, None);
+    let completed = rg_db::ops::user_ops::record_successful_login_for_proved_account(db, &current)
         .await
         .expect("finalize the second factor")
         .expect("the MFA account remains open");
@@ -538,7 +542,7 @@ async fn exercise_login_finalization_contract(db: &DatabaseConnection, suffix: &
             .is_none()
     );
     assert!(
-        rg_db::ops::user_ops::record_successful_login(db, retiring.id)
+        rg_db::ops::user_ops::record_successful_login_for_proved_account(db, &retiring)
             .await
             .expect("retirement is an outcome, not a database error")
             .is_none()
@@ -557,7 +561,7 @@ async fn exercise_login_finalization_contract(db: &DatabaseConnection, suffix: &
         .await
         .expect("delete the login-finalization account"));
     assert!(
-        rg_db::ops::user_ops::record_successful_login(db, deleted.id)
+        rg_db::ops::user_ops::record_successful_login_for_proved_account(db, &deleted)
             .await
             .expect("physical deletion is an outcome, not a database error")
             .is_none()
