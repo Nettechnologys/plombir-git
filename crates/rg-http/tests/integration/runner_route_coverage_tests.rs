@@ -477,7 +477,8 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
     record_probe(
         "upload_log",
         probe(&recorder, "upload_log", async {
-            rg_runner::api::upload_log(&client, &base, runner_id, job_id, token, "probe").await
+            rg_runner::api::upload_log(&client, &base, runner_id, job_id, token, "probe", None)
+                .await
         })
         .await,
     );

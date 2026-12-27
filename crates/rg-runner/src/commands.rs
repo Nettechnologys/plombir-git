@@ -1121,9 +1121,11 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     // The last two things said about a job.
                     let end_job = |log: &str, end: JobEnd| {
                         let log = log.to_string();
+                        let variables = job.variables.as_ref();
                         async move {
                             held.ended(&end);
-                            upload_log(client, server, runner_id, claimed, token, &log).await;
+                            upload_log(client, server, runner_id, claimed, token, &log, variables)
+                                .await;
                             let taken =
                                 report_end(client, server, runner_id, claimed, token, &end).await;
                             every_end_was_taken.fetch_and(taken, Ordering::Relaxed);

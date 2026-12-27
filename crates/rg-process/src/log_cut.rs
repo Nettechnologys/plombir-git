@@ -224,12 +224,18 @@ impl Uncut {
             .cloned()
             .collect();
         if values.iter().map(String::len).sum::<usize>() > MAX_GIVEN_BYTES {
-            return Self {
-                values: None,
-                asked: None,
-            };
+            return Self::of_unknown();
         }
         Self::of_secrets(&values)
+    }
+
+    /// Of a job of which it is not known what may be secret: nothing is shown
+    /// beside a cut.
+    pub(crate) fn of_unknown() -> Self {
+        Self {
+            values: None,
+            asked: None,
+        }
     }
 
     /// Of a job all of whose secrets are known.
@@ -279,7 +285,7 @@ impl Uncut {
     }
 
     /// Where to go on showing `text`, at `at` or after it.
-    pub(crate) fn start_at(&self, text: &[u8], at: usize) -> usize {
+    pub fn start_at(&self, text: &[u8], at: usize) -> usize {
         (at..=text.len().min(at + LONGEST_FORM))
             .find(|at| self.goes_through_nothing(text, *at))
             .unwrap_or(text.len())

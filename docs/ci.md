@@ -454,6 +454,11 @@ cut goes through the value of none, except the built-in ones and one longer than
 64 KiB. Where there is no such place, or a job on an external runner has more than
 2 MiB of variables, nothing is shown on that side.
 
+An external runner sends at most 8 MiB of log, which only a job with several
+services can reach. Of a longer one the end is kept, cut in the same way. What
+`docker pull` prints about an image is not cut at all: past 1 MiB of one output
+stream, only a line that says so is shown for it.
+
 An external runner knows only the values it was given as variables. A secret that a
 job reads elsewhere, from a file, a cache, an artifact or the output of another job,
 may be cut in two there, and what is left of it is not masked. Ask for it to be

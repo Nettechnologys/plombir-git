@@ -622,7 +622,7 @@ async fn resolve(
             exit_code: -1,
             log: format!("Failed to run docker pull {image}: {error}"),
         })?;
-    let pull_log = pulled.log();
+    let pull_log = pulled.docker_log();
     if !pulled.status.success() {
         let exit_code = pulled.status.code().unwrap_or(-1);
         return Err(ImageUnavailable {
@@ -810,7 +810,7 @@ pub async fn start_steps_container(
                     "{}the job container started, but a shell could not be run in it — the \
                      image needs `sh`\n{}",
                     pull_log,
-                    output.log()
+                    output.docker_log()
                 ),
             })
         }
@@ -1550,6 +1550,42 @@ esac
             .lines()
             .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_string()))
             .collect()
+    }
+
+    /// card_f81ff87aade5: the server masks a login a registry sends back only when
+    /// it is whole, and a pull does not know the logins of its job. So of a stream
+    /// that is too long to keep, no end is shown. The error on the other one is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pull_that_prints_too_much_shows_no_part_of_a_login() {
+        let state = tempfile::tempdir().unwrap();
+        let program = recording_docker(state.path());
+        let script = std::fs::read_to_string(&program).unwrap();
+        let login = "qzwJkXvPmLtRbNcYhGfDqzwJkXvPmLtR";
+        // The first part of what is kept is 128 KiB long, the last one the rest of
+        // 1 MiB. The login goes over both edges.
+        let head = crate::JOB_LOG_HEAD_BYTES - 10;
+        let tail = crate::MAX_JOB_LOG_BYTES / 2 - crate::JOB_LOG_HEAD_BYTES - 10;
+        let flood = format!(
+            "    head -c {head} /dev/zero | tr '\\0' x; printf {login}\n    \
+             head -c 3000000 /dev/zero | tr '\\0' x; printf {login}\n    \
+             head -c {tail} /dev/zero | tr '\\0' x\n    \
+             echo 'denied: no such login' >&2; exit 1\n"
+        );
+        let pull = "    : > \"$state/pulled\"\n";
+        assert_eq!(script.matches(pull).count(), 1);
+        std::fs::write(&program, script.replace(pull, &flood)).unwrap();
+
+        let failed = match resolve_image(&program, "registry.example/private:1").await {
+            Ok(_) => panic!("the pull succeeded"),
+            Err(failed) => failed,
+        };
+        assert!(failed.log.contains("bytes of stdout omitted here"));
+        assert!(failed.log.contains("denied: no such login"));
+        for start in 0..login.len() - 6 {
+            let part = &login[start..start + 6];
+            assert!(!failed.log.contains(part), "{part} of the login is shown");
+        }
     }
 
     /// card_031aaa2348fe: `docker run <tag>` pulled a missing image itself, so

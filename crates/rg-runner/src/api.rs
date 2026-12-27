@@ -675,15 +675,21 @@ const TRUNCATION_NOTICE_BUDGET: usize = 256;
 /// printed nothing" rather than "the log did not fit". The tail is the half
 /// kept because that is where a failing command's error and the artifact notice
 /// this runner appends both live.
-fn trim_log_for_upload(log: &str) -> std::borrow::Cow<'_, str> {
+///
+/// The server masks what arrives, and finds a secret only whole. Which of the
+/// job's `variables` are secrets it does not say, so the tail begins inside the
+/// value of none of them.
+fn trim_log_for_upload<'a>(
+    log: &'a str,
+    variables: Option<&serde_json::Value>,
+) -> std::borrow::Cow<'a, str> {
     if log.len() <= LOG_UPLOAD_MAX_BYTES {
         return std::borrow::Cow::Borrowed(log);
     }
 
-    let mut cut = log.len() - (LOG_UPLOAD_MAX_BYTES - TRUNCATION_NOTICE_BUDGET);
-    while !log.is_char_boundary(cut) {
-        cut += 1;
-    }
+    let cut = log.len() - (LOG_UPLOAD_MAX_BYTES - TRUNCATION_NOTICE_BUDGET);
+    let cut = rg_process::log_cut::Uncut::of_variables(&crate::executor::job_variables(variables))
+        .start_at(log.as_bytes(), cut);
     let notice = format!(
         "[plombir-git-runner] log truncated: {cut} of {} bytes dropped, the tail follows\n",
         log.len()
@@ -699,7 +705,8 @@ fn trim_log_for_upload(log: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(trimmed)
 }
 
-/// Upload job log output.
+/// Upload job log output. `variables` are those the job was handed out with: a log
+/// too long for one upload is not cut inside the value of any of them.
 pub async fn upload_log(
     client: &reqwest::Client,
     server: &str,
@@ -707,6 +714,7 @@ pub async fn upload_log(
     job: impl Into<ClaimedJob>,
     token: &str,
     log: &str,
+    variables: Option<&serde_json::Value>,
 ) {
     let job = job.into();
     upload_log_within(
@@ -715,7 +723,7 @@ pub async fn upload_log(
         runner_id,
         job,
         token,
-        log,
+        &trim_log_for_upload(log, variables),
         LOG_UPLOAD_PATIENCE,
     )
     .await;
@@ -732,7 +740,7 @@ async fn upload_log_within(
 ) {
     let job_id = job.id;
     let url = format!("{server}/api/v1/runners/{runner_id}/jobs/{job_id}/log");
-    let body = trim_log_for_upload(log).into_owned();
+    let body = log.to_string();
     let sent = deliver(UPLOAD_LOG_REPORT, runner_id, job_id, patience, || {
         client
             .post(&url)
@@ -1910,10 +1918,10 @@ mod tests {
         let log = "cargo build\n".repeat(4096);
         assert!(log.len() < LOG_UPLOAD_MAX_BYTES);
         assert!(matches!(
-            trim_log_for_upload(&log),
+            trim_log_for_upload(&log, None),
             std::borrow::Cow::Borrowed(_)
         ));
-        assert_eq!(trim_log_for_upload(&log), log);
+        assert_eq!(trim_log_for_upload(&log, None), log);
     }
 
     #[test]
@@ -1924,7 +1932,7 @@ mod tests {
         let log = line.repeat(LOG_UPLOAD_MAX_BYTES / line.len() + 1024);
         assert!(log.len() > LOG_UPLOAD_MAX_BYTES);
 
-        let trimmed = trim_log_for_upload(&log);
+        let trimmed = trim_log_for_upload(&log, None);
         assert!(
             trimmed.len() <= LOG_UPLOAD_MAX_BYTES,
             "the trimmed upload must fit the ceiling that caused the trim: {}",
@@ -1998,6 +2006,7 @@ mod tests {
             42,
             "token",
             "job output",
+            None,
         )
         .await;
 
@@ -2034,6 +2043,7 @@ mod tests {
             42,
             "token",
             "complete log",
+            None,
         )
         .await;
         assert_eq!(refused.requests(), 1);
