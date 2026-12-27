@@ -186,6 +186,31 @@ async fn an_old_runner_still_takes_the_native_jobs() {
     assert!(body["steps"].is_null(), "{body}");
 }
 
+/// card_19199d89beca: a runner is told whose tool cache a job uses and whose tools
+/// a new one begins with, and neither for a job that keeps none.
+#[tokio::test]
+async fn a_job_names_the_default_branch_beside_its_own_tool_cache() {
+    use sea_orm::ConnectionTrait;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "tools").await;
+    for (ref_name, told) in [
+        ("refs/heads/feature", Some("refs/heads/feature")),
+        ("refs/tags/v1", None),
+    ] {
+        db.execute_unprepared(&format!("UPDATE pipelines SET ref_name = '{ref_name}'"))
+            .await
+            .unwrap();
+        job(&db, seeded.stage_id, ref_name, &[]).await;
+        let response = poll(&base, &seeded, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(body["tool_cache_ref"].as_str(), told, "{body}");
+        let default = body["tool_cache_default_ref"].as_str();
+        assert_eq!(default, told.map(|_| "refs/heads/main"), "{body}");
+    }
+}
+
 #[tokio::test]
 async fn step_reports_land_while_the_job_runs_masked_and_show_on_the_job_page() {
     let (base, db) = spawn_test_app_with_db().await;
@@ -5966,5 +5991,71 @@ jobs:
             assert!(log.contains(expected), "{runner}: {expected} in {log}");
         }
         assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+    }
+}
+
+/// card_3f27f72f562b: a JavaScript action has its inputs and its state under the
+/// names GitHub gives them, and a variable no program can be started with is named
+/// in the log of the step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_javascript_action_reads_any_name_and_a_long_variable_is_named_on_both_runners() {
+    const ACTION: &str = r#"name: names
+inputs:
+  foo.bar: { default: one }
+  2nd try: { default: again }
+runs:
+  using: node20
+  main: main.js
+  post: post.js
+"#;
+    // In the place of Node: says what it was started with, and saves a state. A
+    // shell keeps what it cannot name out of what it starts itself.
+    const WORKFLOW: &str = r#"
+on: push
+jobs:
+  names:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/node" <<'END'
+          #!/bin/sh
+          tr '\0' '\n' < "/proc/$$/environ" | grep -E '^(INPUT|STATE)_' | sed "s/^/${1##*/}: /"
+          echo 'cache.hit=yes' >> "$GITHUB_STATE"
+          END
+          chmod +x "$RUNNER_TEMP/bin/node"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: ./names
+        with: { Foo.Bar: two }
+  long:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "NOTES=$(head -c 200000 /dev/zero | tr '\0' x)" >> "$GITHUB_ENV"
+      - run: echo never
+"#;
+    let files = [
+        ("/ran/ci/contents/names/action.yml", ACTION),
+        ("/ran/ci/contents/names/main.js", "// main"),
+        ("/ran/ci/contents/names/post.js", "// post"),
+    ];
+    for runner in RUNNERS {
+        let ran = run_beside_files(runner, &files, WORKFLOW, Started::Push).await;
+        let log = ran.log("names");
+        for expected in [
+            "main.js: INPUT_FOO.BAR=two",
+            "main.js: INPUT_2ND_TRY=again",
+            "post.js: INPUT_FOO.BAR=two",
+            "post.js: STATE_cache.hit=yes",
+        ] {
+            assert!(log.contains(expected), "{runner}: {expected} in {log}");
+        }
+        assert_eq!(ran.jobs["names"].status, "success", "{runner}: {log}");
+        let log = ran.log("long");
+        assert!(
+            log.contains("the variable `NOTES` is 200000 bytes long"),
+            "{runner}: {log}"
+        );
+        assert_eq!(ran.jobs["long"].status, "failed", "{runner}: {log}");
     }
 }

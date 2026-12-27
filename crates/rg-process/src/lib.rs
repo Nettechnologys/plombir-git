@@ -39,9 +39,12 @@ mod node_step_tests;
 pub mod printed;
 mod retired_environment;
 mod shell_text;
+pub mod spawn_error;
 pub mod step_text;
 pub mod tar_headers;
 pub mod tool_cache;
+#[cfg(unix)]
+mod tool_cache_seed;
 pub mod work_lock;
 pub mod workspace_archive;
 

@@ -2518,7 +2518,10 @@ impl PipelineRunner {
             rg_process::output_ci_job_in_process_tree_live(&mut cmd, live, uncut),
         )
         .await
-        .context("failed to spawn job process")?;
+        .map_err(|error| {
+            let why = rg_process::spawn_error::describe(&error, cmd.as_std());
+            anyhow::Error::new(error).context(format!("failed to spawn job process: {why}"))
+        })?;
 
         Ok((output.status.code().unwrap_or(-1), output.log()))
     }
@@ -5082,6 +5085,47 @@ mod tests {
                 log.contains(&format!("found=[{expected}]")),
                 "job {number} of {ref_name}: {log}"
             );
+        }
+    }
+
+    /// card_19199d89beca: the first job of a branch finds the tools the default
+    /// branch has, and what it does to them stays with the branch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_branch_begins_with_the_tools_of_the_default_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = cache_runner(temp.path()).await;
+        let install = |version: &str| {
+            format!(
+                "cd \"$RUNNER_TOOL_CACHE\"; mkdir -p node/{version}/x64; \
+                 echo \"$PWD/node/{version}\" > node/{version}/x64/home; \
+                 touch node/{version}/x64.complete"
+            )
+        };
+        let look = "cd \"$RUNNER_TOOL_CACHE\"; echo \"found=[$(ls node | xargs)]\"; \
+                    [ \"$(cat node/20/x64/home)\" = \"$PWD/node/20\" ] && echo at-home";
+        for (ref_name, script, found) in [
+            ("refs/heads/main", install("20"), ""),
+            (
+                "refs/heads/feature",
+                look.to_string(),
+                "found=[20]\nat-home",
+            ),
+            (
+                "refs/heads/feature",
+                format!("{}; echo spoilt > node/20/x64/home", install("22")),
+                "",
+            ),
+            ("refs/heads/main", look.to_string(), "found=[20]\nat-home"),
+            (
+                "refs/tags/v1",
+                "ls \"$RUNNER_TOOL_CACHE\" | wc -l".into(),
+                "0",
+            ),
+        ] {
+            let (code, log) = run_scripts(&runner, ref_name, &[script]).await;
+            assert_eq!(code, 0, "{ref_name}: {log}");
+            assert!(log.contains(found), "{ref_name}, {found}: {log}");
         }
     }
 

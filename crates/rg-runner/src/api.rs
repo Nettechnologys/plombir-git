@@ -161,6 +161,10 @@ pub struct PollJobResponse {
     /// Whose tool cache that is; `None` from a server that does not say.
     #[serde(default)]
     pub(crate) repository_id: Option<i64>,
+    /// The ref of the default branch, whose tools a new tool cache begins with;
+    /// `None` from a server that does not say, and for a job that keeps none.
+    #[serde(default)]
+    pub(crate) tool_cache_default_ref: Option<String>,
 }
 
 /// A field that is there, `null` or not.

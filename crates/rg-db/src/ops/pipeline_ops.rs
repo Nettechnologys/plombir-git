@@ -3899,6 +3899,33 @@ pub async fn push_pipeline_exists(
         .is_some())
 }
 
+/// Whether a push pipeline of `commit_sha` that `triggered_by` caused was made from
+/// `since` until `until`.
+pub async fn push_pipeline_was_made(
+    db: &impl ConnectionTrait,
+    repo_id: i64,
+    commit_sha: &str,
+    triggered_by: Option<i64>,
+    since: chrono::DateTime<chrono::Utc>,
+    until: chrono::DateTime<chrono::Utc>,
+) -> Result<bool> {
+    let cause = match triggered_by {
+        Some(user_id) => pipeline::Column::TriggeredBy.eq(user_id),
+        None => pipeline::Column::TriggeredBy.is_null(),
+    };
+    Ok(pipeline::Entity::find()
+        .filter(pipeline::Column::RepoId.eq(repo_id))
+        .filter(pipeline::Column::CommitSha.eq(commit_sha))
+        .filter(pipeline::Column::TriggerType.eq("push"))
+        .filter(cause)
+        .filter(pipeline::Column::CreatedAt.gte(since.naive_utc()))
+        .filter(pipeline::Column::CreatedAt.lte(until.naive_utc()))
+        .one(db)
+        .await
+        .context("db: look for a push pipeline of a time")?
+        .is_some())
+}
+
 /// Find active pipelines on a specific git ref (branch/tag).
 pub async fn find_active_pipelines_by_ref(
     db: &DatabaseConnection,

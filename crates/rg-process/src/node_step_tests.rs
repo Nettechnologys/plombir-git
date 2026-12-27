@@ -16,7 +16,7 @@ use crate::docker_job::{job_user, kill_exec_step, start_steps_container, JobCont
 
 const PRE: &str = "
 const fs = require('fs');
-fs.appendFileSync(process.env.GITHUB_STATE, 'made-by=pre\\n');
+fs.appendFileSync(process.env.GITHUB_STATE, 'made-by=pre\\ncache.hit=yes\\n');
 console.log('pre [' + process.env['INPUT_NODE-VERSION'] + ']');
 ";
 
@@ -24,6 +24,7 @@ console.log('pre [' + process.env['INPUT_NODE-VERSION'] + ']');
 const MAIN: &str = "
 const { execFileSync } = require('child_process');
 console.log('main [' + process.env['INPUT_NODE-VERSION'] + '] [' + process.env['STATE_made-by'] + ']');
+console.log('dots [' + process.env['INPUT_FOO.BAR'] + '] [' + process.env['STATE_cache.hit'] + ']');
 const child = execFileSync(process.execPath, ['-p', `process.env['INPUT_NODE-VERSION']`]);
 console.log('child [' + String(child).trim() + ']');
 ";
@@ -59,7 +60,10 @@ fn action(name: &str, entry: &str) -> StepSpec {
         run: String::new(),
         shell: None,
         working_directory: None,
-        env: BTreeMap::from([("INPUT_NODE-VERSION".into(), "20.18.0".into())]),
+        env: BTreeMap::from([
+            ("INPUT_NODE-VERSION".into(), "20.18.0".into()),
+            ("INPUT_FOO.BAR".into(), "two".into()),
+        ]),
         continue_on_error: false,
         timeout_minutes: None,
         condition: None,
@@ -250,6 +254,7 @@ async fn an_action_gets_its_inputs_and_is_stopped_whatever_shell_the_image_has()
         for said in [
             "pre [20.18.0]",
             "main [20.18.0] [pre]",
+            "dots [two] [yes]",
             "child [20.18.0]",
             "post [20.18.0] [pre]",
         ] {

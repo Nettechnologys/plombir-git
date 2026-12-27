@@ -8,6 +8,7 @@ pub mod schedule;
 pub mod tool_caches;
 pub mod workspaces;
 
+pub(crate) use push_limit::{fail_left_out, may_be_left_out};
 pub use push_limit::{publish_left_out, PushPipelines, MAX_PIPELINES_PER_PUSH, NO_COMMIT};
 
 use anyhow::{Context, Result};
@@ -879,7 +880,9 @@ pub async fn publish_configuration_failure(
         job: "CI configuration",
         log,
     };
-    publish_failure(params, text, false).await.map(Some)
+    publish_failure(params, text, WrittenIf::Always)
+        .await
+        .map(Some)
 }
 
 fn rejected_configuration_log(error: &anyhow::Error) -> Option<String> {
@@ -906,8 +909,34 @@ pub async fn publish_withheld_push_failure(
         job: "CI configuration",
         log,
     };
-    publish_failure(params, text, true).await.map(Some)
+    publish_failure(params, text, WrittenIf::PushIsWithheld)
+        .await
+        .map(Some)
 }
+
+/// What has to be so for a failed pipeline to be written, asked in the transaction
+/// that writes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrittenIf {
+    Always,
+    /// Nobody has let this withheld push run ([`WithheldPushTaken`]).
+    PushIsWithheld,
+    /// The ref has no push pipeline at the commit ([`HasPushPipeline`]).
+    NoPushPipeline,
+}
+
+/// The ref has got a push pipeline at its commit since it was looked for. Nothing was
+/// written.
+#[derive(Debug, thiserror::Error)]
+#[error("{ref_name} has a push pipeline at {commit_sha} already")]
+struct HasPushPipeline {
+    ref_name: String,
+    commit_sha: String,
+}
+
+/// The lock under which a branch left out of its push gets its failed pipeline, one
+/// for a repository. It is taken as that of a concurrency group is.
+const LEFT_OUT_LOCK: &str = "branches left out of a push";
 
 /// What a pipeline that failed before it had a job says.
 struct FailedPipelineText {
@@ -920,14 +949,14 @@ struct FailedPipelineText {
 async fn publish_failure(
     params: ConfigurationFailureParams<'_>,
     text: FailedPipelineText,
-    withheld_push: bool,
+    written_if: WrittenIf,
 ) -> Result<i64> {
     let db = crate::db::Db::new(
         params.db.clone(),
         params.write_pool.unwrap_or(params.db).clone(),
     )
     .with_notifier(params.notifier.cloned());
-    let pipeline_id = write_failure(params, text, withheld_push).await?;
+    let pipeline_id = write_failure(params, text, written_if).await?;
     crate::notification::thread::notify_ci_failed(&db, pipeline_id);
     Ok(pipeline_id)
 }
@@ -936,7 +965,7 @@ async fn publish_failure(
 async fn write_failure(
     params: ConfigurationFailureParams<'_>,
     text: FailedPipelineText,
-    withheld_push: bool,
+    written_if: WrittenIf,
 ) -> Result<i64> {
     let ConfigurationFailureParams {
         db,
@@ -958,8 +987,22 @@ async fn write_failure(
         .await
         .context("db: begin CI configuration failure transaction")?;
     let pipeline_id = match async {
-        if withheld_push {
-            WithheldPushTaken::unless_claimed(&tx, repo_id, ref_name, commit_sha).await?;
+        match written_if {
+            WrittenIf::Always => {}
+            WrittenIf::PushIsWithheld => {
+                WithheldPushTaken::unless_claimed(&tx, repo_id, ref_name, commit_sha).await?;
+            }
+            WrittenIf::NoPushPipeline => {
+                use rg_db::ops::pipeline_ops;
+                pipeline_ops::acquire_pipeline_concurrency_lock(&tx, repo_id, LEFT_OUT_LOCK)
+                    .await?;
+                if pipeline_ops::push_pipeline_exists(&tx, repo_id, ref_name, commit_sha).await? {
+                    return Err(anyhow::Error::new(HasPushPipeline {
+                        ref_name: ref_name.to_string(),
+                        commit_sha: commit_sha.to_string(),
+                    }));
+                }
+            }
         }
         let pipeline = rg_db::ops::pipeline_ops::create_pipeline_row(
             &tx,
@@ -1011,7 +1054,7 @@ async fn write_failure(
             Some(now),
         )
         .await?;
-        if withheld_push {
+        if written_if == WrittenIf::PushIsWithheld {
             rg_db::ops::withheld_push_ops::record_pipeline(
                 &tx,
                 repo_id,

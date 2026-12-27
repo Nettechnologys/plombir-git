@@ -1291,6 +1291,18 @@ pub fn parse_output_file(text: &str) -> Result<Vec<(String, String)>, String> {
     })
 }
 
+/// Parse a `$GITHUB_STATE` file. As on GitHub, what an action saves may have any
+/// name a variable can: its later steps read it as `STATE_<name>`.
+fn parse_state_file(text: &str) -> Result<Vec<(String, String)>, String> {
+    parse_file_command(text, |name| {
+        if crate::job_environment::names_a_variable(name) {
+            Ok(())
+        } else {
+            Err(format!("{name:?} cannot be the name of a saved state"))
+        }
+    })
+}
+
 fn parse_file_command(
     text: &str,
     check: impl Fn(&str) -> Result<(), String>,
@@ -2657,10 +2669,10 @@ async fn execute_step(
                 // Dropping the output future kills the step's whole process
                 // group, which is the timeout.
                 Some(limit) => match tokio::time::timeout(limit, output).await {
-                    Ok(output) => step_output(output),
+                    Ok(output) => step_output(output, &command),
                     Err(_) => (None, timed_out(step, live)),
                 },
-                None => step_output(output.await),
+                None => step_output(output.await, &command),
             }
         }
         StepBackend::Docker {
@@ -2693,7 +2705,7 @@ async fn execute_step(
             let output = crate::output_ci_step_in_process_tree(&mut command, live);
             match timeout {
                 Some(limit) => match tokio::time::timeout(limit, output).await {
-                    Ok(output) => step_output(output),
+                    Ok(output) => step_output(output, &command),
                     Err(_) => {
                         if runs_node {
                             crate::docker_job::kill_exec_step(program, container, &paths.output)
@@ -2704,7 +2716,7 @@ async fn execute_step(
                         (None, timed_out(step, live))
                     }
                 },
-                None => step_output(output.await),
+                None => step_output(output.await, &command),
             }
         }
     };
@@ -2731,7 +2743,7 @@ async fn execute_step(
     };
     let env = parsed("GITHUB_ENV", parse_env_file(&env));
     let outputs = parsed("GITHUB_OUTPUT", parse_output_file(&outputs));
-    let state = parsed("GITHUB_STATE", parse_output_file(&state));
+    let state = parsed("GITHUB_STATE", parse_state_file(&state));
     let commands = FileCommands {
         env,
         path: path
@@ -2858,9 +2870,19 @@ pub(crate) fn adds_a_mask(line: &str) -> bool {
     line.starts_with(ADD_MASK) || ADD_MASK.starts_with(line)
 }
 
-fn step_output(output: std::io::Result<crate::CappedJobOutput>) -> (Option<i32>, String) {
+fn step_output(
+    output: std::io::Result<crate::CappedJobOutput>,
+    command: &tokio::process::Command,
+) -> (Option<i32>, String) {
     match output {
         Ok(output) => (Some(output.status.code().unwrap_or(-1)), output.log()),
+        Err(error) if error.kind() == std::io::ErrorKind::ArgumentListTooLong => (
+            None,
+            format!(
+                "[plombir-git-runner] the step cannot be run: {}\n",
+                crate::spawn_error::describe(&error, command.as_std())
+            ),
+        ),
         Err(error) => (
             None,
             format!("[plombir-git-runner] the step could not be started: {error}\n"),
@@ -5561,6 +5583,26 @@ mod tests {
         ] {
             let error = parse_env_file(text).expect_err(text);
             assert!(error.contains(named), "{text:?}: {error}");
+        }
+    }
+
+    /// card_3f27f72f562b
+    #[test]
+    fn an_action_saves_its_state_under_any_name() {
+        let saved = parse_state_file("cache.hit=1\nmade by=2\n1st<<E\na\nb\nE\nдата=3\n");
+        let of = |name: &str, value: &str| (name.to_string(), value.to_string());
+        assert_eq!(
+            saved.unwrap(),
+            [
+                of("cache.hit", "1"),
+                of("made by", "2"),
+                of("1st", "a\nb"),
+                of("дата", "3")
+            ]
+        );
+        for text in ["=1\n", "a\0b=1\n"] {
+            let error = parse_state_file(text).unwrap_err();
+            assert!(error.contains("name of a saved state"), "{error}");
         }
     }
 }

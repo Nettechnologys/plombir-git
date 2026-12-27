@@ -2,9 +2,11 @@
 //! one run to the next.
 //!
 //! A ref has a directory of its own, as it has caches of its own: what a job
-//! leaves there is run by the jobs of the same ref and by no other. A job whose
-//! ref keeps nothing gets an empty directory that goes with the job
-//! ([`crate::ci_steps::JobSupport::tool_cache`]).
+//! leaves there is run by the jobs of the same ref. A new ref begins with a copy
+//! of the tools of the default branch ([`crate::tool_cache_seed`]), so its first
+//! job need not download them, and nothing it does to them reaches the jobs of
+//! that branch. A job whose ref keeps nothing gets an empty directory that goes
+//! with the job ([`crate::ci_steps::JobSupport::tool_cache`]).
 //!
 //! In a root, which is all this module's:
 //!
@@ -13,6 +15,8 @@
 //! removing              held by the one who deletes
 //! <digest>/ref          the ref; dated by its last job, locked by each at work
 //! <digest>/tools        what the jobs see
+//! <digest>/alone        when a job last began with no other of the ref at work
+//! <digest>/begun        a copy that is being made of the default branch's tools
 //! <digest>.<n>.removed  what is to be deleted
 //! <name>.seen           since when a directory of an earlier version is watched
 //! ```
@@ -36,6 +40,10 @@ const LOCK: &str = "lock";
 const REMOVING: &str = "removing";
 const REF: &str = "ref";
 const TOOLS: &str = "tools";
+#[cfg(unix)]
+const ALONE: &str = "alone";
+#[cfg(unix)]
+const BEGUN: &str = "begun";
 const REMOVED: &str = ".removed";
 const SEEN: &str = ".seen";
 
@@ -46,37 +54,186 @@ pub struct ToolCache {
     _at_work: File,
 }
 
+/// How often it is looked whether another job has made the directory of the ref
+/// ready.
+const ASKED_EVERY: Duration = Duration::from_millis(100);
+
 impl ToolCache {
-    /// The directory of `reference` in `root`, made when it is not there. Two
-    /// repositories that share a root are told apart by `repository`. This
-    /// blocks.
-    pub fn of(root: &Path, repository: &str, reference: &str) -> io::Result<Self> {
+    /// The directory of `reference` in `root`. When it is not there it is made, and
+    /// begins with the tools of `default`, the ref of the default branch. Two
+    /// repositories that share a root are told apart by `repository`. This blocks,
+    /// for as long as copying the tools takes.
+    pub fn of(
+        root: &Path,
+        repository: &str,
+        reference: &str,
+        default: Option<&str>,
+    ) -> io::Result<Self> {
         std::fs::create_dir_all(root)?;
         let making = open_lock(&root.join(LOCK))?;
-        making.lock_shared()?;
         let entry = root.join(digest(repository, reference));
         let tools = entry.join(TOOLS);
-        std::fs::create_dir_all(&tools)?;
-        let mut at_work = open_lock(&entry.join(REF))?;
-        // Nobody but `sweep` locks it for itself, and `sweep` is kept out.
-        at_work.lock_shared()?;
-        let mut written = String::new();
-        at_work.read_to_string(&mut written)?;
-        if written != reference {
-            // Whoever else makes it writes the same.
-            at_work.rewind()?;
-            at_work.write_all(reference.as_bytes())?;
+        loop {
+            // Keeps `sweep` out, which is not to wait for a copy.
+            making.lock_shared()?;
+            std::fs::create_dir_all(&tools)?;
+            let mut at_work = open_lock(&entry.join(REF))?;
+            let is_alone = is_locked(at_work.try_lock())?;
+            if !is_alone && !is_locked(at_work.try_lock_shared())? {
+                // Somebody makes it ready, or is about to share the lock.
+                making.unlock()?;
+                std::thread::sleep(ASKED_EVERY);
+                continue;
+            }
+            let mut written = String::new();
+            at_work.read_to_string(&mut written)?;
+            if written != reference {
+                // Whoever else makes it writes the same.
+                at_work.rewind()?;
+                at_work.write_all(reference.as_bytes())?;
+            }
+            at_work.set_modified(SystemTime::now())?;
+            if is_alone {
+                begin(
+                    &making,
+                    root,
+                    &entry,
+                    repository,
+                    default.filter(|it| *it != reference),
+                );
+                making.lock_shared()?;
+                // For a moment it is not locked at all. Another job of the ref may
+                // come in between, and finds that there is nothing left to make.
+                at_work.lock_shared()?;
+            }
+            return Ok(Self {
+                tools,
+                _at_work: at_work,
+            });
         }
-        at_work.set_modified(SystemTime::now())?;
-        Ok(Self {
-            tools,
-            _at_work: at_work,
-        })
     }
 
     /// Where the jobs of the ref keep their tools.
     pub fn path(&self) -> &Path {
         &self.tools
+    }
+}
+
+/// Whether a lock was given, or somebody else holds it.
+fn is_locked(tried: Result<(), TryLockError>) -> io::Result<bool> {
+    match tried {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// What the first job in `entry` does before any other may begin there: note that
+/// it is the first, and copy the tools of `default` when the ref has none. A ref
+/// that cannot have them begins with nothing, as one did before there was a copy.
+///
+/// `making` is held, and let go of before anything is copied.
+#[cfg(unix)]
+fn begin(making: &File, root: &Path, entry: &Path, repository: &str, default: Option<&str>) {
+    let copied = (|| {
+        note_alone(entry)?;
+        let source = match default {
+            Some(default) if names(&entry.join(TOOLS))?.is_empty() => {
+                Source::open(root, digest(repository, default))?
+            }
+            _ => None,
+        };
+        making.unlock()?;
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let begun = entry.join(BEGUN);
+        // One whose maker was killed.
+        crate::job_directory::remove(&begun)?;
+        let own = entry.file_name().unwrap_or_default().to_string_lossy();
+        let copied = crate::tool_cache_seed::copy_tools(
+            &source.tools,
+            &begun,
+            source.settled,
+            (&source.digest, &own),
+            crate::tool_cache_seed::MOST_BYTES,
+        );
+        if copied.as_ref().is_ok_and(|copied| copied.tools > 0) {
+            // In the place of the empty one, all at once.
+            std::fs::rename(&begun, entry.join(TOOLS))?;
+        } else {
+            crate::job_directory::remove(&begun)?;
+        }
+        copied.map(Some)
+    })();
+    match copied {
+        Ok(None) => {}
+        Ok(Some(copied)) => tracing::info!(
+            tools = copied.tools,
+            left_out = copied.left_out,
+            "a new ref begins with the tools of the default branch"
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "a new ref begins without the tools of the default branch")
+        }
+    }
+}
+
+/// Without the time a file system notes for every change there is no telling
+/// whether a tool is whole.
+#[cfg(not(unix))]
+fn begin(_: &File, _: &Path, _: &Path, _: &str, _: Option<&str>) {}
+
+/// Note that no job of `entry` is at work but the one that begins now.
+#[cfg(unix)]
+fn note_alone(entry: &Path) -> io::Result<()> {
+    open_lock(&entry.join(ALONE))?.write_all(b"\n")
+}
+
+/// The tools of the default branch, which are not deleted before this is dropped.
+#[cfg(unix)]
+struct Source {
+    tools: PathBuf,
+    /// Every job at work there began after that.
+    settled: crate::tool_cache_seed::Moment,
+    digest: String,
+    _at_work: File,
+}
+
+#[cfg(unix)]
+impl Source {
+    /// Those in `digest`; `None` when no job was there yet, or none of this version.
+    /// The caller holds the [`LOCK`] of `root`.
+    fn open(root: &Path, digest: String) -> io::Result<Option<Self>> {
+        let entry = root.join(&digest);
+        let opened = File::options().read(true).write(true).open(entry.join(REF));
+        let at_work = match opened {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            opened => opened?,
+        };
+        if is_locked(at_work.try_lock())? {
+            note_alone(&entry)?;
+        }
+        // Another ref that begins may hold it for itself, just as shortly. One that
+        // is made ready itself is not waited for: it may wait for this one.
+        let mut tries = 0;
+        while !is_locked(at_work.try_lock_shared())? {
+            tries += 1;
+            if tries == 100 {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let alone = match File::open(entry.join(ALONE)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            alone => alone?,
+        };
+        Ok(Some(Self {
+            tools: entry.join(TOOLS),
+            settled: crate::tool_cache_seed::Moment::of(&alone)?,
+            digest,
+            _at_work: at_work,
+        }))
     }
 }
 
@@ -298,25 +455,253 @@ mod tests {
     #[test]
     fn a_ref_finds_its_own_tools_and_no_others() {
         let root = tempfile::tempdir().unwrap();
-        let first = ToolCache::of(root.path(), "acme/app", FEATURE).unwrap();
+        let first = ToolCache::of(root.path(), "acme/app", FEATURE, None).unwrap();
         std::fs::write(first.path().join("tool"), "feature").unwrap();
-        let again = ToolCache::of(root.path(), "acme/app", FEATURE).unwrap();
+        let again = ToolCache::of(root.path(), "acme/app", FEATURE, None).unwrap();
         assert!(again.path().join("tool").is_file());
         for (repository, reference) in [
             ("acme/app", MAIN),
             ("acme/other", FEATURE),
             ("acme/app", "refs/heads/Feature"),
         ] {
-            let other = ToolCache::of(root.path(), repository, reference).unwrap();
+            let other = ToolCache::of(root.path(), repository, reference, None).unwrap();
             let held = std::fs::read_dir(other.path()).unwrap().count();
             assert_eq!(held, 0, "{repository} {reference}");
+        }
+    }
+
+    /// What `setup-*` leaves of a tool in `cache`, with a program that names the
+    /// place it is installed in.
+    #[cfg(unix)]
+    fn install(cache: &ToolCache, tool: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let whole = cache.path().join(tool);
+        let bin = whole.join("lib/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("pip");
+        let script = format!("#!{}/bin/python\n", whole.display());
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::os::unix::fs::symlink("lib/bin", whole.join("bin")).unwrap();
+        std::os::unix::fs::symlink(&program, whole.join("pip")).unwrap();
+        std::fs::write(cache.path().join(format!("{tool}.complete")), "").unwrap();
+        whole
+    }
+
+    #[cfg(unix)]
+    fn feature_after_main(root: &Path) -> ToolCache {
+        ToolCache::of(root, "", FEATURE, Some(MAIN)).unwrap()
+    }
+
+    /// A time the file system tells from the one before.
+    #[cfg(unix)]
+    fn a_moment_later() {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    /// card_19199d89beca: the copy is the ref's own, down to the paths in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_ref_begins_with_the_tools_of_the_default_branch() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let main = ToolCache::of(root.path(), "", MAIN, Some(MAIN)).unwrap();
+        let installed = install(&main, "Python/3.12.1/x64");
+        let before = std::fs::read(installed.join("bin/pip")).unwrap();
+        // Not marked as whole, and no tool.
+        std::fs::create_dir_all(main.path().join("node/20.0.0/x64")).unwrap();
+        std::fs::write(main.path().join("notes"), "").unwrap();
+        drop(main);
+
+        let feature = feature_after_main(root.path());
+        let copy = feature.path().join("Python/3.12.1/x64");
+        assert!(feature.path().join("Python/3.12.1/x64.complete").is_file());
+        assert!(!feature.path().join("node").exists());
+        assert!(!feature.path().join("notes").exists());
+        let program = copy.join("bin/pip");
+        assert_eq!(
+            std::fs::read_to_string(&program).unwrap(),
+            format!("#!{}/bin/python\n", copy.display())
+        );
+        assert_eq!(
+            std::fs::read_link(copy.join("pip")).unwrap(),
+            copy.join("lib/bin/pip")
+        );
+        let (from, to) = (installed.join("lib/bin/pip"), copy.join("lib/bin/pip"));
+        let [from, to] = [from, to].map(|path| std::fs::metadata(path).unwrap());
+        assert_eq!(to.permissions().mode() & 0o777, 0o555);
+        assert_eq!(from.modified().unwrap(), to.modified().unwrap());
+
+        std::fs::remove_dir_all(&copy).unwrap();
+        install(&feature, "node/22.0.0/x64");
+        drop(feature);
+        // It has begun, and is not given again what it threw away.
+        let feature = feature_after_main(root.path());
+        assert!(!feature.path().join("Python/3.12.1/x64").exists());
+        let main = ToolCache::of(root.path(), "", MAIN, Some(MAIN)).unwrap();
+        assert!(!main.path().join("node/22.0.0").exists());
+        assert_eq!(std::fs::read(installed.join("bin/pip")).unwrap(), before);
+    }
+
+    /// A job of the default branch installs packages into Python while a new ref
+    /// begins: half of them would be worse than none.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_a_job_at_work_has_changed_is_not_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let main = || ToolCache::of(root.path(), "", MAIN, None).unwrap();
+        let first = main();
+        for tool in ["Python/3.12.1/x64", "Ruby/3.3.0/x64", "node/20.0.0/x64"] {
+            install(&first, tool);
+        }
+        drop(first);
+        a_moment_later();
+        let (at_work, another) = (main(), main());
+        a_moment_later();
+        let changed = at_work.path().join("Python/3.12.1/x64/lib/package");
+        std::fs::write(changed, "half").unwrap();
+        std::fs::remove_file(at_work.path().join("Ruby/3.3.0/x64/pip")).unwrap();
+        install(&another, "go/1.22.0/x64");
+
+        let feature = feature_after_main(root.path());
+        let mut found = names(feature.path()).unwrap();
+        found.sort();
+        let with = |tool: &str| feature.path().join(format!("{tool}.complete")).exists();
+        assert!(with("node/20.0.0/x64"), "{found:?}");
+        for tool in ["Python/3.12.1/x64", "Ruby/3.3.0/x64", "go/1.22.0/x64"] {
+            assert!(!with(tool), "{tool}");
+            assert!(!feature.path().join(tool).exists(), "{tool}");
+        }
+
+        // Once those have ended, what they left is whole.
+        drop((at_work, another));
+        let next = ToolCache::of(root.path(), "", "refs/heads/next", Some(MAIN)).unwrap();
+        assert!(next.path().join("Python/3.12.1/x64/lib/package").exists());
+        assert!(next.path().join("go/1.22.0/x64.complete").exists());
+    }
+
+    /// What a job made is read as it is, and leads nowhere else.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_is_copied_through_no_link_and_without_its_pipes() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "of the machine").unwrap();
+        std::fs::create_dir(outside.path().join("x64")).unwrap();
+        std::fs::write(outside.path().join("x64/secret"), "of the machine").unwrap();
+        std::fs::write(outside.path().join("x64.complete"), "").unwrap();
+        let main = ToolCache::of(root.path(), "", MAIN, None).unwrap();
+        let whole = install(&main, "node/20.0.0/x64");
+        std::os::unix::fs::symlink(outside.path(), whole.join("out")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), main.path().join("node/21.0.0")).unwrap();
+        let piped = install(&main, "node/22.0.0/x64").join("pipe");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &piped,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RWXU,
+            0,
+        )
+        .unwrap();
+        drop(main);
+
+        let feature = feature_after_main(root.path());
+        let node = feature.path().join("node");
+        assert_eq!(
+            std::fs::read_link(node.join("20.0.0/x64/out")).unwrap(),
+            outside.path()
+        );
+        assert!(!node.join("21.0.0").exists());
+        assert!(!node.join("22.0.0/x64").exists());
+    }
+
+    /// The tools that were installed last are copied, as far as there is room.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_ref_begins_with_so_much_and_no_more() {
+        let root = tempfile::tempdir().unwrap();
+        let main = ToolCache::of(root.path(), "", MAIN, None).unwrap();
+        for version in ["20.0.0", "21.0.0", "22.0.0"] {
+            let whole = install(&main, &format!("node/{version}/x64"));
+            std::fs::write(whole.join("node"), vec![b'n'; 100_000]).unwrap();
+            a_moment_later();
+        }
+        let entry = main.path().parent().unwrap().to_path_buf();
+        let name = entry.file_name().unwrap().to_str().unwrap();
+        let settled = open_lock(&entry.join("later")).unwrap();
+        settled.set_modified(SystemTime::now()).unwrap();
+        let to = root.path().join("copy");
+        let copied = crate::tool_cache_seed::copy_tools(
+            main.path(),
+            &to,
+            crate::tool_cache_seed::Moment::of(&settled).unwrap(),
+            (name, name),
+            260_000,
+        )
+        .unwrap();
+        assert_eq!((copied.tools, copied.left_out), (2, 1));
+        let there = ["20.0.0", "21.0.0", "22.0.0"].map(|version| {
+            let place = to.join("node").join(version);
+            (
+                place.join("x64").exists(),
+                place.join("x64.complete").exists(),
+            )
+        });
+        assert_eq!(there, [(false, false), (true, true), (true, true)]);
+    }
+
+    /// The jobs of a new ref begin at the same time, after one was killed in the
+    /// middle: all of them have the tools, whole.
+    #[cfg(unix)]
+    #[test]
+    fn all_first_jobs_of_a_ref_have_the_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let main = ToolCache::of(root.path(), "", MAIN, None).unwrap();
+        let whole = install(&main, "node/20.0.0/x64");
+        for number in 0..2000 {
+            std::fs::write(whole.join(format!("module-{number}")), "x").unwrap();
+        }
+        drop(main);
+        let killed = root.path().join(digest("", FEATURE)).join(BEGUN);
+        std::fs::create_dir_all(killed.join("node/20.0.0/x64")).unwrap();
+        std::thread::scope(|scope| {
+            let jobs = [(); 6].map(|()| {
+                scope.spawn(|| {
+                    let feature = feature_after_main(root.path());
+                    let held = names(&feature.path().join("node/20.0.0/x64")).unwrap();
+                    assert_eq!(held.len(), 2003);
+                    // The next one may find it alone again.
+                    drop(feature);
+                })
+            });
+            for job in jobs {
+                job.join().unwrap();
+            }
+        });
+        assert!(!killed.exists());
+    }
+
+    /// Between two versions of the server a branch may be the default one of the
+    /// other: neither waits for the other.
+    #[cfg(unix)]
+    #[test]
+    fn two_refs_that_begin_with_each_other_do_not_wait_for_ever() {
+        let root = tempfile::tempdir().unwrap();
+        for _ in 0..3 {
+            std::thread::scope(|scope| {
+                scope.spawn(|| ToolCache::of(root.path(), "", MAIN, Some(FEATURE)).unwrap());
+                scope.spawn(|| ToolCache::of(root.path(), "", FEATURE, Some(MAIN)).unwrap());
+            });
+            sweep(root.path(), |_| true).unwrap();
         }
     }
 
     #[test]
     fn the_tools_of_a_ref_go_when_it_does_or_has_no_jobs() {
         let root = tempfile::tempdir().unwrap();
-        let tools = |reference| ToolCache::of(root.path(), "", reference).unwrap();
+        let tools = |reference| ToolCache::of(root.path(), "", reference, None).unwrap();
         let (main, feature, idle) = (tools(MAIN), tools(FEATURE), tools("refs/pull/7/head"));
         // From before each ref had its own.
         std::fs::create_dir_all(root.path().join("node/20.0.0")).unwrap();
@@ -340,7 +725,7 @@ mod tests {
     #[test]
     fn what_was_not_deleted_before_goes_with_the_rest() {
         let root = tempfile::tempdir().unwrap();
-        let cache = ToolCache::of(root.path(), "", FEATURE).unwrap();
+        let cache = ToolCache::of(root.path(), "", FEATURE, None).unwrap();
         let entry = cache.path().parent().unwrap().to_path_buf();
         drop(cache);
         let mut before = entry.clone().into_os_string();
@@ -361,7 +746,7 @@ mod tests {
             "refs/heads/d",
         ]
         .map(|name| {
-            ToolCache::of(root.path(), "", name)
+            ToolCache::of(root.path(), "", name, None)
                 .unwrap()
                 .path()
                 .to_path_buf()
@@ -383,7 +768,7 @@ mod tests {
         for _ in 0..10 {
             for number in 0..10 {
                 let name = format!("refs/heads/{number}");
-                let cache = ToolCache::of(root.path(), "", &name).unwrap();
+                let cache = ToolCache::of(root.path(), "", &name, None).unwrap();
                 for module in 0..10 {
                     let module = cache.path().join(format!("go/{module}/pkg"));
                     std::fs::create_dir_all(&module).unwrap();

@@ -794,7 +794,8 @@ deploy:
   fifteen seconds and reports when the job has stopped; a job in Docker has when
   its container is gone. If no report comes, the group is free five minutes after
   the cancellation: the runner was killed, is older than this check, or cannot
-  remove the container, and the job may still be at work then.
+  remove the container, and the job may still be at work then. Time in which the
+  server was stopped or could not reach its database does not count.
 - The embedded runner also waits until what a canceled pipeline of the group
   started has stopped: a job that is canceled while it runs is stopped within
   half a minute, and one whose server was killed may have left a container or a
@@ -817,7 +818,8 @@ The push itself is accepted whole. Who got no pipeline can be seen:
 - An open pull request gets a failed pipeline, `Too many pipelines in one push`, for
   each one it goes without: its own when a workflow is for `pull_request`, and that of
   its branch when one is for `push`. So it does not pass on the pipeline of another ref
-  at its commit. Retry the failed pipeline to run the checks.
+  at its commit. Retry the failed pipeline to run the checks. One that is opened later
+  gets that of its branch when it is opened.
 - One failed entry of the same name on the pipelines page says how many branches, tags
   and pull requests were to start a pipeline and did not, and names the first 20. It
   belongs to no commit (`commit_sha` is all zeros), is no status check of any, and

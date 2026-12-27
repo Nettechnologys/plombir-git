@@ -2,9 +2,9 @@
 //! the embedded runner has it, and when it goes.
 //!
 //! As with [`crate::ci_cache::CacheScope`], what a job leaves is for the jobs of
-//! its own ref. The files are run rather than unpacked, and a job may change
-//! them at any time, so no ref reads another's here, not the default branch's
-//! either.
+//! its own ref, and a new ref has the use of what the default branch keeps. The
+//! files are run rather than unpacked, and a job may change them at any time, so
+//! it gets a copy of its own ([`rg_process::tool_cache`]).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -22,13 +22,40 @@ const DIRECTORY: &str = "_ci_tool_caches";
 /// directory itself, so nothing in there is gone by.
 const SHARED_DIRECTORY: &str = "_ci_tool_cache";
 
-/// The ref whose tool cache the jobs of `pipeline` use; `None` when they get an
-/// empty one each, which goes with the job.
+/// Whose tool cache a job uses.
+pub struct ToolCacheRefs {
+    /// The ref the job is for.
+    pub own: String,
+    /// The default branch, whose tools a new cache begins with.
+    pub default: String,
+}
+
+/// Whose tool cache the jobs of `pipeline` use; `None` when they get an empty one
+/// each, which goes with the job.
 ///
 /// A branch has one, and so has a pull request from a branch of this repository.
 /// One whose head comes from elsewhere has none, and neither has what is built
 /// once, a tag or a merge group.
-pub async fn ref_of_pipeline(
+pub async fn refs_of_pipeline(
+    db: &DatabaseConnection,
+    pipeline: &pipeline::Model,
+) -> Result<Option<ToolCacheRefs>> {
+    let Some(own) = ref_of_pipeline(db, pipeline).await? else {
+        return Ok(None);
+    };
+    let repository = rg_db::ops::repo_ops::find_by_id(db, pipeline.repo_id)
+        .await?
+        .with_context(|| {
+            format!(
+                "repository {} not found for its tool cache",
+                pipeline.repo_id
+            )
+        })?;
+    let default = tool_cache::qualified_ref(&repository.default_branch);
+    Ok(Some(ToolCacheRefs { own, default }))
+}
+
+async fn ref_of_pipeline(
     db: &DatabaseConnection,
     pipeline: &pipeline::Model,
 ) -> Result<Option<String>> {
@@ -56,13 +83,13 @@ pub async fn of_pipeline(
     let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, pipeline_id)
         .await?
         .with_context(|| format!("pipeline {pipeline_id} not found for its tool cache"))?;
-    let Some(reference) = ref_of_pipeline(db, &pipeline).await? else {
+    let Some(refs) = refs_of_pipeline(db, &pipeline).await? else {
         return Ok(None);
     };
     let root = storage_root
         .join(DIRECTORY)
         .join(pipeline.repo_id.to_string());
-    tokio::task::spawn_blocking(move || ToolCache::of(&root, "", &reference))
+    tokio::task::spawn_blocking(move || ToolCache::of(&root, "", &refs.own, Some(&refs.default)))
         .await?
         .context("make the tool cache of a ref")
         .map(Some)
@@ -210,7 +237,7 @@ mod tests {
         ] {
             let root = temp.path().join(DIRECTORY).join(repo_id.to_string());
             let reference = tool_cache::qualified_ref(ref_name);
-            let cache = ToolCache::of(&root, "", &reference).unwrap();
+            let cache = ToolCache::of(&root, "", &reference, None).unwrap();
             kept.push(cache.path().to_path_buf());
         }
         // What an earlier version kept, one directory for a repository.

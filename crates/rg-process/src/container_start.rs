@@ -148,7 +148,10 @@ async fn finished(
         .await
         .map_err(|error| NotStarted {
             exit_code: -1,
-            log: format!("Failed to run docker {step}: {error}"),
+            log: format!(
+                "Failed to run docker {step}: {}",
+                crate::spawn_error::describe(&error, command.as_std())
+            ),
         })?;
     if output.status.success() {
         return Ok(output);
