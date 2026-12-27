@@ -4230,13 +4230,27 @@ where
     // Asked for here: a task of its own does not know what lock this one is under.
     let place = keep_storage_for_upload(db, repo_root, repo_id).await?;
     let repo_path = repo_root.join(format!("{}/{}.git", place.owner, place.name));
-    let db = db.clone();
+    let (db, repo_root) = (db.clone(), repo_root.to_path_buf());
     tokio::spawn(async move {
+        let row = db.clone();
         let adopted =
             adopt_unborn_default_branch_with(repo_path, choose, move |branch| async move {
-                repo_ops::set_default_branch(&db, repo_id, &branch).await
+                repo_ops::set_default_branch(&row, repo_id, &branch).await
             })
             .await;
+        // `HEAD` was put back, and the row may have been written all the same, its
+        // answer lost.
+        if adopted.is_err() {
+            if let Err(error) = settle_head(&db, &repo_root, repo_id).await {
+                tracing::warn!(
+                    repo_id,
+                    error = %format!("{error:#}"),
+                    "not known which default branch a first push has left; it is asked again"
+                );
+                let delays = HEAD_SETTLING_DELAYS_SECS.map(std::time::Duration::from_secs);
+                tokio::spawn(settle_head_later(db, repo_root, repo_id, delays));
+            }
+        }
         // Not before `HEAD` was put back, should the row not have been written.
         drop(place);
         adopted
@@ -4945,6 +4959,40 @@ mod default_branch_change_tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.default_branch, "dev");
+    }
+
+    /// card_71f0f67008a8: the row was written and the answer to that was an error.
+    /// The trigger gives the error, and the row has the branch from before.
+    #[tokio::test]
+    async fn head_follows_the_row_after_a_first_push_that_had_no_answer() {
+        use sea_orm::ConnectionTrait as _;
+
+        let (temp, db, repo_id) = repository_with_branches("noanswer").await;
+        let bare = temp.path().join("noanswer/site.git");
+        git(&["symbolic-ref", "HEAD", "refs/heads/unborn"], Some(&bare));
+        let adopt = || {
+            super::adopt_unborn_default_branch(&db, temp.path(), repo_id, |_| {
+                Ok(Some("dev".to_string()))
+            })
+        };
+        for (row, expected) in [("unborn", "unborn"), ("dev", "dev")] {
+            assert!(rg_db::ops::repo_ops::set_default_branch(&db, repo_id, row)
+                .await
+                .unwrap());
+            db.execute_unprepared(
+                "CREATE TRIGGER no_answer BEFORE UPDATE OF default_branch ON repositories \
+                 BEGIN SELECT RAISE(ABORT, 'no answer'); END",
+            )
+            .await
+            .unwrap();
+            adopt()
+                .await
+                .expect_err("the write is answered by an error");
+            assert_eq!(head(&bare), format!("ref: refs/heads/{expected}"));
+            db.execute_unprepared("DROP TRIGGER no_answer")
+                .await
+                .unwrap();
+        }
     }
 
     /// Every push asks, and one with nothing to choose stands in nobody's way.
