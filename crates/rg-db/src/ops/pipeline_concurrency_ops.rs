@@ -94,27 +94,42 @@ pub(crate) async fn has_stopped(db: &impl ConnectionTrait, job_id: i64) -> Resul
     Ok(())
 }
 
+/// The condition, on a row of `runner_job_stops`, that its term is over: a server
+/// listened when it was, or after ([`keep_holds`]). Nothing makes such a row hold
+/// its group again, whatever the time is and however long nobody listens.
+///
+/// Until a server has listened the term is not over, even if `held_until` has
+/// passed. The runner may have tried to report in vain. A row of an earlier version
+/// does not say when one listened, and goes by the time.
+fn is_over(now: DateTime<Utc>) -> Condition {
+    let column = |column| Expr::col((runner_job_stop::Entity, column));
+    let held_until = || column(runner_job_stop::Column::HeldUntil);
+    let heard_at = || column(runner_job_stop::Column::HeardAt);
+    Condition::any().add(heard_at().gte(held_until())).add(
+        Condition::all()
+            .add(heard_at().is_null())
+            .add(held_until().lte(now)),
+    )
+}
+
 /// The condition, on a row of `runner_job_stops`, that it keeps its group busy at
-/// `now`: its term is not over, or was not when a server last listened, and that
-/// is long ago. The runner may have tried to report ever since, so the group is
-/// not free before [`keep_holds`] has given it the rest of the term.
+/// `now`: that it is not [over](is_over). Spelled out, because the negation of a
+/// comparison with no time is not true in SQL.
 fn is_holding(now: DateTime<Utc>) -> Condition {
     let column = |column| Expr::col((runner_job_stop::Entity, column));
-    Condition::any()
-        .add(column(runner_job_stop::Column::HeldUntil).gt(now))
-        .add(
-            Condition::all()
-                .add(column(runner_job_stop::Column::HeardAt).lt(now - LONGEST_GAP))
-                .add(
-                    column(runner_job_stop::Column::HeardAt)
-                        .lt(column(runner_job_stop::Column::HeldUntil)),
-                ),
-        )
+    let held_until = || column(runner_job_stop::Column::HeldUntil);
+    let heard_at = || column(runner_job_stop::Column::HeardAt);
+    Condition::any().add(heard_at().lt(held_until())).add(
+        Condition::all()
+            .add(heard_at().is_null())
+            .add(held_until().gt(now)),
+    )
 }
 
 /// A server listens to the runners now, and `db` takes what they say. If none did
 /// for a while, because the database was away or the server stopped, every hold
-/// keeps what was left of its term when one last did.
+/// keeps what was left of its term when one last did. A hold whose term has passed
+/// while one listened is over from here on.
 pub async fn keep_holds(db: &impl ConnectionTrait) -> Result<()> {
     let holds = runner_job_stop::Entity::find()
         .all(db)
@@ -122,21 +137,26 @@ pub async fn keep_holds(db: &impl ConnectionTrait) -> Result<()> {
         .context("db: read the holds of concurrency groups")?;
     let now = Utc::now();
     for hold in holds {
-        let left = match hold.heard_at {
+        let held_until = match hold.heard_at {
+            Some(heard_at) if heard_at >= hold.held_until => continue,
             // Also a clock that was set back.
-            Some(heard_at) if (now - heard_at).abs() > LONGEST_GAP => hold.held_until - heard_at,
-            _ => hold.held_until - now,
+            Some(heard_at) if (now - heard_at).abs() > LONGEST_GAP => {
+                now + (hold.held_until - heard_at)
+            }
+            _ => hold.held_until,
         };
-        if left <= chrono::Duration::zero() {
-            continue;
-        }
         // Another server may have done it since, or the runner has reported.
+        let heard_at = runner_job_stop::Column::HeardAt;
         let mut kept = runner_job_stop::Entity::update_many()
-            .col_expr(runner_job_stop::Column::HeardAt, Expr::value(now))
+            .col_expr(heard_at, Expr::value(now))
             .filter(runner_job_stop::Column::JobId.eq(hold.job_id))
-            .filter(runner_job_stop::Column::HeldUntil.eq(hold.held_until));
-        if now + left != hold.held_until {
-            kept = kept.col_expr(runner_job_stop::Column::HeldUntil, Expr::value(now + left));
+            .filter(runner_job_stop::Column::HeldUntil.eq(hold.held_until))
+            .filter(match hold.heard_at {
+                Some(before) => heard_at.eq(before),
+                None => heard_at.is_null(),
+            });
+        if held_until != hold.held_until {
+            kept = kept.col_expr(runner_job_stop::Column::HeldUntil, Expr::value(held_until));
         }
         kept.exec(db)
             .await
@@ -148,18 +168,8 @@ pub async fn keep_holds(db: &impl ConnectionTrait) -> Result<()> {
 /// Remove the holds that are over. They keep no group busy any more: their runner
 /// never reported.
 pub async fn forget_overdue_stops(db: &impl ConnectionTrait) -> Result<()> {
-    let now = Utc::now();
-    let heard_at = runner_job_stop::Column::HeardAt;
-    let was_over = Expr::col(heard_at).gte(Expr::col(runner_job_stop::Column::HeldUntil));
     runner_job_stop::Entity::delete_many()
-        .filter(runner_job_stop::Column::HeldUntil.lte(now))
-        // Not `is_holding`, which is neither true nor false of a row without a time.
-        .filter(
-            Condition::any()
-                .add(heard_at.is_null())
-                .add(heard_at.gte(now - LONGEST_GAP))
-                .add(was_over),
-        )
+        .filter(is_over(Utc::now()))
         .exec(db)
         .await
         .context("db: remove the holds of concurrency groups that are over")?;

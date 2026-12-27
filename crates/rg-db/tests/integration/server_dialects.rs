@@ -2498,6 +2498,43 @@ async fn a_hold_keeps_what_was_left_of_it_on_every_backend() {
     }
     forget_overdue_stops(db).await.expect("forget");
     assert!(hold().await.is_none(), "it is over");
+
+    // It ran out while a server listened, and none does for a while after that.
+    let now = chrono::Utc::now();
+    let ran_out = runner_job_stop::ActiveModel {
+        job_id: Set(job.id),
+        pipeline_id: Set(canceled.id),
+        repo_id: Set(fixture.repo_id),
+        concurrency_key: Set("deploy".to_string()),
+        held_until: Set(now - chrono::Duration::seconds(5)),
+        heard_at: Set(Some(now - chrono::Duration::seconds(10))),
+    };
+    runner_job_stop::Entity::insert(ran_out)
+        .exec_without_returning(db)
+        .await
+        .expect("hold the group");
+    for _ in 0..4 {
+        keep_holds(db).await.expect("listen");
+        let waiting = waits_for(db, std::slice::from_ref(&next)).await;
+        assert!(waiting.expect("ask who holds the group").is_empty());
+        let row = hold().await.expect("the sweep removes it, and nobody else");
+        let earlier = |at: chrono::DateTime<chrono::Utc>| at - chrono::Duration::seconds(40);
+        runner_job_stop::Entity::update_many()
+            .col_expr(
+                runner_job_stop::Column::HeldUntil,
+                Expr::value(earlier(row.held_until)),
+            )
+            .col_expr(
+                runner_job_stop::Column::HeardAt,
+                Expr::value(row.heard_at.map(earlier)),
+            )
+            .filter(runner_job_stop::Column::JobId.eq(job.id))
+            .exec(db)
+            .await
+            .expect("age the hold");
+    }
+    forget_overdue_stops(db).await.expect("forget");
+    assert!(hold().await.is_none(), "it is over, and stays so");
 }
 
 /// card_4b94e789b9f4: an archive that a row names is never cleared away.
