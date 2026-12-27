@@ -2514,7 +2514,10 @@ impl PipelineRunner {
             rg_process::output_ci_job_in_process_tree_live(&mut cmd, live, uncut),
         )
         .await
-        .context("failed to spawn job process")?;
+        .map_err(|error| {
+            let why = rg_process::spawn_error::describe(&error, cmd.as_std());
+            anyhow::Error::new(error).context(format!("failed to spawn job process: {why}"))
+        })?;
 
         Ok((output.status.code().unwrap_or(-1), output.log()))
     }
