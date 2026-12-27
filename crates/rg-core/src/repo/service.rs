@@ -4273,8 +4273,11 @@ async fn has_born_head(repo_path: std::path::PathBuf) -> Result<bool> {
 /// Put `HEAD` at the default branch the row of `repo_id` names, if there is such
 /// a branch, after a change of it that may or may not have reached the row.
 ///
-/// The caller holds the repository's lock. An error says that the row could not
-/// be read, and asking again helps. A repository git cannot work with is only
+/// If there is none and the one at `HEAD` has a commit, that one goes into the
+/// row: a first push made it and got no further.
+///
+/// The caller holds the repository's lock. An error says that the database did not
+/// answer, and asking again helps. A repository git cannot work with is only
 /// logged.
 pub(crate) async fn settle_head(
     db: &DatabaseConnection,
@@ -4292,34 +4295,55 @@ pub(crate) async fn settle_head(
     let repo_path = repo_root.join(format!("{owner}/{}.git", repo.name));
     let settled = async {
         if !tokio::fs::try_exists(&repo_path).await? {
-            return Ok(false);
+            return anyhow::Ok(HeadAndRow::Agree);
         }
         let _lock = lock_default_branch(&repo_path).await?;
         // Whoever had that lock may have changed the row.
-        let Some(repo) = row().await.context(RowUnread)? else {
-            return Ok(false);
+        let Some(repo) = row().await.context(RowUnsettled)? else {
+            return Ok(HeadAndRow::Agree);
         };
-        crate::blocking::run_blocking_git("settle repository HEAD", move || {
-            let head = rg_git::ref_advertisement::collect(&repo_path)?.head_target;
-            if head == Some(format!("refs/heads/{}", repo.default_branch))
-                || try_get_branch_sha(&repo_path, &repo.default_branch)?.is_none()
-            {
-                return Ok(false);
+        let done = crate::blocking::run_blocking_git("settle repository HEAD", move || {
+            let found = rg_git::ref_advertisement::collect(&repo_path)?;
+            let at_head = found
+                .head_target
+                .as_deref()
+                .and_then(|name| name.strip_prefix("refs/heads/"));
+            if at_head == Some(repo.default_branch.as_str()) {
+                return Ok(HeadAndRow::Agree);
+            }
+            if try_get_branch_sha(&repo_path, &repo.default_branch)?.is_none() {
+                return Ok(match at_head {
+                    Some(branch) if found.head_oid.is_some() => {
+                        HeadAndRow::RowFollows(branch.to_string())
+                    }
+                    _ => HeadAndRow::Agree,
+                });
             }
             let git = rg_git::repository::open(&repo_path)
                 .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
             set_bare_repo_head_to_branch(&git, &repo.default_branch)?;
-            Ok(true)
+            Ok(HeadAndRow::HeadFollowed)
         })
-        .await
+        .await?;
+        if let HeadAndRow::RowFollows(branch) = &done {
+            repo_ops::set_default_branch(db, repo_id, branch)
+                .await
+                .context(RowUnsettled)?;
+        }
+        Ok(done)
     };
     match settled.await {
-        Ok(true) => tracing::info!(
+        Ok(HeadAndRow::HeadFollowed) => tracing::info!(
             repo_id,
             "HEAD is back at the default branch the repository's row names"
         ),
-        Ok(false) => {}
-        Err(error) if error.is::<RowUnread>() => return Err(error),
+        Ok(HeadAndRow::RowFollows(branch)) => tracing::info!(
+            repo_id,
+            branch,
+            "the repository's row names the branch HEAD is at, the one it named does not exist"
+        ),
+        Ok(HeadAndRow::Agree) => {}
+        Err(error) if error.is::<RowUnsettled>() => return Err(error),
         Err(error) => tracing::warn!(
             repo_id,
             error = %format!("{error:#}"),
@@ -4330,17 +4354,38 @@ pub(crate) async fn settle_head(
     Ok(())
 }
 
+/// What [`settle_head`] made of the two places that name the default branch.
+enum HeadAndRow {
+    /// They name one already, or there is nothing to choose by.
+    Agree,
+    HeadFollowed,
+    /// The row has yet to be written: it is to name this branch.
+    RowFollows(String),
+}
+
 /// Marks an error of [`settle_head`] that comes from the database.
 #[derive(Debug, thiserror::Error)]
-#[error("the row that names the default branch could not be read")]
-struct RowUnread;
+#[error("the row that names the default branch could not be read or written")]
+struct RowUnsettled;
+
+/// [`settle_head`] for whoever has no lock of the repository yet. Refused as a
+/// conflict while it is being moved, deleted or imported into.
+pub(super) async fn settle_head_in_place(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+) -> Result<()> {
+    let _place = keep_storage_in_place(db, repo_root, repo_id).await?;
+    settle_head(db, repo_root, repo_id).await
+}
 
 /// How long to wait before each question about a default branch whose row may or
 /// may not have been written. The database has just failed to answer twice.
 const HEAD_SETTLING_DELAYS_SECS: [u64; 7] = [1, 5, 15, 60, 300, 900, 1800];
 
 /// [`settle_head`] once the database answers again, for a change of the default
-/// branch alone. Nothing else would: only a move leaves a journal entry.
+/// branch alone. Only a move leaves a journal entry, and
+/// [`super::settle_default_branches`] does not come round before the next day.
 async fn settle_head_later(
     db: DatabaseConnection,
     repo_root: std::path::PathBuf,
@@ -4349,11 +4394,7 @@ async fn settle_head_later(
 ) {
     for delay in delays {
         tokio::time::sleep(delay).await;
-        let settled = async {
-            let _place = keep_storage_in_place(&db, &repo_root, repo_id).await?;
-            settle_head(&db, &repo_root, repo_id).await
-        };
-        match settled.await {
+        match settle_head_in_place(&db, &repo_root, repo_id).await {
             Ok(()) => return,
             Err(error) if error.is::<crate::error::NotFound>() => return,
             Err(error) => tracing::warn!(
@@ -5047,14 +5088,94 @@ mod default_branch_change_tests {
         settling.await.unwrap();
         assert_eq!(head(&bare), "ref: refs/heads/dev");
 
-        // A branch that is not there is no place for `HEAD`.
-        assert!(
-            rg_db::ops::repo_ops::set_default_branch(&db, repo_id, "absent")
-                .await
-                .unwrap()
-        );
-        super::settle_head(&db, temp.path(), repo_id).await.unwrap();
+        // A branch that is not there is no place for `HEAD`, and none to show.
+        let named = async |branch| {
+            assert!(
+                rg_db::ops::repo_ops::set_default_branch(&db, repo_id, branch)
+                    .await
+                    .unwrap()
+            );
+            super::settle_head(&db, temp.path(), repo_id).await.unwrap();
+            let row = rg_db::ops::repo_ops::find_by_id(&db, repo_id).await;
+            row.unwrap().unwrap().default_branch
+        };
+        assert_eq!(named("absent").await, "dev");
         assert_eq!(head(&bare), "ref: refs/heads/dev");
+        // With no commit at `HEAD` either there is nothing to choose by.
+        git(&["symbolic-ref", "HEAD", "refs/heads/unborn"], Some(&bare));
+        assert_eq!(named("absent").await, "absent");
+        assert_eq!(head(&bare), "ref: refs/heads/unborn");
+    }
+
+    /// card_fd1a35f2adae: the pass goes over every repository, an organization's
+    /// too, and one that is taken costs the others nothing.
+    #[tokio::test]
+    async fn a_pass_makes_head_and_the_row_of_every_repository_agree() {
+        use crate::operation_lock::{self, Subject};
+
+        let (temp, db, taken) = repository_with_branches("passer").await;
+        let root = temp.path();
+        let row = async |repo_id| {
+            let row = rg_db::ops::repo_ops::find_by_id(&db, repo_id).await;
+            row.unwrap().unwrap()
+        };
+        let owner = row(taken).await.owner_id;
+        let organization =
+            rg_db::ops::org_ops::create_org(&db, "club", None, None, owner, "public")
+                .await
+                .unwrap();
+        let bare = |address: &str| root.join(format!("{address}.git"));
+        let mut others = Vec::new();
+        for (name, org_id) in [("second", None), ("third", Some(organization.id))] {
+            let repo = super::create_repo(&db, owner, name, None, false, root, org_id)
+                .await
+                .unwrap();
+            let address = format!("{}/{name}", org_id.map_or("passer", |_| "club"));
+            std::fs::remove_dir_all(bare(&address)).unwrap();
+            let source = bare("passer/site");
+            let target = bare(&address);
+            git(
+                &[
+                    "clone",
+                    "--bare",
+                    source.to_str().unwrap(),
+                    target.to_str().unwrap(),
+                ],
+                None,
+            );
+            others.push(repo.id);
+        }
+        for (repo_id, address, at_head, in_row) in [
+            (taken, "passer/site", "dev", "main"),
+            // The settings were being changed: the row did not follow.
+            (others[0], "passer/second", "dev", "main"),
+            // A first push: the row names what was never made.
+            (others[1], "club/third", "release", "unborn"),
+        ] {
+            let at_head = format!("refs/heads/{at_head}");
+            git(&["symbolic-ref", "HEAD", &at_head], Some(&bare(address)));
+            assert!(
+                rg_db::ops::repo_ops::set_default_branch(&db, repo_id, in_row)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let rename = operation_lock::take(root, Subject::Repository(taken))
+            .await
+            .unwrap();
+        crate::repo::settle_default_branches(&db, root).await;
+        assert_eq!(head(&bare("passer/site")), "ref: refs/heads/dev");
+        assert_eq!(head(&bare("passer/second")), "ref: refs/heads/main");
+        assert_eq!(row(others[0]).await.default_branch, "main");
+        assert_eq!(head(&bare("club/third")), "ref: refs/heads/release");
+        assert_eq!(row(others[1]).await.default_branch, "release");
+
+        drop(rename);
+        let settled = row(others[0]).await.updated_at;
+        crate::repo::settle_default_branches(&db, root).await;
+        assert_eq!(head(&bare("passer/site")), "ref: refs/heads/main");
+        assert_eq!(row(others[0]).await.updated_at, settled);
     }
 
     #[tokio::test]

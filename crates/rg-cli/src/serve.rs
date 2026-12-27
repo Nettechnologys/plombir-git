@@ -1932,15 +1932,36 @@ fn spawn_maintenance_tasks(
         storage.repo_root.clone(),
         move || {
             let (db, repo_root) = (db.clone(), repo_root.clone());
-            async move { rg_core::repo::discard_unfinished_objects(&db, &repo_root).await }
+            async move {
+                rg_core::repo::settle_default_branches(&db, &repo_root).await;
+                rg_core::repo::discard_unfinished_objects(&db, &repo_root).await;
+            }
         },
         shutdown_rx.clone(),
     )];
+    workers.push(spawn_default_branch_check(storage, shutdown_rx));
     workers.push(spawn_recovery_watch(storage, shutdown_rx));
     workers.extend(spawn_audit_archiver(cfg, storage, shutdown_rx)?);
     workers.extend(spawn_db_backup(cfg, storage, shutdown_rx)?);
     workers.extend(spawn_retention(cfg, storage, shutdown_rx)?);
     Ok(workers)
+}
+
+/// Put right the default branches whose change the previous run did not finish.
+/// Beside the first requests: it goes through every repository.
+fn spawn_default_branch_check(
+    storage: &ServeStorage,
+    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let db = storage.db.clone();
+    let repo_root = storage.repo_root.clone();
+    let mut shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = rg_core::repo::settle_default_branches(&db, &repo_root) => {}
+            _ = shutdown.changed() => {}
+        }
+    })
 }
 
 /// How often a running server looks for operations that nobody finished.
