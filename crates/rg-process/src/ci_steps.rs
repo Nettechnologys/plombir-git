@@ -1890,8 +1890,16 @@ impl BuiltInRun {
             let with = match &action.does {
                 _ if !taken => None,
                 BuiltIn::Cache { key, paths } => {
+                    // `${INPUT_X}` in it is `${{ inputs.x }}`: the job's, whatever a
+                    // step wrote under that name. The last of two is read.
+                    let own = known
+                        .iter()
+                        .filter(|(name, _)| action.env.contains_key(name));
+                    let given = environment.placeholders.iter();
+                    let given = given.map(|(name, value)| (name.clone(), value.clone()));
+                    let read = own.cloned().chain(given).collect::<Vec<_>>();
                     let key = fill_in(key, value, |text| {
-                        room.admit("key", crate::cache_key::fill_cache_key(text, &known))
+                        room.admit("key", crate::cache_key::fill_cache_key(text, &read))
                     });
                     Some((key, paths_of(paths)))
                 }

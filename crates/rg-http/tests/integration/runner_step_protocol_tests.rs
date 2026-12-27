@@ -5671,6 +5671,11 @@ jobs:
         run: echo "covered [${{ inputs.note }}] [$INPUT_NOTE]"
       - working-directory: ${{ matrix.os }}
         run: echo "in [${PWD##*/}]"
+      - run: echo "WROTE=wrote" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ matrix.os }}
+          key: k-${{ matrix.os }}-${{ github.ref_name }}-${{ env.MATRIX_OS }}-$WROTE
 "#;
     for runner in RUNNERS {
         let started = Started::Dispatch(&[("note", "asked $(id)")]);
@@ -5689,6 +5694,9 @@ jobs:
             assert!(log.contains(expected), "{runner}: {expected} in {log}");
         }
         assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+        // W20CI-R2: and the key of a cache, as its path is.
+        let key = "k-linux-main-written-wrote";
+        assert!(ran.cached(key).await, "{runner}: {log}");
     }
 }
 
