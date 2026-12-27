@@ -1225,9 +1225,9 @@ async fn process_entry(
 
     // The queue worker is a background loop, not a request path: the merge
     // announcement goes to the process-global delivery tracker. The stored
-    // enqueuer is durable provenance, not a durable grant: `merge_queued_pr`
+    // enqueuer is durable provenance, not a durable grant: `merge_pr_holding`
     // revalidates that actor's standing and current write permission.
-    match service::merge_queued_pr(
+    match service::merge_pr_holding(
         &crate::db::Db::new(db.clone(), ci.write_pool.unwrap_or(db).clone()),
         repo_root,
         namespace,
@@ -1241,7 +1241,7 @@ async fn process_entry(
         // merge re-fetches the fork's current tip, so that window is a fetch
         // wide. Pinning the verified commit makes a moved head a `Conflict`
         // the next pass rebuilds the group on (card_758aa42d9d22).
-        &verified_head_sha,
+        Some(&verified_head_sha),
         &ci.storage_limits,
         &lock,
     )

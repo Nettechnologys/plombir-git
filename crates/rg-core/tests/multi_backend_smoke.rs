@@ -2101,29 +2101,17 @@ async fn exercise_auto_merge_attempt_contract(
         waiting
     };
     assert_eq!(waiting().await, [(pr.id, stored.updated_at)]);
-    assert!(pull_request_ops::claim_auto_merge(db, &enabled)
-        .await
-        .unwrap());
-    assert!(
-        !pull_request_ops::find_by_id(db, pr.id)
+    let stands = || async {
+        pull_request_ops::auto_merge_stands(db, &enabled)
             .await
-            .unwrap()
-            .unwrap()
-            .auto_merge_enabled
-    );
-    assert!(waiting().await.is_empty(), "an attempt holds it");
-    pull_request_ops::restore_auto_merge(db, &enabled)
-        .await
-        .unwrap();
-    assert!(pull_request_ops::claim_auto_merge(db, &enabled)
-        .await
-        .unwrap());
+            .expect("look whether the auto-merge stands")
+    };
+    assert!(stands().await);
     assert!(pull_request_ops::clear_auto_merge_attempt(db, &enabled)
         .await
         .unwrap());
-    pull_request_ops::restore_auto_merge(db, &enabled)
-        .await
-        .unwrap();
+    assert!(!stands().await);
+    assert!(waiting().await.is_empty(), "it was called off");
     let cleared = pull_request_ops::find_by_id(db, pr.id)
         .await
         .unwrap()

@@ -181,8 +181,8 @@ new head. If the request to enable auto-merge returns an
 error, its attempt is cleared. A failed background attempt can retry, but cannot
 restore an authorization the user has canceled.
 
-An attempt that ends in an error of the server is made again about every ten
-minutes, without another review or check to wake it. One that was refused, for a
+An attempt that ends in an error of the server, or with the server itself, is made
+again about every ten minutes, without another review or check to wake it. One that was refused, for a
 conflict for example, is made again when the pull request changes, and otherwise
 about once a day.
 

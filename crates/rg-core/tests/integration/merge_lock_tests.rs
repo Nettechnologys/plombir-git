@@ -266,3 +266,74 @@ async fn a_merge_nobody_waits_for_leaves_no_scratch_ref() {
     go_away_at(&f, gate, Gate::has_a_reader, || ()).await;
     assert_eq!(scratch(&bare(&f)), "", "the lock was given back before");
 }
+
+/// card_c4eb76051e44: a server that dies in the middle of an auto-merge leaves it
+/// on, and the next one makes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_auto_merge_that_was_cut_short_is_made_after_all() {
+    let f = fixture("cutshort").await;
+    let bare = bare(&f);
+    keep_reflogs(&bare);
+    let pr = pull_request(&f).await;
+    rg_core::pull_request::enable_auto_merge(
+        &f.db,
+        &f.owner.username,
+        &f.repo.name,
+        1,
+        MergeStrategy::Merge,
+        f.owner.id,
+        pr.head_sha.as_deref(),
+    )
+    .await
+    .expect("enable auto-merge");
+    let attempt = || {
+        let (db, repo_root) = (f.db.clone(), f.repo_root.clone());
+        async move {
+            rg_core::pull_request::try_waiting_auto_merge(
+                &db,
+                &repo_root,
+                pr.id,
+                &Default::default(),
+            )
+            .await
+        }
+    };
+
+    let head = format!("refs/plombir/pr/{}/head", pr.id);
+    let lock = bare.join(format!("{head}.lock"));
+    let mut gate = Gate::before_writing(bare.join("logs").join(&head));
+    let cut = tokio::spawn(attempt());
+    eventually("the merge at its gate", || {
+        assert!(!cut.is_finished(), "the merge passed by the gate");
+        lock.exists()
+    })
+    .await;
+    // Beside the one under way, another one waits for its turn.
+    let beside = attempt().await.expect("an attempt beside another one");
+    assert_eq!(beside.status, "pending");
+    cut.abort();
+    assert!(cut.await.unwrap_err().is_cancelled());
+    gate.open();
+
+    // What a server does regularly, and first of all when it starts.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while pull_request(&f).await.state == "merging" {
+            let moved = rg_core::pull_request::settle_stale_merges(&f.db, &f.repo_root, None)
+                .await
+                .expect("settle what the server left");
+            assert!(moved.is_empty(), "nothing had come to the branch");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the merge is nobody's any more");
+    let waiting = rg_db::ops::pull_request_ops::list_waiting_auto_merges(&f.db)
+        .await
+        .unwrap();
+    assert_eq!(waiting.len(), 1, "the auto-merge is off for good");
+    let made = attempt().await.expect("the attempt after that");
+    assert_eq!(made.status, "merged", "{:?}", made.reason);
+    let merged = pull_request(&f).await;
+    assert_eq!(merged.state, "merged");
+    assert!(!merged.auto_merge_enabled);
+}
