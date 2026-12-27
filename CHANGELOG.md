@@ -6,6 +6,15 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+The findings of a full audit are closed: who may approve, merge and deploy is
+checked more strictly, secrets stay out of job logs, and what a crash cuts short
+is finished or undone. CI behaves more like GitHub Actions, and shows the output
+of a step while it runs. Some behaviour changes, in CI and in the API. 21
+migrations run on the first start, so a rollback is a restore from backup; see
+the [v0.5.0 notes](docs/releases/v0.5.0.md).
+
 ### Security
 
 - Values that a workflow puts into a step are taken as they are written.
@@ -2422,7 +2431,8 @@ See the [v0.1.1 release notes](docs/releases/v0.1.1.md) for upgrade and
 rollback guidance. Publication of a release does not establish that a registry
 package is publicly accessible.
 
-[Unreleased]: https://github.com/Nettechnologys/plombir-git/compare/v0.4.6...HEAD
+[Unreleased]: https://github.com/Nettechnologys/plombir-git/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.0
 [0.4.6]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.4.6
 [0.4.5]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.4.5
 [0.4.4]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.4.4
