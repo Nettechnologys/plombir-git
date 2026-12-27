@@ -28,6 +28,8 @@
   // The server refuses to say how the pass is getting on.
   let isLost = $state(false);
   let success = $state('');
+  /** `success` says that a pass has begun, which is untrue once it has ended. */
+  let saysBegun = false;
   let url = $state('');
   let username = $state('');
   let password = $state('');
@@ -53,6 +55,7 @@
     readError = '';
     isLost = false;
     success = '';
+    saysBegun = false;
     void loadMirror(expectedOwner, expectedRepo, routeGeneration);
   });
 
@@ -92,7 +95,9 @@
     if (before?.syncing && !next.syncing) {
       // One that was cut short left no word of itself, and is no success.
       const succeeded = next.last_sync_at !== before.last_sync_at && !next.last_sync_error;
-      success = succeeded ? t('settings.mirror.synced') : '';
+      if (succeeded) success = t('settings.mirror.synced');
+      else if (saysBegun) success = '';
+      saysBegun = false;
     }
     if (url === (before?.url ?? '')) url = next.url;
     if (username === (before?.username ?? '')) username = next.username ?? '';
@@ -187,6 +192,7 @@
       saving = true;
       error = '';
       success = '';
+      saysBegun = false;
       const wasConfigured = Boolean(mirror);
       const next = mirror
         ? await mirrors.update(expectedOwner, expectedRepo, nextPayload)
@@ -219,6 +225,7 @@
       await mirrors.sync(expectedOwner, expectedRepo);
       if (!mirrorRequests.owns(claim, owner, repo) || !isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
       success = t('settings.mirror.sync_started');
+      saysBegun = true;
       if (mirror) mirror = { ...mirror, syncing: true };
       await loadMirror(expectedOwner, expectedRepo, expectedRoute);
     } catch (err: any) {

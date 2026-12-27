@@ -27,6 +27,8 @@
   // The server refuses to say how the pushes are getting on.
   let isLost = $state(false);
   let success = $state('');
+  /** The mirror whose push `success` says has begun, which is untrue once it has ended. */
+  let begunId: number | null = null;
   let url = $state('');
   let username = $state('');
   let password = $state('');
@@ -53,6 +55,7 @@
     readError = '';
     isLost = false;
     success = '';
+    begunId = null;
     void load(expectedOwner, expectedRepo, routeGeneration);
   });
 
@@ -75,7 +78,10 @@
       if (!before || !isUnderWay(before) || isUnderWay(mirror)) continue;
       // One that was cut short left no word of itself, and is no success.
       const succeeded = mirror.last_sync_at !== before.last_sync_at && !mirror.last_sync_error;
-      success = succeeded ? t('settings.push_mirrors.synced', { url: mirror.url }) : '';
+      if (succeeded) success = t('settings.push_mirrors.synced', { url: mirror.url });
+      else if (mirror.id === begunId) success = '';
+      else continue;
+      begunId = null;
     }
     mirrors = next;
   }
@@ -154,6 +160,7 @@
       creating = true;
       error = '';
       success = '';
+      begunId = null;
       await pushMirrors.create(expectedOwner, expectedRepo, {
         url: url.trim(),
         username: username.trim() || undefined,
@@ -192,6 +199,7 @@
       busyId = mirror.id;
       error = '';
       success = '';
+      begunId = null;
       await action();
       if (!requests.owns(claim, owner, repo) || !isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
       success = done;
@@ -213,6 +221,7 @@
       async () => {
         await pushMirrors.sync(o, r, mirror.id);
         if (owner !== o || repo !== r) return;
+        begunId = mirror.id;
         mirrors = mirrors.map((known) => (known.id === mirror.id ? { ...known, queued: true } : known));
       },
       t('settings.push_mirrors.sync_started'),

@@ -221,6 +221,40 @@ it('a mirror cannot be deleted during a pass, and what is typed meanwhile stays'
 	expect(username.value).toBe('bot');
 });
 
+it('a pass that fails leaves what the page says of the settings', async () => {
+	mirrors.get.mockResolvedValueOnce({ ...pullMirror, syncing: true });
+	mirrors.update.mockResolvedValue({ ...pullMirror, syncing: true });
+	setTestPage('/alice/demo/settings/mirror', { owner: 'alice', repo: 'demo' });
+	rendered = await renderComponent(MirrorPage);
+	await settle();
+	const { container } = rendered;
+	await click(element<HTMLButtonElement>(container, 'form.mirror-form button[type="submit"]'));
+	await settle();
+	mirrors.get.mockResolvedValue({ ...pullMirror, ...over, last_sync_error: 'the remote refused' });
+	await wait();
+	expect(element(container, '.error-detail').textContent).toContain('the remote refused');
+	expect(element(container, '.success-banner').textContent).toBe(en.settings.mirror.updated);
+});
+
+it('a push that fails leaves what the page says of another mirror', async () => {
+	const other = { ...pushMirror, id: 8, url: 'https://remote.example/b.git' };
+	pushMirrors.list.mockResolvedValueOnce([{ ...pushMirror, queued: true }, other]);
+	pushMirrors.update.mockResolvedValue({ ...other, enabled: false });
+	setTestPage('/alice/demo/settings/push-mirrors', { owner: 'alice', repo: 'demo' });
+	rendered = await renderComponent(PushMirrorsPage);
+	await settle();
+	const { container } = rendered;
+	pushMirrors.list.mockResolvedValue([
+		{ ...pushMirror, ...over, last_sync_error: 'the remote refused' },
+		{ ...other, enabled: false },
+	]);
+	const row = Array.from(container.querySelectorAll<HTMLElement>('li.mirror')).find((item) => item.textContent?.includes(other.url));
+	await click(button(row!, en.settings.push_mirrors.disable));
+	await settle();
+	expect(element(container, '.error-detail').textContent).toContain('the remote refused');
+	expect(element(container, '.success-banner').textContent).toBe(en.settings.push_mirrors.updated);
+});
+
 it('a mirror that somebody else removed during a pass is gone from the page', async () => {
 	mirrors.get.mockResolvedValueOnce({ ...pullMirror, syncing: true });
 	mirrors.get.mockRejectedValue(new ApiError('no mirror configured', 404));

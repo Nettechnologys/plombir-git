@@ -1038,26 +1038,26 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:common.retry | :293 | `GET /api/v1/repos/{owner}/{name}/mirror` | `RepoAdmin` | rust+web |
-| i18n:settings.mirror.url | :297 | `PATCH /api/v1/repos/{owner}/{name}/mirror` | `RepoAdmin` | rust+web+browser |
-| i18n:settings.mirror.url | :297 | `POST /api/v1/repos/{owner}/{name}/mirror` | `RepoAdmin` | rust+web+browser |
-| i18n:settings.mirror.syncing | :338 | `POST /api/v1/repos/{owner}/{name}/mirror/sync` | `RepoAdmin` | rust+web+browser |
-| i18n:settings.mirror.syncing | :338 | `GET /api/v1/repos/{owner}/{name}/mirror` | `RepoAdmin` | rust+web+browser |
-| i18n:common.loading | :341 | `DELETE /api/v1/repos/{owner}/{name}/mirror` | `RepoAdmin` | rust+web+browser |
+| i18n:common.retry | :300 | `GET /api/v1/repos/{owner}/{name}/mirror` | `RepoAdmin` | rust+web |
+| i18n:settings.mirror.url | :304 | `PATCH /api/v1/repos/{owner}/{name}/mirror` | `RepoAdmin` | rust+web+browser |
+| i18n:settings.mirror.url | :304 | `POST /api/v1/repos/{owner}/{name}/mirror` | `RepoAdmin` | rust+web+browser |
+| i18n:settings.mirror.syncing | :345 | `POST /api/v1/repos/{owner}/{name}/mirror/sync` | `RepoAdmin` | rust+web+browser |
+| i18n:settings.mirror.syncing | :345 | `GET /api/v1/repos/{owner}/{name}/mirror` | `RepoAdmin` | rust+web+browser |
+| i18n:common.loading | :348 | `DELETE /api/v1/repos/{owner}/{name}/mirror` | `RepoAdmin` | rust+web+browser |
 | _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}/mirror` | `RepoAdmin` | rust+web |
 
 ### `/[owner]/[repo]/settings/push-mirrors`
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:settings.push_mirrors.syncing | :284 | `POST /api/v1/repos/{owner}/{name}/push_mirrors/{id}/sync` | `RepoAdmin` | web+browser |
-| i18n:settings.push_mirrors.syncing | :284 | `GET /api/v1/repos/{owner}/{name}/push_mirrors` | `RepoAdmin` | rust+web |
-| i18n:settings.push_mirrors.disable | :287 | `PATCH /api/v1/repos/{owner}/{name}/push_mirrors/{id}` | `RepoAdmin` | rust+web+browser |
-| i18n:settings.push_mirrors.disable | :287 | `GET /api/v1/repos/{owner}/{name}/push_mirrors` | `RepoAdmin` | rust+web |
-| i18n:settings.push_mirrors.delete | :290 | `DELETE /api/v1/repos/{owner}/{name}/push_mirrors/{id}` | `RepoAdmin` | web+browser |
-| i18n:settings.push_mirrors.delete | :290 | `GET /api/v1/repos/{owner}/{name}/push_mirrors` | `RepoAdmin` | rust+web |
-| i18n:settings.push_mirrors.url | :325 | `POST /api/v1/repos/{owner}/{name}/push_mirrors` | `RepoAdmin` | rust+web+browser |
-| i18n:settings.push_mirrors.url | :325 | `GET /api/v1/repos/{owner}/{name}/push_mirrors` | `RepoAdmin` | rust+web+browser |
+| i18n:settings.push_mirrors.syncing | :293 | `POST /api/v1/repos/{owner}/{name}/push_mirrors/{id}/sync` | `RepoAdmin` | web+browser |
+| i18n:settings.push_mirrors.syncing | :293 | `GET /api/v1/repos/{owner}/{name}/push_mirrors` | `RepoAdmin` | rust+web |
+| i18n:settings.push_mirrors.disable | :296 | `PATCH /api/v1/repos/{owner}/{name}/push_mirrors/{id}` | `RepoAdmin` | rust+web+browser |
+| i18n:settings.push_mirrors.disable | :296 | `GET /api/v1/repos/{owner}/{name}/push_mirrors` | `RepoAdmin` | rust+web |
+| i18n:settings.push_mirrors.delete | :299 | `DELETE /api/v1/repos/{owner}/{name}/push_mirrors/{id}` | `RepoAdmin` | web+browser |
+| i18n:settings.push_mirrors.delete | :299 | `GET /api/v1/repos/{owner}/{name}/push_mirrors` | `RepoAdmin` | rust+web |
+| i18n:settings.push_mirrors.url | :334 | `POST /api/v1/repos/{owner}/{name}/push_mirrors` | `RepoAdmin` | rust+web+browser |
+| i18n:settings.push_mirrors.url | :334 | `GET /api/v1/repos/{owner}/{name}/push_mirrors` | `RepoAdmin` | rust+web+browser |
 | _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}/push_mirrors` | `RepoAdmin` | rust+web |
 
 ### `/[owner]/[repo]/settings/retention`

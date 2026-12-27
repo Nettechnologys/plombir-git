@@ -23931,7 +23931,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 293,
+          "line": 300,
           "via": null,
           "href": null,
           "handler": "() => void loadMirror(owner, repo, routeGeneration)",
@@ -23956,7 +23956,7 @@
         {
           "tag": "form",
           "label": "i18n:settings.mirror.url",
-          "line": 297,
+          "line": 304,
           "via": null,
           "href": null,
           "handler": "saveMirror",
@@ -24003,7 +24003,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 321,
+          "line": 328,
           "via": null,
           "href": null,
           "handler": null,
@@ -24013,7 +24013,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 334,
+          "line": 341,
           "via": null,
           "href": null,
           "handler": null,
@@ -24023,7 +24023,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.mirror.syncing",
-          "line": 338,
+          "line": 345,
           "via": null,
           "href": null,
           "handler": "syncMirror",
@@ -24070,7 +24070,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 341,
+          "line": 348,
           "via": null,
           "href": null,
           "handler": "removeMirror",
@@ -24152,7 +24152,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.push_mirrors.syncing",
-          "line": 284,
+          "line": 293,
           "via": null,
           "href": null,
           "handler": "() => syncNow(mirror)",
@@ -24194,7 +24194,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.push_mirrors.disable",
-          "line": 287,
+          "line": 296,
           "via": null,
           "href": null,
           "handler": "() => toggle(mirror)",
@@ -24237,7 +24237,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.push_mirrors.delete",
-          "line": 290,
+          "line": 299,
           "via": null,
           "href": null,
           "handler": "() => remove(mirror)",
@@ -24279,7 +24279,7 @@
         {
           "tag": "form",
           "label": "i18n:settings.push_mirrors.url",
-          "line": 325,
+          "line": 334,
           "via": null,
           "href": null,
           "handler": "addMirror",
@@ -24326,7 +24326,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 342,
+          "line": 351,
           "via": null,
           "href": null,
           "handler": null,
@@ -24336,7 +24336,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 353,
+          "line": 362,
           "via": null,
           "href": null,
           "handler": null,
@@ -24346,7 +24346,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 359,
+          "line": 368,
           "via": null,
           "href": null,
           "handler": null,
