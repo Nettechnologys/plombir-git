@@ -398,7 +398,7 @@ pub use rg_process::ci_steps::{
 /// How an external runner names its jobs and their attempts, for the HTTP layer
 /// — see [`rg_process::ci_steps::HELD_JOBS_PROTOCOL`].
 pub use rg_process::claimed_job::{
-    parse_held_jobs, ClaimedJob, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER,
+    parse_held_jobs, ClaimedJob, CONTAINERS_ONLY_HEADER, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER,
 };
 
 /// [`rg_process::ci_steps::ActionStep::using`] of a composite action's step

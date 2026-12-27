@@ -7,6 +7,7 @@
 //! one: it is told why, and the job waits for a runner that can run it.
 
 use axum::http::StatusCode;
+use sea_orm::ConnectionTrait as _;
 
 use crate::common::{
     register_full, spawn_test_app_with_db, spawn_test_app_with_overrides, StateOverrides,
@@ -1797,6 +1798,121 @@ async fn a_job_with_services_goes_only_to_a_runner_that_starts_them() {
     let body = response.json::<serde_json::Value>().await.unwrap();
     assert_eq!(body["job_id"].as_i64(), Some(job_id));
     assert_eq!(body["services"], context["services"], "{body}");
+}
+
+/// card_ab2bedfb9fe3: a runner that runs jobs only in containers says so with its
+/// poll, and is not handed a job without an image, whatever that is made of. The
+/// job waits, and its log says why and what to do, once. A job behind it that
+/// names an image is not held up, and a runner without the setting takes the rest.
+#[tokio::test]
+async fn a_containers_only_runner_is_handed_only_jobs_with_an_image() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "contained").await;
+    let ask = |protocol: &'static str| {
+        let (base, seeded) = (&base, &seeded);
+        async move {
+            reqwest::Client::new()
+                .get(format!(
+                    "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+                    seeded.runner_id
+                ))
+                .bearer_auth(&seeded.runner_token)
+                .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, protocol)
+                .header("x-plombir-git-runner-containers-only", "true")
+                .send()
+                .await
+                .expect("poll")
+        }
+    };
+    let script = job(&db, seeded.stage_id, "script", &[]).await;
+    let steps = job(&db, seeded.stage_id, "steps", &["One"]).await;
+    rg_db::ops::pipeline_step_ops::set_job_context(
+        &db,
+        steps,
+        r#"{"services":[{"key":"db","image":"postgres:16"}]}"#,
+    )
+    .await
+    .unwrap();
+    let elsewhere = job(&db, seeded.stage_id, "elsewhere", &[]).await;
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET tags = '[\"windows\"]' WHERE id = {elsewhere}"
+    ))
+    .await
+    .unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(ask("10").await.status(), StatusCode::NO_CONTENT);
+    }
+    let log = |id: i64| {
+        let db = &db;
+        async move {
+            rg_db::ops::pipeline_ops::get_job_log_slice(db, id, 0, 10_000)
+                .await
+                .unwrap()
+                .unwrap()
+                .content
+                .unwrap_or_default()
+        }
+    };
+    for id in [script, steps] {
+        let stored = rg_db::ops::pipeline_ops::get_job(&db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (stored.status.as_str(), stored.runner_id),
+            ("pending", None)
+        );
+        let log = log(id).await;
+        assert_eq!(log.matches("`runner-contained`").count(), 1, "{log}");
+        assert!(
+            log.contains("`image:`") && log.contains("containers_only"),
+            "{log}"
+        );
+    }
+    assert_eq!(
+        log(elsewhere).await,
+        "",
+        "a job for the labels of another runner is none of its business"
+    );
+
+    let in_a_container = async |name: &str, services: bool| {
+        let id = job(&db, seeded.stage_id, name, &["One"]).await;
+        db.execute_unprepared(&format!(
+            "UPDATE pipeline_jobs SET image = 'alpine:3.20' WHERE id = {id}"
+        ))
+        .await
+        .unwrap();
+        if services {
+            let context = r#"{"services":[{"key":"db","image":"postgres:16"}]}"#;
+            rg_db::ops::pipeline_step_ops::set_job_context(&db, id, context)
+                .await
+                .unwrap();
+        }
+        id
+    };
+    // Behind a job in a container that this runner is too old for there is one
+    // without an image again.
+    let newer = in_a_container("newer", true).await;
+    let behind = job(&db, seeded.stage_id, "behind", &[]).await;
+    let response = ask("1").await;
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'canceled' WHERE id IN ({newer}, {behind})"
+    ))
+    .await
+    .unwrap();
+
+    let contained = in_a_container("contained", false).await;
+    let response = ask("10").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"].as_i64(), Some(contained), "{body}");
+
+    let response = poll(&base, &seeded, Some("10")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"].as_i64(), Some(script), "{body}");
 }
 
 /// card_e42a6d0af271: an Actions job is given only the secrets it names, the

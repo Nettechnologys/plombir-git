@@ -86,7 +86,7 @@ pub(crate) async fn create(
             log: format!(
                 "docker create did not answer with the ID of a container, so nothing was \
                  started:\n{}",
-                output.log()
+                output.docker_log()
             ),
         })?;
     if let Ok(journal) = JOURNAL.try_with(Arc::clone) {
@@ -158,7 +158,7 @@ async fn finished(
         exit_code,
         log: format!(
             "docker {step} exited with code {exit_code}\n{}",
-            output.log()
+            output.docker_log()
         ),
     })
 }

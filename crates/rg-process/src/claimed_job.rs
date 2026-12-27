@@ -12,6 +12,11 @@
 /// [`crate::ci_steps::HELD_JOBS_PROTOCOL`] sends no such header.
 pub const HELD_JOBS_HEADER: &str = "x-plombir-git-runner-jobs";
 
+/// `true` with the polls of a runner that runs jobs only in containers: it is not
+/// handed a job without an `image:`. A server that does not know the header hands
+/// it one, and the runner fails the job instead of running it.
+pub const CONTAINERS_ONLY_HEADER: &str = "x-plombir-git-runner-containers-only";
+
 /// The attempt a report about a job is for, as the poll that handed the job out
 /// named it.
 pub const JOB_ATTEMPT_HEADER: &str = "x-plombir-git-job-attempt";

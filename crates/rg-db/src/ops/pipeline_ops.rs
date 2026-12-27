@@ -1962,7 +1962,7 @@ async fn first_pending_job(
     runner_labels: &[String],
     accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
-    first_runnable(db, repo_id, runner_labels, 0, accept).await
+    first_runnable(db, repo_id, runner_labels, None, 0, accept).await
 }
 
 /// The first job after `after` — one the runner was just found unable to run —
@@ -1977,9 +1977,47 @@ pub async fn next_pending_job(
     after: i64,
     accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<Option<pipeline_job::Model>> {
-    Ok(first_runnable(db, repo_id, runner_labels, after, accept)
-        .await?
-        .0)
+    Ok(
+        first_runnable(db, repo_id, runner_labels, None, after, accept)
+            .await?
+            .0,
+    )
+}
+
+/// [`next_pending_job`] for a runner that runs jobs only in containers: one that
+/// names no image is passed over unread.
+pub async fn next_pending_container_job(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    runner_labels: &[String],
+    after: i64,
+    accept: impl FnMut(&pipeline_job::Model) -> bool,
+) -> Result<Option<pipeline_job::Model>> {
+    Ok(
+        first_runnable(db, repo_id, runner_labels, Some(true), after, accept)
+            .await?
+            .0,
+    )
+}
+
+/// The jobs [`next_pending_container_job`] passes over although `runner_labels`
+/// cover them, of the oldest `limit` without an image.
+pub async fn pending_jobs_without_an_image(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    runner_labels: &[String],
+    limit: u64,
+) -> Result<Vec<i64>> {
+    let jobs: Vec<QueuedJob> = pending_jobs_page_query(repo_id, Some(false), 0, limit)
+        .into_model::<QueuedJob>()
+        .all(db)
+        .await
+        .context("db: find the pending jobs without an image")?;
+    Ok(jobs
+        .into_iter()
+        .filter(|job| labels_cover(job, runner_labels))
+        .map(|job| job.id)
+        .collect())
 }
 
 /// Which of the repository's waiting jobs are agent runs', whether or not their
@@ -2035,7 +2073,8 @@ struct QueuedJob {
 
 /// The first pending job after `after`, in the order of the queue, that may run
 /// now, that `runner_labels` cover and `accept` takes, and the first such one it
-/// turned down.
+/// turned down. With `with_image` only jobs that name an image are looked at, or
+/// only those that name none.
 ///
 /// The queue is read a page at a time and to its end: a job is not missed
 /// because many that are not this runner's stand before it (card_50e3a84d1a54).
@@ -2043,6 +2082,7 @@ async fn first_runnable(
     db: &DatabaseConnection,
     repo_id: i64,
     runner_labels: &[String],
+    with_image: Option<bool>,
     mut after: i64,
     mut accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
@@ -2052,7 +2092,7 @@ async fn first_runnable(
     let mut whole = 1;
     let mut size = FIRST_PAGE;
     loop {
-        let page: Vec<QueuedJob> = pending_jobs_page_query(repo_id, after, size)
+        let page: Vec<QueuedJob> = pending_jobs_page_query(repo_id, with_image, after, size)
             .into_model::<QueuedJob>()
             .all(db)
             .await
@@ -2178,12 +2218,14 @@ pub(crate) fn pending_jobs_query(repo_id: i64) -> Select<pipeline_job::Entity> {
 }
 
 /// The first `size` jobs of [`pending_jobs_query`] after the job `after`, as
-/// [`QueuedJob`].
+/// [`QueuedJob`]; of those with an image or without one, if `with_image` says so.
 pub(crate) fn pending_jobs_page_query(
     repo_id: i64,
+    with_image: Option<bool>,
     after: i64,
     size: u64,
 ) -> Select<pipeline_job::Entity> {
+    let image = pipeline_job::Column::Image;
     pending_jobs_query(repo_id)
         .select_only()
         .columns([
@@ -2194,6 +2236,13 @@ pub(crate) fn pending_jobs_page_query(
             pipeline_job::Column::MatrixMaxParallel,
         ])
         .filter(pipeline_job::Column::Id.gt(after))
+        .apply_if(with_image, |query, with_image| {
+            query.filter(if with_image {
+                image.is_not_null()
+            } else {
+                image.is_null()
+            })
+        })
         .limit(size)
 }
 
@@ -3091,6 +3140,67 @@ async fn keep_attempt_log(db: &impl ConnectionTrait, job: &pipeline_job::Model) 
     Ok(())
 }
 
+/// Whether waiting `job` may have the log of an attempt that nobody closed.
+fn may_have_an_open_log(job: &pipeline_job::Model) -> bool {
+    job.status == "pending" && job.attempt > 0 && job.log_kept == 0 && job.started_at.is_some()
+}
+
+/// Close what an interrupted attempt of a waiting job left in its log, before the
+/// job is handed out: the attempt that comes next replaces everything after
+/// `log_kept` when it ends.
+///
+/// [`requeue_job`] does so as it hands a job back. A server of v0.4.6 or older
+/// handed it back without, and left the text to be lost (card_82a14157d5d7). A
+/// job that has not started yet has only notes on why it waits, and those are to
+/// be replaced.
+pub async fn keep_log_of_a_lost_attempt(db: &DatabaseConnection, job_id: i64) -> Result<()> {
+    match get_job(db, job_id).await? {
+        Some(job) if may_have_an_open_log(&job) => {}
+        _ => return Ok(()),
+    }
+    crate::contention::retry_transaction("keep the log of a lost attempt", || async {
+        let tx = db.begin().await.context("db: begin keeping a job's log")?;
+        let kept = async {
+            // Writes first, as `requeue_job` does.
+            let locked = pipeline_job::Entity::update_many()
+                .filter(pipeline_job::Column::Id.eq(job_id))
+                .filter(pipeline_job::Column::Status.eq("pending"))
+                .col_expr(
+                    pipeline_job::Column::LogLength,
+                    Expr::col(pipeline_job::Column::LogLength).add(1),
+                )
+                .exec(&tx)
+                .await
+                .context("db: lock the job whose log is kept")?;
+            if locked.rows_affected != 1 {
+                return Ok(());
+            }
+            let mut job = get_job(&tx, job_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("job {job_id} disappeared under its lock"))?;
+            job.log_length -= 1;
+            set_job_log_length(&tx, job_id, job.log_length).await?;
+            // Another server may have closed it since.
+            if may_have_an_open_log(&job) {
+                keep_attempt_log(&tx, &job).await?;
+                super::pipeline_step_ops::reset_job_steps(&tx, job_id).await?;
+            }
+            Ok(())
+        }
+        .await;
+        match kept {
+            Ok(()) => tx.commit().await.context("db: commit a job's kept log"),
+            Err(error) => {
+                if let Err(rollback) = tx.rollback().await {
+                    tracing::error!(job_id, error = %format!("{rollback:#}"), "keeping a job's log could not be rolled back");
+                }
+                Err(error)
+            }
+        }
+    })
+    .await
+}
+
 /// The lines of a job's live log, to tell which of its steps it shows whole.
 ///
 /// By line and not as one text: the live log has the two streams of a step in
@@ -3532,6 +3642,7 @@ async fn assign_job_with_snapshot(
     runner_id: i64,
     encrypted_snapshot: Option<&str>,
 ) -> Result<bool> {
+    keep_log_of_a_lost_attempt(db, job_id).await?;
     // A variant of a matrix with `max-parallel` is claimed under the graph
     // lock: two pollers that both saw one slot left must not both take it.
     let limited = match get_job(db, job_id).await? {

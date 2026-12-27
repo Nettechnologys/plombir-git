@@ -778,8 +778,8 @@ mod engine_ci_config_gate_tests {
 }
 
 /// Resume an already-created pipeline. External runners take what is `pending`,
-/// so all they may need is that the jobs an embedded runner was interrupted in
-/// are put back there; an internal runner is recreated from persisted pipeline
+/// so all they may need is that the containers an embedded runner left are stopped
+/// and the jobs it was interrupted in are put back there; an internal runner is recreated from persisted pipeline
 /// state and skips terminal jobs.
 async fn resume_pipeline_with_engine(
     params: ResumePipelineParams<'_>,
@@ -794,7 +794,14 @@ async fn resume_pipeline_with_engine(
             jobs.iter()
                 .any(rg_db::ops::pipeline_ops::is_of_the_embedded_runner)
         });
-        if !interrupted {
+        let containers = rg_core::ci::workspaces::containers_record(
+            params.repo_root,
+            params.repo_id,
+            params.pipeline_id,
+        );
+        // Not known is not gone: the runner says what is wrong with the record.
+        let has_containers = tokio::fs::try_exists(&containers).await.unwrap_or(true);
+        if !interrupted && !has_containers {
             tracing::info!(
                 pipeline_id = params.pipeline_id,
                 "manual pipeline released for external runners"
@@ -3326,7 +3333,8 @@ fn nested_engine(engine: &CiEngine) -> std::sync::Arc<CiEngine> {
 enum RunnerWork {
     /// The jobs of the pipeline: [`PipelineRunner::run`].
     Everything,
-    /// Those an earlier runner was interrupted in, to be put back in the queue:
+    /// The containers of an earlier runner, to be stopped, and the jobs it was
+    /// interrupted in, to be put back in the queue:
     /// [`PipelineRunner::take_back`].
     TakeBack,
 }

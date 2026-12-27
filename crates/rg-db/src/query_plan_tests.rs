@@ -205,7 +205,7 @@ async fn an_older_runners_poll_reads_the_pending_jobs_and_their_pipelines() {
 async fn runner_poll_starts_from_the_pending_jobs() {
     let db = migrated().await;
     for query in [
-        pipeline_ops::pending_jobs_page_query(1, 0, 50),
+        pipeline_ops::pending_jobs_page_query(1, None, 0, 50),
         pipeline_ops::active_pending_jobs_query(1),
     ] {
         let plan = plan(&db, query).await;

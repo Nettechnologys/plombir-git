@@ -32,7 +32,12 @@ async fn create_private_repo(base: &str, token: &str, name: &str) -> i64 {
 
 /// A job assigned to `runner_id`, which is what the log route's gate measures
 /// the uploading runner against.
-async fn create_assigned_job(db: &DatabaseConnection, repo_id: i64, runner_id: i64) -> i64 {
+async fn create_assigned_job(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    runner_id: i64,
+    secrets: &[&str],
+) -> i64 {
     let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
         db,
         repo_id,
@@ -65,19 +70,14 @@ async fn create_assigned_job(db: &DatabaseConnection, repo_id: i64, runner_id: i
     .await
     .unwrap();
     let key = rg_core::auth::encryption::derive_key(crate::common::TEST_ENCRYPTION_KEY);
-    let empty_mask = rg_core::auth::encryption::encrypt("[]", &key).unwrap();
+    let secrets = serde_json::to_string(secrets).unwrap();
+    let mask = rg_core::auth::encryption::encrypt(&secrets, &key).unwrap();
     rg_db::ops::runner_ops::mark_polling_runner_online(db, runner_id)
         .await
         .unwrap();
-    rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(
-        db,
-        job.id,
-        runner_id,
-        &empty_mask,
-        None,
-    )
-    .await
-    .unwrap();
+    rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(db, job.id, runner_id, &mask, None)
+        .await
+        .unwrap();
     job.id
 }
 
@@ -106,6 +106,16 @@ async fn stored_log(db: &DatabaseConnection, job_id: i64) -> String {
 /// A repository, a runner holding a token for it, and a job assigned to that
 /// runner — the state every upload below starts from.
 async fn seed(base: &str, db: &DatabaseConnection, who: &str) -> (i64, i64, String) {
+    seed_with_secrets(base, db, who, &[]).await
+}
+
+/// [`seed`] with a job whose log is masked of `secrets`.
+async fn seed_with_secrets(
+    base: &str,
+    db: &DatabaseConnection,
+    who: &str,
+    secrets: &[&str],
+) -> (i64, i64, String) {
     let (owner_token, _owner_id) = register_full(base, who, &format!("{who}@example.com")).await;
     let repo_id = create_private_repo(base, &owner_token, &format!("{who}-repo")).await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
@@ -119,7 +129,7 @@ async fn seed(base: &str, db: &DatabaseConnection, who: &str) -> (i64, i64, Stri
     )
     .await
     .unwrap();
-    let job_id = create_assigned_job(db, repo_id, runner.id).await;
+    let job_id = create_assigned_job(db, repo_id, runner.id, secrets).await;
     (runner.id, job_id, runner_token)
 }
 
@@ -226,6 +236,7 @@ async fn an_oversized_runner_log_arrives_trimmed_instead_of_being_lost() {
         job_id,
         &runner_token,
         &log,
+        None,
     )
     .await;
 
@@ -243,4 +254,46 @@ async fn an_oversized_runner_log_arrives_trimmed_instead_of_being_lost() {
         stored.ends_with(tail),
         "the tail carries the failure the person reading this log came for"
     );
+}
+
+/// card_f81ff87aade5: the server masks what arrives and finds a secret only whole,
+/// so the runner does not begin the tail it sends inside of one. The secret stands
+/// here where the cut falls, with its first or its last bytes on the far side.
+#[tokio::test]
+async fn a_trimmed_log_shows_no_part_of_a_secret_at_the_cut() {
+    const SECRET: &str = "deploy-key-0123456789-abcdefghijklmnop";
+    let (base, db) = spawn_test_app_with_db().await;
+    let variables = serde_json::json!({ "DEPLOY_KEY": SECRET, "OTHER": "warning" });
+    for before in [1, SECRET.len() / 2, SECRET.len() - 5] {
+        let who = format!("joblog_cut_{before}");
+        let (runner_id, job_id, runner_token) =
+            seed_with_secrets(&base, &db, &who, &[SECRET]).await;
+        // The runner keeps the last 8 MiB but 256 bytes.
+        let kept = JOB_LOG_MAX_BYTES - 256;
+        let end = "\nerror: the build failed\n";
+        let mut log = "x".repeat(4096);
+        log.push_str(SECRET);
+        log.push_str(&"y".repeat(kept - (SECRET.len() - before) - end.len()));
+        log.push_str(end);
+        assert_eq!(log.len() - kept, 4096 + before);
+
+        rg_runner::api::upload_log(
+            &reqwest::Client::new(),
+            &base,
+            runner_id,
+            job_id,
+            &runner_token,
+            &log,
+            Some(&variables),
+        )
+        .await;
+
+        let stored = stored_log(&db, job_id).await;
+        assert!(stored.starts_with("[plombir-git-runner] log truncated:"));
+        assert!(stored.ends_with(end), "{before}");
+        for start in 0..SECRET.len() - 4 {
+            let part = &SECRET[start..start + 5];
+            assert!(!stored.contains(part), "{before}: `{part}` is shown");
+        }
+    }
 }

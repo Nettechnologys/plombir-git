@@ -252,6 +252,38 @@ fn a_ref_has_a_tool_cache_of_its_own() {
     );
 }
 
+/// card_278a118aff5a: a repository that was made again under the name of a deleted
+/// one ran the tools the jobs of that one had left.
+#[test]
+fn a_repository_does_not_get_the_tools_of_another_with_its_name() {
+    let main = "refs/heads/main";
+    let root = tempfile::tempdir().unwrap();
+    // The last two are of a server that does not say.
+    let repositories = [Some(7), Some(8), Some(7), None, None];
+    let jobs = repositories
+        .iter()
+        .enumerate()
+        .map(|(number, repository)| {
+            let look = format!(
+                r#"cd "$RUNNER_TOOL_CACHE"; ls > "$ROOT/found-{number}"; touch "{number}""#
+            );
+            let mut job = job(main, "push", &[&look]);
+            job["tool_cache_ref"] = json!(main);
+            if let Some(repository) = repository {
+                job["repository_id"] = json!(repository);
+            }
+            job
+        })
+        .collect();
+    let (ends, logs) = done(root.path(), jobs);
+    assert_eq!(ends, ["success"; 5], "{logs}");
+    let found = [0, 1, 2, 3, 4].map(|number| {
+        let found = root.path().join(format!("found-{number}"));
+        std::fs::read_to_string(found).unwrap().trim().to_string()
+    });
+    assert_eq!(found, ["", "", "0", "", "3"]);
+}
+
 /// The server of v0.4.6 says nothing of the tool cache, so not whether a pull
 /// request comes from a fork either.
 #[test]

@@ -72,7 +72,10 @@ plombir-git-runner run --config ~/.plombir-git/runner.toml
 
 `run` registers on its own when the config file carries no identity yet — which
 needs `--auth-token` / `PLOMBIR_GIT_AUTH_TOKEN` for the same reason. Ordinary
-settings resolve as **CLI arg > config file > built-in default**. The
+settings resolve as **CLI arg > config file > built-in default**. The id and the
+token may also come from the [environment](#environment), which goes between the
+first two; `--token` on the command line can be read by every account of the
+machine. The
 `allow_insecure_http` safety exception is additive: explicit `true` in the file
 or `--allow-insecure-http` enables it. `plombir-git runner` is a deprecated alias
 for `plombir-git-runner run`; it delegates to the same implementation, flag for
@@ -90,6 +93,33 @@ out. A job without an `image:` runs in the runner's own container or on its
 machine, as the runner's user, and can read all that this user can, the runner's
 token included. So never give a runner the server's `.env` or data directory:
 they hold the keys to the whole instance.
+
+#### Jobs only in containers
+
+By default a runner takes a job without an `image:` and runs it as a shell on its
+own machine. Whoever may push a workflow, or open a pull request whose workflow
+runs, decides what that shell does: it can read the files of the runner's user,
+use the network the machine is in, and leave processes and files behind for the
+next job.
+
+`containers_only = true` in `runner.toml`, or `--containers-only`, refuses such
+jobs. **Turn it on** wherever not everyone who may push a workflow may use the
+machine; that is nearly every runner with Docker. Leave it off for a runner that
+is itself the sandbox, such as the one in the compose files, or that has no Docker.
+
+- The server hands such a runner only jobs that name an image. One without an
+  image waits for a runner that takes it, and its log names the runner that did not
+  and what to change: give the job an `image:` (`container:` in an Actions
+  workflow), or start a runner that runs jobs on its own machine.
+- A server of v0.4.6 or older does not know the setting and hands the job out. The
+  runner fails it with the same advice in the log and runs nothing of it: not its
+  script or steps, no JavaScript action, no service.
+- A job with an image runs as before. Its cache, its artifact and its sources are
+  still packed by the runner itself, outside the container.
+
+A container started by the runner is confined ([`docs/ci.md`](ci.md#image)), but it
+shares the kernel of the machine, so keep nothing there that must not be lost with
+it.
 
 Stopping the runner is a first-class operation, not a kill: on `SIGTERM` (what
 `docker stop`, `docker compose down` and systemd send) or Ctrl-C it stops the job
@@ -180,6 +210,13 @@ question for a job. If the container is gone for good, delete the job's
 - anything on a file system without file locks. The runner warns about it when
   the job starts.
 
+Runners of several accounts on one machine need a `TMPDIR` of their own each. One
+that cannot write to the `plombir-git-runner/jobs` of another does not start and
+names the directory.
+
+Files of a job that were left behind and are two days old are deleted when a runner starts and every six hours while it runs. What
+it cannot delete, such as files a container wrote as root, it says once in its log.
+
 A runner also removes, when it starts and before each job in Docker, the
 containers of jobs that a reboot of its machine ended. It knows its machine by the
 host name and `/etc/machine-id`, because several machines may share one Docker
@@ -258,6 +295,7 @@ labels = ["docker", "linux", "amd64"]
 job_memory = "2g"
 job_cpus = "2"
 job_pids = 512
+containers_only = false
 ```
 
 | Key | Flag | Meaning |
@@ -266,13 +304,14 @@ job_pids = 512
 | `state_permissions` | config only | Creation policy inherited by workspaces, caches, artifacts and job processes (default `owner-only`; shared-group alternatives: `group-readable`, `group-writable`) |
 | `allow_insecure_http` | `--allow-insecure-http` | Permit credentials on the configured non-loopback `http://` server (default `false`) |
 | `runner_id` | `--runner-id` (`run`) | Identity issued by `register` |
-| `token` | `--token` (`run`) | Runner token issued by `register` |
+| `token` | `--token` (`run`) | Runner token issued by `register`. Prefer this file or the [environment](#environment) to the flag |
 | `repository` | `--repository` | Repository the token may serve, in `owner/name` form; required for registration |
 | `name` | `--name` | Display name (default: system hostname) |
 | `labels` | repeatable `--label` | What a job's `tags:` is matched against — one exact value per flag, a list in the file |
 | `job_memory` | `--job-memory` (`run`) | Memory ceiling of every job container, as `docker run --memory` takes it (default `2g`) |
 | `job_cpus` | `--job-cpus` (`run`) | CPU quota of every job container, as `docker run --cpus` takes it (default `2`) |
 | `job_pids` | `--job-pids` (`run`) | Process limit of every job container — the fork-bomb guard, never unlimited (default `512`) |
+| `containers_only` | `--containers-only` (`run`) | Refuse a job without an image instead of running it on this machine; `true` from either turns it on (default `false`, `true` recommended with Docker, see [above](#jobs-only-in-containers)) |
 
 Use `--label 'gpu,a100'` when a label contains a comma; repeated `--label`
 occurrences remain separate list elements. The old comma-separated `--labels`
@@ -318,3 +357,8 @@ gets a directory created in its place, and the runner then fails with that path.
 | Variable | Purpose |
 |----------|---------|
 | `PLOMBIR_GIT_AUTH_TOKEN` | Admin JWT for `register`, and for the auto-registration `run` may do — the environment spelling of `--auth-token` |
+| `PLOMBIR_GIT_RUNNER_ID` | Which runner `run` starts as; needs `PLOMBIR_GIT_RUNNER_TOKEN` as well. Read when neither `--runner-id` nor `--token` is given, and used instead of the pair in the config file |
+| `PLOMBIR_GIT_RUNNER_TOKEN` | The token of that runner, which the compose examples pass this way |
+
+A job does not get any of them in its environment. One that runs without a
+container can still read them, and the config file, as the runner's own user.

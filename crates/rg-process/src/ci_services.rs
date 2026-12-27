@@ -1108,7 +1108,7 @@ async fn start_all(
             log: format!(
                 "[plombir-git-runner] services: need a Docker daemon, and creating the job's \
                  network {network} failed:\n{}",
-                created.log()
+                created.docker_log()
             ),
         });
     }

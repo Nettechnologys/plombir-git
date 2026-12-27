@@ -514,6 +514,13 @@ impl CappedJobOutput {
     pub fn log(&self) -> String {
         log_of(&self.stdout, &self.stderr, &self.uncut)
     }
+
+    /// The log of a Docker command that runs nothing of the job's. What it prints
+    /// may hold a login or a variable of the job all the same, and none is known
+    /// here, so of a stream that was cut nothing is shown.
+    pub(crate) fn docker_log(&self) -> String {
+        log_of(&self.stdout, &self.stderr, &log_cut::Uncut::of_unknown())
+    }
 }
 
 fn log_of(stdout: &CapturedStream, stderr: &CapturedStream, uncut: &log_cut::Uncut) -> String {
@@ -629,7 +636,8 @@ fn give_input_and_held_files(
 
 /// Read CI process output incrementally with a fixed memory ceiling. This is
 /// used for the Docker commands of both runner binaries that run nothing of the
-/// job's: a cut in the output keeps off none of its values.
+/// job's: a cut in the output keeps off none of its values, so what goes into the
+/// job's log is [`CappedJobOutput::docker_log`].
 /// Dropping this future kills the direct child and its process tree.
 /// Completion is the direct child's exit, not pipe EOF: background processes
 /// in its group are killed, then pipes are drained for at most

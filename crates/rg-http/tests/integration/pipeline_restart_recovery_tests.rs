@@ -472,10 +472,18 @@ fn leave_containers(fixture: &Fixture, pipeline_id: i64) {
 }
 
 /// W5I-R2: a pipeline that was canceled after its server had died is not an
-/// unfinished one, so nobody came back for its containers.
+/// unfinished one, so nobody came back for its containers. Nor did anybody where
+/// jobs run on external runners by now (card_3f98140a84c1).
 #[tokio::test]
 async fn a_canceled_pipeline_with_containers_gets_a_runner_to_remove_them() {
-    let fixture = fixture("leftover-owner", "leftover-repo").await;
+    for external_runners in [false, true] {
+        a_runner_removes_the_containers_of_a_canceled_pipeline(external_runners).await;
+    }
+}
+
+async fn a_runner_removes_the_containers_of_a_canceled_pipeline(external_runners: bool) {
+    let mut fixture = fixture("leftover-owner", "leftover-repo").await;
+    fixture.state.external_runners = external_runners;
     let (pipeline_id, _executing, _waiting) = seed_pipeline(&fixture, "canceled").await;
     let runners = || fixture.ci_engine.resumed().len();
 
@@ -653,6 +661,33 @@ async fn a_workspace_that_cannot_be_deleted_does_not_keep_the_others() {
         std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     assert!(!next.exists(), "{} was left", next.display());
+}
+
+/// card_2db8bb951d6f: what kept a workspace on the disk goes away while the server
+/// runs, so it is deleted without a restart. The server speaks of each one that is
+/// in the way once.
+#[tokio::test]
+async fn a_workspace_that_could_not_be_deleted_is_tried_again() {
+    let fixture = fixture("again-owner", "again-repo").await;
+    let (first, ..) = seed_pipeline(&fixture, "canceled").await;
+    let (second, ..) = seed_pipeline(&fixture, "canceled").await;
+    let pass = || rg_http::remove_workspaces_of_finished_pipelines(&fixture.state);
+    let workspace = leave_workspace(&fixture, fixture.repo_id, first);
+    let held = worked_on_elsewhere(&fixture.repo_root, first);
+
+    assert_eq!(pass().await, 1);
+    assert_eq!(pass().await, 0, "it was said before");
+    let other = leave_workspace(&fixture, fixture.repo_id, second);
+    let other_held = worked_on_elsewhere(&fixture.repo_root, second);
+    assert_eq!(pass().await, 1, "one of the two is new");
+
+    drop((held, other_held));
+    assert_eq!(pass().await, 0);
+    assert!(!workspace.exists() && !other.exists());
+
+    leave_workspace(&fixture, fixture.repo_id, first);
+    let _held = worked_on_elsewhere(&fixture.repo_root, first);
+    assert_eq!(pass().await, 1, "it was gone in between");
 }
 
 /// card_c81ec7f0461d: a job in the queue can be taken by a registered runner at
