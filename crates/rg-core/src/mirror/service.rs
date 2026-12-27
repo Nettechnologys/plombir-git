@@ -1151,16 +1151,11 @@ async fn publish_mirrored_refs(
     let updates = objects.scope(fetch).await?;
     drop(objects);
 
-    let served = repo_root.join(&owner).join(format!("{name}.git"));
-    let write_db = db.clone();
-    if let Some(branch) = crate::repo::service::adopt_unborn_default_branch_with(
-        served,
-        move |path| adoptable_head(path, &adoption_clone),
-        move |branch| async move {
-            rg_db::ops::repo_ops::set_default_branch(&write_db, repo_id, &branch).await
-        },
-    )
-    .await?
+    if let Some(branch) =
+        crate::repo::service::adopt_unborn_default_branch(db, repo_root, repo_id, move |path| {
+            adoptable_head(path, &adoption_clone)
+        })
+        .await?
     {
         tracing::info!(repo_id, branch = %branch, "a mirror pass adopted the upstream default branch");
     }

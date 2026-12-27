@@ -460,6 +460,12 @@ impl From<anyhow::Error> for AppError {
             return Self::ServiceUnavailable(full_msg);
         }
 
+        // The same for an image; the words are the ones `docker push` gets.
+        if let Some(busy) = e.downcast_ref::<rg_core::package_registry::oci::OciPublicationBusy>() {
+            tracing::warn!(storage_key = %busy.key, waited_seconds = busy.waited_seconds, "OCI key is being published by a concurrent push, returning 503");
+            return Self::TryAgain(crate::failure_words::failure_in_words(&e).to_string());
+        }
+
         // The repository is being renamed, moved, deleted or imported into, and
         // what was uploaded could not wait for the end of it. Never a `409`:
         // `twine --skip-existing` and `nuget push --skip-duplicate` read that as
@@ -1000,6 +1006,31 @@ mod tests {
             !body.contains("Internal server error"),
             "a rejected request must not be reported as a server fault: {body}"
         );
+    }
+
+    /// card_ad13e1fcf60c: whose image is being pushed right now is told to come
+    /// back, and not where the server keeps it.
+    #[tokio::test]
+    async fn a_key_that_is_being_published_is_a_reason_to_come_back() {
+        use axum::response::IntoResponse;
+
+        let err: AppError =
+            anyhow::Error::new(rg_core::package_registry::oci::OciPublicationBusy {
+                key: "oci/metadata/7".to_string(),
+                waited_seconds: 120,
+            })
+            .context("delete the image")
+            .into();
+        assert_eq!(err.code(), "TRY_AGAIN");
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "60");
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("try again later"), "{body}");
+        assert!(!body.contains("oci/metadata"), "{body}");
     }
 
     #[tokio::test]

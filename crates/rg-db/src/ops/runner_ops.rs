@@ -241,10 +241,27 @@ pub(crate) async fn lock_live_runner(tx: &DatabaseTransaction, runner_id: i64) -
     Ok(runner.is_some())
 }
 
+/// Lock the row of a runner that is given up. Whether it has said nothing since
+/// `last_word`.
+pub(crate) async fn lock_silent_runner(
+    tx: &DatabaseTransaction,
+    runner_id: i64,
+    last_word: chrono::DateTime<Utc>,
+) -> Result<bool> {
+    let runner = RunnerEntity::find_by_id(runner_id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .context("db: lock a silent runner")?;
+    Ok(runner.is_some_and(|runner| runner.last_seen_at == last_word))
+}
+
 /// How the row of a runner goes.
 #[derive(Clone, Copy)]
 pub(crate) enum RowGoes {
     Offline,
+    /// `Offline`, for one that has said nothing since this word of it.
+    Silent(chrono::DateTime<Utc>),
     Deleted,
 }
 
@@ -256,6 +273,8 @@ pub(crate) enum RowsGone {
     NoSuchRunner,
     /// One of them took a job that `work` does not have.
     TookAnother,
+    /// It has said something since, see [`RowGoes::Silent`].
+    HeardOf,
 }
 
 /// Mark these runners `offline` or delete their rows, and look at their jobs once
@@ -273,7 +292,7 @@ pub(crate) async fn runners_go(
 ) -> Result<RowsGone> {
     for &runner_id in runners {
         let rows = match goes {
-            RowGoes::Offline => {
+            RowGoes::Offline | RowGoes::Silent(_) => {
                 RunnerEntity::update_many()
                     .col_expr(Column::Status, Expr::value("offline".to_string()))
                     .col_expr(Column::UpdatedAt, Expr::value(Utc::now().naive_utc()))
@@ -293,6 +312,19 @@ pub(crate) async fn runners_go(
         };
         if rows == 0 {
             return Ok(RowsGone::NoSuchRunner);
+        }
+        // The row is locked now, so nothing more is said until this is over.
+        if let RowGoes::Silent(last_word) = goes {
+            let word: Option<chrono::DateTime<Utc>> = RunnerEntity::find_by_id(runner_id)
+                .select_only()
+                .column(Column::LastSeenAt)
+                .into_tuple()
+                .one(tx)
+                .await
+                .context("db: read the last heartbeat of a silent runner")?;
+            if word != Some(last_word) {
+                return Ok(RowsGone::HeardOf);
+            }
         }
         if !pipeline_ops::took_no_more(tx, runner_id, work).await? {
             return Ok(RowsGone::TookAnother);
@@ -359,7 +391,7 @@ pub async fn mark_busy_runner_online(db: &impl ConnectionTrait, runner_id: i64) 
 /// Retire a runner the watchdog found unreachable: hand back the jobs it never
 /// started and mark it `offline`, both or neither. The ones it did start are
 /// not handed back, as they may still be running there: the watchdog ends them
-/// first ([`fail_lost_job`](crate::ops::pipeline_ops::fail_lost_job)).
+/// first ([`fail_job_of_silent_runner`](crate::ops::pipeline_ops::fail_job_of_silent_runner)).
 ///
 /// The two writes are only correct together, and the watchdog used to make them
 /// separately, in the order that disarms its own retry: `status = 'offline'`
@@ -372,28 +404,45 @@ pub async fn mark_busy_runner_online(db: &impl ConnectionTrait, runner_id: i64) 
 /// the pair is the same pair, and the failure of either write must leave the
 /// runner in a status the next tick still selects, sixty seconds later.
 ///
-/// Returns how many jobs were handed back to the queue.
-pub async fn retire_unreachable_runner(db: &DatabaseConnection, runner_id: i64) -> Result<u64> {
+/// `last_word` is the `last_seen_at` the watchdog judged it by. Returns how many
+/// jobs were handed back to the queue, or `None`, with nothing written, when the
+/// runner has said something since or is not there any more.
+pub async fn retire_unreachable_runner(
+    db: &DatabaseConnection,
+    runner_id: i64,
+    last_word: chrono::DateTime<Utc>,
+) -> Result<Option<u64>> {
     until_all_seen("retire an unreachable runner", || {
-        retire_once(db, runner_id)
+        retire_once(db, runner_id, last_word)
     })
     .await
 }
 
-async fn retire_once(db: &DatabaseConnection, runner_id: i64) -> Result<Try<u64>> {
+async fn retire_once(
+    db: &DatabaseConnection,
+    runner_id: i64,
+    last_word: chrono::DateTime<Utc>,
+) -> Result<Try<Option<u64>>> {
     let work = pipeline_ops::work_of_runners(db, &[runner_id]).await?;
     let txn = begin_reading_committed(db).await?;
 
     let released = pipeline_ops::release_unreachable_runner_jobs(&txn, &work).await?;
-    // One that was removed meanwhile left no job behind.
-    if let RowsGone::TookAnother = runners_go(&txn, &[runner_id], RowGoes::Offline, &work).await? {
-        return try_again(txn).await;
+    match runners_go(&txn, &[runner_id], RowGoes::Silent(last_word), &work).await? {
+        RowsGone::Gone => {}
+        // One that was removed meanwhile left no job behind.
+        RowsGone::NoSuchRunner | RowsGone::HeardOf => {
+            txn.rollback()
+                .await
+                .context("db: roll back offline runner retirement")?;
+            return Ok(Try::Went(None));
+        }
+        RowsGone::TookAnother => return try_again(txn).await,
     }
 
     txn.commit()
         .await
         .context("db: commit offline runner retirement")?;
-    Ok(Try::Went(released))
+    Ok(Try::Went(Some(released)))
 }
 
 /// Undo a try that found a job it had not read.
@@ -461,7 +510,7 @@ async fn stop_once(
             txn.rollback().await.context("db: rollback runner stop")?;
             return Ok(Try::Went(None));
         }
-        RowsGone::TookAnother => return try_again(txn).await,
+        RowsGone::TookAnother | RowsGone::HeardOf => return try_again(txn).await,
     }
 
     txn.commit().await.context("db: commit runner stop")?;
@@ -552,7 +601,7 @@ async fn deregister_runner_once(
             txn.rollback().await.context("db: rollback transaction")?;
             return Ok(Try::Went(None));
         }
-        RowsGone::TookAnother => return try_again(txn).await,
+        RowsGone::TookAnother | RowsGone::HeardOf => return try_again(txn).await,
     }
     if let Some(before) = before {
         record_credential(

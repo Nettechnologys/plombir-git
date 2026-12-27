@@ -1643,10 +1643,8 @@ enum AuthenticationFinalization<'a> {
     /// retains the shared failure counter until full proof. A password is proof
     /// only for the account as it was read for the check: `Some` of that row.
     PrimaryFactor(Option<&'a User>),
-    /// A factor which completes authentication succeeded.
-    Completed,
-    /// Complete a passkey login only for the account snapshot proved before
-    /// the assertion. A reset committed in flight must invalidate that proof.
+    /// A factor which completes authentication succeeded, for the account as it
+    /// was read before the proof. A change committed in flight invalidates it.
     CompletedFor(&'a User),
     /// A password was proved without completing an interactive login. Preserve
     /// the shared failure counter while a second factor remains required. Only
@@ -1684,8 +1682,7 @@ async fn finalize_authentication_state_if_open(
 ) -> Result<Option<User>> {
     let operation = match finalization {
         AuthenticationFinalization::PrimaryFactor(_) => "primary login",
-        AuthenticationFinalization::Completed => "completed login",
-        AuthenticationFinalization::CompletedFor(_) => "proved completed login",
+        AuthenticationFinalization::CompletedFor(_) => "completed login",
         AuthenticationFinalization::FailuresOnly(_) => "login-failure reset",
         AuthenticationFinalization::Reauthentication(_) => "reauthentication",
     };
@@ -1732,8 +1729,7 @@ async fn finalize_authentication_state_if_open(
                         .finally(Expr::col(user::Column::LastLoginAt))
                         .into(),
                     ),
-                AuthenticationFinalization::Completed
-                | AuthenticationFinalization::CompletedFor(_) => UserEntity::update_many()
+                AuthenticationFinalization::CompletedFor(_) => UserEntity::update_many()
                     .col_expr(user::Column::UpdatedAt, Expr::value(now))
                     .col_expr(user::Column::LoginAttempts, Expr::value(0))
                     .col_expr(
@@ -1874,20 +1870,12 @@ pub async fn finalize_password_login(
     .await
 }
 
-/// Record a completed login only while the account remains open.
+/// Record a completed login against the same account generation and factors
+/// that were read before the passkey or the second factor was verified.
 ///
-/// `None` is a typed lifecycle outcome: retirement or physical deletion won
-/// after the credential was verified. Callers must stop before publishing a
+/// `None` is an account that is closed, locked or another one by now, and
+/// nothing about it has changed here. Callers must stop before publishing a
 /// success audit, login-log row, challenge, or session.
-pub async fn record_successful_login(
-    db: &DatabaseConnection,
-    user_id: i64,
-) -> Result<Option<User>> {
-    finalize_authentication_state_if_open(db, user_id, AuthenticationFinalization::Completed).await
-}
-
-/// Finish a passkey login against the same account generation and factors that
-/// were read before the assertion. Reset cannot revive already-verified proof.
 pub async fn record_successful_login_for_proved_account(
     db: &DatabaseConnection,
     proved: &User,
@@ -3157,7 +3145,7 @@ mod contention_tests {
             mfa.last_login_at, None,
             "a primary factor must not claim a completed MFA login"
         );
-        let mfa = record_successful_login(&db, mfa.id)
+        let mfa = record_successful_login_for_proved_account(&db, &mfa)
             .await
             .expect("finalize the completed MFA login")
             .expect("the MFA account remains open");
@@ -3218,7 +3206,7 @@ mod contention_tests {
             .await
             .expect("retirement is an outcome, not a database error")
             .is_none());
-        assert!(record_successful_login(&db, retiring.id)
+        assert!(record_successful_login_for_proved_account(&db, &retiring)
             .await
             .expect("retirement is an outcome, not a database error")
             .is_none());
@@ -3235,7 +3223,7 @@ mod contention_tests {
         assert!(delete_by_id(&db, deleted.id)
             .await
             .expect("delete the login account"));
-        assert!(record_successful_login(&db, deleted.id)
+        assert!(record_successful_login_for_proved_account(&db, &deleted)
             .await
             .expect("physical deletion is an outcome, not a database error")
             .is_none());

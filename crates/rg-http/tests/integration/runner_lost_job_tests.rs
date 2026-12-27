@@ -1188,6 +1188,42 @@ async fn a_silent_runner_loses_what_it_started_and_gives_back_what_it_did_not() 
     );
 }
 
+/// card_cfca8288b50e: several runners are given up one after the other. One that
+/// comes back while the job of another is being ended keeps its own running.
+#[tokio::test]
+async fn a_runner_that_comes_back_before_its_turn_keeps_its_job() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let scratch = tempfile::tempdir().unwrap();
+    let state = crate::common::build_test_app_state(db.clone(), scratch.path().to_path_buf());
+    let gone = seed(&base, &db, "turn-gone", "echo deploy").await;
+    let back = seed(&base, &db, "turn-back", "echo deploy").await;
+    assert!(gone.runner_id < back.runner_id, "the first one is first");
+    for seeded in [&gone, &back] {
+        seeded.begin(&base).await;
+        seeded.silent_for(&db, 30).await;
+    }
+    let mut watchdog = Watchdog::new();
+    watchdog.listens_for(&db, 3).await;
+    // What a heartbeat writes, at the moment the first job ends.
+    db.execute_unprepared(&format!(
+        "CREATE TRIGGER comes_back AFTER UPDATE OF status ON pipeline_jobs \
+         WHEN NEW.id = {} AND NEW.status = 'failed' BEGIN \
+         UPDATE pipeline_jobs SET updated_at = datetime('now') WHERE id = {}; \
+         UPDATE runners SET last_seen_at = datetime('now') WHERE id = {}; END",
+        gone.job_id, back.job_id, back.runner_id
+    ))
+    .await
+    .unwrap();
+
+    rg_http::retire_silent_runners(&state, &watchdog.hearing).await;
+
+    assert_eq!(gone.job(&db).await.status, "failed");
+    assert_eq!(gone.runner_status(&db).await, "offline");
+    assert_eq!(back.job(&db).await.status, "running");
+    assert_eq!(back.pipeline_status(&db).await, "running");
+    assert_eq!(back.runner_status(&db).await, "busy");
+}
+
 /// card_cb86a7397c58: while the database takes no heartbeat, every runner looks
 /// silent. That time is not theirs, and one that is there says so once it can.
 /// One that is not loses its job after its whole time.

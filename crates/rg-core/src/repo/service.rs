@@ -4201,6 +4201,175 @@ where
     .context("unborn HEAD adoption task failed")?
 }
 
+/// [`adopt_unborn_default_branch_with`] for repository `repo_id`, which stays where
+/// it is until its `HEAD` and its row agree. `choose` names the branch, if there is
+/// one to adopt.
+///
+/// A rename under way is waited for, as by an upload: nobody asks a second time,
+/// and `HEAD` would stay at a branch that does not exist. The repository's lock
+/// comes first and [`lock_default_branch`] second, as in a rename.
+pub(crate) async fn adopt_unborn_default_branch<C>(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+    choose: C,
+) -> Result<Option<String>>
+where
+    C: FnOnce(&std::path::Path) -> Result<Option<String>> + Send + 'static,
+{
+    let (owner, name) = repository_identity(db, repo_id).await?;
+    // Nearly every push comes here with nothing to adopt, and holding the
+    // repository for that would refuse a rename that is asked for just then.
+    // Whatever cannot be read here is looked at where the repository is held.
+    if has_born_head(repo_root.join(format!("{owner}/{name}.git")))
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    // Asked for here: a task of its own does not know what lock this one is under.
+    let place = keep_storage_for_upload(db, repo_root, repo_id).await?;
+    let repo_path = repo_root.join(format!("{}/{}.git", place.owner, place.name));
+    let (db, repo_root) = (db.clone(), repo_root.to_path_buf());
+    tokio::spawn(async move {
+        let row = db.clone();
+        let adopted =
+            adopt_unborn_default_branch_with(repo_path, choose, move |branch| async move {
+                repo_ops::set_default_branch(&row, repo_id, &branch).await
+            })
+            .await;
+        // `HEAD` was put back, and the row may have been written all the same, its
+        // answer lost.
+        if adopted.is_err() {
+            if let Err(error) = settle_head(&db, &repo_root, repo_id).await {
+                tracing::warn!(
+                    repo_id,
+                    error = %format!("{error:#}"),
+                    "not known which default branch a first push has left; it is asked again"
+                );
+                let delays = HEAD_SETTLING_DELAYS_SECS.map(std::time::Duration::from_secs);
+                tokio::spawn(settle_head_later(db, repo_root, repo_id, delays));
+            }
+        }
+        // Not before `HEAD` was put back, should the row not have been written.
+        drop(place);
+        adopted
+    })
+    .await
+    .context("unborn HEAD adoption task failed")?
+}
+
+/// Whether the branch `HEAD` names has a commit, once nobody is changing it.
+async fn has_born_head(repo_path: std::path::PathBuf) -> Result<bool> {
+    let _lock = lock_default_branch(&repo_path).await?;
+    crate::blocking::run_blocking_git("look for an unborn repository HEAD", move || {
+        Ok(rg_git::ref_advertisement::collect(&repo_path)?
+            .head_oid
+            .is_some())
+    })
+    .await
+}
+
+/// Put `HEAD` at the default branch the row of `repo_id` names, if there is such
+/// a branch, after a change of it that may or may not have reached the row.
+///
+/// The caller holds the repository's lock. An error says that the row could not
+/// be read, and asking again helps. A repository git cannot work with is only
+/// logged.
+pub(crate) async fn settle_head(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+) -> Result<()> {
+    let row = async || {
+        let row = rg_db::read_decided::<rg_db::entities::repository::Entity>(db, repo_id).await?;
+        anyhow::Ok(row.filter(|row| row.deleted_at.is_none()))
+    };
+    let Some(repo) = row().await? else {
+        return Ok(());
+    };
+    let owner = repository_namespace_name(db, repo.owner_id, repo.org_id).await?;
+    let repo_path = repo_root.join(format!("{owner}/{}.git", repo.name));
+    let settled = async {
+        if !tokio::fs::try_exists(&repo_path).await? {
+            return Ok(false);
+        }
+        let _lock = lock_default_branch(&repo_path).await?;
+        // Whoever had that lock may have changed the row.
+        let Some(repo) = row().await.context(RowUnread)? else {
+            return Ok(false);
+        };
+        crate::blocking::run_blocking_git("settle repository HEAD", move || {
+            let head = rg_git::ref_advertisement::collect(&repo_path)?.head_target;
+            if head == Some(format!("refs/heads/{}", repo.default_branch))
+                || try_get_branch_sha(&repo_path, &repo.default_branch)?.is_none()
+            {
+                return Ok(false);
+            }
+            let git = rg_git::repository::open(&repo_path)
+                .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
+            set_bare_repo_head_to_branch(&git, &repo.default_branch)?;
+            Ok(true)
+        })
+        .await
+    };
+    match settled.await {
+        Ok(true) => tracing::info!(
+            repo_id,
+            "HEAD is back at the default branch the repository's row names"
+        ),
+        Ok(false) => {}
+        Err(error) if error.is::<RowUnread>() => return Err(error),
+        Err(error) => tracing::warn!(
+            repo_id,
+            error = %format!("{error:#}"),
+            "could not find out whether HEAD is at the default branch, or put it there; until \
+             that branch is chosen again a clone may check out another one"
+        ),
+    }
+    Ok(())
+}
+
+/// Marks an error of [`settle_head`] that comes from the database.
+#[derive(Debug, thiserror::Error)]
+#[error("the row that names the default branch could not be read")]
+struct RowUnread;
+
+/// How long to wait before each question about a default branch whose row may or
+/// may not have been written. The database has just failed to answer twice.
+const HEAD_SETTLING_DELAYS_SECS: [u64; 7] = [1, 5, 15, 60, 300, 900, 1800];
+
+/// [`settle_head`] once the database answers again, for a change of the default
+/// branch alone. Nothing else would: only a move leaves a journal entry.
+async fn settle_head_later(
+    db: DatabaseConnection,
+    repo_root: std::path::PathBuf,
+    repo_id: i64,
+    delays: impl IntoIterator<Item = std::time::Duration>,
+) {
+    for delay in delays {
+        tokio::time::sleep(delay).await;
+        let settled = async {
+            let _place = keep_storage_in_place(&db, &repo_root, repo_id).await?;
+            settle_head(&db, &repo_root, repo_id).await
+        };
+        match settled.await {
+            Ok(()) => return,
+            Err(error) if error.is::<crate::error::NotFound>() => return,
+            Err(error) => tracing::warn!(
+                repo_id,
+                error = %format!("{error:#}"),
+                "still not known which default branch a repository has; HEAD stays where it is"
+            ),
+        }
+    }
+    tracing::error!(
+        repo_id,
+        "gave up on finding out which default branch a repository has; choosing it again puts \
+         HEAD right"
+    );
+}
+
 /// Do `write`, which changes the row of the repository, with its `HEAD` moved to
 /// `branch` before and put back if it fails. `write` is told the branch it has to
 /// store, if there is one to store, and answers `None` when the row is gone.
@@ -4715,6 +4884,177 @@ mod default_branch_change_tests {
         assert!(refused.is_err(), "an error from before the COMMIT is final");
     }
 
+    /// `alice/site` with branches `main`, `dev` and `release`, and `HEAD` at `main`
+    /// like the row.
+    async fn repository_with_branches(
+        name: &str,
+    ) -> (tempfile::TempDir, sea_orm::DatabaseConnection, i64) {
+        let (temp, cloned) = branches();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            temp.path().join("test.db").display()
+        );
+        let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 3)
+            .await
+            .unwrap();
+        rg_db::run_migrations(&db).await.unwrap();
+        let email = format!("{name}@example.invalid");
+        let owner = rg_db::ops::user_ops::create_user(&db, name, &email, "", name)
+            .await
+            .unwrap();
+        let repo = super::create_repo(&db, owner.id, "site", None, false, temp.path(), None)
+            .await
+            .unwrap();
+        let bare = temp.path().join(format!("{name}/site.git"));
+        std::fs::remove_dir_all(&bare).unwrap();
+        std::fs::rename(cloned, &bare).unwrap();
+        (temp, db, repo.id)
+    }
+
+    /// card_2a083092d89e: the first push comes while the repository is renamed. It
+    /// waits for that, and `HEAD` and the row name the branch at the new address.
+    #[tokio::test]
+    async fn a_first_push_waits_for_a_rename_to_choose_the_default_branch() {
+        use crate::operation_lock::{self, Subject};
+        use sea_orm::{ActiveModelTrait as _, IntoActiveModel as _};
+
+        let (temp, db, repo_id) = repository_with_branches("pusher").await;
+        let root = temp.path().to_path_buf();
+        let old = root.join("pusher/site.git");
+        git(&["symbolic-ref", "HEAD", "refs/heads/unborn"], Some(&old));
+
+        let rename = operation_lock::take(&root, Subject::Repository(repo_id))
+            .await
+            .unwrap();
+        let mut push = tokio::spawn({
+            let (db, root) = (db.clone(), root.clone());
+            async move {
+                super::adopt_unborn_default_branch(&db, &root, repo_id, |_| {
+                    Ok(Some("dev".to_string()))
+                })
+                .await
+            }
+        });
+        crate::test_support::assert_task_stays_blocked(
+            &mut push,
+            "the first push chose a default branch in the middle of a rename",
+        )
+        .await;
+        assert_eq!(head(&old), "ref: refs/heads/unborn");
+        let new = root.join("pusher/moved.git");
+        std::fs::rename(&old, &new).unwrap();
+        let row = rg_db::ops::repo_ops::find_by_id(&db, repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut row = row.into_active_model();
+        row.name = sea_orm::Set("moved".into());
+        row.update(&db).await.unwrap();
+        drop(rename);
+
+        assert_eq!(push.await.unwrap().unwrap().as_deref(), Some("dev"));
+        assert_eq!(head(&new), "ref: refs/heads/dev");
+        let row = rg_db::ops::repo_ops::find_by_id(&db, repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.default_branch, "dev");
+    }
+
+    /// card_71f0f67008a8: the row was written and the answer to that was an error.
+    /// The trigger gives the error, and the row has the branch from before.
+    #[tokio::test]
+    async fn head_follows_the_row_after_a_first_push_that_had_no_answer() {
+        use sea_orm::ConnectionTrait as _;
+
+        let (temp, db, repo_id) = repository_with_branches("noanswer").await;
+        let bare = temp.path().join("noanswer/site.git");
+        git(&["symbolic-ref", "HEAD", "refs/heads/unborn"], Some(&bare));
+        let adopt = || {
+            super::adopt_unborn_default_branch(&db, temp.path(), repo_id, |_| {
+                Ok(Some("dev".to_string()))
+            })
+        };
+        for (row, expected) in [("unborn", "unborn"), ("dev", "dev")] {
+            assert!(rg_db::ops::repo_ops::set_default_branch(&db, repo_id, row)
+                .await
+                .unwrap());
+            db.execute_unprepared(
+                "CREATE TRIGGER no_answer BEFORE UPDATE OF default_branch ON repositories \
+                 BEGIN SELECT RAISE(ABORT, 'no answer'); END",
+            )
+            .await
+            .unwrap();
+            adopt()
+                .await
+                .expect_err("the write is answered by an error");
+            assert_eq!(head(&bare), format!("ref: refs/heads/{expected}"));
+            db.execute_unprepared("DROP TRIGGER no_answer")
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Every push asks, and one with nothing to choose stands in nobody's way.
+    #[tokio::test]
+    async fn a_push_to_a_repository_with_a_default_branch_waits_for_nobody() {
+        use crate::operation_lock::{self, Subject};
+
+        let (temp, db, repo_id) = repository_with_branches("later").await;
+        let _rename = operation_lock::take(temp.path(), Subject::Repository(repo_id))
+            .await
+            .unwrap();
+        let adopted = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::adopt_unborn_default_branch(&db, temp.path(), repo_id, |_| {
+                panic!("there is nothing to choose")
+            }),
+        )
+        .await
+        .expect("it waited for the lock of the repository");
+        assert_eq!(adopted.unwrap(), None);
+    }
+
+    /// card_71f0f67008a8: nobody knew whether the row was written, `HEAD` was put
+    /// back, and the row has the new branch after all.
+    #[tokio::test]
+    async fn head_follows_the_row_once_the_database_answers() {
+        use sea_orm::ConnectionTrait as _;
+
+        let (temp, db, repo_id) = repository_with_branches("unanswered").await;
+        let bare = temp.path().join("unanswered/site.git");
+        assert!(
+            rg_db::ops::repo_ops::set_default_branch(&db, repo_id, "dev")
+                .await
+                .unwrap()
+        );
+        db.execute_unprepared("ALTER TABLE repositories RENAME TO out_of_order")
+            .await
+            .unwrap();
+        let settling = tokio::spawn(super::settle_head_later(
+            db.clone(),
+            temp.path().to_path_buf(),
+            repo_id,
+            [0, 0, 500, 500, 500, 500, 500, 500].map(std::time::Duration::from_millis),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(head(&bare), "ref: refs/heads/main", "nobody knew yet");
+        db.execute_unprepared("ALTER TABLE out_of_order RENAME TO repositories")
+            .await
+            .unwrap();
+        settling.await.unwrap();
+        assert_eq!(head(&bare), "ref: refs/heads/dev");
+
+        // A branch that is not there is no place for `HEAD`.
+        assert!(
+            rg_db::ops::repo_ops::set_default_branch(&db, repo_id, "absent")
+                .await
+                .unwrap()
+        );
+        super::settle_head(&db, temp.path(), repo_id).await.unwrap();
+        assert_eq!(head(&bare), "ref: refs/heads/dev");
+    }
+
     #[tokio::test]
     async fn adoption_and_settings_serialize_on_sqlite() {
         let temp = tempfile::tempdir().expect("temporary database directory");
@@ -4794,7 +5134,16 @@ pub async fn update_repo_settings(
             }
             let place = keep_storage_in_place(&db, &repo_root, repo_id).await?;
             let repo_path = repo_root.join(format!("{}/{}.git", place.owner, place.name));
-            write_with_default_branch(&db, repo_id, &repo_path, branch, write).await
+            let written = write_with_default_branch(&db, repo_id, &repo_path, branch, write).await;
+            if let Err(error) = &written {
+                // The row was asked and did not answer either. `HEAD` was put back,
+                // and the row may say something else.
+                if error.is::<rg_db::CommitOutcomeUnknown>() {
+                    let delays = HEAD_SETTLING_DELAYS_SECS.map(std::time::Duration::from_secs);
+                    tokio::spawn(settle_head_later(db.clone(), repo_root, repo_id, delays));
+                }
+            }
+            written
         }
     };
     let written = tokio::spawn(write)

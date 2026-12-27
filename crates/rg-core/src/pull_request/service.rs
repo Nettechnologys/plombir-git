@@ -5433,10 +5433,26 @@ pub async fn try_auto_merge(
             merge: None,
         });
     }
-    if !pull_request_ops::claim_auto_merge(db, &pr).await? {
+    // The lock of the merge is what keeps two attempts apart, and the row goes
+    // on saying that the auto-merge is wanted until it has taken place: a server
+    // that dies in between leaves it on, for the regular pass to try again.
+    let lock = match operation_lock::take(repo_root, Subject::Merge(pr.id)).await {
+        Ok(lock) => lock,
+        Err(error) if operation_lock::is_busy(&error) => {
+            return Ok(AutoMergeOutcome {
+                status: "pending".into(),
+                reason: crate::error::client_facing_message(&error),
+                merge: None,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    // Whoever had the lock before may have merged it, and whoever enabled it may
+    // have called it off while the rules were read.
+    if !pull_request_ops::auto_merge_stands(db, &pr).await? {
         return Ok(AutoMergeOutcome {
             status: "pending".into(),
-            reason: Some("another automatic merge attempt is already running".into()),
+            reason: Some("the pull request changed while its automatic merge began".into()),
             merge: None,
         });
     }
@@ -5453,7 +5469,7 @@ pub async fn try_auto_merge(
     // (card_9ff26bb95dc9).
     let mut attempts = 1;
     let merge = loop {
-        let error = match merge_pr(
+        let error = match merge_pr_holding(
             &pools,
             repo_root,
             owner,
@@ -5462,16 +5478,17 @@ pub async fn try_auto_merge(
             actor_id,
             strategy,
             pr.head_sha.as_deref(),
-            None,
+            Some(&pr),
             storage_limits,
+            &lock,
         )
         .await
         {
             Ok(merge) => break merge,
             Err(error) => error,
         };
-        // Disabled since it was asked above, perhaps: then there is nothing to
-        // put back. If that cannot be found out the next attempt asks again.
+        // Disabled since it was asked above, perhaps. If that cannot be found out
+        // the next attempt asks again.
         match call_off_without_account(db, &pr).await {
             Ok(Some(called_off)) => return Ok(called_off),
             Ok(None) => {}
@@ -5481,12 +5498,11 @@ pub async fn try_auto_merge(
                 "could not find out whether an auto-merge still has an account behind it"
             ),
         }
-        put_back_auto_merge(db, &pr).await;
-        // Whatever woke this up does so once, so nobody else would try again.
-        // Claimed anew, because it may have been called off by now.
+        // Whatever woke this up does so once, so nobody else would try again
+        // soon. It may have been called off by now.
         if lost_the_base(&error)
             && attempts < AUTO_MERGE_ATTEMPTS
-            && pull_request_ops::claim_auto_merge(db, &pr).await?
+            && pull_request_ops::auto_merge_stands(db, &pr).await?
         {
             attempts += 1;
             continue;
@@ -5505,30 +5521,6 @@ pub async fn try_auto_merge(
         reason: None,
         merge: Some(merge),
     })
-}
-
-/// How long to wait before each further try to give a claimed auto-merge back.
-const AUTO_MERGE_RESTORE_DELAYS_MS: [u64; 5] = [100, 400, 1_000, 2_000, 4_000];
-
-/// Give back what [`pull_request_ops::claim_auto_merge`] took, after an attempt
-/// that failed. Whatever failed the attempt may fail this write too, and without
-/// it the auto-merge is off for good, so it is tried for some seconds.
-async fn put_back_auto_merge(db: &DatabaseConnection, attempt: &PullRequest) {
-    let mut delays = AUTO_MERGE_RESTORE_DELAYS_MS.into_iter();
-    loop {
-        let Err(error) = pull_request_ops::restore_auto_merge(db, attempt).await else {
-            return;
-        };
-        let Some(delay) = delays.next() else {
-            tracing::error!(
-                pr_id = attempt.id,
-                error = %format!("{error:#}"),
-                "failed to restore auto-merge after merge error"
-            );
-            return;
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-    }
 }
 
 /// Attempt every enabled PR whose source now points at this commit. Used by
@@ -5759,6 +5751,7 @@ pub async fn merge_pr(
         actor_id,
         strategy,
         expected_head_sha,
+        None,
         delivery_tracker,
         storage_limits,
         &lock,
@@ -5766,10 +5759,13 @@ pub async fn merge_pr(
     .await
 }
 
-/// [`merge_pr`] for the merge queue, which holds `lock`, the one of this merge,
-/// for as long as it has the entry.
+/// [`merge_pr`] for whoever holds `lock`, the one of this merge, already: the
+/// merge queue for as long as it has the entry, an auto-merge for its attempts.
+///
+/// `auto_merge` is the row an auto-merge was read from. One that is called off
+/// before the merge is claimed does not take place.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn merge_queued_pr(
+pub(super) async fn merge_pr_holding(
     db: &crate::db::Db,
     repo_root: &std::path::Path,
     owner: &str,
@@ -5777,7 +5773,8 @@ pub(super) async fn merge_queued_pr(
     number: i64,
     actor_id: i64,
     strategy: MergeStrategy,
-    expected_head_sha: &str,
+    expected_head_sha: Option<&str>,
+    auto_merge: Option<&PullRequest>,
     storage_limits: &crate::storage_quota::StorageLimits,
     lock: &OperationLock,
 ) -> Result<MergeResult> {
@@ -5790,7 +5787,8 @@ pub(super) async fn merge_queued_pr(
         number,
         actor_id,
         strategy,
-        Some(expected_head_sha),
+        expected_head_sha,
+        auto_merge,
         None,
         storage_limits,
         lock,
@@ -5809,6 +5807,7 @@ async fn merge_under_lock(
     actor_id: i64,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    auto_merge: Option<&PullRequest>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
     lock: &OperationLock,
@@ -5876,7 +5875,7 @@ async fn merge_under_lock(
     // A merge finds much of what it writes in the repository already, a tree
     // that nothing reached until now among it.
     let objects = crate::repo::objects::keep(repo_root, pr.repo_id).await?;
-    if !pull_request_ops::claim_merge(db, pr.id, strategy.as_str()).await? {
+    if !pull_request_ops::claim_merge(db, pr.id, strategy.as_str(), auto_merge).await? {
         return Err(crate::error::conflict(
             "the pull request changed while its merge began; retry the merge",
         ));

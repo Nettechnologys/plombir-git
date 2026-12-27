@@ -196,18 +196,13 @@ async fn finalize_mfa_login(
     proved_user: &rg_db::entities::user::Model,
     auth_provider: &str,
 ) -> Result<rg_db::entities::user::Model, AppError> {
-    let user = crate::api::users::finalized_login_user(
-        proved_user.id,
-        rg_db::ops::user_ops::record_successful_login(&state.db, proved_user.id).await,
-    )?;
-    if user.session_version != proved_user.session_version
-        || user.totp_secret != proved_user.totp_secret
-        || !user.mfa_enabled
-    {
-        return Err(AppError::unauthorized(
-            "authentication changed; sign in again",
-        ));
+    let finalized =
+        rg_db::ops::user_ops::record_successful_login_for_proved_account(&state.db, proved_user)
+            .await;
+    if matches!(finalized, Ok(None)) {
+        return Err(proof_no_longer_stands(state, proved_user.id).await?);
     }
+    let user = crate::api::users::finalized_login_user(proved_user.id, finalized)?;
     let (ip_address, user_agent) = crate::api::audit::extract_ip_and_ua(headers);
     if let Err(error) = rg_db::ops::login_log_ops::log_attempt(
         &state.db,
@@ -239,15 +234,20 @@ pub(crate) async fn finalize_reauthentication(
     {
         return Ok(());
     }
+    Err(proof_no_longer_stands(state, proved_user.id).await?)
+}
+
+/// The refusal of a complete proof whose account is another one by now.
+async fn proof_no_longer_stands(state: &AppState, user_id: i64) -> Result<AppError, AppError> {
     // The finalizer may have lost to a concurrent fifth failure, even though
     // this request's initial account snapshot was still unlocked.
-    let locked = rg_db::ops::user_ops::find_by_id(&state.db, proved_user.id)
+    let locked = rg_db::ops::user_ops::find_by_id(&state.db, user_id)
         .await?
         .is_some_and(|user| {
             user.locked_until
                 .is_some_and(|until| until > chrono::Utc::now())
         });
-    Err(AppError::unauthorized(if locked {
+    Ok(AppError::unauthorized(if locked {
         "account is temporarily locked"
     } else {
         "authentication changed; sign in again"
